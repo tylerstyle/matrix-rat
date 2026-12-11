@@ -617,6 +617,7 @@ fn hash_message(message: &Message, h: &mut impl Hasher) {
         read_by,
         utd,
         deleted,
+        continues,
     } = message;
     id.hash(h);
     match item {
@@ -752,6 +753,7 @@ fn hash_message(message: &Message, h: &mut impl Hasher) {
         time.hash(h);
     }
     utd.map(|why| discriminant(&why)).hash(h);
+    continues.hash(h);
     match deleted {
         None => 0u8.hash(h),
         Some(Deletion { reason, by }) => {

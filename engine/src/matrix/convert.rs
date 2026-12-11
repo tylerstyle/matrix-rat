@@ -6,6 +6,7 @@ use std::hash::{BuildHasher, BuildHasherDefault, Hasher, RandomState};
 use std::sync::Arc;
 
 use jiff::ZonedDateTime;
+use matrix_sdk::ruma::events::StateEventContentChange;
 use matrix_sdk::ruma::events::room::message::{
     AudioMessageEventContent, LocationMessageEventContent, MessageType,
 };
@@ -14,8 +15,9 @@ use matrix_sdk::ruma::{MilliSecondsSinceUnixEpoch, OwnedUserId, UInt, UserId};
 use matrix_sdk_base::crypto::types::events::UtdCause;
 use matrix_sdk_ui::eyeball_im::Vector;
 use matrix_sdk_ui::timeline::{
-    EncryptedMessage, EventSendState, EventTimelineItem, MembershipChange, MsgLikeKind, Profile,
-    TimelineDetails, TimelineEventItemId, TimelineItem, TimelineItemContent, VirtualTimelineItem,
+    AnyOtherStateEventContentChange, EncryptedMessage, EventSendState, EventTimelineItem,
+    MembershipChange, MsgLikeKind, Profile, TimelineDetails, TimelineEventItemId, TimelineItem,
+    TimelineItemContent, VirtualTimelineItem,
 };
 
 use crate::model::{
@@ -886,7 +888,22 @@ pub(super) fn event_message(
                 "m.room.encryption" => "encryption (now on)".to_owned(),
                 "m.room.create" => {
                     message.subject = Some((message.sender.clone(), event.sender().to_string()));
-                    return Some(system_owned(message, format!("{shown} created the room")));
+                    // Made by an upgrade: the line leads back to the old room (the
+                    // room's own lineage says which; see `crate::replaced`).
+                    let continues = matches!(
+                        state.content(),
+                        AnyOtherStateEventContentChange::RoomCreate(
+                            StateEventContentChange::Original { content, .. }
+                        ) if content.predecessor.is_some()
+                    );
+                    let text = if continues {
+                        format!("{shown} created this room to continue an older one")
+                    } else {
+                        format!("{shown} created the room")
+                    };
+                    let mut message = system_owned(message, text);
+                    message.continues = continues;
+                    return Some(message);
                 }
                 // Power levels, join rules and the like: noise in a chat view.
                 _ => return None,

@@ -1742,6 +1742,7 @@ mod tests {
             muted: false,
             encrypted: false,
             call_participants: 0,
+            lineage: Default::default(),
         }])
     }
 

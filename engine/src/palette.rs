@@ -508,6 +508,10 @@ pub struct PaletteContext {
     pub ringing_call: bool,
     /// Whether there is a previously visited room to switch back to.
     pub has_last_room: bool,
+    /// Whether the open room was replaced by a room it names (it has a tombstone).
+    pub has_successor: bool,
+    /// Whether the open room continues an older room (it was made by an upgrade).
+    pub has_predecessor: bool,
     /// Effective keymap for displaying dynamic shortcuts.
     pub keymap: keymap::Keymap,
 }
@@ -567,6 +571,8 @@ impl std::fmt::Debug for PaletteContext {
             .field("can_open_call", &self.can_open_call)
             .field("ringing_call", &self.ringing_call)
             .field("has_last_room", &self.has_last_room)
+            .field("has_successor", &self.has_successor)
+            .field("has_predecessor", &self.has_predecessor)
             .finish_non_exhaustive()
     }
 }
@@ -951,6 +957,8 @@ fn collect_actions(ctx: &PaletteContext, out: &mut Vec<Entry>) {
         Action::InviteUser,
         Action::CancelCompose,
         Action::DeclineCall,
+        Action::GoToNewRoom,
+        Action::GoToOldRoom,
     ];
     for binding in active_bindings {
         if include_keymap_action(binding.action) == ActionInclusion::Skip {
@@ -1315,6 +1323,28 @@ fn collect_actions(ctx: &PaletteContext, out: &mut Vec<Entry>) {
             0,
         );
     }
+    // A replaced room, and the room that replaced it: where it is one of them, or
+    // where the user gave the action a key.
+    for (action, there) in [
+        (Action::GoToNewRoom, ctx.has_successor),
+        (Action::GoToOldRoom, ctx.has_predecessor),
+    ] {
+        if there || ctx.keymap.label_for(action).is_some() {
+            let description = keymap::action_spec(action).map_or("", |spec| spec.description);
+            let (title, aliases) = action_meta(action, description, ctx);
+            push_entry(
+                out,
+                Target::Action(action),
+                Category::Action,
+                &*title,
+                key_of(action),
+                &*title,
+                aliases,
+                action_enabled(action, ctx),
+                0,
+            );
+        }
+    }
     collect_gallery_action(ctx, out);
     collect_room_text_actions(ctx, out);
 }
@@ -1506,7 +1536,9 @@ fn include_keymap_action(action: Action) -> ActionInclusion {
         | Action::OpenCall
         | Action::DeclineCall
         | Action::LastRoom
-        | Action::JumpToDate => ActionInclusion::Include,
+        | Action::JumpToDate
+        | Action::GoToNewRoom
+        | Action::GoToOldRoom => ActionInclusion::Include,
     }
 }
 
@@ -1591,6 +1623,8 @@ fn action_enabled(action: Action, ctx: &PaletteContext) -> bool {
         Action::OpenCall => ctx.can_open_call,
         Action::DeclineCall => ctx.ringing_call,
         Action::LastRoom => ctx.has_last_room,
+        Action::GoToNewRoom => ctx.has_successor,
+        Action::GoToOldRoom => ctx.has_predecessor,
         Action::JumpToDate => {
             ctx.has_room
                 && !in_pending
@@ -1922,6 +1956,26 @@ fn action_meta<'a>(
             Cow::Borrowed(description),
             &["goto", "/goto", "date", "calendar", "history", "timestamp"],
         ),
+        Action::GoToNewRoom => (
+            Cow::Borrowed("Go to new room"),
+            &[
+                "replaced",
+                "upgraded",
+                "tombstone",
+                "continues in",
+                "successor",
+            ],
+        ),
+        Action::GoToOldRoom => (
+            Cow::Borrowed("Go to old room"),
+            &[
+                "replaced",
+                "upgraded",
+                "predecessor",
+                "previous room",
+                "history",
+            ],
+        ),
     }
 }
 
@@ -1947,6 +2001,12 @@ fn action_contextual(action: Action, ctx: &PaletteContext) -> bool {
     }
     if action == Action::DeclineCall {
         return ctx.ringing_call;
+    }
+    if action == Action::GoToNewRoom {
+        return ctx.has_successor;
+    }
+    if action == Action::GoToOldRoom {
+        return ctx.has_predecessor;
     }
     match ctx.focus {
         Pane::Timeline => matches!(
@@ -2734,6 +2794,8 @@ mod tests {
             can_open_call: false,
             ringing_call: false,
             has_last_room: false,
+            has_successor: false,
+            has_predecessor: false,
             wanted_theme: "rat-dark".to_owned(),
             theme_dark: None,
             theme_light: None,

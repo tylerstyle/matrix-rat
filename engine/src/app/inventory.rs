@@ -273,6 +273,19 @@ fn every_action_has_a_way_without_esc_ctrl_or_alt() {
         app.active = idx;
         collect_palette(&app, &mut palette_actions);
     }
+    // A room in a chain of replaced rooms: the ways to the new room and the old one.
+    let idx = app.rooms.len();
+    app.rooms.push(Room {
+        lineage: crate::replaced::Lineage {
+            tombstoned: true,
+            successor: Some("!newer:example.org".into()),
+            predecessor: Some("!older:example.org".into()),
+            ..crate::replaced::Lineage::default()
+        },
+        ..Room::new("!middle:example.org", "Middle", RoomKind::Room)
+    });
+    app.active = idx;
+    collect_palette(&app, &mut palette_actions);
     app.ringing_call = Some(crate::matrix::RingingCall {
         room_id: "!ring:example.org".into(),
         room_name: "Ring".into(),

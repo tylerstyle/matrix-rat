@@ -950,6 +950,8 @@ pub struct RoomSummary {
     pub encrypted: bool,
     /// Number of unique participants currently in an active room call (`m.call.member`).
     pub call_participants: usize,
+    /// The room it continues in (it was upgraded or closed), and the room it continues.
+    pub lineage: crate::replaced::Lineage,
 }
 
 /// Hand-written: which room, its name and its latest message stay out of logs.
@@ -966,6 +968,7 @@ impl std::fmt::Debug for RoomSummary {
             .field("muted", &self.muted)
             .field("encrypted", &self.encrypted)
             .field("call_participants", &self.call_participants)
+            .field("lineage", &self.lineage)
             .finish_non_exhaustive()
     }
 }
@@ -2521,7 +2524,8 @@ impl Worker {
             notification_settings.clone(),
             relist.clone(),
             space_service.clone(),
-        );
+        )
+        .with_bridges(bridges.clone());
         let mut devices = devices::Devices::new(client.clone(), self.events.clone());
         #[cfg(not(target_family = "wasm"))]
         let mut agent = agent::Agent::new(
@@ -3397,6 +3401,12 @@ async fn summarize(
             0
         };
         let mentions = room.num_unread_mentions() + late_mentions;
+        // What an invitation's state says of other rooms is not looked at before joining.
+        let lineage = if invited || knocked {
+            crate::replaced::Lineage::default()
+        } else {
+            lineage_of(room)
+        };
         summaries.push(RoomSummary {
             id: room.room_id().to_string(),
             name: crate::text::sanitize_line(&name),
@@ -3419,9 +3429,36 @@ async fn summarize(
                 matrix_sdk::EncryptionState::NotEncrypted
             ),
             call_participants,
+            lineage,
         });
     }
     summaries
+}
+
+/// The room it continues in and the room it continues, from what the store has of
+/// its state (the room list asks for the tombstone and the creation with every room).
+fn lineage_of(room: &matrix_sdk::Room) -> crate::replaced::Lineage {
+    let tombstone = room.tombstone_content();
+    let create = room.create_content();
+    let replacement = tombstone
+        .as_ref()
+        .and_then(|content| content.replacement_room.as_ref())
+        .map(|id| id.as_str());
+    let predecessor = create
+        .as_ref()
+        .and_then(|content| content.predecessor.as_ref())
+        .map(|previous| previous.room_id.as_str());
+    crate::replaced::Lineage::read(
+        room.room_id().as_str(),
+        tombstone
+            .as_ref()
+            .map(|content| crate::replaced::TombstoneText {
+                replacement,
+                body: content.body.as_deref(),
+            }),
+        predecessor,
+        create.as_ref().map(|content| content.creator.as_str()),
+    )
 }
 
 #[cfg(test)]
@@ -3650,6 +3687,48 @@ mod tests {
             room_id: "!room:example.org".into(),
         });
         assert_eq!(format!("{command:?}"), "Manage(Leave)");
+        // Replaced rooms: the way to the new room and the upgrade name no room, and a
+        // room list says nothing of what its rooms continue in or continue.
+        let command = MatrixCmd::Manage(ManageCmd::FollowTombstone {
+            request: 1,
+            room_id: "!room:example.org".into(),
+        });
+        assert_eq!(format!("{command:?}"), "Manage(FollowTombstone(request 1))");
+        let command = MatrixCmd::Manage(ManageCmd::Upgrade {
+            request: 2,
+            room_id: "!room:example.org".into(),
+        });
+        assert_eq!(format!("{command:?}"), "Manage(Upgrade(request 2))");
+        let rooms = MatrixEvent::Rooms(vec![RoomSummary {
+            id: "!room:example.org".into(),
+            name: "Secret Garden".into(),
+            category: RoomCategory::Room,
+            notifications: 0,
+            server_notifications: 0,
+            mention: false,
+            mentions: 0,
+            unread: false,
+            marked_unread: false,
+            preview: None,
+            avatar: None,
+            alias: None,
+            direct: false,
+            muted: false,
+            encrypted: true,
+            call_participants: 0,
+            lineage: crate::replaced::Lineage {
+                tombstoned: true,
+                successor: Some("!successor:secret.example".into()),
+                reason: Some("secret reason".into()),
+                predecessor: Some("!predecessor:secret.example".into()),
+                predecessor_via: vec!["secret.example".into()],
+            },
+        }]);
+        for text in [format!("{rooms:?}"), rooms.describe()] {
+            assert!(!text.contains("secret"), "{text}");
+            assert!(!text.contains("Secret"), "{text}");
+            assert!(!text.contains("example.org"), "{text}");
+        }
         assert_eq!(format!("{:?}", MatrixCmd::NudgeSync), "NudgeSync");
         assert_eq!(MatrixCmd::NudgeSync.describe(), "NudgeSync");
         // Files: how many, and how many of them are voice messages. No path, no

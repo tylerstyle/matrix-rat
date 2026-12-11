@@ -1047,6 +1047,7 @@ impl App {
             return;
         };
         let mut popup = InfoPopup::new(&room.id, &room.name, room.kind);
+        popup.bridged = !room.bridges.is_empty();
         if self.matrix.is_none() {
             popup.details = Some(demo_details(room));
         }
@@ -1200,7 +1201,8 @@ impl App {
                         }
                         SettingSubview::JoinRule { .. }
                         | SettingSubview::History { .. }
-                        | SettingSubview::Permissions { .. } => {}
+                        | SettingSubview::Permissions { .. }
+                        | SettingSubview::UpgradeConfirm { .. } => {}
                     }
                 } else if let Some(prompt) = &mut info.ban_prompt {
                     prompt.reason.paste(first_line);
@@ -2306,7 +2308,10 @@ impl App {
     pub(super) fn on_manage(&mut self, event: ManageEvent) {
         match event {
             ManageEvent::Opened { request, result } => {
-                if self.on_user_info_manage_opened(request, &result) {
+                if self.on_user_info_manage_opened(request, &result)
+                    || self.on_followed(request, &result)
+                    || self.on_upgraded(request, &result)
+                {
                     return;
                 }
                 self.finish_open_or_knock(
@@ -2673,7 +2678,7 @@ impl App {
         self.manage(cmd)
     }
 
-    fn setting_view_error(&mut self, message: impl Into<String>) {
+    pub(super) fn setting_view_error(&mut self, message: impl Into<String>) {
         let message = message.into();
         let Some(Modal::RoomInfo(info)) = &mut self.modal else {
             return;
@@ -2689,6 +2694,7 @@ impl App {
                 *notice = None;
             }
             Some(SettingSubview::Permissions { error, .. }) => *error = Some(message),
+            Some(SettingSubview::UpgradeConfirm { error, .. }) => *error = Some(message),
             _ => info.error = Some(message),
         }
     }
@@ -2784,6 +2790,17 @@ impl App {
                 });
             }
             RoomSetting::Direct => {}
+            RoomSetting::Upgrade => {
+                if let Some(why) = info.upgrade_refused() {
+                    info.error = Some(why.to_owned());
+                    return;
+                }
+                // On Cancel: upgrading is for good, it takes a step more to do it.
+                info.setting_view = Some(SettingSubview::UpgradeConfirm {
+                    focus: 2,
+                    error: None,
+                });
+            }
         }
     }
 
@@ -2883,6 +2900,35 @@ impl App {
                         && confirm.handle_key(code, mods, EditKeys::FULL).changed() =>
                     {
                         *error = None;
+                    }
+                    _ => {}
+                }
+            }
+            Some(SettingSubview::UpgradeConfirm { focus, .. }) =>
+            {
+                #[expect(
+                    clippy::wildcard_enum_match_arm,
+                    reason = "input events stand in for the terminal's (crate::input)"
+                )]
+                match code {
+                    KeyCode::Tab if mods.is_empty() => {
+                        *focus = step_focus(*focus, &[1, 2], 1);
+                    }
+                    KeyCode::Right if plain => {
+                        *focus = step_focus(*focus, &[1, 2], 1);
+                    }
+                    KeyCode::BackTab => {
+                        *focus = step_focus(*focus, &[1, 2], -1);
+                    }
+                    KeyCode::Left if plain => {
+                        *focus = step_focus(*focus, &[1, 2], -1);
+                    }
+                    KeyCode::Enter if plain => {
+                        if *focus == 1 {
+                            self.submit_upgrade();
+                        } else {
+                            info.setting_view = None;
+                        }
                     }
                     _ => {}
                 }
@@ -3177,8 +3223,41 @@ impl App {
                 1 => info.setting_view = None,
                 _ => {}
             },
+            Some(SettingSubview::UpgradeConfirm { .. }) => match slot {
+                1 => self.submit_upgrade(),
+                2 => info.setting_view = None,
+                _ => {}
+            },
             _ => {}
         }
+    }
+
+    /// Upgrades the room of the room info, as confirmed: answered with the new room,
+    /// which is opened (see `on_upgraded`).
+    fn submit_upgrade(&mut self) {
+        let Some(Modal::RoomInfo(info)) = &mut self.modal else {
+            return;
+        };
+        if let Some(why) = info.upgrade_refused() {
+            self.setting_view_error(why);
+            return;
+        }
+        if self.matrix.is_none() {
+            self.setting_view_error(NO_ACCOUNT);
+            return;
+        }
+        let room_id = info.room_id.clone();
+        let request = self.next_request();
+        if let Some(Modal::RoomInfo(info)) = &mut self.modal {
+            info.error = None;
+            info.notice = None;
+            if let Some(SettingSubview::UpgradeConfirm { error, .. }) = &mut info.setting_view {
+                *error = None;
+            }
+            info.wait_for(Pending::Upgrade(request), "Upgrading the room…");
+        }
+        self.note_upgrade(request);
+        self.manage(ManageCmd::Upgrade { request, room_id });
     }
 
     fn submit_enable_encryption(&mut self) {
@@ -3786,6 +3865,7 @@ mod tests {
             direct: category == RoomCategory::Person,
             muted: false,
             call_participants: 0,
+            lineage: Default::default(),
         }
     }
 
@@ -6843,6 +6923,152 @@ mod tests {
         ));
     }
 
+    /// "Upgrade room…": asked first (on Cancel), sent once confirmed, and the new room
+    /// opens when it is there while the old one leaves the list; in a bridged room it
+    /// is greyed with the reason and refused.
+    #[test]
+    fn upgrading_a_room_asks_first_and_then_opens_the_new_room() {
+        use crate::matrix::RoomSettingsPower;
+        use crate::replaced::Lineage;
+        const NEW: &str = "!rats2:example.org";
+
+        let (mut app, mut terminal, mut commands) = connected();
+        app.open_room(0);
+        with_info(&mut app, &mut commands);
+        let upgradable = || RoomDetails {
+            version: Some("10".into()),
+            settings_power: RoomSettingsPower {
+                can_upgrade: true,
+                ..RoomSettingsPower::default()
+            },
+            ..details()
+        };
+        answer(
+            &mut app,
+            ManageEvent::Info {
+                room_id: ROOM.into(),
+                result: Ok(Box::new(upgradable())),
+            },
+        );
+        if let Some(Modal::RoomInfo(i)) = &mut app.modal {
+            i.settings_open = true;
+            i.select(InfoRow::Setting(RoomSetting::Upgrade));
+        }
+        let text = screen(&mut app, &mut terminal);
+        find(&text, "Upgrade room…");
+        find(&text, "version 10 · upgrade…");
+
+        // Asked first; Enter on the Cancel it starts on closes the question.
+        app.on_event(key(KeyCode::Enter));
+        let text = screen(&mut app, &mut terminal);
+        find(&text, "closes this one for good");
+        find(&text, "Members have to follow");
+        find(&text, "[Upgrade room]");
+        insta::assert_snapshot!("room_settings_upgrade_confirm", text);
+        app.on_event(key(KeyCode::Enter));
+        assert!(info(&app).setting_view.is_none());
+        assert!(sent(&mut commands).is_empty());
+
+        // Confirmed: sent, and the popup waits for the answer.
+        app.on_event(key(KeyCode::Enter));
+        app.on_event(key(KeyCode::Tab));
+        app.on_event(key(KeyCode::Enter));
+        let request = match sent(&mut commands).as_slice() {
+            [ManageCmd::Upgrade { request, room_id }] if room_id == ROOM => *request,
+            other => panic!("{other:?}"),
+        };
+        assert!(info(&app).busy.is_some());
+        // The tombstone the upgrade made may come first: the question stays.
+        let mut closed = upgradable();
+        closed.tombstoned = true;
+        answer(
+            &mut app,
+            ManageEvent::Info {
+                room_id: ROOM.into(),
+                result: Ok(Box::new(closed)),
+            },
+        );
+        assert!(info(&app).setting_view.is_some());
+        answer(
+            &mut app,
+            ManageEvent::Opened {
+                request,
+                result: Ok(NEW.into()),
+            },
+        );
+        assert!(app.modal.is_none());
+        // The new room opens once it is listed, and the old room leaves the list.
+        let old = RoomSummary {
+            lineage: Lineage {
+                tombstoned: true,
+                successor: Some(NEW.into()),
+                ..Lineage::default()
+            },
+            ..summary(ROOM, "Rats", RoomCategory::Room)
+        };
+        let new = RoomSummary {
+            lineage: Lineage {
+                predecessor: Some(ROOM.into()),
+                ..Lineage::default()
+            },
+            ..summary(NEW, "Rats", RoomCategory::Room)
+        };
+        app.on_matrix(MatrixEvent::Rooms(vec![
+            old,
+            summary(CHAT, "bob", RoomCategory::Person),
+            new,
+        ]));
+        assert_eq!(app.room().map(|room| room.id.as_str()), Some(NEW));
+        assert!(!app.rooms.iter().any(|room| room.id == ROOM));
+    }
+
+    #[test]
+    fn a_bridged_room_is_not_upgraded_from_its_info() {
+        use crate::matrix::RoomSettingsPower;
+
+        let (mut app, mut terminal, mut commands) = connected();
+        app.open_room(0);
+        with_info(&mut app, &mut commands);
+        answer(
+            &mut app,
+            ManageEvent::Info {
+                room_id: ROOM.into(),
+                result: Ok(Box::new(RoomDetails {
+                    version: Some("10".into()),
+                    settings_power: RoomSettingsPower {
+                        can_upgrade: true,
+                        ..RoomSettingsPower::default()
+                    },
+                    ..details()
+                })),
+            },
+        );
+        // Found to be bridged while the info is open.
+        app.on_matrix(MatrixEvent::RoomBridges {
+            room_id: ROOM.into(),
+            networks: vec!["Signal".into()],
+        });
+        assert!(info(&app).bridged);
+        if let Some(Modal::RoomInfo(i)) = &mut app.modal {
+            i.settings_open = true;
+            i.select(InfoRow::Setting(RoomSetting::Upgrade));
+        }
+        let text = screen(&mut app, &mut terminal);
+        find(&text, "version 10 (bridged)");
+        find(&text, "A bridged room can't be upgraded here.");
+        app.on_event(key(KeyCode::Enter));
+        assert!(info(&app).setting_view.is_none());
+        assert_eq!(
+            info(&app).error.as_deref(),
+            Some(crate::manage::BRIDGED_NO_UPGRADE)
+        );
+        assert!(sent(&mut commands).is_empty());
+        // Opened again later, the room's bridges are known at once.
+        app.close_manage();
+        app.on_event(key(KeyCode::F(4)));
+        assert!(info(&app).bridged);
+    }
+
     #[test]
     fn room_settings_toggle_all_views_and_guards() {
         use crate::matrix::{RoomPermissions, RoomSettingsPower};
@@ -6859,6 +7085,7 @@ mod tests {
             can_avatar: true,
             can_aliases: true,
             can_permissions: true,
+            can_upgrade: true,
         };
         let base_details = || RoomDetails {
             name: "Rats".into(),

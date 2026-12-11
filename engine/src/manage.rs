@@ -107,6 +107,26 @@ fn checked_room(id: &str) -> Option<String> {
     RoomId::parse(id).ok().map(|id| id.to_string())
 }
 
+/// A room id (never an alias) as the server wants it, or nothing: for ids that come
+/// from someone else's state events (a tombstone, a room's creation).
+pub(crate) fn checked_room_id(id: &str) -> Option<String> {
+    checked_room(id).filter(|id| id.starts_with('!'))
+}
+
+/// The server a user id names, if it is a valid one.
+pub(crate) fn server_of_user(user_id: &str) -> Option<String> {
+    let user = checked_user(user_id)?;
+    let (_, server) = user.split_once(':')?;
+    ServerName::parse(server).ok().map(|name| name.to_string())
+}
+
+/// The server part of a room id, for the rooms whose ids still have one.
+pub(crate) fn server_of_room(room_id: &str) -> Option<String> {
+    let room = checked_room_id(room_id)?;
+    let (_, server) = room.split_once(':')?;
+    ServerName::parse(server).ok().map(|name| name.to_string())
+}
+
 fn checked_event(id: &str) -> Option<String> {
     if !clean_id(id) || !id.starts_with('$') {
         return None;
@@ -897,10 +917,12 @@ pub enum RoomSetting {
     Addresses,
     Direct,
     Permissions,
+    /// Replace the room with a new one of the server's current room version.
+    Upgrade,
 }
 
 impl RoomSetting {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::JoinRule,
         Self::History,
         Self::Encryption,
@@ -908,8 +930,17 @@ impl RoomSetting {
         Self::Addresses,
         Self::Direct,
         Self::Permissions,
+        Self::Upgrade,
     ];
 }
+
+/// Why a room that is bridged cannot be upgraded from here: a bridge may follow the new
+/// room or may not, and there is no way to find out short of trying on a real chat.
+pub const BRIDGED_NO_UPGRADE: &str = "A bridged room can't be upgraded here.";
+/// Why a room cannot be upgraded by someone whose power level does not allow it.
+pub const NO_UPGRADE_RIGHTS: &str = "You do not have permission to upgrade this room.";
+/// Why a room that was upgraded (or closed) already cannot be upgraded again.
+pub const UPGRADED_ALREADY: &str = "This room has been replaced already.";
 
 /// A selectable row of the room info view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1178,6 +1209,11 @@ pub enum SettingSubview {
         selected: usize,
         error: Option<String>,
     },
+    /// What an upgrade does, and the two buttons: `focus` 1 upgrades, 2 cancels.
+    UpgradeConfirm {
+        focus: usize,
+        error: Option<String>,
+    },
 }
 
 impl std::fmt::Debug for SettingSubview {
@@ -1189,6 +1225,7 @@ impl std::fmt::Debug for SettingSubview {
             Self::Picture { .. } => "SettingSubview::Picture",
             Self::Addresses { .. } => "SettingSubview::Addresses",
             Self::Permissions { .. } => "SettingSubview::Permissions",
+            Self::UpgradeConfirm { .. } => "SettingSubview::UpgradeConfirm",
         })
     }
 }
@@ -1352,6 +1389,8 @@ pub enum Pending {
     Leave,
     /// A change of a space, by the number of the request.
     Space(u64),
+    /// An upgrade of the room, by the number of the request: the new room is opened.
+    Upgrade(u64),
 }
 
 /// A space as the room info of a room in it needs it: the one the room list is
@@ -1564,6 +1603,9 @@ pub struct InfoPopup {
     pub in_space: Option<SpaceRef>,
     /// There is a space this room could be put into.
     pub can_add_to_space: bool,
+    /// The room is bridged to another network, as the room list knows: it is not
+    /// upgraded from here.
+    pub bridged: bool,
     pub details: Option<RoomDetails>,
     pub error: Option<String>,
     pub notice: Option<String>,
@@ -1621,6 +1663,7 @@ impl InfoPopup {
             space: false,
             in_space: None,
             can_add_to_space: false,
+            bridged: false,
             details: None,
             error: None,
             notice: None,
@@ -1715,14 +1758,34 @@ impl InfoPopup {
                 .map_or(self.kind == RoomKind::Person, |details| details.direct)
     }
 
-    /// The settings that apply: a space has no messages to encrypt and is no chat.
+    /// The settings that apply: a space has no messages to encrypt and is no chat, and
+    /// the rooms in it would stay with the old one if it were upgraded.
     pub fn settings(&self) -> Vec<RoomSetting> {
         RoomSetting::ALL
             .into_iter()
             .filter(|setting| {
-                !self.space || !matches!(setting, RoomSetting::Encryption | RoomSetting::Direct)
+                !self.space
+                    || !matches!(
+                        setting,
+                        RoomSetting::Encryption | RoomSetting::Direct | RoomSetting::Upgrade
+                    )
             })
             .collect()
+    }
+
+    /// Why the room cannot be upgraded from here, if it cannot; `None` while its details
+    /// are not in too (nothing can be done then anyway).
+    pub fn upgrade_refused(&self) -> Option<&'static str> {
+        let details = self.details.as_ref()?;
+        if details.tombstoned {
+            Some(UPGRADED_ALREADY)
+        } else if !details.settings_power.can_upgrade {
+            Some(NO_UPGRADE_RIGHTS)
+        } else if self.bridged {
+            Some(BRIDGED_NO_UPGRADE)
+        } else {
+            None
+        }
     }
 
     /// The rooms of the space, if this is one and they are known.
@@ -2069,6 +2132,8 @@ impl InfoPopup {
             self.editing = None;
             self.error = Some("You are no longer allowed to change this.".to_owned());
         }
+        // The upgrade under way closes the room itself: its answer is waited for.
+        let upgrading = matches!(self.pending, Some(Pending::Upgrade(_)));
         match &mut self.setting_view {
             Some(SettingSubview::JoinRule { .. }) if !details.settings_power.can_join_rule => {
                 self.setting_view = None;
@@ -2086,6 +2151,15 @@ impl InfoPopup {
             Some(SettingSubview::EncryptConfirm { .. }) if !details.settings_power.can_encrypt => {
                 self.setting_view = None;
                 self.error = Some("You are no longer allowed to turn on encryption.".to_owned());
+            }
+            Some(SettingSubview::UpgradeConfirm { .. }) if upgrading => {}
+            Some(SettingSubview::UpgradeConfirm { .. }) if details.tombstoned => {
+                self.setting_view = None;
+                self.notice = Some(UPGRADED_ALREADY.to_owned());
+            }
+            Some(SettingSubview::UpgradeConfirm { .. }) if !details.settings_power.can_upgrade => {
+                self.setting_view = None;
+                self.error = Some("You are no longer allowed to upgrade this room.".to_owned());
             }
             Some(SettingSubview::Picture { .. }) if !details.settings_power.can_avatar => {
                 self.setting_view = None;
@@ -2209,6 +2283,7 @@ impl InfoPopup {
             RoomSetting::Addresses => details.settings_power.can_aliases,
             RoomSetting::Direct => true,
             RoomSetting::Permissions => details.settings_power.can_permissions,
+            RoomSetting::Upgrade => !self.space && self.upgrade_refused().is_none(),
         }
     }
 }
@@ -3195,6 +3270,96 @@ mod tests {
     }
 
     #[test]
+    fn upgrading_is_greyed_without_the_power_in_a_bridged_room_and_once_replaced() {
+        use crate::matrix::RoomSettingsPower;
+
+        let mut popup = InfoPopup::new("!r:example.org", "Rats", RoomKind::Room);
+        // Nothing known yet: nothing to do.
+        assert_eq!(popup.upgrade_refused(), None);
+        assert!(!popup.setting_editable(RoomSetting::Upgrade));
+        let mut d = details(&[("admin", false)]);
+        d.settings_power = RoomSettingsPower {
+            can_upgrade: true,
+            ..RoomSettingsPower::default()
+        };
+        popup.set_details(d.clone());
+        assert_eq!(popup.upgrade_refused(), None);
+        assert!(popup.setting_editable(RoomSetting::Upgrade));
+        assert!(popup.settings().contains(&RoomSetting::Upgrade));
+        // Bridged: the words the plan gives.
+        popup.bridged = true;
+        assert_eq!(popup.upgrade_refused(), Some(BRIDGED_NO_UPGRADE));
+        assert_eq!(BRIDGED_NO_UPGRADE, "A bridged room can't be upgraded here.");
+        assert!(!popup.setting_editable(RoomSetting::Upgrade));
+        popup.bridged = false;
+        // Without the power to close the room.
+        let mut weak = d.clone();
+        weak.settings_power.can_upgrade = false;
+        popup.set_details(weak);
+        assert_eq!(popup.upgrade_refused(), Some(NO_UPGRADE_RIGHTS));
+        assert!(!popup.setting_editable(RoomSetting::Upgrade));
+        // Without the power, bridged or not, the power is the reason.
+        popup.bridged = true;
+        assert_eq!(popup.upgrade_refused(), Some(NO_UPGRADE_RIGHTS));
+        popup.bridged = false;
+        // Replaced already.
+        let mut done = d.clone();
+        done.tombstoned = true;
+        popup.set_details(done);
+        assert_eq!(popup.upgrade_refused(), Some(UPGRADED_ALREADY));
+        assert!(!popup.setting_editable(RoomSetting::Upgrade));
+        // A space is not upgraded from here: its rooms would stay with the old one.
+        let mut space = InfoPopup::for_space("!s:example.org", "Space");
+        space.set_details(d);
+        assert!(!space.settings().contains(&RoomSetting::Upgrade));
+        assert!(!space.setting_editable(RoomSetting::Upgrade));
+    }
+
+    #[test]
+    fn the_upgrade_confirmation_goes_with_the_power_but_waits_for_its_own_answer() {
+        use crate::matrix::RoomSettingsPower;
+
+        let mut popup = InfoPopup::new("!r:example.org", "Rats", RoomKind::Room);
+        let mut d = details(&[("admin", false)]);
+        d.settings_power = RoomSettingsPower {
+            can_upgrade: true,
+            ..RoomSettingsPower::default()
+        };
+        popup.set_details(d.clone());
+        popup.setting_view = Some(SettingSubview::UpgradeConfirm {
+            focus: 2,
+            error: None,
+        });
+        let mut weak = d.clone();
+        weak.settings_power.can_upgrade = false;
+        popup.set_details(weak);
+        assert!(popup.setting_view.is_none());
+        assert!(
+            popup
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("upgrade"))
+        );
+        // Under way: the tombstone the upgrade itself makes does not withdraw it.
+        popup.error = None;
+        popup.set_details(d.clone());
+        popup.setting_view = Some(SettingSubview::UpgradeConfirm {
+            focus: 1,
+            error: None,
+        });
+        popup.wait_for(Pending::Upgrade(7), "Upgrading the room…");
+        let mut done = d.clone();
+        done.tombstoned = true;
+        popup.set_details(done.clone());
+        assert!(popup.setting_view.is_some());
+        // Not under way (upgraded elsewhere): withdrawn, and said why.
+        assert!(popup.answered(Pending::Upgrade(7)));
+        popup.set_details(done);
+        assert!(popup.setting_view.is_none());
+        assert_eq!(popup.notice.as_deref(), Some(UPGRADED_ALREADY));
+    }
+
+    #[test]
     fn room_settings_rows_debug_redaction_and_permission_withdrawal() {
         use crate::matrix::{RoomJoinRule, RoomSettingsPower};
 
@@ -3209,6 +3374,7 @@ mod tests {
             can_avatar: true,
             can_aliases: true,
             can_permissions: true,
+            can_upgrade: true,
         };
         d.local_aliases = vec!["#secret-alias:example.org".into()];
         popup.set_details(d.clone());
@@ -3284,6 +3450,10 @@ mod tests {
             SettingSubview::Permissions {
                 draft: RoomPermissions::default(),
                 selected: 0,
+                error: Some("SECRET_ERR".into()),
+            },
+            SettingSubview::UpgradeConfirm {
+                focus: 1,
                 error: Some("SECRET_ERR".into()),
             },
         ];

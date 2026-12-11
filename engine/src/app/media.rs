@@ -1228,6 +1228,7 @@ mod tests {
                 direct: false,
                 muted: false,
                 call_participants: 0,
+                lineage: Default::default(),
             })
             .collect();
         app.on_matrix(MatrixEvent::Rooms(rooms));

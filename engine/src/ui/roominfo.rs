@@ -2130,6 +2130,16 @@ fn status_text(info: &InfoPopup, current: Option<InfoRow>, joined: Option<bool>)
                         "Enter to view who can send, invite, kick, ban, redact, and edit."
                     }
                 }
+                RoomSetting::Upgrade => match info.upgrade_refused() {
+                    None if editable => {
+                        "Enter to move this room to a new room of the server's current version."
+                    }
+                    None => "",
+                    Some(crate::manage::NO_UPGRADE_RIGHTS) => {
+                        "Read-only: you do not have permission to upgrade this room."
+                    }
+                    Some(why) => why,
+                },
             }
         }
         Some(row @ InfoRow::KnockRequest(_)) => match info.knock_request(row) {
@@ -2430,6 +2440,7 @@ fn info_row(
                 RoomSetting::Addresses => "  Addresses",
                 RoomSetting::Direct => "  Direct chat",
                 RoomSetting::Permissions => "  Permissions",
+                RoomSetting::Upgrade => "  Upgrade room…",
             },
             label_style,
         ),
@@ -2560,6 +2571,21 @@ fn info_row(
                             ("edit…".to_owned(), Role::Text)
                         } else {
                             ("view (read-only)".to_owned(), Role::Muted)
+                        }
+                    }
+                    RoomSetting::Upgrade => {
+                        let version = details.version.as_deref().map_or_else(
+                            || "version unknown".to_owned(),
+                            |v| format!("version {v}"),
+                        );
+                        if details.tombstoned {
+                            (format!("{version} · replaced"), Role::Muted)
+                        } else if editable {
+                            (format!("{version} · upgrade…"), Role::Text)
+                        } else if info.bridged && details.settings_power.can_upgrade {
+                            (format!("{version} (bridged)"), Role::Muted)
+                        } else {
+                            (format!("{version} (read-only)"), Role::Muted)
                         }
                     }
                 };
@@ -3142,6 +3168,9 @@ fn draw_setting_subview(frame: &mut Frame, app: &mut App, area: Rect, info: &mut
                 true,
             );
         }
+        SettingSubview::UpgradeConfirm { focus, error } => {
+            draw_upgrade_subview(frame, app, &theme, area, info, *focus, error.as_deref());
+        }
         SettingSubview::EncryptConfirm {
             confirm,
             focus,
@@ -3393,6 +3422,97 @@ fn draw_encrypt_subview(
     if let Some(at) = cursor {
         frame.set_cursor_position(at);
     }
+}
+
+/// What upgrading the room does, said before it is done: a new room, the old one
+/// closed, the members following by themselves.
+fn draw_upgrade_subview(
+    frame: &mut Frame,
+    app: &mut App,
+    theme: &Theme,
+    area: Rect,
+    info: &InfoPopup,
+    focus: usize,
+    error: Option<&str>,
+) {
+    let Some(rect) = centered(area, 66, 15) else {
+        return;
+    };
+    let inner = popup(
+        frame,
+        app,
+        area,
+        rect,
+        "Upgrade room",
+        "Tab switch · Enter confirm · Esc cancel",
+    );
+    if inner.width < 12 || inner.height < 6 {
+        return;
+    }
+    let room = inner.width as usize;
+    let busy = info.busy.is_some();
+    let version = info
+        .details
+        .as_ref()
+        .and_then(|details| details.version.as_deref())
+        .map_or_else(String::new, |version| {
+            format!(" (this one is version {version})")
+        });
+    let paragraphs = [
+        (
+            "This makes a new room and closes this one for good.".to_owned(),
+            theme.style(Role::Error).add_modifier(Modifier::BOLD),
+        ),
+        (
+            format!(
+                "The new room gets the server's current room version{version} and this \
+                 room's name, topic, settings and permissions. The messages stay here."
+            ),
+            theme.style(Role::Text),
+        ),
+        (
+            "Members have to follow by themselves: this room shows them the way. Bots and \
+             integrations have to be added to the new room again."
+                .to_owned(),
+            theme.style(Role::Text),
+        ),
+    ];
+    // The buttons and the status line keep their rows; the text gets what is left.
+    let buttons_at = inner.height - 3;
+    let mut at = 0;
+    for (n, (text, style)) in paragraphs.iter().enumerate() {
+        if n > 0 && at < buttons_at {
+            at += 1;
+        }
+        for line in wrap(text, room) {
+            if at >= buttons_at.saturating_sub(1) {
+                break;
+            }
+            frame.render_widget(
+                Line::from(Span::styled(fit(&line, room), *style)),
+                row(inner, at),
+            );
+            at += 1;
+        }
+    }
+    draw_slot_buttons(
+        frame,
+        app,
+        theme,
+        row(inner, buttons_at),
+        focus,
+        busy,
+        &[(1, "[Upgrade room]"), (2, "[Cancel]")],
+    );
+    draw_subview_status(
+        frame,
+        theme,
+        row(inner, inner.height - 1),
+        info.busy,
+        error.or(info.error.as_deref()),
+        None,
+        "The new room opens when it is ready.",
+    );
 }
 
 #[expect(clippy::too_many_arguments)]

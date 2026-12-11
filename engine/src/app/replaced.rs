@@ -1,0 +1,723 @@
+//! Replaced rooms on the app's side (see `crate::replaced`): an old room leaves the room
+//! list once the room it continues in is joined, the banner's "Go to new room" joins
+//! that room (only then, never on its own) and opens it, and the new room leads back.
+//!
+//! An old room is left out of `rooms` rather than marked, so that nothing that goes
+//! through the rooms (unread counts, the next unread room, the rooms bar, the palette)
+//! has to know of it. The last whole list is kept while a room is left out of it: the
+//! old room is listed again from it when it is asked for (by the way back, or a link).
+
+use std::collections::HashSet;
+use std::fmt;
+
+use super::App;
+use crate::manage::Pending;
+use crate::matrix::{ManageCmd, RoomCategory, RoomSummary};
+use crate::modal::Modal;
+
+/// The most rooms followed along a chain of replaced rooms (as `crate::replaced` does).
+const CHAIN_MAX: usize = 64;
+
+/// What the app keeps of replaced rooms.
+#[derive(Default)]
+pub(super) struct Replaced {
+    /// The last room list as the worker sent it, while it had a room to leave out.
+    last: Vec<RoomSummary>,
+    /// The rooms left out of the list.
+    hidden: HashSet<String>,
+    /// Rooms that would have been left out, kept because they were open (or asked for).
+    kept: HashSet<String>,
+    /// An old room asked for: listed again from `last`, for the one list that does it.
+    shown: Option<String>,
+    /// A "Go to new room" waiting for its join: the number of its request.
+    following: Option<u64>,
+    /// An upgrade waiting for its new room: the number of its request.
+    upgrading: Option<u64>,
+}
+
+/// Hand-written: which rooms stay out of logs.
+impl fmt::Debug for Replaced {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Replaced")
+            .field("last", &self.last.len())
+            .field("hidden", &self.hidden.len())
+            .field("kept", &self.kept.len())
+            .field("shown", &self.shown.is_some())
+            .field("following", &self.following)
+            .field("upgrading", &self.upgrading)
+            .finish()
+    }
+}
+
+/// We are in the room: an invitation or a request to join is not enough to leave the
+/// old room behind.
+fn joined(category: RoomCategory) -> bool {
+    !matches!(category, RoomCategory::Invite | RoomCategory::Knock)
+}
+
+impl App {
+    /// The room list without the rooms that continue in a room we are in. The open room
+    /// stays while it is open, and so does an old room just asked for.
+    pub(super) fn leave_out_replaced(&mut self, summaries: Vec<RoomSummary>) -> Vec<RoomSummary> {
+        // A room left out that is not even in the worker's list any more is gone (left,
+        // forgotten): its drafts go with it, as those of any room that goes.
+        let gone: Vec<String> = self
+            .replaced
+            .hidden
+            .iter()
+            .filter(|id| !summaries.iter().any(|summary| summary.id == **id))
+            .cloned()
+            .collect();
+        for room_id in gone {
+            self.replaced.hidden.remove(&room_id);
+            self.forget_room_drafts(&room_id);
+            self.unread.forget(&room_id);
+        }
+        let superseded = crate::replaced::superseded(summaries.iter().map(|summary| {
+            (
+                summary.id.as_str(),
+                &summary.lineage,
+                joined(summary.category),
+            )
+        }));
+        self.replaced.kept.clear();
+        if superseded.is_empty() {
+            self.replaced.last = Vec::new();
+            self.replaced.hidden.clear();
+            return summaries;
+        }
+        let open = self.room().map(|room| room.id.clone());
+        self.replaced.last = summaries.clone();
+        let mut hidden = HashSet::new();
+        let mut listed = Vec::with_capacity(summaries.len());
+        for summary in summaries {
+            if !superseded.contains(&summary.id) {
+                listed.push(summary);
+            } else if open.as_ref() == Some(&summary.id)
+                || self.replaced.shown.as_ref() == Some(&summary.id)
+            {
+                self.replaced.kept.insert(summary.id.clone());
+                listed.push(summary);
+            } else {
+                hidden.insert(summary.id);
+            }
+        }
+        self.replaced.hidden = hidden;
+        listed
+    }
+
+    /// Whether `room_id` is left out of the list as replaced: not gone, its drafts stay.
+    pub(super) fn is_left_out(&self, room_id: &str) -> bool {
+        self.replaced.hidden.contains(room_id)
+    }
+
+    /// A replaced room kept in the list while it was open leaves it once another room
+    /// is open.
+    pub(super) fn hide_left_replaced(&mut self) {
+        let open = self.room().map(|room| room.id.as_str());
+        if self
+            .replaced
+            .kept
+            .iter()
+            .any(|id| Some(id.as_str()) != open)
+        {
+            let last = self.replaced.last.clone();
+            self.apply_rooms(last);
+        }
+    }
+
+    /// The old room `target` (an id or an address), listed again if it was left out as
+    /// replaced; where it is now in `rooms`.
+    pub(super) fn reveal_replaced(&mut self, target: &str) -> Option<usize> {
+        let id = self
+            .replaced
+            .last
+            .iter()
+            .find(|summary| {
+                self.replaced.hidden.contains(&summary.id)
+                    && (summary.id == target || summary.alias.as_deref() == Some(target))
+            })?
+            .id
+            .clone();
+        self.replaced.shown = Some(id.clone());
+        let last = self.replaced.last.clone();
+        self.apply_rooms(last);
+        self.replaced.shown = None;
+        self.rooms.iter().position(|room| room.id == id)
+    }
+
+    /// `room_id`, or the room its chain of replaced rooms that we are in ends with: the
+    /// one the list shows.
+    fn newest_of(&self, room_id: &str) -> String {
+        let mut at = room_id.to_owned();
+        for _ in 0..CHAIN_MAX {
+            if !self.replaced.hidden.contains(&at) {
+                break;
+            }
+            let next = self
+                .replaced
+                .last
+                .iter()
+                .find(|summary| summary.id == at)
+                .and_then(|summary| summary.lineage.successor.clone());
+            match next {
+                Some(next) => at = next,
+                None => break,
+            }
+        }
+        at
+    }
+
+    /// "Go to new room": the room the open room continues in, joined first if it is
+    /// not one of ours yet.
+    pub(super) fn go_to_new_room(&mut self) {
+        let Some(room) = self.room() else {
+            self.show_toast("No room is open");
+            return;
+        };
+        let Some(successor) = room.lineage.successor.clone() else {
+            self.show_toast("This room does not continue in another one");
+            return;
+        };
+        let old = room.id.clone();
+        let target = self.newest_of(&successor);
+        if let Some(index) = self.rooms.iter().position(|room| room.id == target) {
+            self.show_room(index);
+            self.hide_left_replaced();
+            return;
+        }
+        if self.replaced.following.is_some() {
+            self.show_toast("Already joining the new room…");
+            return;
+        }
+        let request = self.next_request();
+        if !self.manage(ManageCmd::FollowTombstone {
+            request,
+            room_id: old,
+        }) {
+            self.show_toast(super::rooms::NO_ACCOUNT);
+            return;
+        }
+        self.replaced.following = Some(request);
+        self.show_toast("Joining the new room…");
+    }
+
+    /// The answer to "Go to new room": the room joined is opened once listed. Whether
+    /// it was this answer.
+    pub(super) fn on_followed(&mut self, request: u64, result: &Result<String, String>) -> bool {
+        if self.replaced.following != Some(request) {
+            return false;
+        }
+        self.replaced.following = None;
+        match result {
+            Ok(room_id) => {
+                self.manage.record_pending_open(room_id.clone());
+                self.open_pending_room();
+                self.hide_left_replaced();
+            }
+            Err(error) => self.show_toast(error.clone()),
+        }
+        true
+    }
+
+    /// An upgrade was asked for (by the room info, see `submit_upgrade`): its answer
+    /// opens the new room, whether the room info is still open or not.
+    pub(super) fn note_upgrade(&mut self, request: u64) {
+        self.replaced.upgrading = Some(request);
+    }
+
+    /// The answer to an upgrade: the room info closes and the new room opens once it is
+    /// listed (the old one then leaves the list). Whether it was this answer.
+    pub(super) fn on_upgraded(&mut self, request: u64, result: &Result<String, String>) -> bool {
+        if self.replaced.upgrading != Some(request) {
+            return false;
+        }
+        self.replaced.upgrading = None;
+        let asked_here = match &mut self.modal {
+            Some(Modal::RoomInfo(info)) => info.answered(Pending::Upgrade(request)),
+            _ => false,
+        };
+        match result {
+            Ok(room_id) => {
+                if asked_here {
+                    self.close_manage();
+                }
+                self.manage.record_pending_open(room_id.clone());
+                self.open_pending_room();
+                self.show_toast("Room upgraded: opening the new room…");
+            }
+            Err(error) if asked_here => self.setting_view_error(error.clone()),
+            Err(error) => self.show_toast(error.clone()),
+        }
+        true
+    }
+
+    /// "Go to old room": the room the open room continues; one we are not in (any
+    /// more) is shown as a preview, to join from there or not.
+    pub(super) fn go_to_old_room(&mut self) {
+        let Some(room) = self.room() else {
+            self.show_toast("No room is open");
+            return;
+        };
+        let Some(old) = room.lineage.predecessor.clone() else {
+            self.show_toast("This room does not continue an older one");
+            return;
+        };
+        let via = room.lineage.predecessor_via.clone();
+        let listed = self.rooms.iter().position(|room| room.id == old);
+        if let Some(index) = listed.or_else(|| self.reveal_replaced(&old)) {
+            self.show_room(index);
+            return;
+        }
+        self.open_room_preview(&old, via);
+    }
+
+    /// The banner over the open room if it was replaced: what it says, and whether it
+    /// offers to go to the new room.
+    pub(crate) fn replaced_banner(&self) -> Option<(String, bool)> {
+        let room = self.room()?;
+        if !room.lineage.tombstoned {
+            return None;
+        }
+        let name = room.lineage.successor.as_deref().and_then(|successor| {
+            let newest = self.newest_of(successor);
+            self.rooms
+                .iter()
+                .find(|room| room.id == newest)
+                .map(|room| room.name.as_str())
+        });
+        crate::replaced::banner(&room.lineage, name)
+    }
+
+    /// The commands sent so far, for tests.
+    #[cfg(test)]
+    pub(super) fn following_for_test(&self) -> Option<u64> {
+        self.replaced.following
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    use super::*;
+    use crate::action::Action;
+    use crate::input::{InputEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    use crate::matrix::{ManageEvent, MatrixCmd, MatrixEvent, MatrixHandle};
+    use crate::replaced::Lineage;
+    use crate::ui::hit::HitId;
+
+    const OLD: &str = "!old:example.org";
+    const NEW: &str = "!new:example.org";
+    const OTHER: &str = "!other:example.org";
+
+    fn summary(id: &str, name: &str, category: RoomCategory) -> RoomSummary {
+        RoomSummary {
+            id: id.into(),
+            name: name.into(),
+            category,
+            notifications: 0,
+            preview: None,
+            server_notifications: 0,
+            mention: false,
+            mentions: 0,
+            unread: false,
+            marked_unread: false,
+            avatar: None,
+            alias: None,
+            direct: false,
+            muted: false,
+            encrypted: true,
+            call_participants: 0,
+            lineage: Lineage::default(),
+        }
+    }
+
+    /// The old room, replaced by the new one.
+    fn old_room() -> RoomSummary {
+        RoomSummary {
+            lineage: Lineage {
+                tombstoned: true,
+                successor: Some(NEW.into()),
+                reason: Some("This room has been replaced".into()),
+                ..Lineage::default()
+            },
+            ..summary(OLD, "Old Garden", RoomCategory::Room)
+        }
+    }
+
+    /// The new room, continuing the old one.
+    fn new_room(category: RoomCategory) -> RoomSummary {
+        RoomSummary {
+            lineage: Lineage {
+                predecessor: Some(OLD.into()),
+                predecessor_via: vec!["example.org".into()],
+                ..Lineage::default()
+            },
+            ..summary(NEW, "New Garden", category)
+        }
+    }
+
+    fn connected() -> (App, tokio::sync::mpsc::UnboundedReceiver<MatrixCmd>) {
+        let mut app = App::demo();
+        let (handle, commands) = MatrixHandle::for_test();
+        app.matrix = Some(handle);
+        (app, commands)
+    }
+
+    fn listed(app: &App) -> Vec<&str> {
+        app.rooms.iter().map(|room| room.id.as_str()).collect()
+    }
+
+    fn open(app: &mut App, id: &str) {
+        let index = app.rooms.iter().position(|room| room.id == id).unwrap();
+        app.show_room(index);
+    }
+
+    fn manage_commands(
+        commands: &mut tokio::sync::mpsc::UnboundedReceiver<MatrixCmd>,
+    ) -> Vec<ManageCmd> {
+        let mut out = Vec::new();
+        while let Ok(command) = commands.try_recv() {
+            if let MatrixCmd::Manage(command) = command {
+                out.push(command);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_old_room_leaves_the_list_once_the_new_room_is_joined() {
+        let (mut app, _commands) = connected();
+        app.on_matrix(MatrixEvent::Rooms(vec![
+            summary(OTHER, "Other", RoomCategory::Room),
+            old_room(),
+        ]));
+        assert_eq!(listed(&app), [OTHER, OLD]);
+        // An invitation to the new room is not enough.
+        app.on_matrix(MatrixEvent::Rooms(vec![
+            summary(OTHER, "Other", RoomCategory::Room),
+            old_room(),
+            new_room(RoomCategory::Invite),
+        ]));
+        assert_eq!(listed(&app), [OTHER, OLD, NEW]);
+        // Joined: the old room goes, the rest stays as it was.
+        app.on_matrix(MatrixEvent::Rooms(vec![
+            summary(OTHER, "Other", RoomCategory::Room),
+            old_room(),
+            new_room(RoomCategory::Room),
+        ]));
+        assert_eq!(listed(&app), [OTHER, NEW]);
+        assert!(app.is_left_out(OLD));
+        assert!(!format!("{app:?}").contains("example.org"));
+    }
+
+    #[test]
+    fn the_open_old_room_stays_listed_until_another_room_is_opened() {
+        let (mut app, _commands) = connected();
+        app.on_matrix(MatrixEvent::Rooms(vec![
+            old_room(),
+            summary(OTHER, "Other", RoomCategory::Room),
+        ]));
+        open(&mut app, OLD);
+        // Joined elsewhere while the old room is read here: it is not pulled away.
+        app.on_matrix(MatrixEvent::Rooms(vec![
+            old_room(),
+            summary(OTHER, "Other", RoomCategory::Room),
+            new_room(RoomCategory::Room),
+        ]));
+        assert_eq!(app.room().map(|room| room.id.as_str()), Some(OLD));
+        assert_eq!(listed(&app), [OLD, OTHER, NEW]);
+        // "Go to new room" with the new room listed: it opens, and the old one goes.
+        app.perform(Action::GoToNewRoom);
+        assert_eq!(app.room().map(|room| room.id.as_str()), Some(NEW));
+        assert_eq!(listed(&app), [OTHER, NEW]);
+    }
+
+    #[test]
+    fn go_to_new_room_joins_it_only_when_asked_and_then_opens_it() {
+        let (mut app, mut commands) = connected();
+        app.on_matrix(MatrixEvent::Rooms(vec![old_room()]));
+        open(&mut app, OLD);
+        // The list alone joins nothing.
+        assert!(manage_commands(&mut commands).is_empty());
+        app.perform(Action::GoToNewRoom);
+        let sent = manage_commands(&mut commands);
+        let request = match sent.as_slice() {
+            [ManageCmd::FollowTombstone { request, room_id }] if room_id == OLD => *request,
+            other => panic!("{other:?}"),
+        };
+        // Asked twice while the first is under way: one join.
+        app.perform(Action::GoToNewRoom);
+        assert!(manage_commands(&mut commands).is_empty());
+        // Another request's answer is not this one's.
+        app.on_matrix(MatrixEvent::Manage(ManageEvent::Opened {
+            request: request + 100,
+            result: Ok(NEW.into()),
+        }));
+        assert_eq!(app.following_for_test(), Some(request));
+        app.on_matrix(MatrixEvent::Manage(ManageEvent::Opened {
+            request,
+            result: Ok(NEW.into()),
+        }));
+        assert_eq!(app.following_for_test(), None);
+        // Opened as soon as the list has it; the old room leaves the list then.
+        app.on_matrix(MatrixEvent::Rooms(vec![
+            old_room(),
+            new_room(RoomCategory::Room),
+        ]));
+        assert_eq!(app.room().map(|room| room.id.as_str()), Some(NEW));
+        assert_eq!(listed(&app), [NEW]);
+    }
+
+    #[test]
+    fn a_failed_join_of_the_new_room_says_why() {
+        let (mut app, mut commands) = connected();
+        app.on_matrix(MatrixEvent::Rooms(vec![old_room()]));
+        open(&mut app, OLD);
+        app.perform(Action::GoToNewRoom);
+        let request = match manage_commands(&mut commands).as_slice() {
+            [ManageCmd::FollowTombstone { request, .. }] => *request,
+            other => panic!("{other:?}"),
+        };
+        app.on_matrix(MatrixEvent::Manage(ManageEvent::Opened {
+            request,
+            result: Err("Could not join: not allowed".into()),
+        }));
+        assert_eq!(
+            app.toast.as_ref().map(|(text, _)| text.as_str()),
+            Some("Could not join: not allowed")
+        );
+        assert_eq!(app.room().map(|room| room.id.as_str()), Some(OLD));
+        assert_eq!(app.following_for_test(), None);
+    }
+
+    #[test]
+    fn go_to_old_room_lists_the_left_out_room_again_and_opens_it() {
+        let (mut app, _commands) = connected();
+        app.on_matrix(MatrixEvent::Rooms(vec![
+            old_room(),
+            new_room(RoomCategory::Room),
+        ]));
+        open(&mut app, NEW);
+        assert_eq!(listed(&app), [NEW]);
+        app.perform(Action::GoToOldRoom);
+        assert_eq!(app.room().map(|room| room.id.as_str()), Some(OLD));
+        assert_eq!(listed(&app), [OLD, NEW]);
+        // It stays while it is read, through the lists that come.
+        app.on_matrix(MatrixEvent::Rooms(vec![
+            old_room(),
+            new_room(RoomCategory::Room),
+        ]));
+        assert_eq!(listed(&app), [OLD, NEW]);
+        // And back again: the old room goes.
+        app.perform(Action::GoToNewRoom);
+        assert_eq!(app.room().map(|room| room.id.as_str()), Some(NEW));
+        assert_eq!(listed(&app), [NEW]);
+    }
+
+    #[test]
+    fn go_to_old_room_previews_an_old_room_we_are_not_in() {
+        let (mut app, mut commands) = connected();
+        app.on_matrix(MatrixEvent::Rooms(vec![new_room(RoomCategory::Room)]));
+        open(&mut app, NEW);
+        app.perform(Action::GoToOldRoom);
+        match manage_commands(&mut commands).as_slice() {
+            [ManageCmd::Preview { target, via, .. }] => {
+                assert_eq!(target, OLD);
+                assert_eq!(via, &["example.org".to_owned()]);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(app.modal, Some(crate::modal::Modal::New(_))));
+    }
+
+    #[test]
+    fn a_link_to_a_left_out_room_lists_it_again() {
+        let (mut app, _commands) = connected();
+        app.on_matrix(MatrixEvent::Rooms(vec![
+            old_room(),
+            new_room(RoomCategory::Room),
+        ]));
+        open(&mut app, NEW);
+        assert!(app.try_open_matrix_link("https://matrix.to/#/!old:example.org"));
+        assert_eq!(app.room().map(|room| room.id.as_str()), Some(OLD));
+    }
+
+    #[test]
+    fn the_drafts_of_a_left_out_room_are_kept() {
+        let (mut app, mut commands) = connected();
+        app.on_matrix(MatrixEvent::Rooms(vec![
+            old_room(),
+            summary(OTHER, "Other", RoomCategory::Room),
+        ]));
+        open(&mut app, OTHER);
+        while commands.try_recv().is_ok() {}
+        app.on_matrix(MatrixEvent::Rooms(vec![
+            old_room(),
+            summary(OTHER, "Other", RoomCategory::Room),
+            new_room(RoomCategory::Room),
+        ]));
+        assert_eq!(listed(&app), [OTHER, NEW]);
+        // Not forgotten as those of a room that is gone are.
+        let mut forgotten = Vec::new();
+        while let Ok(command) = commands.try_recv() {
+            if let MatrixCmd::ForgetDrafts { room_id, .. } = command {
+                forgotten.push(room_id);
+            }
+        }
+        assert!(forgotten.is_empty(), "{forgotten:?}");
+        // A room that is gone indeed still has them forgotten.
+        app.on_matrix(MatrixEvent::Rooms(vec![
+            old_room(),
+            new_room(RoomCategory::Room),
+        ]));
+        let mut forgotten = Vec::new();
+        while let Ok(command) = commands.try_recv() {
+            if let MatrixCmd::ForgetDrafts { room_id, .. } = command {
+                forgotten.push(room_id);
+            }
+        }
+        assert_eq!(forgotten, [OTHER.to_owned()]);
+    }
+
+    #[test]
+    fn a_left_out_room_that_is_gone_from_the_worker_list_has_its_drafts_forgotten() {
+        let (mut app, mut commands) = connected();
+        app.on_matrix(MatrixEvent::Rooms(vec![
+            old_room(),
+            new_room(RoomCategory::Room),
+        ]));
+        open(&mut app, NEW);
+        while commands.try_recv().is_ok() {}
+        // The old room was left (elsewhere): not in the list at all now.
+        app.on_matrix(MatrixEvent::Rooms(vec![new_room(RoomCategory::Room)]));
+        let mut forgotten = Vec::new();
+        while let Ok(command) = commands.try_recv() {
+            if let MatrixCmd::ForgetDrafts { room_id, .. } = command {
+                forgotten.push(room_id);
+            }
+        }
+        assert_eq!(forgotten, [OLD.to_owned()]);
+        assert!(!app.is_left_out(OLD));
+    }
+
+    #[test]
+    fn the_banner_of_a_replaced_room_goes_to_the_new_room_when_clicked() {
+        let (mut app, mut commands) = connected();
+        app.on_matrix(MatrixEvent::Rooms(vec![old_room()]));
+        open(&mut app, OLD);
+        assert_eq!(
+            app.replaced_banner(),
+            Some((" This room continues in a new room".to_owned(), true))
+        );
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        let rect = app
+            .hits
+            .rect_of(HitId::Do(Action::GoToNewRoom))
+            .expect("the banner's button");
+        app.on_event(InputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rect.x,
+            row: rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(matches!(
+            manage_commands(&mut commands).as_slice(),
+            [ManageCmd::FollowTombstone { .. }]
+        ));
+        // With the new room invited to (in the list), the banner names it.
+        app.on_matrix(MatrixEvent::Rooms(vec![
+            old_room(),
+            new_room(RoomCategory::Invite),
+        ]));
+        assert_eq!(
+            app.replaced_banner(),
+            Some((" This room continues in New Garden".to_owned(), true))
+        );
+    }
+
+    fn screen(app: &mut App, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+        format!("{}", terminal.backend())
+    }
+
+    /// The demo with its open room replaced by its "design" room.
+    fn replaced_demo() -> App {
+        let mut app = App::demo();
+        let open = app.open_index().expect("a room is open");
+        assert_ne!(app.rooms[open].id, "design");
+        app.rooms[open].lineage = Lineage {
+            tombstoned: true,
+            successor: Some("design".into()),
+            reason: Some("This room has been replaced".into()),
+            ..Lineage::default()
+        };
+        app
+    }
+
+    #[test]
+    fn a_replaced_room_80x24() {
+        let mut app = replaced_demo();
+        let shown = screen(&mut app, 80, 24);
+        assert!(shown.contains("This room continues in design"), "{shown}");
+        assert!(shown.contains(" Go to new room "), "{shown}");
+        insta::assert_snapshot!(shown);
+    }
+
+    #[test]
+    fn a_replaced_room_phone() {
+        let mut app = replaced_demo();
+        let shown = screen(&mut app, 41, 24);
+        assert!(shown.contains("This room continues"), "{shown}");
+        assert!(shown.contains(" Go to new room "), "{shown}");
+        insta::assert_snapshot!(shown);
+    }
+
+    #[test]
+    fn a_room_that_was_not_replaced_has_no_banner_and_no_way_back_or_forth() {
+        let (mut app, mut commands) = connected();
+        app.on_matrix(MatrixEvent::Rooms(vec![summary(
+            OTHER,
+            "Other",
+            RoomCategory::Room,
+        )]));
+        open(&mut app, OTHER);
+        assert_eq!(app.replaced_banner(), None);
+        let context = app.palette_context();
+        assert!(!context.has_successor && !context.has_predecessor);
+        app.perform(Action::GoToNewRoom);
+        app.perform(Action::GoToOldRoom);
+        assert!(manage_commands(&mut commands).is_empty());
+        assert_eq!(app.room().map(|room| room.id.as_str()), Some(OTHER));
+    }
+
+    #[test]
+    fn the_palette_offers_the_way_to_the_new_room_and_back() {
+        let (mut app, _commands) = connected();
+        app.on_matrix(MatrixEvent::Rooms(vec![
+            old_room(),
+            new_room(RoomCategory::Invite),
+        ]));
+        open(&mut app, OLD);
+        let titles = |app: &App| -> Vec<String> {
+            crate::palette::Palette::open(app.palette_context())
+                .entries
+                .into_iter()
+                .filter(|entry| {
+                    matches!(
+                        entry.target,
+                        crate::palette::Target::Action(Action::GoToNewRoom | Action::GoToOldRoom)
+                    )
+                })
+                .map(|entry| entry.title)
+                .collect()
+        };
+        assert_eq!(titles(&app), ["Go to new room"]);
+        open(&mut app, NEW);
+        assert_eq!(titles(&app), ["Go to old room"]);
+    }
+}

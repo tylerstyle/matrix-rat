@@ -469,6 +469,7 @@ mod tests {
             direct: false,
             muted: false,
             call_participants: 0,
+            lineage: Default::default(),
         }]));
         app.on_matrix(MatrixEvent::Timeline {
             room_id: ROOM.into(),
@@ -1100,6 +1101,7 @@ mod tests {
             direct: false,
             muted: false,
             call_participants: 0,
+            lineage: Default::default(),
         };
         app.on_matrix(MatrixEvent::Rooms(vec![
             base_room(ROOM, "Rats", 0),
