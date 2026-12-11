@@ -7,10 +7,9 @@ Browser shell around `matrix-rat-engine`, compiled to `wasm32-unknown-unknown` w
   `cargo clippy --target wasm32-unknown-unknown -p matrix-rat-engine -p matrix-rat-web --lib -- -D warnings`
 - **Pure native tests** (`rlib` crate type; DOM code is gated behind `cfg(target_family = "wasm")`):
   `cargo test -p matrix-rat-web`
-- **Build tool & pin checks** (part of `scripts/check.sh`):
-  `python3 -I -B web/tools/test_tools.py` and `python3 -I -B web/tools/check_versions.py`
+- **Build tool & pin checks**: `scripts/check.sh` runs the tools' tests (`python3 -I -B web/tools/test_tools.py`); `.forgejo/workflows/release.yml` runs `python3 -I -B web/tools/check_versions.py` against the shell's pinned versions.
 - **Release bundle**: inside `web/shell.nix`:
-  `cd web && trunk build --release --cargo-profile web --locked`
+  `cd web && trunk build --release --cargo-profile web`
 - **Headless Chromium suite**: `web/check/smoke.sh` (`SMOKE_ONLY=<part>` for one part; syntax-check edits with `node --check web/check/smoke.mjs`).
 
 ## Hard Browser Rules
