@@ -925,6 +925,7 @@ impl App {
             | Modal::Keybinds(_)
             | Modal::PollVote(_)
             | Modal::Pinned(_)
+            | Modal::Identities(_)
             | Modal::Details(_)
             | Modal::Doctor(_)
             | Modal::Collect(_)

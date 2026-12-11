@@ -226,6 +226,17 @@ pub enum Action {
     LastRoom,
     /// Pre-fill `/goto ` in the composer (stashing any existing draft) to jump to a date.
     JumpToDate,
+    /// List the people in the open room whose encryption identity changed (the
+    /// banner's text and its "Details").
+    IdentityChanges,
+    /// Accept the new identity of the one person in the open room whose identity
+    /// changed (with several, it lists them).
+    AcceptIdentity,
+    /// Withdraw the verification of the one person in the open room whose verified
+    /// identity changed (with several, it lists them).
+    WithdrawVerification,
+    /// A control of the list of people whose identity changed.
+    Identity(crate::identity::Click),
 }
 
 impl Action {
@@ -300,6 +311,9 @@ impl Action {
             | Action::JumpToDate
             | Action::ToggleUnread
             | Action::OpenPinned
+            | Action::IdentityChanges
+            | Action::AcceptIdentity
+            | Action::WithdrawVerification
             | Action::CloseChat => true,
 
             Action::Quit
@@ -349,6 +363,8 @@ impl Action {
             | Action::ArchiveRoom
             | Action::CatchUp
             | Action::Devices(_)
+            // The list is open already, and what it acts on is a person, in every room.
+            | Action::Identity(_)
             // The saved messages are those of all rooms.
             | Action::OpenSaved
             // About the app and the terminal, not about a room.

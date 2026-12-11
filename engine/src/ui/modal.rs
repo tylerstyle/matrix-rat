@@ -57,6 +57,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         Modal::Details(details) => super::details::draw(frame, app, area, details),
         Modal::Threads(list) => super::threads::draw(frame, app, area, list),
         Modal::Keywords(popup) => super::keywords::draw(frame, app, area, popup),
+        Modal::Identities(popup) => super::identity::draw(frame, app, area, popup),
         Modal::Doctor(popup) => super::doctor::draw(frame, app, area, popup),
         Modal::Saved(popup) => super::saved::draw(frame, app, area, popup),
         Modal::Collect(popup) => super::collect::draw(frame, app, area, popup),

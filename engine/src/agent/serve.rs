@@ -574,6 +574,7 @@ impl Hub {
             | MatrixEvent::ForwardResult { .. }
             | MatrixEvent::Devices(_)
             | MatrixEvent::Keywords(_)
+            | MatrixEvent::Identity(_)
             | MatrixEvent::Saved(_)
             | MatrixEvent::DecryptionRetried { .. }
             | MatrixEvent::OwnProfile(_)

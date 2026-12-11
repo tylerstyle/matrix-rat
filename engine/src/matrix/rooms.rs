@@ -1851,6 +1851,7 @@ impl Timelines {
             | MatrixCmd::SearchUsers { .. }
             | MatrixCmd::Devices(_)
             | MatrixCmd::Keywords(_)
+            | MatrixCmd::Identity(_)
             | MatrixCmd::Collect(_)
             | MatrixCmd::MeasureStores { .. }
             | MatrixCmd::DeclineCall { .. }

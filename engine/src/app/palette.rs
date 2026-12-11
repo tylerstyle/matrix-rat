@@ -162,6 +162,10 @@ impl App {
             update_offer: self.update_banner == crate::app::UpdateBanner::Offer,
             can_open_call: self.can_open_call(),
             ringing_call: self.ringing_call.is_some(),
+            identity: self
+                .room()
+                .and_then(|room| self.identities.banner(&room.id))
+                .map(crate::identity::Offer::from),
             has_last_room: self.last_room_index().is_some(),
             keymap: self.keymap.clone(),
         }

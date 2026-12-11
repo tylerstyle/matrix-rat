@@ -14,6 +14,7 @@ mod external_editor;
 mod files;
 mod gallery;
 pub mod global_search;
+mod identity;
 #[cfg(test)]
 mod inventory;
 mod keybinds;
@@ -67,6 +68,7 @@ use crate::action::{Action, Dir, Pane};
 use crate::composer::Composer;
 use crate::config::Config;
 use crate::format::Outgoing;
+use crate::identity::Warning;
 use crate::input::{
     InputEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
     MouseEventKind,
@@ -787,6 +789,9 @@ pub struct App {
     pub(crate) devices: crate::devices::DevicesState,
     /// The notification keywords popup's watch and requests (and the demo's list).
     pub(crate) keywords: crate::keywords::KeywordsState,
+    /// The people in the open room whose encryption identity changed, and the
+    /// answers on their way.
+    pub(crate) identities: crate::identity::Identities,
     /// The messages saved for later and their reminders.
     pub(crate) bookmarks: crate::saved::SavedState,
     /// Custom emoji and stickers from image packs.
@@ -888,6 +893,7 @@ impl std::fmt::Debug for App {
             .field("ignored_users", &self.ignored_users.len())
             .field("devices", &self.devices)
             .field("keywords", &self.keywords)
+            .field("identities", &self.identities)
             .field("bookmarks", &self.bookmarks)
             .field("emotes", &self.emotes)
             .field("audio", &self.audio)
@@ -1182,6 +1188,7 @@ impl App {
             dir_search_debounce: None,
             devices: Default::default(),
             keywords: Default::default(),
+            identities: Default::default(),
             bookmarks: Default::default(),
             emotes: Default::default(),
             audio: Default::default(),
@@ -2938,6 +2945,7 @@ impl App {
         self.devices = Default::default();
         // The worker's watch ended with the session.
         self.keywords.watch = None;
+        self.identities.reset();
         // No reminder comes due over the login form, and what is saved there belongs
         // to the account that left: the list is read again when a session is up.
         self.bookmarks.store = Default::default();
@@ -2971,6 +2979,7 @@ impl App {
                     | Modal::Details(_)
                     | Modal::Threads(_)
                     | Modal::Keywords(_)
+                    | Modal::Identities(_)
                     | Modal::Saved(_)
                     | Modal::Collect(_)
                     | Modal::Gallery(_)
@@ -3874,6 +3883,7 @@ impl App {
         self.maybe_load_newer();
         self.send_image_requests();
         self.send_preview_requests();
+        self.identity_watch();
     }
 
     /// Sends a read receipt, but only for what the user can actually be looking at:
@@ -4818,6 +4828,10 @@ impl App {
             Action::ApplyUpdate => self.apply_update(),
             Action::OpenCall => self.open_call(),
             Action::DeclineCall => self.decline_call(),
+            Action::IdentityChanges => self.open_identities(),
+            Action::AcceptIdentity => self.resolve_banner_identity(Warning::Changed),
+            Action::WithdrawVerification => self.resolve_banner_identity(Warning::VerifiedChanged),
+            Action::Identity(click) => self.identity_click(click),
             Action::ArchiveRoom => self.open_archive(),
             Action::CatchUp => self.open_catch_up(),
             Action::CreatePoll => self.open_poll_create(""),
@@ -4982,6 +4996,7 @@ impl App {
                 | Modal::PollVote(_)
                 | Modal::Stickers(_)
                 | Modal::Threads(_)
+                | Modal::Identities(_)
                 | Modal::Doctor(_)
                 | Modal::Toast(_),
             ) => {
@@ -5251,6 +5266,7 @@ impl App {
             Some(Modal::Details(_)) => self.on_details_key(code, mods),
             Some(Modal::Threads(_)) => self.on_threads_key(code, mods),
             Some(Modal::Keywords(_)) => self.on_keywords_key(code, mods),
+            Some(Modal::Identities(_)) => self.on_identities_key(code, mods),
             Some(Modal::Saved(_)) => self.on_saved_key(code, mods),
             Some(Modal::Doctor(_)) => self.on_doctor_key(code, mods),
             Some(Modal::Collect(_)) => self.on_collect_key(code, mods),
@@ -5647,6 +5663,7 @@ impl App {
             }
             MatrixEvent::Devices(event) => self.on_devices_event(event),
             MatrixEvent::Keywords(event) => self.on_keywords_event(event),
+            MatrixEvent::Identity(event) => self.on_identity_event(event),
             MatrixEvent::Saved(event) => self.on_saved_event(event),
             // Answers for `matrix-rat serve`; the app never asks for them.
             #[cfg(not(target_family = "wasm"))]
@@ -6204,6 +6221,7 @@ impl App {
                 | Modal::Keys(_)
                 | Modal::PollVote(_)
                 | Modal::Details(_)
+                | Modal::Identities(_)
                 | Modal::Doctor(_)
                 | Modal::Saved(_)
                 | Modal::Collect(_)
@@ -6652,6 +6670,7 @@ impl App {
             Some(
                 Modal::Pinned(_)
                 | Modal::Details(_)
+                | Modal::Identities(_)
                 | Modal::Doctor(_)
                 | Modal::Collect(_)
                 | Modal::Gallery(_)
@@ -7042,6 +7061,7 @@ impl App {
                             | Modal::Details(_)
                             | Modal::Threads(_)
                             | Modal::Keywords(_)
+                            | Modal::Identities(_)
                             | Modal::Saved(_)
                             | Modal::Doctor(_)
                             | Modal::Collect(_)
@@ -7075,6 +7095,7 @@ impl App {
                     Some(Modal::Details(_)) => self.scroll_details(delta),
                     Some(Modal::Threads(_)) => self.scroll_threads(delta),
                     Some(Modal::Keywords(_)) => self.scroll_keywords(delta),
+                    Some(Modal::Identities(popup)) => popup.scroll_by(delta),
                     Some(Modal::Saved(_)) => self.scroll_saved(delta),
                     Some(Modal::Doctor(_)) => self.scroll_doctor(delta),
                     Some(Modal::Collect(_)) => self.scroll_collect(delta),
@@ -7367,6 +7388,7 @@ impl App {
         self.recovery_tick();
         self.devices_watch();
         self.keywords_watch();
+        self.identity_watch();
         self.saved_tick(saved::TEXT_WAIT);
         self.tick_global_search();
         self.release_count_notices(COUNT_NOTICE_WAIT);
@@ -13393,6 +13415,26 @@ mod tests {
             }
             shown.push(format!("{app:?} {:?}", app.text_focus()));
         }
+        // Someone whose identity changed, their list, and an acceptance on its way.
+        app.modal = None;
+        let room = app.room().map(|room| room.id.clone()).unwrap_or_default();
+        let watch = app.identities.watch(room);
+        app.identities.listed(
+            watch,
+            vec![crate::identity::ChangedPerson::new(
+                "@bob:private.example".into(),
+                Some("Bob Hidden"),
+                false,
+                Warning::Changed,
+            )],
+            1,
+        );
+        app.perform(Action::IdentityChanges);
+        assert!(matches!(app.modal, Some(Modal::Identities(_))));
+        app.perform(Action::AcceptIdentity);
+        assert_eq!(app.identities.pending.len(), 1);
+        redraw(&mut app, &mut terminal);
+        shown.push(format!("{app:?} {:?}", app.text_focus()));
         app.modal = Some(Modal::Settings(SettingsMenu {
             editing: Some(LineEdit::from("/home/alice/elsewhere")),
             ..SettingsMenu::default()
