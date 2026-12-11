@@ -1521,9 +1521,8 @@ impl App {
             return;
         }
         // The page that loads again would not have the recovery key that is shown, or
-        // waits to be: it is not shown again.
-        if self.recovery_key_shown() || self.devices.pending_key.is_some() {
-            self.show_toast(recovery::SAVE_FIRST);
+        // waits to be, or is being made: it is not shown again.
+        if self.recovery_holds_leaving(crate::recovery::Leave::Reload) {
             return;
         }
         match self.banner() {
@@ -1664,6 +1663,16 @@ impl App {
     /// Ends the app at the shell's next turn (a signal, a closed window).
     pub fn quit(&mut self) {
         self.should_quit = true;
+    }
+
+    /// The user asked to quit (a key, the palette, a command, a menu). Quitting would
+    /// throw a recovery key away unseen: one on screen is saved first, and one being
+    /// made is left only when asked twice. (The shell ending the app, by a signal or a
+    /// closed window, is not held up: [`Self::quit`].)
+    pub(super) fn quit_asked(&mut self) {
+        if !self.recovery_holds_leaving(crate::recovery::Leave::Quit) {
+            self.should_quit = true;
+        }
     }
 
     /// Whether something changed since the last frame, cleared by asking: the shell
@@ -4381,12 +4390,7 @@ impl App {
             return;
         }
         match action {
-            // Quitting would throw the recovery key away unseen: saved first. (The shell
-            // ending the app, by a signal or a closed window, is not held up.)
-            Action::Quit if self.recovery_key_shown() => {
-                self.show_toast(recovery::SAVE_FIRST);
-            }
-            Action::Quit => self.should_quit = true,
+            Action::Quit => self.quit_asked(),
             Action::Suspend => {
                 // Nothing could stop it while the app is away, and no microphone
                 // stays open behind a stopped app.

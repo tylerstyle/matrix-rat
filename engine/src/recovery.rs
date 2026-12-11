@@ -411,6 +411,17 @@ pub fn key_file_name(date: &str) -> String {
 
 /// What the key file says: the key, whose it is, and what it is for. Wiped from
 /// memory when dropped.
+/// Two ways of leaving that would lose a recovery key being made: quitting the app, and
+/// loading the browser's page again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Leave {
+    Quit,
+    Reload,
+}
+
+/// How soon a second Quit (or Reload) counts as meaning it.
+pub const LEAVE_AGAIN: std::time::Duration = std::time::Duration::from_secs(5);
+
 pub fn key_file_text(key: &RecoveryKey, user_id: &str, date: &str) -> Zeroizing<String> {
     let mut text = Zeroizing::new(String::with_capacity(key.as_str().len() + 600));
     text.push_str("Matrix recovery key\n\n");

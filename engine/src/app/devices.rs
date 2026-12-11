@@ -2464,24 +2464,104 @@ mod tests {
         assert!(app.take_pending_copy().is_none());
     }
 
+    /// A tap on the browser's Reload pill (an update is offered): what the app asked.
+    fn click_reload(app: &mut App, terminal: &mut Terminal<TestBackend>) -> Vec<OsRequest> {
+        // (A toast takes the place of the offer on the status line.)
+        app.toast = None;
+        screen(app, terminal);
+        let pill = app
+            .hits
+            .rect_of(HitId::UpdateReload)
+            .expect("the Reload pill");
+        app.take_os_requests();
+        app.on_event(click(pill.x, pill.y));
+        app.take_os_requests()
+    }
+
+    #[test]
+    fn quitting_while_recovery_is_set_up_asks_once_more() {
+        use crate::recovery::LEAVE_AGAIN;
+        let (mut app, _terminal, mut commands) = without_recovery();
+        app.perform(Action::Devices(Click::SetUpRecovery));
+        app.on_event(key(KeyCode::Enter));
+        sent_recovery(&mut commands).expect("set up asked for");
+        // The first Quit waits, and says what a second one does.
+        app.perform(Action::Quit);
+        assert!(!app.should_quit);
+        assert_eq!(
+            toast(&app),
+            "Recovery is being set up. Quit again to leave anyway: its key would not be \
+             shown."
+        );
+        assert!(app.recovery_at_stake());
+        // A second one too late is a first one again.
+        let (how, at) = app.devices.leave_asked.expect("asked");
+        app.devices.leave_asked = Some((how, at.checked_sub(LEAVE_AGAIN).unwrap()));
+        app.toast = None;
+        app.perform(Action::Quit);
+        assert!(!app.should_quit);
+        assert!(toast(&app).contains("Quit again"), "{}", toast(&app));
+        // Soon after: the app ends, and the browser would not ask on closing either.
+        app.perform(Action::Quit);
+        assert!(app.should_quit);
+        assert!(!app.recovery_at_stake());
+    }
+
+    #[test]
+    fn reloading_while_a_new_key_is_made_asks_once_more() {
+        let (mut app, mut terminal, mut commands) = connected();
+        drain(&mut commands);
+        app.set_platform(crate::platform::Platform::Browser);
+        app.set_update_banner(crate::app::UpdateBanner::Offer);
+        app.perform(Action::Setting(Setting::KeyBackup));
+        app.on_event(key(KeyCode::Char('r')));
+        app.on_event(key(KeyCode::Enter));
+        sent_recovery(&mut commands).expect("a new key asked for");
+        let asked = click_reload(&mut app, &mut terminal);
+        assert!(!asked.contains(&OsRequest::ApplyUpdate), "{asked:?}");
+        assert_eq!(
+            toast(&app),
+            "A new recovery key is being made. Reload again to leave anyway: it would not be \
+             shown."
+        );
+        assert!(app.recovery_at_stake());
+        // The second: the page loads again, and the browser does not ask a third time.
+        assert_eq!(
+            click_reload(&mut app, &mut terminal),
+            vec![OsRequest::ApplyUpdate]
+        );
+        assert!(!app.recovery_at_stake());
+    }
+
+    #[test]
+    fn once_the_answer_came_quitting_and_reloading_go_ahead_at_once() {
+        let (mut app, mut terminal, mut commands) = without_recovery();
+        app.perform(Action::Devices(Click::SetUpRecovery));
+        app.on_event(key(KeyCode::Enter));
+        let (request, _) = sent_recovery(&mut commands).expect("set up asked for");
+        app.perform(Action::Quit);
+        assert!(!app.should_quit);
+        app.on_matrix(recovery(
+            request,
+            crate::matrix::RecoveryOutcome::Failed("Could not set up recovery".into()),
+        ));
+        assert!(!app.recovery_at_stake());
+        app.perform(Action::Quit);
+        assert!(app.should_quit);
+        app.set_platform(crate::platform::Platform::Browser);
+        app.set_update_banner(crate::app::UpdateBanner::Offer);
+        assert_eq!(
+            click_reload(&mut app, &mut terminal),
+            vec![OsRequest::ApplyUpdate]
+        );
+    }
+
     #[test]
     fn the_browser_reloads_only_once_the_recovery_key_is_saved() {
         let (mut app, mut terminal, _commands) = key_on_screen();
         app.set_platform(crate::platform::Platform::Browser);
         app.set_update_banner(crate::app::UpdateBanner::Offer);
-        let reload = |app: &mut App, terminal: &mut Terminal<TestBackend>| {
-            // (A toast takes the place of the offer on the status line.)
-            app.toast = None;
-            screen(app, terminal);
-            let pill = app
-                .hits
-                .rect_of(HitId::UpdateReload)
-                .expect("the Reload pill");
-            app.take_os_requests();
-            app.on_event(click(pill.x, pill.y));
-            app.take_os_requests()
-        };
-        let asked = reload(&mut app, &mut terminal);
+        let asked = click_reload(&mut app, &mut terminal);
         assert!(!asked.contains(&OsRequest::ApplyUpdate), "{asked:?}");
         assert_eq!(toast(&app), super::super::recovery::SAVE_FIRST);
         assert!(shown_key(&mut app).is_some());
@@ -2490,14 +2570,14 @@ mod tests {
         app.devices.pending_key = shown;
         app.modal = None;
         app.perform(Action::Setting(Setting::Sessions));
-        let asked = reload(&mut app, &mut terminal);
+        let asked = click_reload(&mut app, &mut terminal);
         assert!(!asked.contains(&OsRequest::ApplyUpdate), "{asked:?}");
         assert_eq!(toast(&app), super::super::recovery::SAVE_FIRST);
         // Saved: the page loads again.
         app.devices.pending_key = None;
         app.modal = None;
         assert_eq!(
-            reload(&mut app, &mut terminal),
+            click_reload(&mut app, &mut terminal),
             vec![OsRequest::ApplyUpdate]
         );
     }

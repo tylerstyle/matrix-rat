@@ -780,6 +780,14 @@ impl Shell {
         self.app.try_borrow().is_ok_and(|app| app.sends_out())
     }
 
+    /// A recovery key is shown, waits to be, or is being made: leaving the page now
+    /// would lose it, so the browser asks first (`beforeunload`), as for a send.
+    pub(crate) fn recovery_at_stake(&self) -> bool {
+        self.app
+            .try_borrow()
+            .is_ok_and(|app| app.recovery_at_stake())
+    }
+
     /// Whether nothing more is to be done: the app quit, or the module stopped.
     pub(crate) fn stopped(&self) -> bool {
         self.closed.get() || STOPPED.load(Ordering::Relaxed)

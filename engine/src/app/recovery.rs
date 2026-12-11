@@ -9,8 +9,8 @@ use crate::lineedit::{EditKeys, LineEdit};
 use crate::matrix::{DevicesCmd, MatrixCmd, RecoveryOutcome, RecoveryStatus};
 use crate::modal::Modal;
 use crate::recovery::{
-    KEY_BUTTONS, Refusal, SaveForm, SetUpForm, SetUpStep, ShownKey, key_file_name, key_file_text,
-    reset_refusal, set_up_refusal,
+    KEY_BUTTONS, LEAVE_AGAIN, Leave, Refusal, SaveForm, SetUpForm, SetUpStep, ShownKey,
+    key_file_name, key_file_text, reset_refusal, set_up_refusal,
 };
 
 /// What the user is told on trying to leave the recovery key before saying it is saved.
@@ -54,6 +54,52 @@ impl App {
     /// take its place.
     pub(super) fn recovery_key_shown(&self) -> bool {
         matches!(&self.modal, Some(Modal::Keys(popup)) if popup.shows_key())
+    }
+
+    /// Whether leaving now (quitting, or loading the browser's page again) waits, and
+    /// why, in a toast. A recovery key on screen, or waiting to be, holds it until it is
+    /// saved. One being made holds it once: a second try within [`LEAVE_AGAIN`] goes
+    /// ahead, so that a request that hangs never keeps the user in.
+    pub(super) fn recovery_holds_leaving(&mut self, how: Leave) -> bool {
+        if self.recovery_key_shown() || self.devices.pending_key.is_some() {
+            self.show_toast(SAVE_FIRST);
+            return true;
+        }
+        if self.devices.recovery_request.is_none() || self.devices.leaving_anyway {
+            return false;
+        }
+        let now = crate::time::Instant::now();
+        let again = self.devices.leave_asked.is_some_and(|(asked, at)| {
+            asked == how && now.saturating_duration_since(at) < LEAVE_AGAIN
+        });
+        if again {
+            self.devices.leave_asked = None;
+            self.devices.leaving_anyway = true;
+            return false;
+        }
+        self.devices.leave_asked = Some((how, now));
+        let (what, it) = if self.devices.recovery_reset {
+            ("A new recovery key is being made", "it")
+        } else {
+            ("Recovery is being set up", "its key")
+        };
+        let again = match how {
+            Leave::Quit => "Quit",
+            Leave::Reload => "Reload",
+        };
+        self.show_toast(format!(
+            "{what}. {again} again to leave anyway: {it} would not be shown."
+        ));
+        true
+    }
+
+    /// Whether leaving the page now would lose a recovery key: one is shown, waits to
+    /// be, or is being made and the user has not chosen to leave anyway. For the
+    /// browser's question when the page is closed.
+    pub fn recovery_at_stake(&self) -> bool {
+        self.recovery_key_shown()
+            || self.devices.pending_key.is_some()
+            || (self.devices.recovery_request.is_some() && !self.devices.leaving_anyway)
     }
 
     /// The recovery key that is shown, or waits to be, taken off the screen.
@@ -442,6 +488,9 @@ impl App {
             return;
         }
         self.devices.recovery_request = None;
+        // Nothing is under way any more that leaving would lose.
+        self.devices.leave_asked = None;
+        self.devices.leaving_anyway = false;
         let reset = self.devices.recovery_reset;
         // (The words for a step that is no longer on screen say where to go on.)
         let (step, gone) = match outcome {
