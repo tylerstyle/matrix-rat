@@ -10,11 +10,10 @@ what comes next. It is kept current. Two things that used to live here have thei
 - the log of every review: [`docs/REVIEW-LOG.md`](REVIEW-LOG.md), with the reviews in
   [`docs/reviews/`](reviews/).
 
-Last brought up to date: 2026-12-09, with 1.5.0 prepared (videos in the browser, voice messages
-recorded in the browser, iPhone videos for bridged rooms, Media and files); releases up to 1.4.3. The plans of 0.8 and
+Last brought up to date: 2026-12-11, with 1.6 planned (§6.1); releases up to 1.5.0. The plans of 0.8 and
 0.9 moved to [`docs/history/`](history/) on 2026-11-20, the road to 1.0 on
 2026-11-21, the plan of 1.1.0 on 2026-11-28, the plan of 1.2.0 on 2026-11-30, the plan of
-1.3.0 on 2026-12-02, the plan of 1.4.0 on 2026-12-04.
+1.3.0 on 2026-12-02, the plan of 1.4.0 on 2026-12-04, the plan of 1.5.0 on 2026-12-11.
 
 ## 1. What it is for
 
@@ -206,6 +205,8 @@ Rust 1.99 or newer.
 | 2026-12-08 | Answers of the evening (the user, terminal): photos and videos go as attached, location included (no stripping; the HEVC conversion keeps the phone's metadata too). Videos in the browser: 100 MB on phones, 250 MB on desktop; browser downloads rise to 250 MB on desktop to match (phones 100 MB), so a video's card never offers a download that cannot work. The gallery is called "Media and files" (room info, the room's menu, the palette). The build machine's own SSD takes all builds, phone tests and the CI runner's storage. |
 | 2026-12-09 | Sending a file from the browser on a touch screen (phones, tablets) is limited to 64 MB in 1.5; computers stay at 100 MB. Why: a 50 MB video made iOS reload the page (the encrypted IndexedDB media store encoded a pending upload at ~21x its size); after the fix a send still takes ~5x in the page, and a 100 MB one peaks near what crashed. A streaming upload in 1.6 (the file stays in the browser, encrypted in slices) lifts it. |
 | 2026-12-09 | Voice messages are recorded without the processing meant for calls (echo cancellation, noise suppression, automatic gain) and sent as Opus at 64 kbit/s, in both apps (browser from 32, terminal from 24), in 1.5.0 (the user, terminal, after the iPhone pass: "It sounds very tinny"; chose 64 over the recommended 48). Why: on an iPhone echo cancellation switches the microphone to the narrow voice-call mode; nothing plays while recording, so there is no echo to cancel. Ten minutes come to about 4.8 MB, well under the 16 MiB cap; background noise is no longer filtered. |
+| 2026-12-11 | 1.6: housekeeping, aligned tables, notices, replaced rooms and room upgrade, playback speed, edit history, a larger emoji picker, setting up backup and recovery, identity-change warnings, big uploads from the browser with 100 MiB on the server, and Web Push through a gateway of our own (§6.1). Calls and the browser's HEVC conversion move to Later; delivery ticks from the bridges are dropped. Local `main` goes out with 1.6. |
+| 2026-12-11 | Web Push: our own `matrix-rat push-gateway` on the user's server, behind Caddy (Tuwunel refuses a gateway on a private address), only for accounts on servers that announce it; a notification shows room and sender, never the text; off until switched on, on each device. The server's half is set up once the code is reviewed. |
 
 ## 6. What comes next
 
@@ -213,138 +214,104 @@ What 0.8, 0.9 and 1.0 were planned as is kept in
 [`history/0.8-ideas-from-faro.md`](history/0.8-ideas-from-faro.md),
 [`history/0.9-agent-channel.md`](history/0.9-agent-channel.md) and
 [`history/1.0-road.md`](history/1.0-road.md) (features first, then the passes over the code as
-it would ship: the user, 2026-11-20); the plans of 1.1.0, 1.2.0, 1.3.0 and 1.4.0 in
+it would ship: the user, 2026-11-20); the plans of 1.1.0 to 1.5.0 in
 [`history/1.1-plan.md`](history/1.1-plan.md), [`history/1.2-plan.md`](history/1.2-plan.md),
-[`history/1.3-plan.md`](history/1.3-plan.md) and [`history/1.4-plan.md`](history/1.4-plan.md).
+[`history/1.3-plan.md`](history/1.3-plan.md), [`history/1.4-plan.md`](history/1.4-plan.md) and
+[`history/1.5-plan.md`](history/1.5-plan.md).
 
-### 6.1 1.5 (release prepared: checks, the iPhone pass and agy's release check done)
+### 6.1 1.6 (planned)
 
-Decided by the user on 2026-12-04 in the matrix-rat room, after 1.4.2. The plan of 1.4.0 is kept
-in [`history/1.4-plan.md`](history/1.4-plan.md).
+Decided by the user on 2026-12-11 ("Sounds all very good. Do it!"), after a joint proposal by both agents (an audit
+of dependencies, the server and Matrix, then the feature-parity list of 2026-12-09) and a round of questions on every
+item. The plan of 1.5.0 is kept in [`history/1.5-plan.md`](history/1.5-plan.md). The six commits on local `main`
+since 1.5.0 (the agents' standards, a PLAN line) go out with 1.6, not before.
 
-- **First, a few days of use.** The user uses 1.4.2 on the phones and the desktop and reports
-  what feels off; those reports set the polish items, as the phone key bar's Enter key came
-  from such a report.
-- **Fixes from use, shipped in 1.4.3** (the user put them on this list on 2026-12-06). Released as **1.4.3**
-  on 2026-12-08, built on 1.4.2, with serde_json 1.0.157 for three advisories found by CI; coded 12-08 on
-  branches from the tag (`ipad-avatars`, `browse-address`, `bridge-label`):
-  1. *Room pictures mixed up in the browser on the iPad:* scrolling the room list puts the
-     adjacent room's picture on a room, with one line per room as with two, also with the page
-     zoomed in so that only the list shows; it happens as soon as rooms leave the screen and come
-     back (the user). Not seen on the iPhone, with the same two-line list (why is open). Read on
-     2026-12-06: every frame places each room's own picture at its own row, and the text grid and
-     the picture layer change in the same task, so no frame of ours pairs a row with another
-     room's picture. Suspect: a new canvas is painted by `drawImage` from one scratch canvas shared
-     by every paint (`web/src/avatars_dom.rs` `paint_canvas`, whenever the tile is smaller than
-     the 96 px source, i.e. nearly always). Rooms coming back have their pixels at hand, so their
-     canvases are painted in quick succession through the same scratch canvas; if Safari's GPU
-     process reads the source when it draws rather than when it is told to, a canvas gets the next
-     one's pixels, the adjacent room's. On first sight each picture is painted when its download
-     ends, far apart. Fix: no canvas-to-canvas copy; the engine scales the slice (`image`,
-     premultiplied alpha, a high-quality filter) to the backing size and the page puts it into the
-     canvas with `putImageData`. Then check on the iPad: scroll rooms off and back, slow and fast.
-  2. *Public rooms not found by their address:* "Browse public rooms" sends the typed text to a
-     server's directory as a search term, so a room's address finds nothing unless that server
-     lists the room; "Join a room" takes an address or matrix.to link. The user was on
-     tergelius.de, whose own directory lists few or no rooms. Browse should recognise an address
-     (and a matrix.to link) and offer that room's preview at the top; and when the own directory
-     comes back empty, say so and point at the server field (matrix.org and the like) and at
-     pasting an address.
-  3. *"sent on the sender's behalf (bridge or relay)" must go* (the user, 2026-12-07: distracting,
-     takes too much room; a better way to be found together). It is the label of the SDK's
-     `MismatchedSender` shield (`engine/src/model.rs` `Shield::label`), put after a message's text
-     and left out only when the message before it has the same sender and shield, so in a
-     back-and-forth bridged chat nearly every message carries it, often on a line of its own on
-     a phone. Every bridged message looks so: the bridge's bot encrypts for the people on the other
-     side. What the SDK gives (`EncryptionInfo`): the claimed sender and device and the Megolm
-     session's Curve25519 key, not the real owner of that key. Ideas: (a) know the room's bridge
-     from its `m.bridge` / `uk.half-shot.bridge` state (`bridgebot`, `protocol.displayname`),
-     compare the message's key with the bot's devices in our crypto store (no request), and say
-     nothing per message when it is the room's bridge, saying "via Signal" once for the room (its
-     header, its info) instead; anything else that does not match keeps a mark, as the real
-     warning it then is; (b) one short mark (a glyph) by the sender's name instead of the text, the
-     words in the help and the message's details; (c) one line at the top of a bridged room, once.
-     Decided (the user, 2026-12-07): (a), with "via Signal" (the bridge's network) in the room
-     header. A message whose key is not one of the room's bridge bot's devices, or a room with no
-     bridge state, keeps a mark, kept short (a glyph by the sender's name, the words in the help)
-     but obvious (the user): a warning sign in the warning colour, as for an unverified device,
-     no longer the quiet grey of today, since it is then a real warning.
-- **Room pictures stay while the message menu is open** (found in use on the iPad, 2026-12-08; the user's
-  decision the same evening). A long press (a right click) opens "Reply and options", and every picture in the
-  room list goes, leaving the letter tiles, until the menu closes: any open popup sets `covered` for all room
-  and person pictures (`ui/sidebar.rs`, `ui/rooms_bar.rs`, `ui/composer.rs`). The menu (`Modal::Menu`) dims
-  nothing and covers a small area, so it hides only the pictures under it, with the tool the completion popup
-  uses (`image::occlude_browser_overlays` with the menu's rect). Popups that dim the background keep today's
-  rule (pictures cannot be dimmed with the letters); not asked for. The terminal keeps the rule for the menu too:
-  a picture sent to the terminal where something is drawn over it later in the frame never arrives.
-- **A gallery of a room's files and pictures** (from §6.2). The user, 2026-12-08: pictures, videos and files;
-  reached from the room info; a plain list is enough for now. A picture opened from it goes full screen with
-  buttons at the sides (and ← / → on a keyboard) to go through the room's pictures and videos one by one, in the
-  gallery's order (the existing picture viewer grows them).
-- **The user's answers of 2026-12-08** for the items below: videos first, then voice, then the gallery. Videos in
-  the browser: a cap of about 100 MB on phones for now, shown over the chat. Voice in the browser: tap to start,
-  tap to stop, stops by itself after 10 minutes (an accidental tap does not record for ever); a running timer, a
-  hint 30 seconds before the end, and at 10 minutes the recording stops but is not sent (send or discard it then).
-  HEVC from the iPhone in the terminal: converted without asking, with a progress bar and a percentage under the
-  file while ffmpeg runs (from its progress and the video's length).
-  Tuwunel 2.1: tested from nixos-26.11, which has it already, without waiting for nixos-unstable.
-- **Shared rooms in a person's info on a fresh login** (from §6.2, `matrix-agy`, 2026-11-27):
-  ask for only the one member of each room and remember which rooms were checked, instead of
-  loading whole member lists 12 rooms at a time; and the person's name that can be empty there
-  on a fresh login.
-- **Our own times from `chrono` to `jiff`** (§7: fourteen places; `chrono` stays in the tree
-  through `oauth2` until that moves).
-- **Server tests against Tuwunel 2.1** (in nixpkgs master since early December; the user's
-  server follows with nixpkgs).
-- **iPhone videos through the bridges** (the user, 2026-12-04: a video from the iPhone's camera
-  failed into a Signal-bridged room as "video/quicktime" unsupported). The mautrix bridges
-  (bridgev2) refuse an `m.video` whose type is not on the bridge's list; the Signal bridge
-  lists only MP4, Ogg and WebM because Signal Desktop plays nothing else (mautrix/signal PR
-  #678, 2026-10), and the WhatsApp bridge's maintainer asks the sending client to convert
-  (mautrix/whatsapp #726, closed as not planned). Element X converts before sending; we send a
-  `.mov` as it is. So ours: a QuickTime video goes out as MP4, its container rewritten without
-  re-encoding (terminal and browser alike), which suffices for H.264. An HEVC video (the
-  iPhone's "High Efficiency" setting, the user's) needs re-encoding to H.264 for Signal Desktop:
-  in the terminal with `ffmpeg` where it is found. In the browser it is not needed: Safari on the
-  iPhone hands a page an H.264 QuickTime file for a video picked from Photos, as the picker's
-  "compatible" form or re-encoded by Safari itself (WebKit `WKFileUploadPanel.mm`,
-  `AVAssetExportPresetHighestQuality`, checked 2026-12-04). Only a file picked from the Files app
-  comes as it is; an HEVC one goes out as MP4 unchanged (Signal on phones plays it).
-- **Recording voice messages in the browser, behind a setting** (off by default; the user,
-  2026-12-04): every current browser records WebM/Opus (iPhones since iOS 18.4), which the app
-  rewrites to Ogg/Opus without re-encoding, the voice format every Matrix client plays (Element
-  X on iOS refuses others). With the setting off there is no record key and the page never asks
-  for the microphone; with it on, an iPhone's home-screen app asks again after each launch, at
-  the first recording (WebKit bug 215884). The browser keeps recording while another window has
-  focus and stops when the page is hidden (a tab switch, a locked phone, a covered window in
-  Chrome on Windows and macOS).
-- **Playing videos in the browser:** one `<video>` over the chat, unlocked in the tap as voice
-  is; a size cap on phones first (an encrypted video is decrypted whole in memory); a clear
-  message and "Download original" for a codec the browser cannot play.
-- **Not in 1.5:** notifications while the web app is closed (push) and calls move to 1.6 (the
-  user, 2026-12-04). The matrix-sdk upgrade comes as a point release of its own once 0.21 is out.
-- **For 1.6, from the 1.5 release check:** a streaming upload in the browser (encrypt a picked file in
-  slices and upload it from the browser's own `File`, never whole in the page) to lift the 64 MB limit
-  on touch screens; converting HEVC to H.264 in the browser too (WebCodecs), since Safari hands the page
-  an iPhone's original HEVC video.
+The housekeeping branch comes first; the rest follow as branches of their own, the other agent reviewing each. Items 10
+and 11 change the user's server too: its half (the upload limit, the push gateway's service, the Caddy route, the
+`.well-known` entry) goes to the server's configuration once the code is reviewed (the user's OK, 2026-12-11). The
+server tests run on Continuwuity, Tuwunel 2.0 and 2.1 before the release; items 10 and 11 get the user's iPhone and
+iPad check after the merge.
 
-Calls, for 1.6 (researched 2026-12-04): Tuwunel 2.1 issues LiveKit tokens itself (MSC4195) but
-still needs a LiveKit server and TURN, which the user's server leaves out on purpose today
-("use native Signal/WhatsApp for calls"). matrix-sdk 0.20 can fetch those tokens and drive
-Element Call as an embedded widget (`experimental-widgets`): the browser app would show Element
-Call from its own address in a frame, and the terminal's `V` would open that. A first check:
-that the widget feature builds for the browser. Voice inside the terminal through LiveKit's
-Rust SDK is not pursued (a 150+ MB prebuilt WebRTC and a hard build).
+1. **Housekeeping.** `cargo update` (38 compatible crates); ratatui-image 12.0.0 (sliced pictures no longer cut at
+   top and bottom, tmux passthrough; it takes ratatui 0.30, ours; 13 waits until it is stable); cargo-deny 0.22.3 in
+   CI; `scripts/dev-homeserver.sh` takes Tuwunel 2.1 from the host's nixpkgs; the terminal's ffmpeg fallback records
+   voice with `-application audio` (the 1.5 decision: no processing meant for calls), with a test. matrix-sdk stays
+   `=0.20.0`: 0.21 comes as a point release of its own once published (if that happens during 1.6, it goes first and
+   the branches rebase). Rust 1.100, trunk 0.22 and binaryen 134 wait until nixpkgs has them.
+2. **Tables aligned.** Today a table's cells go on one line, joined by ` │ ` (`rich.rs`). Box-drawing borders when
+   the table fits; cells wrap inside their columns; when even that is too narrow (phones), each row becomes a short
+   block of "Header: value" lines. Rows, columns and cells are bounded, as all remote input.
+3. **Notices.** An `m.notice` gets a muted style and a small `notice` mark, so the bridges' error notices and their
+   bot's status messages stand out without noise; `/notice <text>` sends one.
+4. **Replaced rooms.** A room with a tombstone shows a banner "This room continues in …" with "Go to new room" (joined
+   only by that action, never silently); the new room links back to the old one at its top; once the new room is
+   joined, the old one leaves the room list. "Upgrade room…" in the room's settings for those whose power level
+   allows it, greyed in bridged rooms ("a bridged room can't be upgraded here": mautrix bridgev2 follows a tombstone a
+   bridge admin sends, but it cannot be tried on a real chat). The SDK gives `successor_room()` and
+   `predecessor_room()`; the upgrade itself is the client-server API's.
+5. **Playback speed** for voice and audio messages in both apps: 1× → 1.25× → 1.5× → 2× on the audio bar, by click
+   or key, remembered as one setting. mpv changes it while playing (pitch kept); with ffplay it applies from the next
+   play (`atempo`); with paplay it is greyed, with the reason; the browser uses `playbackRate` with `preservesPitch`.
+6. **Edit history** in Message details: the versions newest first, the original marked, with their times. Only edits
+   by the message's sender count (the spec's rule); at most 50 versions. From the room's `m.replace` relations
+   (`Room::relations`), decrypted.
+7. **The emoji picker** (the user, 2026-12-11: the emoji look small; these four are enough for now): (a) the popup
+   grows with the screen (today a fixed 44×15, `ui/modal.rs`) and still fits 80×24; (b) a "recently used" row after
+   the ten fixed quick reactions, kept on the device; (c) a category bar (Smileys … Flags, Custom); (d) larger cells
+   on touch screens.
+8. **Key backup and recovery set up here** (lifts the limit in §7), in both apps, with `recovery().enable()` (it asks
+   for the password when it sets up cross-signing on the way). In Devices/Encryption where the status already shows,
+   plus one hint after login on an account without a backup, which can be dismissed. The recovery key is shown once,
+   grouped, with Copy and Save as .txt; closing needs "I've saved it"; no passphrase. "Reset recovery key" while this
+   device is verified. A backup that an older client left on the server without secret storage needs its own path
+   (to be read in the SDK first). Resetting the whole identity stays Later.
+9. **Identity changes.** When a person's identity changed: a banner in the room and a mark in the person's details;
+   it never blocks sending (matrix-sdk 0.20 shares room keys with all devices, `CollectStrategy::AllDevices`).
+   "Accept" for an unverified person (pinning the new identity), "Withdraw verification" for a verified one; one
+   acceptance per person counts in every room (a bridge that resets its keys shows up in many rooms at once). From
+   `Room::subscribe_to_identity_status_changes`.
+10. **Big uploads in the browser, and 100 MiB on the server.** Files above about 50 MB (the figure set by a
+    measurement on the iPhone) take a new path: slices of the picked file are encrypted in Rust (AES-CTR, with the
+    SHA-256 over the ciphertext kept as it goes), gathered in a `Blob`, and sent with `fetch` and the session's
+    token, around the SDK's send queue (Safari and Firefox cannot stream a request body); the message then goes
+    through the send queue. Smaller files keep the send queue (kept for retries, in order). A big upload lives while
+    the page is open and in front (iOS pauses a page that is left; Matrix has no resumable upload): Retry reuses the
+    picked file while the page lives, after a reload the file is picked again. Text written meanwhile goes out at
+    once, and the file lands when it is done (as in Signal and WhatsApp). "Encrypting…" and "Uploading 45%" show in
+    its place in the chat, with Cancel. The limit becomes 100 MiB on phones and computers once the server takes it
+    (Tuwunel's `max_request_size` from 50 to 100 MiB); the app keeps reading the server's `m.upload.size`. The
+    phones' cap of 100 MB for playing a video stays.
+11. **Notifications while the web app is closed (Web Push)**, through a gateway of our own:
+    - `matrix-rat push-gateway`, in the same binary: Matrix's `/_matrix/push/v1/notify` in, VAPID Web Push out
+      (RFC 8291, so the push services see only ciphertext). Tuwunel refuses a gateway on a loopback or private address
+      (`network.http.ip_range_denylist`, checked in 2.1.0's code), so it runs behind Caddy at a public HTTPS address
+      that lets only the server itself through. It pushes only to the known push services (Apple, Google, Mozilla,
+      Microsoft) and drops the event's content and the count-only pushes (iOS allows no silent push: after three the
+      subscription is removed). A NixOS service with its VAPID key as a secret.
+    - Only accounts on a server that announces a matrix-rat gateway in its `.well-known` are offered push; people on
+      other servers using the public web app get none, and the gateway never sees their data. Other self-hosters can
+      run their own.
+    - A notification shows the room's name and the sender, never the text; one per room, collecting the new ones;
+      shown also while the app is open (the iOS rule); the app clears a room's notifications once it is read; a tap
+      opens that room. The badge on the Home Screen icon takes each push's unread count.
+    - "Notifications when closed" in the browser app's settings, off until it is switched on, on each device (iOS
+      asks for permission only after a tap, and only for an app on the Home Screen, iOS 16.4 and later). Logging out
+      removes that device's pusher.
 
 ### 6.2 Later, after 1.0.0 or by demand
 
 - **Calls.** Step 0 shipped in 1.3.0 (`● call` in the room list, `"call in progress"` banner,
   incoming ringing/decline, and `V` / `"Open call"` to open the room's `matrix.to` link in the browser).
-  In-app voice and video media wait until the SDK can join calls itself.
+  In-app voice and video media wait until the SDK can join calls itself. Moved out of 1.6 by the user on
+  2026-12-11: most of the user's contacts are bridged, and Element Call cannot reach them ("Would be nice to be
+  able to support bridges, too, somehow": to watch whether the mautrix bridges learn calls). What the research for
+  1.6 found (Tuwunel 2.1 issues LiveKit tokens itself, MSC4195; LiveKit, coturn and Element Call are in nixpkgs;
+  matrix-sdk's `experimental-widgets`) is in [`history/1.5-plan.md`](history/1.5-plan.md).
 - **QR login.** matrix-sdk 0.20 has it behind `unstable-msc4388`; later (the user,
-  2026-11-27).
+  2026-11-27). With matrix-sdk 0.21 (its capability checks for MSC4388).
 - **Replacing the picture or file of a sent message** by an edit (matrix-sdk 0.20,
-  `edit_with_attachment`): 1.4.0 at the earliest, if it proves useful (the user, 2026-11-27).
+  `edit_with_attachment`): 1.4.0 at the earliest, if it proves useful (the user, 2026-11-27). Left out of 1.6:
+  Signal and WhatsApp edit only text, so an edited attachment never reaches a bridged chat.
 - **macOS**: notifications and their click, the secret store and following dark/light are
   Linux-only today (D-Bus); a medium piece of work, with nobody to test it.
 - **More Linux packaging** (AUR, a `.deb` wrapping the release archives).
@@ -364,7 +331,19 @@ Rust SDK is not pursued (a 150+ MB prebuilt WebRTC and a hard build).
   from source (the NUR's `matrix-rat-web` packages the release's archive); the headless
   check in CI on every push (today it runs before each merge; the full browser build with
   the publish checks runs in the release workflow); ratzilla's `WebGl2Backend`.
-- **Emoji Picker too small? Let's think about it.** (the user, 2026-12-10)
+- **Converting HEVC to H.264 in the browser** (WebCodecs; moved out of 1.6 by the user, 2026-12-11). Safari
+  hands the page H.264 for a video picked from Photos (found for 1.5); only a file from the Files app comes as HEVC.
+- **Media on the user's server** (the user, 2026-12-11): how long Tuwunel keeps media, pruning, disk limits.
+- **From the feature-parity list of 2026-12-09, not in 1.6:** key export and import in the browser (matrix-sdk
+  0.20 offers them only outside the browser, with a file path); `Ctrl-G` search in the browser (the index is
+  native only); dehydrated devices and history shared on invite (with matrix-sdk 0.21); sending one's location and
+  live location; LaTeX; reporting a person or a room; GIF search; cropping and rotating before sending; gallery
+  messages (MSC4274); animated pictures and stickers; blurhash placeholders; exports beyond `/archive`; more room
+  settings (guest access, server ACLs, the directory, a join rule restricted to a space); custom tags, sorting and
+  sections in the room list, left rooms, push rules beyond keywords; classic SSO, changing the password, 3PIDs, the
+  extended profile, presence; resetting cross-signing, QR verification, excluding insecure devices (MSC4153); the
+  server's own search, thread subscriptions (MSC4306); help with a bridge's login, a bridge's limits, disappearing
+  timers, view-once, vCards, message requests, per-message profiles (MSC4144), bridged link previews.
 
 ### 6.3 Not wanted or not pursued
 
@@ -380,6 +359,9 @@ Rust SDK is not pursued (a 150+ MB prebuilt WebRTC and a hard build).
   (2026-11-16); more picture protocols (2026-11-15).
 - **Sending later and sticky events** (matrix-sdk 0.20: delayed events, MSC4140; MSC4354):
   scratched by the user on 2026-11-27.
+- **Delivery ticks from the bridges** (`com.beeper.message_send_status`, which needs
+  `matrix.message_status_events` switched on in each bridge): dropped by the user on 2026-12-11. A failed delivery
+  already comes as a notice, which 1.6 makes stand out.
 - **Right-to-left scripts**: looked into on 2026-11-20. ratatui has no support, terminals
   disagree with each other, and other terminal chat clients do nothing; not pursued.
 - **Looked at and not proposed**: a line-by-line mode for screen readers and pipes
@@ -396,7 +378,7 @@ Rust SDK is not pursued (a 150+ MB prebuilt WebRTC and a hard build).
 - **Signing another session out** on a homeserver that has handed its accounts to an
   authentication service goes through that service's page; the app only links there.
 - **Key backup and recovery are not created here**, only used; setting them up needs another
-  client.
+  client (planned for 1.6, §6.1 item 8).
 - **Verification by another person in a direct chat** has not been tried on real hardware.
 - **The ARM64 binary** was built and reported its version on the build runner. No ARM machine is at
   hand (the user, 2026-12-04); the 1.4.2 release binary ran under user-mode emulation (qemu-aarch64 with
