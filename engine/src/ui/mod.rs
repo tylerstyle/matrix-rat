@@ -4819,6 +4819,7 @@ mod tests {
                 device: DeviceTrust::Unverified,
                 identity: Identity::Missing,
                 signing_keys: false,
+                master_key: false,
                 other_devices: false,
                 devices: 1,
                 recovery: RecoveryStatus::NotSetUp,
@@ -4850,9 +4851,10 @@ mod tests {
                 flat.contains("not set up, Enter to set up"),
                 "Encryption value must wrap completely at {width} cols:\n{v}"
             );
+            // Key backup: "not set up" whole, besides the Encryption row's.
             assert!(
-                flat.contains("not in use on this device"),
-                "Key backup value must wrap completely at {width} cols:\n{v}"
+                flat.matches("not set up").count() >= 2,
+                "Key backup value must show completely at {width} cols:\n{v}"
             );
             assert!(
                 flat.contains("@alice:localhost"),

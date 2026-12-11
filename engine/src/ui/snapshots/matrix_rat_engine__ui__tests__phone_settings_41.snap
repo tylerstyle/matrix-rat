@@ -3,7 +3,8 @@ source: engine/src/ui/mod.rs
 expression: v
 ---
 " ╭ Settings ───────────────────────────╮ "
-"╭│   Notifications                   ▲ │╮"
+"╭│   Read markers          ● on      ▲ │╮"
+"││   Notifications                     ││"
 "││     ○ browser   Allow               ││"
 "││   Do not disturb        ○ off       ││"
 "││   Unread count in title ● on        ││"
@@ -19,8 +20,7 @@ expression: v
 "││   Encryption                        ││"
 "││     not set up, Enter to set up     ││"
 "││   Sessions                          ││"
-"││   Key backup                        ││"
-"││     not in use on this device       ││"
+"││   Key backup            not set up  ││"
 "││   Ignored users         None        ││"
 "││ › Log out                           ││"
 "││     @alice:localhost                ││"
