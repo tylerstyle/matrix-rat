@@ -845,6 +845,155 @@ mod tests {
         assert!(written.is_empty(), "{written:?}");
     }
 
+    // ----- setting up, against the fake homeserver --------------------------------------
+
+    const NOT_FOUND: &str = r#"{"errcode":"M_NOT_FOUND","error":"-"}"#;
+
+    /// A fake server for an account without an identity, recovery or a backup, whose
+    /// upload of a new identity (`keys/device_signing/upload`) is answered by `upload`;
+    /// and a client signed in to it.
+    async fn uploading_to(
+        upload: impl Fn(&fake::Request) -> Reply + Send + Sync + 'static,
+    ) -> (fake::Server, Client) {
+        let server = fake::Server::answering(
+            json!({}),
+            Box::new(move |request| {
+                if request.path.ends_with("/keys/device_signing/upload") {
+                    return Some(upload(request));
+                }
+                let missing = request.method == "GET"
+                    && (request.path.contains("/account_data/")
+                        || request.path.ends_with("/room_keys/version"));
+                missing.then(|| Reply::Status(404, NOT_FOUND.into()))
+            }),
+        )
+        .await;
+        let client = fake::client(&server).await;
+        (server, client)
+    }
+
+    /// What the server answers to an upload without the right password: the ways to
+    /// authenticate, and why not (`errcode`), when a password was given.
+    fn password_wanted(errcode: Option<&str>) -> Reply {
+        let mut body = json!({
+            "flows": [{ "stages": ["m.login.password"] }],
+            "params": {},
+            "session": "uia-session",
+        });
+        if let Some(errcode) = errcode {
+            body["errcode"] = json!(errcode);
+            body["error"] = json!("Invalid password");
+        }
+        Reply::Status(401, body.to_string())
+    }
+
+    fn uploads(server: &fake::Server) -> Vec<Value> {
+        server
+            .requests()
+            .into_iter()
+            .filter(|request| request.path.ends_with("/keys/device_signing/upload"))
+            .map(|request| serde_json::from_str(&request.body).unwrap())
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_server_that_wants_the_password_gets_it_with_its_session_and_the_user() {
+        let (server, client) = uploading_to(|request| {
+            let body: Value = serde_json::from_str(&request.body).unwrap_or_default();
+            match body["auth"]["password"].as_str() {
+                None => password_wanted(None),
+                Some("the password") => Reply::Json("{}".into()),
+                Some(_) => password_wanted(Some("M_FORBIDDEN")),
+            }
+        })
+        .await;
+        // Without a password: asked for, and nothing published.
+        let outcome = set_up(&client, None).await;
+        assert!(
+            matches!(outcome, RecoveryOutcome::NeedsPassword { rejected: false }),
+            "{outcome:?}"
+        );
+        let sent = uploads(&server);
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0]["auth"].is_null(), "{sent:?}");
+        // A wrong one: refused as the server refuses it (401, M_FORBIDDEN).
+        let wrong = Some(Zeroizing::new("not the password".to_owned()));
+        let outcome = set_up(&client, wrong).await;
+        assert!(
+            matches!(outcome, RecoveryOutcome::NeedsPassword { rejected: true }),
+            "{outcome:?}"
+        );
+        // The right one: sent with the server's session and the account it is for,
+        // and the identity is published; set up goes on, as far as this server follows.
+        let right = Some(Zeroizing::new("the password".to_owned()));
+        let outcome = set_up(&client, right).await;
+        assert!(
+            !matches!(
+                outcome,
+                RecoveryOutcome::NeedsPassword { .. } | RecoveryOutcome::Web { .. }
+            ),
+            "{outcome:?}"
+        );
+        let last = uploads(&server).pop().unwrap();
+        let auth = &last["auth"];
+        assert_eq!(auth["type"], "m.login.password");
+        assert_eq!(auth["password"], "the password");
+        assert_eq!(auth["session"], "uia-session");
+        assert_eq!(auth["identifier"]["type"], "m.id.user");
+        assert_eq!(auth["identifier"]["user"], fake::ME);
+        // The same identity each time: made once, uploaded when it was let through.
+        let sent = uploads(&server);
+        assert_eq!(sent.len(), 5, "{sent:?}");
+        assert!(
+            sent.iter()
+                .all(|upload| upload["master_key"] == sent[0]["master_key"])
+        );
+        // On to the key backup: the next step of set up.
+        assert!(
+            server
+                .requests()
+                .iter()
+                .any(|request| request.method == "POST"
+                    && request.path.ends_with("/room_keys/version")),
+            "{:?}",
+            server.requests()
+        );
+    }
+
+    /// The server takes no password, only an approval on the account's web page
+    /// (MSC4312): its address, if it is one for a browser.
+    async fn approval_asked_at(url: &str) -> RecoveryOutcome {
+        let body = json!({
+            "flows": [{ "stages": ["m.oauth"] }],
+            "params": { "m.oauth": { "url": url } },
+            "session": "uia-session",
+        })
+        .to_string();
+        let (_server, client) = uploading_to(move |_| Reply::Status(401, body.clone())).await;
+        set_up(&client, None).await
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_server_that_takes_no_password_names_its_web_page() {
+        let page = "https://account.example.org/account/?action=org.matrix.cross_signing_reset";
+        let outcome = approval_asked_at(page).await;
+        let RecoveryOutcome::Web { url: Some(url) } = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(url, page);
+        for not_a_page in [
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "not an address",
+        ] {
+            let outcome = approval_asked_at(not_a_page).await;
+            assert!(
+                matches!(outcome, RecoveryOutcome::Web { url: None }),
+                "{not_a_page}: {outcome:?}"
+            );
+        }
+    }
+
     // ----- against a homeserver -------------------------------------------------------
     //
     // Start one with `scripts/dev-homeserver.sh`; then
@@ -951,26 +1100,29 @@ mod tests {
             request: 1,
             password: None,
         }));
-        let outcome = answer(events, 1).await;
-        assert!(
-            matches!(outcome, RecoveryOutcome::NeedsPassword { rejected: false }),
-            "{outcome:?}"
-        );
-        a.send(MatrixCmd::Devices(DevicesCmd::SetUpRecovery {
-            request: 2,
-            password: Some(Zeroizing::new("not the password".to_owned())),
-        }));
-        let outcome = answer(events, 2).await;
-        assert!(
-            matches!(outcome, RecoveryOutcome::NeedsPassword { rejected: true }),
-            "{outcome:?}"
-        );
-        a.send(MatrixCmd::Devices(DevicesCmd::SetUpRecovery {
-            request: 3,
-            password: Some(Zeroizing::new(password.to_owned())),
-        }));
-        let RecoveryOutcome::Done { key, old_key_left } = answer(events, 3).await else {
-            panic!("recovery not set up");
+        // Servers that follow MSC3967 (Continuwuity, Tuwunel) take the account's first
+        // identity without a password; others ask for it.
+        let outcome = match answer(events, 1).await {
+            RecoveryOutcome::NeedsPassword { rejected: false } => {
+                a.send(MatrixCmd::Devices(DevicesCmd::SetUpRecovery {
+                    request: 2,
+                    password: Some(Zeroizing::new("not the password".to_owned())),
+                }));
+                let outcome = answer(events, 2).await;
+                assert!(
+                    matches!(outcome, RecoveryOutcome::NeedsPassword { rejected: true }),
+                    "{outcome:?}"
+                );
+                a.send(MatrixCmd::Devices(DevicesCmd::SetUpRecovery {
+                    request: 3,
+                    password: Some(Zeroizing::new(password.to_owned())),
+                }));
+                answer(events, 3).await
+            }
+            outcome => outcome,
+        };
+        let RecoveryOutcome::Done { key, old_key_left } = outcome else {
+            panic!("recovery not set up: {outcome:?}");
         };
         assert!(!old_key_left);
         // As matrix-sdk writes it: 12 groups of four characters.
