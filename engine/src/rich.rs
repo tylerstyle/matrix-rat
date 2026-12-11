@@ -70,6 +70,8 @@ pub struct Format {
     pub syntax: Option<crate::highlight::Syntax>,
     /// Index into [`Rich::emotes`]: this piece is a custom emoji, its text its name.
     pub emote: Option<usize>,
+    /// Structural chrome (table borders, truncation notes) drawn in `Role::Muted`.
+    pub muted: bool,
 }
 
 // Tests compare it with `assert_eq!`: there it shows everything, for a failure to be read.
@@ -131,6 +133,8 @@ pub struct RichLine {
     pub preformatted: bool,
     /// Index into [`Rich::code_blocks`] for the lines of a code block.
     pub block: Option<usize>,
+    /// Index into [`Rich::tables`] when this line holds a table laid out at wrap time.
+    pub table: Option<usize>,
 }
 
 /// Outside tests: the prefix (quote bars, list numbers) and the text are the message's.
@@ -142,6 +146,86 @@ impl std::fmt::Debug for RichLine {
             .field("segments", &self.segments)
             .field("preformatted", &self.preformatted)
             .field("block", &self.block)
+            .field("table", &self.table)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Hostile-input bounds for HTML tables.
+pub const MAX_TABLE_COLS: usize = 32;
+pub const MAX_TABLE_ROWS: usize = 200;
+pub const MAX_TABLE_CELL_BYTES: usize = 4096;
+pub const MAX_TABLE_CELL_LINES: usize = 32;
+/// Cap on total table rows across all tables in a single message.
+pub const MAX_MESSAGE_TABLE_ROWS: usize = 400;
+/// Minimum content width per text column before falling back to `"Header: value"` blocks.
+/// Columns whose natural content is narrower keep their natural width.
+const MIN_TABLE_COL_WIDTH: usize = 6;
+
+/// Alignment of a table cell (`align="…"`, or `style="text-align: …"`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CellAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+/// One cell of a table (`<td>` or `<th>`): logical lines of styled segments, whether it
+/// is a header cell, and its alignment.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct TableCell {
+    pub lines: Vec<Vec<Segment>>,
+    pub header: bool,
+    pub align: CellAlign,
+}
+
+/// Hand-written: cell text belongs to the message and stays out of logs.
+impl std::fmt::Debug for TableCell {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TableCell")
+            .field("lines", &self.lines.len())
+            .field("header", &self.header)
+            .field("align", &self.align)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One row of a table (`<tr>`).
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct TableRow {
+    pub cells: Vec<TableCell>,
+    /// True if this row appeared inside `<thead>` or every cell is a `<th>`.
+    pub header: bool,
+}
+
+/// Hand-written: row contents stay out of logs.
+impl std::fmt::Debug for TableRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TableRow")
+            .field("cells", &self.cells.len())
+            .field("header", &self.header)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A parsed HTML `<table>`, laid out at [`wrap`] time for the width at hand.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Table {
+    pub rows: Vec<TableRow>,
+    /// Rows dropped because of [`MAX_TABLE_ROWS`] or [`MAX_MESSAGE_TABLE_ROWS`].
+    pub dropped_rows: usize,
+    /// Maximum extra cells dropped from any row because of [`MAX_TABLE_COLS`].
+    pub dropped_cols: usize,
+}
+
+/// Hand-written: table contents stay out of logs.
+impl std::fmt::Debug for Table {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Table")
+            .field("rows", &self.rows.len())
+            .field("dropped_rows", &self.dropped_rows)
+            .field("dropped_cols", &self.dropped_cols)
             .finish_non_exhaustive()
     }
 }
@@ -180,6 +264,8 @@ pub struct Rich {
     /// Every custom emoji with a picture that could be shown, in order (pieces refer to
     /// them by index). One in a code block is only its name.
     pub emotes: Vec<Emote>,
+    /// Every HTML table, in order (placeholder lines refer to them by index).
+    pub tables: Vec<Table>,
 }
 
 /// Outside tests: the links are the message's; its parts show only their shape.
@@ -191,6 +277,7 @@ impl std::fmt::Debug for Rich {
             .field("links", &self.links.len())
             .field("code_blocks", &self.code_blocks)
             .field("emotes", &self.emotes)
+            .field("tables", &self.tables)
             .finish()
     }
 }
@@ -256,6 +343,20 @@ impl Rich {
             Some(html) => from_html(html),
             None => Rich::plain(body),
         }
+    }
+
+    /// Every styled segment in the message, including inside table cells.
+    pub fn all_segments(&self) -> impl Iterator<Item = &Segment> {
+        self.lines
+            .iter()
+            .flat_map(|line| line.segments.iter())
+            .chain(self.tables.iter().flat_map(|table| {
+                table.rows.iter().flat_map(|row| {
+                    row.cells
+                        .iter()
+                        .flat_map(|cell| cell.lines.iter().flat_map(|line| line.iter()))
+                })
+            }))
     }
 }
 
@@ -514,6 +615,223 @@ enum ListKind {
     Numbered(u32),
 }
 
+fn parse_cell_align(attributes: &str) -> CellAlign {
+    let parse_kw = |val: &str| match val.trim().to_ascii_lowercase().as_str() {
+        "center" => Some(CellAlign::Center),
+        "right" => Some(CellAlign::Right),
+        "left" => Some(CellAlign::Left),
+        _ => None,
+    };
+    if let Some(align) = attribute(attributes, "align").and_then(parse_kw) {
+        return align;
+    }
+    if let Some(style) = attribute(attributes, "style") {
+        for decl in style.split(';') {
+            if let Some((prop, val)) = decl.split_once(':')
+                && prop.trim().eq_ignore_ascii_case("text-align")
+                && let Some(align) = parse_kw(val)
+            {
+                return align;
+            }
+        }
+    }
+    CellAlign::Left
+}
+
+/// Collapses runs of whitespace to single spaces, dropping leading whitespace when at
+/// the start of a line or right after an existing trailing space.
+fn collapse_ws(text: &str, at_line_start: bool, ends_with_space: bool) -> String {
+    let mut collapsed = String::with_capacity(text.len());
+    let mut pending_space = false;
+    for c in text.chars() {
+        if c.is_whitespace() {
+            pending_space = true;
+        } else {
+            if pending_space {
+                collapsed.push(' ');
+                pending_space = false;
+            }
+            collapsed.push(c);
+        }
+    }
+    if pending_space {
+        collapsed.push(' ');
+    }
+    if at_line_start || ends_with_space {
+        collapsed.trim_start().to_owned()
+    } else {
+        collapsed
+    }
+}
+
+fn push_segment(segments: &mut Vec<Segment>, text: &str, format: &Format) {
+    if text.is_empty() {
+        return;
+    }
+    match segments.last_mut() {
+        Some(last) if last.format == *format => last.text.push_str(text),
+        _ => segments.push(Segment {
+            text: text.to_owned(),
+            format: format.clone(),
+        }),
+    }
+}
+
+struct CellBuilder {
+    lines: Vec<Vec<Segment>>,
+    header: bool,
+    align: CellAlign,
+    bytes: usize,
+    truncated: bool,
+    pre: bool,
+    format_depth: usize,
+}
+
+impl CellBuilder {
+    fn new(header: bool, align: CellAlign, format_depth: usize) -> Self {
+        Self {
+            lines: Vec::new(),
+            header,
+            align,
+            bytes: 0,
+            truncated: false,
+            pre: false,
+            format_depth,
+        }
+    }
+
+    fn current_line_is_empty(&self) -> bool {
+        self.lines.last().is_none_or(Vec::is_empty)
+    }
+
+    fn current_line_ends_with_space(&self) -> bool {
+        self.lines
+            .last()
+            .and_then(|line| line.last())
+            .is_some_and(|s| s.text.ends_with(' '))
+    }
+
+    fn push_piece(&mut self, text: &str, format: &Format) {
+        if text.is_empty() || self.truncated {
+            return;
+        }
+        if self.lines.is_empty() {
+            self.lines.push(Vec::new());
+        }
+        let remaining = MAX_TABLE_CELL_BYTES.saturating_sub(self.bytes);
+        let (piece, hit_limit) = if text.len() <= remaining {
+            (text, false)
+        } else {
+            let cut = text.floor_char_boundary(remaining);
+            (&text[..cut], true)
+        };
+        if let Some(line) = self.lines.last_mut() {
+            if !piece.is_empty() {
+                self.bytes += piece.len();
+                push_segment(line, piece, format);
+            }
+            if hit_limit {
+                self.truncated = true;
+                push_segment(line, "…", &Format::default());
+            }
+        }
+    }
+
+    fn push_text(&mut self, text: &str, format: &Format) {
+        if self.truncated {
+            return;
+        }
+        if self.pre {
+            let mut lines = text.split('\n');
+            if let Some(first) = lines.next() {
+                self.push_piece(first, format);
+            }
+            for line in lines {
+                self.hard_break();
+                self.push_piece(line, format);
+            }
+            return;
+        }
+        let collapsed = collapse_ws(
+            text,
+            self.current_line_is_empty(),
+            self.current_line_ends_with_space(),
+        );
+        self.push_piece(&collapsed, format);
+    }
+
+    fn trim_current_line(&mut self) {
+        if let Some(line) = self.lines.last_mut() {
+            if !self.pre
+                && let Some(last) = line.last_mut()
+            {
+                last.text.truncate(last.text.trim_end().len());
+            }
+            line.retain(|s| !s.text.is_empty());
+        }
+    }
+
+    fn hard_break(&mut self) {
+        if self.truncated {
+            return;
+        }
+        if self.lines.is_empty() {
+            self.lines.push(Vec::new());
+        }
+        self.trim_current_line();
+        if self.lines.len() >= MAX_TABLE_CELL_LINES {
+            self.truncated = true;
+            if let Some(line) = self.lines.last_mut() {
+                push_segment(line, "…", &Format::default());
+            }
+            return;
+        }
+        self.lines.push(Vec::new());
+    }
+
+    fn block_break(&mut self) {
+        let has_content = self
+            .lines
+            .last()
+            .is_some_and(|line| line.iter().any(|s| !s.text.trim().is_empty()));
+        if has_content {
+            self.hard_break();
+        }
+    }
+
+    fn finish(mut self) -> TableCell {
+        for line in &mut self.lines {
+            if let Some(last) = line.last_mut() {
+                last.text.truncate(last.text.trim_end().len());
+            }
+            line.retain(|s| !s.text.is_empty());
+        }
+        while self.lines.last().is_some_and(Vec::is_empty) {
+            self.lines.pop();
+        }
+        TableCell {
+            lines: self.lines,
+            header: self.header,
+            align: self.align,
+        }
+    }
+}
+
+struct TableBuilder {
+    prefix: String,
+    hanging: String,
+    table: Table,
+    /// Depth of nested `<table>` tags inside the outer table's cells.
+    nested_depth: usize,
+    in_thead: bool,
+    row: Option<TableRow>,
+    row_dropped: bool,
+    row_cols: usize,
+    cell: Option<CellBuilder>,
+    cell_dropped: bool,
+    format_depth: usize,
+}
+
 struct Builder {
     rich: Rich,
     current: RichLine,
@@ -529,6 +847,10 @@ struct Builder {
     block: Option<usize>,
     /// Depth inside `<mx-reply>`, whose content repeats the quoted message.
     skip: usize,
+    /// Active HTML `<table>` being parsed, if any.
+    table: Option<TableBuilder>,
+    /// Total table rows kept so far across all tables in this message.
+    table_rows_total: usize,
 }
 
 impl Builder {
@@ -549,12 +871,9 @@ impl Builder {
         )
     }
 
-    fn start_line(&mut self) {
-        if self.open {
-            return;
-        }
+    fn take_prefix_and_hanging(&mut self) -> (String, String) {
         let indent = self.indent();
-        let (prefix, hanging) = match self.marker.take() {
+        match self.marker.take() {
             Some(marker) => (
                 format!("{indent}{marker}"),
                 format!("{indent}{}", " ".repeat(width(&marker))),
@@ -565,13 +884,21 @@ impl Builder {
                 (pad.clone(), pad)
             }
             None => (indent.clone(), indent),
-        };
+        }
+    }
+
+    fn start_line(&mut self) {
+        if self.open {
+            return;
+        }
+        let (prefix, hanging) = self.take_prefix_and_hanging();
         self.current = RichLine {
             prefix,
             hanging,
             segments: Vec::new(),
             preformatted: self.pre,
             block: self.block,
+            table: None,
         };
         self.open = true;
     }
@@ -606,8 +933,117 @@ impl Builder {
         }
     }
 
+    /// True while parsing table content that will be dropped (row/column/cell cap or
+    /// stray markup inside `<tr>` outside any cell), so dropped content never inflates
+    /// `rich.links` or `rich.emotes`.
+    fn dropping_table_content(&self) -> bool {
+        let Some(tb) = &self.table else {
+            return false;
+        };
+        if tb.row_dropped || tb.cell_dropped {
+            return true;
+        }
+        if let Some(cell) = &tb.cell {
+            return cell.truncated;
+        }
+        // Inside a row or after rows started, outside any cell.
+        tb.row.is_some() || !tb.table.rows.is_empty()
+    }
+
+    fn finish_table_cell(&mut self) {
+        let Some(tb) = &mut self.table else {
+            return;
+        };
+        tb.cell_dropped = false;
+        if let Some(cell) = tb.cell.take() {
+            self.formats.truncate(cell.format_depth);
+            if let Some(row) = &mut tb.row {
+                row.cells.push(cell.finish());
+            }
+        }
+    }
+
+    fn finish_table_row(&mut self) {
+        self.finish_table_cell();
+        let Some(tb) = &mut self.table else {
+            return;
+        };
+        tb.row_dropped = false;
+        tb.row_cols = 0;
+        if let Some(mut row) = tb.row.take()
+            && !row.cells.is_empty()
+        {
+            if !row.header && row.cells.iter().all(|c| c.header) {
+                row.header = true;
+            }
+            tb.table.rows.push(row);
+            self.table_rows_total += 1;
+        }
+    }
+
+    fn start_table_row(&mut self) {
+        self.finish_table_row();
+        self.block_break();
+        let Some(tb) = &mut self.table else {
+            return;
+        };
+        tb.row_cols = 0;
+        tb.cell_dropped = false;
+        if tb.table.rows.len() >= MAX_TABLE_ROWS || self.table_rows_total >= MAX_MESSAGE_TABLE_ROWS
+        {
+            tb.row_dropped = true;
+            tb.table.dropped_rows += 1;
+        } else {
+            tb.row_dropped = false;
+            tb.row = Some(TableRow {
+                cells: Vec::new(),
+                header: tb.in_thead,
+            });
+        }
+    }
+
+    fn finish_table(&mut self) {
+        if self.table.is_none() {
+            return;
+        }
+        self.finish_table_row();
+        self.block_break();
+        if let Some(tb) = self.table.take() {
+            self.formats.truncate(tb.format_depth);
+            if !tb.table.rows.is_empty() {
+                let idx = self.rich.tables.len();
+                self.rich.tables.push(tb.table);
+                self.rich.lines.push(RichLine {
+                    prefix: tb.prefix,
+                    hanging: tb.hanging,
+                    segments: Vec::new(),
+                    preformatted: false,
+                    block: None,
+                    table: Some(idx),
+                });
+            }
+        }
+    }
+
     fn push_text(&mut self, text: &str) {
         let format = self.format();
+        if let Some(tb) = &mut self.table {
+            if let Some(cell) = &mut tb.cell {
+                cell.push_text(text, &format);
+                return;
+            }
+            // Ignore formatting whitespace between structural table tags, and drop
+            // content inside dropped rows/cells or between cells.
+            if tb.row_dropped
+                || tb.cell_dropped
+                || tb.row.is_some()
+                || !tb.table.rows.is_empty()
+                || text.trim().is_empty()
+            {
+                return;
+            }
+            // Non-whitespace text before the first row (e.g. `<caption>`) renders above.
+        }
         if self.pre {
             let mut lines = text.split('\n');
             if let Some(first) = lines.next() {
@@ -620,49 +1056,31 @@ impl Builder {
             }
             return;
         }
-        // Collapse whitespace like a browser would.
-        let mut collapsed = String::with_capacity(text.len());
-        let mut pending_space = false;
-        for c in text.chars() {
-            if c.is_whitespace() {
-                pending_space = true;
-            } else {
-                if pending_space {
-                    collapsed.push(' ');
-                    pending_space = false;
-                }
-                collapsed.push(c);
-            }
-        }
-        if pending_space {
-            collapsed.push(' ');
-        }
         let at_line_start = !self.open || self.current.segments.is_empty();
         let ends_with_space = self
             .current
             .segments
             .last()
             .is_some_and(|s| s.text.ends_with(' '));
-        let piece = if at_line_start || ends_with_space {
-            collapsed.trim_start()
-        } else {
-            collapsed.as_str()
-        };
-        self.push_piece(piece, &format);
+        let collapsed = collapse_ws(text, at_line_start, ends_with_space);
+        self.push_piece(&collapsed, &format);
     }
 
     fn push_piece(&mut self, text: &str, format: &Format) {
         if text.is_empty() {
             return;
         }
-        self.start_line();
-        match self.current.segments.last_mut() {
-            Some(last) if last.format == *format => last.text.push_str(text),
-            _ => self.current.segments.push(Segment {
-                text: text.to_owned(),
-                format: format.clone(),
-            }),
+        if let Some(tb) = &mut self.table {
+            if let Some(cell) = &mut tb.cell {
+                cell.push_piece(text, format);
+                return;
+            }
+            if tb.row_dropped || tb.cell_dropped || tb.row.is_some() || !tb.table.rows.is_empty() {
+                return;
+            }
         }
+        self.start_line();
+        push_segment(&mut self.current.segments, text, format);
     }
 
     fn open_tag(&mut self, name: &str, attributes: &str) {
@@ -672,7 +1090,123 @@ impl Builder {
                 self.skip += 1;
                 return;
             }
+            "table" => {
+                if let Some(tb) = &mut self.table {
+                    tb.nested_depth += 1;
+                    self.formats.push((name.to_owned(), format));
+                    return;
+                }
+                self.block_break();
+                let (prefix, hanging) = self.take_prefix_and_hanging();
+                let format_depth = self.formats.len();
+                self.table = Some(TableBuilder {
+                    prefix,
+                    hanging,
+                    table: Table::default(),
+                    nested_depth: 0,
+                    in_thead: false,
+                    row: None,
+                    row_dropped: false,
+                    row_cols: 0,
+                    cell: None,
+                    cell_dropped: false,
+                    format_depth,
+                });
+                self.formats.push((name.to_owned(), format));
+                return;
+            }
+            "thead" => {
+                if let Some(tb) = &mut self.table
+                    && tb.nested_depth == 0
+                {
+                    tb.in_thead = true;
+                }
+            }
+            "tbody" | "tfoot" => {
+                if let Some(tb) = &mut self.table
+                    && tb.nested_depth == 0
+                {
+                    tb.in_thead = false;
+                }
+            }
+            "tr" => {
+                if let Some(tb) = &mut self.table {
+                    if tb.nested_depth == 0 {
+                        self.start_table_row();
+                        // Closing an unclosed previous cell may have popped its formats.
+                        format = self.format();
+                    } else if let Some(cell) = &mut tb.cell {
+                        cell.block_break();
+                    }
+                    self.formats.push((name.to_owned(), format));
+                    return;
+                }
+                self.block_break();
+            }
+            "td" | "th" => {
+                if self.table.is_some() {
+                    let nested = self.table.as_ref().is_some_and(|tb| tb.nested_depth > 0);
+                    if nested {
+                        if let Some(tb) = &mut self.table
+                            && let Some(cell) = &mut tb.cell
+                            && !cell.current_line_is_empty()
+                        {
+                            cell.push_piece(" │ ", &Format::default());
+                        }
+                        if name == "th" {
+                            format.bold = true;
+                        }
+                        self.formats.push((name.to_owned(), format));
+                        return;
+                    }
+                    self.finish_table_cell();
+                    let need_row = self
+                        .table
+                        .as_ref()
+                        .is_some_and(|tb| tb.row.is_none() && !tb.row_dropped);
+                    if need_row {
+                        self.start_table_row();
+                    }
+                    // Re-read format after closing the previous cell so unclosed tags
+                    // inside it never bleed into the next cell.
+                    format = self.format();
+                    let format_depth = self.formats.len();
+                    if let Some(tb) = &mut self.table {
+                        tb.row_cols += 1;
+                        if tb.row_dropped || tb.row_cols > MAX_TABLE_COLS {
+                            tb.cell_dropped = true;
+                            if !tb.row_dropped && tb.row_cols > MAX_TABLE_COLS {
+                                tb.table.dropped_cols =
+                                    tb.table.dropped_cols.max(tb.row_cols - MAX_TABLE_COLS);
+                            }
+                        } else {
+                            tb.cell_dropped = false;
+                            let is_header = name == "th" || tb.in_thead;
+                            let align = parse_cell_align(attributes);
+                            tb.cell = Some(CellBuilder::new(is_header, align, format_depth));
+                            if is_header {
+                                format.bold = true;
+                            }
+                        }
+                    }
+                    self.formats.push((name.to_owned(), format));
+                    return;
+                }
+                // Bare `<td>`/`<th>` outside any `<table>`: keep flat separator fallback.
+                if self.open && !self.current.segments.is_empty() {
+                    self.push_piece(" │ ", &Format::default());
+                }
+                if name == "th" {
+                    format.bold = true;
+                }
+            }
             "br" => {
+                if let Some(tb) = &mut self.table {
+                    if let Some(cell) = &mut tb.cell {
+                        cell.hard_break();
+                    }
+                    return;
+                }
                 if let Some(block) = self.block {
                     self.rich.code_blocks[block].text.push('\n');
                 }
@@ -681,6 +1215,14 @@ impl Builder {
                 return;
             }
             "hr" => {
+                if let Some(tb) = &mut self.table {
+                    if let Some(cell) = &mut tb.cell {
+                        cell.block_break();
+                        cell.push_piece("───", &Format::default());
+                        cell.block_break();
+                    }
+                    return;
+                }
                 self.block_break();
                 self.push_piece("───", &Format::default());
                 self.end_line();
@@ -689,13 +1231,19 @@ impl Builder {
             // A void element: nothing to close, so no format to keep. Only custom emoji
             // are shown: by their name, and by their picture where it can be drawn.
             "img" => {
-                if is_emoticon(attributes) {
+                if is_emoticon(attributes) && !self.dropping_table_content() {
+                    let in_pre = self.pre
+                        || self
+                            .table
+                            .as_ref()
+                            .and_then(|tb| tb.cell.as_ref())
+                            .is_some_and(|cell| cell.pre);
                     let url = attribute(attributes, "src")
                         .map(|src| decode_entities(src).trim().to_owned())
                         .filter(|src| crate::matrix::is_valid_mxc(src));
                     // In code, inline or a block, it stays its name: what is written
                     // there is shown as written.
-                    if let Some(url) = url.filter(|_| !self.pre && !format.code) {
+                    if let Some(url) = url.filter(|_| !in_pre && !format.code) {
                         format.emote = Some(self.rich.emotes.len());
                         self.rich.emotes.push(Emote {
                             url,
@@ -706,51 +1254,89 @@ impl Builder {
                 }
                 return;
             }
-            "p" | "div" | "tr" => self.block_break(),
-            "td" | "th" => {
-                // Table cells on one row, separated.
-                if self.open && !self.current.segments.is_empty() {
-                    self.push_piece(" │ ", &Format::default());
-                }
-                if name == "th" {
-                    format.bold = true;
+            "p" | "div" => {
+                if let Some(tb) = &mut self.table {
+                    if let Some(cell) = &mut tb.cell {
+                        cell.block_break();
+                    }
+                } else {
+                    self.block_break();
                 }
             }
             "blockquote" => {
-                self.block_break();
-                self.quotes += 1;
+                if let Some(tb) = &mut self.table {
+                    if let Some(cell) = &mut tb.cell {
+                        cell.block_break();
+                    }
+                } else {
+                    self.block_break();
+                    self.quotes += 1;
+                }
             }
             "ul" => {
-                self.block_break();
-                self.lists.push(ListKind::Bullet);
+                if let Some(tb) = &mut self.table {
+                    if let Some(cell) = &mut tb.cell {
+                        cell.block_break();
+                    }
+                } else {
+                    self.block_break();
+                    self.lists.push(ListKind::Bullet);
+                }
             }
             "ol" => {
-                self.block_break();
-                let start = attribute(attributes, "start")
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(1);
-                self.lists.push(ListKind::Numbered(start));
+                if let Some(tb) = &mut self.table {
+                    if let Some(cell) = &mut tb.cell {
+                        cell.block_break();
+                    }
+                } else {
+                    self.block_break();
+                    let start = attribute(attributes, "start")
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(1);
+                    self.lists.push(ListKind::Numbered(start));
+                }
             }
             "li" => {
-                self.block_break();
-                self.marker = Some(match self.lists.last_mut() {
-                    Some(ListKind::Numbered(n)) => {
-                        let marker = format!("{n}. ");
-                        *n += 1;
-                        marker
+                if let Some(tb) = &mut self.table {
+                    if let Some(cell) = &mut tb.cell {
+                        cell.block_break();
+                        cell.push_piece("• ", &Format::default());
                     }
-                    _ => "• ".to_owned(),
-                });
+                } else {
+                    self.block_break();
+                    self.marker = Some(match self.lists.last_mut() {
+                        Some(ListKind::Numbered(n)) => {
+                            let marker = format!("{n}. ");
+                            *n += 1;
+                            marker
+                        }
+                        _ => "• ".to_owned(),
+                    });
+                }
             }
             "pre" => {
-                self.block_break();
-                self.pre = true;
-                format.code = true;
-                self.block = Some(self.rich.code_blocks.len());
-                self.rich.code_blocks.push(CodeBlock::default());
+                if let Some(tb) = &mut self.table {
+                    format.code = true;
+                    if let Some(cell) = &mut tb.cell {
+                        cell.block_break();
+                        cell.pre = true;
+                    }
+                } else {
+                    self.block_break();
+                    self.pre = true;
+                    format.code = true;
+                    self.block = Some(self.rich.code_blocks.len());
+                    self.rich.code_blocks.push(CodeBlock::default());
+                }
             }
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
-                self.block_break();
+                if let Some(tb) = &mut self.table {
+                    if let Some(cell) = &mut tb.cell {
+                        cell.block_break();
+                    }
+                } else {
+                    self.block_break();
+                }
                 format.bold = true;
             }
             "b" | "strong" => format.bold = true,
@@ -766,7 +1352,9 @@ impl Builder {
                 }
             }
             "a" => {
-                if let Some(href) = attribute(attributes, "href") {
+                if !self.dropping_table_content()
+                    && let Some(href) = attribute(attributes, "href")
+                {
                     let href = sanitize(&decode_entities(href)).trim().to_owned();
                     // Only addresses that are safe to hand to the system opener.
                     let safe = (["https://", "http://", "mailto:", "matrix:"]
@@ -795,10 +1383,95 @@ impl Builder {
         self.formats.push((name.to_owned(), format));
     }
 
+    fn pop_format_above(&mut self, floor: usize, name: &str) {
+        if let Some(at) = self.formats[floor..]
+            .iter()
+            .rposition(|(open, _)| open == name)
+        {
+            self.formats.truncate(floor + at);
+        }
+    }
+
     fn close_tag(&mut self, name: &str) {
         if name == "mx-reply" {
             self.skip = self.skip.saturating_sub(1);
             return;
+        }
+        if self.table.is_some() {
+            let floor = self.table.as_ref().map_or(0, |tb| {
+                tb.cell.as_ref().map_or(tb.format_depth, |c| c.format_depth)
+            });
+            match name {
+                "table" => {
+                    let nested = self.table.as_ref().is_some_and(|tb| tb.nested_depth > 0);
+                    if nested {
+                        if let Some(tb) = &mut self.table {
+                            tb.nested_depth -= 1;
+                        }
+                        self.pop_format_above(floor, name);
+                    } else {
+                        self.finish_table();
+                    }
+                    return;
+                }
+                "thead" => {
+                    if let Some(tb) = &mut self.table
+                        && tb.nested_depth == 0
+                    {
+                        tb.in_thead = false;
+                    }
+                    let tbl_floor = self.table.as_ref().map_or(0, |tb| tb.format_depth);
+                    self.pop_format_above(tbl_floor, name);
+                    return;
+                }
+                "tr" => {
+                    let nested = self.table.as_ref().is_some_and(|tb| tb.nested_depth > 0);
+                    if nested {
+                        if let Some(tb) = &mut self.table
+                            && let Some(cell) = &mut tb.cell
+                        {
+                            cell.block_break();
+                        }
+                        self.pop_format_above(floor, name);
+                    } else {
+                        self.finish_table_row();
+                    }
+                    return;
+                }
+                "td" | "th" => {
+                    let nested = self.table.as_ref().is_some_and(|tb| tb.nested_depth > 0);
+                    if nested {
+                        self.pop_format_above(floor, name);
+                    } else {
+                        self.finish_table_cell();
+                    }
+                    return;
+                }
+                "pre" => {
+                    if let Some(tb) = &mut self.table
+                        && let Some(cell) = &mut tb.cell
+                    {
+                        cell.pre = false;
+                        cell.block_break();
+                    }
+                    self.pop_format_above(floor, name);
+                    return;
+                }
+                "p" | "div" | "li" | "blockquote" | "ul" | "ol" | "h1" | "h2" | "h3" | "h4"
+                | "h5" | "h6" => {
+                    if let Some(tb) = &mut self.table
+                        && let Some(cell) = &mut tb.cell
+                    {
+                        cell.block_break();
+                    }
+                    self.pop_format_above(floor, name);
+                    return;
+                }
+                _ => {
+                    self.pop_format_above(floor, name);
+                    return;
+                }
+            }
         }
         // Tolerate unbalanced markup: close up to the matching open tag, if any.
         if let Some(at) = self.formats.iter().rposition(|(open, _)| open == name) {
@@ -866,6 +1539,8 @@ pub fn from_html(html: &str) -> Rich {
         pre: false,
         block: None,
         skip: 0,
+        table: None,
+        table_rows_total: 0,
     };
     for token in tokenize(html) {
         match token {
@@ -899,6 +1574,7 @@ pub fn from_html(html: &str) -> Rich {
             }
         }
     }
+    builder.finish_table();
     builder.end_line();
     if builder.rich.lines.is_empty() {
         builder.rich.lines.push(RichLine::default());
@@ -930,58 +1606,629 @@ impl std::fmt::Debug for WrappedRow {
     }
 }
 
+/// Word-wraps `segments` so the first output line fits in `first_room` columns and any
+/// continuation lines fit in `cont_room` columns. Always returns at least one line.
+fn wrap_segments(
+    segments: &[Segment],
+    emotes: &[Emote],
+    first_room: usize,
+    cont_room: usize,
+) -> Vec<Vec<Segment>> {
+    let first_room = first_room.max(1);
+    let cont_room = cont_room.max(1);
+    let mut out: Vec<Vec<Segment>> = Vec::new();
+    let mut current: Vec<Segment> = Vec::new();
+    let mut used = 0usize;
+
+    let finish_row = |current: &mut Vec<Segment>, out: &mut Vec<Vec<Segment>>, used: &mut usize| {
+        let mut finished = std::mem::take(current);
+        // A space that fitted before the wrap point is not shown at the row's end
+        // (the cells of an emoji's picture are not space).
+        if let Some(last) = finished.last_mut()
+            && last.emote_box().is_none()
+        {
+            last.text.truncate(last.text.trim_end().len());
+        }
+        finished.retain(|s| !s.text.is_empty());
+        out.push(finished);
+        *used = 0;
+    };
+
+    // Group word-bound pieces across segments so closing punctuation stays attached
+    // to the preceding word (including across inline formatting like `<b>now</b>.`).
+    enum Atom<'a> {
+        Whitespace(&'a str, &'a Format, usize),
+        Word {
+            parts: Vec<(&'a str, &'a Format, bool)>,
+            width: usize,
+        },
+    }
+    let emote_width = width(EMOTE_BOX);
+    let emote_fits = first_room.min(cont_room) >= emote_width;
+    let mut atoms: Vec<Atom<'_>> = Vec::new();
+    for segment in segments {
+        // A custom emoji's picture: two cells that are never split. Where not even
+        // they fit, the emoji keeps its name.
+        if segment
+            .format
+            .emote
+            .and_then(|e| emotes.get(e))
+            .is_some_and(|emote| emote.picture)
+            && emote_fits
+        {
+            atoms.push(Atom::Word {
+                parts: vec![(EMOTE_BOX, &segment.format, true)],
+                width: emote_width,
+            });
+            continue;
+        }
+        for word in segment.text.split_word_bounds() {
+            let ww = width(word);
+            if word.trim().is_empty() {
+                atoms.push(Atom::Whitespace(word, &segment.format, ww));
+            } else if crate::text::is_closing_punct(word)
+                && let Some(Atom::Word { parts, width }) = atoms.last_mut()
+            {
+                parts.push((word, &segment.format, false));
+                *width += ww;
+            } else {
+                atoms.push(Atom::Word {
+                    parts: vec![(word, &segment.format, false)],
+                    width: ww,
+                });
+            }
+        }
+    }
+
+    for atom in atoms {
+        let cur_room = if out.is_empty() {
+            first_room
+        } else {
+            cont_room
+        };
+        match atom {
+            Atom::Whitespace(ws, format, ww) => {
+                if used + ww <= cur_room {
+                    push_segment(&mut current, ws, format);
+                    used += ww;
+                } else {
+                    // Whitespace at a wrap point is dropped.
+                    finish_row(&mut current, &mut out, &mut used);
+                }
+            }
+            Atom::Word { parts, width: ww } => {
+                if used + ww <= cur_room {
+                    for (text, format, _) in parts {
+                        push_segment(&mut current, text, format);
+                    }
+                    used += ww;
+                } else if ww <= cont_room && (used > 0 || !out.is_empty()) {
+                    finish_row(&mut current, &mut out, &mut used);
+                    for (text, format, _) in parts {
+                        push_segment(&mut current, text, format);
+                    }
+                    used = ww;
+                } else {
+                    // Grouped token wider than the row: fall back to its individual parts
+                    // (so a fitting word moves whole to a fresh row instead of splitting
+                    // on the current row; only a bare overlong word splits by grapheme).
+                    for (text, format, is_emote) in parts {
+                        let part_room = if out.is_empty() {
+                            first_room
+                        } else {
+                            cont_room
+                        };
+                        let pw = if is_emote { emote_width } else { width(text) };
+                        if used + pw <= part_room {
+                            push_segment(&mut current, text, format);
+                            used += pw;
+                        } else if pw <= cont_room && used > 0 {
+                            finish_row(&mut current, &mut out, &mut used);
+                            push_segment(&mut current, text, format);
+                            used = pw;
+                        } else if is_emote {
+                            if used > 0 {
+                                finish_row(&mut current, &mut out, &mut used);
+                            }
+                            push_segment(&mut current, text, format);
+                            used += emote_width;
+                        } else {
+                            for g in text.graphemes(true) {
+                                let g_room = if out.is_empty() {
+                                    first_room
+                                } else {
+                                    cont_room
+                                };
+                                let gw = width(g);
+                                if used + gw > g_room && used > 0 {
+                                    finish_row(&mut current, &mut out, &mut used);
+                                }
+                                push_segment(&mut current, g, format);
+                                used += gw;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out.push(current);
+    out
+}
+
+fn segments_display_width(segments: &[Segment]) -> usize {
+    segments.iter().map(|s| width(&s.text)).sum()
+}
+
+/// Natural (unwrapped) width and widest indivisible grapheme of `segments`, accounting for
+/// custom emoji pictures (`EMOTE_BOX`, 2 cells).
+fn segments_metrics(segments: &[Segment], emotes: &[Emote]) -> (usize, usize) {
+    let emote_w = width(EMOTE_BOX);
+    let mut total = 0usize;
+    let mut max_g = 0usize;
+    for seg in segments {
+        if seg
+            .format
+            .emote
+            .and_then(|e| emotes.get(e))
+            .is_some_and(|e| e.picture)
+        {
+            total += emote_w;
+            max_g = max_g.max(emote_w);
+        } else {
+            total += width(&seg.text);
+            for g in seg.text.graphemes(true) {
+                max_g = max_g.max(width(g));
+            }
+        }
+    }
+    (total, max_g)
+}
+
+fn cell_is_empty(cell: &TableCell) -> bool {
+    cell.lines.iter().all(Vec::is_empty)
+}
+
+fn wrap_cell_lines(cell: &TableCell, emotes: &[Emote], col_w: usize) -> Vec<Vec<Segment>> {
+    if cell.lines.is_empty() {
+        return vec![Vec::new()];
+    }
+    let mut out = Vec::new();
+    for line in &cell.lines {
+        if line.is_empty() {
+            out.push(Vec::new());
+        } else {
+            out.extend(wrap_segments(line, emotes, col_w, col_w));
+        }
+    }
+    if out.is_empty() {
+        out.push(Vec::new());
+    }
+    out
+}
+
+fn table_border_row(
+    prefix: String,
+    line_index: usize,
+    widths: &[usize],
+    left: char,
+    mid: char,
+    right: char,
+) -> WrappedRow {
+    let mut text = String::new();
+    text.push(left);
+    for (idx, &w) in widths.iter().enumerate() {
+        if idx > 0 {
+            text.push(mid);
+        }
+        for _ in 0..w + 2 {
+            text.push('─');
+        }
+    }
+    text.push(right);
+    WrappedRow {
+        prefix,
+        segments: vec![Segment {
+            text,
+            format: Format {
+                muted: true,
+                ..Format::default()
+            },
+        }],
+        block: None,
+        line: line_index,
+    }
+}
+
+fn truncation_note(dropped_rows: usize, dropped_cols: usize) -> Option<String> {
+    let rows_part = (dropped_rows > 0).then(|| {
+        format!(
+            "{dropped_rows} more {}",
+            if dropped_rows == 1 { "row" } else { "rows" }
+        )
+    });
+    let cols_part = (dropped_cols > 0).then(|| {
+        format!(
+            "{dropped_cols} more {}",
+            if dropped_cols == 1 {
+                "column"
+            } else {
+                "columns"
+            }
+        )
+    });
+    match (rows_part, cols_part) {
+        (Some(r), Some(c)) => Some(format!("… ({r}, {c} omitted)")),
+        (Some(r), None) => Some(format!("… ({r} omitted)")),
+        (None, Some(c)) => Some(format!("… ({c} omitted)")),
+        (None, None) => None,
+    }
+}
+
+fn flatten_header(cell: &TableCell) -> Vec<Segment> {
+    let mut out = Vec::new();
+    for (i, line) in cell.lines.iter().enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        if !out.is_empty() && i > 0 {
+            push_segment(
+                &mut out,
+                " ",
+                &Format {
+                    bold: true,
+                    ..Format::default()
+                },
+            );
+        }
+        for seg in line {
+            let mut fmt = seg.format.clone();
+            fmt.bold = true;
+            push_segment(&mut out, &seg.text, &fmt);
+        }
+    }
+    out
+}
+
+fn wrap_table_into(
+    rows: &mut Vec<WrappedRow>,
+    line_index: usize,
+    line: &RichLine,
+    table: &Table,
+    emotes: &[Emote],
+    room: usize,
+    prefix_used: bool,
+) {
+    let num_cols = table.rows.iter().map(|r| r.cells.len()).max().unwrap_or(0);
+    if table.rows.is_empty() || num_cols == 0 {
+        return;
+    }
+
+    let mut used_first_prefix = prefix_used;
+    let mut take_prefix = || -> String {
+        if used_first_prefix {
+            line.hanging.clone()
+        } else {
+            used_first_prefix = true;
+            line.prefix.clone()
+        }
+    };
+
+    let mut nat = vec![1usize; num_cols];
+    let mut max_g = vec![1usize; num_cols];
+    for row in &table.rows {
+        for (col, cell) in row.cells.iter().enumerate() {
+            for cline in &cell.lines {
+                let (w, g) = segments_metrics(cline, emotes);
+                nat[col] = nat[col].max(w);
+                max_g[col] = max_g[col].max(g);
+            }
+        }
+    }
+    let min_widths: Vec<usize> = nat
+        .iter()
+        .zip(&max_g)
+        .map(|(&n, &g)| n.min(MIN_TABLE_COL_WIDTH).max(g))
+        .collect();
+    let overhead = 3 * num_cols + 1;
+    let min_total = overhead + min_widths.iter().sum::<usize>();
+
+    let border_fmt = Format {
+        muted: true,
+        ..Format::default()
+    };
+
+    if room >= min_total {
+        // Box-drawing grid mode: shrink widest columns first until everything fits.
+        let avail = room - overhead;
+        let mut widths = nat;
+        let mut sum: usize = widths.iter().sum();
+        while sum > avail {
+            let mut widest = None;
+            for (j, &w) in widths.iter().enumerate() {
+                if w > min_widths[j] && widest.is_none_or(|(_, best)| w > best) {
+                    widest = Some((j, w));
+                }
+            }
+            let Some((j, _)) = widest else {
+                break;
+            };
+            widths[j] -= 1;
+            sum -= 1;
+        }
+
+        let empty_cell = TableCell::default();
+        let wrapped_rows: Vec<Vec<Vec<Vec<Segment>>>> = table
+            .rows
+            .iter()
+            .map(|row| {
+                (0..num_cols)
+                    .map(|col| {
+                        let cell = row.cells.get(col).unwrap_or(&empty_cell);
+                        wrap_cell_lines(cell, emotes, widths[col])
+                    })
+                    .collect()
+            })
+            .collect();
+        let any_multiline_body = table
+            .rows
+            .iter()
+            .zip(&wrapped_rows)
+            .any(|(row, cells)| !row.header && cells.iter().any(|lines| lines.len() > 1));
+
+        rows.push(table_border_row(
+            take_prefix(),
+            line_index,
+            &widths,
+            '┌',
+            '┬',
+            '┐',
+        ));
+        for (r_idx, (row, cells)) in table.rows.iter().zip(&wrapped_rows).enumerate() {
+            let height = cells.iter().map(Vec::len).max().unwrap_or(1);
+            for sub in 0..height {
+                let mut segments = Vec::new();
+                push_segment(&mut segments, "│", &border_fmt);
+                for col in 0..num_cols {
+                    let segs = cells[col].get(sub).map(Vec::as_slice).unwrap_or(&[]);
+                    let seg_w = segments_display_width(segs);
+                    let pad = widths[col].saturating_sub(seg_w);
+                    let align = row
+                        .cells
+                        .get(col)
+                        .map_or(CellAlign::Left, |cell| cell.align);
+                    let (left_pad, right_pad) = match align {
+                        CellAlign::Left => (1, 1 + pad),
+                        CellAlign::Right => (1 + pad, 1),
+                        CellAlign::Center => (1 + pad / 2, 1 + pad - pad / 2),
+                    };
+                    push_segment(&mut segments, &" ".repeat(left_pad), &Format::default());
+                    for seg in segs {
+                        push_segment(&mut segments, &seg.text, &seg.format);
+                    }
+                    push_segment(&mut segments, &" ".repeat(right_pad), &Format::default());
+                    push_segment(&mut segments, "│", &border_fmt);
+                }
+                rows.push(WrappedRow {
+                    prefix: take_prefix(),
+                    segments,
+                    block: None,
+                    line: line_index,
+                });
+            }
+            if r_idx + 1 < table.rows.len() {
+                let next_is_body = !table.rows[r_idx + 1].header;
+                let need_sep = (row.header && next_is_body) || (!row.header && any_multiline_body);
+                if need_sep {
+                    rows.push(table_border_row(
+                        take_prefix(),
+                        line_index,
+                        &widths,
+                        '├',
+                        '┼',
+                        '┤',
+                    ));
+                }
+            }
+        }
+        rows.push(table_border_row(
+            take_prefix(),
+            line_index,
+            &widths,
+            '└',
+            '┴',
+            '┘',
+        ));
+    } else {
+        // Narrow fallback: each row as a block of "Header: value" lines.
+        let (headers, data_rows): (&[TableCell], &[TableRow]) =
+            if table.rows.len() > 1 && table.rows[0].header {
+                (&table.rows[0].cells, &table.rows[1..])
+            } else {
+                (&[], &table.rows)
+            };
+        let indent_cont = room >= 8;
+        let cont_room = if indent_cont { room - 2 } else { room };
+        let cont_prefix = if indent_cont {
+            format!("{}  ", line.hanging)
+        } else {
+            line.hanging.clone()
+        };
+
+        let mut emitted_block = false;
+        for row in data_rows {
+            let cols = row.cells.len().max(headers.len());
+            let mut block_rows = Vec::new();
+            for col in 0..cols {
+                let hdr = headers.get(col).filter(|c| !cell_is_empty(c));
+                let cell = row.cells.get(col).filter(|c| !cell_is_empty(c));
+                match (hdr, cell) {
+                    (None, None) => {}
+                    (Some(hdr), None) => {
+                        let mut segs = flatten_header(hdr);
+                        push_segment(
+                            &mut segs,
+                            ":",
+                            &Format {
+                                bold: true,
+                                ..Format::default()
+                            },
+                        );
+                        for (j, wline) in wrap_segments(&segs, emotes, room, cont_room)
+                            .into_iter()
+                            .enumerate()
+                        {
+                            block_rows.push((j > 0, wline));
+                        }
+                    }
+                    (None, Some(cell)) => {
+                        for cline in &cell.lines {
+                            if cline.is_empty() {
+                                continue;
+                            }
+                            for (j, wline) in wrap_segments(cline, emotes, room, cont_room)
+                                .into_iter()
+                                .enumerate()
+                            {
+                                block_rows.push((j > 0, wline));
+                            }
+                        }
+                    }
+                    (Some(hdr), Some(cell)) => {
+                        let mut non_empty = cell.lines.iter().filter(|l| !l.is_empty());
+                        let mut first_segs = flatten_header(hdr);
+                        push_segment(
+                            &mut first_segs,
+                            ":",
+                            &Format {
+                                bold: true,
+                                ..Format::default()
+                            },
+                        );
+                        push_segment(&mut first_segs, " ", &Format::default());
+                        if let Some(first_line) = non_empty.next() {
+                            for seg in first_line {
+                                push_segment(&mut first_segs, &seg.text, &seg.format);
+                            }
+                        }
+                        for (j, wline) in wrap_segments(&first_segs, emotes, room, cont_room)
+                            .into_iter()
+                            .enumerate()
+                        {
+                            block_rows.push((j > 0, wline));
+                        }
+                        for extra_line in non_empty {
+                            for wline in wrap_segments(extra_line, emotes, cont_room, cont_room) {
+                                block_rows.push((true, wline));
+                            }
+                        }
+                    }
+                }
+            }
+            if block_rows.is_empty() {
+                continue;
+            }
+            if emitted_block {
+                rows.push(WrappedRow {
+                    prefix: take_prefix(),
+                    segments: vec![Segment {
+                        text: "─".repeat(room.min(3)),
+                        format: border_fmt.clone(),
+                    }],
+                    block: None,
+                    line: line_index,
+                });
+            }
+            emitted_block = true;
+            for (is_cont, segments) in block_rows {
+                let prefix = if is_cont {
+                    cont_prefix.clone()
+                } else {
+                    take_prefix()
+                };
+                rows.push(WrappedRow {
+                    prefix,
+                    segments,
+                    block: None,
+                    line: line_index,
+                });
+            }
+        }
+    }
+
+    if let Some(note) = truncation_note(table.dropped_rows, table.dropped_cols) {
+        let seg = [Segment {
+            text: note,
+            format: border_fmt,
+        }];
+        for wline in wrap_segments(&seg, emotes, room, room) {
+            rows.push(WrappedRow {
+                prefix: take_prefix(),
+                segments: wline,
+                block: None,
+                line: line_index,
+            });
+        }
+    }
+}
+
 /// Wraps to `max` columns, breaking at word boundaries and keeping each line's prefix.
 pub fn wrap(rich: &Rich, max: usize) -> Vec<WrappedRow> {
     let max = max.max(1);
     let mut rows = Vec::new();
     for (index, line) in rich.lines.iter().enumerate() {
         let room = max.saturating_sub(width(&line.prefix)).max(1);
-        let mut row = WrappedRow {
-            prefix: line.prefix.clone(),
-            segments: Vec::new(),
-            block: line.block,
-            line: index,
-        };
-        let mut used = 0;
-        let next_row = |row: &mut WrappedRow, rows: &mut Vec<WrappedRow>, used: &mut usize| {
-            let mut finished = std::mem::replace(
-                row,
-                WrappedRow {
-                    prefix: line.hanging.clone(),
-                    segments: Vec::new(),
-                    block: line.block,
-                    line: index,
-                },
-            );
-            // A space that fitted before the wrap point is not shown at the row's end
-            // (the cells of an emoji's picture are not space).
-            if !line.preformatted
-                && let Some(last) = finished.segments.last_mut()
-                && last.emote_box().is_none()
-            {
-                last.text.truncate(last.text.trim_end().len());
+        if let Some(table_idx) = line.table {
+            let has_intro = !line.segments.is_empty();
+            if has_intro {
+                for (j, segments) in wrap_segments(&line.segments, &rich.emotes, room, room)
+                    .into_iter()
+                    .enumerate()
+                {
+                    rows.push(WrappedRow {
+                        prefix: if j == 0 {
+                            line.prefix.clone()
+                        } else {
+                            line.hanging.clone()
+                        },
+                        segments,
+                        block: line.block,
+                        line: index,
+                    });
+                }
             }
-            rows.push(finished);
-            *used = 0;
-        };
-        let push = |row: &mut WrappedRow, text: &str, format: &Format| match row.segments.last_mut()
-        {
-            Some(last) if last.format == *format => last.text.push_str(text),
-            _ => row.segments.push(Segment {
-                text: text.to_owned(),
-                format: format.clone(),
-            }),
-        };
+            if let Some(table) = rich.tables.get(table_idx) {
+                wrap_table_into(&mut rows, index, line, table, &rich.emotes, room, has_intro);
+            }
+            continue;
+        }
 
         if line.preformatted {
+            let mut row = WrappedRow {
+                prefix: line.prefix.clone(),
+                segments: Vec::new(),
+                block: line.block,
+                line: index,
+            };
+            let mut used = 0;
             for segment in &line.segments {
                 // Code is cut at the edge rather than re-flowed.
                 for g in segment.text.graphemes(true) {
                     let gw = width(g);
                     if used + gw > room && used > 0 {
-                        next_row(&mut row, &mut rows, &mut used);
+                        let finished = std::mem::replace(
+                            &mut row,
+                            WrappedRow {
+                                prefix: line.hanging.clone(),
+                                segments: Vec::new(),
+                                block: line.block,
+                                line: index,
+                            },
+                        );
+                        rows.push(finished);
+                        used = 0;
                     }
-                    push(&mut row, g, &segment.format);
+                    push_segment(&mut row.segments, g, &segment.format);
                     used += gw;
                 }
             }
@@ -989,109 +2236,21 @@ pub fn wrap(rich: &Rich, max: usize) -> Vec<WrappedRow> {
             continue;
         }
 
-        // Group word-bound pieces across segments so closing punctuation stays attached
-        // to the preceding word (including across inline formatting like `<b>now</b>.`).
-        enum Atom<'a> {
-            Whitespace(&'a str, &'a Format, usize),
-            Word {
-                parts: Vec<(&'a str, &'a Format, bool)>,
-                width: usize,
-            },
-        }
-        let emote_width = width(EMOTE_BOX);
-        let mut atoms: Vec<Atom<'_>> = Vec::new();
-        for segment in &line.segments {
-            // A custom emoji's picture: two cells that are never split. Where not even
-            // they fit, the emoji keeps its name.
-            if segment
-                .format
-                .emote
-                .and_then(|e| rich.emotes.get(e))
-                .is_some_and(|emote| emote.picture)
-                && room >= emote_width
-            {
-                atoms.push(Atom::Word {
-                    parts: vec![(EMOTE_BOX, &segment.format, true)],
-                    width: emote_width,
-                });
-                continue;
-            }
-            for word in segment.text.split_word_bounds() {
-                let ww = width(word);
-                if word.trim().is_empty() {
-                    atoms.push(Atom::Whitespace(word, &segment.format, ww));
-                } else if crate::text::is_closing_punct(word)
-                    && let Some(Atom::Word { parts, width }) = atoms.last_mut()
-                {
-                    parts.push((word, &segment.format, false));
-                    *width += ww;
+        for (j, segments) in wrap_segments(&line.segments, &rich.emotes, room, room)
+            .into_iter()
+            .enumerate()
+        {
+            rows.push(WrappedRow {
+                prefix: if j == 0 {
+                    line.prefix.clone()
                 } else {
-                    atoms.push(Atom::Word {
-                        parts: vec![(word, &segment.format, false)],
-                        width: ww,
-                    });
-                }
-            }
+                    line.hanging.clone()
+                },
+                segments,
+                block: line.block,
+                line: index,
+            });
         }
-
-        for atom in atoms {
-            match atom {
-                Atom::Whitespace(ws, format, ww) => {
-                    if used + ww <= room {
-                        push(&mut row, ws, format);
-                        used += ww;
-                    } else {
-                        // Whitespace at a wrap point is dropped.
-                        next_row(&mut row, &mut rows, &mut used);
-                    }
-                }
-                Atom::Word { parts, width: ww } => {
-                    if used + ww <= room {
-                        for (text, format, _) in parts {
-                            push(&mut row, text, format);
-                        }
-                        used += ww;
-                    } else if ww <= room {
-                        next_row(&mut row, &mut rows, &mut used);
-                        for (text, format, _) in parts {
-                            push(&mut row, text, format);
-                        }
-                        used = ww;
-                    } else {
-                        // Grouped token wider than the row: fall back to its individual parts
-                        // (so a fitting word moves whole to a fresh row instead of splitting
-                        // on the current row; only a bare overlong word splits by grapheme).
-                        for (text, format, is_emote) in parts {
-                            let pw = if is_emote { emote_width } else { width(text) };
-                            if used + pw <= room {
-                                push(&mut row, text, format);
-                                used += pw;
-                            } else if pw <= room {
-                                next_row(&mut row, &mut rows, &mut used);
-                                push(&mut row, text, format);
-                                used = pw;
-                            } else if is_emote {
-                                if used > 0 {
-                                    next_row(&mut row, &mut rows, &mut used);
-                                }
-                                push(&mut row, text, format);
-                                used += emote_width;
-                            } else {
-                                for g in text.graphemes(true) {
-                                    let gw = width(g);
-                                    if used + gw > room && used > 0 {
-                                        next_row(&mut row, &mut rows, &mut used);
-                                    }
-                                    push(&mut row, g, format);
-                                    used += gw;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        rows.push(row);
     }
     rows
 }
@@ -1326,17 +2485,18 @@ mod tests {
     fn control_characters_never_reach_the_screen() {
         for rich in [
             from_html("<b>a\u{1b}[2Jb</b>&#27;&#x1b;c\u{9b}d\u{202e}e<pre>x\ty\u{1b}[0m\rz</pre>"),
+            from_html(
+                "<table><tr><th>h\u{1b}[31m1</th></tr><tr><td>v\u{202e}1\u{7}</td></tr></table>",
+            ),
             Rich::plain("a\u{1b}[2Jb\u{7}\tc\u{202e}d"),
         ] {
-            for line in &rich.lines {
-                for segment in &line.segments {
-                    assert!(
-                        !segment
-                            .text
-                            .contains(|c: char| c.is_control() || c == '\u{202e}'),
-                        "{segment:?}"
-                    );
-                }
+            for segment in rich.all_segments() {
+                assert!(
+                    !segment
+                        .text
+                        .contains(|c: char| c.is_control() || c == '\u{202e}'),
+                    "{segment:?}"
+                );
             }
         }
     }
@@ -1391,10 +2551,17 @@ mod tests {
     #[test]
     fn tables_and_deep_nesting() {
         assert_eq!(
-            texts(&from_html(
-                "<table><tr><th>a</th><th>b</th></tr><tr><td>1</td><td>2</td></tr></table>"
-            )),
-            ["a │ b", "1 │ 2"]
+            rows(
+                "<table><tr><th>a</th><th>b</th></tr><tr><td>1</td><td>2</td></tr></table>",
+                40,
+            ),
+            [
+                "┌───┬───┐",
+                "│ a │ b │",
+                "├───┼───┤",
+                "│ 1 │ 2 │",
+                "└───┴───┘",
+            ]
         );
         let deep = format!(
             "{}x{}",
@@ -1639,5 +2806,341 @@ mod tests {
         // Bare overlong word (12 > 11): unchanged grapheme-split behaviour.
         assert_eq!(rows("see abcdefghijkl", 11), ["see abcdefg", "hijkl"]);
         assert_eq!(rows("abcdefghijkl", 11), ["abcdefghijk", "l"]);
+    }
+
+    #[test]
+    fn table_wide_aligned_with_column_alignment_and_inline_formats() {
+        let html = "<table>\
+            <thead><tr>\
+                <th align=\"left\">Name</th>\
+                <th style=\"text-align: center\">Status</th>\
+                <th align=\"right\">Count</th>\
+            </tr></thead>\
+            <tbody>\
+                <tr><td><strong>Alice</strong></td><td style=\"text-align: center\"><code>ok</code></td><td align=\"right\">42</td></tr>\
+                <tr><td><a href=\"https://example.org\">Bob</a></td><td style=\"text-align: center\"><em>wait</em></td><td align=\"right\">7</td></tr>\
+            </tbody>\
+        </table>";
+        let rich = from_html(html);
+        assert_eq!(rich.tables.len(), 1);
+        assert_eq!(rich.links, ["https://example.org"]);
+        assert_eq!(
+            rows(html, 60),
+            [
+                "┌───────┬────────┬───────┐",
+                "│ Name  │ Status │ Count │",
+                "├───────┼────────┼───────┤",
+                "│ Alice │   ok   │    42 │",
+                "│ Bob   │  wait  │     7 │",
+                "└───────┴────────┴───────┘",
+            ]
+        );
+        // Inline styles and muted border chrome survive wrapping.
+        let wrapped = wrap(&rich, 60);
+        assert!(wrapped[0].segments.iter().all(|s| s.format.muted));
+        assert!(
+            wrapped[1]
+                .segments
+                .iter()
+                .any(|s| s.text == "Name" && s.format.bold)
+        );
+        assert!(
+            wrapped[3]
+                .segments
+                .iter()
+                .any(|s| s.text == "Alice" && s.format.bold)
+        );
+        assert!(
+            wrapped[3]
+                .segments
+                .iter()
+                .any(|s| s.text == "ok" && s.format.code)
+        );
+        assert!(
+            wrapped[4]
+                .segments
+                .iter()
+                .any(|s| s.text == "Bob" && s.format.link == Some(0))
+        );
+        assert!(
+            wrapped[4]
+                .segments
+                .iter()
+                .any(|s| s.text == "wait" && s.format.italic)
+        );
+    }
+
+    #[test]
+    fn table_wraps_long_cells_and_separates_multiline_body_rows() {
+        let html = "<table>\
+            <tr><th>ID</th><th>Notes</th></tr>\
+            <tr><td>1</td><td>A longer note that wraps neatly inside its column</td></tr>\
+            <tr><td>2</td><td>Short</td></tr>\
+        </table>";
+        let out = rows(html, 28);
+        assert_eq!(
+            out,
+            [
+                "┌────┬─────────────────────┐",
+                "│ ID │ Notes               │",
+                "├────┼─────────────────────┤",
+                "│ 1  │ A longer note that  │",
+                "│    │ wraps neatly inside │",
+                "│    │ its column          │",
+                "├────┼─────────────────────┤",
+                "│ 2  │ Short               │",
+                "└────┴─────────────────────┘",
+            ]
+        );
+        assert!(out.iter().all(|r| width(r) == 28));
+    }
+
+    #[test]
+    fn table_falls_back_to_header_value_blocks_when_narrow() {
+        let html = "<table>\
+            <thead><tr><th>Server</th><th>Version</th><th>Memory</th><th>Notes</th></tr></thead>\
+            <tbody>\
+                <tr><td>Continuwuity</td><td>26.11</td><td>512 MB</td><td>Handles small rooms cleanly</td></tr>\
+                <tr><td>Tuwunel</td><td>2.1.0</td><td>640 MB</td><td>Live homeserver</td></tr>\
+            </tbody>\
+        </table>";
+        // Four wide columns need 13 + 24 = 37 cols; at 34 cols it flips to blocks.
+        let out = rows(html, 34);
+        assert_eq!(
+            out,
+            [
+                "Server: Continuwuity",
+                "Version: 26.11",
+                "Memory: 512 MB",
+                "Notes: Handles small rooms cleanly",
+                "───",
+                "Server: Tuwunel",
+                "Version: 2.1.0",
+                "Memory: 640 MB",
+                "Notes: Live homeserver",
+            ]
+        );
+        // Narrower still: wrapped values indent cleanly under their label.
+        let tighter = rows(html, 24);
+        assert!(tighter.iter().all(|r| width(r) <= 24), "{tighter:#?}");
+        assert!(
+            tighter.iter().any(|r| r.starts_with("  ")),
+            "expected hanging indent on wrapped value: {tighter:#?}"
+        );
+    }
+
+    #[test]
+    fn table_ragged_rows_empty_cells_and_headerless_tables() {
+        let ragged = "<table>\
+            <tr><th>A</th><th>B</th><th>C</th></tr>\
+            <tr><td>1</td></tr>\
+            <tr><td>2</td><td></td><td>three</td><td>extra</td></tr>\
+        </table>";
+        assert_eq!(
+            rows(ragged, 40),
+            [
+                "┌───┬───┬───────┬───────┐",
+                "│ A │ B │ C     │       │",
+                "├───┼───┼───────┼───────┤",
+                "│ 1 │   │       │       │",
+                "│ 2 │   │ three │ extra │",
+                "└───┴───┴───────┴───────┘",
+            ]
+        );
+        // Narrow fallback on ragged + empty cells: empty values show "B:", extra col without header shows bare value.
+        let ragged_wide = "<table>\
+            <tr><th>Alpha</th><th>Beta</th><th>Gamma</th></tr>\
+            <tr><td>first value</td></tr>\
+            <tr><td>second</td><td></td><td>third value</td><td>fourth value</td></tr>\
+        </table>";
+        assert_eq!(
+            rows(ragged_wide, 20),
+            [
+                "Alpha: first value",
+                "Beta:",
+                "Gamma:",
+                "───",
+                "Alpha: second",
+                "Beta:",
+                "Gamma: third value",
+                "fourth value",
+            ]
+        );
+        // Headerless table (all `<td>`): no header divider in grid, bare values in narrow fallback.
+        let headerless = "<table>\
+            <tr><td>alpha beta</td><td>gamma delta</td><td>epsilon zeta</td></tr>\
+            <tr><td>one two</td><td>three four</td><td>five six</td></tr>\
+        </table>";
+        assert!(
+            !rows(headerless, 60).iter().any(|r| r.starts_with('├')),
+            "headerless 1-line table should have no divider"
+        );
+        assert_eq!(
+            rows(headerless, 18),
+            [
+                "alpha beta",
+                "gamma delta",
+                "epsilon zeta",
+                "───",
+                "one two",
+                "three four",
+                "five six",
+            ]
+        );
+    }
+
+    #[test]
+    fn table_wide_cjk_emoji_and_custom_emote_widths_stay_aligned() {
+        let html = "<table>\
+            <tr><th>言語</th><th>状態</th><th>絵文字</th></tr>\
+            <tr><td>日本語</td><td>確認済</td><td>🦀</td></tr>\
+            <tr><td>Rust</td><td>OK</td><td><img data-mx-emoticon src=\"mxc://example.org/blob\" alt=\":blobcat:\"></td></tr>\
+        </table>";
+        let mut rich = from_html(html);
+        // Before custom emote picture loads: `:blobcat:` (width 9).
+        let text_rows = rows(html, 50);
+        let expected_w = width(&text_rows[0]);
+        assert!(
+            text_rows.iter().all(|r| width(r) == expected_w),
+            "borders misaligned before picture:\n{}",
+            text_rows.join("\n")
+        );
+        // After custom emote picture loads: 2-cell EMOTE_BOX keeps every row aligned.
+        rich.emotes[0].picture = true;
+        let pic_rows = wrap(&rich, 50);
+        let pic_w: usize = pic_rows[0].segments.iter().map(|s| width(&s.text)).sum();
+        for r in &pic_rows {
+            let rw: usize = r.segments.iter().map(|s| width(&s.text)).sum();
+            assert_eq!(rw, pic_w, "borders misaligned with picture: {r:?}");
+        }
+        assert!(
+            pic_rows
+                .iter()
+                .flat_map(|r| &r.segments)
+                .any(|s| s.emote_box() == Some(0))
+        );
+        // Sweep widths 1..60: never panics and never exceeds max (except single wide char at max=1).
+        for max in 1..60 {
+            for row in wrap(&rich, max) {
+                let total =
+                    width(&row.prefix) + row.segments.iter().map(|s| width(&s.text)).sum::<usize>();
+                assert!(total <= max.max(2), "max={max}: {row:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn table_hostile_huge_bounds_and_malformed_html() {
+        // Too many columns + links inside dropped columns must not leak into `rich.links`.
+        let many_cols = format!(
+            "<table><tr>{}</tr><tr>{}</tr></table>",
+            (0..50)
+                .map(|i| format!("<th>H{i}</th>"))
+                .collect::<String>(),
+            (0..50)
+                .map(|i| format!("<td><a href=\"https://example.org/{i}\">v{i}</a></td>"))
+                .collect::<String>(),
+        );
+        let rich_cols = from_html(&many_cols);
+        assert_eq!(rich_cols.tables[0].rows[0].cells.len(), MAX_TABLE_COLS);
+        assert_eq!(rich_cols.tables[0].dropped_cols, 50 - MAX_TABLE_COLS);
+        assert_eq!(rich_cols.links.len(), MAX_TABLE_COLS);
+        let rendered_cols = wrap(&rich_cols, 60)
+            .iter()
+            .map(|r| {
+                r.segments
+                    .iter()
+                    .map(|s| s.text.as_str())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            rendered_cols
+                .last()
+                .is_some_and(|line| line.contains("18 more columns omitted")),
+            "{rendered_cols:?}"
+        );
+
+        // Too many rows + emotes in dropped rows must not leak into `rich.emotes`.
+        let many_rows = format!(
+            "<table><tr><th>K</th></tr>{}</table>",
+            (0..MAX_TABLE_ROWS + 25)
+                .map(|i| format!(
+                    "<tr><td>r{i} <img data-mx-emoticon src=\"mxc://e.org/{i}\" alt=\":e{i}:\"></td></tr>"
+                ))
+                .collect::<String>(),
+        );
+        let rich_rows = from_html(&many_rows);
+        assert_eq!(rich_rows.tables[0].rows.len(), MAX_TABLE_ROWS);
+        assert_eq!(rich_rows.tables[0].dropped_rows, 26);
+        assert_eq!(rich_rows.emotes.len(), MAX_TABLE_ROWS - 1);
+
+        // Oversized cell text (UTF-8 multi-byte boundary) and too many `<br>` lines.
+        let huge_cell = format!(
+            "<table><tr><td>{}</td><td>{}</td></tr></table>",
+            "日".repeat(MAX_TABLE_CELL_BYTES),
+            "x<br>".repeat(MAX_TABLE_CELL_LINES + 20),
+        );
+        let rich_cell = from_html(&huge_cell);
+        let cell0_bytes: usize = rich_cell.tables[0].rows[0].cells[0]
+            .lines
+            .iter()
+            .flatten()
+            .map(|s| s.text.len())
+            .sum();
+        assert!(cell0_bytes <= MAX_TABLE_CELL_BYTES + "…".len());
+        assert!(
+            rich_cell.tables[0].rows[0].cells[0].lines[0]
+                .last()
+                .is_some_and(|s| s.text.ends_with('…'))
+        );
+        assert_eq!(
+            rich_cell.tables[0].rows[0].cells[1].lines.len(),
+            MAX_TABLE_CELL_LINES
+        );
+
+        // Total rows capped across multiple tables in one message.
+        let table_200 = format!(
+            "<table>{}</table>",
+            "<tr><td>x</td></tr>".repeat(MAX_TABLE_ROWS)
+        );
+        let multi = format!("{table_200}{table_200}{table_200}");
+        let rich_multi = from_html(&multi);
+        let kept_total: usize = rich_multi.tables.iter().map(|t| t.rows.len()).sum();
+        assert_eq!(kept_total, MAX_MESSAGE_TABLE_ROWS);
+
+        // Malformed / unclosed / nested / quoted tables never panic and don't bleed styles.
+        let tricky = "<blockquote><table><caption>Title</caption>\
+            <tr><td><b>unclosed</p><td>plain<br>line2\
+            <tr><td><table><tr><td>nested1</td><td>nested2</td></tr></table></td></tr>\
+        </table></blockquote>";
+        let rich_tricky = from_html(tricky);
+        let out = wrap(&rich_tricky, 40);
+        assert!(out.iter().all(|r| r.prefix == "┃ "));
+        // Unclosed `<b>` in cell 0 must not bleed into cell 1 ("plain") or row 1.
+        let plain_seg = rich_tricky.tables[0].rows[0].cells[1].lines[0]
+            .iter()
+            .find(|s| s.text.contains("plain"))
+            .unwrap();
+        assert!(!plain_seg.format.bold);
+        let row1_seg = rich_tricky.tables[0].rows[1].cells[0].lines[0]
+            .iter()
+            .find(|s| s.text.contains("nested1"))
+            .unwrap();
+        assert!(!row1_seg.format.bold);
+
+        // Empty table produces a harmless empty message without panicking.
+        assert_eq!(texts(&from_html("<table></table>")), [""]);
+    }
+
+    #[test]
+    fn table_debug_output_never_leaks_cell_text() {
+        let rich = from_html(
+            "<table><tr><th>SecretHeader</th></tr><tr><td>TopSecretValue</td></tr></table>",
+        );
+        let table_dbg = format!("{:?}", rich.tables[0]);
+        assert!(!table_dbg.contains("SecretHeader"), "{table_dbg}");
+        assert!(!table_dbg.contains("TopSecretValue"), "{table_dbg}");
+        assert!(table_dbg.contains("rows: 2"), "{table_dbg}");
     }
 }
