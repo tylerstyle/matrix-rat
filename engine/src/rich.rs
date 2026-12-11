@@ -677,10 +677,22 @@ fn push_segment(segments: &mut Vec<Segment>, text: &str, format: &Format) {
     }
 }
 
+/// Parses a bounded HTML `colspan` attribute (`1..=MAX_TABLE_COLS`). Invalid, zero,
+/// or missing values default to `1`. (`rowspan` is intentionally not laid out in
+/// terminal tables; cells with `rowspan` render safely in their own row.)
+fn parse_colspan(attributes: &str) -> usize {
+    attribute(attributes, "colspan")
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .map_or(1, |n| n.min(MAX_TABLE_COLS))
+}
+
 struct CellBuilder {
     lines: Vec<Vec<Segment>>,
     header: bool,
     align: CellAlign,
+    /// Number of empty filler cells appended after this cell for `colspan > 1`.
+    pad_empty: usize,
     bytes: usize,
     truncated: bool,
     pre: bool,
@@ -688,11 +700,12 @@ struct CellBuilder {
 }
 
 impl CellBuilder {
-    fn new(header: bool, align: CellAlign, format_depth: usize) -> Self {
+    fn new(header: bool, align: CellAlign, pad_empty: usize, format_depth: usize) -> Self {
         Self {
             lines: Vec::new(),
             header,
             align,
+            pad_empty,
             bytes: 0,
             truncated: false,
             pre: false,
@@ -954,11 +967,24 @@ impl Builder {
         let Some(tb) = &mut self.table else {
             return;
         };
+        // Always reset formats to right above the `<table>` entry, even for dropped cells,
+        // dropped rows, stray markup inside `<tr>`, or unclosed tags inside `<caption>`.
+        let table_floor = tb.format_depth + 1;
+        self.formats.truncate(table_floor);
+        tb.nested_depth = 0;
         tb.cell_dropped = false;
         if let Some(cell) = tb.cell.take() {
-            self.formats.truncate(cell.format_depth);
+            let is_header = cell.header;
+            let pad_empty = cell.pad_empty;
             if let Some(row) = &mut tb.row {
                 row.cells.push(cell.finish());
+                for _ in 0..pad_empty {
+                    row.cells.push(TableCell {
+                        lines: Vec::new(),
+                        header: is_header,
+                        align: CellAlign::default(),
+                    });
+                }
             }
         }
     }
@@ -1026,20 +1052,31 @@ impl Builder {
     }
 
     fn push_text(&mut self, text: &str) {
-        let format = self.format();
+        let mut format = self.format();
         if let Some(tb) = &mut self.table {
             if let Some(cell) = &mut tb.cell {
                 cell.push_text(text, &format);
                 return;
             }
-            // Ignore formatting whitespace between structural table tags, and drop
-            // content inside dropped rows/cells or between cells.
-            if tb.row_dropped
+            // Non-whitespace text outside any cell after a row ends an unclosed table so
+            // trailing text is rendered after the table rather than silently dropped.
+            if tb.nested_depth == 0
+                && !tb.cell_dropped
+                && !tb.row_dropped
+                && tb.row.is_none()
+                && !tb.table.rows.is_empty()
+                && !text.trim().is_empty()
+            {
+                self.finish_table();
+                format = self.format();
+            } else if tb.row_dropped
                 || tb.cell_dropped
                 || tb.row.is_some()
                 || !tb.table.rows.is_empty()
                 || text.trim().is_empty()
             {
+                // Ignore formatting whitespace between structural table tags, and drop
+                // content inside dropped rows/cells or between cells.
                 return;
             }
             // Non-whitespace text before the first row (e.g. `<caption>`) renders above.
@@ -1084,6 +1121,29 @@ impl Builder {
     }
 
     fn open_tag(&mut self, name: &str, attributes: &str) {
+        // A block element that cannot appear outside a table cell closes an unclosed
+        // `<table>` once rows have started, so following content is preserved.
+        if matches!(
+            name,
+            "p" | "h1"
+                | "h2"
+                | "h3"
+                | "h4"
+                | "h5"
+                | "h6"
+                | "ul"
+                | "ol"
+                | "blockquote"
+                | "pre"
+                | "hr"
+        ) && self.table.as_ref().is_some_and(|tb| {
+            tb.nested_depth == 0
+                && tb.cell.is_none()
+                && !tb.cell_dropped
+                && (!tb.table.rows.is_empty() || tb.row.is_some() || tb.row_dropped)
+        }) {
+            self.finish_table();
+        }
         let mut format = self.format();
         match name {
             "mx-reply" => {
@@ -1168,22 +1228,31 @@ impl Builder {
                         self.start_table_row();
                     }
                     // Re-read format after closing the previous cell so unclosed tags
-                    // inside it never bleed into the next cell.
+                    // inside it (or stray markup inside `<tr>`/`<caption>`) never bleed.
                     format = self.format();
                     let format_depth = self.formats.len();
+                    let span = parse_colspan(attributes);
                     if let Some(tb) = &mut self.table {
-                        tb.row_cols += 1;
-                        if tb.row_dropped || tb.row_cols > MAX_TABLE_COLS {
+                        if tb.row_dropped || tb.row_cols >= MAX_TABLE_COLS {
+                            tb.row_cols = tb.row_cols.saturating_add(span);
                             tb.cell_dropped = true;
-                            if !tb.row_dropped && tb.row_cols > MAX_TABLE_COLS {
+                            if !tb.row_dropped {
                                 tb.table.dropped_cols =
                                     tb.table.dropped_cols.max(tb.row_cols - MAX_TABLE_COLS);
                             }
                         } else {
+                            let extra_room = MAX_TABLE_COLS - (tb.row_cols + 1);
+                            let pad_empty = (span - 1).min(extra_room);
+                            tb.row_cols = tb.row_cols.saturating_add(span);
+                            if tb.row_cols > MAX_TABLE_COLS {
+                                tb.table.dropped_cols =
+                                    tb.table.dropped_cols.max(tb.row_cols - MAX_TABLE_COLS);
+                            }
                             tb.cell_dropped = false;
                             let is_header = name == "th" || tb.in_thead;
                             let align = parse_cell_align(attributes);
-                            tb.cell = Some(CellBuilder::new(is_header, align, format_depth));
+                            tb.cell =
+                                Some(CellBuilder::new(is_header, align, pad_empty, format_depth));
                             if is_header {
                                 format.bold = true;
                             }
@@ -1399,7 +1468,9 @@ impl Builder {
         }
         if self.table.is_some() {
             let floor = self.table.as_ref().map_or(0, |tb| {
-                tb.cell.as_ref().map_or(tb.format_depth, |c| c.format_depth)
+                tb.cell
+                    .as_ref()
+                    .map_or(tb.format_depth + 1, |c| c.format_depth)
             });
             match name {
                 "table" => {
@@ -1420,19 +1491,37 @@ impl Builder {
                     {
                         tb.in_thead = false;
                     }
-                    let tbl_floor = self.table.as_ref().map_or(0, |tb| tb.format_depth);
+                    let tbl_floor = self.table.as_ref().map_or(0, |tb| tb.format_depth + 1);
                     self.pop_format_above(tbl_floor, name);
                     return;
                 }
                 "tr" => {
                     let nested = self.table.as_ref().is_some_and(|tb| tb.nested_depth > 0);
                     if nested {
-                        if let Some(tb) = &mut self.table
-                            && let Some(cell) = &mut tb.cell
-                        {
-                            cell.block_break();
+                        let inner_table = self.table.as_ref().and_then(|tb| {
+                            let start = tb.format_depth + 1;
+                            self.formats
+                                .get(start..)?
+                                .iter()
+                                .rposition(|(open, _)| open == "table")
+                                .map(|at| start + at)
+                        });
+                        let has_inner_tr = inner_table.is_some_and(|at| {
+                            self.formats
+                                .get(at + 1..)
+                                .is_some_and(|s| s.iter().any(|(open, _)| open == "tr"))
+                        });
+                        if let Some(at) = inner_table.filter(|_| has_inner_tr) {
+                            if let Some(tb) = &mut self.table
+                                && let Some(cell) = &mut tb.cell
+                            {
+                                cell.block_break();
+                            }
+                            self.pop_format_above(at + 1, name);
+                        } else {
+                            // Unclosed nested `<table>`: this `</tr>` closes the outer row.
+                            self.finish_table_row();
                         }
-                        self.pop_format_above(floor, name);
                     } else {
                         self.finish_table_row();
                     }
@@ -1441,7 +1530,25 @@ impl Builder {
                 "td" | "th" => {
                     let nested = self.table.as_ref().is_some_and(|tb| tb.nested_depth > 0);
                     if nested {
-                        self.pop_format_above(floor, name);
+                        let inner_table = self.table.as_ref().and_then(|tb| {
+                            let start = tb.format_depth + 1;
+                            self.formats
+                                .get(start..)?
+                                .iter()
+                                .rposition(|(open, _)| open == "table")
+                                .map(|at| start + at)
+                        });
+                        let has_inner_cell = inner_table.is_some_and(|at| {
+                            self.formats.get(at + 1..).is_some_and(|s| {
+                                s.iter().any(|(open, _)| open == "td" || open == "th")
+                            })
+                        });
+                        if let Some(at) = inner_table.filter(|_| has_inner_cell) {
+                            self.pop_format_above(at + 1, name);
+                        } else {
+                            // Unclosed nested `<table>`: this `</td>`/`</th>` closes the outer cell.
+                            self.finish_table_cell();
+                        }
                     } else {
                         self.finish_table_cell();
                     }
@@ -3142,5 +3249,241 @@ mod tests {
         assert!(!table_dbg.contains("SecretHeader"), "{table_dbg}");
         assert!(!table_dbg.contains("TopSecretValue"), "{table_dbg}");
         assert!(table_dbg.contains("rows: 2"), "{table_dbg}");
+    }
+
+    #[test]
+    fn table_dropped_cells_stray_markup_and_caption_do_not_leak_formats() {
+        // Unclosed spoiler and bold in column 33 must not leak into the next row.
+        let mut row0 = String::from("<tr>");
+        for i in 0..MAX_TABLE_COLS {
+            row0.push_str(&format!("<td>c{i}</td>"));
+        }
+        row0.push_str("<td><span data-mx-spoiler><b><font color=\"#ff0000\">dropped</td></tr>");
+        let html = format!("<table>{row0}<tr><td>plain</td></tr></table>");
+        let rich = from_html(&html);
+        let seg = &rich.tables[0].rows[1].cells[0].lines[0][0];
+        assert_eq!(seg.text, "plain");
+        assert!(
+            !seg.format.spoiler && !seg.format.bold && seg.format.color.is_none(),
+            "{:?}",
+            seg.format
+        );
+
+        // Unclosed spoiler and bold in a dropped row must not leak into a later table.
+        let mut rows = String::new();
+        for i in 0..MAX_TABLE_ROWS {
+            rows.push_str(&format!("<tr><td>r{i}</td></tr>"));
+        }
+        rows.push_str("<tr><td><span data-mx-spoiler><b>dropped row</td></tr>");
+        let after_dropped_row =
+            format!("<table>{rows}</table><table><tr><td>after</td></tr></table>");
+        let rich_after = from_html(&after_dropped_row);
+        let seg_after = &rich_after.tables[1].rows[0].cells[0].lines[0][0];
+        assert_eq!(seg_after.text, "after");
+        assert!(!seg_after.format.spoiler && !seg_after.format.bold);
+
+        // Stray markup inside `<tr>` before `<td>` must not leak into kept cells.
+        let stray =
+            from_html("<table><tr><b><span data-mx-spoiler><td>x</td><td>y</td></tr></table>");
+        for cell in &stray.tables[0].rows[0].cells {
+            let seg = &cell.lines[0][0];
+            assert!(!seg.format.bold && !seg.format.spoiler, "{:?}", seg.format);
+        }
+
+        // Unclosed `<b>` inside `<caption>` must not bold cells.
+        let cap = from_html("<table><caption><b>Caption</caption><tr><td>plain</td></tr></table>");
+        let cap_seg = &cap.tables[0].rows[0].cells[0].lines[0][0];
+        assert_eq!(cap_seg.text, "plain");
+        assert!(!cap_seg.format.bold);
+    }
+
+    fn wrapped_texts(rich: &Rich, max: usize) -> Vec<String> {
+        wrap(rich, max)
+            .into_iter()
+            .map(|r| {
+                let mut s = r.prefix;
+                for seg in r.segments {
+                    s.push_str(&seg.text);
+                }
+                s
+            })
+            .collect()
+    }
+
+    #[test]
+    fn unclosed_outer_and_nested_tables_preserve_following_text() {
+        // Non-whitespace text after an unclosed outer `<table>`.
+        let r1 = from_html("<table><tr><td>a</td></tr> Thanks!");
+        let t1 = wrapped_texts(&r1, 40);
+        assert!(t1.iter().any(|l| l.contains('a')), "{t1:?}");
+        assert!(t1.last().is_some_and(|l| l.contains("Thanks!")), "{t1:?}");
+
+        // Block element after an unclosed outer `<table>` (even without `</tr>`).
+        let r2 = from_html("<table><tr><td>a</td><p>After paragraph</p>");
+        let t2 = wrapped_texts(&r2, 40);
+        assert!(t2.iter().any(|l| l.contains('a')), "{t2:?}");
+        assert!(
+            t2.last().is_some_and(|l| l.contains("After paragraph")),
+            "{t2:?}"
+        );
+
+        // Unclosed nested `<table>` inside a cell: outer `</td>`, `</tr>`, `</table>` and
+        // trailing text still recover cleanly.
+        let r3 = from_html(
+            "<table><tr><td><table><tr><td>x</td></tr></td><td>y</td></tr></table> After",
+        );
+        let t3 = wrapped_texts(&r3, 40);
+        assert!(
+            t3.iter().any(|l| l.contains('x') && l.contains('y')),
+            "{t3:?}"
+        );
+        assert!(t3.last().is_some_and(|l| l.contains("After")), "{t3:?}");
+    }
+
+    #[test]
+    fn table_colspan_aligns_following_cells_and_rowspan_is_safe() {
+        let html = "<table>\
+            <tr><th>Service</th><th>Memory</th><th>Version</th></tr>\
+            <tr><td colspan=\"2\">wide</td><td>26.11</td></tr>\
+        </table>";
+        let rich = from_html(html);
+        assert_eq!(rich.tables[0].rows[1].cells.len(), 3);
+        assert!(rich.tables[0].rows[1].cells[1].lines.is_empty());
+        // Narrow fallback pairs "26.11" with "Version", not "Memory".
+        let narrow = wrapped_texts(&rich, 20);
+        assert!(narrow.iter().any(|l| l == "Version: 26.11"), "{narrow:?}");
+        assert!(
+            !narrow.iter().any(|l| l.contains("Memory: 26.11")),
+            "{narrow:?}"
+        );
+
+        // Huge colspan is bounded to MAX_TABLE_COLS; huge rowspan does not panic or blow up.
+        let hostile = from_html(
+            "<table><tr><td colspan=\"999999\" rowspan=\"999999\">hi</td><td>extra</td></tr></table>",
+        );
+        assert_eq!(hostile.tables[0].rows[0].cells.len(), MAX_TABLE_COLS);
+        assert!(hostile.tables[0].dropped_cols >= 1);
+        let _ = wrapped_texts(&hostile, 40);
+    }
+
+    #[test]
+    fn table_width_sweep_sanitization_alignment_two_tables_and_exact_byte_boundary() {
+        let unquoted_inputs = [
+            "<table><tr><th>Name</th><th align=\"right\">Count</th><th align=\"center\">Tag</th></tr>\
+             <tr><td>alpha</td><td align=\"right\">12</td><td align=\"center\">ok</td></tr>\
+             <tr><td>日本語</td><td align=\"right\">🚀</td><td align=\"center\">中</td></tr></table>",
+            "<table><tr><th>H1</th><th>H2</th></tr><tr><td></td><td>only-second</td></tr>\
+             <tr><td>ragged-one</td></tr></table>",
+            "<table><tr><td colspan=\"2\">spanning</td><td>tail</td></tr></table>",
+            "<table><tr><th>Only header</th></tr></table>",
+        ];
+        // Widths 2..=80: every rendered row of every unquoted table fits within max_width.
+        for html in unquoted_inputs {
+            let rich = from_html(html);
+            for max_w in 2..=80 {
+                for row in wrap(&rich, max_w) {
+                    let row_w = width(&row.prefix)
+                        + row.segments.iter().map(|s| width(&s.text)).sum::<usize>();
+                    assert!(
+                        row_w <= max_w,
+                        "overflow at width {max_w}: row_w={row_w} prefix={:?} segs={:?}",
+                        row.prefix,
+                        row.segments.iter().map(|s| &s.text).collect::<Vec<_>>()
+                    );
+                }
+            }
+            // Width 1 never panics; like plain wrapping, a single 2-cell grapheme may occupy 2 cells.
+            for row in wrap(&rich, 1) {
+                let row_w =
+                    width(&row.prefix) + row.segments.iter().map(|s| width(&s.text)).sum::<usize>();
+                assert!(row_w <= 2, "width 1 overflow: {row_w}");
+            }
+        }
+        // Quoted table (`┃ ` prefix of width 2): fits within max_w once room >= 2 (max_w >= 4),
+        // and never panics at widths 1..=3.
+        let quoted = from_html(
+            "<blockquote><table><tr><th>Q</th><th>Val</th></tr>\
+             <tr><td>a</td><td>long words wrapping inside cell</td></tr></table></blockquote>",
+        );
+        for max_w in 4..=80 {
+            for row in wrap(&quoted, max_w) {
+                let row_w =
+                    width(&row.prefix) + row.segments.iter().map(|s| width(&s.text)).sum::<usize>();
+                assert!(row_w <= max_w, "quoted overflow at {max_w}: {row_w}");
+            }
+        }
+        for max_w in 1..=3 {
+            let _ = wrap(&quoted, max_w);
+        }
+
+        // Control, bidi, and tab payloads inside cells are sanitised.
+        let hostile =
+            from_html("<table><tr><td>esc\u{1b}[31m\u{7}bidi\u{202e}a\tb</td></tr></table>");
+        let cell_text: String = hostile.tables[0].rows[0].cells[0].lines[0]
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect();
+        assert!(!cell_text.contains('\u{1b}'), "{cell_text:?}");
+        assert!(!cell_text.contains('\u{7}'), "{cell_text:?}");
+        assert!(!cell_text.contains('\u{202e}'), "{cell_text:?}");
+        assert!(!cell_text.contains('\t'), "{cell_text:?}");
+
+        // Right and center alignment with wide characters pad by display width.
+        let wide_align = from_html(
+            "<table>\
+             <tr><th>12345678</th><th>12345678</th></tr>\
+             <tr><td align=\"right\">日本</td><td align=\"center\">日本</td></tr>\
+             </table>",
+        );
+        let aligned_rows = wrapped_texts(&wide_align, 40);
+        let data_line = aligned_rows
+            .iter()
+            .find(|l| l.contains("日本"))
+            .expect("data row");
+        // "日本" has display width 4 inside an 8-cell column: right => 4 leading spaces,
+        // center => 2 leading + 2 trailing spaces.
+        assert!(
+            data_line.contains("│     日本 │   日本   │"),
+            "{data_line:?}"
+        );
+
+        // Two tables with text before, between, and after keep their exact order.
+        let two = from_html(
+            "<p>Before</p><table><tr><td>T1</td></tr></table>\
+             <p>Between</p><table><tr><td>T2</td></tr></table><p>After</p>",
+        );
+        let lines = wrapped_texts(&two, 40);
+        let pos_before = lines.iter().position(|l| l == "Before").unwrap();
+        let pos_t1 = lines.iter().position(|l| l.contains("T1")).unwrap();
+        let pos_between = lines.iter().position(|l| l == "Between").unwrap();
+        let pos_t2 = lines.iter().position(|l| l.contains("T2")).unwrap();
+        let pos_after = lines.iter().position(|l| l == "After").unwrap();
+        assert!(
+            pos_before < pos_t1
+                && pos_t1 < pos_between
+                && pos_between < pos_t2
+                && pos_t2 < pos_after,
+            "{lines:?}"
+        );
+
+        // Exact 4096-byte cell has no ellipsis; 4097-byte cell is cut with "…".
+        let exact = format!(
+            "<table><tr><td>{}</td><td>{}</td></tr></table>",
+            "a".repeat(MAX_TABLE_CELL_BYTES),
+            "b".repeat(MAX_TABLE_CELL_BYTES + 1),
+        );
+        let rich_exact = from_html(&exact);
+        let c0: String = rich_exact.tables[0].rows[0].cells[0].lines[0]
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect();
+        let c1: String = rich_exact.tables[0].rows[0].cells[1].lines[0]
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect();
+        assert_eq!(c0.len(), MAX_TABLE_CELL_BYTES);
+        assert!(!c0.ends_with('…'));
+        assert!(c1.ends_with('…'));
+        assert_eq!(c1.len(), MAX_TABLE_CELL_BYTES + "…".len());
     }
 }
