@@ -38,8 +38,8 @@ use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use zeroize::Zeroizing;
 
-use super::MatrixEvent;
 use super::recovery::{self, RecoveryOutcome};
+use super::{MatrixEvent, WorkerOptions};
 use crate::rt::{self, JoinHandle, JoinSet};
 
 // ----- what the UI sees ---------------------------------------------------------------
@@ -497,8 +497,12 @@ impl Devices {
     }
 
     /// Finds out, once, whether the app may offer to set up recovery: tells it with
-    /// [`DevicesEvent::RecoveryHint`] if so.
-    pub fn offer_recovery_hint(&mut self) {
+    /// [`DevicesEvent::RecoveryHint`] if so. Not for a worker without a screen
+    /// (`serve`'s, [`WorkerOptions::recovery_hint`]): it neither asks nor waits.
+    pub fn offer_recovery_hint(&mut self, options: &WorkerOptions) {
+        if !options.recovery_hint {
+            return;
+        }
         let client = self.client.clone();
         let events = self.events.clone();
         self.tasks.spawn(async move {
@@ -1155,6 +1159,24 @@ mod tests {
                 .map(|stages| AuthFlow::new(stages.to_vec()))
                 .collect(),
         )
+    }
+
+    /// `serve` has no screen to offer recovery on: its worker neither asks the server
+    /// whether to offer it nor waits for the answer. The app's does.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn serve_never_asks_whether_to_offer_recovery() {
+        use crate::matrix::SecretStoreMode;
+        use crate::matrix::spaces::fake;
+        let server = fake::Server::start(serde_json::json!({})).await;
+        let client = fake::client(&server).await;
+        let (events, _shown) = unbounded_channel();
+        let mut serve = Devices::new(client.clone(), events.clone());
+        serve.offer_recovery_hint(&WorkerOptions::agent(SecretStoreMode::File));
+        // Nothing started: no request, no wait.
+        assert!(serve.tasks.is_empty());
+        let mut app = Devices::new(client, events);
+        app.offer_recovery_hint(&WorkerOptions::app(SecretStoreMode::File, false));
+        assert_eq!(app.tasks.len(), 1);
     }
 
     #[test]

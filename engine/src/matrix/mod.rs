@@ -1753,6 +1753,10 @@ pub struct WorkerOptions {
     /// Fetch three months of history for search (the `search_history` setting). Only
     /// with `back_pagination`; changed at any time by [`MatrixCmd::SearchHistory`].
     pub search_history: bool,
+    /// After login, find out whether to offer setting up recovery
+    /// ([`DevicesEvent::RecoveryHint`]): a request to the server, and a wait of up to two
+    /// minutes. Only where someone can see the offer.
+    pub recovery_hint: bool,
 }
 
 impl WorkerOptions {
@@ -1763,16 +1767,19 @@ impl WorkerOptions {
             secret_store,
             back_pagination: true,
             search_history,
+            recovery_hint: true,
         }
     }
 
     /// `serve`'s, and most tests': no queue, no search history. A daemon bound to a
-    /// room or two has no use for backfills of every room, nor for a search index.
+    /// room or two has no use for backfills of every room, nor for a search index, and
+    /// has no screen to offer setting up recovery on.
     pub fn agent(secret_store: SecretStoreMode) -> Self {
         Self {
             secret_store,
             back_pagination: false,
             search_history: false,
+            recovery_hint: false,
         }
     }
 }
@@ -2525,7 +2532,7 @@ impl Worker {
             space_service.clone(),
         );
         let mut devices = devices::Devices::new(client.clone(), self.events.clone());
-        devices.offer_recovery_hint();
+        devices.offer_recovery_hint(&self.options);
         #[cfg(not(target_family = "wasm"))]
         let mut agent = agent::Agent::new(
             client.clone(),
