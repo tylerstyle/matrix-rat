@@ -897,7 +897,7 @@ mod tests {
         }
         for host in [
             "192.168.1.20",
-            "hpserver.lan",
+            "home.lan",
             "127.0.0.2",
             "localhost.example.org",
         ] {
