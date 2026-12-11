@@ -21,15 +21,15 @@ sends, `↑` walks into the messages. Encrypted chats, pictures in the terminal,
 notifications and themes that follow your desktop are all there.
 
 > **Status: 1.5.** Used every day by its author, and checked against a real homeserver
-> before each release. Some things are still done in another client (creating a key backup
-> or recovery, see below); please report what breaks in the
+> before each release. Some things are still done in another client (resetting your
+> encryption identity, see below); please report what breaks in the
 > [issues on GitHub](https://github.com/tylerstyle/matrix-rat/issues).
 
 ## Highlights
 
 | | |
 |---|---|
-| 🔐 **Private by default** | End-to-end encryption, device verification by emoji comparison, recovery key, and warnings on messages that cannot be fully trusted. See where your account is logged in and sign sessions out, check your key backup, move message keys between devices in a file, and read why a message could not be decrypted. |
+| 🔐 **Private by default** | End-to-end encryption, device verification by emoji comparison, recovery key, and warnings on messages that cannot be fully trusted. See where your account is logged in and sign sessions out, set up key backup and recovery (or make a new recovery key) and check the backup, move message keys between devices in a file, and read why a message could not be decrypted. |
 | 🖼️ **Pictures** | Inline images and a full-window viewer: real graphics in terminals with the kitty graphics protocol, and in the browser via `<canvas>` overlays (with `"Download original"` in the viewer and message menu); coloured half-blocks as fallback elsewhere. Room pictures in the list and sharp picture avatars in the browser; custom emoji in text (kitty graphics in the terminal; `:names:` otherwise). |
 | 💬 **Everything a chat needs** | Replies, edits, reactions, threads, polls, stickers and custom emoji, voice messages (record and play in the app, with optional local transcripts and message translations), mentions, read markers, typing notices; Markdown and `\|\|spoilers\|\|` are applied when you send. |
 | 📬 **Pick up where you left off** | A "new" line above the first unread message, with the view starting there when a lot has happened; `Alt-U` jumps back to it. Mark a room as unread (your other clients see that too) or everything as read, save messages for later with reminders (`b`, `B`), summarise what is unread or the last messages (`/catchup [N]`), or archive a room as Markdown (`/archive`). |
@@ -237,7 +237,8 @@ no analytics, and nothing loaded from another origin.
   read in the page within 3 seconds (one the browser cannot read goes out as before,
   without them). Room key export and
   import are not available in the browser: unlock history with your recovery key (key
-  backup) or by verifying from another device.
+  backup) or by verifying from another device. Key backup and recovery can be set up
+  there as in the terminal; "Save as .txt" downloads the recovery key as a file.
 - **On phones.** You type with the phone's own keyboard (autocorrect, dictation, other
   languages) into the message box with mirrored native text selection and tap-to-caret
   placement; its Enter starts a new line, and the matching square `➤` Send block beside the
@@ -293,7 +294,9 @@ You need an existing Matrix account; matrix-rat does not register new ones.
    **recovery key** (or recovery passphrase). Entering it also verifies this device. No key
    at hand? Click "⚠ unverified device — verify" in the status line and compare emoji with
    another of your devices. Press "They match" on the other device first, then on the
-   new one: the emoji screen reminds you.
+   new one: the emoji screen reminds you. An account with no key backup at all is
+   offered one once, after login ("Not now" puts the offer away for that login; it is
+   in **Settings → Key backup** any time).
 3. **Chat:** pick a room with the mouse or `Ctrl-K`, type, press `Enter`.
 
 `F1` shows every key, `F2` opens the settings, `Ctrl-P` finds any command by name.
@@ -451,7 +454,17 @@ incoming calls show a ringing banner/notice with `" Decline "`.
 - **Key backup** says in plain words what the server has (asked when you open it; if it
   cannot be asked, that is what it says), whether this device saves its keys to a backup
   and how far its uploads are, and whether recovery is set up; if this device still
-  needs the recovery key, it can be entered from there. `e` exports all message keys of this device to a file protected
+  needs the recovery key, it can be entered from there (`k`). `s` **sets up key backup
+  and recovery** on an account that has neither: your message keys are backed up on the
+  server, encrypted, and you get a recovery key (an account without an encryption
+  identity gets one on the way; the server may ask for your password, or, with an
+  account service, for your approval on its web page). `r` makes a **new recovery key**
+  on a verified device that has all of your keys; the old key stops working. The key is
+  shown once, in groups of four: **Copy** (`c`), **Save as .txt** (`s`: a file only you
+  can read, in the download folder unless you name another place, never over an
+  existing file) and **I've saved it**, the only way to close it. Both are in the
+  command palette too ("Set up key backup and recovery…", "Reset recovery key…"), greyed
+  with the reason where they cannot be done. `e` exports all message keys of this device to a file protected
   by a passphrase, `i` imports such a file (from matrix-rat or Element); drop the file
   on the window instead of typing its path.
 - A message that could not be decrypted says why. `d` (or "Try decrypting again" in its
@@ -1001,9 +1014,21 @@ There is no command that lists or removes profiles; a profile is its two folders
   for other clients) or puts it into your message, which, as with the `:` completions,
   sends it as a picture. Stickers show as small pictures; "Send a sticker…" in the
   command palette (or `/sticker`, with words to filter by) lists yours by name.
-- **Key backup and recovery are not created here yet.** matrix-rat uses a backup and a
-  recovery key that exist, and tells you when they are missing; to set them up (or reset
-  them), use Element: Settings → Encryption.
+- **Key backup and recovery are set up here only where nothing is replaced.** An account
+  that has recovery already is not set up again (enter its key, or make a new one from
+  a verified device). A key backup that another app made without recovery is neither
+  used nor replaced: connect it in that app (Element: Settings → Encryption), or verify
+  this device with one that uses it. Setting up needs this device to hold all of the
+  account's signing keys (some apps keep the master key to themselves). Resetting your
+  whole encryption identity (when every device and the recovery key are lost) is done
+  in another app, such as Element.
+- **Your recovery key opens your encrypted history** and confirms new devices as yours:
+  keep it away from the devices it protects. matrix-rat shows it once and wipes it from
+  its own memory when its page closes. If the server asks you to log in again while it
+  is on screen (an expired session), it comes back after that login; if the session
+  ends for good, it is gone, and a new one is made from a verified device. What stays outside its reach: the clipboard
+  (and clipboard managers) keep what you copy, the terminal keeps what it showed, and
+  the browser keeps the downloaded file where it saves downloads.
 - **A key file opens your encrypted history** to whoever has it and its passphrase. It is
   written for you alone (mode 0600), appears under its name only when it is complete,
   never replaces anything that is there, and a passphrase of fewer than 8 characters is
