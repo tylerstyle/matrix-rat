@@ -19,9 +19,7 @@ use crate::config::LinkPreviews;
 use crate::highlight::Syntax;
 use crate::images::{EMOTE_CELLS, ImageStore, Slot};
 use crate::matrix::{EmoteCatalog, is_valid_mxc};
-#[cfg(test)]
-use crate::model::Room;
-use crate::model::{Message, MsgKind, RoomKind, SendState, Shield, ThreadSummary};
+use crate::model::{Message, MsgKind, Room, RoomKind, SendState, Shield, ThreadSummary};
 use crate::previews::{Preview, PreviewStore};
 use crate::rich::{self, Format, Rich, Segment};
 use crate::text::{truncate, width, wrap};
@@ -604,7 +602,7 @@ pub fn build_layout(
     previews: Option<&PreviewView>,
     emotes: &EmoteView,
 ) -> Layout {
-    let lay = Lay::new(max_width, theme, revealed, images, previews, emotes);
+    let lay = Lay::new(max_width, theme, revealed, images, previews, emotes).for_room(room);
     let mut layout = Layout::default();
     let mut flow = Flow::default();
     for (i, message) in room.messages.iter().enumerate() {
@@ -629,6 +627,9 @@ struct Lay<'a> {
     images: &'a ImageStore,
     previews: Option<&'a PreviewView<'a>>,
     emotes: &'a EmoteView<'a>,
+    /// The room continues an older one, as its lineage has it (checked, and never the
+    /// room itself): its creation line leads back there.
+    way_back: bool,
 }
 
 impl<'a> Lay<'a> {
@@ -652,6 +653,15 @@ impl<'a> Lay<'a> {
             images,
             previews,
             emotes,
+            way_back: false,
+        }
+    }
+
+    /// The same, for `room`: whether its creation line leads back.
+    fn for_room(self, room: &Room) -> Self {
+        Self {
+            way_back: room.lineage.predecessor.is_some(),
+            ..self
         }
     }
 }
@@ -739,6 +749,7 @@ fn message_rows(i: usize, message: &Message, before: Before, lay: &Lay, out: &mu
         images,
         previews,
         emotes,
+        way_back,
     } = *lay;
     let Layout {
         rows,
@@ -773,8 +784,10 @@ fn message_rows(i: usize, message: &Message, before: Before, lay: &Lay, out: &mu
                         None,
                     ));
                 }
-                // The room continues an older one: the way back, at the top of it.
-                if message.continues {
+                // The room continues an older one: the way back, at the top of it. Only
+                // where the room's lineage names that room too: it knows the room's own
+                // id, and a creation naming its own room leads nowhere.
+                if message.continues && way_back {
                     let link = truncate("↖ Go to the old room", body_width);
                     let start = width(INDENT) as u16;
                     let cols = width(&link) as u16;
@@ -1619,6 +1632,8 @@ struct RowKey {
     emote_pictures: u64,
     /// Changes when a transcript or translation comes, goes, is hidden or shown.
     notes: u64,
+    /// Changes when the room is found to continue an older one (see `Lay::way_back`).
+    way_back: bool,
 }
 
 /// Hand-written: the room's id and the theme's name stay out of logs.
@@ -1633,6 +1648,7 @@ impl std::fmt::Debug for RowKey {
             .field("emotes", &self.emotes)
             .field("emote_pictures", &self.emote_pictures)
             .field("notes", &self.notes)
+            .field("way_back", &self.way_back)
             .finish_non_exhaustive()
     }
 }
@@ -2161,6 +2177,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
         emotes: app.emotes.rev,
         emote_pictures: app.images.emote_rev,
         notes: app.notes().rev,
+        way_back: room.lineage.predecessor.is_some(),
     };
     let previous = app.row_cache.take();
     let mut cache = match previous {
@@ -3755,6 +3772,10 @@ mod tests {
         };
         let room = Room {
             messages: vec![created(true), by("@alice:example.org", "alice", "hello")],
+            lineage: crate::replaced::Lineage {
+                predecessor: Some("!old:example.org".into()),
+                ..crate::replaced::Lineage::default()
+            },
             ..Room::new("!new:example.org", "test", RoomKind::Room)
         };
         for max in [12, 30, 80] {
@@ -3785,6 +3806,49 @@ mod tests {
         };
         let rows = build_rows(&room, 80, &theme, None, &images);
         assert!(rows.iter().all(|row| row.hits.is_empty()));
+        // A creation naming an old room that the room's lineage does not have (it named
+        // the room itself, say): no way back to click.
+        let room = Room {
+            messages: vec![created(true)],
+            ..Room::new("!r:example.org", "test", RoomKind::Room)
+        };
+        let rows = build_rows(&room, 80, &theme, None, &images);
+        assert!(rows.iter().all(|row| row.hits.is_empty()));
+    }
+
+    /// The way back follows the room's lineage when it comes after the timeline was
+    /// laid out: the rows kept from before are not taken as they were.
+    #[test]
+    fn the_way_back_shows_once_the_room_is_known_to_continue_an_older_one() {
+        let mut app = crate::app::App::demo();
+        let open = app.open_index().expect("a room is open");
+        app.rooms[open].messages.insert(
+            0,
+            Message {
+                kind: MsgKind::System,
+                continues: true,
+                ..by("@alice:example.org", "alice", "alice created the room")
+            },
+        );
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        assert!(app.row_cache.as_ref().is_some_and(|cache| {
+            !cache.rows.iter().any(|row| {
+                row.hits
+                    .iter()
+                    .any(|hit| hit.2 == HitId::Do(Action::GoToOldRoom))
+            })
+        }));
+        app.rooms[open].lineage.predecessor = Some("!old:example.org".into());
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        assert!(app.row_cache.as_ref().is_some_and(|cache| {
+            cache.rows.iter().any(|row| {
+                row.hits
+                    .iter()
+                    .any(|hit| hit.2 == HitId::Do(Action::GoToOldRoom))
+            })
+        }));
     }
 
     /// The banner of a replaced room keeps its button at any width, the text where
