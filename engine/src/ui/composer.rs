@@ -705,7 +705,7 @@ mod tests {
         counts.sort_unstable();
         assert_eq!(counts, [2, 8]);
         sent.sort();
-        assert_eq!(sent, ["s=20,v=20", "s=40,v=40"]);
+        assert_eq!(sent, ["s=20,v=20,c=2,r=1", "s=40,v=40,c=4,r=2"]);
 
         // Both stay: nothing is sent or deleted again.
         terminal

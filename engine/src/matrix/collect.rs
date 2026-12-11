@@ -6250,6 +6250,40 @@ mod tests {
         let _ = alice_before.matrix_auth().logout().await;
     }
 
+    /// Initial sync with `timeline.limit = 0`, asserting no `m.room.encrypted` event was
+    /// delivered for `room_id`. Prevents `AfterDecryptionFailure` from prefetching the
+    /// backed-up Megolm key during `recover()` before `archive_at()` pages `/messages`.
+    async fn sync_without_timeline(
+        client: &matrix_sdk::Client,
+        room_id: &matrix_sdk::ruma::RoomId,
+    ) {
+        let mut no_timeline = matrix_sdk::ruma::api::client::filter::FilterDefinition::default();
+        no_timeline.room.timeline.limit = Some(matrix_sdk::ruma::UInt::MIN);
+        let synced = client
+            .sync_once(matrix_sdk::config::SyncSettings::default().filter(
+                matrix_sdk::ruma::api::client::sync::sync_events::v3::Filter::FilterDefinition(
+                    no_timeline,
+                ),
+            ))
+            .await
+            .unwrap();
+        let seen_encrypted = synced.rooms.joined.get(room_id).is_some_and(|joined| {
+            joined.timeline.events.iter().any(|event| {
+                event
+                    .raw()
+                    .get_field::<String>("type")
+                    .ok()
+                    .flatten()
+                    .as_deref()
+                    == Some("m.room.encrypted")
+            })
+        });
+        assert!(
+            !seen_encrypted,
+            "Device B's sync must not show the message (its key would be fetched by the SDK)"
+        );
+    }
+
     /// Server-backed M2 test: an encrypted message whose Megolm key exists ONLY in the
     /// server-side key backup (Device A logs out after backing up; fresh Device B recovers
     /// the backup without opening a live timeline) is decrypted on the archive's UTD retry.
@@ -6359,31 +6393,7 @@ mod tests {
             .send()
             .await
             .expect("login B");
-        let mut no_timeline = matrix_sdk::ruma::api::client::filter::FilterDefinition::default();
-        no_timeline.room.timeline.limit = Some(matrix_sdk::ruma::UInt::MIN);
-        let synced = dev_b
-            .sync_once(SyncSettings::default().filter(
-                matrix_sdk::ruma::api::client::sync::sync_events::v3::Filter::FilterDefinition(
-                    no_timeline,
-                ),
-            ))
-            .await
-            .unwrap();
-        let seen_encrypted = synced.rooms.joined.get(&room_id).is_some_and(|joined| {
-            joined.timeline.events.iter().any(|event| {
-                event
-                    .raw()
-                    .get_field::<String>("type")
-                    .ok()
-                    .flatten()
-                    .as_deref()
-                    == Some("m.room.encrypted")
-            })
-        });
-        assert!(
-            !seen_encrypted,
-            "Device B's sync must not show the message (its key would be fetched by the SDK)"
-        );
+        sync_without_timeline(&dev_b, &room_id).await;
         dev_b
             .encryption()
             .recovery()
@@ -6560,7 +6570,7 @@ mod tests {
             .send()
             .await
             .expect("login B");
-        dev_b.sync_once(SyncSettings::default()).await.unwrap();
+        sync_without_timeline(&dev_b, &room_id).await;
         dev_b
             .encryption()
             .recovery()
@@ -6638,10 +6648,19 @@ mod tests {
             "second archive waited too long ({elapsed2:?}, expected ~1 s idle stop, not 5 s)"
         );
 
-        // Archive 3 (`Span::Loaded`): cached UTDs with NO server page fetch must NOT wait
-        // for backup downloads (< 500 ms), while running one local decrypt pass over cached
-        // UTDs so any event whose key is already in the crypto store (the backed-up message)
-        // decrypts cleanly and the 2 missing-backup UTDs remain UTD.
+        // Archive 3 (`Span::Loaded`): populate the room's event cache via one backward page
+        // now that Archive 1 & 2 already verified paging/retry; cached UTDs with NO server
+        // page fetch must NOT wait for backup downloads (< 500 ms), while running one local
+        // decrypt pass over cached UTDs so any event whose key is already in the crypto
+        // store (the backed-up message) decrypts cleanly and the 2 missing-backup UTDs
+        // remain UTD.
+        let (rc, _drops) = super::super::cache::room(&room_b)
+            .await
+            .expect("room cache on B");
+        rc.pagination()
+            .run_backwards_once(20)
+            .await
+            .expect("populate room cache before Span::Loaded");
         let t_loaded = Instant::now();
         let arch_loaded = archive::archive_at(
             &room_b,
@@ -6964,7 +6983,7 @@ mod tests {
             .send()
             .await
             .expect("login B");
-        dev_b.sync_once(SyncSettings::default()).await.unwrap();
+        sync_without_timeline(&dev_b, &room_id).await;
         dev_b
             .encryption()
             .recovery()

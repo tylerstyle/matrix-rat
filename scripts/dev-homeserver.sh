@@ -5,20 +5,18 @@
 # Usage:
 #   scripts/dev-homeserver.sh                # continuwuity (default; data in target/dev-homeserver)
 #   scripts/dev-homeserver.sh continuwuity   # continuwuity (data in target/dev-homeserver)
-#   scripts/dev-homeserver.sh tuwunel        # tuwunel (data in target/dev-homeserver-tuwunel)
-#   scripts/dev-homeserver.sh tuwunel-2.1    # tuwunel 2.1 from nixos-26.11, before this host's
-#                                            # channel has it (data in target/dev-homeserver-tuwunel-2.1)
+#   scripts/dev-homeserver.sh tuwunel        # tuwunel 2.1 from host nixpkgs (data in target/dev-homeserver-tuwunel-2.1)
+#   scripts/dev-homeserver.sh tuwunel-2.1    # alias for tuwunel (same 2.1 data folder)
 #
 # MATRIX_RAT_HOMESERVER selects the server when no argument is given. Each server keeps
-# its own RocksDB directory so one-way schema migrations never collide (2.1 migrates a
-# 2.0 database for good, so the two never share one); all can be deleted at any time.
+# its own RocksDB directory so one-way schema migrations never collide (Tuwunel 2.1 keeps
+# `target/dev-homeserver-tuwunel-2.1` so an older 2.0 `target/dev-homeserver-tuwunel`
+# folder is never migrated silently); all can be deleted at any time.
 # Registration needs the token "devtoken".
 set -euo pipefail
 cd "$(dirname "$0")/.."
 server="${1:-${MATRIX_RAT_HOMESERVER:-continuwuity}}"
 port="${MATRIX_RAT_DEV_PORT:-6167}"
-# The package set: the host's channel, unless a server needs a newer one.
-nixpkgs=()
 
 case "$server" in
   continuwuity)
@@ -26,17 +24,12 @@ case "$server" in
     pkg="matrix-continuwuity"
     bin="conduwuit"
     ;;
-  tuwunel)
-    dir="$PWD/target/dev-homeserver-tuwunel"
-    pkg="matrix-tuwunel"
-    bin="tuwunel"
-    ;;
-  tuwunel-2.1)
-    # The user's server follows nixpkgs; nixos-26.11 has 2.1.0 (checked 2026-12-08).
+  tuwunel|tuwunel-2.1)
+    # Host nixpkgs ships Tuwunel 2.1; keep the 2.1 data folder for both names so an
+    # older 2.0 `target/dev-homeserver-tuwunel` directory is never migrated one-way.
     dir="$PWD/target/dev-homeserver-tuwunel-2.1"
     pkg="matrix-tuwunel"
     bin="tuwunel"
-    nixpkgs=(-I nixpkgs=channel:nixos-26.11)
     ;;
   *)
     echo "usage: $(basename "$0") [continuwuity|tuwunel|tuwunel-2.1]" >&2
@@ -78,5 +71,11 @@ burst_count = 0
 CONF
 fi
 
-cmd=$(printf '%q -c %q' "$bin" "$dir/config.toml")
-exec nix-shell "${nixpkgs[@]}" -p "$pkg" --run "$cmd"
+export MATRIX_RAT_DEV_BIN="$bin"
+export MATRIX_RAT_DEV_PORT="$port"
+export MATRIX_RAT_DEV_DIR="$dir"
+exec nix-shell -p "$pkg" --run '
+  ver=$("$MATRIX_RAT_DEV_BIN" --version 2>/dev/null || printf "%s" "$MATRIX_RAT_DEV_BIN")
+  printf "dev-homeserver: %s on 127.0.0.1:%s (data: %s)\n" "$ver" "$MATRIX_RAT_DEV_PORT" "$MATRIX_RAT_DEV_DIR"
+  exec "$MATRIX_RAT_DEV_BIN" -c "$MATRIX_RAT_DEV_DIR/config.toml"
+'
