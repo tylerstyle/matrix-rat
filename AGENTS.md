@@ -26,10 +26,9 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo clippy --target wasm32-unknown-unknown -p matrix-rat-engine -p matrix-rat-web --lib -- -D warnings
 cargo deny --all-features --workspace check
-# Server-backed ignored tests — run against Continuwuity, Tuwunel 2.0, and Tuwunel 2.1 before each release:
+# Server-backed ignored tests — run against Continuwuity and Tuwunel 2.1 before each release:
 #   scripts/dev-homeserver.sh              # Continuwuity (default; data in target/dev-homeserver)
-#   scripts/dev-homeserver.sh tuwunel      # Tuwunel 2.0 (data in target/dev-homeserver-tuwunel)
-#   scripts/dev-homeserver.sh tuwunel-2.1  # Tuwunel 2.1 (data in target/dev-homeserver-tuwunel-2.1)
+#   scripts/dev-homeserver.sh tuwunel      # Tuwunel 2.1 from host nixpkgs (`tuwunel-2.1` alias; data in target/dev-homeserver-tuwunel-2.1)
 # Clean stale test devices/rooms between runs with `scripts/dev-homeserver-clean.sh`, then run:
 MATRIX_RAT_TEST_USER=alice MATRIX_RAT_TEST_PASSWORD=alicepass \
   cargo test matrix:: -- --ignored --test-threads=1 --skip measure_

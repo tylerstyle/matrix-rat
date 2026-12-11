@@ -248,7 +248,7 @@ impl Encoder {
                 "-c:a",
                 "libopus",
                 "-application",
-                "voip",
+                "audio",
                 "-b:a",
                 "64k",
                 "-f",
@@ -572,7 +572,25 @@ mod tests {
             Encoder::Ffmpeg.args().join(" "),
             "-hide_banner -loglevel error -nostdin -f s16le -ar 48000 -ac 1 -i pipe:0 \
              -map_metadata -1 -fflags +bitexact -flags:a +bitexact -c:a libopus \
-             -application voip -b:a 64k -f ogg pipe:1"
+             -application audio -b:a 64k -f ogg pipe:1"
+        );
+    }
+
+    #[test]
+    fn ffmpeg_voice_encoder_uses_audio_application_not_voip() {
+        let args = Encoder::Ffmpeg.args();
+        let app_idx = args
+            .iter()
+            .position(|a| *a == "-application")
+            .expect("ffmpeg encoder should pass -application");
+        assert_eq!(
+            args.get(app_idx + 1).copied(),
+            Some("audio"),
+            "raw voice recording uses Opus audio application, not voip"
+        );
+        assert!(
+            !args.contains(&"voip"),
+            "ffmpeg voice encoder must not enable voip speech processing"
         );
     }
 
