@@ -280,6 +280,7 @@ pub struct Context<'a> {
 /// stickers and the room commands of `app::commands`).
 pub(crate) const COMMANDS: &[(&str, &str)] = &[
     ("/me", "Send an action message (* you …)"),
+    ("/notice", "Send a muted notice message"),
     ("/plain", "Send without Markdown formatting"),
     ("/html", "Send raw HTML formatting"),
     ("/spoiler", "Hide text behind a spoiler"),

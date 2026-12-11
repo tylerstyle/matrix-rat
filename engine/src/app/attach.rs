@@ -560,6 +560,10 @@ impl App {
                     self.show_toast("A caption cannot be a /me action");
                     return true;
                 }
+                Outgoing::Notice { .. } => {
+                    self.show_toast("A caption cannot be a /notice");
+                    return true;
+                }
                 caption @ Outgoing::Text { .. } => Some(caption),
             }
         };
@@ -933,6 +937,7 @@ mod tests {
         app.on_event(InputEvent::Paste(notes.display().to_string()));
         for (text, reason) in [
             ("/me waves", "A caption cannot be a /me action"),
+            ("/notice status", "A caption cannot be a /notice"),
             ("/nosuch thing", "Unknown command /nosuch"),
         ] {
             app.composer.set_text(text);

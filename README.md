@@ -326,7 +326,7 @@ You need an existing Matrix account; matrix-rat does not register new ones.
 
 What you type is sent as Markdown: `**bold**`, `*italic*`, `` `code` ``, `||spoiler||`,
 `> quote`, lists and links (the composer shows the plain text; the formatting appears in
-the sent message). `/me`, `/spoiler`, `/plain`, `/shrug` and friends work as commands,
+the sent message). `/me`, `/notice`, `/spoiler`, `/plain`, `/shrug` and friends work as commands,
 `/code` sends a code block, `/poll` starts a poll and `/sticker` picks a sticker to send; `@`, `:`, `#` and `/` open
 completions (`:` offers your custom emoji too).
 

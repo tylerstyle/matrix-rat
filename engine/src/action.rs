@@ -226,6 +226,8 @@ pub enum Action {
     LastRoom,
     /// Pre-fill `/goto ` in the composer (stashing any existing draft) to jump to a date.
     JumpToDate,
+    /// Pre-fill `/notice ` in the composer (stashing any existing draft) to send a notice.
+    SendNotice,
 }
 
 impl Action {
@@ -298,6 +300,7 @@ impl Action {
             | Action::WithdrawKnock
             | Action::Search
             | Action::JumpToDate
+            | Action::SendNotice
             | Action::ToggleUnread
             | Action::OpenPinned
             | Action::CloseChat => true,

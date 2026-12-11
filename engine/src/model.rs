@@ -95,6 +95,8 @@ pub enum MsgKind {
     Text,
     /// A `/me` action, shown as "* alice waves".
     Emote,
+    /// An `m.notice` (bridge/bot status or `/notice`), shown muted with a small mark.
+    Notice,
     /// Joins, leaves, renames and the like: one muted line, no header.
     System,
     Redacted,
@@ -946,7 +948,7 @@ impl Message {
         self.own
             && self.image.is_none()
             && self.file.is_none()
-            && matches!(self.kind, MsgKind::Text | MsgKind::Emote)
+            && matches!(self.kind, MsgKind::Text | MsgKind::Emote | MsgKind::Notice)
     }
 
     /// Whether `file` is audio, voice, or video (played rather than opened as a document).
@@ -1687,7 +1689,18 @@ pub fn demo_rooms() -> Vec<Room> {
         "carol",
         RoomKind::Person,
         0,
-        vec![msg("carol", "Yesterday", "18:03", "See you tomorrow!")],
+        vec![
+            msg("carol", "Yesterday", "18:03", "See you tomorrow!"),
+            Message {
+                kind: MsgKind::Notice,
+                ..msg(
+                    "Signal bridge",
+                    "Today",
+                    "09:05",
+                    "Warning: failed to bridge reaction (recipient key changed)",
+                )
+            },
+        ],
     );
     carol.bridges = vec!["Signal".into()];
 

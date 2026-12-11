@@ -2440,6 +2440,16 @@ pub(super) fn content(message: &Outgoing) -> Result<RoomMessageEventContent> {
             html: Some(html),
             mentions,
         } => apply_mentions(RoomMessageEventContent::emote_html(plain, html), mentions),
+        Outgoing::Notice {
+            plain,
+            html: None,
+            mentions,
+        } => apply_mentions(RoomMessageEventContent::notice_plain(plain), mentions),
+        Outgoing::Notice {
+            plain,
+            html: Some(html),
+            mentions,
+        } => apply_mentions(RoomMessageEventContent::notice_html(plain, html), mentions),
         Outgoing::Rejected(reason) => bail!("{reason}"),
     })
 }
@@ -8742,5 +8752,26 @@ mod tests {
         if let Err(payload) = outcome {
             std::panic::resume_unwind(payload);
         }
+    }
+
+    #[test]
+    fn outgoing_notice_builds_m_notice_plain_and_html() {
+        use matrix_sdk::ruma::events::room::message::MessageType;
+
+        let plain = super::content(&crate::format::parse("/notice server ok")).unwrap();
+        assert!(
+            matches!(plain.msgtype, MessageType::Notice(ref n) if n.body == "server ok" && n.formatted.is_none()),
+            "{plain:?}"
+        );
+        let html = super::content(&crate::format::parse("/notice **deploy** done")).unwrap();
+        assert!(
+            matches!(
+                html.msgtype,
+                MessageType::Notice(ref n)
+                    if n.body == "**deploy** done"
+                        && n.formatted.as_ref().is_some_and(|f| f.body.contains("<strong>deploy</strong>"))
+            ),
+            "{html:?}"
+        );
     }
 }

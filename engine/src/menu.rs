@@ -430,7 +430,10 @@ pub fn message_items(message: &Message, facts: MessageFacts, keys: &Keymap) -> V
     let addressable = on_server || !facts.connected;
     let sent = message.state == SendState::Sent;
     let deleted = message.kind == MsgKind::Redacted;
-    let readable = matches!(message.kind, MsgKind::Text | MsgKind::Emote);
+    let readable = matches!(
+        message.kind,
+        MsgKind::Text | MsgKind::Emote | MsgKind::Notice
+    );
     let mut items = Vec::new();
 
     // A change of ours to a message on the server that could not be sent.

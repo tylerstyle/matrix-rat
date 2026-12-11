@@ -1309,6 +1309,137 @@ mod tests {
         insta::assert_snapshot!(render(&mut app, 70, 26));
     }
 
+    #[test]
+    fn notice_messages_and_themes() {
+        use crate::model::{Message, MsgKind};
+
+        // Demo bridged room (`carol`, bridged via Signal) includes a bridge notice.
+        let mut app = App::demo();
+        let carol_idx = app
+            .rooms
+            .iter()
+            .position(|r| r.name == "carol")
+            .expect("demo carol room");
+        app.show_room(carol_idx);
+        // Add a second consecutive bridge notice (grouped) and a user message followed by
+        // a `/notice` from the same sender (breaks grouping) and another normal message.
+        app.rooms[carol_idx].messages.extend([
+            Message {
+                sender: "Signal bridge".into(),
+                sender_id: Some("@signalbot:example.org".into()),
+                time: "09:06".into(),
+                day: "Today".into(),
+                body: "Reconnected to Signal.".into(),
+                kind: MsgKind::Notice,
+                ..Message::default()
+            },
+            Message {
+                sender: "you".into(),
+                sender_id: Some("@you:example.org".into()),
+                time: "09:10".into(),
+                day: "Today".into(),
+                body: "Checking the bridge now.".into(),
+                own: true,
+                ..Message::default()
+            },
+            Message {
+                sender: "you".into(),
+                sender_id: Some("@you:example.org".into()),
+                time: "09:11".into(),
+                day: "Today".into(),
+                body: "Maintenance complete.".into(),
+                kind: MsgKind::Notice,
+                own: true,
+                ..Message::default()
+            },
+            Message {
+                sender: "you".into(),
+                sender_id: Some("@you:example.org".into()),
+                time: "09:12".into(),
+                day: "Today".into(),
+                body: "Back to normal chat.".into(),
+                own: true,
+                ..Message::default()
+            },
+        ]);
+        // Normalize sender_id on the demo bridge notice so the two bridge notices group.
+        app.rooms[carol_idx].messages[1].sender_id = Some("@signalbot:example.org".into());
+
+        insta::assert_snapshot!("notices_bridged_80x24", render(&mut app, 80, 24));
+        insta::assert_snapshot!("notices_bridged_40", render(&mut app, 40, 24));
+
+        // Across every built-in theme (including high-contrast and terminal) and NO_COLOR:
+        // the `· notice` mark is always rendered (italic) and the notice body uses Role::Muted.
+        use crate::theme::{Role, Theme};
+        use ratatui::style::{Color, Modifier};
+        let mut themes: Vec<(String, Theme)> = Theme::builtin_names()
+            .into_iter()
+            .map(|name| {
+                let theme = Theme::builtin(&name).unwrap();
+                (name, theme)
+            })
+            .collect();
+        let mut no_color = Theme::builtin("rat-dark").unwrap();
+        no_color.strip_colors();
+        themes.push(("no-color".to_owned(), no_color));
+
+        for (name, theme) in themes {
+            let mut themed = App::demo();
+            themed.theme = theme.clone();
+            themed.show_room(carol_idx);
+            let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            terminal.draw(|f| super::draw(f, &mut themed)).unwrap();
+            let buf = terminal.backend().buffer();
+            let screen = format!("{}", terminal.backend());
+            assert!(
+                screen.contains("· notice"),
+                "theme {name} missing notice mark:\n{screen}"
+            );
+            // Locate the notice body cell ("Warning:") and verify it uses Role::Muted.
+            let mut found_body = false;
+            let mut found_mark = false;
+            for y in 0..buf.area.height {
+                let row: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
+                if let Some(byte) = row.find("Warning:") {
+                    let col = crate::text::width(&row[..byte]) as u16;
+                    let cell = &buf[(col, y)];
+                    assert_eq!(
+                        cell.fg,
+                        theme.style(Role::Muted).fg.unwrap_or(Color::Reset),
+                        "theme {name} notice body fg mismatch"
+                    );
+                    if name != "no-color" {
+                        assert_ne!(
+                            cell.fg,
+                            theme.style(Role::Text).fg.unwrap_or(Color::Reset),
+                            "theme {name} notice body should differ from normal text"
+                        );
+                    }
+                    found_body = true;
+                }
+                if let Some(byte) = row.find("· notice") {
+                    let col = crate::text::width(&row[..byte]) as u16;
+                    let cell = &buf[(col, y)];
+                    assert!(
+                        cell.modifier.contains(Modifier::ITALIC),
+                        "theme {name} notice mark should stay italic (incl. NO_COLOR)"
+                    );
+                    found_mark = true;
+                }
+            }
+            assert!(
+                found_body && found_mark,
+                "theme {name}: body={found_body} mark={found_mark}"
+            );
+        }
+
+        // Very narrow pane: drops the timestamp before dropping `· notice`.
+        let mut narrow = App::demo();
+        narrow.show_room(carol_idx);
+        let text = render(&mut narrow, 28, 24);
+        assert!(text.contains("· notice"), "{text}");
+    }
+
     /// Changes of ours that could not be sent: an edit, a deletion, a reaction; and a
     /// message held up behind them.
     #[test]
