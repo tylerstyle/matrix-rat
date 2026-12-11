@@ -2580,6 +2580,8 @@ fn info_row(
                         );
                         if details.tombstoned {
                             (format!("{version} · replaced"), Role::Muted)
+                        } else if details.permissions_pending {
+                            (format!("{version} (loading…)"), Role::Muted)
                         } else if editable {
                             (format!("{version} · upgrade…"), Role::Text)
                         } else if info.bridged && details.settings_power.can_upgrade {

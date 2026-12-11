@@ -941,6 +941,10 @@ pub const BRIDGED_NO_UPGRADE: &str = "A bridged room can't be upgraded here.";
 pub const NO_UPGRADE_RIGHTS: &str = "You do not have permission to upgrade this room.";
 /// Why a room that was upgraded (or closed) already cannot be upgraded again.
 pub const UPGRADED_ALREADY: &str = "This room has been replaced already.";
+/// Why who may upgrade is not known yet: the room's permissions (or its creation, which
+/// names its creators) have not arrived, as just after joining it.
+pub const PERMISSIONS_NOT_YET: &str =
+    "This room's permissions have not arrived yet. Try again in a moment.";
 
 /// A selectable row of the room info view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1801,6 +1805,8 @@ impl InfoPopup {
         let details = self.details.as_ref()?;
         if details.tombstoned {
             Some(UPGRADED_ALREADY)
+        } else if details.permissions_pending {
+            Some(PERMISSIONS_NOT_YET)
         } else if !details.settings_power.can_upgrade {
             Some(NO_UPGRADE_RIGHTS)
         } else if self.bridged {
@@ -2178,6 +2184,10 @@ impl InfoPopup {
             Some(SettingSubview::UpgradeConfirm { .. }) if details.tombstoned => {
                 self.setting_view = None;
                 self.notice = Some(UPGRADED_ALREADY.to_owned());
+            }
+            Some(SettingSubview::UpgradeConfirm { .. }) if details.permissions_pending => {
+                self.setting_view = None;
+                self.error = Some(PERMISSIONS_NOT_YET.to_owned());
             }
             Some(SettingSubview::UpgradeConfirm { .. }) if !details.settings_power.can_upgrade => {
                 self.setting_view = None;
@@ -3329,6 +3339,26 @@ mod tests {
         popup.bridged = true;
         assert_eq!(popup.upgrade_refused(), Some(NO_UPGRADE_RIGHTS));
         popup.bridged = false;
+        // The permissions not arrived yet (just joined): that is the reason, not the
+        // rights, whatever the defaults meanwhile say; and an open confirmation goes.
+        let mut pending = d.clone();
+        pending.settings_power.can_upgrade = false;
+        pending.permissions_pending = true;
+        popup.set_details(pending.clone());
+        assert_eq!(popup.upgrade_refused(), Some(PERMISSIONS_NOT_YET));
+        assert!(!popup.setting_editable(RoomSetting::Upgrade));
+        popup.set_details(d.clone());
+        popup.setting_view = Some(SettingSubview::UpgradeConfirm {
+            focus: 2,
+            error: None,
+            scroll: 0,
+        });
+        popup.set_details(pending);
+        assert!(popup.setting_view.is_none());
+        assert_eq!(popup.error.as_deref(), Some(PERMISSIONS_NOT_YET));
+        popup.error = None;
+        popup.set_details(d.clone());
+        assert_eq!(popup.upgrade_refused(), None);
         // Replaced already.
         let mut done = d.clone();
         done.tombstoned = true;

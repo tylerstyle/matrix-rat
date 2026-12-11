@@ -865,6 +865,10 @@ pub struct RoomDetails {
     pub tombstoned: bool,
     /// The room's version (`"10"`), cleaned for the screen, if known.
     pub version: Option<String>,
+    /// The room's permissions (its power levels, or its creation, which names its
+    /// creators) have not arrived yet, as just after joining: what may be done is not
+    /// known, and the `can_*` say no meanwhile.
+    pub permissions_pending: bool,
 }
 
 /// Counts and durations only: names, topics, and IDs do not belong in a log.
@@ -1866,10 +1870,7 @@ async fn upgrade(
     if room.is_tombstoned() {
         return Err(crate::manage::UPGRADED_ALREADY.to_owned());
     }
-    let levels = room
-        .power_levels()
-        .await
-        .map_err(|err| failed("read the room's permissions", &err.into()))?;
+    let levels = levels_or_why(room.power_levels().await)?;
     if !levels.user_can_send_state(room.own_user_id(), StateEventType::RoomTombstone) {
         return Err(crate::manage::NO_UPGRADE_RIGHTS.to_owned());
     }
@@ -1895,6 +1896,21 @@ async fn upgrade(
         .await
         .map_err(|err| failed("upgrade the room", &err.into()))?;
     Ok(response.replacement_room.to_string())
+}
+
+/// The room's power levels as read from the store, or why they cannot be checked: in
+/// words of ours while they have not arrived yet (the SDK says `InsufficientData`
+/// until a sync brings the room's power levels and its creation), never the SDK's.
+fn levels_or_why(
+    read: Result<RoomPowerLevels, matrix_sdk_base::Error>,
+) -> Result<RoomPowerLevels, String> {
+    match read {
+        Ok(levels) => Ok(levels),
+        Err(matrix_sdk_base::Error::InsufficientData) => {
+            Err(crate::manage::PERMISSIONS_NOT_YET.to_owned())
+        }
+        Err(err) => Err(failed("read the room's permissions", &err.into())),
+    }
 }
 
 /// The first few distinct names.
@@ -2983,8 +2999,15 @@ async fn watch(
             return;
         }
         let joined = state == RoomState::Joined;
+        // Not arrived yet (just joined): the defaults meanwhile, and said so.
+        let mut permissions_pending = false;
         let levels = if joined {
-            Some(room.power_levels_or_default().await)
+            let read = room.power_levels().await;
+            permissions_pending = matches!(read, Err(matrix_sdk_base::Error::InsufficientData));
+            match read.ok() {
+                Some(levels) => Some(levels),
+                None => Some(room.power_levels_or_default().await),
+            }
         } else {
             None
         };
@@ -3015,6 +3038,7 @@ async fn watch(
             &raw_knocks,
         )
         .await;
+        current.permissions_pending = permissions_pending;
         current.local_aliases = local_aliases.clone();
         current.local_aliases_error = local_aliases_error.clone();
         if joined {
@@ -4621,6 +4645,38 @@ pub(super) mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// Permissions not in the store yet (just joined) are said in words of ours, apart
+    /// from a real failure to read them; levels that are there are checked as they are.
+    #[test]
+    fn permissions_that_have_not_arrived_are_said_in_our_words() {
+        use matrix_sdk::ruma::events::room::power_levels::{
+            RoomPowerLevelsEventContent, RoomPowerLevelsSource,
+        };
+        use matrix_sdk::ruma::room_version_rules::AuthorizationRules;
+
+        assert_eq!(
+            levels_or_why(Err(matrix_sdk_base::Error::InsufficientData)).err(),
+            Some(crate::manage::PERMISSIONS_NOT_YET.to_owned())
+        );
+        let broken = serde_json::from_str::<u8>("not a number").unwrap_err();
+        let why = levels_or_why(Err(matrix_sdk_base::Error::DeserializationError(broken)))
+            .expect_err("a failure");
+        assert!(
+            why.starts_with("Could not read the room's permissions"),
+            "{why}"
+        );
+        assert_ne!(why, crate::manage::PERMISSIONS_NOT_YET);
+        assert!(!why.contains("InsufficientData"), "{why}");
+        let levels = RoomPowerLevels::new(
+            RoomPowerLevelsSource::Original(RoomPowerLevelsEventContent::new(
+                &AuthorizationRules::V11,
+            )),
+            &AuthorizationRules::V11,
+            [],
+        );
+        assert!(levels_or_why(Ok(levels)).is_ok());
+    }
+
     #[test]
     fn knock_requests_sort_and_power_gates_per_action() {
         use matrix_sdk::ruma::events::room::power_levels::{
@@ -5729,17 +5785,27 @@ pub(super) mod tests {
             });
             assert_eq!(opened(&mut bob.events).await.unwrap(), old);
 
-            // Bob may not close the room.
-            bob.manage(ManageCmd::Upgrade {
-                request: 3,
-                room_id: old.clone(),
-            });
-            assert_eq!(
-                answer(&mut bob.events, 3).await,
-                Err(crate::manage::NO_UPGRADE_RIGHTS.to_owned())
-            );
+            // Bob may not close the room. Just after his join his client may not have
+            // the room's permissions yet: that is said, and asked again until they are
+            // there, so that what is checked is his rights, not the timing.
+            let mut request = 100;
+            let refused = loop {
+                bob.manage(ManageCmd::Upgrade {
+                    request,
+                    room_id: old.clone(),
+                });
+                match answer(&mut bob.events, request).await {
+                    Err(err) if err == crate::manage::PERMISSIONS_NOT_YET && request < 130 => {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        request += 1;
+                    }
+                    other => break other,
+                }
+            };
+            assert_eq!(refused, Err(crate::manage::NO_UPGRADE_RIGHTS.to_owned()));
 
-            // Alice may. (Whether a new room is bridged may still be looked up.)
+            // Alice may. (Whether a new room is bridged may still be looked up, and her
+            // client may not have the room's permissions yet either.)
             let mut request = 10;
             let new = loop {
                 alice.manage(ManageCmd::Upgrade {
@@ -5748,7 +5814,11 @@ pub(super) mod tests {
                 });
                 match answer(&mut alice.events, request).await {
                     Ok(new) => break new,
-                    Err(err) if err.contains("still looking") && request < 20 => {
+                    Err(err)
+                        if (err.contains("still looking")
+                            || err == crate::manage::PERMISSIONS_NOT_YET)
+                            && request < 20 =>
+                    {
                         tokio::time::sleep(Duration::from_secs(1)).await;
                         request += 1;
                     }

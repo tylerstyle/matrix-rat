@@ -7159,6 +7159,66 @@ mod tests {
         }
     }
 
+    /// Just after joining, the room's permissions may not have arrived: the upgrade is
+    /// greyed with that reason (not the lack of rights) until they do.
+    #[test]
+    fn an_upgrade_waits_for_the_rooms_permissions_to_arrive() {
+        use crate::matrix::RoomSettingsPower;
+
+        let (mut app, mut terminal, mut commands) = connected();
+        app.open_room(0);
+        with_info(&mut app, &mut commands);
+        let arrived = || RoomDetails {
+            version: Some("10".into()),
+            settings_power: RoomSettingsPower {
+                can_upgrade: true,
+                ..RoomSettingsPower::default()
+            },
+            ..details()
+        };
+        answer(
+            &mut app,
+            ManageEvent::Info {
+                room_id: ROOM.into(),
+                result: Ok(Box::new(RoomDetails {
+                    settings_power: RoomSettingsPower::default(),
+                    permissions_pending: true,
+                    ..arrived()
+                })),
+            },
+        );
+        if let Some(Modal::RoomInfo(i)) = &mut app.modal {
+            i.settings_open = true;
+            i.select(InfoRow::Setting(RoomSetting::Upgrade));
+        }
+        let text = screen(&mut app, &mut terminal);
+        find(&text, "version 10 (loading…)");
+        find(&text, "have not arrived yet");
+        assert!(!text.contains("permission to upgrade"), "{text}");
+        app.on_event(key(KeyCode::Enter));
+        assert!(info(&app).setting_view.is_none());
+        assert_eq!(
+            info(&app).error.as_deref(),
+            Some(crate::manage::PERMISSIONS_NOT_YET)
+        );
+        assert!(sent(&mut commands).is_empty());
+        // Arrived: it can be done.
+        answer(
+            &mut app,
+            ManageEvent::Info {
+                room_id: ROOM.into(),
+                result: Ok(Box::new(arrived())),
+            },
+        );
+        let text = screen(&mut app, &mut terminal);
+        find(&text, "version 10 · upgrade…");
+        app.on_event(key(KeyCode::Enter));
+        assert!(matches!(
+            info(&app).setting_view,
+            Some(SettingSubview::UpgradeConfirm { .. })
+        ));
+    }
+
     #[test]
     fn a_bridged_room_is_not_upgraded_from_its_info() {
         use crate::matrix::RoomSettingsPower;
