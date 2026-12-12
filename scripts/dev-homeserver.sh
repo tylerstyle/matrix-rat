@@ -52,6 +52,21 @@ new_user_displayname_suffix = ""
 log = "warn"
 CONF
 
+# Uploads up to 100 MiB (both servers allow 24 MiB by default), what the browser sends of
+# one file at most: its big-upload checks send a 70 MB one. The key is in [global] on
+# Continuwuity and in [global.http] on Tuwunel 2.1.
+upload_limit=104857600
+if [ "$bin" = "tuwunel" ]; then
+  cat >> "$dir/config.toml" <<CONF
+
+[global.http]
+max_request_size = $upload_limit
+CONF
+else
+  # Still in [global]: nothing but that table is written above.
+  echo "max_request_size = $upload_limit" >> "$dir/config.toml"
+fi
+
 if [ "$bin" = "tuwunel" ]; then
   # Tuwunel 2.x enforces Synapse-style per-account login rate limits by default
   # (burst 5, then ~1 per 5.5 min), which trips repeated logins in the test suite.

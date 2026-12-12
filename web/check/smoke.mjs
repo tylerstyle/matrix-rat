@@ -256,7 +256,7 @@ const versionStates = new Map();
 const workerLog = [];
 // SMOKE_ONLY=<part>: only that part (plain, leftovers, demo, touch, keybar, viewport,
 // field, kb, doctor, framed, scheme, session, leftovers-live, avatars, decode, playback,
-// video-poster, send-memory, video, voice, links, files, worker).
+// video-poster, send-memory, big-upload, video, voice, links, files, worker).
 const only = process.env.SMOKE_ONLY || null;
 const part = (name) => !only || only === name;
 function send(method, params = {}, sessionId) {
@@ -10906,8 +10906,11 @@ if (sessionUrl && part("send-memory")) {
       `hints=${lostHints} enter=${notTried} discarded=${discarded} sent=${unblocked} uploads=${afterDiscard.uploads}`);
 
     // On a touch screen (a coarse pointer, as the video player's phone cap) the browser
-    // sends up to 64 MB of one file: a 70 MB pick is refused with a note, and not read.
+    // sends up to 100 MiB of one file as a computer does (1.5: 64 MB): a 70 MB pick is
+    // taken, and not read whole (the page holds it; it is read in slices as it is sent,
+    // the big-upload part), and a 110 MB one is refused with a note.
     writeFileSync(join(dir, "clip4.mp4"), Buffer.alloc(70_000_000));
+    writeFileSync(join(dir, "clip5.mp4"), Buffer.alloc(110_000_000));
     await page.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, configuration: "mobile", maxTouchPoints: 2 });
     const coarse = await page.eval("window.matchMedia('(pointer: coarse)').matches");
     await sleep(500);
@@ -10921,14 +10924,19 @@ if (sessionUrl && part("send-memory")) {
     if (reopened) await page.key("a", "KeyA", 65, 1);
     const touchChooser = reopened ? await touchChooserP.catch(() => null) : null;
     if (touchChooser) {
-      await page.cmd("DOM.setFileInputFiles", { backendNodeId: touchChooser.backendNodeId, files: [join(dir, "clip4.mp4")] });
+      await page.cmd("DOM.setFileInputFiles", {
+        backendNodeId: touchChooser.backendNodeId,
+        files: [join(dir, "clip4.mp4"), join(dir, "clip5.mp4")],
+      });
     }
     const touchRefused = !!touchChooser && (await page.waitText(
-      "clip4.mp4 is 70 MB, too large to send from a phone or tablet (limit 64 MB)", 15000));
+      "clip5.mp4 is 110 MB, too large to send from the browser (limit 105 MB)", 15000));
+    const touchTaken = touchRefused && (await page.waitFor(
+      (t) => t.includes("clip4.mp4") && t.includes("✕"), "clip4.mp4 attached", 15000));
     const touchReads = await page.eval("window.__reads");
-    ok("send-memory: on a touch screen a 70 MB pick is refused with a note (limit 64 MB), and not read",
-      coarse && touchRefused && touchReads === 0,
-      `coarse=${coarse} chooser=${!!touchChooser} refused=${touchRefused} reads=${touchReads}`);
+    ok("send-memory: on a touch screen a 70 MB pick is taken but not read whole, a 110 MB one refused with a note",
+      coarse && touchRefused && touchTaken && touchReads === 0,
+      `coarse=${coarse} chooser=${!!touchChooser} refused=${touchRefused} taken=${touchTaken} reads=${touchReads}`);
     await page.screenshot("send-memory-touch-limit.png").catch(() => {});
   } finally {
     await page.close().catch(() => {});
@@ -10944,6 +10952,307 @@ if (sessionUrl && part("send-memory")) {
   }
 } else if (part("send-memory")) {
   info("the send-memory check (part 5a-5b) needs a session page URL: skipped");
+}
+
+// --- 5a-5c. Sending a big file around the send queue (big-upload) -------------------
+
+// A file over 50 MB (`BIG_FILE`) is never held whole in the page (1.6): its slices are
+// read, encrypted in Rust as they come and gathered in a Blob, which the page uploads
+// with its own XMLHttpRequest; the message about it then goes through the send queue.
+// Here bob sends a 70 MB file of random bytes into an encrypted room, against the real
+// dev homeserver (which must take 100 MiB: scripts/dev-homeserver.sh sets it). Checked:
+// it went that way (one XHR upload of all of it, no upload of it by the SDK), its place
+// in the chat said how far it was, the wasm memory hardly grew, and alice's own session,
+// on another page, shows the message, downloads the file and decrypts it whole (the
+// key, the counter and the hash of the slices hold). SMOKE_BIG_MB: another size.
+if (sessionUrl && part("big-upload")) {
+  const homeserver = new URL(sessionUrl).origin;
+  const cs = async (method, path, token, body) => {
+    const headers = {};
+    if (token) headers.Authorization = `Bearer ${token}`;
+    if (body !== undefined) headers["Content-Type"] = "application/json";
+    const res = await fetch(`${homeserver}${path}`, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const json = await res.json().catch(() => null);
+    return { ok: res.ok, status: res.status, json };
+  };
+  // The wasm memories the page makes (as send-memory does), the page's uploads by
+  // XMLHttpRequest (their bodies' sizes) and by fetch (the SDK's), and the events sent.
+  const BIG_HOOK = `(() => {
+    window.__wasmMemories = [];
+    const OrigMemory = WebAssembly.Memory;
+    function TrackedMemory(desc) {
+      const mem = new OrigMemory(desc);
+      window.__wasmMemories.push(mem);
+      return mem;
+    }
+    TrackedMemory.prototype = OrigMemory.prototype;
+    WebAssembly.Memory = TrackedMemory;
+    const keep = (res) => {
+      const inst = res && res.instance ? res.instance : res;
+      const mem = inst && inst.exports && inst.exports.memory;
+      if (mem instanceof OrigMemory && !window.__wasmMemories.includes(mem)) window.__wasmMemories.push(mem);
+      return res;
+    };
+    const origInst = WebAssembly.instantiate;
+    WebAssembly.instantiate = function () { return origInst.apply(this, arguments).then(keep); };
+    const origStreaming = WebAssembly.instantiateStreaming;
+    if (origStreaming) {
+      WebAssembly.instantiateStreaming = function () { return origStreaming.apply(this, arguments).then(keep); };
+    }
+    const log = window.__mrBig = { xhr: [], xhrDone: [], fetchUploads: 0, sent: 0, wasmPeak: 0, heapPeak: 0 };
+    const wasmNow = () => window.__wasmMemories.reduce((m, mem) => Math.max(m, mem.buffer.byteLength), 0);
+    setInterval(() => {
+      log.wasmPeak = Math.max(log.wasmPeak, wasmNow());
+      if (performance.memory) log.heapPeak = Math.max(log.heapPeak, performance.memory.usedJSHeapSize);
+    }, 50);
+    const upload = /\\/_matrix\\/media\\/v3\\/upload(\\?|$)/;
+    const open = XMLHttpRequest.prototype.open;
+    XMLHttpRequest.prototype.open = function (method, url) {
+      this.__mrUpload = String(method).toUpperCase() === "POST" && upload.test(String(url));
+      return open.apply(this, arguments);
+    };
+    const xhrSend = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.send = function (body) {
+      if (this.__mrUpload) {
+        log.xhr.push(body && typeof body.size === "number" ? body.size : -1);
+        this.addEventListener("loadend", () => log.xhrDone.push(this.status));
+      }
+      return xhrSend.apply(this, arguments);
+    };
+    const realFetch = window.fetch.bind(window);
+    window.fetch = function (input, init) {
+      const url = typeof input === "string" ? input : (input && input.url) || "";
+      const method = String((init && init.method) || (input && input.method) || "GET").toUpperCase();
+      if (method === "POST" && upload.test(url)) log.fetchUploads++;
+      const answer = realFetch(input, init);
+      if (method === "PUT" && /\\/send\\/m\\.room\\.encrypted\\//.test(url)) {
+        answer.then((res) => { if (res.ok) log.sent++; }, () => {});
+      }
+      return answer;
+    };
+  })();`;
+  const SIZE = Math.round(Number(process.env.SMOKE_BIG_MB || 70) * 1e6);
+  const NAME = "big-upload.bin";
+  // The file's name is the user's: it must reach no console line.
+  secrets.push(NAME);
+  const dir = mkdtempSync(join(tmpdir(), "mr-big-upload-"));
+  const original = randomBytes(SIZE);
+  writeFileSync(join(dir, NAME), original);
+  const originalHash = createHash("sha256").update(original).digest("hex");
+  const mb = (bytes) => `${(bytes / 1e6).toFixed(1)} MB`;
+  let bobAuth = null;
+  let aliceAuth = null;
+  let roomId = null;
+  let bobPage = null;
+  let alicePage = null;
+  try {
+    // The room: encrypted, bob's, alice in it. The setup devices log out at the end.
+    const setup = async (user, password) => {
+      secret(password);
+      const auth = (await cs("POST", "/_matrix/client/v3/login", null, {
+        type: "m.login.password",
+        identifier: { type: "m.id.user", user },
+        password,
+        initial_device_display_name: "smoke big-upload setup",
+      })).json;
+      if (auth?.access_token) secret(auth.access_token);
+      if (auth?.device_id) secrets.push(auth.device_id);
+      if (auth?.user_id) secrets.push(auth.user_id);
+      return auth;
+    };
+    bobAuth = await setup("bob", "bobpass");
+    aliceAuth = await setup("alice", "alicepass");
+    roomId = (await cs("POST", "/_matrix/client/v3/createRoom", bobAuth?.access_token, {
+      name: "Big Upload Room",
+      preset: "private_chat",
+      invite: aliceAuth?.user_id ? [aliceAuth.user_id] : [],
+      initial_state: [{
+        type: "m.room.encryption",
+        state_key: "",
+        content: { algorithm: "m.megolm.v1.aes-sha2" },
+      }],
+    })).json?.room_id;
+    if (roomId) secrets.push(roomId);
+    const joined = !!roomId &&
+      (await cs("POST", `/_matrix/client/v3/join/${encodeURIComponent(roomId)}`, aliceAuth?.access_token, {})).ok;
+
+    // A session in a page: logged in, the room open.
+    const session = async (name, user, password) => {
+      const page = await Page.open(name, null, 1280, 800, "dark");
+      await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source: BIG_HOOK });
+      await page.navigate(sessionUrl);
+      await page.waitText("Log in to Matrix", 60000);
+      await page.clearField();
+      await page.type(homeserver);
+      await page.key("Tab", "Tab", 9);
+      await page.type(user);
+      await page.key("Tab", "Tab", 9);
+      await page.type(password);
+      await page.key("Enter", "Enter", 13);
+      const synced = await page.waitFor((t) => isSyncedScreen(t), `synced session for ${name}`, 60000);
+      const kept = await page.eval(`(() => {
+        let r = null; try { r = JSON.parse(localStorage.getItem('mr.session')); } catch (e) {}
+        return { r, p: localStorage.getItem('mr.passphrase') };
+      })()`);
+      if (kept?.r) {
+        secret(kept.r.store, kept.r.tokens?.access, kept.r.tokens?.refresh);
+        secrets.push(kept.r.user, kept.r.device);
+      }
+      if (kept?.p) secret(kept.p);
+      await page.key("k", "KeyK", 75, 2);
+      await page.type("big upload");
+      await page.waitFor(
+        (t) => t.split("\n").slice(3).some((l) => l.slice(0, 24).toLowerCase().includes("big upload")),
+        `filtered big upload room for ${name}`,
+        30000,
+      );
+      await page.key("Enter", "Enter", 13);
+      const opened = synced && (await page.waitFor(
+        (t) => t.split("\n")[0].includes("#Big Upload Room"),
+        `opened big upload room for ${name}`,
+        30000,
+      ));
+      return { page, opened };
+    };
+    // Alice's session first: the room's key reaches the devices the room has when bob sends.
+    const alice = await session("big-upload-alice", "alice", "alicepass");
+    alicePage = alice.page;
+    const bob = await session("big-upload-bob", "bob", "bobpass");
+    bobPage = bob.page;
+    const big = () => bobPage.eval("JSON.parse(JSON.stringify(window.__mrBig || {}))");
+    const wasm = () => bobPage.eval("(window.__wasmMemories || []).reduce((m, mem) => Math.max(m, mem.buffer.byteLength), 0)");
+    const heap = () => bobPage.eval("performance.memory ? performance.memory.usedJSHeapSize : 0");
+    // The renderer processes' peak resident size, as send-memory reads it.
+    const processPeak = async () => {
+      const procs = (await send("SystemInfo.getProcessInfo").catch(() => null))?.processInfo ?? [];
+      let peak = 0;
+      for (const proc of procs.filter((p) => p.type === "renderer")) {
+        try {
+          const hwm = /VmHWM:\s+(\d+) kB/.exec(readFileSync(`/proc/${proc.id}/status`, "utf8"));
+          if (hwm) peak = Math.max(peak, Number(hwm[1]) * 1024);
+        } catch {
+          // Gone, or not readable: not counted.
+        }
+      }
+      return peak;
+    };
+
+    await sleep(5000);
+    const wasmBefore = await wasm();
+    const heapBefore = await heap();
+    const peakBefore = await processPeak();
+    await bobPage.cmd("DOM.enable");
+    await bobPage.cmd("Page.setInterceptFileChooserDialog", { enabled: true });
+    const chooserP = waitEvent("Page.fileChooserOpened", (d) => d.sessionId === bobPage.sessionId, 15000);
+    if (bob.opened && alice.opened && joined) await bobPage.key("a", "KeyA", 65, 1);
+    const chooser = bob.opened && alice.opened && joined ? await chooserP.catch(() => null) : null;
+    if (chooser) {
+      await bobPage.cmd("DOM.setFileInputFiles", { backendNodeId: chooser.backendNodeId, files: [join(dir, NAME)] });
+    }
+    const chip = !!chooser && (await bobPage.waitFor((t) => t.includes(NAME) && t.includes("✕"), `${NAME} attached`, 60000));
+    const entered = Date.now();
+    if (chip) await bobPage.key("Enter", "Enter", 13);
+    // Its place in the chat says how far it is, until its message is in the queue.
+    const seen = new Set();
+    let gone = false;
+    const end = Date.now() + 300000;
+    while (chip && Date.now() < end) {
+      const t = await bobPage.text().catch(() => "");
+      for (const match of t.matchAll(/encrypting…|uploading \d+%/g)) seen.add(match[0]);
+      const c = await big().catch(() => ({}));
+      if ((c.xhrDone ?? []).length > 0 && (c.sent ?? 0) >= 1 && !/encrypting…|uploading \d+%/.test(t)) {
+        gone = true;
+        break;
+      }
+      await sleep(100);
+    }
+    const took = ((Date.now() - entered) / 1000).toFixed(1);
+    await sleep(3000);
+    const counted = await big().catch(() => ({}));
+    const wasmAfter = await wasm();
+    const heapAfter = await heap();
+    const peakAfter = await processPeak();
+    info(`big-upload: a ${mb(SIZE)} file went out in ${took} s; shown on its way: ${JSON.stringify([...seen].slice(0, 6))}` +
+      `${seen.size > 6 ? ` and ${seen.size - 6} more` : ""}`);
+    info(`big-upload: wasm memory ${mb(wasmBefore)} before, ${mb(wasmAfter)} after (peak ${mb(counted.wasmPeak ?? 0)}); ` +
+      `JS heap (performance.memory, ${heapBefore || heapAfter ? "rounded by the browser" : "not available"}) ` +
+      `${mb(heapBefore)} before, ${mb(heapAfter)} after (peak ${mb(counted.heapPeak ?? 0)}); ` +
+      `the renderer's peak ${mb(peakBefore)} before, ${mb(peakAfter)} after`);
+    info(`big-upload: XHR upload bodies ${JSON.stringify((counted.xhr ?? []).map(mb))}, answered ` +
+      `${JSON.stringify(counted.xhrDone ?? [])}; uploads by fetch: ${counted.fetchUploads ?? 0}; events sent: ${counted.sent ?? 0}`);
+    ok(`big-upload: a ${mb(SIZE)} file goes around the send queue, in one XHR upload of all of it`,
+      chip && (counted.xhr ?? []).length === 1 && counted.xhr[0] === SIZE &&
+        (counted.xhrDone ?? [])[0] === 200 && (counted.fetchUploads ?? -1) === 0,
+      `chip=${chip} xhr=${JSON.stringify(counted.xhr)} answers=${JSON.stringify(counted.xhrDone)} fetch=${counted.fetchUploads}`);
+    ok("big-upload: its place in the chat says encrypting, then how far the upload is, then goes",
+      seen.has("encrypting…") && [...seen].some((s) => s.startsWith("uploading")) && gone,
+      `seen=${JSON.stringify([...seen].slice(0, 4))} gone=${gone}`);
+    // The old way grew it by some 5 times the file (send-memory); slices of 2 MiB take
+    // a few MB. Held to a quarter of the file.
+    const growth = Math.max(wasmAfter, counted.wasmPeak ?? 0) - wasmBefore;
+    ok(`big-upload: the wasm memory grows by a quarter of the file at most (${mb(SIZE / 4)})`,
+      gone && growth <= SIZE / 4, `+${mb(growth)}`);
+    await bobPage.screenshot("big-upload-sent.png").catch(() => {});
+
+    // Alice's session: the message shows, and "Download original" gets the file
+    // decrypted, byte for byte (the decryption checks the hash over all of it).
+    const shown = gone && (await alicePage.waitText(NAME, 60000));
+    let saved = null;
+    let completed = null;
+    if (shown && downloadsDir) {
+      await send("Browser.setDownloadBehavior", {
+        behavior: "allow",
+        browserContextId: alicePage.browserContextId,
+        downloadPath: downloadsDir,
+        eventsEnabled: true,
+      });
+      const at = await alicePage.find(NAME, 26);
+      if (at) {
+        await alicePage.click(at[0], at[1]);
+        await sleep(100);
+        await alicePage.key("m", "KeyM", 77, 0, "m");
+        const menuUp = await alicePage.waitFor((t) => t.includes("Download original"), "file message menu", 5000);
+        const savePt = menuUp ? await alicePage.find("Download original", 26) : null;
+        if (savePt) {
+          const completedP = waitEvent(
+            "Browser.downloadProgress",
+            (d) => d.params.state === "completed" || d.params.state === "canceled",
+            180000,
+          );
+          await alicePage.click(savePt[0], savePt[1]);
+          completed = await completedP.catch(() => null);
+        }
+      }
+      const path = join(downloadsDir, NAME);
+      saved = existsSync(path) ? createHash("sha256").update(readFileSync(path)).digest("hex") : null;
+      rmSync(path, { force: true });
+    } else if (shown) {
+      info("big-upload: no SMOKE_DOWNLOADS folder: alice's download is not checked");
+    }
+    ok("big-upload: another session shows it, downloads it and decrypts it whole",
+      shown && completed?.state === "completed" && saved === originalHash,
+      `shown=${shown} download=${completed?.state ?? "-"} same=${saved === originalHash}`);
+    await alicePage.screenshot("big-upload-received.png").catch(() => {});
+  } finally {
+    await bobPage?.close().catch(() => {});
+    await alicePage?.close().catch(() => {});
+    for (const auth of [bobAuth, aliceAuth]) {
+      const token = auth?.access_token;
+      if (!token) continue;
+      if (roomId) {
+        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/leave`, token, {}).catch(() => {});
+        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/forget`, token, {}).catch(() => {});
+      }
+      await cs("POST", "/_matrix/client/v3/logout", token, {}).catch(() => {});
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
+} else if (part("big-upload")) {
+  info("the big-upload check (part 5a-5c) needs a session page URL: skipped");
 }
 
 // --- 5a-6. Browser video playback overlay (Task 235) ---------------------------------
