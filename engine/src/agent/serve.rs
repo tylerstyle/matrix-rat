@@ -580,6 +580,7 @@ impl Hub {
             | MatrixEvent::OwnProfile(_)
             | MatrixEvent::OwnProfileResult { .. }
             | MatrixEvent::Source { .. }
+            | MatrixEvent::EditHistory { .. }
             | MatrixEvent::UserProfile { .. }
             | MatrixEvent::DirectoryResults(_)
             | MatrixEvent::DirectoryError { .. }

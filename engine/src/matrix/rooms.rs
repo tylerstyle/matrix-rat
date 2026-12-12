@@ -153,6 +153,8 @@ pub struct Timelines {
     saved_limit: Arc<tokio::sync::Semaphore>,
     /// The running request for a page of a room's threads, if any.
     thread_lister: Option<JoinHandle<()>>,
+    /// The running edit-history lookup for message details, if any.
+    edit_history: Option<JoinHandle<()>>,
     /// What commands left running that changes something (a send, a reaction, a read
     /// receipt). It holds the session's client and timelines, so it ends with the
     /// session (see `stop`); at a shutdown it is given a moment first.
@@ -204,6 +206,7 @@ impl Timelines {
             pinned_cache: Arc::default(),
             saved_limit: Arc::new(tokio::sync::Semaphore::new(super::saved::CONCURRENCY)),
             thread_lister: None,
+            edit_history: None,
             actions: rt::JoinSet::new(),
             lookups: rt::JoinSet::new(),
             left,
@@ -284,6 +287,9 @@ impl Timelines {
         self.close();
         self.member_fetches.abort_all();
         if let Some(task) = self.thread_lister.take() {
+            task.abort();
+        }
+        if let Some(task) = self.edit_history.take() {
             task.abort();
         }
         self.actions.abort_all();
@@ -1507,6 +1513,31 @@ impl Timelines {
                         });
                     }
                     Err(err) => answer(Err(format!("{err:#}"))),
+                }
+            }
+            MatrixCmd::FetchEditHistory {
+                request,
+                room_id,
+                item,
+            } => {
+                if let Some(task) = self.edit_history.take() {
+                    task.abort();
+                }
+                let events = self.events.clone();
+                let answer = move |result: Result<super::EditHistory, String>| {
+                    let _ = events.send(MatrixEvent::EditHistory { request, result });
+                };
+                let room = self.room(&room_id).ok();
+                match self.active_timeline(&room_id).await {
+                    Ok((timeline, _)) => {
+                        self.edit_history = Some(rt::spawn(async move {
+                            answer(
+                                super::source::fetch_edit_history(&timeline, room.as_ref(), &item)
+                                    .await,
+                            );
+                        }));
+                    }
+                    Err(_) => answer(Err("This room is not open".to_owned())),
                 }
             }
             MatrixCmd::EventByTimestamp {
@@ -8740,6 +8771,315 @@ mod tests {
         }
         let _ = alice1.matrix_auth().logout().await;
         let _ = alice2.matrix_auth().logout().await;
+        if let Err(payload) = outcome {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    #[tokio::test]
+    async fn edit_history_task_survives_list_threads_and_aborts_on_new_lookup_or_stop() {
+        use crate::matrix::MatrixCmd;
+        use crate::matrix::left::{LeftRooms, testing::Server};
+        use crate::model::ItemRef;
+        use matrix_sdk::ruma::room_id;
+
+        let room = room_id!("!open:localhost");
+        let client = Server {
+            joined: vec![room.as_str()],
+            ..Server::default()
+        }
+        .client()
+        .await;
+        let left = LeftRooms::default();
+        let (mut timelines, _events) = timelines_of(client, &left);
+
+        // 1. Listing threads must NOT abort a running edit-history lookup.
+        let running = crate::rt::spawn(std::future::pending::<()>());
+        let running_handle = running.abort_handle();
+        timelines.edit_history = Some(running);
+        timelines.list_threads(room.to_string(), None, false, 1);
+        tokio::task::yield_now().await;
+        assert!(
+            !running_handle.is_finished(),
+            "list_threads must leave an in-flight edit_history lookup running"
+        );
+
+        // 2. Starting a new FetchEditHistory aborts the earlier lookup.
+        timelines
+            .handle(MatrixCmd::FetchEditHistory {
+                request: 2,
+                room_id: room.to_string(),
+                item: ItemRef::Event("$ev:localhost".into()),
+            })
+            .await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !running_handle.is_finished() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("new FetchEditHistory aborts the previous lookup");
+
+        // 3. stop() aborts any running edit-history lookup.
+        let running2 = crate::rt::spawn(std::future::pending::<()>());
+        let running2_handle = running2.abort_handle();
+        timelines.edit_history = Some(running2);
+        timelines.stop();
+        assert!(timelines.edit_history.is_none());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !running2_handle.is_finished() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("stop() aborts a running edit_history lookup");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver"]
+    async fn edit_history_returns_four_versions_newest_first_and_ignores_other_sender_replace() {
+        use std::panic::AssertUnwindSafe;
+
+        use futures::FutureExt;
+        use matrix_sdk::Client;
+        use matrix_sdk::config::SyncSettings;
+
+        use crate::matrix::manage::tests::{ServerWorker, test_server_and_accounts};
+        use crate::matrix::manage::{ManageCmd, ManageEvent};
+        use crate::model::ItemRef;
+
+        let (hs, alice_user, alice_pass, bob_user, bob_pass) = test_server_and_accounts();
+        let mut alice = ServerWorker::login("edithist-alice", &hs, &alice_user, &alice_pass).await;
+        let bob = Client::builder()
+            .homeserver_url(&hs)
+            .build()
+            .await
+            .expect("build bob client");
+        bob.matrix_auth()
+            .login_username(&bob_user, &bob_pass)
+            .initial_device_display_name("edithist-bob")
+            .send()
+            .await
+            .expect("login bob");
+        let bob_user_id = bob.user_id().expect("bob user_id").to_string();
+
+        let mut cleanup_rooms = Vec::new();
+        let mut bob_joined_room: Option<matrix_sdk::ruma::OwnedRoomId> = None;
+
+        let outcome = AssertUnwindSafe(async {
+            let tag = std::process::id();
+            alice.manage(ManageCmd::Create {
+                request: 1,
+                name: format!("matrix-rat edit-history {tag}"),
+                topic: None,
+                alias: None,
+                encrypted: true,
+            });
+            let room_id = loop {
+                if let MatrixEvent::Manage(ManageEvent::Opened { result, .. }) =
+                    tokio::time::timeout(Duration::from_secs(30), alice.events.recv())
+                        .await
+                        .expect("timed out waiting for room creation")
+                        .expect("alice worker stopped")
+                {
+                    break result.expect("room creation failed");
+                }
+            };
+            cleanup_rooms.push(room_id.clone());
+
+            alice.manage(ManageCmd::Invite {
+                room_id: room_id.clone(),
+                user_id: bob_user_id.clone(),
+            });
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    if let Some(MatrixEvent::Manage(ManageEvent::Done { .. })) =
+                        alice.events.recv().await
+                    {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for invite");
+
+            // Bob syncs and joins the encrypted room.
+            let parsed_room_id: matrix_sdk::ruma::OwnedRoomId =
+                room_id.as_str().try_into().expect("valid room id");
+            let mut bob_sync = bob
+                .sync_once(SyncSettings::default())
+                .await
+                .expect("bob initial sync")
+                .next_batch;
+            let bob_room = loop {
+                if let Some(r) = bob.get_room(&parsed_room_id) {
+                    break r;
+                }
+                bob_sync = bob
+                    .sync_once(SyncSettings::default().token(bob_sync))
+                    .await
+                    .expect("bob wait invite sync")
+                    .next_batch;
+            };
+            bob_room.join().await.expect("bob join room");
+            bob_joined_room = Some(parsed_room_id.clone());
+            let _ = bob
+                .sync_once(SyncSettings::default().token(bob_sync))
+                .await
+                .expect("bob post-join sync");
+
+            alice.handle.send(MatrixCmd::OpenRoom {
+                room_id: room_id.clone(),
+                generation: 1,
+            });
+
+            // Alice sends the original message and edits it three times.
+            let orig_body = format!("v0 original {tag}");
+            alice.handle.send(MatrixCmd::Send {
+                room_id: room_id.clone(),
+                message: crate::format::Outgoing::Text {
+                    plain: orig_body.clone(),
+                    html: None,
+                    mentions: Default::default(),
+                },
+                reply_to: None,
+            });
+            let (orig_item, orig_event_id) = tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    if let Some(MatrixEvent::Timeline {
+                        room_id: rid,
+                        messages,
+                        ..
+                    }) = alice.events.recv().await
+                        && rid == room_id
+                        && let Some(msg) = messages.iter().find(|m| m.body == orig_body)
+                        && let Some(ItemRef::Event(id)) = &msg.item
+                    {
+                        break (ItemRef::Event(id.clone()), id.clone());
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for alice original message");
+
+            let revisions = [
+                format!("v1 first edit {tag}"),
+                format!("v2 second edit {tag}"),
+                format!("v3 third edit {tag}"),
+            ];
+            for rev in &revisions {
+                // Ensure distinct server timestamps across edits even on fast local servers.
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                alice.handle.send(MatrixCmd::Edit {
+                    room_id: room_id.clone(),
+                    item: orig_item.clone(),
+                    message: crate::format::Outgoing::Text {
+                        plain: rev.clone(),
+                        html: None,
+                        mentions: Default::default(),
+                    },
+                });
+                tokio::time::timeout(Duration::from_secs(30), async {
+                    loop {
+                        if let Some(MatrixEvent::Timeline {
+                            room_id: rid,
+                            messages,
+                            ..
+                        }) = alice.events.recv().await
+                            && rid == room_id
+                            && messages.iter().any(|m| {
+                                m.item.as_ref() == Some(&orig_item) && m.body == *rev && m.edited
+                            })
+                        {
+                            break;
+                        }
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("timed out waiting for edit {rev}"));
+            }
+
+            // Bob sends a forged m.replace targeting Alice's event in the same encrypted room.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let bob_joined = bob.get_room(&parsed_room_id).expect("bob room after join");
+            bob_joined
+                .send_raw(
+                    "m.room.message",
+                    serde_json::json!({
+                        "msgtype": "m.text",
+                        "body": "* forged by bob",
+                        "m.new_content": {
+                            "msgtype": "m.text",
+                            "body": "forged by bob"
+                        },
+                        "m.relates_to": {
+                            "rel_type": "m.replace",
+                            "event_id": orig_event_id
+                        }
+                    }),
+                )
+                .await
+                .expect("bob forged m.replace send_raw");
+            // Give the homeserver a moment to index Bob's relation before Alice queries /relations.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+
+            alice.handle.send(MatrixCmd::FetchEditHistory {
+                request: 91,
+                room_id: room_id.clone(),
+                item: orig_item.clone(),
+            });
+            let history = tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    if let Some(MatrixEvent::EditHistory {
+                        request: 91,
+                        result,
+                    }) = alice.events.recv().await
+                    {
+                        break result.expect("FetchEditHistory failed");
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for FetchEditHistory");
+
+            let bodies: Vec<&str> = history.versions.iter().map(|v| v.body.as_str()).collect();
+            assert_eq!(
+                bodies,
+                vec![
+                    revisions[2].as_str(),
+                    revisions[1].as_str(),
+                    revisions[0].as_str(),
+                    orig_body.as_str(),
+                ],
+                "expected 4 versions newest first without Bob's forged edit: {bodies:?}"
+            );
+            assert!(!history.versions[0].original);
+            assert!(!history.versions[1].original);
+            assert!(!history.versions[2].original);
+            assert!(history.versions[3].original);
+            assert!(
+                history
+                    .versions
+                    .iter()
+                    .all(|v| v.timestamp.is_some() && !v.undecryptable),
+                "all decrypted versions should carry timestamps"
+            );
+            assert!(
+                history.stopped.is_none(),
+                "unexpected stop: {:?}",
+                history.stopped
+            );
+        })
+        .catch_unwind()
+        .await;
+
+        if let Some(rid) = bob_joined_room
+            && let Some(r) = bob.get_room(&rid)
+        {
+            let _ = r.leave().await;
+        }
+        let _ = bob.matrix_auth().logout().await;
+        alice.cleanup(&cleanup_rooms).await;
         if let Err(payload) = outcome {
             std::panic::resume_unwind(payload);
         }
