@@ -7395,14 +7395,14 @@ if (sessionUrl && part("session")) {
       return true;
     })()`);
     let badgeRoomId = null;
-    let badgeDiag = { badgeRoomId: null, joinOk: null, sendOk: null, title: "" };
+    let badgeDiag = { roomMade: false, joinOk: null, sendOk: null, title: "" };
     if (bobToken && step12AliceToken) {
       const createdBadge = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
         name: "Step 10 Badge Check",
         preset: "public_chat",
       });
       badgeRoomId = createdBadge.data?.room_id ?? null;
-      badgeDiag.badgeRoomId = badgeRoomId;
+      badgeDiag.roomMade = badgeRoomId !== null;
       if (badgeRoomId) {
         const encBadge = encodeURIComponent(badgeRoomId);
         const j = await cs("POST", `/_matrix/client/v3/join/${encBadge}`, step12AliceToken, {}).catch(() => ({ ok: false }));
