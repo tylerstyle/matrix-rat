@@ -7395,14 +7395,14 @@ if (sessionUrl && part("session")) {
       return true;
     })()`);
     let badgeRoomId = null;
-    let badgeDiag = { badgeRoomId: null, joinOk: null, sendOk: null, title: "" };
+    let badgeDiag = { roomMade: false, joinOk: null, sendOk: null, title: "" };
     if (bobToken && step12AliceToken) {
       const createdBadge = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
         name: "Step 10 Badge Check",
         preset: "public_chat",
       });
       badgeRoomId = createdBadge.data?.room_id ?? null;
-      badgeDiag.badgeRoomId = badgeRoomId;
+      badgeDiag.roomMade = badgeRoomId !== null;
       if (badgeRoomId) {
         const encBadge = encodeURIComponent(badgeRoomId);
         const j = await cs("POST", `/_matrix/client/v3/join/${encBadge}`, step12AliceToken, {}).catch(() => ({ ok: false }));
@@ -11093,7 +11093,7 @@ if (sessionUrl && part("send-memory")) {
       });
     }
     const touchRefused = !!touchChooser && (await page.waitText(
-      "clip5.mp4 is 110 MB, too large to send from the browser (limit 105 MB)", 15000));
+      "clip5.mp4 is 110 MB, too large to send from the browser (limit 104 MB)", 15000));
     const touchTaken = touchRefused && (await page.waitFor(
       (t) => t.includes("clip4.mp4") && t.includes("✕"), "clip4.mp4 attached", 15000));
     const touchReads = await page.eval("window.__reads");
@@ -13588,7 +13588,7 @@ if (fixturesDir && part("files")) {
     `text=${textPasted}, file=${pastedShown}, leakedText=${leakedText}`);
 
   // 6f. Too-large file (huge.bin, 105,000,000 bytes, just over the 100 MiB the browser
-  // sends of one file since 1.6, which the app writes as 105 MB): named in UI as too large,
+  // sends of one file since 1.6, which a refusal writes as 104 MB): named in UI as too large,
   // NEVER read (0 arrayBuffer calls).
   await page.eval("window.__reads = []");
   const hugeChooserP = waitEvent("Page.fileChooserOpened", (d) => d.sessionId === page.sessionId);
@@ -13601,7 +13601,7 @@ if (fixturesDir && part("files")) {
     });
   }
   const hugeToast = !!hugeChooser && (await page.waitFor(
-    (t) => t.includes("huge.bin is") && t.includes("too large to send from the browser (limit 105 MB)"),
+    (t) => t.includes("huge.bin is") && t.includes("too large to send from the browser (limit 104 MB)"),
     "huge.bin refused"));
   const hugeReads = await page.eval("window.__reads.slice()");
   ok("too-large file (picker): named as too large and never read",

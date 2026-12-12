@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 #[cfg(any(not(target_family = "wasm"), test))]
 use image::ImageFormat;
 
-use crate::images::human_size;
+use crate::images::human_size_down;
 use crate::upload::FALLBACK_LIMIT;
 
 #[cfg(not(target_family = "wasm"))]
@@ -178,12 +178,12 @@ impl Failure {
             Failure::NoPicture => "No picture in the clipboard".to_owned(),
             Failure::TooLarge(Some(limit)) => format!(
                 "The picture in the clipboard is too large: the server takes up to {}",
-                human_size(limit)
+                human_size_down(limit)
             ),
             Failure::TooLarge(None) => format!(
                 "The picture in the clipboard is too large: up to {} is tried, and the \
                  server's limit is not known",
-                human_size(FALLBACK_LIMIT)
+                human_size_down(FALLBACK_LIMIT)
             ),
             Failure::TimedOut => "The clipboard did not answer in time".to_owned(),
             Failure::Failed => "Could not read the clipboard".to_owned(),

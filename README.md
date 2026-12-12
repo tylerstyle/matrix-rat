@@ -318,7 +318,8 @@ You need an existing Matrix account; matrix-rat does not register new ones.
 1. **Start it:** `matrix-rat` (or open the browser app). Enter your homeserver (for example `matrix.org`), then log in
    with your password, or choose **Log in with browser** for servers with single sign-on.
 2. **Unlock your history:** if you use encryption elsewhere, matrix-rat asks for your
-   **recovery key** (or recovery passphrase). Entering it also verifies this device. No key
+   **recovery key** (or recovery passphrase), at the first pause in your typing, so that
+   nothing you type ends up in it. Entering it also verifies this device. No key
    at hand? Click "⚠ unverified device — verify" in the status line and compare emoji with
    another of your devices. Press "They match" on the other device first, then on the
    new one: the emoji screen reminds you. An account with no key backup at all is

@@ -56,7 +56,7 @@ use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
 
 pub use crate::files::Source;
 use crate::files::{LARGE_FILE, VideoMeta};
-use crate::images::{MAX_DECODE_ALLOC, MAX_DECODE_SIDE, human_size};
+use crate::images::{MAX_DECODE_ALLOC, MAX_DECODE_SIDE, human_size_down, human_size_up};
 use crate::movie::Movie;
 use crate::text::sanitize_line;
 
@@ -154,13 +154,14 @@ fn unreadable(name: &str, err: &std::io::Error) -> String {
 
 /// Why the browser does not take a file of `size` bytes under `limit` (100 MB for
 /// archives and phone downloads; 250 MB for desktop downloads, docs/WEB-PHASE-2.md §4).
-/// What it sends has its own: [`too_large_to_send`].
+/// What it sends has its own: [`too_large_to_send`]. In these refusals the size is
+/// rounded up and the limit down, so that the one never reads as the other.
 pub fn too_large_for_limit(name: &str, size: u64, limit: u64) -> Option<String> {
     (size > limit).then(|| {
         format!(
             "{name} is too large: {}, the browser takes up to {}",
-            human_size(size),
-            human_size(limit)
+            human_size_up(size),
+            human_size_down(limit)
         )
     })
 }
@@ -174,8 +175,8 @@ pub fn too_large_to_send(name: &str, size: u64) -> Option<String> {
         format!(
             "{name} is {}, too large to send from the browser (limit {}). Send it with the \
              terminal app instead.",
-            human_size(size),
-            human_size(limit)
+            human_size_up(size),
+            human_size_down(limit)
         )
     })
 }
@@ -185,13 +186,13 @@ pub fn too_large(name: &str, size: u64, limit: Option<u64>) -> Option<String> {
     match limit {
         Some(limit) if size > limit => Some(format!(
             "{name} is too large: {}, the server takes up to {}",
-            human_size(size),
-            human_size(limit)
+            human_size_up(size),
+            human_size_down(limit)
         )),
         None if size > FALLBACK_LIMIT => Some(format!(
             "{name} is too large: {}, and the server's limit is not known (up to {} is tried)",
-            human_size(size),
-            human_size(FALLBACK_LIMIT)
+            human_size_up(size),
+            human_size_down(FALLBACK_LIMIT)
         )),
         _ => None,
     }
@@ -914,8 +915,33 @@ pub(crate) mod tests {
         assert!(too_large_to_send("a", BROWSER_SEND_LIMIT + 1).is_some());
         assert_eq!(
             too_large_to_send("film.mkv", 150_000_000).unwrap(),
-            "film.mkv is 150 MB, too large to send from the browser (limit 105 MB). \
+            "film.mkv is 150 MB, too large to send from the browser (limit 104 MB). \
              Send it with the terminal app instead."
+        );
+        // At and just over the limit: the size never reads as the limit, nor less.
+        assert_eq!(
+            too_large_to_send("a.mkv", BROWSER_SEND_LIMIT + 1).unwrap(),
+            "a.mkv is 105 MB, too large to send from the browser (limit 104 MB). \
+             Send it with the terminal app instead."
+        );
+        assert_eq!(
+            too_large_to_send("b.mkv", 105_000_000).unwrap(),
+            "b.mkv is 105 MB, too large to send from the browser (limit 104 MB). \
+             Send it with the terminal app instead."
+        );
+        // So does the browser's other limit, and the server's.
+        assert_eq!(
+            too_large_for_limit("c.mkv", 250_000_001, 250_000_000).unwrap(),
+            "c.mkv is too large: 251 MB, the browser takes up to 250 MB"
+        );
+        assert_eq!(
+            too_large("d.zip", 20_971_521, Some(20_971_520)).unwrap(),
+            "d.zip is too large: 21 MB, the server takes up to 20 MB"
+        );
+        assert_eq!(
+            too_large("e.zip", FALLBACK_LIMIT + 1, None).unwrap(),
+            "e.zip is too large: 101 MB, and the server's limit is not known \
+             (up to 100 MB is tried)"
         );
     }
 
@@ -1131,7 +1157,7 @@ pub(crate) mod tests {
             prepare_bytes("big.bin".into(), "", &[0; 2000], None, Some(1999))
                 .err()
                 .unwrap(),
-            "big.bin is too large: 2.0 kB, the server takes up to 2.0 kB"
+            "big.bin is too large: 2.0 kB, the server takes up to 1.9 kB"
         );
         assert!(prepare_bytes("big.bin".into(), "", &[0; 2000], None, Some(2000)).is_ok());
 
@@ -1175,7 +1201,7 @@ pub(crate) mod tests {
             avatar_type("me.png", &picture, Some(100)).unwrap_err(),
             format!(
                 "me.png is too large: {}, the server takes up to 100 B",
-                human_size(picture.len() as u64)
+                human_size_up(picture.len() as u64)
             )
         );
         // Wider than any picture this app decodes, as for a file to send.
