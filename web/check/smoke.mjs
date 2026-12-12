@@ -10573,9 +10573,9 @@ if (sessionUrl && part("video-poster")) {
 // size (1.4.3: the SDK's IndexedDB media store encodes a file it keeps as a JSON array of
 // numbers, encrypted, in base64), and an iPhone killed the page. Here two such files
 // are sent one after the other, and the growth of the wasm memory (which never shrinks)
-// is held to a bound. The dev homeserver takes 20 MiB at most: the page's own fetch
-// answers the upload itself (and the question of the limit), so the file never leaves
-// the page; everything the page does with it before the request is real. Then a file is
+// is held to a bound. The page's own fetch answers the upload itself (and the question
+// of the limit), so the file never leaves the page (the big-upload part sends one to
+// the dev homeserver); everything the page does with it before the request is real. Then a file is
 // sent and the page reloaded during its upload: it ends as a send that failed, with a
 // note, and nothing tries the upload again.
 if (sessionUrl && part("send-memory")) {

@@ -52,9 +52,9 @@ new_user_displayname_suffix = ""
 log = "warn"
 CONF
 
-# Uploads up to 100 MiB (both servers allow 24 MiB by default), what the browser sends of
-# one file at most: its big-upload checks send a 70 MB one. The key is in [global] on
-# Continuwuity and in [global.http] on Tuwunel 2.1.
+# Uploads up to 100 MiB (by default Continuwuity takes 20 MiB, Tuwunel 2.1 24 MiB), what
+# the browser sends of one file at most: its big-upload checks send a 70 MB one. The key
+# is in [global] on Continuwuity and in [global.http] on Tuwunel 2.1.
 upload_limit=104857600
 if [ "$bin" = "tuwunel" ]; then
   cat >> "$dir/config.toml" <<CONF
