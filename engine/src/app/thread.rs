@@ -1152,6 +1152,7 @@ mod tests {
             direct: false,
             muted: false,
             call_participants: 0,
+            lineage: Default::default(),
         }]));
         assert!(!app.thread_open());
         assert_eq!(app.rooms[app.active].id, "!b");

@@ -522,7 +522,7 @@ impl App {
                         self.open_link(index, link);
                     }
                     Run::CopyLink => {
-                        self.pending_copy = Some(url);
+                        self.pending_copy = Some(url.into());
                         self.show_toast("Link copied");
                     }
                     Run::Do(_)
@@ -678,7 +678,7 @@ impl App {
         });
         match link {
             Some(link) => {
-                self.pending_copy = Some(link);
+                self.pending_copy = Some(link.into());
                 self.show_toast("Link copied");
             }
             None => self.show_toast("This message has no link"),
@@ -817,6 +817,7 @@ mod tests {
             direct: category == RoomCategory::Person,
             muted: false,
             call_participants: 0,
+            lineage: Default::default(),
         }
     }
 
@@ -972,7 +973,10 @@ mod tests {
         app.on_event(key(KeyCode::Esc));
         right_click(&mut app, &mut terminal, "Good to know, thanks.");
         choose(&mut app, &mut terminal, "Copy text");
-        assert_eq!(app.pending_copy.as_deref(), Some("Good to know, thanks."));
+        assert_eq!(
+            app.pending_copy.as_deref().map(String::as_str),
+            Some("Good to know, thanks.")
+        );
 
         // Delete, found by its letter; the letter alone does nothing.
         let count = app.messages().len();
@@ -1151,7 +1155,7 @@ mod tests {
         right_click(&mut app, &mut terminal, "see https");
         assert!(labels(&app).contains(&"Open link".to_owned()));
         choose(&mut app, &mut terminal, "Copy link to message");
-        let link = app.pending_copy.take().expect("a link");
+        let link = app.pending_copy.take().expect("a link").as_str().to_owned();
         assert_eq!(
             link,
             crate::menu::permalink(ROOM, "$1:example.org", Some("@me:example.org")).unwrap()
@@ -1166,7 +1170,7 @@ mod tests {
         assert_eq!(app.timeline.selected, Some(0));
         choose(&mut app, &mut terminal, "Copy link");
         assert_eq!(
-            app.pending_copy.take().as_deref(),
+            app.pending_copy.take().as_deref().map(String::as_str),
             Some("https://example.org/b")
         );
 

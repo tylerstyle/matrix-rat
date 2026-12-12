@@ -130,6 +130,8 @@ impl App {
             connection: crate::ui::sync_status_label(self.sync.as_ref()).2,
             verify_status: crate::verify::setting_text(self.verify.security),
             backup_status: crate::devices::backup_setting_text(self.verify.security),
+            recovery_set_up_refused: self.recovery_set_up_refusal().map(|why| why.short()),
+            recovery_reset_refused: self.recovery_reset_refusal().map(|why| why.short()),
             ignored_users: self.ignored_users.len(),
             wanted_theme: self.wanted_theme.clone(),
             theme_dark: self.theme_dark.clone(),
@@ -161,6 +163,12 @@ impl App {
             can_open_call: self.can_open_call(),
             ringing_call: self.ringing_call.is_some(),
             has_last_room: self.last_room_index().is_some(),
+            has_successor: self
+                .room()
+                .is_some_and(|room| room.lineage.successor.is_some()),
+            has_predecessor: self
+                .room()
+                .is_some_and(|room| room.lineage.predecessor.is_some()),
             keymap: self.keymap.clone(),
         }
     }

@@ -34,6 +34,8 @@ mod platform;
 mod playback;
 mod poll;
 mod previews;
+mod recovery;
+mod replaced;
 mod rooms;
 mod rooms_bar;
 mod safety;
@@ -160,6 +162,13 @@ pub enum OsRequest {
         name: String,
         mime: String,
         bytes: Vec<u8>,
+    },
+    /// [`OsRequest::Download`] of a text that is secret (the recovery key, from the key
+    /// backup popup): a `text/plain` file under `name`. The text is wiped from memory
+    /// when the request is dropped, once handed to the browser.
+    DownloadSecret {
+        name: String,
+        text: zeroize::Zeroizing<String>,
     },
     /// Read plain text from the browser clipboard (`navigator.clipboard.readText()`)
     /// inside a user gesture (the composer menu's or key bar's "Paste" entry on mobile
@@ -304,6 +313,7 @@ impl std::fmt::Debug for OsRequest {
             Self::Download { bytes, .. } => {
                 return write!(f, "Download({} bytes)", bytes.len());
             }
+            Self::DownloadSecret { .. } => "DownloadSecret",
             Self::ReadClipboard { .. } => "ReadClipboard",
             Self::EstimateStorage { generation } => {
                 return write!(f, "EstimateStorage({generation})");
@@ -633,8 +643,9 @@ pub struct App {
     pub(crate) history_run: crate::matrix::HistoryRun,
     /// Whether clicks go to the app; the event loop applies changes to the terminal.
     pub(crate) mouse: bool,
-    /// Text on its way to the system clipboard; the event loop sends it.
-    pub(crate) pending_copy: Option<String>,
+    /// Text on its way to the system clipboard; the event loop sends it. It may be a
+    /// recovery key: wiped from memory once sent, replaced, or dropped.
+    pub(crate) pending_copy: Option<zeroize::Zeroizing<String>>,
     /// How notifications are shown, and the mode to return to when switched back on.
     pub(crate) notify_mode: crate::notify::NotifyMode,
     notify_mode_on: crate::notify::NotifyMode,
@@ -758,6 +769,8 @@ pub struct App {
     pub(crate) complete: complete::CompleteState,
     /// Joining, creating and leaving rooms.
     manage: rooms::ManageState,
+    /// Rooms replaced by others: left out of the list, and the way between them.
+    replaced: replaced::Replaced,
     /// Active key bindings and preset.
     pub(crate) keymap: Keymap,
     /// Monotonic counter for active/debounced global search requests.
@@ -885,6 +898,7 @@ impl std::fmt::Debug for App {
             .field("unread", &self.unread)
             .field("complete", &self.complete)
             .field("manage", &self.manage)
+            .field("replaced", &self.replaced)
             .field("pending_jump", &self.pending_jump)
             .field("pending_date_jump", &self.pending_date_jump.is_some())
             .field("startup_target", &self.startup_target.is_some())
@@ -1167,6 +1181,7 @@ impl App {
             unread: Default::default(),
             complete: Default::default(),
             manage: Default::default(),
+            replaced: Default::default(),
             keymap: Keymap::default(),
             search_gen: 0,
             pending_jump: None,
@@ -1527,6 +1542,11 @@ impl App {
         if !self.platform.is_browser() {
             return;
         }
+        // The page that loads again would not have the recovery key that is shown, or
+        // waits to be, or is being made: it is not shown again.
+        if self.recovery_holds_leaving(crate::recovery::Leave::Reload) {
+            return;
+        }
         match self.banner() {
             UpdateBanner::Offer => self.os_requests.push(OsRequest::ApplyUpdate),
             UpdateBanner::SyncReload => {
@@ -1667,6 +1687,16 @@ impl App {
         self.should_quit = true;
     }
 
+    /// The user asked to quit (a key, the palette, a command, a menu). Quitting would
+    /// throw a recovery key away unseen: one on screen is saved first, and one being
+    /// made is left only when asked twice. (The shell ending the app, by a signal or a
+    /// closed window, is not held up: [`Self::quit`].)
+    pub(super) fn quit_asked(&mut self) {
+        if !self.recovery_holds_leaving(crate::recovery::Leave::Quit) {
+            self.should_quit = true;
+        }
+    }
+
     /// Whether something changed since the last frame, cleared by asking: the shell
     /// draws when it did.
     pub fn take_dirty(&mut self) -> bool {
@@ -1684,8 +1714,9 @@ impl App {
         std::mem::take(&mut self.repaint)
     }
 
-    /// Text for the system clipboard, for the shell to send.
-    pub fn take_pending_copy(&mut self) -> Option<String> {
+    /// Text for the system clipboard, for the shell to send. It may be a recovery key:
+    /// wiped from memory when the shell drops it.
+    pub fn take_pending_copy(&mut self) -> Option<zeroize::Zeroizing<String>> {
         self.pending_copy.take()
     }
 
@@ -1784,6 +1815,7 @@ impl App {
         {
             popup.notice = None;
         }
+        self.recovery_copy_failed();
         self.show_toast("Could not copy");
         self.dirty = true;
     }
@@ -2011,6 +2043,7 @@ impl App {
                 | OsRequest::Reload
                 | OsRequest::PickFiles { .. }
                 | OsRequest::Download { .. }
+                | OsRequest::DownloadSecret { .. }
                 | OsRequest::ReadClipboard { .. }
                 | OsRequest::EstimateStorage { .. }
                 | OsRequest::ApplyUpdate
@@ -2714,6 +2747,7 @@ impl App {
     /// names no room, and opens the list of saved messages.
     fn on_notice_click(&mut self, room_id: &str, event: Option<(String, Option<String>)>) {
         if self.logged_out
+            || self.recovery_key_shown()
             || matches!(
                 self.modal,
                 Some(Modal::Login(_) | Modal::Recovery(_) | Modal::Verify(_))
@@ -2953,6 +2987,8 @@ impl App {
         bump_search_gen(&mut self.user_search_gen, &mut self.user_search_debounce);
         bump_search_gen(&mut self.dir_search_gen, &mut self.dir_search_debounce);
         self.devices = Default::default();
+        // A copy not sent yet may be the account's recovery key: wiped as it goes.
+        self.pending_copy = None;
         // The worker's watch ended with the session.
         self.keywords.watch = None;
         // No reminder comes due over the login form, and what is saved there belongs
@@ -3173,6 +3209,8 @@ impl App {
         }
         // Everything moves: the chat makes way.
         self.repaint = true;
+        // A replaced room kept in the list while it was open is left now.
+        self.hide_left_replaced();
     }
 
     fn open_room(&mut self, index: usize) {
@@ -3663,7 +3701,10 @@ impl App {
         }
         match crate::manage::parse_address(url) {
             Ok(crate::manage::Address::Event { room, event, .. }) => {
-                if let Some(index) = self.find_joined_room(&room) {
+                if let Some(index) = self
+                    .find_joined_room(&room)
+                    .or_else(|| self.reveal_replaced(&room))
+                {
                     let room_id = self.rooms[index].id.clone();
                     self.jump_to_event(room_id, event, None);
                 } else {
@@ -3671,7 +3712,10 @@ impl App {
                 }
             }
             Ok(crate::manage::Address::Room { target, via }) => {
-                if let Some(index) = self.find_joined_room(&target) {
+                if let Some(index) = self
+                    .find_joined_room(&target)
+                    .or_else(|| self.reveal_replaced(&target))
+                {
                     self.show_room(index);
                 } else {
                     self.open_room_preview(&target, via);
@@ -3782,7 +3826,10 @@ impl App {
                 self.show_toast(reason);
             }
             Ok(crate::manage::Address::Event { room, event, .. }) => {
-                if let Some(index) = self.find_joined_room(&room) {
+                if let Some(index) = self
+                    .find_joined_room(&room)
+                    .or_else(|| self.reveal_replaced(&room))
+                {
                     self.startup_target = None;
                     let room_id = self.rooms[index].id.clone();
                     self.jump_to_event(room_id, event, None);
@@ -3792,7 +3839,10 @@ impl App {
                 }
             }
             Ok(crate::manage::Address::Room { target, via }) => {
-                if let Some(index) = self.find_joined_room(&target) {
+                if let Some(index) = self
+                    .find_joined_room(&target)
+                    .or_else(|| self.reveal_replaced(&target))
+                {
                     self.startup_target = None;
                     self.show_room(index);
                 } else if self.startup_room_is_missing() {
@@ -4382,7 +4432,7 @@ impl App {
             return;
         }
         match action {
-            Action::Quit => self.should_quit = true,
+            Action::Quit => self.quit_asked(),
             Action::Suspend => {
                 // Nothing could stop it while the app is away, and no microphone
                 // stays open behind a stopped app.
@@ -4644,7 +4694,7 @@ impl App {
                     .map(|message| message.body.clone())
                     .filter(|body| !body.is_empty());
                 if let Some(text) = text {
-                    self.pending_copy = Some(text);
+                    self.pending_copy = Some(text.into());
                     self.show_toast("Copied");
                 } else {
                     self.show_toast("Nothing to copy");
@@ -4828,6 +4878,10 @@ impl App {
                 (Some(Modal::Sessions(_) | Modal::Keys(_)), _) => self.devices_click(click),
                 (_, crate::devices::Click::Export) => self.open_key_export(),
                 (_, crate::devices::Click::Import) => self.open_key_import(),
+                (
+                    _,
+                    crate::devices::Click::SetUpRecovery | crate::devices::Click::ResetRecoveryKey,
+                ) => self.open_recovery_at(click),
                 _ => {}
             },
             Action::UserInfo => self.open_user_info_from_selection(),
@@ -4835,6 +4889,8 @@ impl App {
             Action::Doctor => self.open_doctor(),
             Action::ApplyUpdate => self.apply_update(),
             Action::OpenCall => self.open_call(),
+            Action::GoToNewRoom => self.go_to_new_room(),
+            Action::GoToOldRoom => self.go_to_old_room(),
             Action::DeclineCall => self.decline_call(),
             Action::ArchiveRoom => self.open_archive(),
             Action::CatchUp => self.open_catch_up(),
@@ -4856,6 +4912,11 @@ impl App {
 
     /// Only one popup is shown at a time; the help overlay makes way too.
     fn open_modal(&mut self, modal: Modal) {
+        // The recovery key that is shown stays until the user says it is saved.
+        if self.recovery_key_shown() {
+            self.show_toast(recovery::SAVE_FIRST);
+            return;
+        }
         if !matches!(modal, Modal::Recovery(_)) {
             self.cancel_pending_jump();
         }
@@ -5286,6 +5347,13 @@ impl App {
     // ----- Matrix events -------------------------------------------------------------
 
     pub fn on_matrix(&mut self, event: MatrixEvent) {
+        self.on_matrix_event(event);
+        // A room the answer opened (a join, an upgrade, a link) may have been opened
+        // from a replaced room kept in the list only while it was open.
+        self.hide_left_replaced();
+    }
+
+    fn on_matrix_event(&mut self, event: MatrixEvent) {
         self.dirty = true;
         match event {
             MatrixEvent::NeedLogin { reason } => {
@@ -5298,7 +5366,11 @@ impl App {
             MatrixEvent::NeedReauth { target, reason } => {
                 // Soft logout: keep notes.json on disk until reauth, as with saved.json.
                 self.composer.set_selection(None);
+                // The same login goes on after it (the form keeps the account): a
+                // recovery key on screen is shown again then, as it cannot be later.
+                let shown_key = self.take_shown_recovery_key();
                 self.reset_session();
+                self.devices.pending_key = shown_key;
                 let form = LoginForm::reauth(target, reason).browser_login(self.browser_login);
                 self.open_modal(Modal::Login(form));
             }
@@ -5636,6 +5708,12 @@ impl App {
                 }
             }
             MatrixEvent::RoomBridges { room_id, networks } => {
+                // A bridged room is not upgraded from its info.
+                if let Some(Modal::RoomInfo(info)) = &mut self.modal
+                    && info.room_id == room_id
+                {
+                    info.set_bridged(!networks.is_empty());
+                }
                 if let Some(room) = self.rooms.iter_mut().find(|r| r.id == room_id)
                     && room.bridges != networks
                 {
@@ -5763,6 +5841,8 @@ impl App {
     /// Replaces the room list with the server's, keeping what belongs to the UI (drafts,
     /// loaded messages) and keeping the same room open even if its position changed.
     fn apply_rooms(&mut self, summaries: Vec<RoomSummary>) {
+        // An old room whose new room is joined is not listed (see `replaced`).
+        let summaries = self.leave_out_replaced(summaries);
         let mut open_id = self.room().map(|room| room.id.clone());
         let prev_open_id = open_id.clone();
         // With no chat open, `active` is the room that was left: followed to its new
@@ -5848,6 +5928,7 @@ impl App {
                 room.muted = summary.muted;
                 room.encrypted = summary.encrypted;
                 room.call_participants = summary.call_participants;
+                room.lineage = summary.lineage;
                 if had_call && summary.call_participants == 0 {
                     ended_calls.push(room.id.clone());
                 }
@@ -5855,15 +5936,16 @@ impl App {
             })
             .collect();
 
-        // What is left over is gone from the list, and its drafts with it, and its
-        // gallery.
+        // What is left over is gone from the list, and its drafts with it. An old room
+        // left out as replaced is not gone: it keeps its drafts. The gallery of either
+        // closes, and a recording for a room that is gone ends (see `end_work_in`).
         for room_id in old.keys() {
-            self.forget_room_drafts(room_id);
-            self.unread.forget(room_id);
-            if self.cancel_recording_in(room_id) {
-                self.show_toast("That room is gone: the recording was discarded");
+            let replaced = self.is_left_out(room_id);
+            if !replaced {
+                self.forget_room_drafts(room_id);
+                self.unread.forget(room_id);
             }
-            self.close_gallery_of(room_id);
+            self.end_work_in(room_id, replaced);
         }
         if self.ringing_call.as_ref().is_some_and(|ring| {
             ended_calls.contains(&ring.room_id) || old.contains_key(&ring.room_id)
@@ -6111,6 +6193,11 @@ impl App {
         // meanwhile, closed: the gallery shows again.
         self.gallery_back();
         self.prune_pending_pastes();
+        // A replaced room kept in the list while it was open goes once another room is
+        // open, however that came about (the list, the rooms bar, a key, the palette, a
+        // command). Here, after the input is done with, not where a room is opened: what
+        // opened it may still look rooms up by their place in the list.
+        self.hide_left_replaced();
     }
 
     /// Mirrors a non-collapsed DOM text selection (or clears it) in the focused composer
@@ -6948,7 +7035,9 @@ impl App {
                     Some(HitId::ReasonConfirmBtn(false)) => self.modal = None,
                     Some(HitId::Toast) => self.click_forward_toast(),
                     Some(HitId::ToastDetails) => {
-                        if let Some((text, _)) = &self.toast {
+                        if let Some((text, _)) = &self.toast
+                            && !self.recovery_key_shown()
+                        {
                             self.composer.set_selection(None);
                             self.modal = Some(Modal::Toast(crate::modal::ToastPopup {
                                 text: text.clone(),
@@ -7373,6 +7462,7 @@ impl App {
         self.gallery_back();
         self.end_lost_gallery_walk();
         self.maybe_open_startup_target();
+        self.recovery_tick();
         self.devices_watch();
         self.keywords_watch();
         self.saved_tick(saved::TEXT_WAIT);
@@ -7401,6 +7491,7 @@ impl App {
         self.audio_tick();
         self.video_tick();
         self.recording_tick();
+        self.hide_left_replaced();
     }
 }
 
@@ -8215,7 +8306,10 @@ mod tests {
 
         // Copying hands the text to the event loop.
         app.on_event(key(KeyCode::Char('c')));
-        assert_eq!(app.pending_copy.as_deref(), Some("congrats!"));
+        assert_eq!(
+            app.pending_copy.as_deref().map(String::as_str),
+            Some("congrats!")
+        );
 
         // Delete own, refuse to delete or edit someone else's.
         app.on_event(key(KeyCode::Delete));
@@ -9139,6 +9233,7 @@ mod tests {
             direct: category == RoomCategory::Person,
             muted: false,
             call_participants: 0,
+            lineage: Default::default(),
         }
     }
 
@@ -13304,8 +13399,46 @@ mod tests {
             html: Some(format!("<b>{body}</b>")),
             ..Message::default()
         };
+        // An old room left out of the list as replaced, which the app keeps all the same.
+        app.on_matrix(MatrixEvent::Rooms(vec![
+            RoomSummary {
+                lineage: crate::replaced::Lineage {
+                    tombstoned: true,
+                    successor: Some("!hidden-room-new:private.example".into()),
+                    reason: Some("Hush, we moved".into()),
+                    ..Default::default()
+                },
+                ..summary(
+                    "!hidden-room-old:private.example",
+                    "Secret Garden",
+                    RoomCategory::Room,
+                    0,
+                )
+            },
+            RoomSummary {
+                lineage: crate::replaced::Lineage {
+                    predecessor: Some("!hidden-room-old:private.example".into()),
+                    predecessor_via: vec!["private.example".into()],
+                    ..Default::default()
+                },
+                ..summary(
+                    "!hidden-room-new:private.example",
+                    "Secret Garden",
+                    RoomCategory::Room,
+                    0,
+                )
+            },
+        ]));
+        assert!(app.is_left_out("!hidden-room-old:private.example"));
         let mut room = Room::new("!hidden-room:example.org", "Secret Garden", RoomKind::Room);
         room.alias = Some("#garden:example.org".into());
+        room.lineage = crate::replaced::Lineage {
+            tombstoned: true,
+            successor: Some("!hidden-room-next:private.example".into()),
+            reason: Some("Hush".into()),
+            predecessor: Some("!hidden-room-before:private.example".into()),
+            predecessor_via: vec!["private.example".into()],
+        };
         room.messages = vec![
             message(
                 "launch",
@@ -13333,7 +13466,7 @@ mod tests {
         app.link_previews = crate::config::LinkPreviews::All;
         app.download_dir = "/home/alice/Downloads".into();
         app.notification_click_command = Some("raise-alice-terminal".into());
-        app.pending_copy = Some("copied secret".into());
+        app.pending_copy = Some(zeroize::Zeroizing::new("copied secret".into()));
         app.toast = Some(("toast about Secret Garden".into(), Instant::now()));
         app.ignored_users.insert("@troll:example.org".into());
         app.timeline.marked_read = Some("$needle:example.org".into());
@@ -13443,6 +13576,48 @@ mod tests {
         )));
         type_text(&mut app, "typed into the password");
         shown.push(format!("{app:?} {:?}", app.text_focus()));
+
+        // A recovery key on its page, being saved under a private name, another
+        // waiting to be shown, and a password typed for setting recovery up.
+        let recovery_key = || {
+            crate::recovery::ShownKey::new(
+                crate::matrix::RecoveryKey::new("Hush Hush Hush".to_owned()),
+                false,
+                false,
+            )
+        };
+        let mut shown_key = recovery_key();
+        shown_key.save = Some(crate::recovery::SaveForm {
+            path: LineEdit::from("/home/alice/key.txt"),
+            focus: 0,
+            request: None,
+            error: Some("Could not save /home/alice/key.txt".into()),
+        });
+        shown_key.note = Some("Saved to /home/alice/key.txt".into());
+        app.modal = Some(Modal::Keys(Box::new(crate::devices::KeysPopup {
+            stage: crate::devices::KeysStage::Key(shown_key),
+            focus: None,
+        })));
+        app.devices.pending_key = Some(recovery_key());
+        // Its file, on its way to the browser.
+        app.os_requests.push(OsRequest::DownloadSecret {
+            name: "matrix-rat-recovery-key-Hush.txt".into(),
+            text: zeroize::Zeroizing::new("Hush Hush Hush".into()),
+        });
+        shown.push(format!("{app:?} {:?}", app.text_focus()));
+        app.os_requests.clear();
+        let mut form = crate::recovery::SetUpForm::new(false, false);
+        form.step = crate::recovery::SetUpStep::Password {
+            field: LineEdit::secret(),
+            rejected: false,
+        };
+        app.modal = Some(Modal::Keys(Box::new(crate::devices::KeysPopup {
+            stage: crate::devices::KeysStage::SetUp(form),
+            focus: None,
+        })));
+        type_text(&mut app, "typed into the password");
+        shown.push(format!("{app:?} {:?}", app.text_focus()));
+        app.devices.pending_key = None;
 
         // A waiting voice note, a draft playback, and a running recording with private
         // folders/commands: none of them leak into Debug.
@@ -14117,6 +14292,7 @@ mod tests {
                 muted: false,
                 encrypted: false,
                 call_participants: 0,
+                lineage: Default::default(),
             },
             RoomSummary {
                 id: "!inv:example.org".into(),
@@ -14135,6 +14311,7 @@ mod tests {
                 muted: false,
                 encrypted: false,
                 call_participants: 0,
+                lineage: Default::default(),
             },
         ]));
         app.on_matrix(MatrixEvent::Timeline {

@@ -949,6 +949,7 @@ mod tests {
                 direct: false,
                 muted: false,
                 call_participants: 0,
+                lineage: Default::default(),
             }
         }
 

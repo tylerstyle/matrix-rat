@@ -62,6 +62,8 @@ mod people;
 mod platform;
 mod previews;
 mod probes;
+mod recovery;
+mod replaced;
 mod rich;
 mod rt;
 mod saved;
@@ -190,6 +192,9 @@ pub mod engine {
     pub use crate::theme::{ColorScheme, PageColors};
     pub use crate::time::Instant;
     pub use crate::ui::draw;
+    // What the app hands over that may be secret (a recovery key it copies or
+    // downloads): wiped from memory when the shell drops it.
+    pub use zeroize::Zeroizing;
 }
 
 /// What the command line (the package `matrix-rat`'s `src/main.rs`) uses, under the paths

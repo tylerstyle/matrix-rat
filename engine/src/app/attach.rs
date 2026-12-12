@@ -119,6 +119,16 @@ impl AttachState {
         self.sends
     }
 
+    /// Whether files wait to be sent in a conversation of room `room_id` (a voice
+    /// message, a picture, any file), or a send from one is out (handed to the worker,
+    /// not answered: if it fails, its files come back there).
+    pub(super) fn outgoing_in(&self, room_id: &str) -> bool {
+        self.pending
+            .iter()
+            .any(|(scope, files)| scope.0 == room_id && !files.is_empty())
+            || self.handed.values().any(|handed| handed.scope.0 == room_id)
+    }
+
     /// The files waiting in `scope`.
     pub fn files(&self, scope: Option<&Scope>) -> &[Chosen] {
         scope
@@ -1527,6 +1537,101 @@ mod tests {
         assert!(app.attachments().is_empty() && app.composer.is_empty());
         app.open_room(0);
         assert_eq!(app.attachments().len(), 2);
+    }
+
+    /// A send out from an old room whose new room is joined keeps that room listed until
+    /// it is answered: a failed send gives its file back to the room's waiting files,
+    /// which keep it listed too; once a send of them is done, the room leaves the list.
+    #[test]
+    fn a_send_out_from_a_replaced_room_keeps_it_listed_until_it_is_done() {
+        use crate::matrix::{RoomCategory, RoomSummary};
+        use crate::replaced::Lineage;
+
+        let summary = |id: &str, name: &str, lineage: Lineage| RoomSummary {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            category: RoomCategory::Room,
+            notifications: 0,
+            preview: None,
+            server_notifications: 0,
+            mention: false,
+            mentions: 0,
+            unread: false,
+            marked_unread: false,
+            avatar: None,
+            alias: None,
+            direct: false,
+            muted: false,
+            encrypted: false,
+            call_participants: 0,
+            lineage,
+        };
+        // Beta, joined, continues Alpha.
+        let replaced = || {
+            MatrixEvent::Rooms(vec![
+                summary(
+                    "!a",
+                    "Alpha",
+                    Lineage {
+                        tombstoned: true,
+                        successor: Some("!b".to_owned()),
+                        ..Lineage::default()
+                    },
+                ),
+                summary(
+                    "!b",
+                    "Beta",
+                    Lineage {
+                        predecessor: Some("!a".to_owned()),
+                        ..Lineage::default()
+                    },
+                ),
+            ])
+        };
+        let at = |app: &App, id: &str| app.rooms.iter().position(|room| room.id == id);
+        let alpha: Scope = ("!a".to_owned(), None);
+        let scratch = Scratch::new("app-replaced-send");
+        let photo = scratch.file("photo.png", &[0; 1500]);
+        let (mut app, mut commands) = connected();
+        app.on_event(InputEvent::Paste(photo.display().to_string()));
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(sent(&mut commands).len(), 1);
+        let send = app.attach.last_send();
+
+        // The replacement comes while it is out, and the new room is opened.
+        app.on_matrix(replaced());
+        let beta = at(&app, "!b").expect("the new room");
+        app.open_room(beta);
+        app.on_tick();
+        app.on_matrix(replaced());
+        assert!(at(&app, "!a").is_some());
+
+        // It fails: the picture is back with the old room, which stays listed.
+        app.on_matrix(MatrixEvent::FilesNotSent {
+            send,
+            reason: "no".to_owned(),
+        });
+        assert!(at(&app, "!a").is_some());
+        assert_eq!(app.attach.files(Some(&alpha)).len(), 1);
+        app.on_tick();
+        app.on_matrix(replaced());
+        assert!(at(&app, "!a").is_some());
+
+        // Sent again from there, the new room opened: listed until it is done.
+        let alpha_at = at(&app, "!a").unwrap();
+        app.open_room(alpha_at);
+        app.focus = Pane::Composer;
+        assert_eq!(paths(&app), std::slice::from_ref(&photo));
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(sent(&mut commands).len(), 1);
+        let again = app.attach.last_send();
+        let beta = at(&app, "!b").unwrap();
+        app.open_room(beta);
+        app.on_tick();
+        assert!(at(&app, "!a").is_some());
+        app.on_matrix(MatrixEvent::FilesSent(again));
+        assert!(at(&app, "!a").is_none());
+        assert!(app.is_left_out("!a"));
     }
 
     #[test]

@@ -753,7 +753,8 @@ impl App {
                         | SettingSubview::Addresses { .. }
                         | SettingSubview::JoinRule { .. }
                         | SettingSubview::History { .. }
-                        | SettingSubview::Permissions { .. } => None,
+                        | SettingSubview::Permissions { .. }
+                        | SettingSubview::UpgradeConfirm { .. } => None,
                     };
                 }
                 if let Some(prompt) = &info.ban_prompt {
@@ -908,6 +909,15 @@ impl App {
                         _ => line(T::Devices(slot), field, "Passphrase", "Import", Go),
                     }
                 }
+                KeysStage::SetUp(form) => {
+                    line(T::Devices(0), form.password()?, "Password", "Continue", Go)
+                }
+                KeysStage::Key(shown) => match &shown.save {
+                    Some(save) if save.request.is_none() && save.focus == 0 => {
+                        line(T::Devices(0), &save.path, "File", "Save", Go)
+                    }
+                    _ => None,
+                },
                 KeysStage::Status | KeysStage::Export(_) | KeysStage::Import(_) => None,
             },
             // No text field: a paste into them is ignored too.
@@ -1163,6 +1173,26 @@ impl App {
                         }
                         outcome
                     }
+                    KeysStage::SetUp(form) => {
+                        let outcome = form.password_mut().map_or(Ignored, set);
+                        if outcome.changed()
+                            && let crate::recovery::SetUpStep::Password { rejected, .. } =
+                                &mut form.step
+                        {
+                            *rejected = false;
+                        }
+                        outcome
+                    }
+                    KeysStage::Key(shown) => match &mut shown.save {
+                        Some(save) if save.request.is_none() => {
+                            let outcome = set(&mut save.path);
+                            if outcome.changed() {
+                                save.error = None;
+                            }
+                            outcome
+                        }
+                        _ => Ignored,
+                    },
                     KeysStage::Status => Ignored,
                 },
                 _ => Ignored,

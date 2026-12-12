@@ -282,6 +282,7 @@ mod tests {
             muted: false,
             encrypted: true,
             call_participants: 0,
+            lineage: Default::default(),
         };
         MatrixEvent::Rooms((0..count).map(summary).collect())
     }

@@ -27,7 +27,7 @@ use matrix_rat_engine::engine::{
     KeyModifiers, MatrixEvent, MatrixHandle, MissedTickBehavior, MouseEvent, NothingHere,
     NotificationFailure, NotificationPermission, OsRequest, PageColors, Paths, Picked, PictureKind,
     Platform, PlayerEvent, PlayerUpdate, ReadyNotices, RecordUpdate, SecretStoreMode, Storage,
-    StorageEstimate, TextKind, UpdateBanner, VideoEvent, VideoUpdate, WorkerOptions,
+    StorageEstimate, TextKind, UpdateBanner, VideoEvent, VideoUpdate, WorkerOptions, Zeroizing,
     browser_login_offered, draw, interval, sleep_until, spawn_with,
 };
 use ratzilla::CellSized;
@@ -370,7 +370,8 @@ struct Effects {
     requests: Vec<OsRequest>,
     notices: Option<ReadyNotices>,
     open_room: Option<String>,
-    copy: Option<String>,
+    /// It may be a recovery key: wiped once the browser has it.
+    copy: Option<Zeroizing<String>>,
     title: Option<String>,
     badge: Option<u32>,
     quit: bool,
@@ -777,6 +778,14 @@ impl Shell {
     /// would lose it, so the browser asks first (`beforeunload`).
     pub(crate) fn sends_out(&self) -> bool {
         self.app.try_borrow().is_ok_and(|app| app.sends_out())
+    }
+
+    /// A recovery key is shown, waits to be, or is being made: leaving the page now
+    /// would lose it, so the browser asks first (`beforeunload`), as for a send.
+    pub(crate) fn recovery_at_stake(&self) -> bool {
+        self.app
+            .try_borrow()
+            .is_ok_and(|app| app.recovery_at_stake())
     }
 
     /// Whether nothing more is to be done: the app quit, or the module stopped.
@@ -2086,6 +2095,11 @@ impl Shell {
                 // cleaned name, clicked now and its object URL revoked after a delay.
                 OsRequest::Download { name, mime, bytes } => {
                     files_dom::download(&name, &mime, &bytes);
+                }
+                // The recovery key's file: its text is wiped here once the `Blob` has it
+                // (the browser's own copy is beyond reach).
+                OsRequest::DownloadSecret { name, text } => {
+                    files_dom::download(&name, "text/plain", text.as_bytes());
                 }
                 // Composer menu "Paste" fallback on mobile: read plain text inside the
                 // user's tap gesture via `navigator.clipboard.readText()`.
