@@ -28,6 +28,7 @@ pub(crate) const NOT_OFFERED: &str = "Your server offers no push for this app.";
 const UNUSABLE: &str =
     "Your server announces push for this app, but not in a form it can use (its .well-known).";
 const UNREACHABLE: &str = "Your server could not be asked about push. Enter asks again.";
+const UNREACHABLE_ON: &str = "On; your server could not be asked this time. Enter switches it off.";
 const BLOCKED: &str =
     "Notifications are blocked for this site. Allow them in the browser's site settings.";
 const NO_NOTIFICATIONS: &str = "This browser offers no notifications here.";
@@ -41,8 +42,9 @@ const NOT_SUBSCRIBED: &str =
 enum Busy {
     /// The browser subscribes, then the worker sets the pusher.
     On { request: u64, by_user: bool },
-    /// The browser drops its subscription, then the worker removes the pusher.
-    Off { request: u64, by_user: bool },
+    /// The user switched off: the browser drops its subscription, then the worker
+    /// removes the pusher.
+    Off { request: u64 },
 }
 
 /// The setting, what the server offers and what is under way.
@@ -59,6 +61,10 @@ pub(crate) struct PushState {
     /// The question to the server under way.
     asking: Option<u64>,
     busy: Option<Busy>,
+    /// A subscription nobody wants is dropped quietly (the setting is off, or it just
+    /// failed): apart from `busy`, so that the row stays as it is and a tap meanwhile
+    /// switches as usual (the shell does the browser's work in order).
+    tidying: Option<u64>,
     /// The browser is subscribed and the pusher is set, in this session.
     active: bool,
     /// Why the setting, on, did not work at this session's start.
@@ -76,6 +82,7 @@ impl std::fmt::Debug for PushState {
             .field("offer", &self.offer)
             .field("asking", &self.asking.is_some())
             .field("busy", &self.busy)
+            .field("tidying", &self.tidying.is_some())
             .field("active", &self.active)
             .field("trouble", &self.trouble.is_some())
             .finish_non_exhaustive()
@@ -93,6 +100,7 @@ impl PushState {
         self.offer = None;
         self.asking = None;
         self.busy = None;
+        self.tidying = None;
         self.active = false;
         self.trouble = None;
     }
@@ -187,6 +195,15 @@ impl App {
             Some(Offer::Unusable) => {
                 PushShown::not("not offered", UNUSABLE, "your server's offer is unusable")
             }
+            // Switched on before: still on as far as this device knows, and it can be
+            // switched off (the browser's subscription goes, and the pusher once the
+            // server answers again: with its subscription gone it stops by itself).
+            Some(Offer::Unreachable) if self.push.wanted => PushShown {
+                value: "on",
+                why: Some(UNREACHABLE_ON),
+                short: "on",
+                ..switch
+            },
             Some(Offer::Unreachable) => PushShown {
                 why: Some(UNREACHABLE),
                 ..switch
@@ -248,8 +265,13 @@ impl App {
             return;
         }
         if self.push.offer == Some(Offer::Unreachable) {
-            self.show_toast("Asking your server again…");
-            self.discover_push();
+            if self.push.wanted && delta <= 0 {
+                self.save_push(false);
+                self.unsubscribe_push();
+            } else if !self.push.wanted {
+                self.show_toast("Asking your server again…");
+                self.discover_push();
+            }
             return;
         }
         let on = if delta == 0 {
@@ -264,7 +286,7 @@ impl App {
             }
         } else if self.push.active || self.push.wanted {
             self.save_push(false);
-            self.unsubscribe_push(true);
+            self.unsubscribe_push();
         }
     }
 
@@ -287,13 +309,23 @@ impl App {
             .push(OsRequest::PushSubscribe { request, key });
     }
 
-    /// The browser drops its subscription; the pusher goes once the shell has said
-    /// which one it was.
-    fn unsubscribe_push(&mut self, by_user: bool) {
+    /// The user switched off: the browser drops its subscription; the pusher goes once
+    /// the shell has said which one it was.
+    fn unsubscribe_push(&mut self) {
         let request = self.push.next();
-        self.push.busy = Some(Busy::Off { request, by_user });
+        self.push.busy = Some(Busy::Off { request });
         self.push.active = false;
         self.push.trouble = None;
+        self.os_requests
+            .push(OsRequest::PushUnsubscribe { request });
+    }
+
+    /// A subscription nobody wants goes quietly, with its pusher: the row shows no
+    /// switching, and nothing is said.
+    fn tidy_push(&mut self) {
+        let request = self.push.next();
+        self.push.tidying = Some(request);
+        self.push.active = false;
         self.os_requests
             .push(OsRequest::PushUnsubscribe { request });
     }
@@ -351,22 +383,37 @@ impl App {
     /// The shell's answer to [`OsRequest::PushUnsubscribe`]: the subscription it
     /// dropped, if there was one.
     pub fn on_push_unsubscribed(&mut self, request: u64, dropped: Option<Subscription>) {
-        let Some(Busy::Off { request: asked, .. }) = self.push.busy else {
+        let tidy = self.push.tidying == Some(request);
+        let by_user = self.push.busy == Some(Busy::Off { request });
+        if !tidy && !by_user {
             return;
-        };
-        if asked != request {
-            return;
+        }
+        if tidy {
+            self.push.tidying = None;
         }
         self.dirty = true;
         if self.logged_out || self.user_id.is_none() {
             // No session to tell: the gateway hears from the push service that the
             // subscription is gone, and the server drops the pusher.
-            self.push.busy = None;
+            if by_user {
+                self.push.busy = None;
+            }
+            return;
+        }
+        let pushkey = dropped.map(|subscription| subscription.pushkey().to_owned());
+        if tidy {
+            // Only a subscription the browser had has a pusher to remove; the worker's
+            // answer is not waited for (no request of the row's is under way for it).
+            if let Some(pushkey) = pushkey {
+                self.send_matrix(MatrixCmd::Push(PushCmd::Unregister {
+                    request,
+                    pushkey: Some(pushkey),
+                }));
+            }
             return;
         }
         // Without one dropped here, the worker removes the pusher it set in this
         // session, if any.
-        let pushkey = dropped.map(|subscription| subscription.pushkey().to_owned());
         self.send_matrix(MatrixCmd::Push(PushCmd::Unregister { request, pushkey }));
     }
 
@@ -410,29 +457,21 @@ impl App {
                     Err(why) if by_user => {
                         // The browser's subscription is of no use without the pusher.
                         self.save_push(false);
-                        self.unsubscribe_push(false);
+                        self.tidy_push();
                         self.show_toast(why);
                     }
                     Err(_) => self.push.trouble = Some(NOT_REGISTERED),
                 }
             }
             PushEvent::Unregistered { request, result } => {
-                let Some(Busy::Off {
-                    request: asked,
-                    by_user,
-                }) = self.push.busy
-                else {
-                    return;
-                };
-                if asked != request {
+                // A tidy-up's answer is not one of these: it is not waited for.
+                if self.push.busy != Some(Busy::Off { request }) {
                     return;
                 }
                 self.push.busy = None;
-                if by_user {
-                    match result {
-                        Ok(()) => self.show_toast("Notifications when closed: off"),
-                        Err(why) => self.show_toast(why),
-                    }
+                match result {
+                    Ok(()) => self.show_toast("Notifications when closed: off"),
+                    Err(why) => self.show_toast(why),
                 }
             }
         }
@@ -456,13 +495,11 @@ impl App {
             Offer::Offered(_) if self.push.wanted => {
                 // Notifications are not allowed any more: off until a tap asks again.
                 self.save_push(false);
-                self.unsubscribe_push(false);
+                self.tidy_push();
             }
             // Nothing to keep: what a subscription of before would get is dropped (the
             // browser's own, without a request to the server when there is none).
-            Offer::Offered(_) | Offer::NotOffered | Offer::Unusable => {
-                self.unsubscribe_push(false);
-            }
+            Offer::Offered(_) | Offer::NotOffered | Offer::Unusable => self.tidy_push(),
             // The pusher of before may well work: nothing is changed.
             Offer::Unreachable => {}
         }
@@ -480,7 +517,7 @@ impl App {
             self.save_push(false);
         }
         if self.push.support == Support::Supported {
-            self.unsubscribe_push(false);
+            self.tidy_push();
         }
     }
 }

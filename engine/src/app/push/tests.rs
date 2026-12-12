@@ -4,9 +4,8 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::*;
 use crate::config::Config;
-use crate::matrix::{MatrixEvent, MatrixHandle};
+use crate::matrix::{MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
 use crate::modal::{Modal, Setting};
-use crate::model::{RoomCategory, RoomSummary};
 use crate::palette::{Palette, Target};
 use crate::platform::Platform;
 use crate::probes::NothingHere;
@@ -51,6 +50,10 @@ fn subscription(endpoint: &str) -> Subscription {
 /// The browser app with a session's worker, its settings stored, before the login.
 fn browser(config: &Config) -> (App, MemStorage, UnboundedReceiver<MatrixCmd>) {
     let storage = MemStorage::default();
+    if config.push_when_closed {
+        // As a start finds it: the setting stored on this device.
+        crate::config::save_setting(&storage, "push_when_closed", true).unwrap();
+    }
     let (handle, commands) = MatrixHandle::for_test();
     let mut app = App::new_in_scheme(
         config,
@@ -174,6 +177,33 @@ fn the_row_is_greyed_with_its_reason_until_the_server_offers_push() {
 }
 
 #[test]
+fn switched_on_it_stays_on_while_the_server_cannot_be_asked_and_can_be_switched_off() {
+    let config = Config::parse("push_when_closed = true").unwrap();
+    let (mut app, storage, mut commands) = browser(&config);
+    app.on_notification_permission(NotificationPermission::Granted);
+    log_in(&mut app);
+    let request = discovered(&mut commands);
+    app.on_matrix(MatrixEvent::Push(PushEvent::Offer {
+        request,
+        offer: Offer::Unreachable,
+    }));
+    // Nothing is changed: the pusher of before may well work.
+    assert!(os_push(&mut app).is_empty());
+    assert!(stored(&storage));
+    let shown = app.push_shown();
+    assert_eq!(
+        (shown.value, shown.why, shown.enabled),
+        ("on", Some(UNREACHABLE_ON), true)
+    );
+    app.change_setting(Setting::PushWhenClosed, 0);
+    assert!(!stored(&storage));
+    assert!(matches!(
+        os_push(&mut app).as_slice(),
+        [OsRequest::PushUnsubscribe { .. }]
+    ));
+}
+
+#[test]
 fn a_browser_or_a_page_without_push_says_why_and_the_terminal_has_no_such_row() {
     let (mut app, _storage, mut commands) = browser(&Config::default());
     app.set_push_support(Support::IosNotInstalled, "en");
@@ -188,7 +218,7 @@ fn a_browser_or_a_page_without_push_says_why_and_the_terminal_has_no_such_row() 
     assert!(app.push_shown().why.unwrap().contains("16.4"));
 
     // Notifications blocked in the browser.
-    let (mut app, _storage, _commands) =
+    let (app, _storage, _commands) =
         offered_session(&Config::default(), NotificationPermission::Denied);
     assert_eq!(app.setting_value(Setting::PushWhenClosed), "blocked");
     assert!(!app.push_shown().enabled);
@@ -211,23 +241,18 @@ fn a_browser_or_a_page_without_push_says_why_and_the_terminal_has_no_such_row() 
 fn switching_on_subscribes_with_the_servers_key_and_sets_the_pusher() {
     let (mut app, storage, mut commands) =
         offered_session(&Config::default(), NotificationPermission::Default);
-    // Off and nothing done while it is off: a subscription left from before goes.
+    // Off and nothing done while it is off: a subscription left from before goes,
+    // quietly, and the row does not wait for it.
     let tidy = os_push(&mut app);
     let [OsRequest::PushUnsubscribe { request }] = tidy.as_slice() else {
         panic!("{tidy:?}");
     };
-    app.on_push_unsubscribed(*request, None);
-    assert!(matches!(
-        pushes(&mut commands).as_slice(),
-        [PushCmd::Unregister { pushkey: None, .. }]
-    ));
-    app.on_matrix(MatrixEvent::Push(PushEvent::Unregistered {
-        request: *request,
-        result: Ok(()),
-    }));
-    assert_eq!(toast(&app), None, "a tidy-up says nothing");
     let shown = app.push_shown();
     assert_eq!((shown.value, shown.enabled, shown.on), ("off", true, false));
+    // The browser had none: there is no pusher to remove.
+    app.on_push_unsubscribed(*request, None);
+    assert!(pushes(&mut commands).is_empty());
+    assert_eq!(toast(&app), None, "a tidy-up says nothing");
 
     // A tap: the browser is asked (it asks for notifications itself, in the tap).
     app.perform(crate::action::Action::Setting(Setting::PushWhenClosed));
@@ -323,6 +348,50 @@ fn a_refusal_switches_the_setting_off_again_and_says_why() {
         os_push(&mut app).as_slice(),
         [OsRequest::PushUnsubscribe { .. }]
     ));
+    assert_eq!(app.setting_value(Setting::PushWhenClosed), "off");
+}
+
+/// At the start, with the setting off, a subscription left from before is dropped: a
+/// tap meanwhile switches on as usual, and the dropped one's pusher still goes.
+#[test]
+fn a_tap_while_an_old_subscription_is_dropped_switches_on() {
+    let (mut app, _storage, mut commands) =
+        offered_session(&Config::default(), NotificationPermission::Granted);
+    let [OsRequest::PushUnsubscribe { request: tidy }] = os_push(&mut app)[..] else {
+        panic!("no tidy-up");
+    };
+    app.change_setting(Setting::PushWhenClosed, 0);
+    let [OsRequest::PushSubscribe { request, .. }] = os_push(&mut app)[..] else {
+        panic!("not asked");
+    };
+    assert_eq!(app.setting_value(Setting::PushWhenClosed), "turning on…");
+
+    // The shell drops the old one first (it does the browser's work in order).
+    let old = subscription("https://fcm.googleapis.com/old");
+    app.on_push_unsubscribed(tidy, Some(old.clone()));
+    let sent = pushes(&mut commands);
+    assert!(
+        matches!(sent.as_slice(), [PushCmd::Unregister { request: r, pushkey: Some(key) }]
+            if *r == tidy && key == old.pushkey()),
+        "{sent:?}"
+    );
+    app.on_matrix(MatrixEvent::Push(PushEvent::Unregistered {
+        request: tidy,
+        result: Err("Your server did not answer".into()),
+    }));
+    assert_eq!(toast(&app), None, "a tidy-up says nothing");
+    assert_eq!(app.setting_value(Setting::PushWhenClosed), "turning on…");
+
+    app.on_push_subscribed(request, Ok(subscription("https://fcm.googleapis.com/new")));
+    assert!(matches!(
+        pushes(&mut commands).as_slice(),
+        [PushCmd::Register { .. }]
+    ));
+    app.on_matrix(MatrixEvent::Push(PushEvent::Registered {
+        request,
+        result: Ok(()),
+    }));
+    assert_eq!(app.setting_value(Setting::PushWhenClosed), "on");
 }
 
 #[test]
@@ -504,7 +573,8 @@ fn the_push_state_and_its_requests_print_no_key_or_address() {
         offered_session(&Config::default(), NotificationPermission::Granted);
     app.take_os_requests();
     app.change_setting(Setting::PushWhenClosed, 1);
-    let shown = format!("{:?} {:?}", app.push, app.take_os_requests());
+    let requests = app.take_os_requests();
+    let shown = format!("{:?} {requests:?}", app.push);
     for private in ["example", "matrix.", "de-AT", "[4, 3, 3"] {
         assert!(!shown.contains(private), "{private} in {shown}");
     }
@@ -561,4 +631,165 @@ fn a_room_named_by_a_notifications_tag_opens_once_the_rooms_are_there() {
         Some("The room of that notification is not in your list")
     );
     assert_eq!(app.open_room_id(), Some("!second:example.org"));
+}
+
+/// Every reason the row gives, and its own hint, is shown whole under the settings, at
+/// 80x24.
+#[test]
+fn every_reason_fits_the_settings_hint_at_80_by_24() {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let mut cases: Vec<App> = Vec::new();
+    for support in [
+        Support::Missing,
+        Support::IosNotInstalled,
+        Support::IosTooOld,
+    ] {
+        let (mut app, _storage, _commands) = browser(&Config::default());
+        app.set_push_support(support, "en");
+        log_in(&mut app);
+        cases.push(app);
+    }
+    for (permission, offer, wanted, trouble, busy) in [
+        (
+            NotificationPermission::Denied,
+            Some(offered()),
+            false,
+            None,
+            None,
+        ),
+        (
+            NotificationPermission::Unavailable,
+            Some(offered()),
+            false,
+            None,
+            None,
+        ),
+        (NotificationPermission::Granted, None, false, None, None),
+        (
+            NotificationPermission::Granted,
+            Some(Offer::NotOffered),
+            false,
+            None,
+            None,
+        ),
+        (
+            NotificationPermission::Granted,
+            Some(Offer::Unusable),
+            false,
+            None,
+            None,
+        ),
+        (
+            NotificationPermission::Granted,
+            Some(Offer::Unreachable),
+            false,
+            None,
+            None,
+        ),
+        (
+            NotificationPermission::Granted,
+            Some(Offer::Unreachable),
+            true,
+            None,
+            None,
+        ),
+        (
+            NotificationPermission::Granted,
+            Some(offered()),
+            true,
+            Some(NOT_REGISTERED),
+            None,
+        ),
+        (
+            NotificationPermission::Granted,
+            Some(offered()),
+            true,
+            Some(NOT_SUBSCRIBED),
+            None,
+        ),
+        (
+            NotificationPermission::Granted,
+            Some(offered()),
+            false,
+            None,
+            None,
+        ),
+        (
+            NotificationPermission::Granted,
+            Some(offered()),
+            true,
+            None,
+            Some(Busy::On {
+                request: 1,
+                by_user: true,
+            }),
+        ),
+    ] {
+        let (mut app, _storage, _commands) = browser(&Config::default());
+        app.on_notification_permission(permission);
+        log_in(&mut app);
+        app.push.offer = offer;
+        app.push.wanted = wanted;
+        app.push.trouble = trouble;
+        app.push.busy = busy;
+        cases.push(app);
+    }
+    let (mut logged_out, _storage, _commands) = browser(&Config::default());
+    logged_out.push.offer = Some(offered());
+    cases.push(logged_out);
+
+    for mut app in cases {
+        let shown = app.push_shown();
+        let why = shown
+            .why
+            .unwrap_or_else(|| Setting::PushWhenClosed.hint_for(Platform::Browser));
+        app.modal = Some(Modal::Settings(crate::modal::SettingsMenu::select_on(
+            Setting::PushWhenClosed,
+            false,
+            Platform::Browser,
+        )));
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let rows: Vec<String> = (0..24)
+            .map(|y| {
+                (0..80)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+                    .replace(['│', '╭', '╮', '╰', '╯', '─'], " ")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .filter(|row| !row.is_empty())
+            .collect();
+        // The hint wraps inside the popup, and the panes beside it share its rows: its
+        // words, in order.
+        let screen = rows.join(" ");
+        let mut rest = screen.as_str();
+        for word in why.split_whitespace() {
+            let Some(at) = rest.find(word) else {
+                panic!("{word:?} of {why:?} missing:\n{}", rows.join("\n"));
+            };
+            rest = &rest[at + word.len()..];
+        }
+        // The label is longer than the column: its value goes under it.
+        let label = rows
+            .iter()
+            .position(|row| row.contains("Notifications when closed"))
+            .unwrap();
+        let state = |row: &str| {
+            row.contains(&format!("○ {}", shown.value))
+                || row.contains(&format!("● {}", shown.value))
+        };
+        assert!(
+            !state(&rows[label]) && state(&rows[label + 1]),
+            "{}",
+            rows.join("\n")
+        );
+    }
 }

@@ -296,6 +296,9 @@ pub enum UpdateBanner {
     SyncReload,
 }
 
+/// Whether a room (by its id) is the one sought: `App::set_startup_room`.
+pub type RoomTest = Box<dyn Fn(&str) -> bool>;
+
 /// Maximum number of concurrent in-flight `OsRequest::ReadClipboard` requests remembered
 /// before the oldest entry is evicted.
 pub(super) const MAX_PENDING_PASTES: usize = 4;
@@ -800,7 +803,7 @@ pub struct App {
     pub(crate) startup_target: Option<String>,
     /// The browser's: a room named only by a test (the opaque tag of a notification that
     /// was tapped), opened once the rooms are there, as `startup_target`.
-    pub(crate) startup_room: Option<Box<dyn Fn(&str) -> bool>>,
+    pub(crate) startup_room: Option<RoomTest>,
     /// Since when the target's room has been missing from a list that counts as synced.
     startup_missing_since: Option<Instant>,
     /// How long such a room is waited for: right after a login the first lists are not
@@ -1490,7 +1493,7 @@ impl App {
 
     /// The room for which `matches` holds, to open once the rooms are there (the
     /// browser's: a tapped notification names its room only by an opaque tag).
-    pub fn set_startup_room(&mut self, matches: Box<dyn Fn(&str) -> bool>) {
+    pub fn set_startup_room(&mut self, matches: RoomTest) {
         self.startup_room = Some(matches);
     }
 
