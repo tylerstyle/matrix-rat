@@ -2002,13 +2002,16 @@ impl App {
         if self.notification_permission == permission {
             return;
         }
-        self.notification_permission = permission;
+        let was = std::mem::replace(&mut self.notification_permission, permission);
         if self.platform.is_browser()
             && permission != crate::notify::NotificationPermission::Granted
         {
             self.pending_notices.clear();
             self.count_notices.clear();
             self.bookmarks.notices.clear();
+            if was == crate::notify::NotificationPermission::Granted {
+                self.on_push_permission_lost();
+            }
         }
         self.dirty = true;
     }

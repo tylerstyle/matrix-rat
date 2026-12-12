@@ -198,9 +198,11 @@ impl App {
             // Switched on before: still on as far as this device knows, and it can be
             // switched off (the browser's subscription goes, and the pusher once the
             // server answers again: with its subscription gone it stops by itself).
+            // The dot as the row: on, as far as this device knows.
             Some(Offer::Unreachable) if self.push.wanted => PushShown {
                 value: "on",
                 why: Some(UNREACHABLE_ON),
+                on: true,
                 short: "on",
                 ..switch
             },
@@ -226,7 +228,12 @@ impl App {
             return None;
         }
         let shown = self.push_shown();
-        let hint = if shown.on {
+        let unreachable = shown.enabled && self.push.offer == Some(Offer::Unreachable);
+        let hint = if unreachable && self.push.wanted {
+            Some("your server could not be asked this time; push stays as it was set up")
+        } else if unreachable {
+            Some("your server could not be asked this time; Enter on it in the settings asks again")
+        } else if shown.on {
             None
         } else if !shown.enabled {
             Some(shown.short)
@@ -415,6 +422,25 @@ impl App {
         // Without one dropped here, the worker removes the pusher it set in this
         // session, if any.
         self.send_matrix(MatrixCmd::Push(PushCmd::Unregister { request, pushkey }));
+    }
+
+    /// Notifications were allowed and are not any more (taken back in the browser's
+    /// site settings while the app runs): its pushes could show nothing, so the setting
+    /// is off at once, and the subscription and the pusher go. Not while the user's own
+    /// switching on waits for the browser: its answer says how that went.
+    pub(super) fn on_push_permission_lost(&mut self) {
+        match self.push.busy {
+            Some(Busy::On { by_user: true, .. }) | Some(Busy::Off { .. }) => return,
+            // The start's subscribing again: its answer is dropped.
+            Some(Busy::On { by_user: false, .. }) => self.push.busy = None,
+            None if !self.push.wanted && !self.push.active => return,
+            None => {}
+        }
+        self.push.trouble = None;
+        if self.push.wanted {
+            self.save_push(false);
+        }
+        self.tidy_push();
     }
 
     /// The service worker said that the browser changed the subscription (it may have

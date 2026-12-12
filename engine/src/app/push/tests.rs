@@ -437,6 +437,106 @@ fn with_the_setting_on_each_start_subscribes_and_registers_again_without_a_tap()
     ));
 }
 
+/// Notifications taken back in the browser while the app runs (the shell reads them
+/// again at each focus): push could show nothing, so it is off at once, and the
+/// subscription and its pusher go.
+#[test]
+fn notifications_taken_back_while_the_app_runs_switch_push_off_at_once() {
+    let config = Config::parse("push_when_closed = true").unwrap();
+    for (permission, value) in [
+        (NotificationPermission::Denied, "blocked"),
+        (NotificationPermission::Default, "off"),
+    ] {
+        let (mut app, storage, mut commands) =
+            offered_session(&config, NotificationPermission::Granted);
+        let [OsRequest::PushSubscribe { request, .. }] = os_push(&mut app)[..] else {
+            panic!("not asked");
+        };
+        let browser = subscription("https://fcm.googleapis.com/w");
+        app.on_push_subscribed(request, Ok(browser.clone()));
+        pushes(&mut commands);
+        app.on_matrix(MatrixEvent::Push(PushEvent::Registered {
+            request,
+            result: Ok(()),
+        }));
+        assert_eq!(app.setting_value(Setting::PushWhenClosed), "on");
+
+        app.on_notification_permission(permission);
+        assert!(!stored(&storage));
+        let shown = app.push_shown();
+        assert_eq!((shown.value, shown.on), (value, false));
+        let [OsRequest::PushUnsubscribe { request }] = os_push(&mut app)[..] else {
+            panic!("the subscription stays");
+        };
+        app.on_push_unsubscribed(request, Some(browser.clone()));
+        let sent = pushes(&mut commands);
+        assert!(
+            matches!(sent.as_slice(), [PushCmd::Unregister { pushkey: Some(key), .. }]
+                if key == browser.pushkey()),
+            "{sent:?}"
+        );
+        assert_eq!(toast(&app), None);
+    }
+
+    // While the start subscribes again: that goes too, and its answer is dropped.
+    let (mut app, storage, mut commands) =
+        offered_session(&config, NotificationPermission::Granted);
+    let [OsRequest::PushSubscribe { request, .. }] = os_push(&mut app)[..] else {
+        panic!("not asked");
+    };
+    app.on_notification_permission(NotificationPermission::Denied);
+    assert!(!stored(&storage));
+    assert!(matches!(
+        os_push(&mut app).as_slice(),
+        [OsRequest::PushUnsubscribe { .. }]
+    ));
+    app.on_push_subscribed(request, Ok(subscription("https://fcm.googleapis.com/v")));
+    assert!(pushes(&mut commands).is_empty());
+
+    // The user's own switching on, waiting for the browser: its answer says how it went.
+    let (mut app, storage, _commands) =
+        offered_session(&Config::default(), NotificationPermission::Granted);
+    app.take_os_requests();
+    app.change_setting(Setting::PushWhenClosed, 1);
+    let [OsRequest::PushSubscribe { request, .. }] = os_push(&mut app)[..] else {
+        panic!("not asked");
+    };
+    app.on_notification_permission(NotificationPermission::Denied);
+    assert!(os_push(&mut app).is_empty());
+    app.on_push_subscribed(request, Err(SubscribeFailure::NotAllowed));
+    assert_eq!(toast(&app), Some(SubscribeFailure::NotAllowed.text()));
+    assert!(!stored(&storage));
+
+    // Allowed for the first time (at the start, or in a tap): nothing is switched off.
+    let (mut app, storage, _commands) = browser(&config);
+    app.on_notification_permission(NotificationPermission::Granted);
+    assert!(stored(&storage));
+    assert!(os_push(&mut app).is_empty());
+}
+
+/// A server that could not be asked: the doctor says so, the setting on or off, and
+/// the dot is the row's.
+#[test]
+fn the_doctor_says_when_the_server_could_not_be_asked() {
+    for wanted in [true, false] {
+        let config = Config::parse(&format!("push_when_closed = {wanted}")).unwrap();
+        let (mut app, _storage, mut commands) = browser(&config);
+        app.on_notification_permission(NotificationPermission::Granted);
+        log_in(&mut app);
+        let request = discovered(&mut commands);
+        app.on_matrix(MatrixEvent::Push(PushEvent::Offer {
+            request,
+            offer: Offer::Unreachable,
+        }));
+        let doctor = app.push_doctor().unwrap();
+        assert_eq!(doctor.value, if wanted { "on" } else { "off" });
+        let hint = doctor.hint.unwrap();
+        assert!(hint.contains("could not be asked"), "{hint}");
+        assert!(!hint.contains("off until switched on"), "{hint}");
+        assert_eq!(app.push_shown().on, wanted);
+    }
+}
+
 #[test]
 fn a_changed_subscription_is_registered_again() {
     let config = Config::parse("push_when_closed = true").unwrap();
