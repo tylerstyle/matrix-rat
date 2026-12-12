@@ -199,8 +199,11 @@ struct Running {
     upload: XmlHttpRequestUpload,
     ended: Rc<Cell<bool>>,
     /// Called by the browser while the upload goes on: they live as long.
-    _handlers: (Closure<dyn FnMut(ProgressEvent)>, Closure<dyn FnMut()>),
+    _handlers: Handlers,
 }
+
+/// What the browser calls as an upload goes (bytes sent so far) and when it ends.
+type Handlers = (Closure<dyn FnMut(ProgressEvent)>, Closure<dyn FnMut()>);
 
 impl Drop for Running {
     fn drop(&mut self) {
