@@ -87,13 +87,23 @@ self.addEventListener("activate", (event) => {
   );
 });
 
+// A window of the app: top-level, of this origin, in this scope. Only these hand over
+// the tag key, get a push's words, or are offered a tapped notification.
+function isAppWindow(client) {
+  if (!client || client.frameType !== "top-level" || typeof client.url !== "string") return false;
+  try {
+    return new URL(client.url).origin === self.location.origin && client.url.startsWith(SCOPE);
+  } catch {
+    return false;
+  }
+}
+
 // What the app's pages say (only pages of this origin can).
 self.addEventListener("message", (event) => {
   const data = event.data;
   // Notifications while the app is closed: the page's tag key, or none (see "push").
   if (data && typeof data === "object" && data.type === "push-key") {
-    const source = event.source;
-    if (!source || typeof source.url !== "string" || !source.url.startsWith(SCOPE)) return;
+    if (!isAppWindow(event.source)) return;
     const key = typeof data.key === "string" && PUSH_KEY.test(data.key) ? data.key : null;
     event.waitUntil(keepPushKey(key).catch(() => {}));
     return;
@@ -151,8 +161,10 @@ const PUSH_KEY_WAIT_MS = 2000;
 const PUSH_DB = "matrix-rat-push";
 const PUSH_STORE = "keys";
 
-// Control characters, invisible ones and those that turn the direction of text.
-const UNSAFE = /[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb]/g;
+// Control characters, invisible ones and those that turn the direction of text, as the
+// page's notify.rs takes out. The joiners (U+200C, U+200D) stay: emoji such as 👩‍💻 and
+// Persian, Arabic or Indic names need them.
+const UNSAFE = /[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u200b\u200e\u200f\u2028-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb]/g;
 
 function cleanName(value) {
   if (typeof value !== "string") return "";
@@ -257,14 +269,7 @@ function within(ms, promise) {
 // The app's windows: top-level, of this origin and scope.
 async function appWindows() {
   const all = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
-  return all.filter((client) => {
-    if (client.frameType !== "top-level") return false;
-    try {
-      return new URL(client.url).origin === self.location.origin && client.url.startsWith(SCOPE);
-    } catch {
-      return false;
-    }
-  });
+  return all.filter(isAppWindow);
 }
 
 self.addEventListener("push", (event) => {
@@ -422,19 +427,10 @@ self.addEventListener("notificationclick", (event) => {
   };
   event.waitUntil(
     (async () => {
-      const isTopLevelInScope = (client) => {
-        if (client.frameType !== "top-level") return false;
-        try {
-          return new URL(client.url).origin === self.location.origin && client.url.startsWith(SCOPE);
-        } catch {
-          return false;
-        }
-      };
-
       const getCandidates = async () =>
         (
           await self.clients.matchAll({ type: "window", includeUncontrolled: true })
-        ).filter(isTopLevelInScope);
+        ).filter(isAppWindow);
 
       // Probe all clients in parallel, resolving immediately as soon as any window
       // satisfies `predicate` so a frozen/loading tab cannot delay focusing an owner or

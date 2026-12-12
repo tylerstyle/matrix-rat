@@ -13309,6 +13309,20 @@ if (part("push")) {
   await postKey(key);
   ok("the page hands the service worker its tag key, which it keeps for its scope",
     registration?.active === "activated" && (await keptKey(key)) === key);
+  // Only a top-level window of this origin and scope is the app's: it alone hands over
+  // the key, hears of a push, or is offered a tapped notification.
+  const windows = await inWorker(`[
+    isAppWindow({ frameType: "top-level", url: SCOPE }),
+    isAppWindow({ frameType: "top-level", url: SCOPE + "?demo" }),
+    isAppWindow({ frameType: "nested", url: SCOPE }),
+    isAppWindow({ frameType: "auxiliary", url: SCOPE }),
+    isAppWindow({ frameType: "top-level", url: "https://other.example/" }),
+    isAppWindow({ frameType: "top-level", url: "not a url" }),
+    isAppWindow(null),
+  ]`).catch(() => null);
+  ok("only a top-level window of the app's origin and scope counts as the app's",
+    JSON.stringify(windows) === JSON.stringify([true, true, false, false, false, false, false]),
+    JSON.stringify(windows));
 
   const icon = new URL("icons/icon-192.png", pageUrl).href;
   const badge = new URL("icons/badge-96.png", pageUrl).href;
@@ -13332,6 +13346,13 @@ if (part("push")) {
   }));
   ok("control, invisible and direction characters are taken out of the names",
     shown.length === 1 && shown[0].title === roomName && shown[0].body === `New message from ${senderName}`);
+  // The joiners stay, as in the page's notifications: an emoji of several (ZWJ) and a
+  // Persian word (ZWNJ).
+  const joined = "Push Secret \u{1f469}\u200d\u{1f4bb} \u0645\u06cc\u200c\u062e\u0648\u0627\u0645";
+  secret(joined);
+  shown = await push(JSON.stringify({ room_id: roomId, room_name: joined, sender_display_name: joined }));
+  ok("the joiners of emoji and scripts stay in the names (ZWJ, ZWNJ)",
+    shown.length === 1 && shown[0].title === joined && shown[0].body === `New message from ${joined}`);
 
   // Whatever comes, a notification is shown (iOS takes a silent subscription back).
   const bad = [

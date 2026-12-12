@@ -337,6 +337,9 @@ pub(crate) enum Work {
     /// The service worker said that the browser changed the push subscription:
     /// `App::on_push_changed`.
     PushChanged,
+    /// The service worker showed a push (and set the app's badge from its count): the
+    /// page writes its own badge again.
+    PushShown,
     /// The user clicked a browser notification (via `sw.js` or the fallback `Notification`).
     NoticeClick(NoticeClick),
     /// Notifications could not be shown (after any worker wait and fallback attempt).
@@ -1735,6 +1738,7 @@ impl Shell {
                     | Work::PushSubscribed { .. }
                     | Work::PushUnsubscribed { .. }
                     | Work::PushChanged
+                    | Work::PushShown
                     | Work::UpdateBanner(_)
                     | Work::StepTextSize(_)
                     | Work::BrowserImageDecoded { .. }
@@ -1794,6 +1798,8 @@ impl Shell {
                         app.on_push_unsubscribed(request, dropped);
                     }
                     Work::PushChanged => app.on_push_changed(),
+                    // The effects after it carry the page's count (`take_effects`).
+                    Work::PushShown => self.forget_badge(),
                     Work::NoticeClick(click) => {
                         app.on_matrix(MatrixEvent::NoticeClicked {
                             room_id: click.room_id,
@@ -2064,6 +2070,13 @@ impl Shell {
         );
         self.badge.set(badge);
         effects
+    }
+
+    /// Someone else set the badge: the next effects write the page's own again.
+    fn forget_badge(&self) {
+        let mut badge = self.badge.get();
+        badge.forget();
+        self.badge.set(badge);
     }
 
     fn clear_badge(&self) {

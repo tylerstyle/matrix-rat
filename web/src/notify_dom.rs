@@ -447,8 +447,10 @@ fn on_worker_message(event: &MessageEvent) {
             return;
         }
         // A push's notification is always shown, also for the room in front of the
-        // user: that one goes again at once.
+        // user: that one goes again at once. The badge the worker set from the push's
+        // count is the page's to write again (it knows what has been read since).
         Some(push::SHOWN_MESSAGE_TYPE) => {
+            shell.run(Work::PushShown);
             if push_dom::page_in_front() {
                 shell.close_open_room_notifications();
             }

@@ -274,12 +274,13 @@ no analytics, and nothing loaded from another origin.
   <sender>"**, never the message, which the gateway never gets; one per room, replaced by
   the next, and gone when you open the room. A tap opens the app in that room (the address
   names the room only by an opaque tag, which the app reads and removes). The unread
-  count goes on the app's icon where the browser can. Switching it off, or logging out,
-  removes the subscription and tells the homeserver to stop. On iPhone and iPad it needs
-  iOS 16.4 or later and the app on the Home Screen (Share → Add to Home Screen); the
-  setting says so in Safari. Your homeserver's push rules decide what is pushed (mentions,
-  direct chats, …); the app's own Notifications and Do not disturb switches apply to the
-  open page only.
+  count goes on the app's icon where the browser can (an open app puts its own count
+  back). Switching it off, logging out, or taking back the site's permission for
+  notifications removes the subscription and tells the homeserver to stop. On iPhone and
+  iPad it needs iOS 16.4 or later and the app on the Home Screen (Share → Add to Home
+  Screen); the setting says so in Safari. Your homeserver's push rules decide what is
+  pushed (mentions, direct chats, …); the app's own Notifications and Do not disturb
+  switches apply to the open page only.
 - **Terminal-only features** stay in the terminal app: converting HEVC videos (see Good to
   know), local transcripts, translations and summaries, writing in `$EDITOR`, searching
   across all rooms (`Ctrl-G`), opening a picture or file in the system's viewer (`O`; the
