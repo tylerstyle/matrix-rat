@@ -636,7 +636,13 @@ mod tests {
                 encrypting: true
             })
         );
-        assert!(last.own && last.body.starts_with("🎞 holiday.mp4 · 1.0 kB"));
+        // As the timeline shows a video of ours (its icon is two cells wide).
+        assert!(last.own, "{last:?}");
+        assert!(
+            last.body.starts_with("🎞  holiday.mp4 · 1.0 kB"),
+            "{}",
+            last.body
+        );
         assert!(last.body.ends_with("\nour holiday"), "{}", last.body);
         assert_eq!(label(&app, 1), "◌ encrypting…");
 
