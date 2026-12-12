@@ -183,10 +183,12 @@ jobs:
           mkdir -m 0700 pack out
           for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
             name="matrix-rat-$VERSION-$target"
-            mkdir -p "pack/$name/share"
+            mkdir -p "pack/$name/share" "pack/$name/docs"
             python3 -I .forgejo/release.py take --user builder --exec \
               "/home/builder/src/target/$target/release/matrix-rat" "pack/$name/matrix-rat"
             cp README.md LICENSE NOTICE "pack/$name/"
+            # The guides the README links to for setting things up (agents, the push gateway).
+            cp docs/AUTOMATION.md docs/BROWSER.md docs/NOTIFICATIONS.md docs/PUSH-GATEWAY.md "pack/$name/docs/"
             cp contrib/matrix-rat.desktop assets/icon.svg assets/icon-outline.svg assets/icon-256.png "pack/$name/share/"
           done
           check=$(mktemp -d)

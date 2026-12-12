@@ -68,8 +68,10 @@ def output(**values: str) -> None:
 def binary_inventory(top: str) -> set[str]:
     """Every member of a binary archive (its folders too), as release.yml packs it."""
     share = ("matrix-rat.desktop", "icon.svg", "icon-outline.svg", "icon-256.png")
-    return {top, f"{top}/share"} | {f"{top}/{n}" for n in ("matrix-rat", "README.md", "LICENSE", "NOTICE")} | {
-        f"{top}/share/{n}" for n in share}
+    docs = ("AUTOMATION.md", "BROWSER.md", "NOTIFICATIONS.md", "PUSH-GATEWAY.md")
+    return {top, f"{top}/share", f"{top}/docs"} | {
+        f"{top}/{n}" for n in ("matrix-rat", "README.md", "LICENSE", "NOTICE")} | {
+        f"{top}/share/{n}" for n in share} | {f"{top}/docs/{n}" for n in docs}
 
 
 def part_assets(version: str, part: str) -> list[str]:

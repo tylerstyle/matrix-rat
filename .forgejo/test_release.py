@@ -176,9 +176,13 @@ class Archives(unittest.TestCase):
     def test_binary_inventory(self) -> None:
         top = "matrix-rat-1.4.0-x86_64-unknown-linux-gnu"
         inventory = release.binary_inventory(top)
-        self.assertEqual(len(inventory), 10)
+        self.assertEqual(len(inventory), 15)
         self.assertIn(f"{top}/share/icon-256.png", inventory)
         self.assertIn(f"{top}/share", inventory)
+        # The guides the README links to (since 1.6).
+        self.assertIn(f"{top}/docs", inventory)
+        self.assertIn(f"{top}/docs/PUSH-GATEWAY.md", inventory)
+        self.assertIn(f"{top}/docs/AUTOMATION.md", inventory)
 
 
 class Take(unittest.TestCase):

@@ -47,8 +47,8 @@ new `matrix-rat push-gateway`.
   it with `max_request_size` under `[global.http]`, Continuwuity under `[global]`, as
   `scripts/dev-homeserver.sh` does (a reverse proxy in front has to let such a request
   through too). And notifications while the browser app is closed need a push gateway on
-  your server and an entry in its `.well-known` (see **New**, and the README's **A push
-  gateway for your server**); without them the setting is greyed, with the reason.
+  your server and an entry in its `.well-known` (see **New**, and `docs/PUSH-GATEWAY.md`,
+  also in the archive); without them the setting is greyed, with the reason.
 - **For packagers:** `matrix-sdk`, `matrix-sdk-ui` and `matrix-sdk-base` stay pinned at
   `=0.20.0`, and so does `matrix-sdk-indexeddb` in the browser build. The terminal app's
   binary gets a subcommand, `push-gateway`, and with it two new crates, RustCrypto's `p256`
@@ -254,8 +254,8 @@ new `matrix-rat push-gateway`.
   homeserver to drop the pushers the push service no longer knows (404, 410), and keeps
   those whose push service refuses the gateway's token (401, 403), so that a wrong key file
   never has every pusher deleted. Its log holds counts and kinds only, never an id, a name,
-  an address or a key. The README's **A push gateway for your server** has the rest (the
-  limits on requests and answers).
+  an address or a key. `docs/PUSH-GATEWAY.md` has the rest (the limits on requests and
+  answers).
 
 ## Changed
 
