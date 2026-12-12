@@ -235,7 +235,11 @@ impl NotesState {
 /// text), or the caption of a picture or file. `None` for a deleted message, one that
 /// could not be decrypted, and anything without text of its own.
 fn own_text(message: &Message) -> Option<String> {
-    if !matches!(message.kind, MsgKind::Text | MsgKind::Emote) || message.poll.is_some() {
+    if !matches!(
+        message.kind,
+        MsgKind::Text | MsgKind::Emote | MsgKind::Notice
+    ) || message.poll.is_some()
+    {
         return None;
     }
     let text = if let Some(file) = &message.file {

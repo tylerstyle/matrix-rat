@@ -1,0 +1,28 @@
+---
+source: engine/src/ui/mod.rs
+expression: "render(&mut app, 40, 24)"
+---
+" ☰ Rooms B ² D ⁵ O ¹²                  " Hidden by multi-width symbols: [(2, " ")]
+"╭ 2 @carol · via Signal ───────────────╮"
+"│───────────── Yesterday ───────────── │"
+"│● carol  18:03                        │"
+"│  See you tomorrow!                   │"
+"│─────────────── Today ─────────────── │"
+"│● Signal bridge  09:05 · notice       │"
+"│  Warning: failed to bridge reaction  │"
+"│  (recipient key changed)             │"
+"│· Reconnected to Signal.              │"
+"│                                      │"
+"│● you  09:10                          │"
+"│  Checking the bridge now.            │"
+"│                                      │"
+"│● you  09:11 · notice                 │"
+"│  Maintenance complete.               │"
+"│                                      │"
+"│● you  09:12                          │"
+"│  Back to normal chat.                │"
+"╰──────────────────────────────────────╯"
+"╭ 3 Message ───────────────────────────╮"
+"│ Type a message…                📎 🙂 │" Hidden by multi-width symbols: [(34, " "), (37, " ")]
+"╰──────────────────────────────────────╯"
+" ● demo data  ☰ rooms      F3 rat-dark " Hidden by multi-width symbols: [(15, " ")]

@@ -480,7 +480,10 @@ pub struct Layout {
 /// ignored (a deleted one, or one that could not be decrypted, shows nothing of them).
 fn emote_pictures(message: &Message, images: &ImageStore, ignored: &BTreeSet<String>) -> bool {
     images.emote_pictures()
-        && matches!(message.kind, MsgKind::Text | MsgKind::Emote)
+        && matches!(
+            message.kind,
+            MsgKind::Text | MsgKind::Emote | MsgKind::Notice
+        )
         && !message
             .sender_id
             .as_deref()
@@ -493,7 +496,10 @@ fn emote_pictures(message: &Message, images: &ImageStore, ignored: &BTreeSet<Str
 /// none), and the address is one the server is asked about.
 fn preview_url<'r>(message: &Message, rich: &'r Rich, view: &PreviewView) -> Option<&'r str> {
     if !view.mode.allows(view.encrypted)
-        || !matches!(message.kind, MsgKind::Text | MsgKind::Emote)
+        || !matches!(
+            message.kind,
+            MsgKind::Text | MsgKind::Emote | MsgKind::Notice
+        )
         || message.state != SendState::Sent
         || message.image.is_some()
         || message.file.is_some()
@@ -704,7 +710,11 @@ impl<'a> Flow<'a> {
                 self.last_sender = None;
                 return Before::default();
             }
-            MsgKind::Text | MsgKind::Emote | MsgKind::Redacted | MsgKind::Undecryptable => {}
+            MsgKind::Text
+            | MsgKind::Emote
+            | MsgKind::Notice
+            | MsgKind::Redacted
+            | MsgKind::Undecryptable => {}
         }
         let repeated_shield = i > 0 && message.shield.is_some() && {
             let before = &messages[i - 1];
@@ -716,6 +726,7 @@ impl<'a> Flow<'a> {
         let is_emote = message.kind == MsgKind::Emote;
         let same = self.last_sender.is_some_and(|last| {
             last.same_sender(message)
+                && (last.kind == MsgKind::Notice) == (message.kind == MsgKind::Notice)
                 && (last.shield == Some(Shield::SenderMismatch))
                     == (message.shield == Some(Shield::SenderMismatch))
         });
@@ -805,7 +816,11 @@ fn message_rows(i: usize, message: &Message, before: Before, lay: &Lay, out: &mu
                 }
                 break 'message;
             }
-            MsgKind::Text | MsgKind::Emote | MsgKind::Redacted | MsgKind::Undecryptable => {}
+            MsgKind::Text
+            | MsgKind::Emote
+            | MsgKind::Notice
+            | MsgKind::Redacted
+            | MsgKind::Undecryptable => {}
         }
 
         if before.day {
@@ -829,12 +844,22 @@ fn message_rows(i: usize, message: &Message, before: Before, lay: &Lay, out: &mu
             let mut spans = vec![Span::styled("● ", color)];
             let sender = message.sender_name();
             let mismatch = message.shield == Some(Shield::SenderMismatch);
+            let is_notice = message.kind == MsgKind::Notice;
             // " ⚠" sits right next to the sender's name; reserve its 2 cells so narrow
             // panes drop the timestamp and shorten the name rather than clip the warning.
             let warn_w = if mismatch { 2 } else { 0 };
-            let with_time = 2 + width(&sender) + warn_w + 2 + width(&message.time) <= max_width;
+            let notice_mark = " · notice";
+            let notice_w = if is_notice { width(notice_mark) } else { 0 };
+            let show_notice = is_notice && 2 + warn_w + notice_w < max_width;
+            let reserved_notice = if show_notice { notice_w } else { 0 };
+            let with_time =
+                2 + width(&sender) + warn_w + 2 + width(&message.time) + reserved_notice
+                    <= max_width;
             // A name told apart by its ID keeps the ID (see `fit_name`).
-            let name = crate::model::fit_name(&sender, max_width.saturating_sub(2 + warn_w));
+            let name = crate::model::fit_name(
+                &sender,
+                max_width.saturating_sub(2 + warn_w + reserved_notice),
+            );
             let name_w = width(&name);
             let hit_w = (2 + name_w).min(max_width) as u16;
             spans.push(Span::styled(name, color.add_modifier(Modifier::BOLD)));
@@ -852,6 +877,9 @@ fn message_rows(i: usize, message: &Message, before: Before, lay: &Lay, out: &mu
                     message.time.clone(),
                     theme.style(Role::Timestamp),
                 ));
+            }
+            if show_notice {
+                spans.push(Span::styled(notice_mark, theme.style(Role::ReplyQuote)));
             }
             let mut row = Row::plain(Line::from(spans), Some(i));
             if message.sender_id.is_some() && hit_w > 0 {
@@ -969,6 +997,7 @@ fn message_rows(i: usize, message: &Message, before: Before, lay: &Lay, out: &mu
                     Style::new().fg(theme.user_color(message.sender_key())),
                     Some(format!("* {} ", message.sender_name())),
                 ),
+                MsgKind::Notice => (theme.style(Role::Muted), None),
                 MsgKind::Undecryptable => (theme.style(Role::ReplyQuote), None),
                 // System lines, the read marker and deleted messages are drawn above.
                 MsgKind::Text | MsgKind::System | MsgKind::ReadMarker | MsgKind::Redacted => {

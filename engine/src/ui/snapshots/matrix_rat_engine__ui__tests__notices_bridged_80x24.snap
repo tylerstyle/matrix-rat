@@ -1,0 +1,28 @@
+---
+source: engine/src/ui/mod.rs
+expression: "render(&mut app, 80, 24)"
+---
+"╭ 1 Rooms ────────── + ╮╭ 2 @carol · via Signal ───────────────────────────────╮"
+"│ Filter rooms…        ││                                                      │"
+"│ ○ Unread  ○ People   ││───────────────────── Yesterday ───────────────────── │"
+"│ Favourites           ││● carol  18:03                                        │"
+"│ R  rust              ││  See you tomorrow!                                   │"
+"│ M  matrix-rat        ││─────────────────────── Today ─────────────────────── │"
+"│ People               ││● Signal bridge  09:05 · notice                       │"
+"│ B  bob            2  ││  Warning: failed to bridge reaction (recipient key   │"
+"│▌C  carol             ││  changed)                                            │"
+"│ Rooms                ││· Reconnected to Signal.                              │"
+"│ D  design         5  ││                                                      │"
+"│ N  nixos             ││● you  09:10                                          │"
+"│ O  off-topic     12  ││  Checking the bridge now.                            │"
+"│                      ││                                                      │"
+"│                      ││● you  09:11 · notice                                 │"
+"│                      ││  Maintenance complete.                               │"
+"│                      ││                                                      │"
+"│                      ││● you  09:12                                          │"
+"│                      ││  Back to normal chat.                                │"
+"│                      │╰──────────────────────────────────────────────────────╯"
+"│                      │╭ 3 Message ───────────────────────────────────────────╮"
+"│                      ││ Type a message…                                📎 🙂 │" Hidden by multi-width symbols: [(74, " "), (77, " ")]
+"╰──────────────────────╯╰──────────────────────────────────────────────────────╯"
+" ● demo data  Enter send      Ctrl-P palette  F1 help  F2 settings  F3 rat-dark "

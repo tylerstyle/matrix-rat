@@ -695,6 +695,16 @@ impl App {
     /// Pre-fills `/goto ` in the composer, stashing any draft, unless editing or
     /// without a joined open room.
     pub(super) fn begin_date_jump(&mut self) {
+        self.begin_composer_command("/goto ");
+    }
+
+    /// Pre-fills `/notice ` in the composer, stashing any draft, unless editing or
+    /// without a joined open room.
+    pub(super) fn begin_notice(&mut self) {
+        self.begin_composer_command("/notice ");
+    }
+
+    fn begin_composer_command(&mut self, prefix: &str) {
         if matches!(self.compose_mode, super::ComposeMode::Edit(_)) {
             self.show_toast("Finish or cancel the edit first");
             return;
@@ -703,7 +713,7 @@ impl App {
             self.show_toast(why);
             return;
         }
-        self.stash_draft_for_command("/goto ");
+        self.stash_draft_for_command(prefix);
     }
 
     /// The person the command's argument names, and what follows.
