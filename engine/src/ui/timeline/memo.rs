@@ -60,6 +60,8 @@ struct Shared {
     read_markers: bool,
     /// A chat with one person: a read marker says "read".
     direct: bool,
+    /// The room continues an older one: its creation line leads back.
+    way_back: bool,
 }
 
 /// The notes, and which of them are of their message as it is now.
@@ -118,12 +120,14 @@ pub(super) fn lay_out(
     key: RowKey,
     previous: Option<RowCache>,
 ) -> RowCache {
+    let lay = &lay.for_room(room);
     let shared = Shared {
         room: room.id.clone(),
         width: lay.max_width,
         theme,
         read_markers,
         direct: room.kind == RoomKind::Person,
+        way_back: lay.way_back,
     };
     let (mut old, keys, mut out) = match previous {
         Some(cache) if cache.memo.shared == shared => {
@@ -392,10 +396,12 @@ fn hash_inputs(
     // Every field is named, as in `hash_message`, so that one added later is decided on
     // here.
     let Lay {
-        // In `Shared`: the width, and the theme (the text style is the theme's).
+        // In `Shared`: the width, the theme (the text style is the theme's), and
+        // whether the room leads back to an older one.
         max_width: _,
         theme: _,
         text_style: _,
+        way_back: _,
         // The width less the indent: where a picture goes depends on it.
         body_width,
         revealed,
@@ -617,6 +623,7 @@ fn hash_message(message: &Message, h: &mut impl Hasher) {
         read_by,
         utd,
         deleted,
+        continues,
     } = message;
     id.hash(h);
     match item {
@@ -752,6 +759,7 @@ fn hash_message(message: &Message, h: &mut impl Hasher) {
         time.hash(h);
     }
     utd.map(|why| discriminant(&why)).hash(h);
+    continues.hash(h);
     match deleted {
         None => 0u8.hash(h),
         Some(Deletion { reason, by }) => {

@@ -1,0 +1,28 @@
+---
+source: engine/src/app/rooms.rs
+expression: first
+---
+"╭ 1 Rooms ────────── + ╮╭ 2 #Rats ─────────────────────────────────────────────╮"
+"│ F╭ Room info ─────────────────────────────────────────────────────────────╮  │"
+"│ ○│   Pinned messages                                                      │  │"
+"│ P│   Media and files                                                      │  │"
+"│  │   ╭ Upgrade room ──────────────────────────────────────────────────╮   │  │"
+"│  │   │ This makes a new room and closes this one for good.            │   │  │"
+"│ R│   │                                                                │   │  │"
+"│▌ │   │ The new room gets the server's current room version (this one  │   │  │"
+"│▌ │   │ is version 10) and this room's name, topic, settings and       │   │  │"
+"│  │   │ permissions. The messages stay here.                           │   │  │"
+"│  │   │                                                                │   │  │"
+"│  │   │ Members have to follow by themselves: this room shows them the │   │  │"
+"│  │   │ way. Bots and integrations have to be added to the new room    │   │  │"
+"│  │   │ again.                                                         │   │  │"
+"│  │   │                                                                │   │  │"
+"│  │   │ [Upgrade room]  [Cancel]                                       │   │  │"
+"│  │   │                                                                │   │  │"
+"│  │   │ The new room opens when ready.                                 │   │  │"
+"│  │   ╰─────────────────────── Tab switch · Enter confirm · Esc cancel ╯   │  │"
+"│  │ ›   Upgrade room…   version 10 · upgrade…                              │──╯"
+"│  │ Enter to move this room to a new room of the server's current          │ ─╮"
+"│  │ version.                                                        ↓ more │  │"
+"╰──╰───────────────────────────────────────── ↑↓ select · Enter · Esc close ╯──╯"
+" ◌ connecting…  Enter send    Ctrl-P palette  F1 help  F2 settings  F3 rat-dark "
