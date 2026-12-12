@@ -26,9 +26,9 @@ expression: text
 "│            ╰────────────── ↑↓ row · ←→ level (0 / 50 / 100) · Enter save · Esc back ╯            │"
 "│            │     Direct chat     ○ no                                               │            │"
 "│            │ ›   Permissions     edit…                                              │            │"
-"│            │                                                                        │            │"
-"│            │ Members  ⌕ type to filter…                                             │────────────╯"
-"│            │   me (you)                  @me:example.org                      admin │──── M  me ─╮"
-"│            │ Enter to change who can send, invite, kick, ban, redact, and edit.     │      📎 🙂 │" Hidden by multi-width symbols: [(94, " "), (97, " ")]
+"│            │     Upgrade room…   version unknown · upgrade…                         │            │"
+"│            │                                                                        │────────────╯"
+"│            │ Enter to change who can send, invite, kick, ban, redact, and           │──── M  me ─╮"
+"│            │ edit.                                                           ↓ more │      📎 🙂 │" Hidden by multi-width symbols: [(94, " "), (97, " ")]
 "╰────────────╰───────────────────────────────────────── ↑↓ select · Enter · Esc close ╯────────────╯"
 " ◌ connecting…   Marked as a direct chat                          F1 help  F2 settings  F3 rat-dark "

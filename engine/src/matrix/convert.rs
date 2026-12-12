@@ -6,6 +6,7 @@ use std::hash::{BuildHasher, BuildHasherDefault, Hasher, RandomState};
 use std::sync::Arc;
 
 use jiff::ZonedDateTime;
+use matrix_sdk::ruma::events::StateEventContentChange;
 use matrix_sdk::ruma::events::room::message::{
     AudioMessageEventContent, LocationMessageEventContent, MessageType,
 };
@@ -14,8 +15,9 @@ use matrix_sdk::ruma::{MilliSecondsSinceUnixEpoch, OwnedUserId, UInt, UserId};
 use matrix_sdk_base::crypto::types::events::UtdCause;
 use matrix_sdk_ui::eyeball_im::Vector;
 use matrix_sdk_ui::timeline::{
-    EncryptedMessage, EventSendState, EventTimelineItem, MembershipChange, MsgLikeKind, Profile,
-    TimelineDetails, TimelineEventItemId, TimelineItem, TimelineItemContent, VirtualTimelineItem,
+    AnyOtherStateEventContentChange, EncryptedMessage, EventSendState, EventTimelineItem,
+    MembershipChange, MsgLikeKind, Profile, TimelineDetails, TimelineEventItemId, TimelineItem,
+    TimelineItemContent, VirtualTimelineItem,
 };
 
 use crate::model::{
@@ -886,7 +888,15 @@ pub(super) fn event_message(
                 "m.room.encryption" => "encryption (now on)".to_owned(),
                 "m.room.create" => {
                     message.subject = Some((message.sender.clone(), event.sender().to_string()));
-                    return Some(system_owned(message, format!("{shown} created the room")));
+                    let continues = continues_older(state.content());
+                    let text = if continues {
+                        format!("{shown} created this room to continue an older one")
+                    } else {
+                        format!("{shown} created the room")
+                    };
+                    let mut message = system_owned(message, text);
+                    message.continues = continues;
+                    return Some(message);
                 }
                 // Power levels, join rules and the like: noise in a chat view.
                 _ => return None,
@@ -1215,6 +1225,24 @@ fn system(message: &mut Message, text: String) {
     message.body = text;
 }
 
+/// Whether a room's creation says it continues an older room (it was made by an
+/// upgrade) whose id is a valid one. The line then leads back there, where the room's
+/// own lineage agrees (it alone knows the room's id, and leaves out a room that names
+/// itself; see `crate::replaced` and the timeline's layout).
+fn continues_older(change: &AnyOtherStateEventContentChange) -> bool {
+    let AnyOtherStateEventContentChange::RoomCreate(StateEventContentChange::Original {
+        content,
+        ..
+    }) = change
+    else {
+        return false;
+    };
+    content
+        .predecessor
+        .as_ref()
+        .is_some_and(|previous| crate::manage::checked_room_id(previous.room_id.as_str()).is_some())
+}
+
 fn system_owned(mut message: Message, text: String) -> Message {
     system(&mut message, text);
     message
@@ -1334,6 +1362,40 @@ pub(super) fn convert_poll_parts(
 mod tests {
     use super::*;
     use jiff::SignedDuration;
+
+    /// A room's creation as the timeline has it, naming `predecessor` (if any) as the
+    /// room it continues.
+    fn created(predecessor: Option<&str>) -> AnyOtherStateEventContentChange {
+        use matrix_sdk::ruma::RoomId;
+        use matrix_sdk::ruma::events::room::create::{PreviousRoom, RoomCreateEventContent};
+        let mut content = RoomCreateEventContent::new_v11();
+        content.predecessor =
+            predecessor.map(|id| PreviousRoom::new(RoomId::parse(id).expect("a room id")));
+        AnyOtherStateEventContentChange::RoomCreate(StateEventContentChange::Original {
+            content,
+            prev_content: None,
+        })
+    }
+
+    /// A room made by an upgrade leads back to the old room; one made from nothing does
+    /// not, nor one whose creation names something that is no usable room id. (A room
+    /// naming itself is caught where its id is known: `crate::replaced::Lineage::read`,
+    /// on which the timeline's link depends.)
+    #[test]
+    fn the_creation_of_a_room_made_by_an_upgrade_leads_back() {
+        assert!(continues_older(&created(Some("!old:example.org"))));
+        assert!(continues_older(&created(Some("!opaquev12roomid"))));
+        assert!(!continues_older(&created(None)));
+        // Accepted by the parser, refused as an id to go to.
+        assert!(!continues_older(&created(Some("!old\u{202e}:example.org"))));
+        assert!(!continues_older(&created(Some("!old:exa mple.org"))));
+        // Self-referential: valid as an id, and dropped by the room's lineage.
+        let own = "!new:example.org";
+        assert!(continues_older(&created(Some(own))));
+        let lineage =
+            crate::replaced::Lineage::read(own, None, Some(own), Some("@alice:example.org"));
+        assert_eq!(lineage.predecessor, None);
+    }
 
     #[test]
     fn every_cause_the_sdk_knows_gets_its_own_words() {
