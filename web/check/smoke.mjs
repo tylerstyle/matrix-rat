@@ -130,13 +130,20 @@ function info(text) {
   console.log(`      ${text}`);
 }
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-// A step that hangs (a frame that never loads) ends the check.
-setTimeout(() => {
-  console.log("FAIL  the check took more than 8 minutes");
-  console.log("console:");
-  for (const line of consoleLines) console.log(`  ${line}`);
-  process.exit(1);
-}, 480000).unref();
+// A step that hangs (a frame that never loads) ends the check: no part may take more than
+// 8 minutes. Per part, since the whole run outgrew one 8-minute limit in 1.6 (big sends).
+let watchdog = null;
+function watch(what) {
+  clearTimeout(watchdog);
+  watchdog = setTimeout(() => {
+    console.log(`FAIL  ${what} took more than 8 minutes`);
+    console.log("console:");
+    for (const line of consoleLines) console.log(`  ${line}`);
+    process.exit(1);
+  }, 480000);
+  watchdog.unref();
+}
+watch("the check's start");
 
 // --- DevTools protocol -------------------------------------------------------------
 
@@ -269,7 +276,11 @@ const workerLog = [];
 // field, kb, doctor, framed, scheme, session, leftovers-live, avatars, decode, playback,
 // video-poster, send-memory, big-upload, video, voice, links, files, push, worker).
 const only = process.env.SMOKE_ONLY || null;
-const part = (name) => !only || only === name;
+const part = (name) => {
+  const on = !only || only === name;
+  if (on) watch(`the part "${name}"`);
+  return on;
+};
 function send(method, params = {}, sessionId) {
   const id = nextId++;
   ws.send(JSON.stringify({ id, method, params, sessionId }));
@@ -4286,8 +4297,23 @@ if (part("doctor")) {
         const started = Date.now();
         await live.key("Enter", "Enter", 13);
         const showed = await live.waitText("What the app found", 10000);
+        // On a phone the Caches section ends below the first screen (since 1.6 the push row
+        // and its hint come before it), and End stays in the phone's text field: ↓ while it
+        // waits, so the end, with Cached media, is in view as the rows grow.
+        const scrolledUntil = async (test, what, ms) => {
+          const end = Date.now() + ms;
+          let text = "";
+          while (Date.now() < end) {
+            for (let i = 0; i < 4; i++) await live.key("ArrowDown", "ArrowDown", 40);
+            text = await live.text().catch(() => "");
+            if (test(text)) return true;
+            await sleep(400);
+          }
+          info(`[doctor-session] timed out waiting for ${what}; top line: ${text.split("\n")[0]?.trim()}`);
+          return false;
+        };
         // Everything measured resolves: no row still says "measuring…".
-        const resolved = await live.waitFor((t) => t.includes("Cached media") && t.includes("Site storage") &&
+        const resolved = await scrolledUntil((t) => t.includes("Cached media") && t.includes("Site storage") &&
           t.includes("Media cache") && !t.includes("measuring"), "the doctor's measurements", 60000);
         const wallMs = Date.now() - started;
         await sleep(300);
@@ -4317,7 +4343,8 @@ if (part("doctor")) {
         await live.type("what the app found");
         await live.waitText("What the app found here", 10000);
         await live.key("Enter", "Enter", 13);
-        const again = await live.waitFor((t) => t.includes("Cached media") && !t.includes("measuring"), "the second measuring", 60000);
+        await live.waitText("What the app found", 10000);
+        const again = await scrolledUntil((t) => t.includes("Cached media") && !t.includes("measuring"), "the second measuring", 60000);
         ok("the doctor opened again measures again", again);
         await live.key("Escape", "Escape", 27);
       } finally {

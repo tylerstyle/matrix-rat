@@ -3106,7 +3106,7 @@ dependencies = [
 
 [[package]]
 name = "matrix-rat"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3117,7 +3117,7 @@ dependencies = [
 
 [[package]]
 name = "matrix-rat-engine"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -3175,7 +3175,7 @@ dependencies = [
 
 [[package]]
 name = "matrix-rat-web"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "anyhow",
  "hmac",

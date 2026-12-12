@@ -15,7 +15,7 @@
 //! Nothing of a notification is logged: counts, kinds and the push service's family
 //! only.
 //!
-//! It is meant to be reached by the homeserver alone (see the README): whoever can post
+//! It is meant to be reached by the homeserver alone (see docs/PUSH-GATEWAY.md): whoever can post
 //! to it can make the browsers of everyone whose subscription they know show a
 //! notification.
 

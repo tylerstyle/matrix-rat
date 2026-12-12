@@ -65,11 +65,18 @@ def output(**values: str) -> None:
             f.writelines(lines)
 
 
+def binary_dirs(top: str) -> set[str]:
+    """The folders among a binary archive's members (`binary_inventory`)."""
+    return {top, f"{top}/share", f"{top}/docs"}
+
+
 def binary_inventory(top: str) -> set[str]:
     """Every member of a binary archive (its folders too), as release.yml packs it."""
     share = ("matrix-rat.desktop", "icon.svg", "icon-outline.svg", "icon-256.png")
-    return {top, f"{top}/share"} | {f"{top}/{n}" for n in ("matrix-rat", "README.md", "LICENSE", "NOTICE")} | {
-        f"{top}/share/{n}" for n in share}
+    docs = ("AUTOMATION.md", "BROWSER.md", "NOTIFICATIONS.md", "PUSH-GATEWAY.md")
+    return binary_dirs(top) | {
+        f"{top}/{n}" for n in ("matrix-rat", "README.md", "LICENSE", "NOTICE")} | {
+        f"{top}/share/{n}" for n in share} | {f"{top}/docs/{n}" for n in docs}
 
 
 def part_assets(version: str, part: str) -> list[str]:
@@ -405,6 +412,10 @@ def check_binaries(folder: Path, version: str) -> None:
         members = {m.name: m for m in check_members(archive, top)}
         if set(members) != binary_inventory(top):
             die(f"{archive.name}: not exactly the files a release packs")
+        dirs = binary_dirs(top)
+        for name, member in members.items():
+            if member.isdir() != (name in dirs):
+                die(f"{archive.name}: {name} is {'not ' if name in dirs else ''}a folder")
         if not members[f"{top}/matrix-rat"].isfile() or not members[f"{top}/matrix-rat"].mode & 0o111:
             die(f"{archive.name}: matrix-rat is no executable file")
 
