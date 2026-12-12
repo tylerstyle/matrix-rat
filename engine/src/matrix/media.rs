@@ -26,7 +26,7 @@ use crate::audio::{self, Fetched, TempAudio};
 use crate::files::{self, SaveTo, Saved};
 use crate::images::{
     self, AVATAR_PIXELS, BROWSER_FULL_PIXELS, BROWSER_THUMBNAIL_PIXELS, Decoded, EMOTE_PIXELS,
-    FULL_PIXELS, MAX_DOWNLOAD, THUMBNAIL_PIXELS, human_size,
+    FULL_PIXELS, MAX_DOWNLOAD, THUMBNAIL_PIXELS, human_size_down, human_size_up,
 };
 use crate::model::{Attachment, MediaRef};
 use crate::rt::{self, JoinSet};
@@ -324,13 +324,13 @@ impl Media {
                                         .unwrap_or_else(|| {
                                             format!(
                                                 "{clean} is too large: the browser takes up to {}",
-                                                human_size(limit)
+                                                human_size_down(limit)
                                             )
                                         })
                                 }
                                 Refused::TooLarge(None) => format!(
                                     "{clean} is too large: the browser takes up to {}",
-                                    human_size(limit)
+                                    human_size_down(limit)
                                 ),
                                 Refused::Failed => "the download failed".to_owned(),
                             })?;
@@ -488,14 +488,15 @@ impl Media {
 async fn load_audio_bytes(client: &Client, file: &Attachment) -> Result<Vec<u8>, String> {
     // Saves a request when the sender is honest about a large file.
     if let Some(size) = file.size.filter(|size| *size > audio::MAX_FILE) {
-        return Err(format!("too large to play here ({})", human_size(size)));
+        // Rounded up: over the limit, never read as it.
+        return Err(format!("too large to play here ({})", human_size_up(size)));
     }
     get(client, &file.source, None, audio::MAX_FILE)
         .await
         .map_err(|refused| match refused {
             Refused::TooLarge(_) => format!(
                 "too large to play here (over {})",
-                human_size(audio::MAX_FILE)
+                human_size_down(audio::MAX_FILE)
             ),
             Refused::Failed => "the download failed".to_owned(),
         })
@@ -714,9 +715,12 @@ enum Refused {
 impl Refused {
     fn reason(&self) -> String {
         match self {
-            Self::TooLarge(Some(size)) => format!("too large to show ({})", human_size(*size)),
+            // The size rounded up, the limit down: the one never reads as the other.
+            Self::TooLarge(Some(size)) => {
+                format!("too large to show ({})", human_size_up(*size))
+            }
             Self::TooLarge(None) => {
-                format!("too large to show (over {})", human_size(MAX_DOWNLOAD))
+                format!("too large to show (over {})", human_size_down(MAX_DOWNLOAD))
             }
             Self::Failed => FAILED.to_owned(),
         }
@@ -1427,7 +1431,7 @@ mod tests {
         );
         assert_eq!(
             Refused::TooLarge(None).reason(),
-            "too large to show (over 21 MB)"
+            "too large to show (over 20 MB)"
         );
     }
 

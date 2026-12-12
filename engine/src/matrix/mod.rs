@@ -4936,6 +4936,32 @@ mod tests {
             .unwrap_or_else(|_| "http://127.0.0.1:6167".to_owned());
         let username = std::env::var("MATRIX_RAT_TEST_USER").expect("MATRIX_RAT_TEST_USER");
         let password = std::env::var("MATRIX_RAT_TEST_PASSWORD").expect("MATRIX_RAT_TEST_PASSWORD");
+        // The sticker's picture is a real one on the server: the room it lands in is
+        // shared, and every later client that shows it fetches it (an address the
+        // server does not have fails each of them).
+        let picture = crate::upload::tests::png(64, 64);
+        let picture_size = picture.len() as u64;
+        let uploader = Client::builder()
+            .homeserver_url(&homeserver)
+            .build()
+            .await
+            .unwrap();
+        uploader
+            .matrix_auth()
+            .login_username(&username, &password)
+            .initial_device_display_name("matrix-rat sticker test")
+            .send()
+            .await
+            .unwrap();
+        let sticker_url = uploader
+            .media()
+            .upload(&mime::IMAGE_PNG, picture, None)
+            .await
+            .expect("the sticker's picture is uploaded")
+            .content_uri
+            .to_string();
+        // Its device is not needed any more; what it uploaded stays.
+        let _ = uploader.logout().await;
         let root = std::env::temp_dir().join(format!("matrix-rat-poll-{}", std::process::id()));
         let paths = Paths {
             config_dir: root.join("config"),
@@ -4980,9 +5006,9 @@ mod tests {
                             handle.send(MatrixCmd::SendSticker {
                                 room_id: room.id.clone(),
                                 name: sticker.clone(),
-                                url: format!("mxc://localhost/sticker{}", std::process::id()),
+                                url: sticker_url.clone(),
                                 dimensions: Some((64, 64)),
-                                size: Some(1234),
+                                size: Some(picture_size),
                                 mime: Some("image/png".into()),
                             });
                         }

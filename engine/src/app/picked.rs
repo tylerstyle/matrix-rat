@@ -389,7 +389,7 @@ mod tests {
         assert!(app.attachments().is_empty());
         assert_eq!(
             toast(&app),
-            "film.mkv is 150 MB, too large to send from the browser (limit 105 MB). \
+            "film.mkv is 150 MB, too large to send from the browser (limit 104 MB). \
              Send it with the terminal app instead."
         );
         // Read anyway (a shell that did not look first): the same.
@@ -397,7 +397,7 @@ mod tests {
         assert!(app.attachments().is_empty());
         assert_eq!(
             toast(&app),
-            "film.mkv is 105 MB, too large to send from the browser (limit 105 MB). \
+            "film.mkv is 105 MB, too large to send from the browser (limit 104 MB). \
              Send it with the terminal app instead."
         );
         // One too large among others: the others are taken.
@@ -459,7 +459,7 @@ mod tests {
             assert_eq!(app.attachments().len(), 2);
             assert_eq!(
                 toast(&app),
-                "film.mkv is 150 MB, too large to send from the browser (limit 105 MB). \
+                "film.mkv is 150 MB, too large to send from the browser (limit 104 MB). \
                  Send it with the terminal app instead."
             );
             // A server that takes less: its limit is the one said and the one read to.
@@ -514,7 +514,7 @@ mod tests {
         assert!(app.attachments().is_empty());
         assert_eq!(
             toast(&app),
-            "huge.mp4 is 105 MB, too large to send from the browser (limit 105 MB). \
+            "huge.mp4 is 105 MB, too large to send from the browser (limit 104 MB). \
              Send it with the terminal app instead."
         );
 

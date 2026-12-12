@@ -269,6 +269,10 @@ pub struct RecoveryForm {
     pub key: LineEdit,
     pub busy: bool,
     pub error: Option<String>,
+    /// Unlock (Enter or the button) counts from this moment on. Set when the popup
+    /// opened by itself: an Enter meant for what was there before must not send what
+    /// was typed as a key.
+    pub armed_at: Option<crate::time::Instant>,
 }
 
 impl Default for RecoveryForm {
@@ -277,7 +281,25 @@ impl Default for RecoveryForm {
             key: LineEdit::secret(),
             busy: false,
             error: None,
+            armed_at: None,
         }
+    }
+}
+
+impl RecoveryForm {
+    /// The popup that opens by itself when this device needs the key: Unlock counts
+    /// only after [`crate::verify::GUARD`], as on the set-up offer.
+    pub fn prompted() -> Self {
+        Self {
+            armed_at: Some(crate::time::Instant::now() + crate::verify::GUARD),
+            ..Self::default()
+        }
+    }
+
+    /// Unlock counts (the guard time is over, or there was none).
+    pub fn armed(&self) -> bool {
+        self.armed_at
+            .is_none_or(|at| crate::time::Instant::now() >= at)
     }
 }
 
