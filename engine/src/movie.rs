@@ -84,12 +84,11 @@ const VISUAL_ENTRY: usize = 78;
 /// under a megabyte for an hour of video; more is no file of a phone's.
 #[cfg(any(not(target_family = "wasm"), test))]
 const MAX_MOOV: u64 = 64 << 20;
-/// The most of an `ftyp` box it reads: a few brands.
-#[cfg(any(not(target_family = "wasm"), test))]
-const MAX_FTYP: u64 = 4096;
+/// The most of an `ftyp` box it reads: a few brands. (The browser's big files are read
+/// in the same way, slice by slice: `matrix::big_upload`.)
+pub(crate) const MAX_FTYP: u64 = 4096;
 /// The most boxes it steps over at the top of a file looking for `moov`.
-#[cfg(any(not(target_family = "wasm"), test))]
-const MAX_BOXES: usize = 1024;
+pub(crate) const MAX_BOXES: usize = 1024;
 
 impl Movie {
     /// Reads `data` as a whole file. `None` when it is no ISO media file, or no `moov`
@@ -111,8 +110,9 @@ impl Movie {
         Self::from_boxes(&ftyp, &moov)
     }
 
-    /// What the bodies of the `ftyp` and the `moov` box say.
-    fn from_boxes(ftyp: &[u8], moov: &[u8]) -> Option<Self> {
+    /// What the bodies of the `ftyp` and the `moov` box say: for a file read box by box
+    /// (here from a disk, in the browser from slices of a big file).
+    pub(crate) fn from_boxes(ftyp: &[u8], moov: &[u8]) -> Option<Self> {
         let quicktime = ftyp.get(..4)? == b"qt  ";
         let duration = child(moov, b"mvhd").and_then(movie_duration);
         let tracks = || {
@@ -360,16 +360,28 @@ fn header_at(file: &mut (impl Read + Seek), at: u64, end: u64) -> Option<([u8; 4
     let mut head = [0; 16];
     file.seek(SeekFrom::Start(at)).ok()?;
     file.read_exact(head.get_mut(..8)?).ok()?;
-    let size32 = u32::from_be_bytes(head[..4].try_into().ok()?);
-    let kind: [u8; 4] = head[4..8].try_into().ok()?;
+    // A 64-bit size follows the type.
+    let read = if head[..4] == 1u32.to_be_bytes() {
+        file.read_exact(head.get_mut(8..)?).ok()?;
+        16
+    } else {
+        8
+    };
+    header(&head[..read], rest)
+}
+
+/// The box whose header `head` begins with (its first 8 bytes, or 16 where a 64-bit
+/// size follows the type), with `rest` bytes of the file from its start: its type, the
+/// length of its header and its whole size; `None` when it does not fit (as
+/// [`box_at`]). For a file read box by box, a few bytes at a time.
+pub(crate) fn header(head: &[u8], rest: u64) -> Option<([u8; 4], u64, u64)> {
+    let size32 = u32::from_be_bytes(head.get(..4)?.try_into().ok()?);
+    let kind: [u8; 4] = head.get(4..8)?.try_into().ok()?;
     let (header, size) = match size32 {
         // To the end of the file.
         0 => (8, rest),
         // A 64-bit size after the type.
-        1 => {
-            file.read_exact(head.get_mut(8..)?).ok()?;
-            (16, u64::from_be_bytes(head[8..].try_into().ok()?))
-        }
+        1 => (16, u64::from_be_bytes(head.get(8..16)?.try_into().ok()?)),
         size => (8, u64::from(size)),
     };
     (size >= header && size <= rest).then_some((kind, header, size))

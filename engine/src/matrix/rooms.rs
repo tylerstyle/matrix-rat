@@ -26,7 +26,7 @@ use tokio::sync::watch;
 
 use super::paging::{self, PageError, Paging};
 use super::safety::{IgnoredSet, is_ignored_in};
-use super::{DetachedTimeline, MatrixCmd, MatrixEvent, SdkResult, drafts, threads};
+use super::{BigUploadCmd, DetachedTimeline, MatrixCmd, MatrixEvent, SdkResult, drafts, threads};
 use crate::format::Outgoing;
 use crate::logsafe;
 use crate::model::ItemRef;
@@ -137,6 +137,8 @@ pub struct Timelines {
     thread: Option<String>,
     read_marks: threads::ReadMarks,
     uploads: super::upload::Uploads,
+    /// Files too large for the send queue, sent in slices (the browser's).
+    big_uploads: super::big_upload::BigUploads,
     /// Rooms and threads (named as by `threads::key`) whose stored draft the UI was
     /// told.
     drafts_told: HashSet<String>,
@@ -180,6 +182,7 @@ impl Timelines {
             previews: super::previews::Previews::new(client.clone(), events.clone()),
             member_fetches: rt::JoinSet::new(),
             uploads: super::upload::Uploads::new(client.clone(), events.clone()),
+            big_uploads: super::big_upload::BigUploads::new(client.clone(), events.clone()),
             client,
             cache: VecDeque::new(),
             shown: Vec::new(),
@@ -289,6 +292,8 @@ impl Timelines {
         self.actions.abort_all();
         self.lookups.abort_all();
         self.unread_flags.stop();
+        // A big file being sent goes no further: its page keeps it, for another try.
+        self.big_uploads.stop();
     }
 
     /// Starts `work` among [`Self::actions`], letting go of those that are done.
@@ -1780,6 +1785,36 @@ impl Timelines {
                     Ok(timeline) => self.uploads.send(send, timeline, files, caption, reply_to),
                     Err(err) => self.files_not_sent(send, format!("{err:#}")),
                 }
+            }
+            MatrixCmd::BigUpload(BigUploadCmd::Start {
+                upload,
+                attempt,
+                room_id,
+                file,
+                caption,
+                reply_to,
+            }) => match self.timeline(&room_id).await {
+                Ok(timeline) => {
+                    let start = super::big_upload::Started {
+                        upload,
+                        attempt,
+                        file,
+                        caption,
+                        reply_to,
+                    };
+                    self.big_uploads.start(start, timeline);
+                }
+                Err(err) => {
+                    tracing::warn!(why = %logsafe::kind_any(&err), "no timeline for a big upload");
+                    self.big_uploads.refuse(
+                        upload,
+                        attempt,
+                        "the room's messages could not be opened",
+                    );
+                }
+            },
+            MatrixCmd::BigUpload(BigUploadCmd::Cancel { upload }) => {
+                self.big_uploads.cancel(upload);
             }
             MatrixCmd::FetchMembers { room_id } => {
                 let Ok(room) = self.room(&room_id) else {

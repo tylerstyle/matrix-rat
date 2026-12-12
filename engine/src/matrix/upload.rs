@@ -112,6 +112,7 @@ impl std::fmt::Debug for OutgoingFile {
                 write!(f, "OutgoingFile({} bytes, voice)", data.len())
             }
             Source::Bytes { data, .. } => write!(f, "OutgoingFile({} bytes)", data.len()),
+            Source::Picked(file) => write!(f, "OutgoingFile({} bytes)", file.size()),
         }
     }
 }
@@ -278,7 +279,8 @@ impl Uploads {
     }
 }
 
-fn caption_content(
+/// A caption as the SDK takes it with a file, and its mentions.
+pub(super) fn caption_content(
     caption: Outgoing,
 ) -> (
     Option<TextMessageEventContent>,

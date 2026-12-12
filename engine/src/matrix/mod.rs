@@ -4,6 +4,7 @@
 #[cfg(not(target_family = "wasm"))]
 mod agent;
 mod auth;
+mod big_upload;
 mod bridge;
 mod cache;
 mod calls;
@@ -88,6 +89,7 @@ pub use manage::{
 };
 pub use notify::Notice;
 // For `crate::logsafe` too.
+pub use big_upload::{BigUploadCmd, BigUploadState, BigUploadUpdate};
 pub(crate) use paging::PageError;
 pub use people::{
     OwnProfile, OwnProfileAction, UserProfile, UserSharedRoom, UserVerifyStatus, fallback_localpart,
@@ -432,6 +434,10 @@ pub enum MatrixCmd {
         /// Event id of the message being replied to (by the first file).
         reply_to: Option<String>,
     },
+    /// A file larger than `files::BIG_FILE` that the browser holds: sent in slices,
+    /// around the send queue (`big_upload`). In a thread when it comes in an
+    /// [`MatrixCmd::InThread`].
+    BigUpload(BigUploadCmd),
     /// Load joined members (once per room open) for `@` completions.
     FetchMembers {
         room_id: String,
@@ -723,6 +729,17 @@ impl MatrixCmd {
                     ],
                 )
             }
+            // The room only with ids; the file's name and the caption never.
+            Self::BigUpload(command) => (
+                "BigUpload",
+                vec![
+                    match command {
+                        BigUploadCmd::Start { room_id, .. } => id(room_id),
+                        BigUploadCmd::Cancel { .. } => None,
+                    },
+                    Some(format!("{command:?}")),
+                ],
+            ),
             Self::FetchMembers { room_id } => ("FetchMembers", vec![id(room_id)]),
             Self::Manage(command) => ("Manage", vec![Some(command.shown(ids))]),
             Self::ReauthPassword { .. } => ("ReauthPassword", vec![]),
@@ -1194,6 +1211,8 @@ pub enum MatrixEvent {
     /// own): none of them is needed on disk any more. Every `SendFiles` is answered by
     /// this or by [`MatrixEvent::FilesNotSent`].
     FilesSent(u64),
+    /// How a [`MatrixCmd::BigUpload`] goes.
+    BigUpload(BigUploadUpdate),
     /// Joined members and `@room` permission for a room, used for `@` completions.
     /// The members come in the order of their names (see `App::on_room_members`).
     RoomMembers {
@@ -1531,6 +1550,8 @@ impl MatrixEvent {
             // The reason names a file.
             Self::FilesNotSent { .. } => ("FilesNotSent", vec![]),
             Self::FilesSent(_) => ("FilesSent", vec![]),
+            // A failure's reason may be the server's words: its `Debug` leaves it out.
+            Self::BigUpload(update) => ("BigUpload", vec![Some(format!("{update:?}"))]),
             // Member display names and user ids are omitted from the log.
             Self::RoomMembers {
                 room_id,
@@ -2162,6 +2183,7 @@ impl Worker {
                 | MatrixCmd::OpenThread { .. }
                 | MatrixCmd::InThread { .. }
                 | MatrixCmd::SendFiles { .. }
+                | MatrixCmd::BigUpload(_)
                 | MatrixCmd::FetchMembers { .. }
                 | MatrixCmd::Manage(_)
                 | MatrixCmd::SearchMessages { .. }
@@ -3704,6 +3726,40 @@ mod tests {
             source: std::path::PathBuf::from("/home/someone/secret-face.png").into(),
         };
         assert_eq!(format!("{command:?}"), "SetOwnAvatar(Path)");
+        // A big file the page holds: its numbers and its size; no room, no name, no
+        // caption, no message replied to, and no reason it failed for.
+        let film = crate::files::PickedFile::from_bytes("secret-film.mp4", "video/mp4", vec![0; 9]);
+        let command = MatrixCmd::BigUpload(BigUploadCmd::Start {
+            upload: 4,
+            attempt: 2,
+            room_id: "!room:example.org".into(),
+            file: film.clone(),
+            caption: Some(crate::format::parse("the secret plan for example.org")),
+            reply_to: Some("$event:example.org".into()),
+        });
+        let start = "Start(upload 4, attempt 2, 9 bytes, caption: true, reply: true)";
+        assert_eq!(format!("{command:?}"), format!("BigUpload({start})"));
+        assert_eq!(
+            command.describe(),
+            format!("BigUpload(!room:example.org, {start})")
+        );
+        let command = MatrixCmd::BigUpload(BigUploadCmd::Cancel { upload: 4 });
+        assert_eq!(format!("{command:?}"), "BigUpload(Cancel(upload 4))");
+        let command = MatrixCmd::SetOwnAvatar {
+            source: crate::files::Source::Picked(film),
+        };
+        assert_eq!(format!("{command:?}"), "SetOwnAvatar(Picked(9 bytes))");
+        let event = MatrixEvent::BigUpload(BigUploadUpdate {
+            upload: 4,
+            attempt: 2,
+            state: BigUploadState::Failed("the server said: 500 private.example.org".into()),
+        });
+        let shown = format!("{event:?} {}", event.describe());
+        assert!(!shown.contains("private"), "{shown}");
+        assert!(
+            shown.contains("upload: 4, attempt: 2, state: Failed"),
+            "{shown}"
+        );
         // A sound to transcribe: its number, and no reason as anything worded it.
         let event = MatrixEvent::SpeechFetched {
             id: 3,

@@ -148,9 +148,11 @@ pub mod engine {
         Phase as VideoPhase, Update as VideoUpdate, max_file as video_max_file,
     };
     // Files the shell was given (the browser's picker, a paste, a drop), for
-    // `App::on_files`; the browser reads none larger than it sends (`App::send_limit`).
+    // `App::on_files`; the browser reads none larger than it sends (`App::send_limit`),
+    // and none whole larger than `BIG_FILE` (the page holds those: `PickedFile`).
     pub use crate::files::{
-        LARGE_FILE, PHONE_SEND_LIMIT, Picked, Source, VideoMeta, VideoThumbnail,
+        BIG_FILE, BROWSER_SEND_LIMIT, LARGE_FILE, Picked, PickedFile, Source, VideoMeta,
+        VideoThumbnail,
     };
     #[cfg(feature = "bench-pictures")]
     pub use crate::images::bench as bench_pictures;

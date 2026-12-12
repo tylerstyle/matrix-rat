@@ -1767,6 +1767,7 @@ pub(super) async fn prepare_avatar_upload(
                 .map_err(|_| format!("{name} has an unsupported image type"))?;
             return Ok((mime, data.to_vec()));
         }
+        Source::Picked(file) => return Err(upload::too_large_for_a_picture(&file)),
     };
     #[cfg(not(target_family = "wasm"))]
     let prepared = tokio::task::spawn_blocking(move || upload::prepare(&owned_path, limit)).await;
