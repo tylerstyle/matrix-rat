@@ -489,6 +489,10 @@ pub struct PaletteContext {
     pub connection: &'static str,
     pub verify_status: &'static str,
     pub backup_status: &'static str,
+    /// Why recovery cannot be set up from here, or a new recovery key made, in a few
+    /// words; `None` where it can.
+    pub recovery_set_up_refused: Option<&'static str>,
+    pub recovery_reset_refused: Option<&'static str>,
     pub ignored_users: usize,
     pub wanted_theme: String,
     pub theme_dark: Option<String>,
@@ -559,6 +563,8 @@ impl std::fmt::Debug for PaletteContext {
             .field("connection", &self.connection)
             .field("verify_status", &self.verify_status)
             .field("backup_status", &self.backup_status)
+            .field("recovery_set_up_refused", &self.recovery_set_up_refused)
+            .field("recovery_reset_refused", &self.recovery_reset_refused)
             .field("ignored_users", &self.ignored_users)
             .field("themes", &self.themes.len())
             .field("filter_unread", &self.filter_unread)
@@ -2564,6 +2570,31 @@ fn collect_settings(ctx: &PaletteContext, out: &mut Vec<Entry>) {
             enabled: ctx.connected,
         },
         SettingItem {
+            target: Target::Action(Action::Devices(crate::devices::Click::SetUpRecovery)),
+            title: "Set up key backup and recovery…",
+            hint: ctx.recovery_set_up_refused.map(str::to_owned),
+            aliases: &[
+                "recovery key",
+                "secure backup",
+                "key storage",
+                "enable backup",
+                "encryption",
+            ],
+            enabled: ctx.connected && ctx.recovery_set_up_refused.is_none(),
+        },
+        SettingItem {
+            target: Target::Action(Action::Devices(crate::devices::Click::ResetRecoveryKey)),
+            title: "Reset recovery key…",
+            hint: ctx.recovery_reset_refused.map(str::to_owned),
+            aliases: &[
+                "new recovery key",
+                "change recovery key",
+                "lost recovery key",
+                "encryption",
+            ],
+            enabled: ctx.connected && ctx.recovery_reset_refused.is_none(),
+        },
+        SettingItem {
             target: Target::Action(Action::Devices(crate::devices::Click::Export)),
             title: "Export message keys to a file…",
             hint: (!ctx.platform.has_key_files())
@@ -2773,6 +2804,8 @@ mod tests {
             connection: "demo data",
             verify_status: "unknown",
             backup_status: "unknown",
+            recovery_set_up_refused: Some("status not known yet"),
+            recovery_reset_refused: Some("status not known yet"),
             ignored_users: 0,
             target: Some(("rust".to_owned(), crate::model::RoomKind::Room)),
             update_offer: false,

@@ -868,7 +868,7 @@ impl Setting {
 
     pub fn hint_for(self, platform: crate::platform::Platform) -> &'static str {
         if !platform.has_key_files() && self == Setting::KeyBackup {
-            return "Whether your message keys are backed up; enter your recovery key.";
+            return "Whether your message keys are backed up; set up recovery, or enter your recovery key.";
         }
         if platform.is_browser() {
             match self {
@@ -1013,7 +1013,7 @@ impl Setting {
                 "Where your account is logged in: rename, verify or sign out a session."
             }
             Setting::KeyBackup => {
-                "Whether your message keys are backed up; recovery key; keys to or from a file."
+                "Whether your message keys are backed up; set up recovery or enter its key; keys to or from a file."
             }
             Setting::IgnoredUsers => {
                 "View or unignore users whose messages and invitations are hidden."

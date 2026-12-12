@@ -265,7 +265,7 @@ fn set_up_body(state: &VerifyState, popup: &VerifyPopup) -> (String, &'static st
         Row::Text(
             "They let your other devices, and the people you talk to, confirm that this \
              device is really yours. They are kept on this device, so set up recovery \
-             (in another app such as Element, for now) before you rely on them."
+             (Settings → Key backup) before you rely on them."
                 .to_owned(),
             Role::Muted,
         ),
@@ -679,6 +679,7 @@ mod tests {
             device: DeviceTrust::Verified,
             identity: Identity::Present,
             signing_keys: false,
+            master_key: false,
             other_devices: true,
             recovery: RecoveryStatus::NeedsKey,
             ..Security::default()
