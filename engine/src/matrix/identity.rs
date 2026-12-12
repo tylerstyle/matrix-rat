@@ -1,0 +1,733 @@
+//! People whose encryption identity changed: the open room's list of them, and the
+//! answers to it (accept a new identity, withdraw a verification).
+//!
+//! matrix-sdk keeps, for everyone it has met, the identity it saw first ("pinned") or
+//! the one the user verified. When the server hands out another, the SDK tells each room
+//! that watches ([`Room::subscribe_to_identity_status_changes`]). Nothing is held back
+//! meanwhile: matrix-sdk 0.20 shares room keys with all of a person's sessions.
+//!
+//! The worker owns every SDK object here. The UI sees plain data: for the room it asks
+//! about, the people with a changed identity (the graver changes first, at most
+//! [`LIST_MAX`] of them, all of them counted), and the outcome of what it asked for.
+//! An answer is about the person: the SDK stores it once, and every room's watch hears
+//! of it, so one acceptance counts in every room.
+
+use std::collections::BTreeMap;
+use std::pin::pin;
+
+use futures::{FutureExt, StreamExt};
+use matrix_sdk::ruma::{OwnedUserId, RoomId, UserId};
+use matrix_sdk::{Client, Room, RoomState};
+use matrix_sdk_base::crypto::{
+    IdentityState, IdentityStatusChange, RoomIdentityProvider, UserIdentity,
+};
+use tokio::sync::mpsc::UnboundedSender;
+
+use super::MatrixEvent;
+use crate::identity::{ChangedPerson, LIST_MAX, Warning};
+use crate::rt::{self, JoinHandle, JoinSet};
+
+/// The most people with a warning kept for a room. The SDK keeps them all; a room where
+/// more than this many changed is counted up to here, which says enough.
+const WARNED_MAX: usize = 10_000;
+
+/// Shown when the store could not be written: the SDK's own words name the person.
+const NOT_SAVED: &str = "Could not save that: the encryption store failed.";
+
+/// Shown when a new identity was to be accepted, but the person had been verified
+/// meanwhile and changed again: accepting would leave that standing.
+const NOW_VERIFIED_CHANGED: &str =
+    "Their verified identity changed: withdraw the verification, or verify them again.";
+
+// ----- what the UI sees ---------------------------------------------------------------
+
+/// The room to watch, and the number the lists for it quote.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Watch {
+    pub id: u64,
+    pub room_id: String,
+}
+
+pub enum IdentityCmd {
+    /// Watch this room (the open one) instead of the one before, or none. While a room
+    /// is watched, [`IdentityEvent::Changed`] is sent at once and on every change.
+    Watch(Option<Watch>),
+    /// Accept the person's new identity (for [`Warning::Changed`]), or withdraw the
+    /// verification of the one that changed (for [`Warning::VerifiedChanged`]).
+    Resolve {
+        request: u64,
+        user_id: String,
+        warning: Warning,
+    },
+}
+
+/// Never prints the room or the person.
+impl std::fmt::Debug for IdentityCmd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Watch(watch) => write!(f, "Watch({:?})", watch.as_ref().map(|watch| watch.id)),
+            Self::Resolve {
+                request, warning, ..
+            } => write!(f, "Resolve(request {request}, {warning:?})"),
+        }
+    }
+}
+
+pub enum IdentityEvent {
+    /// The people of the watched room whose identity changed, the graver changes first,
+    /// at most [`LIST_MAX`]; `total` counts them all. Empty where the room is not
+    /// watched after all (not joined, not encrypted, gone).
+    Changed {
+        watch: u64,
+        people: Vec<ChangedPerson>,
+        total: usize,
+    },
+    /// The outcome of a [`IdentityCmd::Resolve`]; the error is for the user.
+    Resolved {
+        request: u64,
+        result: Result<(), String>,
+    },
+}
+
+/// Never prints a person, nor the reason of a failure.
+impl std::fmt::Debug for IdentityEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Changed {
+                watch,
+                people,
+                total,
+            } => write!(f, "Changed(watch {watch}, {} of {total})", people.len()),
+            Self::Resolved { request, result } => {
+                write!(f, "Resolved(request {request}, ok: {})", result.is_ok())
+            }
+        }
+    }
+}
+
+// ----- the worker side ----------------------------------------------------------------
+
+/// Lives as long as a session.
+pub struct Identities {
+    client: Client,
+    events: UnboundedSender<MatrixEvent>,
+    watcher: Option<JoinHandle<()>>,
+    tasks: JoinSet<()>,
+}
+
+impl Identities {
+    pub fn new(client: Client, events: UnboundedSender<MatrixEvent>) -> Self {
+        Self {
+            client,
+            events,
+            watcher: None,
+            tasks: JoinSet::new(),
+        }
+    }
+
+    /// Every request runs in a task of its own: none may hold up the session.
+    pub fn handle(&mut self, command: IdentityCmd) {
+        while self.tasks.try_join_next().is_some() {}
+        tracing::debug!(?command, "identities");
+        match command {
+            IdentityCmd::Watch(watch_for) => {
+                if let Some(old) = self.watcher.take() {
+                    old.abort();
+                }
+                if let Some(Watch { id, room_id }) = watch_for {
+                    self.watcher = Some(rt::spawn(watch(
+                        self.client.clone(),
+                        self.events.clone(),
+                        id,
+                        room_id,
+                    )));
+                }
+            }
+            IdentityCmd::Resolve {
+                request,
+                user_id,
+                warning,
+            } => {
+                let client = self.client.clone();
+                let events = self.events.clone();
+                self.tasks.spawn(async move {
+                    let result = resolve(&client, &user_id, warning).await;
+                    let _ = events.send(MatrixEvent::Identity(IdentityEvent::Resolved {
+                        request,
+                        result,
+                    }));
+                });
+            }
+        }
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(watcher) = self.watcher.take() {
+            watcher.abort();
+        }
+        self.tasks.abort_all();
+    }
+}
+
+impl Drop for Identities {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// The room, if it is one to watch: joined, and encrypted (or not known yet not to
+/// be). In a room that is not encrypted, nobody's keys are used.
+fn watchable(client: &Client, room_id: &str) -> Option<Room> {
+    let room = client.get_room(&RoomId::parse(room_id).ok()?)?;
+    let encryption = room.encryption_state();
+    let plain = !encryption.is_encrypted() && !encryption.is_unknown();
+    (room.state() == RoomState::Joined && !plain).then_some(room)
+}
+
+/// Sends the people of the room whose identity changed, now and on every change, until
+/// it is aborted. One task does all the sending, so an older list never arrives after
+/// a newer one.
+async fn watch(client: Client, events: UnboundedSender<MatrixEvent>, id: u64, room_id: String) {
+    let send = |people, total| {
+        events
+            .send(MatrixEvent::Identity(IdentityEvent::Changed {
+                watch: id,
+                people,
+                total,
+            }))
+            .is_ok()
+    };
+    let Some(room) = watchable(&client, &room_id) else {
+        send(Vec::new(), 0);
+        return;
+    };
+    let stream = match room.subscribe_to_identity_status_changes().await {
+        Ok(stream) => stream,
+        Err(err) => {
+            tracing::warn!(why = %crate::logsafe::kind(&err), "could not watch identities");
+            send(Vec::new(), 0);
+            return;
+        }
+    };
+    let mut stream = pin!(stream);
+    let mut warned = BTreeMap::new();
+    // The stream's first item, the people who have a warning already, is ready before
+    // it waits for anything (the SDK works it out when it is made). Taken before the
+    // first list goes out, that list is the room as it is, not "nobody" for a moment.
+    if let Some(Some(first)) = stream.next().now_or_never() {
+        apply(&mut warned, first);
+    }
+    loop {
+        let (people, total) = listed(&room, &warned).await;
+        if !send(people, total) {
+            return;
+        }
+        let Some(changes) = stream.next().await else {
+            return;
+        };
+        apply(&mut warned, changes);
+    }
+}
+
+/// Takes in what the SDK says changed: a person with a warning is kept (with the
+/// graver of the two kinds), one without is let go. A member who left counts as
+/// without.
+fn apply(warned: &mut BTreeMap<OwnedUserId, Warning>, changes: Vec<IdentityStatusChange>) {
+    for change in changes {
+        let warning = match change.changed_to {
+            IdentityState::PinViolation => Warning::Changed,
+            IdentityState::VerificationViolation => Warning::VerifiedChanged,
+            IdentityState::Pinned | IdentityState::Verified => {
+                warned.remove(&change.user_id);
+                continue;
+            }
+        };
+        if warned.len() < WARNED_MAX || warned.contains_key(&change.user_id) {
+            warned.insert(change.user_id, warning);
+        }
+    }
+}
+
+/// Who goes into the list: the graver changes first, then by user ID (the order stays
+/// put from one list to the next), at most [`LIST_MAX`].
+fn order(warned: &BTreeMap<OwnedUserId, Warning>) -> Vec<(&OwnedUserId, Warning)> {
+    let mut people: Vec<(&OwnedUserId, Warning)> = warned
+        .iter()
+        .map(|(user_id, warning)| (user_id, *warning))
+        .collect();
+    people.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(b.0)));
+    people.truncate(LIST_MAX);
+    people
+}
+
+/// The list for the UI, with the names the room has for them, and how many there are.
+async fn listed(
+    room: &Room,
+    warned: &BTreeMap<OwnedUserId, Warning>,
+) -> (Vec<ChangedPerson>, usize) {
+    let mut people = Vec::new();
+    for (user_id, warning) in order(warned) {
+        let member = room.get_member_no_sync(user_id).await.ok().flatten();
+        let (name, ambiguous) = member.as_ref().map_or((None, false), |member| {
+            (member.display_name(), member.name_ambiguous())
+        });
+        people.push(ChangedPerson::new(
+            user_id.to_string(),
+            name,
+            ambiguous,
+            warning,
+        ));
+    }
+    (people, warned.len())
+}
+
+/// Does what the user decided about the person. Only what was asked, and only where
+/// it still fits ([`step`]): a verification is withdrawn only where the identity that
+/// changed had been verified (and is not verified again), and a new identity is not
+/// accepted over a verified one that changed. Asked again, or after another client
+/// did it, it does nothing.
+async fn resolve(client: &Client, user_id: &str, warning: Warning) -> Result<(), String> {
+    let user_id = UserId::parse(user_id).map_err(|_| "That is not a user ID.".to_owned())?;
+    let identity = match client.encryption().get_user_identity(&user_id).await {
+        Ok(Some(identity)) => identity,
+        Ok(None) => return Err("This person has no encryption identity now.".to_owned()),
+        Err(err) => {
+            tracing::warn!(why = %crate::logsafe::kind(&err), "could not read an identity");
+            return Err(NOT_SAVED.to_owned());
+        }
+    };
+    let result = match step(warning, identity.has_verification_violation()) {
+        // Pinning the identity there is now: the one the user was told about.
+        Step::Pin => identity.pin().await,
+        Step::Withdraw => identity.withdraw_verification().await,
+        Step::Nothing => Ok(()),
+        Step::Refuse => return Err(NOW_VERIFIED_CHANGED.to_owned()),
+    };
+    result.map_err(|err| {
+        tracing::warn!(why = %crate::logsafe::kind(&err), "could not save an identity");
+        NOT_SAVED.to_owned()
+    })
+}
+
+/// What [`resolve`] does about a person.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// Accept the new identity.
+    Pin,
+    /// Withdraw the verification (which accepts the new identity too).
+    Withdraw,
+    /// It is done already (another client did it, or they were verified again).
+    Nothing,
+    /// Not what they need now: nothing is done, and the warning stays.
+    Refuse,
+}
+
+/// What to do for `warning`, asked for, now that the identity has a verification
+/// violation or not. Accepting is refused where the person had been verified: the
+/// SDK's `pin` leaves the verification violation standing, and the user would see
+/// the warning go while it is still true.
+fn step(warning: Warning, verification_violation: bool) -> Step {
+    match (warning, verification_violation) {
+        (Warning::Changed, false) => Step::Pin,
+        (Warning::Changed, true) => Step::Refuse,
+        (Warning::VerifiedChanged, true) => Step::Withdraw,
+        (Warning::VerifiedChanged, false) => Step::Nothing,
+    }
+}
+
+/// Whether the person's identity changed since it was first seen, and was not
+/// accepted or verified since: the mark in their details. The SDK's own `UserIdentity`
+/// does not say; the identity a room hands out for anyone (member or not) does, so any
+/// room will do. Without a room there is nobody to be warned about.
+pub(super) async fn changed_unaccepted(client: &Client, user_id: &UserId) -> bool {
+    let Some(room) = client.rooms().into_iter().next() else {
+        return false;
+    };
+    match RoomIdentityProvider::user_identity(&room, user_id).await {
+        Some(UserIdentity::Other(identity)) => identity.identity_needs_user_approval(),
+        Some(UserIdentity::Own(_)) | None => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use matrix_sdk::ruma::user_id;
+
+    use super::*;
+
+    fn change(user_id: &UserId, to: IdentityState) -> IdentityStatusChange {
+        IdentityStatusChange {
+            user_id: user_id.to_owned(),
+            changed_to: to,
+        }
+    }
+
+    #[test]
+    fn a_violation_is_kept_and_a_pin_a_verification_or_leaving_lets_it_go() {
+        let bob = user_id!("@bob:example.org");
+        let carol = user_id!("@carol:example.org");
+        let dave = user_id!("@dave:example.org");
+        let mut warned = BTreeMap::new();
+        apply(
+            &mut warned,
+            vec![
+                change(bob, IdentityState::PinViolation),
+                change(carol, IdentityState::VerificationViolation),
+                change(dave, IdentityState::Verified),
+            ],
+        );
+        assert_eq!(warned.get(bob), Some(&Warning::Changed));
+        assert_eq!(warned.get(carol), Some(&Warning::VerifiedChanged));
+        assert_eq!(warned.get(dave), None);
+        // Accepted (or left the room: the SDK says "pinned" then too), and verified.
+        apply(
+            &mut warned,
+            vec![
+                change(bob, IdentityState::Pinned),
+                change(carol, IdentityState::Verified),
+            ],
+        );
+        assert!(warned.is_empty());
+    }
+
+    #[test]
+    fn an_acceptance_is_refused_for_someone_whose_verified_identity_changed() {
+        assert_eq!(step(Warning::Changed, false), Step::Pin);
+        // They were verified meanwhile and changed again: pinning would leave the
+        // violation, and the warning would go while it still stands.
+        assert_eq!(step(Warning::Changed, true), Step::Refuse);
+        assert_eq!(step(Warning::VerifiedChanged, true), Step::Withdraw);
+        // Withdrawn, or verified again, elsewhere: nothing left to do.
+        assert_eq!(step(Warning::VerifiedChanged, false), Step::Nothing);
+    }
+
+    #[test]
+    fn the_list_puts_verified_changes_first_then_goes_by_id_and_stops_at_the_most() {
+        let mut warned = BTreeMap::new();
+        for n in 0..LIST_MAX + 5 {
+            warned.insert(
+                OwnedUserId::try_from(format!("@p{n:03}:example.org")).unwrap(),
+                Warning::Changed,
+            );
+        }
+        warned.insert(
+            OwnedUserId::try_from("@zed:example.org").unwrap(),
+            Warning::VerifiedChanged,
+        );
+        let listed: Vec<(&str, Warning)> = order(&warned)
+            .into_iter()
+            .map(|(user_id, warning)| (user_id.as_str(), warning))
+            .collect();
+        assert_eq!(listed.len(), LIST_MAX);
+        assert_eq!(listed[0], ("@zed:example.org", Warning::VerifiedChanged));
+        assert_eq!(listed[1], ("@p000:example.org", Warning::Changed));
+        assert_eq!(listed[2], ("@p001:example.org", Warning::Changed));
+    }
+
+    #[test]
+    fn a_room_with_ever_more_changes_keeps_at_most_so_many() {
+        let mut warned = BTreeMap::new();
+        let changes = (0..WARNED_MAX + 10)
+            .map(|n| IdentityStatusChange {
+                user_id: OwnedUserId::try_from(format!("@p{n}:example.org")).unwrap(),
+                changed_to: IdentityState::PinViolation,
+            })
+            .collect();
+        apply(&mut warned, changes);
+        assert_eq!(warned.len(), WARNED_MAX);
+        // One already kept can still turn graver.
+        let first = OwnedUserId::try_from("@p0:example.org").unwrap();
+        apply(
+            &mut warned,
+            vec![IdentityStatusChange {
+                user_id: first.clone(),
+                changed_to: IdentityState::VerificationViolation,
+            }],
+        );
+        assert_eq!(warned.get(&first), Some(&Warning::VerifiedChanged));
+    }
+
+    #[test]
+    fn commands_and_events_name_no_room_no_person_and_no_error() {
+        let commands = [
+            IdentityCmd::Watch(Some(Watch {
+                id: 3,
+                room_id: "!secret:example.org".into(),
+            })),
+            IdentityCmd::Watch(None),
+            IdentityCmd::Resolve {
+                request: 4,
+                user_id: "@bob:example.org".into(),
+                warning: Warning::VerifiedChanged,
+            },
+        ];
+        let events = [
+            IdentityEvent::Changed {
+                watch: 3,
+                people: vec![ChangedPerson::new(
+                    "@bob:example.org".into(),
+                    Some("Bob Secret"),
+                    true,
+                    Warning::Changed,
+                )],
+                total: 7,
+            },
+            IdentityEvent::Resolved {
+                request: 4,
+                result: Err("raw error detail".into()),
+            },
+        ];
+        let text = format!("{commands:?} {events:?}");
+        for private in ["secret", "Secret", "bob", "example", "raw error"] {
+            assert!(!text.contains(private), "{private} in {text}");
+        }
+        assert!(text.contains("Watch(Some(3))"), "{text}");
+        assert!(text.contains("Changed(watch 3, 1 of 7)"), "{text}");
+        assert!(text.contains("Resolved(request 4, ok: false)"), "{text}");
+    }
+
+    // ----- against a homeserver -------------------------------------------------------
+    //
+    // Start one with `scripts/dev-homeserver.sh`; then
+    // `cargo test identity::tests -- --ignored --nocapture --test-threads=1`. The test
+    // makes its own accounts (see `verify::tests::new_account`).
+
+    use std::time::Duration;
+
+    use matrix_sdk::config::SyncSettings;
+    use matrix_sdk::encryption::CrossSigningResetAuthType;
+    use matrix_sdk::ruma::OwnedRoomId;
+    use matrix_sdk::ruma::api::client::uiaa::{MatrixUserIdentifier, UserIdentifier};
+    use tokio::sync::mpsc::UnboundedReceiver;
+
+    use crate::matrix::verify::tests::{homeserver, new_account, trace, wait_for, worker_paths};
+    use crate::matrix::{MatrixCmd, MatrixHandle, RoomCategory, UserVerifyStatus, spawn};
+
+    /// A plain SDK client (like Element would be) logged in, synced once.
+    async fn plain_login(name: &str, password: &str) -> Client {
+        let client = Client::builder()
+            .homeserver_url(homeserver())
+            .build()
+            .await
+            .expect("client");
+        client
+            .matrix_auth()
+            .login_username(name, password)
+            .send()
+            .await
+            .expect("login");
+        client
+            .sync_once(SyncSettings::default())
+            .await
+            .expect("first sync");
+        client
+    }
+
+    /// Gives the account a new identity (new cross-signing keys), over the one it has
+    /// if it has one, as "reset your identity" in another client does.
+    async fn new_identity(client: &Client, password: &str) {
+        let user_id = client.user_id().expect("logged in").to_string();
+        let Some(handle) = client
+            .encryption()
+            .reset_cross_signing()
+            .await
+            .expect("reset asked for")
+        else {
+            // Servers that follow MSC3967 take the first identity without a password.
+            return;
+        };
+        let CrossSigningResetAuthType::Uiaa(uiaa) = handle.auth_type() else {
+            panic!("the test server takes the password");
+        };
+        let auth = uiaa.as_password_auth_data(
+            UserIdentifier::Matrix(MatrixUserIdentifier::new(user_id)),
+            password.to_owned(),
+        );
+        handle.auth(auth).await.expect("new identity uploaded");
+    }
+
+    /// An encrypted room of `owner`'s, `guest` invited.
+    async fn encrypted_room(owner: &Client, guest: &UserId) -> OwnedRoomId {
+        use matrix_sdk::ruma::api::client::room::create_room::v3::Request as CreateRoom;
+        use matrix_sdk::ruma::events::InitialStateEvent;
+        use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
+        let mut create = CreateRoom::new();
+        create.invite = vec![guest.to_owned()];
+        create.initial_state = vec![
+            InitialStateEvent::with_empty_state_key(
+                RoomEncryptionEventContent::with_recommended_defaults(),
+            )
+            .to_raw_any(),
+        ];
+        owner
+            .create_room(create)
+            .await
+            .expect("room")
+            .room_id()
+            .to_owned()
+    }
+
+    /// The next list for watch `id`, once `check` accepts it.
+    async fn list_for(
+        events: &mut UnboundedReceiver<MatrixEvent>,
+        id: u64,
+        what: &str,
+        mut check: impl FnMut(&[ChangedPerson]) -> bool,
+    ) -> Vec<ChangedPerson> {
+        let mut got = None;
+        wait_for(events, what, |event| {
+            if let MatrixEvent::Identity(IdentityEvent::Changed { watch, people, .. }) = event
+                && *watch == id
+                && check(people)
+            {
+                got = Some(people.clone());
+            }
+            got.is_some()
+        })
+        .await;
+        got.unwrap_or_default()
+    }
+
+    /// What the person's details say about their identity.
+    async fn status(
+        alice: &MatrixHandle,
+        events: &mut UnboundedReceiver<MatrixEvent>,
+        request: u64,
+        user_id: &UserId,
+    ) -> UserVerifyStatus {
+        alice.send(MatrixCmd::FetchUserProfile {
+            request,
+            user_id: user_id.to_string(),
+            room_id: None,
+        });
+        let mut got = None;
+        wait_for(events, "the person's details", |event| {
+            if let MatrixEvent::UserProfile {
+                request: answered,
+                result,
+            } = event
+                && *answered == request
+            {
+                got = Some(result.as_ref().expect("details").verify);
+            }
+            got.is_some()
+        })
+        .await;
+        got.unwrap_or_default()
+    }
+
+    /// Bob resets his identity: Alice's rooms with him say so, and so do his details.
+    /// Accepting it once (from either room) clears it in both, the one watched at that
+    /// moment at once.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver"]
+    async fn a_reset_identity_warns_in_every_shared_room_and_one_acceptance_clears_them_all() {
+        trace();
+        let (alice_name, alice_password) = new_account("ratidal").await;
+        let (bob_name, bob_password) = new_account("ratidbob").await;
+        let bob = plain_login(&bob_name, &bob_password).await;
+        new_identity(&bob, &bob_password).await;
+        let bob_id = bob.user_id().expect("logged in").to_owned();
+        let alice_id =
+            UserId::parse(format!("@{alice_name}:{}", bob_id.server_name())).expect("user id");
+        let rooms = [
+            encrypted_room(&bob, &alice_id).await,
+            encrypted_room(&bob, &alice_id).await,
+        ];
+        let root = std::env::temp_dir().join(format!("matrix-rat-{alice_name}"));
+        let (alice, mut events) = spawn(worker_paths(&root, "a"));
+        alice.send(MatrixCmd::LoginPassword {
+            homeserver: homeserver(),
+            username: alice_name.clone(),
+            password: alice_password.clone().into(),
+        });
+        let listed_as = |list: &[crate::matrix::RoomSummary], category: RoomCategory| {
+            rooms.iter().all(|id| {
+                list.iter()
+                    .any(|room| room.id == id.as_str() && room.category == category)
+            })
+        };
+        wait_for(&mut events, "both invitations", |event| {
+            matches!(event, MatrixEvent::Rooms(list)
+                if listed_as(list.as_slice(), RoomCategory::Invite))
+        })
+        .await;
+        for id in &rooms {
+            alice.send(MatrixCmd::Join {
+                room_id: id.to_string(),
+            });
+        }
+        wait_for(&mut events, "both rooms joined", |event| {
+            matches!(event, MatrixEvent::Rooms(list)
+                if listed_as(list.as_slice(), RoomCategory::Room))
+        })
+        .await;
+        // The first identity Alice sees of Bob is taken as his.
+        assert_eq!(
+            status(&alice, &mut events, 1, &bob_id).await,
+            UserVerifyStatus::Unverified
+        );
+        let watch_room = |id: u64, room: &OwnedRoomId| {
+            alice.send(MatrixCmd::Identity(IdentityCmd::Watch(Some(Watch {
+                id,
+                room_id: room.to_string(),
+            }))));
+        };
+        watch_room(1, &rooms[0]);
+        list_for(&mut events, 1, "nobody in room 1 yet", <[_]>::is_empty).await;
+
+        new_identity(&bob, &bob_password).await;
+        let only_bob = |people: &[ChangedPerson]| {
+            matches!(people, [person] if person.user_id == bob_id.as_str()
+                && person.warning == Warning::Changed)
+        };
+        // Alice's sync brings the news: room 1, watched, shows him at once.
+        list_for(&mut events, 1, "Bob in room 1", only_bob).await;
+        assert_eq!(
+            status(&alice, &mut events, 2, &bob_id).await,
+            UserVerifyStatus::Changed
+        );
+        // Room 2 shows him too.
+        watch_room(2, &rooms[1]);
+        list_for(&mut events, 2, "Bob in room 2", only_bob).await;
+
+        // Accepted once: room 2, watched, lets him go at once.
+        alice.send(MatrixCmd::Identity(IdentityCmd::Resolve {
+            request: 3,
+            user_id: bob_id.to_string(),
+            warning: Warning::Changed,
+        }));
+        wait_for(&mut events, "the acceptance", |event| {
+            matches!(
+                event,
+                MatrixEvent::Identity(IdentityEvent::Resolved {
+                    request: 3,
+                    result: Ok(())
+                })
+            )
+        })
+        .await;
+        list_for(&mut events, 2, "nobody in room 2", <[_]>::is_empty).await;
+        // And room 1 has nobody either: the acceptance is about Bob, not a room.
+        watch_room(3, &rooms[0]);
+        let room_1 = list_for(&mut events, 3, "room 1 again", |_| true).await;
+        assert!(room_1.is_empty(), "{room_1:?}");
+        assert_eq!(
+            status(&alice, &mut events, 4, &bob_id).await,
+            UserVerifyStatus::Unverified
+        );
+
+        alice.send(MatrixCmd::Logout);
+        wait_for(&mut events, "the logout", |event| {
+            matches!(event, MatrixEvent::LoggedOut)
+        })
+        .await;
+        alice.send(MatrixCmd::Shutdown);
+        let _ = tokio::time::timeout(Duration::from_secs(10), async {
+            while events.recv().await.is_some() {}
+        })
+        .await;
+        let _ = bob.matrix_auth().logout().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

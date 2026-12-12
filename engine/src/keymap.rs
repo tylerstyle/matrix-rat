@@ -127,6 +127,7 @@ macro_rules! action_table {
                 | Action::Verify(_)
                 | Action::Manage(_)
                 | Action::Devices(_)
+                | Action::Identity(_)
                 | Action::OpenRoom(_)
                 | Action::SelectTheme(_)
                 | Action::Setting(_)
@@ -191,6 +192,9 @@ action_table! {
     Action::ArchiveRoom => ("archive_room", Context::Global, "Archive this room as Markdown…"),
     Action::CatchUp => ("catch_up", Context::Global, "Catch up: summarise what is unread"),
     Action::DeclineCall => ("decline_call", Context::Global, "Decline call"),
+    Action::IdentityChanges => ("identity_changes", Context::Global, "People whose identity changed"),
+    Action::AcceptIdentity => ("accept_identity", Context::Global, "Accept a changed identity"),
+    Action::WithdrawVerification => ("withdraw_verification", Context::Global, "Withdraw a verification"),
     Action::SidebarUp => ("sidebar_up", Context::Sidebar, "Previous room"),
     Action::SidebarDown => ("sidebar_down", Context::Sidebar, "Next room"),
     Action::SidebarTop => ("sidebar_top", Context::Sidebar, "First room"),

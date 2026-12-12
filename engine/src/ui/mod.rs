@@ -17,6 +17,7 @@ mod help;
 pub mod hit;
 #[cfg(test)]
 mod html_cells;
+mod identity;
 mod image;
 mod keybar;
 mod keybinds;

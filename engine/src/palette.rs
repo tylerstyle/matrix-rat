@@ -7,6 +7,7 @@ use nucleo_matcher::{Config, Matcher, Utf32Str};
 
 use crate::action::{Action, Pane};
 use crate::app::ComposeMode;
+use crate::identity::{Offer, Warning};
 use crate::keymap;
 use crate::lineedit::LineEdit;
 use crate::modal::Setting;
@@ -510,6 +511,8 @@ pub struct PaletteContext {
     pub can_open_call: bool,
     /// Whether an incoming call is currently ringing.
     pub ringing_call: bool,
+    /// The open room's banner about people whose identity changed, if it has one.
+    pub identity: Option<crate::identity::Offer>,
     /// Whether there is a previously visited room to switch back to.
     pub has_last_room: bool,
     /// Whether the open room was replaced by a room it names (it has a tombstone).
@@ -576,6 +579,7 @@ impl std::fmt::Debug for PaletteContext {
             .field("update_offer", &self.update_offer)
             .field("can_open_call", &self.can_open_call)
             .field("ringing_call", &self.ringing_call)
+            .field("identity", &self.identity)
             .field("has_last_room", &self.has_last_room)
             .field("has_successor", &self.has_successor)
             .field("has_predecessor", &self.has_predecessor)
@@ -965,6 +969,10 @@ fn collect_actions(ctx: &PaletteContext, out: &mut Vec<Entry>) {
         Action::DeclineCall,
         Action::GoToNewRoom,
         Action::GoToOldRoom,
+        // Named after the person, and only while someone's identity changed.
+        Action::IdentityChanges,
+        Action::AcceptIdentity,
+        Action::WithdrawVerification,
     ];
     for binding in active_bindings {
         if include_keymap_action(binding.action) == ActionInclusion::Skip {
@@ -1351,12 +1359,46 @@ fn collect_actions(ctx: &PaletteContext, out: &mut Vec<Entry>) {
             );
         }
     }
+    collect_identity_actions(ctx, out);
     collect_gallery_action(ctx, out);
     collect_room_text_actions(ctx, out);
 }
 
 /// The room's gallery of pictures, videos and files: listed whether a key is bound
 /// to it or not (none is by default).
+/// What to do about people whose identity changed: offered while the open room says
+/// so (or a key is bound to it), the one person named.
+fn collect_identity_actions(ctx: &PaletteContext, out: &mut Vec<Entry>) {
+    for action in [
+        Action::AcceptIdentity,
+        Action::WithdrawVerification,
+        Action::IdentityChanges,
+    ] {
+        let key = ctx.keymap.label_for(action).map(str::to_owned);
+        if ctx.identity.is_none() && key.is_none() {
+            continue;
+        }
+        let description = keymap::action_spec(action).map_or("", |spec| spec.description);
+        let (title, aliases) = action_meta(action, description, ctx);
+        let enabled = action_enabled(action, ctx);
+        // With one person, only the way that fits them is offered.
+        if !enabled && key.is_none() {
+            continue;
+        }
+        push_entry(
+            out,
+            Target::Action(action),
+            Category::Action,
+            title.clone(),
+            key,
+            title,
+            aliases,
+            enabled,
+            u8::from(!action_contextual(action, ctx)),
+        );
+    }
+}
+
 fn collect_gallery_action(ctx: &PaletteContext, out: &mut Vec<Entry>) {
     let action = Action::OpenGallery;
     let description = keymap::action_spec(action).map_or("", |spec| spec.description);
@@ -1544,7 +1586,12 @@ fn include_keymap_action(action: Action) -> ActionInclusion {
         | Action::LastRoom
         | Action::JumpToDate
         | Action::GoToNewRoom
-        | Action::GoToOldRoom => ActionInclusion::Include,
+        | Action::GoToOldRoom
+        | Action::IdentityChanges
+        | Action::AcceptIdentity
+        | Action::WithdrawVerification => ActionInclusion::Include,
+        // The list's own controls, for its rows.
+        Action::Identity(_) => ActionInclusion::Skip,
     }
 }
 
@@ -1628,6 +1675,22 @@ fn action_enabled(action: Action, ctx: &PaletteContext) -> bool {
         Action::ApplyUpdate => ctx.platform.is_browser() && ctx.update_offer,
         Action::OpenCall => ctx.can_open_call,
         Action::DeclineCall => ctx.ringing_call,
+        Action::IdentityChanges => ctx.identity.is_some(),
+        Action::AcceptIdentity => !matches!(
+            ctx.identity,
+            None | Some(Offer::One {
+                warning: Warning::VerifiedChanged,
+                ..
+            })
+        ),
+        Action::WithdrawVerification => !matches!(
+            ctx.identity,
+            None | Some(Offer::One {
+                warning: Warning::Changed,
+                ..
+            })
+        ),
+        Action::Identity(_) => false,
         Action::LastRoom => ctx.has_last_room,
         Action::GoToNewRoom => ctx.has_successor,
         Action::GoToOldRoom => ctx.has_predecessor,
@@ -1982,7 +2045,62 @@ fn action_meta<'a>(
                 "history",
             ],
         ),
+        Action::IdentityChanges => (Cow::Borrowed(description), IDENTITY_ALIASES),
+        Action::AcceptIdentity => (
+            match &ctx.identity {
+                Some(Offer::One {
+                    name,
+                    warning: Warning::Changed,
+                }) => Cow::Owned(format!("Accept {}'s new identity", palette_name(name))),
+                Some(
+                    Offer::One {
+                        warning: Warning::VerifiedChanged,
+                        ..
+                    }
+                    | Offer::Many(_),
+                )
+                | None => Cow::Borrowed(description),
+            },
+            IDENTITY_ALIASES,
+        ),
+        Action::WithdrawVerification => (
+            match &ctx.identity {
+                Some(Offer::One {
+                    name,
+                    warning: Warning::VerifiedChanged,
+                }) => Cow::Owned(format!(
+                    "Withdraw the verification of {}",
+                    palette_name(name)
+                )),
+                Some(
+                    Offer::One {
+                        warning: Warning::Changed,
+                        ..
+                    }
+                    | Offer::Many(_),
+                )
+                | None => Cow::Borrowed(description),
+            },
+            IDENTITY_ALIASES,
+        ),
+        Action::Identity(_) => (Cow::Borrowed(description), &[]),
     }
+}
+
+/// What the entries about changed identities are found by, besides their titles.
+const IDENTITY_ALIASES: &[&str] = &[
+    "identity",
+    "identity changed",
+    "keys changed",
+    "new keys",
+    "trust",
+    "security",
+    "verification",
+];
+
+/// A person's name in an entry's title: short enough to leave the words around it.
+fn palette_name(name: &str) -> String {
+    crate::text::truncate(name, 32)
 }
 
 /// The palette's name for transcribing or translating: what it would do now, or why it
@@ -2013,6 +2131,12 @@ fn action_contextual(action: Action, ctx: &PaletteContext) -> bool {
     }
     if action == Action::GoToOldRoom {
         return ctx.has_predecessor;
+    }
+    if matches!(
+        action,
+        Action::IdentityChanges | Action::AcceptIdentity | Action::WithdrawVerification
+    ) {
+        return ctx.identity.is_some();
     }
     match ctx.focus {
         Pane::Timeline => matches!(
@@ -2826,6 +2950,7 @@ mod tests {
             update_offer: false,
             can_open_call: false,
             ringing_call: false,
+            identity: None,
             has_last_room: false,
             has_successor: false,
             has_predecessor: false,
