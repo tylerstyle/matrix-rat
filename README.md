@@ -20,7 +20,7 @@ anything to focus it, or never leave the keyboard: you start in the composer, `E
 sends, `↑` walks into the messages. Encrypted chats, pictures in the terminal, threads,
 notifications and themes that follow your desktop are all there.
 
-> **Status: 1.5.** Used every day by its author, and checked against a real homeserver
+> **Status: 1.6.** Used every day by its author, and checked against a real homeserver
 > before each release. Some things are still done in another client (resetting your
 > encryption identity, see below); please report what breaks in the
 > [issues on GitHub](https://github.com/tylerstyle/matrix-rat/issues).
@@ -102,7 +102,7 @@ Ubuntu 22.04, Debian 12, Fedora 36 and later): releases from 0.7.0 on carry a
 are on [GitHub](https://github.com/tylerstyle/matrix-rat/releases)).
 
 ```sh
-f=matrix-rat-1.5.0-x86_64-unknown-linux-gnu   # the archive you downloaded, without .tar.gz
+f=matrix-rat-1.6.0-x86_64-unknown-linux-gnu   # the archive you downloaded, without .tar.gz
 sha256sum -c $f.tar.gz.sha256                 # the file is the one that was built
 tar -xzf $f.tar.gz
 install -Dm755 $f/matrix-rat ~/.local/bin/matrix-rat

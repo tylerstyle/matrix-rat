@@ -2,7 +2,7 @@
 source: engine/src/ui/mod.rs
 expression: "render(&mut app, 100, 30)"
 ---
-"╭ ╭ Keys ────────────────────────────────────────────────────────────────────── matrix-rat 1.5.0 ╮─╮"
+"╭ ╭ Keys ────────────────────────────────────────────────────────────────────── matrix-rat 1.6.0 ╮─╮"
 "│ │ Everywhere                                    Room list (continued)                          │ │"
 "│ │  Tab         Next pane                         ?           This help                         │ │"
 "│ │  Shift-Tab   Previous pane                    Messages                                       │ │"
