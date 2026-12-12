@@ -618,7 +618,8 @@ Setting `preset = "vim"` keeps the default keys and adds:
 [Several accounts](#several-accounts)). Besides the app itself there are
 `matrix-rat doctor` (what matrix-rat finds here, see below) and the commands
 [for agents and scripts](#for-agents-and-scripts): `serve`, `rooms`, `send`, `read`,
-`listen` and `mcp`. `matrix-rat --help` lists them all.
+`listen` and `mcp`, and, for those who run a homeserver,
+[`push-gateway`](#a-push-gateway-for-your-server). `matrix-rat --help` lists them all.
 
 ## Several accounts
 
@@ -1255,6 +1256,86 @@ where that is good enough.
   Matrix client).
 - Its log (`~/.local/state/matrix-rat/<profile>/`) holds no message text, room or user,
   like the app's.
+
+## A push gateway for your server
+
+For those who run a Matrix homeserver. A browser can be woken for a notification while
+the app's tab is closed (Web Push), but not by the homeserver itself: the server hands
+the notification to a push gateway, which passes it to the browser's push service
+(Apple's, Google's, Mozilla's or Microsoft's). `matrix-rat push-gateway` is such a
+gateway, for the browser app's pushers (app id `de.tergelius.matrix_rat.web`).
+
+**What reaches the browser** is who wrote in which room, never what: the room's id and
+name, the event's id, the sender's display name and the unread count, as a small piece of
+JSON (names cleaned and cut to 64 columns, 3 KB at most). The message itself (the
+notification's `content`, in an encrypted room its ciphertext) is left behind unread,
+and a notification that only brings new counts is answered and not sent on (iOS takes a
+subscription away after a few pushes that show nothing). What is sent is encrypted for
+that one browser (RFC 8291, a new key and salt for each message), so the push service
+sees its size and time only, and signed with the gateway's key (VAPID, RFC 8292), so the
+push service knows it is yours.
+
+**Set it up:**
+
+1. Make the key: `matrix-rat push-gateway keygen /var/lib/matrix-rat-push/vapid.key`.
+   It writes the private key to a new file that only you can read (mode `0600`; an
+   existing file is never overwritten) and prints its public key.
+   `matrix-rat push-gateway public-key FILE` prints it again. Keep the file: with a new
+   key, the subscriptions made for the old one stop working.
+2. Run it: `matrix-rat push-gateway run --listen 127.0.0.1:8787 --key FILE --subject
+   mailto:you@example.org`. It needs no login and no profile, makes no folders and can
+   run as a user of its own without a home (a systemd `DynamicUser`, with the key handed
+   over by `LoadCredential`). It serves until SIGTERM or `Ctrl-C`, then takes no new
+   request and lets the open ones finish (15 seconds at most).
+3. Let your reverse proxy pass `https://<your server>/_matrix/push/v1/notify` to that
+   address, **for the homeserver's own addresses only** (below).
+4. Announce it in your server's `/.well-known/matrix/client`, beside `m.homeserver`:
+
+   ```json
+   "de.tergelius.matrix_rat.push": {
+     "url": "https://matrix.example.org/_matrix/push/v1/notify",
+     "vapid_public_key": "<the public key keygen printed>"
+   }
+   ```
+
+   The browser app offers push only to accounts whose server says this.
+
+| `push-gateway …` | Does |
+|---|---|
+| `keygen FILE` | Makes the key and writes it to `FILE` (new, `0600`); prints the public key. |
+| `public-key FILE` | Prints the public key of the key in `FILE`. |
+| `run --listen ADDRESS --key FILE --subject CONTACT` | Serves the homeserver's notifications on `ADDRESS` (such as `127.0.0.1:8787`). `CONTACT` is how a push service can reach you about your traffic: a `mailto:` address or an `https:` URL; it goes into every signed token. |
+
+**Why a public address that only the server may use.** Homeservers refuse to send
+notifications to a gateway on a private or loopback address (Tuwunel's
+`ip_range_denylist`, Synapse's list of IP ranges it blocks), so that nobody can make the
+server send requests into its own network with a pusher. So the gateway has to be reached at a
+public HTTPS address, through your reverse proxy. But whoever can post to it can have it
+send messages signed with your key to any subscription they know of, and use up your
+key's standing with the push services. So the proxy must let only the homeserver itself
+through, by the address its requests come from (with Caddy a `remote_ip` matcher), and
+answer everyone else with an error. Check in the proxy's log which address that is: a
+server that calls its own public name may come from its public address or, behind a
+router, from a private one; allow that one address, not a whole network.
+
+**What it takes and gives:**
+
+- A request must be `application/json` and at most 64 KiB, its body has 10 seconds to
+  arrive, and a notification names at most 8 devices; anything else is refused with a
+  Matrix error.
+- It sends only to the four push services above, over `https` on the standard port, and
+  follows no redirect; it gives a push service 5 seconds to connect and 10 for the whole
+  message, and reads at most 4 KiB of its answer. It uses no proxy from the environment.
+- It answers the homeserver with the pushkeys of the pushers that can go (`rejected`):
+  those of another app, with a key, secret or address that is not one or not allowed,
+  and those the push service no longer knows (404, 410). The homeserver then removes
+  them. A push service that is busy or failing (429, 5xx, no answer) is counted in the
+  log, and the pusher stays.
+- It logs to standard error (the journal) with counts and kinds only: how many devices,
+  how many delivered, gone, unusable and failed, and which push service refused with
+  which status. Never an id, a name, an address, a key or an error's own text.
+  `MATRIX_RAT_LOG` sets the level, as for the app (`matrix_rat=debug` says more, still
+  nothing private).
 
 ## For developers
 
