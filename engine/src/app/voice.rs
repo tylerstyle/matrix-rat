@@ -789,7 +789,7 @@ impl App {
         let size = recording.size;
         let silent = recording.silent;
         let full = recording.full;
-        if let Some(reason) = crate::upload::too_large(VOICE_NAME, size, self.attach.limit) {
+        if let Some(reason) = self.size_refusal(VOICE_NAME, size) {
             self.show_toast(reason);
             return;
         }

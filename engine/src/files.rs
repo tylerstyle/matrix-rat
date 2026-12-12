@@ -277,6 +277,20 @@ impl PickedFile {
         }))
     }
 
+    /// A file said to be `size` bytes long that holds none: for what looks only at the
+    /// size, such as the app's limits (a test needs no 100 MB for them).
+    #[cfg(test)]
+    pub(crate) fn sized(name: &str, mime: &str, size: u64) -> Self {
+        Self(Arc::new(HeldFile {
+            id: held::next(),
+            name: name.to_owned(),
+            mime: mime.to_owned(),
+            size,
+            video: None,
+            bytes: Vec::new().into(),
+        }))
+    }
+
     /// The same, with what the browser found of a video.
     #[cfg(test)]
     pub(crate) fn with_video(self, video: VideoMeta) -> Self {

@@ -84,9 +84,16 @@ impl App {
         self.attach.limit.map_or(own, |server| server.min(own))
     }
 
-    /// Why the browser does not send a file of `size` bytes, if it does not: over the
-    /// server's limit where that is the smaller, else over its own.
-    fn too_large_to_send(&self, name: &str, size: u64) -> Option<String> {
+    /// Why a file of `size` bytes is not sent from here, if it is not: the one rule for
+    /// every check of a file's size, when it is picked, attached, pasted, recorded or
+    /// sent. The browser sends up to [`Self::send_limit`]: the server's limit where that
+    /// is the smaller (said as the server's), else its own 100 MiB, also where the
+    /// server's is not known. The terminal holds to the server's limit, or where that
+    /// is not known to [`upload::FALLBACK_LIMIT`].
+    pub(super) fn size_refusal(&self, name: &str, size: u64) -> Option<String> {
+        if !self.platform.is_browser() {
+            return upload::too_large(name, size, self.attach.limit);
+        }
         match self.attach.limit {
             Some(server) if server < crate::files::BROWSER_SEND_LIMIT => {
                 upload::too_large(name, size, Some(server))
@@ -103,23 +110,16 @@ impl App {
         for file in files {
             match file {
                 Picked::Read(source) => match upload::chosen(source) {
-                    Ok(file) => {
-                        let in_memory = self
-                            .platform
-                            .is_browser()
-                            .then(|| self.too_large_to_send(&file.name, file.size))
-                            .flatten();
-                        match in_memory {
-                            Some(reason) => refusal = Some(reason),
-                            None => taken.push(file),
-                        }
-                    }
+                    Ok(file) => match self.size_refusal(&file.name, file.size) {
+                        Some(reason) => refusal = Some(reason),
+                        None => taken.push(file),
+                    },
                     Err(reason) => refusal = Some(reason),
                 },
                 Picked::TooLarge { name, size } => {
                     let name = upload::bytes_name(&name);
                     refusal = Some(
-                        self.too_large_to_send(&name, size)
+                        self.size_refusal(&name, size)
                             .unwrap_or_else(|| format!("{name} could not be read")),
                     );
                 }
@@ -474,6 +474,65 @@ mod tests {
                 "holiday.mp4 is too large: 80 MB, the server takes up to 20 MB"
             );
         }
+    }
+
+    /// Where the server's limit is not known the browser holds to its own (100 MiB) at
+    /// every step, as the shell does before it reads: a file of 102 MB is taken when it
+    /// is picked and goes when it is sent, not refused at either with the terminal's
+    /// fallback (100 MB: "the server's limit is not known"). One over 100 MiB is refused
+    /// as the browser's; a smaller limit the server announces in between is the one said.
+    #[test]
+    fn the_browsers_limit_is_the_one_held_to_at_every_step() {
+        let film = |name: &str, size: u64| {
+            Picked::Read(Source::Picked(crate::files::PickedFile::sized(
+                name,
+                "video/mp4",
+                size,
+            )))
+        };
+        let started = |sent: &[MatrixCmd]| {
+            sent.iter()
+                .filter(|command| {
+                    matches!(
+                        command,
+                        MatrixCmd::BigUpload(crate::matrix::BigUploadCmd::Start { .. })
+                    )
+                })
+                .count()
+        };
+        let (mut app, mut receiver) = connected(Platform::Browser);
+        assert_eq!(app.attach.limit, None);
+        // Between the terminal's fallback and the browser's own limit.
+        const { assert!(102_000_000 > LARGE_FILE && 102_000_000 < BROWSER_SEND_LIMIT) };
+        app.on_files(vec![film("film.mp4", 102_000_000)]);
+        assert_eq!(app.attachments().len(), 1, "{}", toast(&app));
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(started(&commands(&mut receiver)), 1, "{}", toast(&app));
+        assert!(app.attachments().is_empty());
+
+        app.on_files(vec![film("huge.mp4", BROWSER_SEND_LIMIT + 1)]);
+        assert!(app.attachments().is_empty());
+        assert_eq!(
+            toast(&app),
+            "huge.mp4 is 105 MB, too large to send from the browser (limit 105 MB). \
+             Send it with the terminal app instead."
+        );
+
+        // Taken while the server's limit was not known; by Enter it says it takes less.
+        app.on_files(vec![film("later.mp4", 102_000_000)]);
+        assert_eq!(app.attachments().len(), 1, "{}", toast(&app));
+        app.attach.limit = Some(50_000_000);
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(started(&commands(&mut receiver)), 0);
+        assert_eq!(app.attachments().len(), 1);
+        assert_eq!(
+            toast(&app),
+            "later.mp4 is too large: 102 MB, the server takes up to 50 MB"
+        );
+        // A server that takes more than the browser sends: the browser's limit holds.
+        app.attach.limit = Some(4 * LARGE_FILE);
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(started(&commands(&mut receiver)), 1, "{}", toast(&app));
     }
 
     /// Attach asks for the browser's file picker (several files, any kind); the

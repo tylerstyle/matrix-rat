@@ -286,6 +286,7 @@ impl App {
         let mut refusal = None;
         let mut videos = Vec::new();
         for file in files {
+            let too_large = self.size_refusal(&file.name, file.size);
             let waiting = self.attach.pending.entry(scope.clone()).or_default();
             // The same file, or a video converted from it.
             let converted = &self.attach.converted;
@@ -295,8 +296,7 @@ impl App {
             };
             if waiting.iter().any(same) {
                 refusal = Some(format!("{} is already attached", file.name));
-            } else if let Some(reason) = upload::too_large(&file.name, file.size, self.attach.limit)
-            {
+            } else if let Some(reason) = too_large {
                 refusal = Some(reason);
             } else {
                 if let Some(path) = file.path() {
@@ -597,12 +597,12 @@ impl App {
                 // In memory or held by the page, as it was: only the server's limit may
                 // have come since.
                 Source::Bytes { .. } | Source::Picked(_) => {
-                    upload::too_large(&file.name, file.size, self.attach.limit)
+                    self.size_refusal(&file.name, file.size)
                 }
                 Source::Path(path) => match upload::check(path) {
                     Ok(now) => {
                         let name = if is_voice { &file.name } else { &now.name };
-                        upload::too_large(name, now.size, self.attach.limit)
+                        self.size_refusal(name, now.size)
                     }
                     Err(_) if is_voice => {
                         Some("The voice message is no longer available".to_owned())
