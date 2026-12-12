@@ -317,7 +317,7 @@ home-screen app and stops background tabs quickly, so in practice they come on d
 Android.
 
 **`Storage` in `localStorage`.** The trait is synchronous, as `localStorage` is. Keys:
-`mr.config`, `mr.theme.<name>`, `mr.notes`, `mr.saved`; `set_aside` writes
+`mr.config`, `mr.theme.<name>`, `mr.notes`, `mr.saved`, `mr.recent_emoji`; `set_aside` writes
 `mr.aside.<key>.<label>`; `list(Themes)` lists `mr.theme.*`; `describe` says "the browser's
 storage". A full storage comes back as a write error, which the engine shows already. One
 profile per browser profile: `--profile` has no counterpart in 1.2. The `mr.` prefix is not

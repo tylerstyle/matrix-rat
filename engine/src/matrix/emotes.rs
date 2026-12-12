@@ -240,7 +240,7 @@ pub fn reaction_shortcode(shortcode: &str) -> Option<serde_json::Map<String, Val
     ]))
 }
 
-fn clean_shortcode(raw: &str) -> Option<String> {
+pub(crate) fn clean_shortcode(raw: &str) -> Option<String> {
     let code = sanitize_line(raw.trim().trim_matches(':'));
     let ok = !code.is_empty()
         && code.len() <= MAX_SHORTCODE_LEN

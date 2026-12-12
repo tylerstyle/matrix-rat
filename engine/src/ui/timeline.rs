@@ -1718,6 +1718,7 @@ fn renumber_hit(id: HitId, to: usize) -> HitId {
         | HitId::StickerRow(_)
         | HitId::StickerPackGlobal
         | HitId::EmojiPackGlobal
+        | HitId::EmojiCategory(_)
         | HitId::DetailsFlip
         | HitId::DetailsCopy
         | HitId::DoctorCopy
