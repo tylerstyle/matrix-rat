@@ -1,20 +1,22 @@
 //! A message's source for the message details popup: its JSON as this device holds
 //! it, made safe to put on the screen and bounded in size.
 
-use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::time::Duration;
 
 use matrix_sdk::Room;
+use matrix_sdk::deserialized_responses::{EncryptionInfo, ShieldState, ShieldStateCode};
 use matrix_sdk::room::{IncludeRelations, RelationsOptions};
 use matrix_sdk::ruma::api::Direction;
+use matrix_sdk::ruma::events::AnySyncTimelineEvent;
 use matrix_sdk::ruma::events::relation::RelationType;
+use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{EventId, MilliSecondsSinceUnixEpoch, OwnedUserId};
 use matrix_sdk_ui::timeline::{Timeline, TimelineItemContent};
 use tokio::sync::watch;
 
 use super::safety::IgnoredSet;
-use crate::model::ItemRef;
+use crate::model::{ItemRef, Shield};
 
 /// One JSON document of the source may be this long; the rest is cut. Events are at
 /// most 64 KB, so only a misbehaving server comes near it. An event and its latest
@@ -94,6 +96,19 @@ impl std::fmt::Debug for EventSource {
     }
 }
 
+/// Why edit history pagination stopped before reaching the end of relations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditHistoryStop {
+    /// Hit [`MAX_EDIT_VERSIONS`].
+    VersionsLimit,
+    /// Hit [`MAX_EDIT_PAGES`].
+    PagesLimit,
+    /// Hit [`EDIT_HISTORY_BUDGET`].
+    TimedOut,
+    /// A relations request failed with a server/network error.
+    Error,
+}
+
 /// One version of an edited message (either an `m.replace` edit or the original).
 #[derive(Clone, PartialEq, Eq)]
 pub struct EditVersion {
@@ -105,6 +120,9 @@ pub struct EditVersion {
     pub original: bool,
     /// `true` when this version was encrypted and could not be decrypted.
     pub undecryptable: bool,
+    /// Per-version authenticity warning/remark from `EncryptionInfo` (lenient shield),
+    /// or `Some(Shield::NotEncrypted)` for plaintext in an encrypted room.
+    pub shield: Option<Shield>,
 }
 
 /// Lengths and flags only: message content stays out of logs.
@@ -115,19 +133,18 @@ impl std::fmt::Debug for EditVersion {
             .field("timestamp", &self.timestamp.is_some())
             .field("original", &self.original)
             .field("undecryptable", &self.undecryptable)
+            .field("shield", &self.shield)
             .finish()
     }
 }
 
-/// What [`super::MatrixCmd::FetchEditHistory`] found: versions newest first, with the
-/// original last.
+/// What [`super::MatrixCmd::FetchEditHistory`] found: versions newest first (in server
+/// `dir=b` relation order), with the original last.
 #[derive(Clone, PartialEq, Eq)]
 pub struct EditHistory {
     pub versions: Vec<EditVersion>,
-    /// `true` when older edits were omitted (hit [`MAX_EDIT_VERSIONS`], page cap, or timeout).
-    pub truncated: bool,
-    /// `true` when [`EDIT_HISTORY_BUDGET`] expired before finishing pagination.
-    pub timed_out: bool,
+    /// Why older edits may be missing, or `None` when relations ran to completion.
+    pub stopped: Option<EditHistoryStop>,
 }
 
 /// Counts and flags only: message content stays out of logs.
@@ -135,8 +152,7 @@ impl std::fmt::Debug for EditHistory {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EditHistory")
             .field("versions", &self.versions.len())
-            .field("truncated", &self.truncated)
-            .field("timed_out", &self.timed_out)
+            .field("stopped", &self.stopped)
             .finish()
     }
 }
@@ -245,9 +261,178 @@ pub(super) async fn fetch(
     })
 }
 
+/// Maps one event's `EncryptionInfo` (in lenient mode, matching `convert.rs::shield`) to
+/// a per-version [`Shield`], flagging unencrypted versions inside an encrypted room.
+fn shield_from_encryption(info: Option<&EncryptionInfo>, room_encrypted: bool) -> Option<Shield> {
+    let Some(info) = info else {
+        return room_encrypted.then_some(Shield::NotEncrypted);
+    };
+    let (ShieldState::Red { code, .. } | ShieldState::Grey { code, .. }) =
+        info.verification_state.to_shield_state_lax()
+    else {
+        return None;
+    };
+    match code {
+        ShieldStateCode::UnknownDevice | ShieldStateCode::UnsignedDevice => {
+            Some(Shield::UnverifiedDevice)
+        }
+        ShieldStateCode::VerificationViolation => Some(Shield::IdentityChanged),
+        ShieldStateCode::MismatchedSender => Some(Shield::SenderMismatch),
+        ShieldStateCode::AuthenticityNotGuaranteed => Some(Shield::Unconfirmed),
+        ShieldStateCode::UnverifiedIdentity => None,
+    }
+}
+
+/// One raw relation event fed into [`EditHistoryCollector`].
+struct RawEditEvent<'a> {
+    raw: &'a Raw<AnySyncTimelineEvent>,
+    encryption_info: Option<&'a EncryptionInfo>,
+    is_utd: bool,
+}
+
+/// Pure page-folding state machine for edit history pagination (`dir=b`, newest first).
+///
+/// Kept separate from `Room::relations` so ordering, deduplication, token cycles, version
+/// and page caps, partial errors, timeouts, and local-latest preservation are unit-tested
+/// directly.
+struct EditHistoryCollector<'a> {
+    original_raw: &'a Raw<AnySyncTimelineEvent>,
+    original_enc: Option<&'a EncryptionInfo>,
+    original_sender: String,
+    original_event_id: String,
+    room_encrypted: bool,
+    max_edits: usize,
+    max_pages: usize,
+    seen_tokens: HashSet<String>,
+    seen_ids: HashSet<String>,
+    edits: Vec<EditVersion>,
+    pages: usize,
+    stopped: Option<EditHistoryStop>,
+}
+
+impl<'a> EditHistoryCollector<'a> {
+    fn new(
+        original_raw: &'a Raw<AnySyncTimelineEvent>,
+        original_enc: Option<&'a EncryptionInfo>,
+        original_sender: String,
+        original_event_id: String,
+        room_encrypted: bool,
+    ) -> Self {
+        Self {
+            original_raw,
+            original_enc,
+            original_sender,
+            original_event_id,
+            room_encrypted,
+            max_edits: MAX_EDIT_VERSIONS.saturating_sub(1),
+            max_pages: MAX_EDIT_PAGES,
+            seen_tokens: HashSet::new(),
+            seen_ids: HashSet::new(),
+            edits: Vec::new(),
+            pages: 0,
+            stopped: None,
+        }
+    }
+
+    fn can_request_page(&mut self) -> bool {
+        if self.stopped.is_some() {
+            return false;
+        }
+        if self.pages >= self.max_pages {
+            self.stopped = Some(EditHistoryStop::PagesLimit);
+            return false;
+        }
+        true
+    }
+
+    /// Folds one `dir=b` relations page. Returns the next pagination token to request, or
+    /// `None` when pagination should stop.
+    fn push_page<'b>(
+        &mut self,
+        chunk: impl IntoIterator<Item = RawEditEvent<'b>>,
+        next_batch_token: Option<String>,
+    ) -> Option<String> {
+        self.pages += 1;
+        for ev in chunk {
+            let Some((edit_id, version)) = parse_edit_relation(
+                self.original_raw,
+                self.original_enc,
+                ev.raw,
+                ev.encryption_info,
+                ev.is_utd,
+                &self.original_sender,
+                &self.original_event_id,
+                self.room_encrypted,
+            ) else {
+                continue;
+            };
+            if let Some(id) = edit_id
+                && !self.seen_ids.insert(id)
+            {
+                continue;
+            }
+            if self.edits.len() >= self.max_edits {
+                self.stopped = Some(EditHistoryStop::VersionsLimit);
+                return None;
+            }
+            self.edits.push(version);
+        }
+        let next = next_batch_token.filter(|tok| !tok.is_empty())?;
+        if !self.seen_tokens.insert(next.clone()) {
+            return None;
+        }
+        if self.edits.len() >= self.max_edits {
+            self.stopped = Some(EditHistoryStop::VersionsLimit);
+            return None;
+        }
+        Some(next)
+    }
+
+    fn mark_stopped(&mut self, reason: EditHistoryStop) {
+        if self.stopped.is_none() {
+            self.stopped = Some(reason);
+        }
+    }
+
+    /// Finalises the history in server `dir=b` order (newest first, original last),
+    /// ensuring the timeline's locally known current edit (`local_latest`) is never lost
+    /// even when hostile relations fill all pages or pagination stops early.
+    fn finish(
+        mut self,
+        original_version: EditVersion,
+        local_latest: Option<(Option<String>, EditVersion)>,
+    ) -> Result<EditHistory, String> {
+        let had_page_edits = !self.edits.is_empty();
+        if let Some((local_id, local_ver)) = local_latest {
+            let already_present = match &local_id {
+                Some(id) => self.seen_ids.contains(id),
+                None => had_page_edits,
+            };
+            if !already_present && self.max_edits > 0 {
+                if self.edits.len() >= self.max_edits {
+                    self.edits.pop();
+                    self.stopped.get_or_insert(EditHistoryStop::VersionsLimit);
+                }
+                self.edits.insert(0, local_ver);
+            }
+        }
+        if self.pages == 0 && self.edits.is_empty() && self.stopped == Some(EditHistoryStop::Error)
+        {
+            return Err("Could not load edit history".to_owned());
+        }
+        let mut versions = self.edits;
+        versions.push(original_version);
+        Ok(EditHistory {
+            versions,
+            stopped: self.stopped,
+        })
+    }
+}
+
 /// Fetches the edit history of `item` via paged `Room::relations` (`m.replace`), newest
-/// first, with the original last, enforcing the same-sender rule, [`MAX_EDIT_VERSIONS`],
-/// [`MAX_EDIT_PAGES`], and [`EDIT_HISTORY_BUDGET`].
+/// first in server `dir=b` order with the original last, enforcing the Matrix replacement
+/// validity rules (`matrix_sdk::check_validity_of_replacement_events`),
+/// [`MAX_EDIT_VERSIONS`], [`MAX_EDIT_PAGES`], and one end-to-end [`EDIT_HISTORY_BUDGET`].
 pub(super) async fn fetch_edit_history(
     timeline: &Timeline,
     room: Option<&Room>,
@@ -260,60 +445,83 @@ pub(super) async fn fetch_edit_history(
     let Some(room) = room else {
         return Err("Room is not available".to_owned());
     };
-
-    // Original event from the timeline first (already decrypted), else loaded from server.
-    let (original_sender, original_version) = if let Some(found) =
-        timeline.item_by_event_id(&event_id).await
-        && let Some(raw) = found.original_json()
-    {
-        let utd = found.content().is_unable_to_decrypt();
-        parse_original_event(raw.json().get(), utd)
-            .ok_or_else(|| "Could not read original message".to_owned())?
-    } else {
-        let ev = super::rt::timeout(
-            EDIT_HISTORY_BUDGET,
-            room.load_or_fetch_event(&event_id, None),
-        )
-        .await
-        .map_err(|_| "Loading edit history timed out".to_owned())?
-        .map_err(|err| {
-            tracing::debug!(
-                why = %crate::logsafe::kind(&err),
-                "load_or_fetch_event for edit history failed"
-            );
-            "Could not load original message".to_owned()
-        })?;
-        let utd = ev.kind.is_utd();
-        parse_original_event(ev.raw().json().get(), utd)
-            .ok_or_else(|| "Could not read original message".to_owned())?
-    };
-
-    let max_edits = MAX_EDIT_VERSIONS.saturating_sub(1);
+    let room_encrypted = room.encryption_state().is_encrypted();
     let deadline = crate::time::Instant::now() + EDIT_HISTORY_BUDGET;
-    let mut from: Option<String> = None;
-    let mut seen_tokens: HashSet<String> = HashSet::new();
-    let mut seen_ids: HashSet<String> = HashSet::new();
-    let mut edits: Vec<(usize, EditVersion)> = Vec::new();
-    let mut pages: usize = 0;
-    let mut truncated = false;
-    let mut timed_out = false;
 
-    loop {
-        if pages >= MAX_EDIT_PAGES {
-            truncated = true;
-            break;
-        }
-        let now = crate::time::Instant::now();
-        let Some(remaining) = deadline.checked_duration_since(now) else {
-            timed_out = true;
-            truncated = true;
+    // Original event from the timeline first (already decrypted), else loaded from server
+    // within the same overall `EDIT_HISTORY_BUDGET` deadline.
+    let (original_raw, original_enc, original_utd, local_latest_raw, local_latest_enc) =
+        if let Some(found) = timeline.item_by_event_id(&event_id).await
+            && let Some(raw) = found.original_json()
+        {
+            let enc = found.encryption_info().cloned();
+            let latest_raw = found.latest_edit_json().cloned();
+            let latest_enc = latest_raw.as_ref().and_then(|_| enc.clone());
+            (
+                raw.clone(),
+                enc,
+                found.content().is_unable_to_decrypt(),
+                latest_raw,
+                latest_enc,
+            )
+        } else {
+            let remaining = deadline
+                .checked_duration_since(crate::time::Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or_else(|| "Loading edit history timed out".to_owned())?;
+            let ev = super::rt::timeout(remaining, room.load_or_fetch_event(&event_id, None))
+                .await
+                .map_err(|_| "Loading edit history timed out".to_owned())?
+                .map_err(|err| {
+                    tracing::debug!(
+                        why = %crate::logsafe::kind(&err),
+                        "load_or_fetch_event for edit history failed"
+                    );
+                    "Could not load original message".to_owned()
+                })?;
+            let enc = ev.encryption_info().map(|info| (**info).clone());
+            let utd = ev.kind.is_utd();
+            (ev.raw().clone(), enc, utd, None, None)
+        };
+
+    let (original_sender, original_version) = parse_original_event(
+        original_raw.json().get(),
+        original_utd,
+        original_enc.as_ref(),
+        room_encrypted,
+    )
+    .ok_or_else(|| "Could not read original message".to_owned())?;
+
+    let local_latest = local_latest_raw.as_ref().and_then(|raw| {
+        parse_edit_relation(
+            &original_raw,
+            original_enc.as_ref(),
+            raw,
+            local_latest_enc.as_ref(),
+            false,
+            &original_sender,
+            event_id.as_str(),
+            room_encrypted,
+        )
+    });
+
+    let mut collector = EditHistoryCollector::new(
+        &original_raw,
+        original_enc.as_ref(),
+        original_sender,
+        event_id.to_string(),
+        room_encrypted,
+    );
+    let mut from: Option<String> = None;
+
+    while collector.can_request_page() {
+        let Some(remaining) = deadline
+            .checked_duration_since(crate::time::Instant::now())
+            .filter(|d| !d.is_zero())
+        else {
+            collector.mark_stopped(EditHistoryStop::TimedOut);
             break;
         };
-        if remaining.is_zero() {
-            timed_out = true;
-            truncated = true;
-            break;
-        }
         let opts = RelationsOptions {
             from: from.clone(),
             dir: Direction::Backward,
@@ -327,73 +535,35 @@ pub(super) async fn fetch_edit_history(
             Ok(Err(err)) => {
                 tracing::debug!(
                     why = %crate::logsafe::kind(&err),
-                    pages,
-                    collected = edits.len(),
+                    pages = collector.pages,
+                    collected = collector.edits.len(),
                     "Room::relations for edit history failed"
                 );
-                if edits.is_empty() {
-                    return Err("Could not load edit history".to_owned());
-                }
-                truncated = true;
+                collector.mark_stopped(EditHistoryStop::Error);
                 break;
             }
             Err(_) => {
-                timed_out = true;
-                truncated = true;
+                collector.mark_stopped(EditHistoryStop::TimedOut);
                 break;
             }
         };
-        pages += 1;
 
-        for ev in page.chunk {
-            let utd = ev.kind.is_utd();
-            let Some((edit_id, version)) = parse_edit_relation(
-                ev.raw().json().get(),
-                utd,
-                &original_sender,
-                event_id.as_str(),
-            ) else {
-                continue;
-            };
-            if let Some(id) = edit_id
-                && !seen_ids.insert(id)
-            {
-                continue;
-            }
-            if edits.len() >= max_edits {
-                truncated = true;
-                break;
-            }
-            let order = edits.len();
-            edits.push((order, version));
-        }
-
-        if truncated {
-            break;
-        }
-        let Some(next) = page.next_batch_token.filter(|tok| !tok.is_empty()) else {
+        let chunk: Vec<RawEditEvent<'_>> = page
+            .chunk
+            .iter()
+            .map(|ev| RawEditEvent {
+                raw: ev.raw(),
+                encryption_info: ev.encryption_info().map(std::sync::Arc::as_ref),
+                is_utd: ev.kind.is_utd(),
+            })
+            .collect();
+        let Some(next) = collector.push_page(chunk, page.next_batch_token) else {
             break;
         };
-        if !seen_tokens.insert(next.clone()) {
-            break;
-        }
-        if edits.len() >= max_edits {
-            truncated = true;
-            break;
-        }
         from = Some(next);
     }
 
-    // Newest first (highest timestamp first, preserving server reverse-topological order on ties).
-    edits.sort_by_key(|(order, version)| (Reverse(version.timestamp.unwrap_or(0)), *order));
-    let mut versions: Vec<EditVersion> = edits.into_iter().map(|(_, v)| v).collect();
-    versions.push(original_version);
-
-    Ok(EditHistory {
-        versions,
-        truncated,
-        timed_out,
-    })
+    collector.finish(original_version, local_latest)
 }
 
 /// Sanitises and bounds a version body to [`MAX_EDIT_BODY_BYTES`] on a char boundary.
@@ -446,8 +616,38 @@ fn extract_message_body(content: &serde_json::Value, is_reply: bool) -> Option<S
     Some(bound_body(&formatted))
 }
 
+fn extract_poll_question(content: &serde_json::Value) -> Option<String> {
+    let poll = content
+        .get("m.poll.start")
+        .or_else(|| content.get("org.matrix.msc3381.poll.start"))?;
+    let question = poll.get("question")?;
+    let text = question
+        .get("m.text")
+        .or_else(|| question.get("org.matrix.msc1767.text"))
+        .or_else(|| question.get("body"))
+        .and_then(serde_json::Value::as_str)?;
+    Some(bound_body(&format!("Poll: {text}")))
+}
+
+fn extract_content_body(content: &serde_json::Value, is_reply: bool, is_edit: bool) -> String {
+    extract_message_body(content, is_reply)
+        .or_else(|| extract_poll_question(content))
+        .unwrap_or_else(|| {
+            if is_edit {
+                "(non-text edit)".to_owned()
+            } else {
+                "(non-text message)".to_owned()
+            }
+        })
+}
+
 /// Parses the original (pre-edit) event JSON into `(sender, EditVersion)`.
-pub(super) fn parse_original_event(raw: &str, is_utd: bool) -> Option<(String, EditVersion)> {
+pub(super) fn parse_original_event(
+    raw: &str,
+    is_utd: bool,
+    encryption_info: Option<&EncryptionInfo>,
+    room_encrypted: bool,
+) -> Option<(String, EditVersion)> {
     let value: serde_json::Value = serde_json::from_str(raw).ok()?;
     let sender = value.get("sender")?.as_str()?.to_owned();
     let timestamp = value
@@ -461,6 +661,7 @@ pub(super) fn parse_original_event(raw: &str, is_utd: bool) -> Option<(String, E
                 timestamp,
                 original: true,
                 undecryptable: true,
+                shield: None,
             },
         ));
     }
@@ -472,7 +673,7 @@ pub(super) fn parse_original_event(raw: &str, is_utd: bool) -> Option<(String, E
     let body = if content.as_object().is_none_or(serde_json::Map::is_empty) {
         "[message deleted]".to_owned()
     } else {
-        extract_message_body(content, is_reply).unwrap_or_else(|| "(non-text message)".to_owned())
+        extract_content_body(content, is_reply, false)
     };
     Some((
         sender,
@@ -481,24 +682,34 @@ pub(super) fn parse_original_event(raw: &str, is_utd: bool) -> Option<(String, E
             timestamp,
             original: true,
             undecryptable: false,
+            shield: shield_from_encryption(encryption_info, room_encrypted),
         },
     ))
 }
 
-/// Parses one `m.replace` relation event JSON, enforcing the Matrix spec same-sender rule
-/// (`sender == original_sender`) and matching target (`event_id == original_event_id`).
+/// Parses and validates one `m.replace` relation event, enforcing all Matrix replacement
+/// rules via [`matrix_sdk::check_validity_of_replacement_events`] (same sender, same
+/// event type, no `state_key`, original not itself a replacement, encrypted replacement
+/// for an encrypted original, valid `m.relates_to` and `m.new_content`).
+///
+/// Undecryptable edits cannot run `check_validity_of_replacement_events` (their outer
+/// type is `m.room.encrypted` with no `m.new_content`), so they are validated on sender,
+/// target event ID, `rel_type == "m.replace"`, and absent `state_key`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pure helper taking original + replacement raw events, encryption metadata, and room context"
+)]
 pub(super) fn parse_edit_relation(
-    raw: &str,
+    original_raw: &Raw<AnySyncTimelineEvent>,
+    original_enc: Option<&EncryptionInfo>,
+    edit_raw: &Raw<AnySyncTimelineEvent>,
+    edit_enc: Option<&EncryptionInfo>,
     is_utd: bool,
     original_sender: &str,
     original_event_id: &str,
+    room_encrypted: bool,
 ) -> Option<(Option<String>, EditVersion)> {
-    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
-    let sender = value.get("sender")?.as_str()?;
-    // Matrix spec: only edits sent by the original message's sender count.
-    if sender != original_sender {
-        return None;
-    }
+    let value: serde_json::Value = serde_json::from_str(edit_raw.json().get()).ok()?;
     let event_id = value
         .get("event_id")
         .and_then(serde_json::Value::as_str)
@@ -511,14 +722,20 @@ pub(super) fn parse_edit_relation(
         // Redacted edit event.
         return None;
     }
-    let relates = content.get("m.relates_to")?;
-    if relates.get("rel_type").and_then(serde_json::Value::as_str) != Some("m.replace") {
-        return None;
-    }
-    if relates.get("event_id").and_then(serde_json::Value::as_str) != Some(original_event_id) {
-        return None;
-    }
     if is_utd {
+        if value.get("sender").and_then(serde_json::Value::as_str) != Some(original_sender) {
+            return None;
+        }
+        if value.get("state_key").is_some() {
+            return None;
+        }
+        let relates = content.get("m.relates_to")?;
+        if relates.get("rel_type").and_then(serde_json::Value::as_str) != Some("m.replace") {
+            return None;
+        }
+        if relates.get("event_id").and_then(serde_json::Value::as_str) != Some(original_event_id) {
+            return None;
+        }
         return Some((
             event_id,
             EditVersion {
@@ -526,14 +743,27 @@ pub(super) fn parse_edit_relation(
                 timestamp,
                 original: false,
                 undecryptable: true,
+                shield: None,
             },
         ));
     }
+
+    if matrix_sdk::check_validity_of_replacement_events(
+        original_raw,
+        original_enc,
+        edit_raw,
+        edit_enc,
+    )
+    .is_err()
+    {
+        return None;
+    }
+
     let new_content = content.get("m.new_content")?;
     if !new_content.is_object() {
         return None;
     }
-    let body = extract_message_body(new_content, false)?;
+    let body = extract_content_body(new_content, false, true);
     Some((
         event_id,
         EditVersion {
@@ -541,6 +771,7 @@ pub(super) fn parse_edit_relation(
             timestamp,
             original: false,
             undecryptable: false,
+            shield: shield_from_encryption(edit_enc, room_encrypted),
         },
     ))
 }
@@ -685,9 +916,32 @@ mod tests {
         assert!(!r_dbg.contains("Name "), "{r_dbg}");
     }
 
+    fn raw_event(json: &str) -> Raw<AnySyncTimelineEvent> {
+        serde_json::from_str(json).expect("valid raw event JSON")
+    }
+
+    fn enc_info(state: matrix_sdk::deserialized_responses::VerificationState) -> EncryptionInfo {
+        use matrix_sdk::deserialized_responses::AlgorithmInfo;
+        EncryptionInfo {
+            sender: "@alice:example.org".try_into().unwrap(),
+            sender_device: None,
+            forwarder: None,
+            algorithm_info: AlgorithmInfo::MegolmV1AesSha2 {
+                curve25519_key: "k".into(),
+                sender_claimed_keys: Default::default(),
+                session_id: Some("s".into()),
+            },
+            verification_state: state,
+        }
+    }
+
     #[test]
-    fn parse_edit_relation_enforces_same_sender_target_bounds_and_utd() {
-        let orig = r#"{
+    fn parse_edit_relation_enforces_all_spec_validity_rules_shields_polls_and_utd() {
+        use matrix_sdk::deserialized_responses::{
+            DeviceLinkProblem, VerificationLevel, VerificationState,
+        };
+
+        let orig_str = r#"{
             "event_id": "$orig:example.org",
             "sender": "@alice:example.org",
             "origin_server_ts": 1000,
@@ -698,13 +952,15 @@ mod tests {
                 "m.relates_to": { "m.in_reply_to": { "event_id": "$prev:example.org" } }
             }
         }"#;
-        let (sender, v0) = parse_original_event(orig, false).unwrap();
+        let orig_raw = raw_event(orig_str);
+        let (sender, v0) = parse_original_event(orig_str, false, None, false).unwrap();
         assert_eq!(sender, "@alice:example.org");
         assert_eq!(v0.body, "original text");
         assert_eq!(v0.timestamp, Some(1000));
         assert!(v0.original);
+        assert_eq!(v0.shield, None);
 
-        // Valid same-sender m.replace.
+        // Valid same-sender m.replace in a plaintext room.
         let good_edit = r#"{
             "event_id": "$e1:example.org",
             "sender": "@alice:example.org",
@@ -717,69 +973,342 @@ mod tests {
                 "m.relates_to": { "rel_type": "m.replace", "event_id": "$orig:example.org" }
             }
         }"#;
-        let (id, v1) =
-            parse_edit_relation(good_edit, false, "@alice:example.org", "$orig:example.org")
-                .unwrap();
+        let good_raw = raw_event(good_edit);
+        let (id, v1) = parse_edit_relation(
+            &orig_raw,
+            None,
+            &good_raw,
+            None,
+            false,
+            "@alice:example.org",
+            "$orig:example.org",
+            false,
+        )
+        .unwrap();
         assert_eq!(id.as_deref(), Some("$e1:example.org"));
         assert_eq!(v1.body, "edited[31m text");
         assert_eq!(v1.timestamp, Some(2000));
-        assert!(!v1.original && !v1.undecryptable);
+        assert!(!v1.original && !v1.undecryptable && v1.shield.is_none());
 
-        // Forged m.replace from another sender is ignored.
-        let other_sender = good_edit.replace("@alice:example.org", "@bob:example.org");
+        // Rule 1: Forged m.replace from another sender is rejected.
+        let other_sender = raw_event(&good_edit.replace("@alice:example.org", "@bob:example.org"));
         assert!(
             parse_edit_relation(
+                &orig_raw,
+                None,
                 &other_sender,
+                None,
                 false,
                 "@alice:example.org",
-                "$orig:example.org"
+                "$orig:example.org",
+                false,
             )
             .is_none()
         );
 
-        // Forged m.replace targeting a different event ID is ignored.
-        let wrong_target = good_edit.replace("$orig:example.org", "$other:example.org");
+        // Rule 2: Wrong target event ID is rejected.
+        let wrong_target = raw_event(&good_edit.replace("$orig:example.org", "$other:example.org"));
         assert!(
             parse_edit_relation(
+                &orig_raw,
+                None,
                 &wrong_target,
+                None,
                 false,
                 "@alice:example.org",
-                "$orig:example.org"
+                "$orig:example.org",
+                false,
             )
             .is_none()
         );
+
+        // Rule 3: Mismatched event type is rejected.
+        let wrong_type = raw_event(&good_edit.replace("m.room.message", "m.room.other"));
+        assert!(
+            parse_edit_relation(
+                &orig_raw,
+                None,
+                &wrong_type,
+                None,
+                false,
+                "@alice:example.org",
+                "$orig:example.org",
+                false,
+            )
+            .is_none()
+        );
+
+        // Rule 4: state_key on either edit or original is rejected.
+        let edit_with_state_key = raw_event(&good_edit.replace(
+            r#""type": "m.room.message","#,
+            r#""type": "m.room.message", "state_key": "","#,
+        ));
+        assert!(
+            parse_edit_relation(
+                &orig_raw,
+                None,
+                &edit_with_state_key,
+                None,
+                false,
+                "@alice:example.org",
+                "$orig:example.org",
+                false,
+            )
+            .is_none()
+        );
+        let orig_with_state_key = raw_event(&orig_str.replace(
+            r#""type": "m.room.message","#,
+            r#""type": "m.room.message", "state_key": "","#,
+        ));
+        assert!(
+            parse_edit_relation(
+                &orig_with_state_key,
+                None,
+                &good_raw,
+                None,
+                false,
+                "@alice:example.org",
+                "$orig:example.org",
+                false,
+            )
+            .is_none()
+        );
+
+        // Rule 5: Original that is itself an m.replace cannot be edited.
+        let orig_is_replace = raw_event(
+            r#"{
+                "event_id": "$orig:example.org",
+                "sender": "@alice:example.org",
+                "origin_server_ts": 1000,
+                "type": "m.room.message",
+                "content": {
+                    "msgtype": "m.text",
+                    "body": "already an edit",
+                    "m.relates_to": { "rel_type": "m.replace", "event_id": "$root:example.org" }
+                }
+            }"#,
+        );
+        assert!(
+            parse_edit_relation(
+                &orig_is_replace,
+                None,
+                &good_raw,
+                None,
+                false,
+                "@alice:example.org",
+                "$orig:example.org",
+                false,
+            )
+            .is_none()
+        );
+
+        // Rule 6: Plaintext replacement for an encrypted original is rejected.
+        let verified_enc = enc_info(VerificationState::Verified);
+        assert!(
+            parse_edit_relation(
+                &orig_raw,
+                Some(&verified_enc),
+                &good_raw,
+                None,
+                false,
+                "@alice:example.org",
+                "$orig:example.org",
+                true,
+            )
+            .is_none()
+        );
+
+        // Encrypted edit with red/grey shield carries that Shield on the EditVersion.
+        for (state, expected) in [
+            (VerificationState::Verified, None),
+            (
+                VerificationState::Unverified(VerificationLevel::MismatchedSender),
+                Some(Shield::SenderMismatch),
+            ),
+            (
+                VerificationState::Unverified(VerificationLevel::VerificationViolation),
+                Some(Shield::IdentityChanged),
+            ),
+            (
+                VerificationState::Unverified(VerificationLevel::UnsignedDevice),
+                Some(Shield::UnverifiedDevice),
+            ),
+            (
+                VerificationState::Unverified(VerificationLevel::None(
+                    DeviceLinkProblem::InsecureSource,
+                )),
+                Some(Shield::Unconfirmed),
+            ),
+        ] {
+            let edit_enc = enc_info(state);
+            let (_, ver) = parse_edit_relation(
+                &orig_raw,
+                Some(&verified_enc),
+                &good_raw,
+                Some(&edit_enc),
+                false,
+                "@alice:example.org",
+                "$orig:example.org",
+                true,
+            )
+            .unwrap();
+            assert_eq!(ver.shield, expected);
+        }
 
         // Redacted edit (empty content) is ignored.
-        let redacted = r#"{"event_id":"$r:example.org","sender":"@alice:example.org","origin_server_ts":3000,"content":{}}"#;
+        let redacted = raw_event(
+            r#"{"event_id":"$r:example.org","sender":"@alice:example.org","origin_server_ts":3000,"type":"m.room.message","content":{}}"#,
+        );
         assert!(
-            parse_edit_relation(redacted, false, "@alice:example.org", "$orig:example.org")
-                .is_none()
+            parse_edit_relation(
+                &orig_raw,
+                None,
+                &redacted,
+                None,
+                false,
+                "@alice:example.org",
+                "$orig:example.org",
+                false,
+            )
+            .is_none()
         );
 
-        // Undecryptable edit from same sender targeting the same event is reported as undecryptable;
-        // another sender or another target event is ignored.
-        let utd = r#"{"event_id":"$u:example.org","sender":"@alice:example.org","origin_server_ts":4000,"content":{"algorithm":"m.megolm.v1.aes-sha2","ciphertext":"abc","m.relates_to":{"rel_type":"m.replace","event_id":"$orig:example.org"}}}"#;
-        let (_, vu) =
-            parse_edit_relation(utd, true, "@alice:example.org", "$orig:example.org").unwrap();
+        // Edited poll (no top-level body in m.new_content) is preserved, not dropped.
+        let poll_orig_str = r#"{
+            "event_id": "$poll:example.org",
+            "sender": "@alice:example.org",
+            "origin_server_ts": 1000,
+            "type": "org.matrix.msc3381.poll.start",
+            "content": {
+                "org.matrix.msc3381.poll.start": {
+                    "question": { "org.matrix.msc1767.text": "Tea or coffee?" },
+                    "answers": []
+                }
+            }
+        }"#;
+        let poll_edit_str = r#"{
+            "event_id": "$poll_e1:example.org",
+            "sender": "@alice:example.org",
+            "origin_server_ts": 2000,
+            "type": "org.matrix.msc3381.poll.start",
+            "content": {
+                "m.new_content": {
+                    "org.matrix.msc3381.poll.start": {
+                        "question": { "org.matrix.msc1767.text": "Tea, coffee, or mate?" },
+                        "answers": []
+                    }
+                },
+                "m.relates_to": { "rel_type": "m.replace", "event_id": "$poll:example.org" }
+            }
+        }"#;
+        let (_, poll_v0) = parse_original_event(poll_orig_str, false, None, false).unwrap();
+        assert_eq!(poll_v0.body, "Poll: Tea or coffee?");
+        let poll_orig_raw = raw_event(poll_orig_str);
+        let poll_edit_raw = raw_event(poll_edit_str);
+        let (_, poll_v1) = parse_edit_relation(
+            &poll_orig_raw,
+            None,
+            &poll_edit_raw,
+            None,
+            false,
+            "@alice:example.org",
+            "$poll:example.org",
+            false,
+        )
+        .unwrap();
+        assert_eq!(poll_v1.body, "Poll: Tea, coffee, or mate?");
+
+        // Non-text edit without body or poll question shows a clean placeholder.
+        let non_text_edit = raw_event(
+            r#"{
+                "event_id": "$nt:example.org",
+                "sender": "@alice:example.org",
+                "origin_server_ts": 2500,
+                "type": "m.room.message",
+                "content": {
+                    "m.new_content": { "custom_field": 42 },
+                    "m.relates_to": { "rel_type": "m.replace", "event_id": "$orig:example.org" }
+                }
+            }"#,
+        );
+        let (_, v_nt) = parse_edit_relation(
+            &orig_raw,
+            None,
+            &non_text_edit,
+            None,
+            false,
+            "@alice:example.org",
+            "$orig:example.org",
+            false,
+        )
+        .unwrap();
+        assert_eq!(v_nt.body, "(non-text edit)");
+
+        // Undecryptable edit from same sender targeting the same event is reported as
+        // undecryptable; another sender, state_key, or wrong target is ignored.
+        let utd = raw_event(
+            r#"{"event_id":"$u:example.org","sender":"@alice:example.org","origin_server_ts":4000,"type":"m.room.encrypted","content":{"algorithm":"m.megolm.v1.aes-sha2","ciphertext":"abc","m.relates_to":{"rel_type":"m.replace","event_id":"$orig:example.org"}}}"#,
+        );
+        let (_, vu) = parse_edit_relation(
+            &orig_raw,
+            Some(&verified_enc),
+            &utd,
+            None,
+            true,
+            "@alice:example.org",
+            "$orig:example.org",
+            true,
+        )
+        .unwrap();
         assert!(vu.undecryptable && !vu.original);
-        assert!(parse_edit_relation(utd, true, "@bob:example.org", "$orig:example.org").is_none());
         assert!(
-            parse_edit_relation(utd, true, "@alice:example.org", "$other:example.org").is_none()
+            parse_edit_relation(
+                &orig_raw,
+                Some(&verified_enc),
+                &utd,
+                None,
+                true,
+                "@bob:example.org",
+                "$orig:example.org",
+                true,
+            )
+            .is_none()
+        );
+        assert!(
+            parse_edit_relation(
+                &orig_raw,
+                Some(&verified_enc),
+                &utd,
+                None,
+                true,
+                "@alice:example.org",
+                "$other:example.org",
+                true,
+            )
+            .is_none()
         );
 
         // Hostile huge body is bounded to MAX_EDIT_BODY_BYTES, and Debug leaks no text.
-        let huge = format!(
-            r#"{{"event_id":"$h:example.org","sender":"@alice:example.org","origin_server_ts":5000,"content":{{"m.new_content":{{"msgtype":"m.text","body":"{}"}},"m.relates_to":{{"rel_type":"m.replace","event_id":"$orig:example.org"}}}}}}"#,
+        let huge = raw_event(&format!(
+            r#"{{"event_id":"$h:example.org","sender":"@alice:example.org","origin_server_ts":5000,"type":"m.room.message","content":{{"m.new_content":{{"msgtype":"m.text","body":"{}"}},"m.relates_to":{{"rel_type":"m.replace","event_id":"$orig:example.org"}}}}}}"#,
             "s".repeat(MAX_EDIT_BODY_BYTES + 2000)
-        );
-        let (_, vh) =
-            parse_edit_relation(&huge, false, "@alice:example.org", "$orig:example.org").unwrap();
+        ));
+        let (_, vh) = parse_edit_relation(
+            &orig_raw,
+            None,
+            &huge,
+            None,
+            false,
+            "@alice:example.org",
+            "$orig:example.org",
+            false,
+        )
+        .unwrap();
         assert!(vh.body.len() <= MAX_EDIT_BODY_BYTES);
         assert!(vh.body.ends_with('…'));
         let history = EditHistory {
             versions: vec![v1, v0],
-            truncated: false,
-            timed_out: false,
+            stopped: None,
         };
         let dbg = format!("{history:?} {:?}", history.versions);
         assert!(
@@ -787,5 +1316,207 @@ mod tests {
             "{dbg}"
         );
         assert!(dbg.contains("versions: 2"), "{dbg}");
+    }
+
+    #[test]
+    fn edit_history_collector_preserves_server_order_dedups_caps_and_keeps_local_latest() {
+        let orig_str = r#"{
+            "event_id": "$orig:example.org",
+            "sender": "@alice:example.org",
+            "origin_server_ts": 1000,
+            "type": "m.room.message",
+            "content": { "msgtype": "m.text", "body": "original" }
+        }"#;
+        let orig_raw = raw_event(orig_str);
+        let (sender, orig_ver) = parse_original_event(orig_str, false, None, false).unwrap();
+
+        let mk_edit = |id: &str, who: &str, ts: u64, body: &str| {
+            raw_event(&format!(
+                r#"{{
+                    "event_id": "{id}",
+                    "sender": "{who}",
+                    "origin_server_ts": {ts},
+                    "type": "m.room.message",
+                    "content": {{
+                        "msgtype": "m.text",
+                        "body": "* {body}",
+                        "m.new_content": {{ "msgtype": "m.text", "body": "{body}" }},
+                        "m.relates_to": {{ "rel_type": "m.replace", "event_id": "$orig:example.org" }}
+                    }}
+                }}"#
+            ))
+        };
+
+        // 1. Server dir=b order is kept even when timestamps are out of order (forged/backdated ts),
+        //    duplicates across pages are dropped, and token cycles stop cleanly.
+        let e_new = mk_edit("$e3:example.org", "@alice:example.org", 1500, "newest body");
+        let e_old = mk_edit(
+            "$e1:example.org",
+            "@alice:example.org",
+            u64::MAX,
+            "older backdated",
+        );
+        let e_dup = mk_edit("$e3:example.org", "@alice:example.org", 1500, "newest body");
+        let mut col = EditHistoryCollector::new(
+            &orig_raw,
+            None,
+            sender.clone(),
+            "$orig:example.org".into(),
+            false,
+        );
+        assert!(col.can_request_page());
+        let next = col.push_page(
+            [RawEditEvent {
+                raw: &e_new,
+                encryption_info: None,
+                is_utd: false,
+            }],
+            Some("tok1".into()),
+        );
+        assert_eq!(next.as_deref(), Some("tok1"));
+        // Second page repeats tok1 (cycle) and includes a duplicate $e3 plus $e1.
+        let next2 = col.push_page(
+            [
+                RawEditEvent {
+                    raw: &e_dup,
+                    encryption_info: None,
+                    is_utd: false,
+                },
+                RawEditEvent {
+                    raw: &e_old,
+                    encryption_info: None,
+                    is_utd: false,
+                },
+            ],
+            Some("tok1".into()),
+        );
+        assert_eq!(next2, None);
+        let hist = col.finish(orig_ver.clone(), None).unwrap();
+        assert_eq!(hist.stopped, None);
+        let bodies: Vec<&str> = hist.versions.iter().map(|v| v.body.as_str()).collect();
+        assert_eq!(bodies, ["newest body", "older backdated", "original"]);
+
+        // 2. Hostile Bob spam exhausts MAX_EDIT_PAGES: stop reason is PagesLimit AND the
+        //    timeline's locally known latest edit is still shown first.
+        let bob_spam = mk_edit("$bob:example.org", "@bob:example.org", 2000, "spam");
+        let local_latest = parse_edit_relation(
+            &orig_raw,
+            None,
+            &e_new,
+            None,
+            false,
+            "@alice:example.org",
+            "$orig:example.org",
+            false,
+        );
+        let mut col = EditHistoryCollector::new(
+            &orig_raw,
+            None,
+            sender.clone(),
+            "$orig:example.org".into(),
+            false,
+        );
+        let mut page_num = 0usize;
+        while col.can_request_page() {
+            page_num += 1;
+            let _ = col.push_page(
+                [RawEditEvent {
+                    raw: &bob_spam,
+                    encryption_info: None,
+                    is_utd: false,
+                }],
+                Some(format!("p{page_num}")),
+            );
+        }
+        let hist = col.finish(orig_ver.clone(), local_latest.clone()).unwrap();
+        assert_eq!(hist.stopped, Some(EditHistoryStop::PagesLimit));
+        let bodies: Vec<&str> = hist.versions.iter().map(|v| v.body.as_str()).collect();
+        assert_eq!(bodies, ["newest body", "original"]);
+
+        // 3. Version cap stops at MAX_EDIT_VERSIONS with VersionsLimit.
+        let many: Vec<Raw<AnySyncTimelineEvent>> = (0..MAX_EDIT_VERSIONS + 5)
+            .map(|i| {
+                mk_edit(
+                    &format!("$v{i}:example.org"),
+                    "@alice:example.org",
+                    2000 + i as u64,
+                    &format!("v{i}"),
+                )
+            })
+            .collect();
+        let mut col = EditHistoryCollector::new(
+            &orig_raw,
+            None,
+            sender.clone(),
+            "$orig:example.org".into(),
+            false,
+        );
+        let next = col.push_page(
+            many.iter().map(|raw| RawEditEvent {
+                raw,
+                encryption_info: None,
+                is_utd: false,
+            }),
+            Some("more".into()),
+        );
+        assert_eq!(next, None);
+        let hist = col.finish(orig_ver.clone(), None).unwrap();
+        assert_eq!(hist.stopped, Some(EditHistoryStop::VersionsLimit));
+        assert_eq!(hist.versions.len(), MAX_EDIT_VERSIONS);
+        assert!(hist.versions.last().unwrap().original);
+
+        // 4. Error on page 2 keeps page 1 results with EditHistoryStop::Error; error on
+        //    page 1 with no local edit returns Err, while with local edit returns it + original.
+        let mut col = EditHistoryCollector::new(
+            &orig_raw,
+            None,
+            sender.clone(),
+            "$orig:example.org".into(),
+            false,
+        );
+        let _ = col.push_page(
+            [RawEditEvent {
+                raw: &e_new,
+                encryption_info: None,
+                is_utd: false,
+            }],
+            Some("p2".into()),
+        );
+        col.mark_stopped(EditHistoryStop::Error);
+        let hist = col.finish(orig_ver.clone(), None).unwrap();
+        assert_eq!(hist.stopped, Some(EditHistoryStop::Error));
+        assert_eq!(hist.versions.len(), 2);
+
+        let mut col_err_empty = EditHistoryCollector::new(
+            &orig_raw,
+            None,
+            sender.clone(),
+            "$orig:example.org".into(),
+            false,
+        );
+        col_err_empty.mark_stopped(EditHistoryStop::Error);
+        assert!(col_err_empty.finish(orig_ver.clone(), None).is_err());
+
+        let mut col_err_local = EditHistoryCollector::new(
+            &orig_raw,
+            None,
+            sender.clone(),
+            "$orig:example.org".into(),
+            false,
+        );
+        col_err_local.mark_stopped(EditHistoryStop::Error);
+        let hist = col_err_local
+            .finish(orig_ver.clone(), local_latest)
+            .unwrap();
+        assert_eq!(hist.stopped, Some(EditHistoryStop::Error));
+        assert_eq!(hist.versions.len(), 2);
+        assert_eq!(hist.versions[0].body, "newest body");
+
+        // 5. Timeout marks TimedOut cleanly.
+        let mut col_to =
+            EditHistoryCollector::new(&orig_raw, None, sender, "$orig:example.org".into(), false);
+        col_to.mark_stopped(EditHistoryStop::TimedOut);
+        let hist = col_to.finish(orig_ver, None).unwrap();
+        assert_eq!(hist.stopped, Some(EditHistoryStop::TimedOut));
     }
 }

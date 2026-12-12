@@ -518,9 +518,9 @@ mod tests {
                     timestamp: None,
                     original: true,
                     undecryptable: false,
+                    shield: None,
                 }],
-                truncated: false,
-                timed_out: false,
+                stopped: None,
             }),
         });
         assert!(matches!(popup(&app).history, EditHistoryState::Loading));
@@ -547,28 +547,31 @@ mod tests {
                         timestamp: None,
                         original: false,
                         undecryptable: false,
+                        shield: None,
                     },
                     EditVersion {
                         body: "second revision".into(),
                         timestamp: None,
                         original: false,
                         undecryptable: false,
+                        shield: None,
                     },
                     EditVersion {
                         body: "first revision".into(),
                         timestamp: None,
                         original: false,
                         undecryptable: false,
+                        shield: None,
                     },
                     EditVersion {
                         body: "original message".into(),
                         timestamp: None,
                         original: true,
                         undecryptable: false,
+                        shield: None,
                     },
                 ],
-                truncated: false,
-                timed_out: false,
+                stopped: None,
             }),
         });
         let text = screen(&mut app, &mut terminal);
@@ -580,7 +583,7 @@ mod tests {
         app.on_event(key(KeyCode::End));
         let scrolled = screen(&mut app, &mut terminal);
         assert!(scrolled.contains("original message"), "{scrolled}");
-        assert!(scrolled.contains("original"), "{scrolled}");
+        assert!(scrolled.contains("· original"), "{scrolled}");
         app.on_event(key(KeyCode::Home));
         insta::assert_snapshot!("edited_message_details", screen(&mut app, &mut terminal));
     }

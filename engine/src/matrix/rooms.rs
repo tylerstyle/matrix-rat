@@ -1907,9 +1907,6 @@ impl Timelines {
         if let Some(task) = self.thread_lister.take() {
             task.abort();
         }
-        if let Some(task) = self.edit_history.take() {
-            task.abort();
-        }
         let events = self.events.clone();
         let room = match self.room(&room_id) {
             Ok(room) if room.state() == matrix_sdk::RoomState::Joined => room,
@@ -8778,6 +8775,65 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn edit_history_task_survives_list_threads_and_aborts_on_new_lookup_or_stop() {
+        use crate::matrix::MatrixCmd;
+        use crate::matrix::left::{LeftRooms, testing::Server};
+        use crate::model::ItemRef;
+        use matrix_sdk::ruma::room_id;
+
+        let room = room_id!("!open:localhost");
+        let client = Server {
+            joined: vec![room.as_str()],
+            ..Server::default()
+        }
+        .client()
+        .await;
+        let left = LeftRooms::default();
+        let (mut timelines, _events) = timelines_of(client, &left);
+
+        // 1. Listing threads must NOT abort a running edit-history lookup.
+        let running = crate::rt::spawn(std::future::pending::<()>());
+        let running_handle = running.abort_handle();
+        timelines.edit_history = Some(running);
+        timelines.list_threads(room.to_string(), None, false, 1);
+        tokio::task::yield_now().await;
+        assert!(
+            !running_handle.is_finished(),
+            "list_threads must leave an in-flight edit_history lookup running"
+        );
+
+        // 2. Starting a new FetchEditHistory aborts the earlier lookup.
+        timelines
+            .handle(MatrixCmd::FetchEditHistory {
+                request: 2,
+                room_id: room.to_string(),
+                item: ItemRef::Event("$ev:localhost".into()),
+            })
+            .await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !running_handle.is_finished() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("new FetchEditHistory aborts the previous lookup");
+
+        // 3. stop() aborts any running edit-history lookup.
+        let running2 = crate::rt::spawn(std::future::pending::<()>());
+        let running2_handle = running2.abort_handle();
+        timelines.edit_history = Some(running2);
+        timelines.stop();
+        assert!(timelines.edit_history.is_none());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !running2_handle.is_finished() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("stop() aborts a running edit_history lookup");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs a local homeserver"]
     async fn edit_history_returns_four_versions_newest_first_and_ignores_other_sender_replace() {
@@ -9007,7 +9063,11 @@ mod tests {
                     .all(|v| v.timestamp.is_some() && !v.undecryptable),
                 "all decrypted versions should carry timestamps"
             );
-            assert!(!history.truncated && !history.timed_out);
+            assert!(
+                history.stopped.is_none(),
+                "unexpected stop: {:?}",
+                history.stopped
+            );
         })
         .catch_unwind()
         .await;

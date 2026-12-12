@@ -104,8 +104,8 @@ pub use session::{ReauthKind, ReauthTarget};
 #[cfg(test)]
 pub use source::EditVersion;
 pub use source::{
-    EDIT_HISTORY_BUDGET, EditHistory, EventSource, MAX_EDIT_VERSIONS, ReactionSenders, SOURCE_MAX,
-    SourceKind,
+    EDIT_HISTORY_BUDGET, EditHistory, EditHistoryStop, EventSource, MAX_EDIT_PAGES,
+    MAX_EDIT_VERSIONS, ReactionSenders, SOURCE_MAX, SourceKind,
 };
 pub use spaces::{SpaceChild, SpaceDetails, SpaceEdit, SpaceSummary};
 pub use threads::ThreadPage;
