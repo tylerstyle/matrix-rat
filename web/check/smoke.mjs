@@ -4907,6 +4907,18 @@ if (sessionUrl && part("session")) {
           await send("Target.activateTarget", { targetId: target.targetId });
           await target.cmd("Page.bringToFront");
           await sleep(150);
+          // A page busy with its sync can take longer than that to hear that it lost the
+          // focus: wait (up to 3 s) until the pages say what the browser did, so that the
+          // checks' preconditions below see the focus as it is.
+          const hasFocus = (t) => t.eval("document.hasFocus()").catch(() => false);
+          for (let i = 0; i < 60; i++) {
+            let settled = (await hasFocus(target)) === true;
+            for (const t of allTabs) {
+              if (settled && t && t !== target) settled = (await hasFocus(t)) !== true;
+            }
+            if (settled) break;
+            await sleep(50);
+          }
         };
         const swWindowOrder = () =>
           evalInWorker(
@@ -4938,6 +4950,15 @@ if (sessionUrl && part("session")) {
         const swOrder1 = await swWindowOrder();
         const swElsewhere1 = swOrder1.find((c) => c.role === "elsewhere");
         const swOwner1 = swOrder1.find((c) => c.role === "owner");
+        // Diagnostics for a failed precondition: which window each tab is in, and what
+        // the page and the worker say of it.
+        const windowOf = async (t) => (await send("Browser.getWindowForTarget", { targetId: t.targetId }).catch(() => null))?.windowId ?? null;
+        const focusDiag1 = JSON.stringify({
+          win: [await windowOf(page), await windowOf(demoTab), await windowOf(elsewhereTab)],
+          vis: [await page.eval("document.visibilityState"), await demoTab.eval("document.visibilityState"),
+            await elsewhereTab.eval("document.visibilityState")],
+          sw: swOrder1,
+        });
         const nonOwnerWasFocused1 =
           elsewhereHasFocus1 === true &&
           ownerHasFocus1 === false &&
@@ -4975,7 +4996,7 @@ if (sessionUrl && part("session")) {
             elsewhereClicks1 === 0 &&
             demoClicks1 === 0 &&
             nonOwnerWasFocused1,
-          `found=${clickResult?.found}, remaining=${clickResult?.remaining}, actions(focus=${clickResult?.focusCalls},open=${clickResult?.openWindowCalls}), ownerOpened=${switchedToLounge}, clicks(owner=${ownerClicks1},elsewhere=${elsewhereClicks1},demo=${demoClicks1}), focus(elsewhere=${elsewhereHasFocus1},owner=${ownerHasFocus1},demo=${demoHasFocus1}), swFirst=${swOrder1[0]?.role}`,
+          `found=${clickResult?.found}, remaining=${clickResult?.remaining}, actions(focus=${clickResult?.focusCalls},open=${clickResult?.openWindowCalls}), ownerOpened=${switchedToLounge}, clicks(owner=${ownerClicks1},elsewhere=${elsewhereClicks1},demo=${demoClicks1}), focus(elsewhere=${elsewhereHasFocus1},owner=${ownerHasFocus1},demo=${demoHasFocus1}), swFirst=${swOrder1[0]?.role}${nonOwnerWasFocused1 ? "" : `, ${focusDiag1}`}`,
         );
         await page.cmd("Emulation.setFocusEmulationEnabled", { enabled: true });
         await page.screenshot("9b-notify-clicked.png");
