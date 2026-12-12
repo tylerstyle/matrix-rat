@@ -417,7 +417,7 @@ mod tests {
 
             [keys.timeline]
             reply = ["enter", "R"]
-            save = "X"
+            save = "Q"
             "#,
         )
         .unwrap();

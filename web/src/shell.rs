@@ -2227,9 +2227,10 @@ impl Shell {
                     bytes,
                     mime,
                     voice,
+                    speed,
                 } => {
                     let update = match self.audio() {
-                        Some(out) => out.play(self, id, bytes, mime, voice, true),
+                        Some(out) => out.play(self, id, bytes, mime, voice, true, speed),
                         None => Some(PlayerUpdate {
                             id,
                             event: PlayerEvent::Ended(AudioEnd::Failed),
@@ -2239,9 +2240,14 @@ impl Shell {
                         self.run(Work::Audio(update));
                     }
                 }
-                OsRequest::PlayVoicePreview { id, bytes, mime } => {
+                OsRequest::PlayVoicePreview {
+                    id,
+                    bytes,
+                    mime,
+                    speed,
+                } => {
                     let update = match self.audio() {
-                        Some(out) => out.play(self, id, bytes, mime, true, false),
+                        Some(out) => out.play(self, id, bytes, mime, true, false, speed),
                         None => Some(PlayerUpdate {
                             id,
                             event: PlayerEvent::Ended(AudioEnd::Failed),

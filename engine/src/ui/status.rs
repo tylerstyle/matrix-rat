@@ -737,6 +737,9 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
                             hints.push((keys, "seek", None));
                         }
                     }
+                    if audio.speed_refused.is_none() {
+                        push_action(&mut hints, Context::Timeline, A::PlaybackSpeed, "speed");
+                    }
                 } else if audio.can_play {
                     push_action(&mut hints, Context::Timeline, A::PlayAudio, "play");
                 }
@@ -1244,6 +1247,14 @@ fn browser_phone_items(app: &App) -> Vec<ActivityItem> {
             short: vec![(label, Role::StatusKey)],
             hit: Some(HitId::StatusPlayback),
         });
+        if let Some(speed) = bar.speed {
+            let text = speed.label().to_owned();
+            items.push(ActivityItem {
+                long: vec![(text.clone(), Role::StatusKey)],
+                short: vec![(text, Role::StatusKey)],
+                hit: Some(HitId::AudioSpeed),
+            });
+        }
     }
     if let Some((bar, _)) = app.upload_progress() {
         let label = match bar {
@@ -1351,6 +1362,14 @@ fn browser_monitor_items(app: &App) -> Vec<ActivityItem> {
             short: vec![(short, Role::StatusKey)],
             hit: Some(HitId::StatusPlayback),
         });
+        if let Some(speed) = bar.speed {
+            let text = speed.label().to_owned();
+            items.push(ActivityItem {
+                long: vec![(text.clone(), Role::StatusKey)],
+                short: vec![(text, Role::StatusKey)],
+                hit: Some(HitId::AudioSpeed),
+            });
+        }
     }
     if let Some((bar, _)) = app.upload_progress() {
         let label = match bar {
@@ -2025,8 +2044,8 @@ mod tests {
 
         let phone_items = browser_phone_items(&app);
         let monitor_items = browser_monitor_items(&app);
-        assert_eq!(phone_items.len(), 9);
-        assert_eq!(monitor_items.len(), 9);
+        assert_eq!(phone_items.len(), 10);
+        assert_eq!(monitor_items.len(), 10);
         let phone_hits: Vec<Option<HitId>> = phone_items.iter().map(|i| i.hit).collect();
         let monitor_hits: Vec<Option<HitId>> = monitor_items.iter().map(|i| i.hit).collect();
         assert_eq!(phone_hits, monitor_hits);
@@ -2036,6 +2055,7 @@ mod tests {
                 None,                         // connection
                 Some(HitId::StatusRecording), // recording
                 Some(HitId::StatusPlayback),  // playback
+                Some(HitId::AudioSpeed),      // playback speed
                 Some(HitId::StatusUpload),    // upload
                 Some(HitId::StatusMentions),  // mentions
                 Some(HitId::ReminderDue),     // due reminders

@@ -27,6 +27,10 @@ pub struct UserInfoCtx {
 pub enum UserAction {
     DirectChat,
     Mention,
+    /// Take the identity that changed as theirs (it had not been verified).
+    AcceptIdentity,
+    /// Their verified identity changed: no longer take them as verified.
+    WithdrawVerification,
     Verify,
     IgnoreToggle,
     Role,
@@ -40,6 +44,8 @@ impl UserAction {
         match self {
             Self::DirectChat => "Direct chat",
             Self::Mention => "Mention in composer",
+            Self::AcceptIdentity => "Accept new identity",
+            Self::WithdrawVerification => "Withdraw verification",
             Self::Verify => "Verify user",
             Self::IgnoreToggle => {
                 if ignored {
@@ -71,6 +77,8 @@ pub enum UserInfoRow {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UserPending {
     Chat(u64),
+    /// Accepting a new identity or withdrawing a verification: the request.
+    Identity(u64),
     Manage(Change),
     Ignore(bool),
 }
@@ -227,6 +235,19 @@ impl UserInfoPopup {
             rows.push(UserInfoRow::Action(UserAction::Mention));
         }
         if !ctx.is_self {
+            // A changed identity: what to do about it comes first.
+            match self.verify_status() {
+                UserVerifyStatus::Changed => {
+                    rows.push(UserInfoRow::Action(UserAction::AcceptIdentity));
+                }
+                UserVerifyStatus::Violation => {
+                    rows.push(UserInfoRow::Action(UserAction::WithdrawVerification));
+                }
+                UserVerifyStatus::Verified
+                | UserVerifyStatus::Unverified
+                | UserVerifyStatus::NoKeys
+                | UserVerifyStatus::Unknown => {}
+            }
             if self.verify_status() != UserVerifyStatus::Verified {
                 rows.push(UserInfoRow::Action(UserAction::Verify));
             }
@@ -264,7 +285,9 @@ impl UserInfoPopup {
             | UserAction::Role
             | UserAction::Kick
             | UserAction::Ban
-            | UserAction::Unban => {
+            | UserAction::Unban
+            | UserAction::AcceptIdentity
+            | UserAction::WithdrawVerification => {
                 (!ctx.connected).then_some("The demo has no account to do this with.")
             }
             UserAction::Verify => {

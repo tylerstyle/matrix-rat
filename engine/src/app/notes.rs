@@ -886,6 +886,7 @@ impl App {
             | Setting::KeepNotes
             | Setting::RecordVoice
             | Setting::PushWhenClosed
+            | Setting::PlaybackSpeed
             | Setting::Keys
             | Setting::Connection
             | Setting::Encryption

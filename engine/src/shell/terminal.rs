@@ -1056,6 +1056,7 @@ mod tests {
                 player: Player::for_test("/bin/true".into(), kind),
                 file: std::sync::Arc::new(file),
                 socket: None,
+                speed: crate::audio::PlaybackSpeed::X1,
                 control: receiver,
             }
         };

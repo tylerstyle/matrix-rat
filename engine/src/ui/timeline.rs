@@ -406,17 +406,18 @@ fn deleted_rows(i: usize, message: &Message, repeated_shield: bool, lay: &Lay) -
 fn sound_row(
     part: AudioPart,
     view: crate::app::AudioView,
+    speed: Option<crate::audio::PlaybackSpeed>,
     message: &Message,
     (width, full): (usize, usize),
     theme: &Theme,
     images: &mut ImageStore,
-) -> Option<Line<'static>> {
+) -> Option<(Line<'static>, Option<(u16, u16)>)> {
     let file = message.file.as_ref()?;
     let waveform = file
         .audio
         .as_ref()
         .map_or(&[][..], |meta| meta.waveform.as_slice());
-    let mut line = match (part.head, part.first) {
+    let mut out = match (part.head, part.first) {
         (true, _) => {
             let spinner = if view == crate::app::AudioView::Loading {
                 images.spinner()
@@ -428,21 +429,21 @@ fn sound_row(
                 of: usize::from(part.of),
                 full,
             };
-            Some(super::audio::head_row(
-                view, file, INDENT, width, spinner, theme, at,
-            ))
+            let head = super::audio::head_row(view, file, INDENT, width, spinner, speed, theme, at);
+            Some((head.line, head.speed_cols))
         }
-        (false, true) => super::audio::wave(view, waveform, INDENT, width, theme),
-        (false, false) => {
-            super::audio::wave(view, waveform, INDENT, width, theme).map(|_| Line::default())
+        (false, true) => {
+            super::audio::wave(view, waveform, INDENT, width, theme).map(|line| (line, None))
         }
+        (false, false) => super::audio::wave(view, waveform, INDENT, width, theme)
+            .map(|_| (Line::default(), None)),
     };
     if part.dot
-        && let Some(line) = &mut line
+        && let Some((line, _)) = &mut out
     {
         put_dot(line, theme);
     }
-    line
+    out
 }
 
 /// What decides whether a message gets a link preview under it.
@@ -1718,6 +1719,7 @@ fn renumber_hit(id: HitId, to: usize) -> HitId {
         | HitId::StickerRow(_)
         | HitId::StickerPackGlobal
         | HitId::EmojiPackGlobal
+        | HitId::EmojiCategory(_)
         | HitId::DetailsFlip
         | HitId::DetailsCopy
         | HitId::DoctorCopy
@@ -1740,6 +1742,7 @@ fn renumber_hit(id: HitId, to: usize) -> HitId {
         | HitId::ReminderDue
         | HitId::StatusMentions
         | HitId::StatusPlayback
+        | HitId::AudioSpeed
         | HitId::StatusRecording
         | HitId::StatusUpload
         | HitId::UpdateReload
@@ -2070,6 +2073,18 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
             return;
         }
     }
+    // Someone's identity changed: said above the messages, never in the way of sending.
+    if !room.is_pending()
+        && let Some(banner) = app.identities.banner(&room.id)
+    {
+        let banner_rect = Rect::new(inner.x, inner.y, inner.width, 1);
+        super::identity::draw_banner(frame, &mut app.hits, theme, banner_rect, banner);
+        inner.y += 1;
+        inner.height = inner.height.saturating_sub(1);
+        if inner.height == 0 {
+            return;
+        }
+    }
     if room.is_pending() {
         let (prompt, actions): (&str, &[(&str, Action)]) = if room.kind == RoomKind::Invite {
             (
@@ -2325,6 +2340,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
         let kept = row.audio.map_or(0, |part| part.marker).min(rect.width);
         let left = rect.width - kept;
         let room_left = usize::from(left).saturating_sub(if kept > 0 { 2 } else { 0 });
+        let speed = app.audio_bar_speed();
         let sounding = row
             .audio
             .zip(sound)
@@ -2332,10 +2348,10 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
             .and_then(|(part, (at, view))| {
                 let message = room.messages.get(at)?;
                 let widths = (room_left, usize::from(rect.width));
-                sound_row(part, view, message, widths, theme, &mut app.images)
+                sound_row(part, view, speed, message, widths, theme, &mut app.images)
             });
         match &sounding {
-            Some(line) => {
+            Some((line, _)) => {
                 frame.render_widget(&row.line, rect);
                 // What the row said is gone from under the sound, with its underlines
                 // (a link in a file name); the row's colours stay.
@@ -2393,8 +2409,9 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
                 buttons.clear();
             }
         }
-        // All of the row that took the first line's place stops the sound.
-        if let (Some(part), Some(line)) = (row.audio, &sounding)
+        // All of the row that took the first line's place stops the sound; the speed pill
+        // sits on top of it so clicking the speed cycles playback speed instead.
+        if let (Some(part), Some((line, speed_cols))) = (row.audio, &sounding)
             && part.head
             && part.first
         {
@@ -2404,6 +2421,14 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
                 Rect::new(rect.x + start, rect.y, end - start, 1),
                 HitId::PlayMedia(row.source),
             );
+            if let Some((s_start, s_end)) = *speed_cols {
+                let s_start = s_start.min(rect.width);
+                let s_end = s_end.clamp(s_start, rect.width);
+                app.hits.add(
+                    Rect::new(rect.x + s_start, rect.y, s_end - s_start, 1),
+                    HitId::AudioSpeed,
+                );
+            }
         }
     }
 
@@ -4172,8 +4197,16 @@ mod tests {
                 paused: false,
             },
         ] {
-            let line = sound_row(part, view, &room.messages[1], (58, 60), &theme, &mut images)
-                .expect("drawn over");
+            let (line, _) = sound_row(
+                part,
+                view,
+                None,
+                &room.messages[1],
+                (58, 60),
+                &theme,
+                &mut images,
+            )
+            .expect("drawn over");
             assert!(line.to_string().starts_with("· ■ "), "{line:?}");
         }
         // The first message's rows have no part of a sound, and no dot.
@@ -4185,5 +4218,122 @@ mod tests {
         assert_eq!(format_call_banner(1), "call in progress · 1 person");
         assert_eq!(format_call_banner(2), "call in progress · 2 people");
         assert_eq!(format_call_banner(5), "call in progress · 5 people");
+    }
+
+    /// The demo's open room, replaced by its "design" room (which it is in), where
+    /// Bob's identity changed too: a banner about the room and one about him.
+    fn replaced_and_warned() -> crate::app::App {
+        let mut app = crate::app::App::demo();
+        let open = app.open_index().expect("a room is open");
+        assert_ne!(app.rooms[open].id, "design");
+        app.rooms[open].lineage = crate::replaced::Lineage {
+            tombstoned: true,
+            successor: Some("design".into()),
+            reason: Some("This room has been replaced".into()),
+            ..crate::replaced::Lineage::default()
+        };
+        let watch = app.identities.watch(app.rooms[open].id.clone());
+        app.identities.listed(
+            watch,
+            vec![crate::identity::ChangedPerson::new(
+                "@bob:example.org".into(),
+                Some("Bob"),
+                false,
+                crate::identity::Warning::Changed,
+            )],
+            1,
+        );
+        app
+    }
+
+    /// The text of row `y` of the buffer, columns `from..to`.
+    fn row_text(buffer: &ratatui::buffer::Buffer, y: u16, from: u16, to: u16) -> String {
+        (from..to)
+            .map(|x| buffer.cell((x, y)).unwrap().symbol().to_owned())
+            .collect()
+    }
+
+    /// Both banners at the top of the chat, the room's first, each on its own row and
+    /// each with its own button; the messages go on below them.
+    #[test]
+    fn an_old_room_where_an_identity_changed_shows_both_banners_80x24() {
+        let mut app = replaced_and_warned();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        let go = app
+            .hits
+            .rect_of(HitId::Do(Action::GoToNewRoom))
+            .expect("the replaced room's button");
+        let accept = app
+            .hits
+            .rect_of(HitId::Do(Action::AcceptIdentity))
+            .expect("the identity banner's button");
+        assert_eq!(accept.y, go.y + 1, "{go:?} {accept:?}");
+        // Each button is on top where it is drawn: a click there is its own.
+        assert_eq!(
+            app.hits.at(go.x, go.y),
+            Some(HitId::Do(Action::GoToNewRoom))
+        );
+        assert_eq!(
+            app.hits.at(accept.x, accept.y),
+            Some(HitId::Do(Action::AcceptIdentity))
+        );
+        let buffer = terminal.backend().buffer().clone();
+        let room_row = row_text(&buffer, go.y, 0, 80);
+        let person_row = row_text(&buffer, accept.y, 0, 80);
+        assert!(
+            room_row.contains("This room continues in design"),
+            "{room_row}"
+        );
+        assert!(
+            person_row.contains("⚠ Bob's identity changed"),
+            "{person_row}"
+        );
+        // The identity banner's words list the people, below the room's banner.
+        let words = app
+            .hits
+            .rect_of(HitId::Do(Action::IdentityChanges))
+            .expect("the identity banner's words");
+        assert_eq!(words.y, accept.y);
+        // The newest message is still there, below both.
+        let newest = (accept.y + 1..24)
+            .find(|&y| row_text(&buffer, y, 0, 80).contains("Shipping a TUI client"))
+            .expect("the messages are drawn below the banners");
+        assert!(newest > accept.y);
+        insta::assert_snapshot!(format!("{}", terminal.backend()));
+    }
+
+    /// A chat too low for everything: what fits is drawn, the room's banner first, the
+    /// identity banner on the next row (the last, where there is no more), a message
+    /// row after them where there is one; nothing panics.
+    #[test]
+    fn a_low_chat_with_both_banners_draws_what_fits() {
+        // Chats of no rows up to five: one, two and three rows among them.
+        for height in 1..=7u16 {
+            let mut app = replaced_and_warned();
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, height)).unwrap();
+            terminal
+                .draw(|f| draw(f, &mut app, f.area(), None))
+                .unwrap();
+            // The pane's border takes a row above and one below.
+            let inner = height.saturating_sub(2);
+            let go = app.hits.rect_of(HitId::Do(Action::GoToNewRoom));
+            let accept = app.hits.rect_of(HitId::Do(Action::AcceptIdentity));
+            assert_eq!(go.map(|rect| rect.y), (inner >= 1).then_some(1), "{height}");
+            assert_eq!(
+                accept.map(|rect| rect.y),
+                (inner >= 2).then_some(2),
+                "{height}"
+            );
+            if inner >= 3 {
+                // The newest message's last line, on the last row (the scrollbar's
+                // column aside).
+                let buffer = terminal.backend().buffer();
+                let below = row_text(buffer, height - 2, 1, 58);
+                assert!(!below.trim().is_empty(), "{height}: {below:?}");
+            }
+        }
     }
 }

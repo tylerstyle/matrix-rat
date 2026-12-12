@@ -5,6 +5,7 @@ use super::rooms::NO_ACCOUNT;
 use crate::action::Pane;
 use crate::complete::MentionMark;
 use crate::files::Source;
+use crate::identity::{ChangedPerson, Warning};
 use crate::input::{KeyCode, KeyModifiers};
 use crate::lineedit::EditKeys;
 use crate::manage::{Confirm, InfoRow};
@@ -643,6 +644,41 @@ impl App {
                         };
                         self.modal = None;
                         self.mention_user_in_composer(&user_id, &name);
+                    }
+                    UserAction::AcceptIdentity | UserAction::WithdrawVerification => {
+                        let warning = if action == UserAction::AcceptIdentity {
+                            Warning::Changed
+                        } else {
+                            Warning::VerifiedChanged
+                        };
+                        let person = {
+                            let Some(Modal::UserInfo(popup)) = &mut self.modal else {
+                                return;
+                            };
+                            popup.clear_subprompts();
+                            popup.error = None;
+                            popup.notice = None;
+                            ChangedPerson {
+                                user_id: popup.user_id.clone(),
+                                name: crate::text::truncate(
+                                    &sanitize_line(&popup.display_name()),
+                                    crate::identity::NAME_MAX,
+                                ),
+                                warning,
+                            }
+                        };
+                        if let Some(request) = self.resolve_identity(person)
+                            && let Some(Modal::UserInfo(popup)) = &mut self.modal
+                        {
+                            popup.wait_for(
+                                UserPending::Identity(request),
+                                if warning == Warning::Changed {
+                                    "Accepting…"
+                                } else {
+                                    "Withdrawing…"
+                                },
+                            );
+                        }
                     }
                     UserAction::Verify => {
                         if self.verify.active().is_some() {

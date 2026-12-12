@@ -67,6 +67,11 @@ impl Paths {
         self.data_dir.join("saved.json")
     }
 
+    /// Recently used emoji for the picker, per profile (owner-only).
+    pub fn recent_emoji_file(&self) -> PathBuf {
+        self.data_dir.join("recent-emoji.json")
+    }
+
     pub fn lock_file(&self) -> PathBuf {
         self.data_dir.join("lock")
     }

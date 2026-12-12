@@ -69,6 +69,162 @@ pub const WAVE_BARS: usize = 24;
 /// How far the seek keys jump, in seconds.
 pub const SEEK_SECONDS: i32 = 5;
 
+/// Playback speed for voice and audio messages (`audio_speed` setting).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PlaybackSpeed {
+    #[default]
+    X1,
+    X1_25,
+    X1_5,
+    X2,
+}
+
+impl PlaybackSpeed {
+    pub const ALL: [Self; 4] = [Self::X1, Self::X1_25, Self::X1_5, Self::X2];
+
+    /// Multiplier for playback engines (`HTMLMediaElement.playbackRate`, elapsed estimate).
+    pub fn factor(self) -> f64 {
+        match self {
+            Self::X1 => 1.0,
+            Self::X1_25 => 1.25,
+            Self::X1_5 => 1.5,
+            Self::X2 => 2.0,
+        }
+    }
+
+    /// Value persisted in `config.toml` / browser storage.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::X1 => "1x",
+            Self::X1_25 => "1.25x",
+            Self::X1_5 => "1.5x",
+            Self::X2 => "2x",
+        }
+    }
+
+    /// Label shown on the audio bar, palette, and Settings.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::X1 => "1×",
+            Self::X1_25 => "1.25×",
+            Self::X1_5 => "1.5×",
+            Self::X2 => "2×",
+        }
+    }
+
+    /// Numeric string for mpv `--speed=` and IPC `set_property speed`.
+    pub fn mpv_value(self) -> &'static str {
+        match self {
+            Self::X1 => "1",
+            Self::X1_25 => "1.25",
+            Self::X1_5 => "1.5",
+            Self::X2 => "2",
+        }
+    }
+
+    /// Numeric string for ffplay `-af atempo=`.
+    pub fn atempo_value(self) -> &'static str {
+        match self {
+            Self::X1 => "1.0",
+            Self::X1_25 => "1.25",
+            Self::X1_5 => "1.5",
+            Self::X2 => "2.0",
+        }
+    }
+
+    /// Next speed in the cycle (`1× → 1.25× → 1.5× → 2× → 1×`).
+    pub fn next(self) -> Self {
+        self.step(1)
+    }
+
+    /// Steps forward or backward round the four speeds.
+    pub fn step(self, delta: isize) -> Self {
+        let at = Self::ALL.iter().position(|s| *s == self).unwrap_or(0) as isize;
+        Self::ALL[(at + delta).rem_euclid(Self::ALL.len() as isize) as usize]
+    }
+
+    /// Parses a speed written in config (`"1x"`, `"1.25x"`, `"1.5×"`, `"2"`, etc.).
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        let core = trimmed
+            .strip_suffix(['x', 'X', '×'])
+            .unwrap_or(trimmed)
+            .trim();
+        match core {
+            "1" | "1.0" => Some(Self::X1),
+            "1.25" => Some(Self::X1_25),
+            "1.5" | "1.50" => Some(Self::X1_5),
+            "2" | "2.0" => Some(Self::X2),
+            _ => None,
+        }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for PlaybackSpeed {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = PlaybackSpeed;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("one of \"1x\", \"1.25x\", \"1.5x\", \"2x\"")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                PlaybackSpeed::parse(v)
+                    .ok_or_else(|| E::invalid_value(serde::de::Unexpected::Str(v), &self))
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                match v {
+                    1 => Ok(PlaybackSpeed::X1),
+                    2 => Ok(PlaybackSpeed::X2),
+                    _ => Err(E::invalid_value(serde::de::Unexpected::Signed(v), &self)),
+                }
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                match v {
+                    1 => Ok(PlaybackSpeed::X1),
+                    2 => Ok(PlaybackSpeed::X2),
+                    _ => Err(E::invalid_value(serde::de::Unexpected::Unsigned(v), &self)),
+                }
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                if v == 1.0 {
+                    Ok(PlaybackSpeed::X1)
+                } else if v == 1.25 {
+                    Ok(PlaybackSpeed::X1_25)
+                } else if v == 1.5 {
+                    Ok(PlaybackSpeed::X1_5)
+                } else if v == 2.0 {
+                    Ok(PlaybackSpeed::X2)
+                } else {
+                    Err(E::invalid_value(serde::de::Unexpected::Float(v), &self))
+                }
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+/// How (or whether) a player applies playback speed changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpeedSupport {
+    /// Applies immediately while playing (mpv, browser).
+    Live,
+    /// Applies from the next play (ffplay).
+    NextPlay,
+    /// Player cannot change playback speed (paplay, pw-play, aplay, unknown custom).
+    Unsupported,
+}
+
 /// The browser has no folder a sound could be played from: it is handed the bytes
 /// ([`Fetched::Bytes`]) instead.
 #[cfg(target_family = "wasm")]
@@ -162,6 +318,15 @@ impl Player {
         self.kind == Kind::Mpv
     }
 
+    /// Whether this player supports playback speed, and whether it applies live.
+    pub fn speed_support(&self) -> SpeedSupport {
+        match self.kind {
+            Kind::Mpv => SpeedSupport::Live,
+            Kind::Ffplay => SpeedSupport::NextPlay,
+            Kind::PwPlay | Kind::Paplay | Kind::Aplay | Kind::Other => SpeedSupport::Unsupported,
+        }
+    }
+
     /// The name of its program, for the settings.
     pub fn name(&self) -> String {
         self.program
@@ -170,23 +335,70 @@ impl Player {
             .unwrap_or_default()
     }
 
-    /// The program and its arguments, the file last. `socket`: where mpv opens its
-    /// control socket (left out for other players). No shell is involved.
-    pub fn argv(&self, file: &Path, socket: Option<&Path>) -> (PathBuf, Vec<OsString>) {
+    /// The speed that [`Player::argv`] actually applies for `speed` on this player
+    /// (for `started_speed` clock scaling and bar display).
+    pub fn applied_speed(&self, speed: PlaybackSpeed) -> PlaybackSpeed {
+        match self.kind {
+            Kind::Mpv => speed,
+            Kind::Ffplay => {
+                if speed == PlaybackSpeed::X1 {
+                    return PlaybackSpeed::X1;
+                }
+                let args: &[String] = if self.custom { &self.args } else { &[] };
+                match args.iter().rposition(|a| a == "-af") {
+                    Some(i) if i + 1 >= args.len() => PlaybackSpeed::X1,
+                    _ => speed,
+                }
+            }
+            Kind::PwPlay | Kind::Paplay | Kind::Aplay | Kind::Other => PlaybackSpeed::X1,
+        }
+    }
+
+    /// The program, its arguments (the file last), and the speed actually applied.
+    /// `socket`: where mpv opens its control socket (left out for other players).
+    /// `mpv` always receives `--speed=<v>` (even at `1×`, overriding any user config or
+    /// custom `--speed=`); `ffplay` appends `,atempo=<v>` to the last user `-af` (or adds
+    /// `-af atempo=<v>`) when not `1×`. No shell is involved.
+    pub fn argv(
+        &self,
+        file: &Path,
+        socket: Option<&Path>,
+        speed: PlaybackSpeed,
+    ) -> (PathBuf, Vec<OsString>, PlaybackSpeed) {
         let mut args: Vec<OsString> = if self.custom {
             self.args.iter().map(OsString::from).collect()
         } else {
             self.kind.quiet_args().iter().map(OsString::from).collect()
         };
-        if self.kind == Kind::Mpv
-            && let Some(socket) = socket
-        {
-            let mut arg = OsString::from("--input-ipc-server=");
-            arg.push(socket);
-            args.push(arg);
+        let mut applied = PlaybackSpeed::X1;
+        if self.kind == Kind::Mpv {
+            if let Some(socket) = socket {
+                let mut arg = OsString::from("--input-ipc-server=");
+                arg.push(socket);
+                args.push(arg);
+            }
+            args.push(OsString::from(format!("--speed={}", speed.mpv_value())));
+            applied = speed;
+        } else if self.kind == Kind::Ffplay && speed != PlaybackSpeed::X1 {
+            let filter = format!("atempo={}", speed.atempo_value());
+            if let Some(last_af) = args.iter().rposition(|arg| arg == "-af") {
+                if let Some(val) = args.get_mut(last_af + 1) {
+                    if val.is_empty() {
+                        *val = OsString::from(filter);
+                    } else {
+                        val.push(",");
+                        val.push(filter);
+                    }
+                    applied = speed;
+                }
+            } else {
+                args.push(OsString::from("-af"));
+                args.push(OsString::from(filter));
+                applied = speed;
+            }
         }
         args.push(file.as_os_str().to_owned());
-        (self.program.clone(), args)
+        (self.program.clone(), args, applied)
     }
 
     /// A player made of any program, for tests: started as a custom command would be.
@@ -369,6 +581,8 @@ pub enum Control {
     TogglePause,
     /// Jump by this many seconds, back where negative (mpv, the browser).
     Seek(i32),
+    /// Change playback speed while playing (mpv, the browser).
+    SetSpeed(PlaybackSpeed),
     Stop,
 }
 
@@ -432,6 +646,8 @@ pub struct Request {
     /// Where mpv opens its control socket: named by the shell that starts the player
     /// (`App` leaves it out). `None` for other players, or when no path would do.
     pub socket: Option<PathBuf>,
+    /// Playback speed when this sound starts.
+    pub speed: PlaybackSpeed,
     /// Closed by the app (dropped): stop.
     pub control: UnboundedReceiver<Control>,
 }
@@ -443,6 +659,7 @@ impl fmt::Debug for Request {
             .field("id", &self.id)
             .field("player", &self.player)
             .field("socket", &self.socket.is_some())
+            .field("speed", &self.speed)
             .finish_non_exhaustive()
     }
 }
@@ -544,5 +761,34 @@ mod tests {
         assert_eq!(played(secs(1), secs(12), 0), 0);
         assert_eq!(played(secs(0), Duration::ZERO, 10), 0);
         assert_eq!(played(secs(1), Duration::ZERO, 10), 10);
+    }
+
+    #[test]
+    fn playback_speed_cycle_parse_and_values() {
+        assert_eq!(PlaybackSpeed::X1.next(), PlaybackSpeed::X1_25);
+        assert_eq!(PlaybackSpeed::X1_25.next(), PlaybackSpeed::X1_5);
+        assert_eq!(PlaybackSpeed::X1_5.next(), PlaybackSpeed::X2);
+        assert_eq!(PlaybackSpeed::X2.next(), PlaybackSpeed::X1);
+        assert_eq!(PlaybackSpeed::X1.step(-1), PlaybackSpeed::X2);
+        assert_eq!(PlaybackSpeed::X1_25.label(), "1.25×");
+        assert_eq!(PlaybackSpeed::X1_5.name(), "1.5x");
+        assert_eq!(PlaybackSpeed::X2.factor(), 2.0);
+        for (raw, expected) in [
+            ("1x", Some(PlaybackSpeed::X1)),
+            ("1×", Some(PlaybackSpeed::X1)),
+            ("1.0", Some(PlaybackSpeed::X1)),
+            ("1.25x", Some(PlaybackSpeed::X1_25)),
+            ("1.25×", Some(PlaybackSpeed::X1_25)),
+            ("1.5X", Some(PlaybackSpeed::X1_5)),
+            ("1.50", Some(PlaybackSpeed::X1_5)),
+            ("2x", Some(PlaybackSpeed::X2)),
+            ("2.0x", Some(PlaybackSpeed::X2)),
+            ("0.5x", None),
+            ("3x", None),
+            ("fast", None),
+            ("", None),
+        ] {
+            assert_eq!(PlaybackSpeed::parse(raw), expected, "{raw:?}");
+        }
     }
 }
