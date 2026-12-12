@@ -189,7 +189,7 @@ new `matrix-rat push-gateway`.
     server's is named. Playing a video on a phone stays limited to 100 MB.
   - In headless Chromium a 70 MB file went up in one upload while the page's WebAssembly
     memory grew by about 2.2 MB, and another session decrypted it whole.
-    <!-- TODO: the user's iPhone and iPad check of big uploads (PLAN §6.1) -->
+    Not yet tried on a real iPhone or iPad.
 - **Notifications while the browser app is closed** (Web Push), where your account's server
   offers them. **Settings → Notifications when closed** (in the command palette too: type
   `push`) is off until you switch it on, on each device. It is offered only where your
@@ -212,7 +212,8 @@ new `matrix-rat push-gateway`.
     removes the subscription and tells the homeserver to stop.
   - **On iPhone and iPad** it needs iOS 16.4 or later and the app on the Home Screen
     (Share → Add to Home Screen); in Safari the setting says so ("Home Screen app only").
-    <!-- TODO: the user's iPhone and iPad check of push (PLAN §6.1); not tried on a real device or push service yet -->
+    Tried so far in headless Chromium against the gateway, not yet on a real phone or
+    through a real push service.
   - The browser's doctor has a line for it, **Notifications when closed**.
 - **`matrix-rat push-gateway`, for those who run a homeserver.** A homeserver does not push
   to a browser itself: it hands a notification to a push gateway, which passes it on to the
@@ -312,11 +313,15 @@ new `matrix-rat push-gateway`.
   file (attach it again). Small files keep the send queue's retries.
 - **Not yet**: calls, and converting HEVC videos in the page; both moved to a later
   version.
-- **Size**: <!-- TODO: measured on the release build (`.agents/release-tools/measure-size.sh`) --> TODO.
-- **Testing**: 2,759 unit tests (`matrix-rat` 7, `matrix-rat-engine` 2,573, `matrix-rat-web`
-  179, plus 3 unit and 6 doc-tests in vendored `ratzilla`), 37 browser-tool tests and 27
-  tests of the release workflow, all passing on the release branch.
-  <!-- TODO: the server suites on Continuwuity and Tuwunel 2.1 (their count); the headless Chromium checks (0 CSP violations, 0 console errors); the user's iPhone and iPad pass -->
+- **Size**: the first visit loads about 7.38 MiB compressed (7.06 MiB for the 18.23 MiB
+  WebAssembly module; 18.76 MiB uncompressed across 16 published files); later visits
+  start from the browser's cache.
+- **Testing**: 2,761 unit tests (`matrix-rat` 7, `matrix-rat-engine` 2,575, `matrix-rat-web`
+  179, plus 3 unit and 6 doc-tests in vendored `ratzilla`), 92 tests against a real
+  homeserver (the whole server suite passing in one run on Continuwuity 26.11 and in one on
+  Tuwunel 2.1), 37 browser-tool tests and 27 tests of the release workflow, and 367 headless
+  Chromium checks (0 CSP violations, 0 console errors). Not yet tried on a real iPhone or
+  iPad: push and big uploads.
   New among them: notices drawn at 80 and 40 columns, and `/notice` sent and edited; tables at every width from 2 to 80 columns, with hostile cells; the
   edit history's validity rules; the recently used emoji's file; the upgrade and the
   replaced rooms' list; identity warnings in many rooms at once; the recovery key's
