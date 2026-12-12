@@ -1031,12 +1031,7 @@ async fn load_sdk_packs(
                 })
                 .collect();
             rescued.sort_by(|a, b| a.state_key.cmp(&b.state_key));
-            for pack in rescued {
-                out.push(pack);
-                if out.len() >= MAX_PACKS {
-                    break;
-                }
-            }
+            place_rescued(&mut out, rescued, room.room_id().as_str());
         }
         if out.len() < MAX_PACKS {
             let mut seen_ids: HashSet<String> = out.iter().map(|pack| pack.id.clone()).collect();
@@ -1052,6 +1047,19 @@ async fn load_sdk_packs(
         return out;
     }
     load_global_stable_packs(client, left).await
+}
+
+/// Puts the open room's packs that only the fallback found (`rescued`, sorted) where
+/// `image_packs` puts a room's own packs: after the globally enabled ones and the room's
+/// others, before the packs of its spaces. A space's pack can reach the store before the
+/// room's own, and the room's shortcodes must still win over its spaces'.
+fn place_rescued(out: &mut Vec<EmotePack>, rescued: Vec<EmotePack>, room_id: &str) {
+    let at = out
+        .iter()
+        .position(|pack| !pack.is_enabled_globally && pack.room_id.as_deref() != Some(room_id))
+        .unwrap_or(out.len());
+    let room_left = MAX_PACKS.saturating_sub(out.len());
+    out.splice(at..at, rescued.into_iter().take(room_left));
 }
 
 /// The legacy `im.ponies.room_emotes` packs of one room, with their state keys. What the
@@ -1695,6 +1703,58 @@ mod tests {
         let mut bad_key = raw_event;
         bad_key["state_key"] = Value::String("k".repeat(256));
         assert!(parse_raw_room_image_pack(&bad_key.to_string(), rid, "Fallback", false).is_none());
+    }
+
+    #[test]
+    fn a_rooms_late_pack_goes_before_its_spaces_packs() {
+        let pack = |room: &str, key: &str, enabled: bool| EmotePack {
+            id: format!("{room}|{key}"),
+            room_id: Some(room.to_owned()),
+            state_key: Some(key.to_owned()),
+            is_enabled_globally: enabled,
+            ..EmotePack::default()
+        };
+        let ids = |packs: &[EmotePack]| packs.iter().map(|p| p.id.clone()).collect::<Vec<_>>();
+        let room = "!room:example.org";
+
+        // The race: the space's pack was in the store, the room's own came a moment later.
+        let mut out = vec![pack("!space:example.org", "", false)];
+        place_rescued(&mut out, vec![pack(room, "late", false)], room);
+        assert_eq!(ids(&out), ["!room:example.org|late", "!space:example.org|"]);
+
+        // Globally enabled packs stay first, the room's others before its late ones.
+        let mut out = vec![
+            pack("!other:example.org", "fav", true),
+            pack(room, "a", false),
+            pack("!space:example.org", "", false),
+        ];
+        place_rescued(&mut out, vec![pack(room, "b", false)], room);
+        assert_eq!(
+            ids(&out),
+            [
+                "!other:example.org|fav",
+                "!room:example.org|a",
+                "!room:example.org|b",
+                "!space:example.org|"
+            ]
+        );
+
+        // Nothing else listed: they simply follow.
+        let mut out = vec![pack(room, "a", false)];
+        place_rescued(&mut out, vec![pack(room, "b", false)], room);
+        assert_eq!(ids(&out), ["!room:example.org|a", "!room:example.org|b"]);
+
+        // The cap holds.
+        let mut out: Vec<EmotePack> = (0..MAX_PACKS - 1)
+            .map(|i| pack("!space:example.org", &i.to_string(), false))
+            .collect();
+        place_rescued(
+            &mut out,
+            vec![pack(room, "a", false), pack(room, "b", false)],
+            room,
+        );
+        assert_eq!(out.len(), MAX_PACKS);
+        assert_eq!(out[0].id, "!room:example.org|a");
     }
 
     #[test]
