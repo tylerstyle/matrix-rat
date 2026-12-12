@@ -289,7 +289,7 @@ new `matrix-rat push-gateway`.
 - **A room's own custom emoji win over its spaces'.** When a room's own emoji pack loaded a
   moment after its spaces' packs, it was put after them, so a space's shortcode took the
   place of the room's own. A room's late packs now go before its spaces' (after the packs
-  you use in all rooms), as the Matrix library orders them. In 1.5 too.
+  you use in all rooms), as the Matrix library orders them. 1.5 had this too.
 - **A popup's left border** was missing on rows where an emoji or another wide character
   stood just left of it; that character is blanked now. In both apps.
 - **Voice messages encoded by ffmpeg** (the terminal app, where `opusenc` is not installed)
@@ -313,11 +313,11 @@ new `matrix-rat push-gateway`.
 - **Not yet**: calls, and converting HEVC videos in the page; both moved to a later
   version.
 - **Size**: <!-- TODO: measured on the release build (`.agents/release-tools/measure-size.sh`) --> TODO.
-- **Testing**: 2,755 unit tests (`matrix-rat` 7, `matrix-rat-engine` 2,569, `matrix-rat-web`
+- **Testing**: 2,759 unit tests (`matrix-rat` 7, `matrix-rat-engine` 2,573, `matrix-rat-web`
   179, plus 3 unit and 6 doc-tests in vendored `ratzilla`), 37 browser-tool tests and 27
   tests of the release workflow, all passing on the release branch.
-  <!-- TODO: counts again once notices is merged; the server suites on Continuwuity and Tuwunel 2.1; the headless Chromium checks (0 CSP violations, 0 console errors); the user's iPhone and iPad pass -->
-  New among them: tables at every width from 2 to 80 columns, with hostile cells; the
+  <!-- TODO: the server suites on Continuwuity and Tuwunel 2.1 (their count); the headless Chromium checks (0 CSP violations, 0 console errors); the user's iPhone and iPad pass -->
+  New among them: notices drawn at 80 and 40 columns, and `/notice` sent and edited; tables at every width from 2 to 80 columns, with hostile cells; the
   edit history's validity rules; the recently used emoji's file; the upgrade and the
   replaced rooms' list; identity warnings in many rooms at once; the recovery key's
   steps, its file and its leave guard; the push gateway against RFC 8291's own example and
