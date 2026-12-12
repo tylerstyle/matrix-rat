@@ -226,6 +226,11 @@ pub enum Action {
     LastRoom,
     /// Pre-fill `/goto ` in the composer (stashing any existing draft) to jump to a date.
     JumpToDate,
+    /// Go to the room the open room continues in (it was upgraded or replaced): joins it
+    /// first if need be. Only ever joined by this action, never on its own.
+    GoToNewRoom,
+    /// Go back to the room the open room continues (the room it was upgraded from).
+    GoToOldRoom,
 }
 
 impl Action {
@@ -300,6 +305,8 @@ impl Action {
             | Action::JumpToDate
             | Action::ToggleUnread
             | Action::OpenPinned
+            | Action::GoToNewRoom
+            | Action::GoToOldRoom
             | Action::CloseChat => true,
 
             Action::Quit
