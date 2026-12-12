@@ -59,8 +59,8 @@ fn joined(category: RoomCategory) -> bool {
 impl App {
     /// The room list without the rooms that continue in a room we are in. The open room
     /// stays while it is open, and so does an old room just asked for, and one with a
-    /// voice message being recorded for it, files waiting there or a send from there
-    /// not answered yet.
+    /// voice message being recorded for it, files waiting there, a send from there not
+    /// answered yet or a big upload there.
     pub(super) fn leave_out_replaced(&mut self, summaries: Vec<RoomSummary>) -> Vec<RoomSummary> {
         // A room left out that is not even in the worker's list any more is gone (left,
         // forgotten): its drafts go with it, as those of any room that goes.
@@ -124,11 +124,15 @@ impl App {
 
     /// Something of the user's is on its way to room `room_id`: a voice message being
     /// recorded for it, files waiting there to be sent (a saved voice message among
-    /// them), or a send from there not answered yet (a failed one gives its files back
-    /// to the room's list of waiting files, which a room left out would drop). An old
-    /// room stays listed until it is sent or discarded, so that nothing is lost.
+    /// them), a send from there not answered yet (a failed one gives its files back
+    /// to the room's list of waiting files, which a room left out would drop), or a big
+    /// upload there, running or failed (a failed one in a room no longer listed would
+    /// be dropped, with no way to try it again). An old room stays listed until it is
+    /// sent or discarded, so that nothing is lost.
     fn outgoing_for(&self, room_id: &str) -> bool {
-        self.recording_in(room_id) || self.attach.outgoing_in(room_id)
+        self.recording_in(room_id)
+            || self.attach.outgoing_in(room_id)
+            || self.big_uploads.in_room(room_id)
     }
 
     /// Room `room_id` as if it had been left out of the list as replaced without

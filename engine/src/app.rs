@@ -3224,6 +3224,9 @@ impl App {
         self.timeline = TimelineState::default();
         self.row_cache = None;
         self.timeline_rev += 1;
+        // Its big uploads show at once, before its timeline comes again: their stand-ins
+        // were taken out of its messages while another room was open.
+        self.show_big_uploads();
         self.request_timeline();
         self.set_focus(Pane::Composer);
     }

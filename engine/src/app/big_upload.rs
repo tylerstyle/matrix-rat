@@ -55,6 +55,15 @@ impl BigUploads {
     pub(crate) fn running(&self) -> bool {
         self.list.iter().any(BigUpload::running)
     }
+
+    /// Some upload to room `room_id` is on its way or waits to be tried again: the room
+    /// stays listed, where its stand-in and its bar lead. A cancelled one does not
+    /// count: it is no longer shown.
+    pub(super) fn in_room(&self, room_id: &str) -> bool {
+        self.list
+            .iter()
+            .any(|upload| upload.scope.0 == room_id && upload.phase != Phase::Cancelling)
+    }
 }
 
 /// One big file on its way.
@@ -935,6 +944,10 @@ mod tests {
         assert!(matches!(app.upload_progress(), Some((_, Some(0)))));
         app.click_status_upload();
         assert_eq!(app.open_index(), Some(0));
+        assert!(
+            stand_in(&app, 1).is_some(),
+            "shown before the room's timeline comes"
+        );
         timeline(&mut app, vec![remote("one")]);
         assert!(stand_in(&app, 1).is_some());
         // A detached slice around an older message is not the conversation's end.
@@ -951,6 +964,125 @@ mod tests {
             }),
         });
         assert!(stand_in(&app, 1).is_none());
+    }
+
+    /// Alpha replaced by Beta, which is joined: Alpha is left out of the list unless it
+    /// is open or something keeps it.
+    fn replaced() -> MatrixEvent {
+        use crate::matrix::{RoomCategory, RoomSummary};
+        use crate::replaced::Lineage;
+
+        let summary = |id: &str, name: &str, encrypted: bool, lineage: Lineage| RoomSummary {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            category: RoomCategory::Room,
+            notifications: 0,
+            preview: None,
+            server_notifications: 0,
+            mention: false,
+            mentions: 0,
+            unread: false,
+            marked_unread: false,
+            avatar: None,
+            alias: None,
+            direct: false,
+            muted: false,
+            encrypted,
+            call_participants: 0,
+            lineage,
+        };
+        MatrixEvent::Rooms(vec![
+            summary(
+                "!a",
+                "Alpha",
+                true,
+                Lineage {
+                    tombstoned: true,
+                    successor: Some("!b".to_owned()),
+                    ..Lineage::default()
+                },
+            ),
+            summary(
+                "!b",
+                "Beta",
+                false,
+                Lineage {
+                    predecessor: Some("!a".to_owned()),
+                    ..Lineage::default()
+                },
+            ),
+        ])
+    }
+
+    fn listed(app: &App, room_id: &str) -> bool {
+        app.rooms.iter().any(|room| room.id == room_id)
+    }
+
+    fn open(app: &mut App, room_id: &str) {
+        let at = app.rooms.iter().position(|room| room.id == room_id);
+        app.show_room(at.expect("listed"));
+    }
+
+    /// A replaced room stays listed while a big upload is on its way there or waits to
+    /// be tried again, also with another room open: its bar leads there, and a failure
+    /// is kept to be tried again. Once it is sent, the room leaves the list.
+    #[test]
+    fn a_replaced_room_stays_listed_while_its_big_upload_runs_or_waits() {
+        let (mut app, mut receiver) = connected();
+        app.on_matrix(replaced());
+        assert_eq!(app.room_id().as_deref(), Some("!a"));
+        app.on_files(vec![big("film.mp4")]);
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(starts(&commands(&mut receiver)).len(), 1);
+        open(&mut app, "!b");
+        app.on_tick();
+        app.on_matrix(replaced());
+        assert!(listed(&app, "!a"), "left out while it uploads");
+        assert!(matches!(app.upload_progress(), Some((_, Some(_)))));
+
+        // It fails with another room open: kept, to be tried again.
+        app.on_matrix(update(1, 1, BigUploadState::Failed("no".into())));
+        app.on_tick();
+        app.on_matrix(replaced());
+        assert!(listed(&app, "!a"), "left out with a failed upload");
+        assert!(format!("{:?}", app.big_uploads).contains("phase: Failed"));
+        assert!(!toast(&app).contains("was not sent"), "{}", toast(&app));
+
+        // Tried again from there; sent with another room open, the room goes.
+        open(&mut app, "!a");
+        timeline(&mut app, vec![remote("one")]);
+        app.timeline.selected = Some(app.messages().len() - 1);
+        app.perform(Action::Reply);
+        assert_eq!(starts(&commands(&mut receiver))[0].1, 2);
+        open(&mut app, "!b");
+        app.on_tick();
+        assert!(listed(&app, "!a"));
+        app.on_matrix(update(1, 2, BigUploadState::Sent));
+        assert!(!listed(&app, "!a"), "listed once sent");
+        assert!(app.is_left_out("!a"));
+    }
+
+    /// A replaced room's failed big upload discarded, or a running one cancelled (its
+    /// answer not in yet), keeps it listed no longer once another room is open.
+    #[test]
+    fn a_replaced_room_leaves_the_list_once_its_big_upload_is_discarded_or_cancelled() {
+        for cancel in [false, true] {
+            let (mut app, mut receiver) = connected();
+            app.on_matrix(replaced());
+            app.on_files(vec![big("film.mp4")]);
+            key(&mut app, KeyCode::Enter);
+            commands(&mut receiver);
+            if !cancel {
+                app.on_matrix(update(1, 1, BigUploadState::Failed("no".into())));
+            }
+            app.timeline.selected = Some(app.messages().len() - 1);
+            app.perform(Action::Delete);
+            assert_eq!(cancels(&commands(&mut receiver)).len(), usize::from(cancel));
+            assert!(stand_in(&app, 1).is_none());
+            open(&mut app, "!b");
+            app.on_tick();
+            assert!(!listed(&app, "!a"), "cancel: {cancel}");
+        }
     }
 
     /// Logging out forgets the uploads (the worker stops them); an answer from before
