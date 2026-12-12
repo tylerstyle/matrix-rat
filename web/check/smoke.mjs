@@ -13601,7 +13601,7 @@ if (fixturesDir && part("files")) {
     });
   }
   const hugeToast = !!hugeChooser && (await page.waitFor(
-    (t) => t.includes("huge.bin is") && t.includes("too large to send from the browser (limit 105 MB)"),
+    (t) => t.includes("huge.bin is") && t.includes("too large to send from the browser (limit 104 MB)"),
     "huge.bin refused"));
   const hugeReads = await page.eval("window.__reads.slice()");
   ok("too-large file (picker): named as too large and never read",
