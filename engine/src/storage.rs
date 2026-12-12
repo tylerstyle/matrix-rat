@@ -35,6 +35,8 @@ pub enum Key {
     Notes,
     /// The saved messages and their reminders (`saved.json`), the profile's own.
     Saved,
+    /// Recently used emoji (`recent-emoji.json`), the profile's own.
+    RecentEmoji,
 }
 
 /// Hand-written: a theme's name is the user's own choice.
@@ -45,6 +47,7 @@ impl std::fmt::Debug for Key {
             Self::Theme(_) => "Theme(..)",
             Self::Notes => "Notes",
             Self::Saved => "Saved",
+            Self::RecentEmoji => "RecentEmoji",
         })
     }
 }
@@ -135,6 +138,7 @@ pub struct FsStorage {
     themes_dir: PathBuf,
     notes_file: PathBuf,
     saved_file: PathBuf,
+    recent_emoji_file: PathBuf,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -159,6 +163,7 @@ impl FsStorage {
             themes_dir: paths.themes_dir(),
             notes_file: paths.notes_file(),
             saved_file: paths.saved_file(),
+            recent_emoji_file: paths.recent_emoji_file(),
         }
     }
 
@@ -176,6 +181,7 @@ impl FsStorage {
             Key::Theme(name) => self.themes_dir.join(format!("{name}.toml")),
             Key::Notes => self.notes_file.clone(),
             Key::Saved => self.saved_file.clone(),
+            Key::RecentEmoji => self.recent_emoji_file.clone(),
         }
     }
 }
@@ -227,6 +233,10 @@ impl Storage for FsStorage {
             Key::Saved => {
                 Ok(read_bounded(&path, crate::saved::MAX_FILE_BYTES)?.map(String::into_bytes))
             }
+            Key::RecentEmoji => {
+                Ok(read_bounded(&path, crate::emoji::MAX_RECENT_FILE_BYTES)?
+                    .map(String::into_bytes))
+            }
         }
     }
 
@@ -247,7 +257,7 @@ impl Storage for FsStorage {
                     .with_context(|| format!("could not write {}", path.display()))
             }
             Key::Notes => Ok(write_owner_only(&path, bytes)?),
-            Key::Saved => Ok(write_private(&path, bytes)?),
+            Key::Saved | Key::RecentEmoji => Ok(write_private(&path, bytes)?),
         }
     }
 
@@ -255,7 +265,7 @@ impl Storage for FsStorage {
         let path = self.path(key);
         match (key, what) {
             (_, Removal::Value) => Ok(remove_if_there(&path)?),
-            (Key::Saved, Removal::All) => {
+            (Key::Saved | Key::RecentEmoji, Removal::All) => {
                 remove_with_siblings(&path);
                 Ok(())
             }
@@ -475,6 +485,7 @@ impl MemStorage {
             Key::Theme(name) => format!("theme/{name}"),
             Key::Notes => "notes".to_owned(),
             Key::Saved => "saved".to_owned(),
+            Key::RecentEmoji => "recent_emoji".to_owned(),
         }
     }
 
@@ -579,6 +590,7 @@ mod tests {
             themes_dir: dir.join("config").join("themes"),
             notes_file: dir.join("data").join("notes.json"),
             saved_file: dir.join("data").join("saved.json"),
+            recent_emoji_file: dir.join("data").join("recent-emoji.json"),
         }
     }
 
@@ -730,6 +742,7 @@ mod tests {
         )
         .unwrap();
         files.write(&Key::Saved, b"{}").unwrap();
+        files.write(&Key::RecentEmoji, b"{}").unwrap();
         files.write(&Key::Notes, b"{}").unwrap();
         files
             .set_aside(&Key::Saved, "before-repair", Aside::Copy)
@@ -737,9 +750,19 @@ mod tests {
         let data = dir.0.join("data");
         assert_eq!(
             names(&data),
-            ["notes.json", "saved.json", "saved.json.before-repair"]
+            [
+                "notes.json",
+                "recent-emoji.json",
+                "saved.json",
+                "saved.json.before-repair"
+            ]
         );
-        for name in ["notes.json", "saved.json", "saved.json.before-repair"] {
+        for name in [
+            "notes.json",
+            "recent-emoji.json",
+            "saved.json",
+            "saved.json.before-repair",
+        ] {
             assert_eq!(mode(&data.join(name)), 0o600, "{name}");
         }
 
@@ -758,6 +781,7 @@ mod tests {
         std::fs::write(data.join("session.json"), b"x").unwrap();
         files.remove(&Key::Notes, Removal::All).unwrap();
         files.remove(&Key::Saved, Removal::All).unwrap();
+        files.remove(&Key::RecentEmoji, Removal::All).unwrap();
         assert_eq!(names(&data), ["session.json"]);
     }
 

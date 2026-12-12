@@ -1,0 +1,24 @@
+---
+source: engine/src/ui/mod.rs
+expression: s24
+---
+" ☰ Rooms B ² D ⁵ O ¹²  " Hidden by multi-width symbols: [(2, " ")]
+"╭ Emoji ─────────────╮─╮"
+"│ ⌕ type to search…  │││"
+"│ ‹👋🐾🍎🚗⚽💡🔣🏁  │││" Hidden by multi-width symbols: [(4, " "), (6, " "), (8, " "), (10, " "), (12, " "), (14, " "), (16, " "), (18, " ")]
+"│ 🏁 🚩 🎌 🏴 🏳️ 🏳️‍🌈  │││" Hidden by multi-width symbols: [(3, " "), (6, " "), (9, " "), (12, " "), (15, " "), (18, " ")]
+"│ 🏳️‍⚧️ 🏴‍☠️ 🇦🇨 🇦🇩 🇦🇪 🇦🇫  │││" Hidden by multi-width symbols: [(3, " "), (6, " "), (9, " "), (12, " "), (15, " "), (18, " ")]
+"│ 🇦🇬 🇦🇮 🇦🇱 🇦🇲 🇦🇴 🇦🇶  │││" Hidden by multi-width symbols: [(3, " "), (6, " "), (9, " "), (12, " "), (15, " "), (18, " ")]
+"│ 🇦🇷 🇦🇸 🇦🇹 🇦🇺 🇦🇼 🇦🇽  │││" Hidden by multi-width symbols: [(3, " "), (6, " "), (9, " "), (12, " "), (15, " "), (18, " ")]
+"│ 🇦🇿 🇧🇦 🇧🇧 🇧🇩 🇧🇪 🇧🇫  │││" Hidden by multi-width symbols: [(3, " "), (6, " "), (9, " "), (12, " "), (15, " "), (18, " ")]
+"│ 🇧🇬 🇧🇭 🇧🇮 🇧🇯 🇧🇱 🇧🇲  │││" Hidden by multi-width symbols: [(3, " "), (6, " "), (9, " "), (12, " "), (15, " "), (18, " ")]
+"│ 🇧🇳 🇧🇴 🇧🇶 🇧🇷 🇧🇸 🇧🇹  │││" Hidden by multi-width symbols: [(3, " "), (6, " "), (9, " "), (12, " "), (15, " "), (18, " ")]
+"│ 🇧🇻 🇧🇼 🇧🇾 🇧🇿 🇨🇦 🇨🇨  │┃│" Hidden by multi-width symbols: [(3, " "), (6, " "), (9, " "), (12, " "), (15, " "), (18, " ")]
+"│ 🇨🇩 🇨🇫 🇨🇬 🇨🇭 🇨🇮 🇨🇰  │┃│" Hidden by multi-width symbols: [(3, " "), (6, " "), (9, " "), (12, " "), (15, " "), (18, " ")]
+"│ 🇨🇱 🇨🇲 🇨🇳 🇨🇴 🇨🇵 🇨🇶  │┃│" Hidden by multi-width symbols: [(3, " "), (6, " "), (9, " "), (12, " "), (15, " "), (18, " ")]
+"│ chequered flag  :… │┃│"
+"╰───────── Esc close ╯─╯"
+"╭ 3 Message ─ A  ali… ─╮"
+"│ Type a messag… 📎 🙂 │" Hidden by multi-width symbols: [(18, " "), (21, " ")]
+"╰──────────────────────╯"
+" ● demo data  ☰ rooms  " Hidden by multi-width symbols: [(15, " ")]

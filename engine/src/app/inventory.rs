@@ -1760,6 +1760,8 @@ fn every_modal_chord_is_reported_by_app_binds() {
     let plain = |code: KeyCode| KeyEvent::new(code, KeyModifiers::NONE);
     let ctrl_del = KeyEvent::new(KeyCode::Delete, KeyModifiers::CONTROL);
     let alt_bs = KeyEvent::new(KeyCode::Backspace, KeyModifiers::ALT);
+    let alt_left = KeyEvent::new(KeyCode::Left, KeyModifiers::ALT);
+    let alt_right = KeyEvent::new(KeyCode::Right, KeyModifiers::ALT);
 
     let all = fixtures();
     let open = |name: &str, platform: Platform| -> App {
@@ -1791,6 +1793,7 @@ fn every_modal_chord_is_reported_by_app_binds() {
         ("ignored users", &[alt('p'), ctrl('n')]),
         ("poll form", &[ctrl_del, alt_bs]),
         ("context menu", &[plain(KeyCode::Menu)]),
+        ("emoji picker", &[alt_left, alt_right]),
     ];
     for &(name, chords) in cases {
         let app = open(name, Platform::Browser);
@@ -1901,6 +1904,38 @@ fn every_popup_draws_non_empty_at_smallest_phone_sizes() {
                 drawn.join("\n")
             );
         }
+    }
+    // Also verify the emoji picker's touch layout (`coarse_pointer = true`) draws
+    // non-empty at the smallest phone sizes.
+    let emoji_fixture = fixtures()
+        .into_iter()
+        .find(|f| f.name == "emoji picker")
+        .expect("emoji picker fixture");
+    for (w, h) in [(100u16, 8u16), (41, 12), (36, 12)] {
+        let mut base = App::demo();
+        base.set_platform(Platform::Browser);
+        base.set_key_bar(true);
+        base.coarse_pointer = true;
+        base.composer.insert(multi_line_draft);
+        let base_lines = buffer_lines(&render(&mut base, w, h));
+
+        let mut app = App::demo();
+        app.set_platform(Platform::Browser);
+        app.set_key_bar(true);
+        app.coarse_pointer = true;
+        app.composer.insert(multi_line_draft);
+        let _ = render(&mut app, w, h);
+        (emoji_fixture.setup)(&mut app);
+        let drawn = buffer_lines(&render(&mut app, w, h));
+        assert!(
+            drawn != base_lines
+                && app
+                    .hits
+                    .rect_of(HitId::Overlay)
+                    .is_some_and(|r| r.height >= 2),
+            "touch emoji picker drew empty at {w}x{h}:\n{}",
+            drawn.join("\n")
+        );
     }
     assert_eq!(
         seen_variants.len(),
