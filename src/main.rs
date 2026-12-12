@@ -12,11 +12,14 @@
 //! `matrix_rat_engine::cli`.
 
 use std::fmt;
+use std::net::SocketAddr;
+use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use matrix_rat_engine::cli::{
-    agent, config, doctor, lock, logging, logsafe, notify, paths, runtime, shell, theme, watch,
+    agent, config, doctor, lock, logging, logsafe, notify, paths, push, runtime, shell, theme,
+    watch,
 };
 
 #[derive(Parser)]
@@ -142,6 +145,42 @@ enum Command {
         #[arg(long, requires = "from")]
         allow_unverified: bool,
     },
+    /// A Matrix push gateway for the browser app's notifications while it is closed,
+    /// for those who run a homeserver (see the README): it takes the homeserver's
+    /// notifications and sends them on as Web Push, encrypted for each browser.
+    #[command(subcommand)]
+    PushGateway(GatewayCommand),
+}
+
+/// `matrix-rat push-gateway …`.
+#[derive(Clone, PartialEq, Eq, Subcommand)]
+enum GatewayCommand {
+    /// Make the gateway's key (VAPID) and write it to a new file that only you can
+    /// read; print its public key, for the server's .well-known. An existing file is
+    /// never overwritten.
+    Keygen {
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
+    },
+    /// Print the public key of the key in FILE.
+    PublicKey {
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
+    },
+    /// Serve the homeserver's notifications until SIGTERM or Ctrl-C. Logs to standard
+    /// error: counts and kinds, nothing of a notification.
+    Run {
+        /// The address to listen on (`127.0.0.1:8787`): one that only the homeserver
+        /// (through its reverse proxy) can reach.
+        #[arg(long, value_name = "ADDRESS")]
+        listen: SocketAddr,
+        /// The key file `keygen` wrote.
+        #[arg(long, value_name = "FILE")]
+        key: PathBuf,
+        /// A contact for the push services: `mailto:you@example.org` or an https: URL.
+        #[arg(long, value_name = "CONTACT")]
+        subject: String,
+    },
 }
 
 /// Hand-written: a room, a user and a text are private; which command it is, is not.
@@ -155,6 +194,9 @@ impl fmt::Debug for Command {
             Self::Read { .. } => "Read",
             Self::Listen { .. } => "Listen",
             Self::Mcp { .. } => "Mcp",
+            Self::PushGateway(GatewayCommand::Keygen { .. }) => "PushGateway(Keygen)",
+            Self::PushGateway(GatewayCommand::PublicKey { .. }) => "PushGateway(PublicKey)",
+            Self::PushGateway(GatewayCommand::Run { .. }) => "PushGateway(Run)",
         })
     }
 }
@@ -191,6 +233,10 @@ fn main() -> Result<std::process::ExitCode> {
         print!("{template}");
         return Ok(std::process::ExitCode::SUCCESS);
     }
+    // A service of its own: no profile, no folders, no lock.
+    if let Some(Command::PushGateway(command)) = args.command {
+        return push_gateway(command);
+    }
     let paths = paths::Paths::new(&args.profile)?;
     let serve = match args.command {
         Some(Command::Doctor) => {
@@ -200,6 +246,7 @@ fn main() -> Result<std::process::ExitCode> {
             return Ok(std::process::ExitCode::SUCCESS);
         }
         Some(Command::Serve) => true,
+        Some(Command::PushGateway(_)) => return Ok(std::process::ExitCode::from(2)),
         // The clients of a running `serve`: they make no folder, take no lock, open
         // no store and write no log. They end with their own exit codes.
         Some(command) => {
@@ -254,6 +301,40 @@ fn main() -> Result<std::process::ExitCode> {
     result.map(|()| std::process::ExitCode::SUCCESS)
 }
 
+/// `matrix-rat push-gateway …`. It reads no profile and makes no folder; `run` logs to
+/// standard error (a service's journal), the others print what they made.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the entry point of the gateway: the main thread is the runtime's"
+)]
+fn push_gateway(command: GatewayCommand) -> Result<std::process::ExitCode> {
+    match command {
+        GatewayCommand::Keygen { file } => {
+            println!("{}", push::keygen(&file)?);
+            eprintln!("{}", push::keygen_hint());
+        }
+        GatewayCommand::PublicKey { file } => println!("{}", push::public_key(&file)?),
+        GatewayCommand::Run {
+            listen,
+            key,
+            subject,
+        } => {
+            logging::init_stderr()?;
+            tracing::info!(
+                version = env!("CARGO_PKG_VERSION"),
+                "push gateway: starting"
+            );
+            let config = push::Config::new(listen, &key, subject)?;
+            let result = runtime::build_runtime(true)?.block_on(push::run(config));
+            if let Err(err) = &result {
+                tracing::error!(why = %logsafe::kind_any(err), "push gateway: ended with an error");
+            }
+            result?;
+        }
+    }
+    Ok(std::process::ExitCode::SUCCESS)
+}
+
 /// Runs `send`, `read`, `listen` or `mcp` against the profile's `serve` and returns
 /// the exit code. What is wrong is said on standard error, where it is the user's (or
 /// the agent's) to read; nothing is logged. `env_name` is the agent's name from the
@@ -281,7 +362,7 @@ fn client_command(
         Command::Read { room, from, .. }
         | Command::Listen { room, from, .. }
         | Command::Mcp { room, from, .. } => (Some(room), from.as_slice()),
-        Command::Doctor | Command::Serve => return exit::USAGE,
+        Command::Doctor | Command::Serve | Command::PushGateway(_) => return exit::USAGE,
     };
     if let Some(room) = room
         && let Err(what) = client::check_room_arg(room)
@@ -366,7 +447,7 @@ fn client_command(
             }));
             Ok(())
         }
-        Command::Doctor | Command::Serve => return exit::USAGE,
+        Command::Doctor | Command::Serve | Command::PushGateway(_) => return exit::USAGE,
     };
     match outcome {
         Ok(()) => exit::OK,
@@ -617,6 +698,116 @@ mod tests {
                 allow_unverified: false,
             })
         );
+    }
+
+    /// `push-gateway` has three words of its own; what they are given (paths, the
+    /// address, the contact) stays out of debug output.
+    #[test]
+    fn the_push_gateway_is_a_command_of_its_own_and_keeps_its_arguments_private() {
+        assert_eq!(
+            parse(&["push-gateway", "keygen", "/secrets/vapid.key"]).command,
+            Some(Command::PushGateway(GatewayCommand::Keygen {
+                file: "/secrets/vapid.key".into()
+            }))
+        );
+        assert_eq!(
+            parse(&["push-gateway", "public-key", "/secrets/vapid.key"]).command,
+            Some(Command::PushGateway(GatewayCommand::PublicKey {
+                file: "/secrets/vapid.key".into()
+            }))
+        );
+        let run = [
+            "push-gateway",
+            "run",
+            "--listen",
+            "127.0.0.1:8787",
+            "--key",
+            "/secrets/vapid.key",
+            "--subject",
+            "mailto:ops@example.org",
+        ];
+        assert_eq!(
+            parse(&run).command,
+            Some(Command::PushGateway(GatewayCommand::Run {
+                listen: "127.0.0.1:8787".parse().unwrap(),
+                key: "/secrets/vapid.key".into(),
+                subject: "mailto:ops@example.org".into(),
+            }))
+        );
+        let shown = format!("{:?}", parse(&run));
+        for private in ["secrets", "vapid", "8787", "127.0.0.1", "ops@example"] {
+            assert!(!shown.contains(private), "{private} in {shown}");
+        }
+        assert!(shown.contains("PushGateway(Run)"), "{shown}");
+
+        for words in [
+            &["push-gateway"][..],
+            &["push-gateway", "keygen"],
+            &["push-gateway", "public-key"],
+            &["push-gateway", "serve"],
+            &[
+                "push-gateway",
+                "run",
+                "--key",
+                "k",
+                "--subject",
+                "mailto:a@b.c",
+            ],
+            &[
+                "push-gateway",
+                "run",
+                "--listen",
+                "127.0.0.1:1",
+                "--subject",
+                "s",
+            ],
+            &[
+                "push-gateway",
+                "run",
+                "--listen",
+                "127.0.0.1:1",
+                "--key",
+                "k",
+            ],
+            &[
+                "push-gateway",
+                "run",
+                "--listen",
+                "localhost",
+                "--key",
+                "k",
+                "--subject",
+                "s",
+            ],
+        ] {
+            let err =
+                Args::try_parse_from(std::iter::once("matrix-rat").chain(words.iter().copied()))
+                    .expect_err(&format!("{words:?}"));
+            assert_eq!(err.exit_code(), 2, "{words:?}");
+        }
+    }
+
+    /// `keygen` makes no profile's folders and never writes over a file.
+    #[test]
+    fn push_gateway_keygen_writes_a_new_file_only() {
+        let root = std::env::temp_dir().join(format!("mr-main-keygen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("vapid.key");
+        let keygen = || GatewayCommand::Keygen { file: file.clone() };
+        assert_eq!(
+            push_gateway(keygen()).unwrap(),
+            std::process::ExitCode::SUCCESS
+        );
+        let written = std::fs::read_to_string(&file).unwrap();
+        assert!(push_gateway(keygen()).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), written);
+        assert_eq!(
+            push_gateway(GatewayCommand::PublicKey { file: file.clone() }).unwrap(),
+            std::process::ExitCode::SUCCESS
+        );
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// `--from` once for each account of the user: none, one (as it always was) or
