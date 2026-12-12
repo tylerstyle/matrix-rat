@@ -183,6 +183,8 @@ pub enum HitId {
     StickerPackGlobal,
     /// "all rooms" toggle pill in the emoji picker.
     EmojiPackGlobal,
+    /// A category tab on the emoji picker's category bar (index into `EmojiCategory::ALL`).
+    EmojiCategory(usize),
     /// "View source" / "Back to details" in the message details popup.
     DetailsFlip,
     /// "Copy event ID" / "Copy JSON" in the message details popup.

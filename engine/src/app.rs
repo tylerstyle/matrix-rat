@@ -811,6 +811,8 @@ pub struct App {
     pub(crate) keywords: crate::keywords::KeywordsState,
     /// The messages saved for later and their reminders.
     pub(crate) bookmarks: crate::saved::SavedState,
+    /// Recently used emoji kept on this device (`recent-emoji.json` / `mr.recent_emoji`).
+    pub(crate) recent_emoji: crate::emoji::RecentEmoji,
     /// Custom emoji and stickers from image packs.
     pub(crate) emotes: emotes::EmoteState,
     /// Voice and audio played in here: the player, and the sound there is.
@@ -912,6 +914,7 @@ impl std::fmt::Debug for App {
             .field("devices", &self.devices)
             .field("keywords", &self.keywords)
             .field("bookmarks", &self.bookmarks)
+            .field("recent_emoji", &self.recent_emoji)
             .field("emotes", &self.emotes)
             .field("audio", &self.audio)
             .field("notes", &self.notes)
@@ -1208,6 +1211,7 @@ impl App {
             devices: Default::default(),
             keywords: Default::default(),
             bookmarks: Default::default(),
+            recent_emoji: Default::default(),
             emotes: Default::default(),
             audio: Default::default(),
             video: Default::default(),
@@ -2695,6 +2699,14 @@ impl App {
         {
             tracing::warn!(why = %crate::logsafe::kind_any(&err), "could not remove the saved messages");
         }
+        if self.bookmarks.stored
+            && let Err(err) = self
+                .storage
+                .remove(&Key::RecentEmoji, crate::storage::Removal::All)
+        {
+            tracing::warn!(why = %crate::logsafe::kind_any(&err), "could not remove recent emoji");
+        }
+        self.recent_emoji = Default::default();
         self.remove_all_notes();
         self.pending_pastes.clear();
     }
@@ -2996,6 +3008,7 @@ impl App {
         self.bookmarks.waiting.clear();
         self.bookmarks.notices.clear();
         self.bookmarks.confirm = None;
+        self.recent_emoji = Default::default();
         self.reset_emotes();
         self.ringing_call = None;
         if let Some(Modal::New(popup)) = &mut self.modal {
@@ -4658,8 +4671,9 @@ impl App {
                     && let Some(message) = self.messages().get(i)
                 {
                     let mut picker = EmojiPicker::for_reaction(i, message.id.clone());
-                    // Custom emoji too; the packs are loaded now if they were not yet.
+                    // Custom emoji and recently used emoji too; packs load now if needed.
                     self.want_emotes();
+                    picker.set_recent(self.recent_emoji.entries());
                     picker.set_custom(&self.emotes.catalog);
                     self.open_modal(Modal::Emoji(picker));
                 }
@@ -4759,6 +4773,7 @@ impl App {
                     self.set_focus(Pane::Composer);
                     self.want_emotes();
                     let mut picker = EmojiPicker::default();
+                    picker.set_recent(self.recent_emoji.entries());
                     picker.set_custom(&self.emotes.catalog);
                     self.open_modal(Modal::Emoji(picker));
                 }
@@ -5084,6 +5099,27 @@ impl App {
         let Some(Modal::Emoji(picker)) = self.modal.take() else {
             return;
         };
+        if self.recent_emoji.owner().is_none()
+            && let Some(uid) = &self.user_id
+        {
+            self.recent_emoji.set_owner(uid.as_str());
+        }
+        match (pick, custom.as_ref()) {
+            (Pick::Unicode(emoji), _) => {
+                self.recent_emoji.record_unicode(emoji.as_str());
+                if self.bookmarks.stored {
+                    self.recent_emoji.save(self.storage.as_ref());
+                }
+            }
+            (Pick::Custom(_), Some(custom)) => {
+                self.recent_emoji
+                    .record_custom(&custom.shortcode, &custom.url);
+                if self.bookmarks.stored {
+                    self.recent_emoji.save(self.storage.as_ref());
+                }
+            }
+            (Pick::Custom(_), None) => {}
+        }
         let Some((index, id)) = picker.react_to else {
             self.set_focus(Pane::Composer);
             match (pick, custom) {
@@ -5199,6 +5235,12 @@ impl App {
                         self.pick_emoji(selected);
                     }
                     KeyCode::Tab if plain => self.toggle_selected_emoji_pack_global(),
+                    KeyCode::Left if mods == KeyModifiers::ALT || mods == KeyModifiers::SHIFT => {
+                        picker.step_category(-1);
+                    }
+                    KeyCode::Right if mods == KeyModifiers::ALT || mods == KeyModifiers::SHIFT => {
+                        picker.step_category(1);
+                    }
                     KeyCode::Left if plain => picker.step(-1),
                     KeyCode::Right if plain => picker.step(1),
                     KeyCode::Up => picker.step_rows(-1),
@@ -5417,6 +5459,10 @@ impl App {
                 }
                 if self.bookmarks.stored {
                     self.load_saved(&user_id);
+                    self.recent_emoji =
+                        crate::emoji::RecentEmoji::load(self.storage.as_ref(), &user_id);
+                } else {
+                    self.recent_emoji = crate::emoji::RecentEmoji::for_owner(&user_id);
                 }
                 self.load_notes(&user_id);
                 self.user_id = Some(user_id);
@@ -5691,6 +5737,7 @@ impl App {
                 message,
             } => self.on_directory_error(generation, message),
             MatrixEvent::Source { request, result } => self.on_event_source(request, result),
+            MatrixEvent::EditHistory { request, result } => self.on_edit_history(request, result),
             MatrixEvent::RoomPower { room_id, power } => {
                 if let Some(room) = self.rooms.iter_mut().find(|r| r.id == room_id) {
                     room.power = power;
@@ -6277,9 +6324,11 @@ impl App {
                     self.keymap.lookup(context, key) == Some(Action::ContextMenu)
                         && Action::ContextMenu.available_on(self.platform)
                 }
+                Modal::Emoji(_) => {
+                    mods == KeyModifiers::ALT && matches!(code, KeyCode::Left | KeyCode::Right)
+                }
                 Modal::Login(_)
                 | Modal::Recovery(_)
-                | Modal::Emoji(_)
                 | Modal::Verify(_)
                 | Modal::New(_)
                 | Modal::UserInfo(_)
@@ -6868,6 +6917,13 @@ impl App {
                     Some(HitId::InputLabel(target)) => self.click_input(target, None),
                     Some(HitId::Emoji(index)) => self.pick_emoji(index),
                     Some(HitId::EmojiPackGlobal) => self.toggle_selected_emoji_pack_global(),
+                    Some(HitId::EmojiCategory(idx)) => {
+                        if let Some(Modal::Emoji(picker)) = &mut self.modal
+                            && let Some(cat) = crate::emoji::EmojiCategory::ALL.get(idx).copied()
+                        {
+                            picker.set_category(cat);
+                        }
+                    }
                     Some(HitId::Setting(index, delta)) => {
                         if let Some(Modal::Settings(menu)) = &mut self.modal
                             && let Some(setting) = Setting::ALL.get(index).copied()
@@ -7636,7 +7692,7 @@ mod tests {
         app.on_matrix(MatrixEvent::LoggedIn {
             user_id: "@me:example.org".into(),
         });
-        // The account's list, something set aside of it, and kept notes.
+        // The account's list, something set aside of it, recent emoji, and kept notes.
         storage.put(
             &Key::Saved,
             br#"{"version":1,"owner":"@me:example.org","items":[]}"#,
@@ -7644,10 +7700,15 @@ mod tests {
         storage
             .set_aside(&Key::Saved, "damaged", crate::storage::Aside::Copy)
             .unwrap();
+        storage.put(
+            &Key::RecentEmoji,
+            r#"{"version":1,"owner":"@me:example.org","entries":[{"kind":"unicode","emoji":"🚀"}]}"#
+                .as_bytes(),
+        );
         storage.put(&Key::Notes, b"{}");
         storage.put(&Key::Config, b"");
 
-        // A soft logout keeps both.
+        // A soft logout keeps saved, recent emoji, and notes.
         app.on_matrix(MatrixEvent::NeedReauth {
             target: crate::matrix::ReauthTarget {
                 homeserver: "https://example.org".into(),
@@ -7660,34 +7721,166 @@ mod tests {
         });
         assert_eq!(
             storage.names(),
-            ["config", "notes", "saved", "saved.damaged"]
+            ["config", "notes", "recent_emoji", "saved", "saved.damaged"]
         );
-        // A session the server ended (or a restore that failed): the notes go, the
-        // saved messages stay for the same account's next login.
+        // A session the server ended (or a restore that failed): the notes go, while
+        // saved messages and recent emoji stay for the same account's next login (and are
+        // cleared from memory).
         app.on_matrix(MatrixEvent::NeedLogin { reason: None });
-        assert_eq!(storage.names(), ["config", "saved", "saved.damaged"]);
+        assert_eq!(
+            storage.names(),
+            ["config", "recent_emoji", "saved", "saved.damaged"]
+        );
+        assert!(app.recent_emoji.entries().is_empty());
 
-        // Logging out, asked twice: both go the moment the user confirms (the app may
-        // be closed before the worker is done), and what was written meanwhile goes
-        // once the worker has removed the session.
+        // Logging out, asked twice: all account files go the moment the user confirms
+        // (the app may be closed before the worker is done), and what was written
+        // meanwhile goes once the worker has removed the session.
         app.modal = None;
         storage.put(&Key::Notes, b"{}");
         app.on_matrix(MatrixEvent::LoggedIn {
             user_id: "@me:example.org".into(),
         });
+        assert_eq!(
+            app.recent_emoji.entries(),
+            &[crate::emoji::RecentEntry::Unicode {
+                emoji: "🚀".to_owned(),
+            }]
+        );
         let _ = commands_sent(&mut commands);
         app.on_event(key(KeyCode::F(2)));
         app.change_setting(Setting::Logout, 0);
         app.change_setting(Setting::Logout, 0);
         assert_eq!(commands_sent(&mut commands), ["Logout"]);
         assert_eq!(storage.names(), ["config"]);
+        assert!(app.recent_emoji.entries().is_empty());
         storage.put(&Key::Saved, b"{}");
+        storage.put(&Key::RecentEmoji, b"{}");
         storage.put(&Key::Notes, b"{}");
         app.on_matrix(MatrixEvent::LoggedOut);
         assert_eq!(storage.names(), ["config"]);
         app.on_matrix(MatrixEvent::NeedLogin { reason: None });
         assert_eq!(storage.names(), ["config"]);
         assert_eq!(MatrixEvent::LoggedOut.describe(), "LoggedOut");
+    }
+
+    #[test]
+    fn recent_emoji_loads_at_login_drops_other_account_and_steps_categories_in_both_flows() {
+        use crate::emoji::{EmojiCategory, RecentEmoji, RecentEntry};
+        use crate::storage::MemStorage;
+
+        let storage = MemStorage::default();
+        let mut alice_saved = RecentEmoji::for_owner("@alice:example.org");
+        alice_saved.record_unicode("🐙");
+        alice_saved.save(&storage);
+
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            Box::new(storage.clone()),
+            test_probes(),
+            None,
+            ColorScheme::Dark,
+        );
+        app.bookmarks.stored = true;
+        // Before login, nothing is loaded into memory.
+        assert!(app.recent_emoji.entries().is_empty());
+
+        // Login as Alice loads Alice's stored recent emoji.
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:example.org".into(),
+        });
+        assert_eq!(
+            app.recent_emoji.entries(),
+            &[RecentEntry::Unicode {
+                emoji: "🐙".to_owned(),
+            }]
+        );
+
+        // Session ends without logging out, then Bob logs into the same profile:
+        // Alice's recent emoji are dropped, never shown to Bob.
+        app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+        assert!(app.recent_emoji.entries().is_empty());
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@bob:example.org".into(),
+        });
+        assert!(app.recent_emoji.entries().is_empty());
+
+        // Category chords (Alt-←/→ and Shift-←/→) work in both composer and reaction flows.
+        let alt_left = InputEvent::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::ALT));
+        let alt_right = InputEvent::Key(KeyEvent::new(KeyCode::Right, KeyModifiers::ALT));
+        let shift_left = InputEvent::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT));
+        let shift_right = InputEvent::Key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
+
+        // Composer flow (no custom packs -> Custom hidden, wraps Flags <-> All).
+        app.rooms = demo_rooms();
+        app.perform(Action::OpenEmoji);
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::Emoji(p)) if p.react_to.is_none() && p.category == EmojiCategory::All
+        ));
+        app.on_event(alt_right.clone());
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::Emoji(p)) if p.category == EmojiCategory::SmileysAndEmotion
+        ));
+        app.on_event(shift_right.clone());
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::Emoji(p)) if p.category == EmojiCategory::PeopleAndBody
+        ));
+        app.on_event(shift_left.clone());
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::Emoji(p)) if p.category == EmojiCategory::SmileysAndEmotion
+        ));
+        app.on_event(alt_left.clone());
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::Emoji(p)) if p.category == EmojiCategory::All
+        ));
+        app.on_event(alt_left.clone());
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::Emoji(p)) if p.category == EmojiCategory::Flags
+        ));
+        // Picking from composer saves Bob's own recent list (overwriting Alice's file).
+        app.on_event(key(KeyCode::Enter));
+        let bob_reloaded = RecentEmoji::load(&storage, "@bob:example.org");
+        assert_eq!(bob_reloaded.entries().len(), 1);
+        assert!(
+            RecentEmoji::load(&storage, "@alice:example.org")
+                .entries()
+                .is_empty()
+        );
+
+        // Reaction flow: Alt-←/→ and Shift-←/→ also cycle categories.
+        app.perform(Action::Focus(Pane::Timeline));
+        app.timeline.selected = Some(0);
+        app.perform(Action::React);
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::Emoji(p)) if p.react_to.is_some() && p.category == EmojiCategory::All
+        ));
+        app.on_event(shift_right);
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::Emoji(p)) if p.category == EmojiCategory::SmileysAndEmotion
+        ));
+        app.on_event(alt_left);
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::Emoji(p)) if p.category == EmojiCategory::All
+        ));
+        app.on_event(shift_left);
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::Emoji(p)) if p.category == EmojiCategory::Flags
+        ));
+        app.on_event(alt_right);
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::Emoji(p)) if p.category == EmojiCategory::All
+        ));
     }
 
     /// What the app keeps (settings, themes, notes, saved messages) it reads and
@@ -9162,13 +9355,18 @@ mod tests {
         assert_eq!(app.composer.text(), "a👍b");
         assert_eq!(app.focus, Pane::Composer);
 
-        // Arrow keys move through the grid.
+        // Arrow keys move through the grid: row 0 is now the recently used row (`👍`),
+        // so Down enters the main grid before Right/Down/Left picks row 1 col 0 of main.
         app.on_event(alt('e'));
         redraw(&mut app, &mut terminal);
         let columns = match &app.modal {
-            Some(Modal::Emoji(picker)) => picker.columns,
+            Some(Modal::Emoji(picker)) => {
+                assert_eq!(picker.recent_len(), 1);
+                picker.columns
+            }
             _ => unreachable!(),
         };
+        app.on_event(key(KeyCode::Down));
         app.on_event(key(KeyCode::Right));
         app.on_event(key(KeyCode::Down));
         app.on_event(key(KeyCode::Left));
@@ -13336,6 +13534,8 @@ mod tests {
             "!space-secret",
             "Space Secret",
             "Hush",
+            "secret_recent",
+            "🐙",
         ];
         let mut app = App::demo();
         let (handle, _commands) = MatrixHandle::for_test();
@@ -13374,6 +13574,10 @@ mod tests {
             Instant::now(),
         ));
         app.user_id = Some("@self-secret:example.org".into());
+        app.recent_emoji = crate::emoji::RecentEmoji::for_owner("@self-secret:example.org");
+        app.recent_emoji.record_unicode("🐙");
+        app.recent_emoji
+            .record_custom("secret_recent", "mxc://private.example/secret_recent");
         app.own_profile = Some(crate::matrix::OwnProfile {
             display_name: Some("Hush Self".into()),
             avatar: Some("mxc://private.example.org/me".into()),
