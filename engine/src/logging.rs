@@ -122,9 +122,9 @@ mod tests {
         }
     }
 
-    /// `EnvFilter` matches targets by prefix, so `off,matrix_rat=info` and the README's
-    /// `MATRIX_RAT_LOG=matrix_rat=debug` keep covering `matrix_rat_engine` once the core
-    /// moves into its own crate, while still keeping out the libraries.
+    /// `EnvFilter` matches targets by prefix, so `off,matrix_rat=info` and
+    /// `docs/PUSH-GATEWAY.md`'s `MATRIX_RAT_LOG=matrix_rat=debug` keep covering `matrix_rat_engine`
+    /// once the core moves into its own crate, while still keeping out the libraries.
     #[test]
     fn engine_target_matches_the_matrix_rat_filter() {
         let capture = |spec: &str, emit: fn()| {

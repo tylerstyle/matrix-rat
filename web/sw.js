@@ -141,7 +141,7 @@ self.addEventListener("fetch", (event) => {
   );
 });
 
-// Notifications while the app is closed (Web Push, README "Notifications when closed"):
+// Notifications while the app is closed (Web Push, see docs/NOTIFICATIONS.md):
 // the user's homeserver hands each notification to the push gateway its server runs,
 // which encrypts who wrote in which room (never what) for this browser alone. A push is
 // ALWAYS shown, a payload that cannot be read too, as "New message": iOS takes back a
