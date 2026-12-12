@@ -21,7 +21,7 @@ use tokio::time::{Instant, MissedTickBehavior};
 
 use super::child::Group;
 use super::ipc::{self, Lines, Said};
-use super::{Control, End, Player, PlayerEvent, PlayerUpdate, Reported, Request};
+use super::{Control, End, PlaybackSpeed, Player, PlayerEvent, PlayerUpdate, Reported, Request};
 
 /// How long mpv gets to open its control socket, and how often it is tried.
 const CONNECT_TIME: Duration = Duration::from_secs(5);
@@ -39,13 +39,14 @@ pub async fn run(request: Request, events: UnboundedSender<PlayerUpdate>) {
         player,
         file,
         socket,
+        speed,
         mut control,
     } = request;
     let send = |event| {
         let _ = events.send(PlayerUpdate { id, event });
     };
     let socket = socket.filter(|_| player.controllable());
-    let end = match Running::start(&player, file.path(), socket.as_deref()) {
+    let end = match Running::start(&player, file.path(), socket.as_deref(), speed) {
         Ok(mut running) => running.watch(socket.as_deref(), &mut control, &send).await,
         Err(err) => {
             tracing::debug!(why = %crate::logsafe::kind(&err), "could not start the audio player");
@@ -69,8 +70,13 @@ struct Running {
 impl Running {
     /// Starts the player on `file`: nothing to read, nowhere to write, and as
     /// [`Group::spawn`] starts a program.
-    fn start(player: &Player, file: &Path, socket: Option<&Path>) -> io::Result<Self> {
-        let (program, args) = player.argv(file, socket);
+    fn start(
+        player: &Player,
+        file: &Path,
+        socket: Option<&Path>,
+        speed: PlaybackSpeed,
+    ) -> io::Result<Self> {
+        let (program, args) = player.argv(file, socket, speed);
         let mut command = std::process::Command::new(program);
         command
             .args(args)
@@ -91,6 +97,8 @@ impl Running {
         send: &impl Fn(PlayerEvent),
     ) -> End {
         let mut mpv: Option<Mpv> = None;
+        // Speed chosen while mpv is still opening its socket: applied right after connect.
+        let mut pending_speed: Option<PlaybackSpeed> = None;
         // Done with trying to reach the socket (reached, given up, or none to reach).
         let mut tried = socket.is_none();
         let give_up = Instant::now() + CONNECT_TIME;
@@ -114,6 +122,11 @@ impl Running {
                         return End::Stopped;
                     }
                     Some(command) => {
+                        if mpv.is_none()
+                            && let Control::SetSpeed(speed) = command
+                        {
+                            pending_speed = Some(speed);
+                        }
                         let taken = match (&mut mpv, ipc::command(command)) {
                             (Some(mpv), Some(line)) => mpv.write(&line).await,
                             _ => true,
@@ -133,7 +146,14 @@ impl Running {
                                     std::fs::Permissions::from_mode(0o600),
                                 );
                                 let mut talk = Mpv::new(stream);
-                                if talk.write(ipc::OBSERVE).await {
+                                let mut ok = talk.write(ipc::OBSERVE).await;
+                                if ok
+                                    && let Some(speed) = pending_speed.take()
+                                    && let Some(line) = ipc::command(Control::SetSpeed(speed))
+                                {
+                                    ok = talk.write(&line).await;
+                                }
+                                if ok {
                                     send(PlayerEvent::Controllable);
                                     mpv = Some(talk);
                                 }
@@ -325,6 +345,7 @@ mod tests {
             player,
             file: std::sync::Arc::new(file),
             socket,
+            speed: PlaybackSpeed::X1,
             control: receiver,
         };
         (tokio::spawn(run(request, events)), control, updates, path)
@@ -411,7 +432,7 @@ mod tests {
         let runtime = tokio::runtime::Handle::current();
         let pid = std::thread::spawn(move || {
             let _inside = runtime.enter();
-            let running = Running::start(&player, &file, None).unwrap();
+            let running = Running::start(&player, &file, None, PlaybackSpeed::X1).unwrap();
             let pid = running.program.id();
             // Neither killed nor waited for here: only the kernel can end it now.
             std::mem::forget(running);
@@ -535,6 +556,13 @@ mod tests {
         assert_eq!(
             heard(&mut reader).await,
             "{\"command\":[\"seek\",-5,\"relative\"]}\n"
+        );
+        control
+            .send(Control::SetSpeed(PlaybackSpeed::X1_5))
+            .unwrap();
+        assert_eq!(
+            heard(&mut reader).await,
+            "{\"command\":[\"set_property\",\"speed\",1.5]}\n"
         );
         // The end of the file: the bar is full.
         writer

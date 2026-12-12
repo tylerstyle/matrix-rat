@@ -513,6 +513,17 @@ pub fn message_items(message: &Message, facts: MessageFacts, keys: &Keymap) -> V
             "Play audio"
         };
         items.push(Item::action(keys, label, Timeline, Action::PlayAudio));
+        if let Some(why) = facts.audio.speed_refused {
+            items.push(Item {
+                label: format!("Playback speed ({why})"),
+                hint: String::new(),
+                run: None,
+                confirm: None,
+            });
+        } else {
+            let label = format!("Playback speed ({})", facts.audio.speed.label());
+            items.push(Item::action(keys, &label, Timeline, Action::PlaybackSpeed));
+        }
     }
     // Text under the message, for the user only: offered where it is set up and the
     // message is one for it.

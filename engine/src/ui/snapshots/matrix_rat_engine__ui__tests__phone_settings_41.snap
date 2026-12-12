@@ -3,11 +3,11 @@ source: engine/src/ui/mod.rs
 expression: v
 ---
 " ╭ Settings ───────────────────────────╮ "
-"╭│   Notifications                   ▲ │╮"
-"││     ○ browser   Allow               ││"
-"││   Do not disturb        ○ off       ││"
-"││   Unread count in title ● on        ││"
+"╭│   Unread count in title ● on      ▲ │╮"
 "││   Notification keywords             ││"
+"││   Playback speed                    ││"
+"││     1× (browser cannot play audio   ││"
+"││     here)                           ││"
 "││   Record voice messages             ││"
 "││     ○ not available                 ││"
 "││ Help                                ││"

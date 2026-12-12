@@ -32,8 +32,8 @@ use super::{App, OsRequest};
 use crate::action::Action;
 use crate::audio::recorder::{NoRecorder, Recorder};
 use crate::audio::{
-    self, Control, End, Fetched, Format, Formats, NoPlayer, Player, PlayerEvent, PlayerUpdate,
-    Reported,
+    self, Control, End, Fetched, Format, Formats, NoPlayer, PlaybackSpeed, Player, PlayerEvent,
+    PlayerUpdate, Reported, SpeedSupport,
 };
 use crate::images::human_size;
 use crate::keymap::Context;
@@ -48,6 +48,8 @@ pub struct AudioState {
     pub setting: String,
     /// What the setting comes to on this system; looked up again when it changes.
     player: Result<Player, NoPlayer>,
+    /// Playback speed (`audio_speed` setting): `1×`, `1.25×`, `1.5×`, or `2×`.
+    pub speed: PlaybackSpeed,
     /// The `audio_recorder` setting as written.
     pub recorder_setting: String,
     /// What records a voice message here, or why nothing does; looked up again when
@@ -88,6 +90,7 @@ impl Default for AudioState {
         Self {
             setting: "auto".to_owned(),
             player: Err(NoPlayer::NoneFound),
+            speed: PlaybackSpeed::X1,
             recorder_setting: "auto".to_owned(),
             recorder: Err(NoRecorder::NoMicrophone),
             take: None,
@@ -113,6 +116,7 @@ impl fmt::Debug for AudioState {
         f.debug_struct("AudioState")
             .field("auto", &audio::is_auto(&self.setting))
             .field("player", &self.player)
+            .field("speed", &self.speed)
             .field("recorder_auto", &audio::is_auto(&self.recorder_setting))
             .field("recorder", &self.recorder)
             .field("recording", &self.take)
@@ -212,6 +216,9 @@ enum Phase {
 struct Playing {
     control: UnboundedSender<Control>,
     started: Instant,
+    /// Playback speed in effect when this player process started (for non-controllable
+    /// players like `ffplay` whose elapsed estimate scales with speed).
+    started_speed: PlaybackSpeed,
     /// mpv answers on its socket: the position is its own, pause and seek work.
     controllable: bool,
     reported: Reported,
@@ -236,16 +243,23 @@ pub struct PlaybackBar {
     pub voice: bool,
     pub view: AudioView,
     pub can_pause: bool,
+    pub speed: Option<PlaybackSpeed>,
 }
 
 impl AudioState {
     /// For the app on this system: the settings, the player and the recorder they
     /// name, and whether this is a session over SSH, as `probes` find them.
-    pub fn new(probes: &dyn crate::probes::Probes, setting: &str, recorder_setting: &str) -> Self {
+    pub fn new(
+        probes: &dyn crate::probes::Probes,
+        setting: &str,
+        recorder_setting: &str,
+        speed: PlaybackSpeed,
+    ) -> Self {
         let ssh = probes.ssh();
         Self {
             setting: setting.to_owned(),
             player: probes.player(setting),
+            speed,
             recorder_setting: recorder_setting.to_owned(),
             recorder: probes.recorder(recorder_setting, ssh),
             ssh,
@@ -336,7 +350,10 @@ impl Sound {
         let length = playing.reported.length.or(fallback_len);
         let position = match playing.reported.position {
             Some(at) if playing.controllable => at,
-            _ => playing.started.elapsed(),
+            _ => playing
+                .started
+                .elapsed()
+                .mul_f64(playing.started_speed.factor()),
         };
         AudioView::Playing {
             position: length.map_or(position, |length| position.min(length)),
@@ -396,7 +413,90 @@ impl App {
             voice: sound.voice,
             view: sound.view(meta),
             can_pause,
+            speed: self.audio_bar_speed(),
         })
+    }
+
+    /// Whether playback speed can be changed here, and how it applies.
+    pub(crate) fn audio_speed_support(&self) -> SpeedSupport {
+        if self.audio.browser.is_some() {
+            SpeedSupport::Live
+        } else if self.platform.is_browser() || self.audio.ssh {
+            SpeedSupport::Unsupported
+        } else {
+            self.audio
+                .player
+                .as_ref()
+                .map_or(SpeedSupport::Unsupported, Player::speed_support)
+        }
+    }
+
+    /// Why playback speed is unavailable here (for greying in the palette, Settings,
+    /// context menu and toasts), or `None` when supported (`mpv`, `ffplay`, or browser).
+    pub(crate) fn audio_speed_refused(&self) -> Option<&'static str> {
+        if self.audio.browser.is_some() {
+            return None;
+        }
+        if self.platform.is_browser() {
+            return Some("browser cannot play audio");
+        }
+        if self.audio.ssh {
+            return Some("over SSH");
+        }
+        match &self.audio.player {
+            Ok(player) => match player.speed_support() {
+                SpeedSupport::Live | SpeedSupport::NextPlay => None,
+                SpeedSupport::Unsupported => Some("needs mpv or ffplay"),
+            },
+            Err(NoPlayer::NoneFound) => Some("no audio player found"),
+            Err(NoPlayer::BadCommand) => Some("audio player setting invalid"),
+            Err(NoPlayer::Missing) => Some("audio player not found"),
+        }
+    }
+
+    /// Playback speed shown as a clickable pill on the audio bar (`None` when the
+    /// configured player does not support speed).
+    pub(crate) fn audio_bar_speed(&self) -> Option<PlaybackSpeed> {
+        self.audio_speed_refused()
+            .is_none()
+            .then_some(self.audio.speed)
+    }
+
+    /// Steps playback speed (`1` cycles `1× → 1.25× → 1.5× → 2× → 1×`, `-1` for Settings
+    /// `←`), persists it as `audio_speed`, and applies it immediately to `mpv` / browser.
+    pub(super) fn step_audio_speed(&mut self, delta: isize) {
+        if let Some(why) = self.audio_speed_refused() {
+            self.show_toast(format!("Playback speed unavailable: {why}"));
+            return;
+        }
+        let next = self.audio.speed.step(delta);
+        self.audio.speed = next;
+        self.save_setting("audio_speed", next.name());
+        self.dirty = true;
+        let support = self.audio_speed_support();
+        let active = self.audio.current.is_some();
+        if support == SpeedSupport::Live
+            && let Some(playing) = self.audio.playing()
+        {
+            let _ = playing.control.send(Control::SetSpeed(next));
+            self.drain_audio_controls();
+        }
+        match (support, active) {
+            (SpeedSupport::NextPlay, true) => {
+                self.show_toast(format!(
+                    "Playback speed: {} (from the next play with ffplay)",
+                    next.label()
+                ));
+            }
+            // Live audio bars (inline + browser bottom bar) and Settings already show the
+            // new speed in place; skipping the toast keeps the bottom bar's speed pill
+            // clickable for consecutive taps in the browser.
+            (SpeedSupport::Live, true) => {}
+            _ if matches!(self.modal, Some(crate::modal::Modal::Settings(_))) => {}
+            _ => {
+                self.show_toast(format!("Playback speed: {}", next.label()));
+            }
+        }
     }
 
     /// A click or tap on the bottom bar's playback item: pauses or goes on where the
@@ -484,6 +584,8 @@ impl App {
             selected: is_it,
             can_pause: is_it && playing.is_some_and(|playing| playing.controllable),
             paused: playing.is_some_and(|playing| playing.reported.paused),
+            speed: self.audio.speed,
+            speed_refused: self.audio_speed_refused(),
         }
     }
 
@@ -736,6 +838,7 @@ impl App {
                     phase: Phase::Playing(Playing {
                         control,
                         started: Instant::now(),
+                        started_speed: self.audio.speed,
                         controllable: true,
                         reported: Reported::default(),
                     }),
@@ -747,6 +850,7 @@ impl App {
                     id,
                     bytes: bytes.to_vec(),
                     mime: Format::OggOpus.blob_type(),
+                    speed: self.audio.speed,
                 });
                 self.dirty = true;
             }
@@ -771,6 +875,10 @@ impl App {
                 let (control, receiver) = unbounded_channel();
                 let key = super::voice::DraftKey::Path(file.path().to_owned());
                 let room_id = scope.0.clone();
+                let started_speed = match player.speed_support() {
+                    SpeedSupport::Live | SpeedSupport::NextPlay => self.audio.speed,
+                    SpeedSupport::Unsupported => PlaybackSpeed::X1,
+                };
                 self.audio.current = Some(Sound {
                     id,
                     room_id,
@@ -782,6 +890,7 @@ impl App {
                     phase: Phase::Playing(Playing {
                         control,
                         started: Instant::now(),
+                        started_speed,
                         controllable: false,
                         reported: Reported::default(),
                     }),
@@ -794,6 +903,7 @@ impl App {
                     file,
                     // Named by the shell, which starts the player.
                     socket: None,
+                    speed: self.audio.speed,
                     control: receiver,
                 });
                 self.dirty = true;
@@ -916,10 +1026,15 @@ impl App {
             return;
         };
         let (control, receiver) = unbounded_channel();
+        let started_speed = match player.speed_support() {
+            SpeedSupport::Live | SpeedSupport::NextPlay => self.audio.speed,
+            SpeedSupport::Unsupported => PlaybackSpeed::X1,
+        };
         if let Some(sound) = &mut self.audio.current {
             sound.phase = Phase::Playing(Playing {
                 control,
                 started: Instant::now(),
+                started_speed,
                 controllable: false,
                 reported: Reported::default(),
             });
@@ -930,6 +1045,7 @@ impl App {
             file: Arc::new(file),
             // Named by the shell, which starts the player.
             socket: None,
+            speed: self.audio.speed,
             control: receiver,
         });
     }
@@ -950,10 +1066,12 @@ impl App {
             return;
         }
         let voice = sound.voice;
+        let speed = self.audio.speed;
         let (control, receiver) = unbounded_channel();
         sound.phase = Phase::Playing(Playing {
             control,
             started: Instant::now(),
+            started_speed: speed,
             controllable: false,
             reported: Reported::default(),
         });
@@ -965,6 +1083,7 @@ impl App {
             bytes,
             mime: format.map_or("", Format::blob_type),
             voice,
+            speed,
         });
     }
 
@@ -1750,7 +1869,7 @@ mod tests {
         let shown = format!("{}", terminal.backend());
         // The time since the player started; a slow machine may be past the first second.
         assert!(
-            shown.contains("■ 0:0") && shown.contains("/ 0:12 · 🎤 v1.ogg"),
+            shown.contains("■ 0:0") && shown.contains("/ 0:12 1× · 🎤 v1.ogg"),
             "{shown}"
         );
         app.on_event(click);
@@ -1797,7 +1916,7 @@ mod tests {
         let dir = Dir::new("snap-wide");
         let mut app = playing_app(&dir);
         let shown = screen(&mut app, 100, 30);
-        assert!(shown.contains("■ 0:05 / 0:12 · 🎤 waves.ogg"), "{shown}");
+        assert!(shown.contains("■ 0:05 / 0:12 1× · 🎤 waves.ogg"), "{shown}");
         assert!(shown.contains("▶ 🎤 plain.ogg · 0:12 · 2.0 kB"), "{shown}");
         // The hints: stop, pause and the arrows.
         assert!(shown.contains("x stop"), "{shown}");
@@ -1826,7 +1945,10 @@ mod tests {
         );
         let shown = screen(&mut app, 80, 24);
         // The second of alice's messages in a row: drawn over, its dot stays.
-        assert!(shown.contains("· ■ 0:03 / 0:12 paused ━━━━━━──"), "{shown}");
+        assert!(
+            shown.contains("· ■ 0:03 / 0:12 1× paused ━━━━━━──"),
+            "{shown}"
+        );
         assert!(shown.contains("Space resume"), "{shown}");
         insta::assert_snapshot!(shown);
     }
@@ -2050,6 +2172,7 @@ mod tests {
                 bytes: opus(),
                 mime: "audio/ogg",
                 voice: true,
+                speed: PlaybackSpeed::X1,
             }]
         );
         assert!(app.take_audio_start().is_none(), "no player is started");
@@ -2159,6 +2282,7 @@ mod tests {
                 bytes: b"ID3\x04 an mp3".to_vec(),
                 mime: "audio/mpeg",
                 voice: false,
+                speed: PlaybackSpeed::X1,
             }]
         );
         assert!(app.toast.is_none());
@@ -2175,6 +2299,7 @@ mod tests {
                 bytes: b"something".to_vec(),
                 mime: "",
                 voice: false,
+                speed: PlaybackSpeed::X1,
             }]
         );
     }
@@ -2390,6 +2515,7 @@ mod tests {
                 voice: true,
                 view: AudioView::Loading,
                 can_pause: false,
+                speed: Some(PlaybackSpeed::X1),
             })
         );
         app.click_status_playback();
@@ -2447,6 +2573,7 @@ mod tests {
                     paused: true,
                 },
                 can_pause: true,
+                speed: Some(PlaybackSpeed::X1),
             })
         );
     }
@@ -2493,11 +2620,12 @@ mod tests {
                 bytes: b"secret sound".to_vec(),
                 mime: "audio/ogg",
                 voice: true,
+                speed: PlaybackSpeed::X1_5,
             }
         );
         assert_eq!(
             shown,
-            "PlayAudio { id: 4, bytes_len: 12, mime: \"audio/ogg\", voice: true }"
+            "PlayAudio { id: 4, bytes_len: 12, mime: \"audio/ogg\", voice: true, speed: X1_5 }"
         );
         assert_eq!(format!("{:?}", unlock(true)), "UnlockAudio { voice: true }");
         assert_eq!(format!("{:?}", OsRequest::ReleaseAudio), "ReleaseAudio");
@@ -2527,5 +2655,242 @@ mod tests {
         ] {
             assert!(!shown.contains(private), "{private} in {shown}");
         }
+    }
+
+    #[test]
+    fn playback_speed_cycles_persists_and_drives_mpv_live() {
+        use crate::config::Config;
+        use crate::storage::{Key, MemStorage, Storage};
+        use crate::ui::hit::HitId;
+
+        let dir = Dir::new("speed-mpv");
+        let storage = MemStorage::default();
+        let (handle, _commands) = crate::matrix::MatrixHandle::for_test();
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            Box::new(storage.clone()),
+            Box::new(crate::probes::NothingHere),
+            Some(handle),
+            crate::theme::ColorScheme::Dark,
+        );
+        app.set_config_stored(true);
+        app.set_audio_dir(dir.0.clone());
+        app.set_test_player(crate::audio::Kind::Mpv, PathBuf::from("/bin/true"));
+        let mut alpha = Room::new("!r:example.org", "Alpha", RoomKind::Room);
+        alpha.messages = vec![voice("v1", true)];
+        app.rooms = vec![alpha];
+        app.active = 0;
+
+        // X cycles 1x -> 1.25x -> 1.5x -> 2x -> 1x and persists `audio_speed`.
+        select(&mut app, 0);
+        assert_eq!(app.audio.speed, PlaybackSpeed::X1);
+        app.perform(Action::PlayAudio);
+        let mut request = fetched(&mut app, 1, &dir);
+        assert_eq!(request.speed, PlaybackSpeed::X1);
+        update(&mut app, 1, PlayerEvent::Controllable);
+
+        // Press X while playing: live Control::SetSpeed sent to mpv and setting persisted.
+        app.on_event(key(KeyCode::Char('X')));
+        assert_eq!(app.audio.speed, PlaybackSpeed::X1_25);
+        assert_eq!(
+            request.control.try_recv().ok(),
+            Some(Control::SetSpeed(PlaybackSpeed::X1_25))
+        );
+        let saved = Config::load_from(&storage).unwrap();
+        assert_eq!(saved.audio_speed, PlaybackSpeed::X1_25);
+        assert_eq!(
+            app.setting_value(crate::modal::Setting::PlaybackSpeed),
+            "1.25×"
+        );
+
+        // Render timeline and click the clickable speed pill on the inline audio bar:
+        // advances to 1.5x without stopping playback.
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let speed_rect = app
+            .hits
+            .rect_of(HitId::AudioSpeed)
+            .expect("speed pill hit rect on playing audio row");
+        app.on_event(crate::input::InputEvent::Mouse(crate::input::MouseEvent {
+            kind: crate::input::MouseEventKind::Down(crate::input::MouseButton::Left),
+            column: speed_rect.x,
+            row: speed_rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert_eq!(app.audio.speed, PlaybackSpeed::X1_5);
+        assert!(
+            app.audio.current.is_some(),
+            "clicking speed pill must not stop audio"
+        );
+        assert_eq!(
+            request.control.try_recv().ok(),
+            Some(Control::SetSpeed(PlaybackSpeed::X1_5))
+        );
+
+        // Next play starts with the persisted speed.
+        app.stop_audio();
+        app.perform(Action::PlayAudio);
+        let req2 = fetched(&mut app, 2, &dir);
+        assert_eq!(req2.speed, PlaybackSpeed::X1_5);
+
+        // Cycle through 2x and back to 1x via Settings step.
+        app.change_setting(crate::modal::Setting::PlaybackSpeed, 1);
+        assert_eq!(app.audio.speed, PlaybackSpeed::X2);
+        app.change_setting(crate::modal::Setting::PlaybackSpeed, 1);
+        assert_eq!(app.audio.speed, PlaybackSpeed::X1);
+        let raw = String::from_utf8(storage.read(&Key::Config).unwrap().unwrap()).unwrap();
+        assert!(raw.contains("audio_speed = \"1x\""), "{raw}");
+    }
+
+    #[test]
+    fn ffplay_applies_speed_from_next_play_and_paplay_is_greyed_with_reason() {
+        use crate::modal::Setting;
+        use crate::palette::{Palette, Target};
+        use crate::ui::hit::HitId;
+
+        let dir = Dir::new("speed-ff-pa");
+        let (mut app, _commands) = app_with(vec![voice("v1", true)], &dir);
+        app.set_test_player(crate::audio::Kind::Ffplay, PathBuf::from("/bin/true"));
+        select(&mut app, 0);
+        app.perform(Action::PlayAudio);
+        let mut req1 = fetched(&mut app, 1, &dir);
+        assert_eq!(req1.speed, PlaybackSpeed::X1);
+
+        // Changing speed while ffplay plays saves it for the next play, sends no IPC.
+        app.perform(Action::PlaybackSpeed);
+        assert_eq!(app.audio.speed, PlaybackSpeed::X1_25);
+        assert!(req1.control.try_recv().is_err());
+        assert!(
+            toast(&app).contains("next play with ffplay"),
+            "got toast: {}",
+            toast(&app)
+        );
+        app.stop_audio();
+        app.perform(Action::PlayAudio);
+        let req2 = fetched(&mut app, 2, &dir);
+        assert_eq!(req2.speed, PlaybackSpeed::X1_25);
+
+        // Switch to paplay: speed action + setting are greyed with the reason and bar omits pill.
+        app.stop_audio();
+        app.set_test_player(crate::audio::Kind::Paplay, PathBuf::from("/bin/true"));
+        assert_eq!(app.audio_speed_refused(), Some("needs mpv or ffplay"));
+        assert_eq!(app.audio_bar_speed(), None);
+        let palette = Palette::open(app.palette_context());
+        let act_entry = palette
+            .entries
+            .iter()
+            .find(|e| e.target == Target::Action(Action::PlaybackSpeed))
+            .expect("PlaybackSpeed action in palette");
+        assert!(!act_entry.enabled);
+        assert!(
+            act_entry.title.contains("needs mpv or ffplay"),
+            "{}",
+            act_entry.title
+        );
+        let set_entry = palette
+            .entries
+            .iter()
+            .find(|e| e.target == Target::Action(Action::Setting(Setting::PlaybackSpeed)))
+            .expect("PlaybackSpeed setting in palette");
+        assert!(!set_entry.enabled);
+        assert!(
+            set_entry
+                .hint
+                .as_deref()
+                .is_some_and(|h| h.contains("needs mpv or ffplay")),
+            "{:?}",
+            set_entry.hint
+        );
+
+        // Pressing X with paplay leaves speed unchanged and explains why.
+        app.perform(Action::PlaybackSpeed);
+        assert_eq!(app.audio.speed, PlaybackSpeed::X1_25);
+        assert!(
+            toast(&app).contains("needs mpv or ffplay"),
+            "{}",
+            toast(&app)
+        );
+
+        // While playing with paplay, the inline bar has no clickable AudioSpeed pill.
+        app.perform(Action::PlayAudio);
+        let _req3 = fetched(&mut app, 3, &dir);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        assert!(app.hits.rect_of(HitId::AudioSpeed).is_none());
+    }
+
+    #[test]
+    fn browser_audio_bar_and_play_requests_follow_playback_speed() {
+        use crate::ui::hit::HitId;
+
+        let (mut app, _commands) = browser_with(vec![voice("v1", true)], Formats::ALL);
+        select(&mut app, 0);
+        // Set 1.5x before playing: PlayAudio carries X1_5 (clear pre-play toast so the
+        // browser bottom bar shows the live audio controls + speed pill).
+        app.perform(Action::PlaybackSpeed); // 1.25x
+        app.perform(Action::PlaybackSpeed); // 1.5x
+        app.toast = None;
+        app.perform(Action::PlayAudio);
+        page_asked(&mut app);
+        bytes_arrive(&mut app, 1, opus());
+        assert_eq!(
+            page_asked(&mut app),
+            [OsRequest::PlayAudio {
+                id: 1,
+                bytes: opus(),
+                mime: "audio/ogg",
+                voice: true,
+                speed: PlaybackSpeed::X1_5,
+            }]
+        );
+        update(&mut app, 1, PlayerEvent::Controllable);
+
+        // Clicking the speed pill on the browser bottom bar sends live Control::SetSpeed(X2).
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 24)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let bottom_row = 23u16;
+        let bar_col = (0..120u16)
+            .find(|&x| app.hits.at(x, bottom_row) == Some(HitId::AudioSpeed))
+            .expect("bottom bar carries AudioSpeed pill on row 23");
+        app.on_event(crate::input::InputEvent::Mouse(crate::input::MouseEvent {
+            kind: crate::input::MouseEventKind::Down(crate::input::MouseButton::Left),
+            column: bar_col,
+            row: bottom_row,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert_eq!(app.audio.speed, PlaybackSpeed::X2);
+        assert_eq!(
+            page_asked(&mut app),
+            [OsRequest::AudioControl {
+                id: 1,
+                control: Control::SetSpeed(PlaybackSpeed::X2),
+            }]
+        );
+        assert_eq!(app.playback_bar().unwrap().speed, Some(PlaybackSpeed::X2));
+        // Live speed step must not overwrite the browser bottom bar with a toast, so a
+        // second consecutive click on the speed pill advances cleanly to 1x.
+        assert!(app.toast.is_none());
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let bar_col2 = (0..120u16)
+            .find(|&x| app.hits.at(x, bottom_row) == Some(HitId::AudioSpeed))
+            .expect("AudioSpeed pill remains clickable after live speed step");
+        app.on_event(crate::input::InputEvent::Mouse(crate::input::MouseEvent {
+            kind: crate::input::MouseEventKind::Down(crate::input::MouseButton::Left),
+            column: bar_col2,
+            row: bottom_row,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert_eq!(app.audio.speed, PlaybackSpeed::X1);
     }
 }

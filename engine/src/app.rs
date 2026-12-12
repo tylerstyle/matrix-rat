@@ -208,6 +208,7 @@ pub enum OsRequest {
         bytes: Vec<u8>,
         mime: &'static str,
         voice: bool,
+        speed: crate::audio::PlaybackSpeed,
     },
     /// The browser's: play an unsent recorded voice-message preview `bytes` (`audio/ogg`)
     /// as sound `id` WITHOUT setting Media Session / lock-screen metadata. The terminal
@@ -216,6 +217,7 @@ pub enum OsRequest {
         id: u64,
         bytes: Vec<u8>,
         mime: &'static str,
+        speed: crate::audio::PlaybackSpeed,
     },
     /// The browser's: pause or go on, move, or stop sound `id`. The terminal never gets
     /// it.
@@ -345,6 +347,7 @@ impl std::fmt::Debug for OsRequest {
                 bytes,
                 mime,
                 voice,
+                speed,
             } => {
                 return f
                     .debug_struct("PlayAudio")
@@ -352,14 +355,21 @@ impl std::fmt::Debug for OsRequest {
                     .field("bytes_len", &bytes.len())
                     .field("mime", mime)
                     .field("voice", voice)
+                    .field("speed", speed)
                     .finish();
             }
-            Self::PlayVoicePreview { id, bytes, mime } => {
+            Self::PlayVoicePreview {
+                id,
+                bytes,
+                mime,
+                speed,
+            } => {
                 return f
                     .debug_struct("PlayVoicePreview")
                     .field("id", id)
                     .field("bytes_len", &bytes.len())
                     .field("mime", mime)
+                    .field("speed", speed)
                     .finish();
             }
             Self::AudioControl { id, control } => {
@@ -979,6 +989,7 @@ impl App {
             app.probes.as_ref(),
             &config.audio_player,
             &config.audio_recorder,
+            config.audio_speed,
         );
         app.notes = notes::NotesState::new(config, app.probes.as_ref());
         app.collect
@@ -2323,6 +2334,10 @@ impl App {
             Setting::WindowTitle => switch(self.window_title),
             Setting::DownloadDir => crate::files::display(&self.download_dir()),
             Setting::AudioPlayer => self.audio.setting_text(),
+            Setting::PlaybackSpeed => match self.audio_speed_refused() {
+                Some(why) => format!("{} ({why})", self.audio.speed.label()),
+                None => self.audio.speed.label().to_owned(),
+            },
             Setting::AudioRecorder => self.audio.recorder_setting_text(),
             Setting::TranscribeCommand => self.notes.transcribe_text(),
             Setting::TranscribeModel => match self.notes.transcribe_model.trim() {
@@ -2461,6 +2476,9 @@ impl App {
             Setting::PhoneEnter => {
                 self.phone_enter = self.phone_enter.step(if delta < 0 { -1 } else { 1 });
                 self.save_setting("phone_enter", self.phone_enter.name());
+            }
+            Setting::PlaybackSpeed => {
+                self.step_audio_speed(if delta < 0 { -1 } else { 1 });
             }
             Setting::LinkPreviews => {
                 self.link_previews = self.link_previews.step(if delta < 0 { -1 } else { 1 });
@@ -4739,6 +4757,7 @@ impl App {
                 };
                 self.control_audio(crate::audio::Control::Seek(seconds));
             }
+            Action::PlaybackSpeed => self.step_audio_speed(1),
             Action::StartVerification => self.start_verification(),
             Action::Verify(button) => self.verify_button(button),
             Action::OpenThread => {
@@ -5187,6 +5206,7 @@ impl App {
                             | Setting::Sessions
                             | Setting::KeyBackup
                             | Setting::WindowTitle
+                            | Setting::PlaybackSpeed
                             | Setting::Doctor => {}
                         }
                     }
@@ -6976,6 +6996,7 @@ impl App {
                     Some(HitId::ReminderDue) => self.click_due_reminder(),
                     Some(HitId::StatusMentions) => self.open_mention_room(),
                     Some(HitId::StatusPlayback) => self.click_status_playback(),
+                    Some(HitId::AudioSpeed) => self.perform(Action::PlaybackSpeed),
                     Some(HitId::StatusRecording) => self.stop_recording(),
                     Some(HitId::StatusUpload) => self.click_status_upload(),
                     Some(HitId::UpdateReload) => self.apply_update(),

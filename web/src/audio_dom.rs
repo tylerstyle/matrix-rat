@@ -21,7 +21,9 @@ use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
 use js_sys::{Array, Function, Object, Reflect, Uint8Array};
-use matrix_rat_engine::engine::{AudioControl, AudioEnd, AudioFormats, PlayerUpdate, SEEK_SECONDS};
+use matrix_rat_engine::engine::{
+    AudioControl, AudioEnd, AudioFormats, PlaybackSpeed, PlayerUpdate, SEEK_SECONDS,
+};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
@@ -54,6 +56,10 @@ pub(crate) struct AudioOut {
     /// Whether the active sound may update `navigator.mediaSession` (`false` for unsent
     /// recorded voice-message previews so recordings stay out of lock-screen metadata).
     media_session: Cell<bool>,
+    /// Playback speed applied to the current sound (`1.0`, `1.25`, `1.5`, or `2.0`),
+    /// kept so `loadedmetadata` can re-apply it if WebKit/Safari resets `playbackRate`
+    /// while loading a new source.
+    speed: Cell<f64>,
 }
 
 impl AudioOut {
@@ -62,12 +68,14 @@ impl AudioOut {
     pub(crate) fn new() -> Option<Self> {
         let element = HtmlAudioElement::new().ok()?;
         element.set_preload("auto");
+        set_preserves_pitch(&element, true);
         Some(Self {
             element,
             out: RefCell::new(Out::default()),
             url: RefCell::new(None),
             silent: RefCell::new(None),
             media_session: Cell::new(true),
+            speed: Cell::new(1.0),
         })
     }
 
@@ -160,7 +168,12 @@ impl AudioOut {
 
     /// The bytes of sound `id` arrived: the element plays them. `mime` is the `Blob`'s
     /// type (empty if the kind is not known), `voice` whether it is a voice message (for
-    /// the lock screen). What the app is to hear at once, if it failed.
+    /// the lock screen), `speed` the initial playback rate (with pitch kept). What the
+    /// app is to hear at once, if it failed.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal browser-shell helper matching OsRequest::PlayAudio fields"
+    )]
     pub(crate) fn play(
         &self,
         shell: &Rc<Shell>,
@@ -169,6 +182,7 @@ impl AudioOut {
         mime: &str,
         voice: bool,
         media_session: bool,
+        speed: PlaybackSpeed,
     ) -> Option<PlayerUpdate> {
         let url = object_url(&bytes, mime);
         // The Blob holds them now.
@@ -188,7 +202,17 @@ impl AudioOut {
             clear_position();
         }
         self.set_source(&url, Some(url.clone()));
+        self.apply_speed(speed.factor());
         self.start(shell, generation)
+    }
+
+    /// Sets `defaultPlaybackRate`, `playbackRate`, and `preservesPitch` (plus WebKit's
+    /// prefixed fallback for older Safari) on the element.
+    fn apply_speed(&self, rate: f64) {
+        self.speed.set(rate);
+        self.element.set_default_playback_rate(rate);
+        self.element.set_playback_rate(rate);
+        set_preserves_pitch(&self.element, true);
     }
 
     /// The element's source becomes `src`; the URL of the sound before is revoked (a
@@ -231,6 +255,11 @@ impl AudioOut {
 
     /// What the app hears of an event of the element's; a sound that ended is let go.
     pub(crate) fn on_event(&self, event: Event, video_active: bool) -> Vec<PlayerUpdate> {
+        if event == Event::Loaded && self.out.borrow().current().is_some() {
+            // WebKit/Safari may reset `playbackRate` during initial metadata load after
+            // changing `src`; re-apply the chosen rate once metadata is ready.
+            self.apply_speed(self.speed.get());
+        }
         let element = self.state();
         let updates = self.out.borrow_mut().on_event(event, element);
         if self.out.borrow().current().is_none() {
@@ -267,6 +296,7 @@ impl AudioOut {
                 let _ = self.element.pause();
             }
             Act::SeekTo(seconds) => self.element.set_current_time(seconds),
+            Act::SetSpeed(rate) => self.apply_speed(rate),
             Act::Stop => return self.stop(shell.video_active()),
         }
         None
@@ -335,6 +365,20 @@ impl AudioOut {
             set_metadata(None);
             set_playback_state("none");
             clear_position();
+        }
+    }
+}
+
+/// Sets `preservesPitch` on `element` (with WebKit/Gecko prefixed fallbacks for older
+/// Safari and Firefox builds so sped-up voice stays natural).
+fn set_preserves_pitch(element: &HtmlAudioElement, preserve: bool) {
+    let target: &JsValue = element.as_ref();
+    let flag = JsValue::from_bool(preserve);
+    let _ = Reflect::set(target, &JsValue::from_str("preservesPitch"), &flag);
+    for prefixed in ["webkitPreservesPitch", "mozPreservesPitch"] {
+        let key = JsValue::from_str(prefixed);
+        if Reflect::has(target, &key).unwrap_or(false) {
+            let _ = Reflect::set(target, &key, &flag);
         }
     }
 }

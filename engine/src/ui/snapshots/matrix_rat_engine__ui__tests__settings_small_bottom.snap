@@ -3,8 +3,8 @@ source: engine/src/ui/mod.rs
 expression: bottom
 ---
 "╭ 1 Rooms╭ Settings ──────────────────────────────────────────────────╮────────╮"
-"│ Filter │   Download folder       ~/Downloads                      ▲ │       ││"
-"│ ○ Unrea│   Audio player          auto: none found                   │h is a ││"
+"│ Filter │   Audio player          auto: none found                 ▲ │       ││"
+"│ ○ Unrea│   Playback speed        1× (no audio player found)         │h is a ││"
 "│ Favouri│   Voice recorder        auto: no microphone found          │       ││"
 "│▌R  rust│   Transcribe with       auto: whisper-cli was not found    │ the   ││"
 "│ M  matr│   Whisper model         (not set)                          │       ││"

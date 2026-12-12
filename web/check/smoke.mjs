@@ -10004,6 +10004,8 @@ if (sessionUrl && part("playback")) {
       t: el ? el.currentTime : -1,
       duration: el ? el.duration : -1,
       paused: el ? el.paused : true,
+      rate: el ? el.playbackRate : null,
+      preservesPitch: el ? el.preservesPitch : null,
       title: ms && ms.metadata ? ms.metadata.title : null,
       artist: ms && ms.metadata ? ms.metadata.artist : null,
       album: ms && ms.metadata ? ms.metadata.album : null,
@@ -10190,6 +10192,25 @@ if (sessionUrl && part("playback")) {
       (forward?.t ?? 0) >= before + 4.5 && (back?.t ?? 99) < (forward?.t ?? 0) - 4,
       `${before.toFixed(2)} -> ${forward?.t?.toFixed(2)} -> ${back?.t?.toFixed(2)}`);
 
+    // Playback speed: X and clicking the speed pill on the bar step 1x -> 1.25x -> 1.5x
+    // live on the <audio> element (pitch kept) and persist across plays.
+    ok("playback: initial playbackRate is 1 with preservesPitch enabled and '1×' on the bar",
+      st.rate === 1 && st.preservesPitch === true && playingLine.includes("1×"),
+      `rate=${st.rate} pitch=${st.preservesPitch} bar=${playingLine.trim()}`);
+    await playPage.key("X", "KeyX", 88, 8);
+    const rate125 = await waitAudio(playPage, (s) => s.rate === 1.25, 5000);
+    const bar125 = await playPage.waitFor((t) => (t.split("\n").at(-1) ?? "").includes("1.25×"),
+      "1.25x on the bar", 5000);
+    const pill125 = await playPage.findInRow("1.25×", -1);
+    if (pill125) await playPage.click(pill125[0], pill125[1]);
+    const rate15 = await waitAudio(playPage, (s) => s.rate === 1.5, 5000);
+    const bar15 = await playPage.waitFor((t) => (t.split("\n").at(-1) ?? "").includes("1.5×"),
+      "1.5x on the bar", 5000);
+    ok("playback: X and clicking the bottom bar's speed pill change playbackRate live (1.25x -> 1.5x) keeping preservesPitch",
+      rate125?.rate === 1.25 && rate125?.preservesPitch === true && bar125
+        && !!pill125 && rate15?.rate === 1.5 && rate15?.preservesPitch === true && bar15,
+      `1.25=${rate125?.rate}/${bar125} pill=${JSON.stringify(pill125)} 1.5=${rate15?.rate}/${rate15?.preservesPitch}/${bar15}`);
+
     // To its end: the app resets, the Blob URL is revoked, the lock screen is cleared.
     await playPage.key("ArrowRight", "ArrowRight", 39);
     await playPage.key("ArrowRight", "ArrowRight", 39);
@@ -10204,11 +10225,22 @@ if (sessionUrl && part("playback")) {
     ok("playback: the lock screen is cleared once it ended", cleared.title === null && cleared.playback === "none",
       `title=${cleared.title} state=${cleared.playback}`);
 
-    // x plays it again (a second fetch and Blob); a click on the bar's playback item
+    // x plays it again (a second fetch and Blob) — remembered speed (1.5x) still applies;
+    // clicking the speed pill steps 1.5x -> 2x -> 1x; a click on the bar's playback item
     // pauses it in the page (App::click_status_playback -> OsRequest::AudioControl);
     // x again stops it.
     await playPage.key("x", "KeyX", 88);
     st = await waitAudio(playPage, (s) => s.oggMade === 2 && s.t > 0.2 && !s.paused, 15000);
+    ok("playback: the remembered speed (1.5x) applies on the next play with preservesPitch",
+      st?.rate === 1.5 && st?.preservesPitch === true,
+      `rate=${st?.rate} pitch=${st?.preservesPitch}`);
+    await playPage.key("X", "KeyX", 88, 8);
+    const rate2 = await waitAudio(playPage, (s) => s.rate === 2, 5000);
+    await playPage.key("X", "KeyX", 88, 8);
+    const rate1 = await waitAudio(playPage, (s) => s.rate === 1, 5000);
+    ok("playback: X cycles 1.5x -> 2x -> 1x live",
+      rate2?.rate === 2 && rate1?.rate === 1 && rate1?.preservesPitch === true,
+      `2x=${rate2?.rate} 1x=${rate1?.rate} pitch=${rate1?.preservesPitch}`);
     await playPage.waitFor((t) => barItem(t.split("\n").at(-1) ?? "")?.icon === "▶", "the bar's playback item", 5000);
     const itemPt = await playPage.findInRow("▶ voice", -1);
     if (itemPt) await playPage.click(itemPt[0], itemPt[1]);

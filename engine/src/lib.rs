@@ -121,8 +121,8 @@ pub mod engine {
     // `OsRequest::AudioControl`), what it can play, and what it answers (`App::on_audio`).
     pub use crate::audio::{
         Control as AudioControl, End as AudioEnd, Format as AudioFormat, Formats as AudioFormats,
-        MAX_AMPLITUDE, MAX_DURATION as MAX_MEDIA_DURATION, PlayerEvent, PlayerUpdate,
-        Reported as AudioReported, SEEK_SECONDS,
+        MAX_AMPLITUDE, MAX_DURATION as MAX_MEDIA_DURATION, PlaybackSpeed, PlayerEvent,
+        PlayerUpdate, Reported as AudioReported, SEEK_SECONDS,
     };
     // Opt-in browser voice recording (MediaRecorder WebM/Opus -> Ogg/Opus remux).
     pub use crate::audio::record::{

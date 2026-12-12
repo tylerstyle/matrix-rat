@@ -3,8 +3,8 @@ source: engine/src/ui/mod.rs
 expression: v
 ---
 " ╭ Settings ──────────────────────╮ "
-"╭│   Unread count in title ● on ▲ │╮"
-"││   Notification keywords        ││"
+"╭│     1× (browser cannot play  ▲ │╮"
+"││     audio here)                ││"
 "││   Record voice messages        ││"
 "││     ○ not available            ││"
 "││ Help                           ││"

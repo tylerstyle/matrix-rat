@@ -408,17 +408,18 @@ fn deleted_rows(i: usize, message: &Message, repeated_shield: bool, lay: &Lay) -
 fn sound_row(
     part: AudioPart,
     view: crate::app::AudioView,
+    speed: Option<crate::audio::PlaybackSpeed>,
     message: &Message,
     (width, full): (usize, usize),
     theme: &Theme,
     images: &mut ImageStore,
-) -> Option<Line<'static>> {
+) -> Option<(Line<'static>, Option<(u16, u16)>)> {
     let file = message.file.as_ref()?;
     let waveform = file
         .audio
         .as_ref()
         .map_or(&[][..], |meta| meta.waveform.as_slice());
-    let mut line = match (part.head, part.first) {
+    let mut out = match (part.head, part.first) {
         (true, _) => {
             let spinner = if view == crate::app::AudioView::Loading {
                 images.spinner()
@@ -430,21 +431,21 @@ fn sound_row(
                 of: usize::from(part.of),
                 full,
             };
-            Some(super::audio::head_row(
-                view, file, INDENT, width, spinner, theme, at,
-            ))
+            let head = super::audio::head_row(view, file, INDENT, width, spinner, speed, theme, at);
+            Some((head.line, head.speed_cols))
         }
-        (false, true) => super::audio::wave(view, waveform, INDENT, width, theme),
-        (false, false) => {
-            super::audio::wave(view, waveform, INDENT, width, theme).map(|_| Line::default())
+        (false, true) => {
+            super::audio::wave(view, waveform, INDENT, width, theme).map(|line| (line, None))
         }
+        (false, false) => super::audio::wave(view, waveform, INDENT, width, theme)
+            .map(|_| (Line::default(), None)),
     };
     if part.dot
-        && let Some(line) = &mut line
+        && let Some((line, _)) = &mut out
     {
         put_dot(line, theme);
     }
-    line
+    out
 }
 
 /// What decides whether a message gets a link preview under it.
@@ -1705,6 +1706,7 @@ fn renumber_hit(id: HitId, to: usize) -> HitId {
         | HitId::ReminderDue
         | HitId::StatusMentions
         | HitId::StatusPlayback
+        | HitId::AudioSpeed
         | HitId::StatusRecording
         | HitId::StatusUpload
         | HitId::UpdateReload
@@ -2218,6 +2220,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
         let kept = row.audio.map_or(0, |part| part.marker).min(rect.width);
         let left = rect.width - kept;
         let room_left = usize::from(left).saturating_sub(if kept > 0 { 2 } else { 0 });
+        let speed = app.audio_bar_speed();
         let sounding = row
             .audio
             .zip(sound)
@@ -2225,10 +2228,10 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
             .and_then(|(part, (at, view))| {
                 let message = room.messages.get(at)?;
                 let widths = (room_left, usize::from(rect.width));
-                sound_row(part, view, message, widths, theme, &mut app.images)
+                sound_row(part, view, speed, message, widths, theme, &mut app.images)
             });
         match &sounding {
-            Some(line) => {
+            Some((line, _)) => {
                 frame.render_widget(&row.line, rect);
                 // What the row said is gone from under the sound, with its underlines
                 // (a link in a file name); the row's colours stay.
@@ -2286,8 +2289,9 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
                 buttons.clear();
             }
         }
-        // All of the row that took the first line's place stops the sound.
-        if let (Some(part), Some(line)) = (row.audio, &sounding)
+        // All of the row that took the first line's place stops the sound; the speed pill
+        // sits on top of it so clicking the speed cycles playback speed instead.
+        if let (Some(part), Some((line, speed_cols))) = (row.audio, &sounding)
             && part.head
             && part.first
         {
@@ -2297,6 +2301,14 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
                 Rect::new(rect.x + start, rect.y, end - start, 1),
                 HitId::PlayMedia(row.source),
             );
+            if let Some((s_start, s_end)) = *speed_cols {
+                let s_start = s_start.min(rect.width);
+                let s_end = s_end.clamp(s_start, rect.width);
+                app.hits.add(
+                    Rect::new(rect.x + s_start, rect.y, s_end - s_start, 1),
+                    HitId::AudioSpeed,
+                );
+            }
         }
     }
 
@@ -3905,8 +3917,16 @@ mod tests {
                 paused: false,
             },
         ] {
-            let line = sound_row(part, view, &room.messages[1], (58, 60), &theme, &mut images)
-                .expect("drawn over");
+            let (line, _) = sound_row(
+                part,
+                view,
+                None,
+                &room.messages[1],
+                (58, 60),
+                &theme,
+                &mut images,
+            )
+            .expect("drawn over");
             assert!(line.to_string().starts_with("· ■ "), "{line:?}");
         }
         // The first message's rows have no part of a sound, and no dot.

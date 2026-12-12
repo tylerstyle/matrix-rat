@@ -283,6 +283,7 @@ impl App {
                         | Action::Setting(_)
                         | Action::PauseAudio
                         | Action::SeekAudio(_)
+                        | Action::PlaybackSpeed
                         | Action::ApplyUpdate
                         | Action::DeclineCall
                         | Action::OpenCall
@@ -352,9 +353,10 @@ impl App {
             | Setting::PhoneEnter
             | Setting::KeepNotes
             | Setting::RecordVoice
+            | Setting::PlaybackSpeed
             | Setting::Notifications => {
                 self.change_setting(setting, 0);
-                if setting != Setting::RecordVoice {
+                if setting != Setting::RecordVoice && setting != Setting::PlaybackSpeed {
                     self.show_toast(format!(
                         "{}: {}",
                         setting.label(),
