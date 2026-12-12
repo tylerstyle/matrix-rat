@@ -335,41 +335,70 @@ impl Player {
             .unwrap_or_default()
     }
 
-    /// The program and its arguments, the file last. `socket`: where mpv opens its
-    /// control socket (left out for other players). `speed`: applied via `--speed=` for
-    /// mpv and `-af atempo=` for ffplay when not `1×`. No shell is involved.
+    /// The speed that [`Player::argv`] actually applies for `speed` on this player
+    /// (for `started_speed` clock scaling and bar display).
+    pub fn applied_speed(&self, speed: PlaybackSpeed) -> PlaybackSpeed {
+        match self.kind {
+            Kind::Mpv => speed,
+            Kind::Ffplay => {
+                if speed == PlaybackSpeed::X1 {
+                    return PlaybackSpeed::X1;
+                }
+                let args: &[String] = if self.custom { &self.args } else { &[] };
+                match args.iter().rposition(|a| a == "-af") {
+                    Some(i) if i + 1 >= args.len() => PlaybackSpeed::X1,
+                    _ => speed,
+                }
+            }
+            Kind::PwPlay | Kind::Paplay | Kind::Aplay | Kind::Other => PlaybackSpeed::X1,
+        }
+    }
+
+    /// The program, its arguments (the file last), and the speed actually applied.
+    /// `socket`: where mpv opens its control socket (left out for other players).
+    /// `mpv` always receives `--speed=<v>` (even at `1×`, overriding any user config or
+    /// custom `--speed=`); `ffplay` appends `,atempo=<v>` to the last user `-af` (or adds
+    /// `-af atempo=<v>`) when not `1×`. No shell is involved.
     pub fn argv(
         &self,
         file: &Path,
         socket: Option<&Path>,
         speed: PlaybackSpeed,
-    ) -> (PathBuf, Vec<OsString>) {
+    ) -> (PathBuf, Vec<OsString>, PlaybackSpeed) {
         let mut args: Vec<OsString> = if self.custom {
             self.args.iter().map(OsString::from).collect()
         } else {
             self.kind.quiet_args().iter().map(OsString::from).collect()
         };
+        let mut applied = PlaybackSpeed::X1;
         if self.kind == Kind::Mpv {
             if let Some(socket) = socket {
                 let mut arg = OsString::from("--input-ipc-server=");
                 arg.push(socket);
                 args.push(arg);
             }
-            if speed != PlaybackSpeed::X1 {
-                args.push(OsString::from(format!("--speed={}", speed.mpv_value())));
+            args.push(OsString::from(format!("--speed={}", speed.mpv_value())));
+            applied = speed;
+        } else if self.kind == Kind::Ffplay && speed != PlaybackSpeed::X1 {
+            let filter = format!("atempo={}", speed.atempo_value());
+            if let Some(last_af) = args.iter().rposition(|arg| arg == "-af") {
+                if let Some(val) = args.get_mut(last_af + 1) {
+                    if val.is_empty() {
+                        *val = OsString::from(filter);
+                    } else {
+                        val.push(",");
+                        val.push(filter);
+                    }
+                    applied = speed;
+                }
+            } else {
+                args.push(OsString::from("-af"));
+                args.push(OsString::from(filter));
+                applied = speed;
             }
-        } else if self.kind == Kind::Ffplay
-            && speed != PlaybackSpeed::X1
-            && !self
-                .args
-                .iter()
-                .any(|arg| arg == "-af" || arg == "-filter:a")
-        {
-            args.push(OsString::from("-af"));
-            args.push(OsString::from(format!("atempo={}", speed.atempo_value())));
         }
         args.push(file.as_os_str().to_owned());
-        (self.program.clone(), args)
+        (self.program.clone(), args, applied)
     }
 
     /// A player made of any program, for tests: started as a custom command would be.

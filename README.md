@@ -591,7 +591,7 @@ Entries placed directly under `[keys]` (outside `[keys.<context>]`) apply to eac
 
 - **Everywhere (`global`)**: `quit`, `suspend`, `focus_next`, `focus_prev`, `focus_sidebar`, `focus_timeline`, `focus_composer`, `focus_left`, `focus_right`, `focus_up`, `focus_down`, `focus_room_filter`, `help`, `cycle_theme`, `toggle_sidebar`, `back`, `page_up`, `page_down`, `emoji`, `attach`, `record_voice`, `search`, `search_all`, `space_next`, `space_prev`, `space_info` (unbound by default), `room_prev`, `room_next`, `room_active`, `last_room`, `jump_to_date` (unbound by default), `settings`, `palette`, `new_room`, `room_info`, `leave_room`, `invite_user`, `accept_invite`, `decline_invite`, `withdraw_knock`, `start_verification`, `close_thread`, `context_menu`, `jump_to_unread`, `toggle_unread`, `mark_all_read`, `close_chat` (unbound by default: close the chat and show the room list, what a click on **Rooms** in the rooms bar does), `doctor`, `gallery`, `archive_room`, `catch_up` (these four unbound by default), `filter_unread`, `filter_people`, `create_poll`, `stickers` (these two unbound by default), `decline_call` (unbound by default).
 - **Room list (`sidebar`)**: `sidebar_up`, `sidebar_down`, `sidebar_top`, `sidebar_bottom`, `sidebar_open`.
-- **Messages (`timeline`)**: `select_older`, `select_newer`, `reply`, `edit`, `react`, `delete`, `delete_with_reason` (unbound by default), `copy`, `copy_code`, `save`, `open`, `open_external`, `open_call`, `open_thread`, `jump_to_reply`, `pin_message`, `forward_message`, `user_info` (unbound by default), `message_details`, `open_pinned`, `threads`, `save_for_later`, `remind_me` (unbound by default), `saved_messages`, `retry_decryption`, `jump_to_newest`, `jump_to_oldest`, `play_audio`, `pause_audio`, `audio_back`, `audio_forward`, `transcribe`, `translate`, `transcribe_again`, `translate_again` (these two unbound by default), `go_to_new_room`, `go_to_old_room` (these two unbound by default: the banner of a replaced room and the first line of its new room lead there).
+- **Messages (`timeline`)**: `select_older`, `select_newer`, `reply`, `edit`, `react`, `delete`, `delete_with_reason` (unbound by default), `copy`, `copy_code`, `save`, `open`, `open_external`, `open_call`, `open_thread`, `jump_to_reply`, `pin_message`, `forward_message`, `user_info` (unbound by default), `message_details`, `open_pinned`, `threads`, `save_for_later`, `remind_me` (unbound by default), `saved_messages`, `retry_decryption`, `jump_to_newest`, `jump_to_oldest`, `play_audio`, `pause_audio`, `audio_back`, `audio_forward`, `audio_speed`, `transcribe`, `translate`, `transcribe_again`, `translate_again` (these two unbound by default), `go_to_new_room`, `go_to_old_room` (these two unbound by default: the banner of a replaced room and the first line of its new room lead there).
 - **Composer (`composer`)**: `send`, `newline`, `cancel_compose`, `compose_in_editor`, `paste_picture`, `play_voice_note`, `edit_last` (edit your last message; no key by default, so use "Edit your last message" in the command palette (`Ctrl-P`), or give it one, e.g. `edit_last = "f8"` under `[keys.composer]`; `Esc` cancels the edit, with the `vim` preset `Ctrl-C`).
 
 Many of these have no key by default and are reached from menus or `Ctrl-P` (open `F1` or **Settings → Key bindings** to see which ones are bound); give any of them a key here.
@@ -905,12 +905,13 @@ There is no command that lists or removes profiles; a profile is its two folders
   it from anywhere in the room).
   No sound library is built in: a player you have is started, see `audio_player`. With
   **mpv**, the position is mpv's own, on the message that plays `Space` pauses and
-  resumes and `←` `→` jump 5 seconds back or on, and `X` (or clicking the speed on the
-  audio bar) changes playback speed (`1×`, `1.25×`, `1.5×`, `2×`) while playing with pitch
-  kept (through mpv's control socket). With **ffplay**, playback speed applies from the
-  next play (`-af atempo=`); with other players (`paplay`, `pw-play`, `aplay`) playback
-  speed is greyed out with the reason. In the browser, playback speed changes live with
-  pitch kept and is remembered as the same **Playback speed** setting. Other
+  resumes and `←` `→` jump 5 seconds back or on, and `X` anywhere in the messages pane
+  (or clicking the speed on the audio bar) changes playback speed (`1×`, `1.25×`, `1.5×`,
+  `2×`) while playing with pitch kept (through mpv's control socket). With **ffplay**,
+  playback speed applies from the next play (`-af atempo=`); with other players
+  (`paplay`, `pw-play`, `aplay`) playback speed is greyed out with the reason. In the
+  browser, playback speed changes live with pitch kept and is remembered as the same
+  **Playback speed** setting. Other
   players show a position counted from their start, without pause or seek. The file is
   downloaded (and decrypted) into a temporary file readable by you only, in
   `$XDG_RUNTIME_DIR/matrix-rat/<profile>-audio/` (else under your state folder), under

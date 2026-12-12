@@ -455,11 +455,22 @@ impl App {
     }
 
     /// Playback speed shown as a clickable pill on the audio bar (`None` when the
-    /// configured player does not support speed).
+    /// configured player does not support speed). While playing on a non-live player
+    /// (e.g. `ffplay`, or native `mpv` whose control socket has not connected), shows
+    /// the speed that is actually playing (`started_speed`) rather than the next-play
+    /// setting.
     pub(crate) fn audio_bar_speed(&self) -> Option<PlaybackSpeed> {
-        self.audio_speed_refused()
-            .is_none()
-            .then_some(self.audio.speed)
+        if self.audio_speed_refused().is_some() {
+            return None;
+        }
+        if let Some(playing) = self.audio.playing() {
+            let live_now = self.audio.browser.is_some()
+                || (self.audio_speed_support() == SpeedSupport::Live && playing.controllable);
+            if !live_now {
+                return Some(playing.started_speed);
+            }
+        }
+        Some(self.audio.speed)
     }
 
     /// Steps playback speed (`1` cycles `1× → 1.25× → 1.5× → 2× → 1×`, `-1` for Settings
@@ -474,25 +485,39 @@ impl App {
         self.save_setting("audio_speed", next.name());
         self.dirty = true;
         let support = self.audio_speed_support();
-        let active = self.audio.current.is_some();
+        let playing = self.audio.playing();
+        let is_playing = playing.is_some();
+        let is_controllable = playing.is_some_and(|p| p.controllable);
         if support == SpeedSupport::Live
-            && let Some(playing) = self.audio.playing()
+            && let Some(playing) = playing
         {
             let _ = playing.control.send(Control::SetSpeed(next));
             self.drain_audio_controls();
         }
-        match (support, active) {
+        if matches!(self.modal, Some(crate::modal::Modal::Settings(_))) {
+            return;
+        }
+        let pill_visible = self
+            .hits
+            .rect_of(crate::ui::hit::HitId::AudioSpeed)
+            .is_some();
+        match (support, is_playing) {
             (SpeedSupport::NextPlay, true) => {
                 self.show_toast(format!(
                     "Playback speed: {} (from the next play with ffplay)",
                     next.label()
                 ));
             }
-            // Live audio bars (inline + browser bottom bar) and Settings already show the
-            // new speed in place; skipping the toast keeps the bottom bar's speed pill
-            // clickable for consecutive taps in the browser.
-            (SpeedSupport::Live, true) => {}
-            _ if matches!(self.modal, Some(crate::modal::Modal::Settings(_))) => {}
+            (SpeedSupport::Live, true) if self.audio.browser.is_none() && !is_controllable => {
+                self.show_toast(format!(
+                    "Playback speed: {} (from the next play)",
+                    next.label()
+                ));
+            }
+            // When the speed pill was drawn on the last frame (browser bottom bar or
+            // visible inline row), it already updates in place — skipping the toast keeps
+            // the bottom bar's pill clickable for consecutive taps in the browser.
+            (SpeedSupport::Live, true) if pill_visible => {}
             _ => {
                 self.show_toast(format!("Playback speed: {}", next.label()));
             }
@@ -875,10 +900,7 @@ impl App {
                 let (control, receiver) = unbounded_channel();
                 let key = super::voice::DraftKey::Path(file.path().to_owned());
                 let room_id = scope.0.clone();
-                let started_speed = match player.speed_support() {
-                    SpeedSupport::Live | SpeedSupport::NextPlay => self.audio.speed,
-                    SpeedSupport::Unsupported => PlaybackSpeed::X1,
-                };
+                let started_speed = player.applied_speed(self.audio.speed);
                 self.audio.current = Some(Sound {
                     id,
                     room_id,
@@ -1026,10 +1048,7 @@ impl App {
             return;
         };
         let (control, receiver) = unbounded_channel();
-        let started_speed = match player.speed_support() {
-            SpeedSupport::Live | SpeedSupport::NextPlay => self.audio.speed,
-            SpeedSupport::Unsupported => PlaybackSpeed::X1,
-        };
+        let started_speed = player.applied_speed(self.audio.speed);
         if let Some(sound) = &mut self.audio.current {
             sound.phase = Phase::Playing(Playing {
                 control,
@@ -2687,11 +2706,18 @@ mod tests {
         app.perform(Action::PlayAudio);
         let mut request = fetched(&mut app, 1, &dir);
         assert_eq!(request.speed, PlaybackSpeed::X1);
-        update(&mut app, 1, PlayerEvent::Controllable);
 
-        // Press X while playing: live Control::SetSpeed sent to mpv and setting persisted.
+        // Before mpv reports Controllable (e.g. socket never reached), pressing X still
+        // queues Control::SetSpeed, keeps started_speed on the bar, and toasts
+        // "from the next play".
         app.on_event(key(KeyCode::Char('X')));
         assert_eq!(app.audio.speed, PlaybackSpeed::X1_25);
+        assert_eq!(app.audio_bar_speed(), Some(PlaybackSpeed::X1));
+        assert!(
+            toast(&app).contains("from the next play"),
+            "expected next-play toast when mpv is not yet controllable: {}",
+            toast(&app)
+        );
         assert_eq!(
             request.control.try_recv().ok(),
             Some(Control::SetSpeed(PlaybackSpeed::X1_25))
@@ -2703,8 +2729,24 @@ mod tests {
             "1.25×"
         );
 
-        // Render timeline and click the clickable speed pill on the inline audio bar:
-        // advances to 1.5x without stopping playback.
+        // Once mpv connects its socket (Controllable), bar reflects live speed.
+        // When no AudioSpeed pill was drawn on the last frame (e.g. scrolled off-screen
+        // or voice draft preview), X still gives toast feedback.
+        update(&mut app, 1, PlayerEvent::Controllable);
+        assert_eq!(app.audio_bar_speed(), Some(PlaybackSpeed::X1_25));
+        app.toast = None;
+        app.hits.clear();
+        app.on_event(key(KeyCode::Char('X'))); // 1.5x with no pill in HitMap -> toast shown
+        assert_eq!(app.audio.speed, PlaybackSpeed::X1_5);
+        assert_eq!(toast(&app), "Playback speed: 1.5×");
+        assert_eq!(
+            request.control.try_recv().ok(),
+            Some(Control::SetSpeed(PlaybackSpeed::X1_5))
+        );
+
+        // Render timeline so the clickable speed pill is in HitMap, then click it:
+        // advances to 2x live with no redundant toast and without stopping playback.
+        app.toast = None;
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
         terminal
@@ -2720,25 +2762,27 @@ mod tests {
             row: speed_rect.y,
             modifiers: KeyModifiers::NONE,
         }));
-        assert_eq!(app.audio.speed, PlaybackSpeed::X1_5);
+        assert_eq!(app.audio.speed, PlaybackSpeed::X2);
+        assert!(
+            app.toast.is_none(),
+            "no toast needed when visible speed pill updated in place"
+        );
         assert!(
             app.audio.current.is_some(),
             "clicking speed pill must not stop audio"
         );
         assert_eq!(
             request.control.try_recv().ok(),
-            Some(Control::SetSpeed(PlaybackSpeed::X1_5))
+            Some(Control::SetSpeed(PlaybackSpeed::X2))
         );
 
-        // Next play starts with the persisted speed.
+        // Next play starts with the persisted speed (2x).
         app.stop_audio();
         app.perform(Action::PlayAudio);
         let req2 = fetched(&mut app, 2, &dir);
-        assert_eq!(req2.speed, PlaybackSpeed::X1_5);
+        assert_eq!(req2.speed, PlaybackSpeed::X2);
 
-        // Cycle through 2x and back to 1x via Settings step.
-        app.change_setting(crate::modal::Setting::PlaybackSpeed, 1);
-        assert_eq!(app.audio.speed, PlaybackSpeed::X2);
+        // Cycle back to 1x via Settings step.
         app.change_setting(crate::modal::Setting::PlaybackSpeed, 1);
         assert_eq!(app.audio.speed, PlaybackSpeed::X1);
         let raw = String::from_utf8(storage.read(&Key::Config).unwrap().unwrap()).unwrap();
@@ -2755,13 +2799,26 @@ mod tests {
         let (mut app, _commands) = app_with(vec![voice("v1", true)], &dir);
         app.set_test_player(crate::audio::Kind::Ffplay, PathBuf::from("/bin/true"));
         select(&mut app, 0);
-        app.perform(Action::PlayAudio);
-        let mut req1 = fetched(&mut app, 1, &dir);
-        assert_eq!(req1.speed, PlaybackSpeed::X1);
 
-        // Changing speed while ffplay plays saves it for the next play, sends no IPC.
-        app.perform(Action::PlaybackSpeed);
+        // Stepping during Phase::Loading (before bytes arrive) applies to THIS play, so
+        // the toast does NOT say "from the next play".
+        app.perform(Action::PlayAudio);
+        app.perform(Action::PlaybackSpeed); // 1.25x while loading
         assert_eq!(app.audio.speed, PlaybackSpeed::X1_25);
+        assert_eq!(toast(&app), "Playback speed: 1.25×");
+        let mut req1 = fetched(&mut app, 1, &dir);
+        assert_eq!(req1.speed, PlaybackSpeed::X1_25);
+        assert_eq!(app.audio_bar_speed(), Some(PlaybackSpeed::X1_25));
+
+        // Changing speed while ffplay is playing saves 1.5x for the next play, sends no
+        // IPC, keeps the bar showing the playing speed (1.25x), and explains why.
+        app.perform(Action::PlaybackSpeed);
+        assert_eq!(app.audio.speed, PlaybackSpeed::X1_5);
+        assert_eq!(
+            app.audio_bar_speed(),
+            Some(PlaybackSpeed::X1_25),
+            "bar must keep showing started_speed while ffplay plays"
+        );
         assert!(req1.control.try_recv().is_err());
         assert!(
             toast(&app).contains("next play with ffplay"),
@@ -2771,7 +2828,8 @@ mod tests {
         app.stop_audio();
         app.perform(Action::PlayAudio);
         let req2 = fetched(&mut app, 2, &dir);
-        assert_eq!(req2.speed, PlaybackSpeed::X1_25);
+        assert_eq!(req2.speed, PlaybackSpeed::X1_5);
+        assert_eq!(app.audio_bar_speed(), Some(PlaybackSpeed::X1_5));
 
         // Switch to paplay: speed action + setting are greyed with the reason and bar omits pill.
         app.stop_audio();
@@ -2807,7 +2865,7 @@ mod tests {
 
         // Pressing X with paplay leaves speed unchanged and explains why.
         app.perform(Action::PlaybackSpeed);
-        assert_eq!(app.audio.speed, PlaybackSpeed::X1_25);
+        assert_eq!(app.audio.speed, PlaybackSpeed::X1_5);
         assert!(
             toast(&app).contains("needs mpv or ffplay"),
             "{}",

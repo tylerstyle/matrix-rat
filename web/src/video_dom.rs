@@ -653,7 +653,7 @@ impl VideoOut {
         } else if self.out.borrow().is_active() {
             set_playback_state(video::playback_state(element));
             if let Some((duration, position)) = video::position_state(element) {
-                set_position(duration, position);
+                set_position(duration, position, self.element.playback_rate());
             }
         }
         reaction.update

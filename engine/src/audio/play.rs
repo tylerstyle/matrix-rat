@@ -76,7 +76,7 @@ impl Running {
         socket: Option<&Path>,
         speed: PlaybackSpeed,
     ) -> io::Result<Self> {
-        let (program, args) = player.argv(file, socket, speed);
+        let (program, args, _) = player.argv(file, socket, speed);
         let mut command = std::process::Command::new(program);
         command
             .args(args)
@@ -496,6 +496,7 @@ mod tests {
             args,
             [
                 format!("--input-ipc-server={}", socket.display()),
+                "--speed=1".to_owned(),
                 path.display().to_string()
             ]
         );
@@ -584,6 +585,47 @@ mod tests {
         assert!(reaped(pid));
         assert!(!socket.exists(), "the socket is removed");
         assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn mpv_set_speed_queued_before_socket_connects_arrives_after_observe() {
+        let dir = Dir::new("play-pending-speed");
+        let socket = dir.0.join("ipc.sock");
+        // Start fake mpv BEFORE the socket exists so SetSpeed must be queued in pending_speed.
+        let (task, control, mut updates, _path) = start(
+            fake(&dir, "exec sleep 60", Kind::Mpv),
+            sound(&dir),
+            Some(socket.clone()),
+        );
+        let pid = number(&dir.0.join("pid")).await;
+        control
+            .send(Control::SetSpeed(PlaybackSpeed::X1_5))
+            .unwrap();
+        // Give the watch loop a moment to receive Control::SetSpeed before socket connects.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let (stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .expect("mpv socket accepted")
+            .unwrap();
+        assert_eq!(next(&mut updates).await, PlayerEvent::Controllable);
+
+        let (reader, _writer) = stream.into_split();
+        let mut reader = tokio::io::BufReader::new(reader);
+        // Every OBSERVE line arrives first, followed immediately by the queued SetSpeed.
+        for expected in std::str::from_utf8(ipc::OBSERVE).unwrap().lines() {
+            assert_eq!(heard(&mut reader).await, format!("{expected}\n"));
+        }
+        assert_eq!(
+            heard(&mut reader).await,
+            "{\"command\":[\"set_property\",\"speed\",1.5]}\n"
+        );
+
+        control.send(Control::Stop).unwrap();
+        assert_eq!(next(&mut updates).await, PlayerEvent::Ended(End::Stopped));
+        task.await.unwrap();
+        assert!(reaped(pid));
     }
 
     #[tokio::test]

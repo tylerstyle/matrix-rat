@@ -10225,15 +10225,21 @@ if (sessionUrl && part("playback")) {
     ok("playback: the lock screen is cleared once it ended", cleared.title === null && cleared.playback === "none",
       `title=${cleared.title} state=${cleared.playback}`);
 
-    // x plays it again (a second fetch and Blob) — remembered speed (1.5x) still applies;
-    // clicking the speed pill steps 1.5x -> 2x -> 1x; a click on the bar's playback item
-    // pauses it in the page (App::click_status_playback -> OsRequest::AudioControl);
-    // x again stops it.
+    // Reload the page to verify audio_speed persisted in mr.config across reloads, then
+    // press x (a fresh Blob on the reloaded page) — remembered speed (1.5x) still applies;
+    // X cycles 1.5x -> 2x -> 1x live; a click on the bar's playback item pauses it in the
+    // page (App::click_status_playback -> OsRequest::AudioControl); x again stops it.
+    await playPage.navigate(sessionUrl);
+    const speedReloaded = await playPage.waitFor((t) => isSyncedScreen(t), "reloaded session for playback speed", 30000);
+    const speedReopened = speedReloaded && (await openRoom());
+    const storedCfg = await playPage.eval(`localStorage.getItem('mr.config') || ''`);
     await playPage.key("x", "KeyX", 88);
-    st = await waitAudio(playPage, (s) => s.oggMade === 2 && s.t > 0.2 && !s.paused, 15000);
-    ok("playback: the remembered speed (1.5x) applies on the next play with preservesPitch",
-      st?.rate === 1.5 && st?.preservesPitch === true,
-      `rate=${st?.rate} pitch=${st?.preservesPitch}`);
+    st = await waitAudio(playPage, (s) => s.oggMade === 1 && s.t > 0.2 && !s.paused, 15000);
+    const reloadedBar = await statusLine(playPage);
+    ok("playback: audio_speed (1.5x) persists in mr.config across reload and applies on next play with preservesPitch",
+      speedReopened && storedCfg.includes('audio_speed = "1.5x"')
+        && st?.rate === 1.5 && st?.preservesPitch === true && reloadedBar.includes("1.5×"),
+      `reopened=${speedReopened} cfg=${storedCfg.includes('audio_speed = "1.5x"')} rate=${st?.rate} pitch=${st?.preservesPitch} bar=${reloadedBar.trim()}`);
     await playPage.key("X", "KeyX", 88, 8);
     const rate2 = await waitAudio(playPage, (s) => s.rate === 2, 5000);
     await playPage.key("X", "KeyX", 88, 8);
@@ -10255,12 +10261,12 @@ if (sessionUrl && part("playback")) {
       !!itemPt && !!clickPaused?.paused && Math.abs(clickStill.t - clickAt) < 0.05 && clickBarShown && clickRow.paused,
       `at=${JSON.stringify(itemPt)} paused=${clickPaused?.paused} t ${clickAt.toFixed(2)} -> ${clickStill.t.toFixed(2)} row=${JSON.stringify(clickRow)}`);
     await playPage.key("x", "KeyX", 88);
-    const stopped = await waitAudio(playPage, (s) => s.paused && !s.src && s.oggRevoked === 2, 5000);
+    const stopped = await waitAudio(playPage, (s) => s.paused && !s.src && s.oggRevoked === 1, 5000);
     await sleep(300);
     const stoppedLine = await statusLine(playPage);
     const stoppedRow = await voiceRow(playPage);
     ok("playback: x again plays it again, and x stops it (source let go, Blob URL revoked, the ▶ mark again, no bar item)",
-      st?.oggMade === 2 && !!stopped?.paused && !stopped?.src && stopped?.oggRevoked === 2
+      st?.oggMade === 1 && !!stopped?.paused && !stopped?.src && stopped?.oggRevoked === 1
         && stoppedRow.idle && !barItem(stoppedLine),
       `made=${st?.oggMade} revoked=${stopped?.oggRevoked} src=${stopped?.src} row=${JSON.stringify(stoppedRow)} bar=${stoppedLine.trim()}`);
 

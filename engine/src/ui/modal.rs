@@ -509,7 +509,7 @@ fn push_setting_visuals(
         Setting::PlaybackSpeed => {
             let refused = app.audio_speed_refused().is_some();
             if refused {
-                if width(&value) <= widths.inline_room {
+                if width(&value) + 1 <= widths.inline_room {
                     out.push(SettingVisual::Inline { index, setting });
                 } else {
                     out.push(SettingVisual::WrappedLabel { index, setting });
@@ -521,7 +521,11 @@ fn push_setting_visuals(
                         });
                     }
                 }
-            } else if 4 + width(&value) <= widths.inline_room {
+            } else if 4 + width(crate::audio::PlaybackSpeed::X1_25.label()) + 1
+                <= widths.inline_room
+            {
+                // Leave 1 column for ▲/▼ scroll markers and size for the widest speed
+                // ("1.25×") so stepping speeds never bounces between 1-line and 2-line rows.
                 out.push(SettingVisual::Inline { index, setting });
             } else {
                 out.push(SettingVisual::WrappedLabel { index, setting });

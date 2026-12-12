@@ -269,7 +269,7 @@ impl AudioOut {
         } else if self.media_session.get() {
             set_playback_state(if element.paused { "paused" } else { "playing" });
             if let Some((duration, position)) = audio::position_state(element) {
-                set_position(duration, position);
+                set_position(duration, position, self.element.playback_rate());
             }
         }
         updates
@@ -296,7 +296,14 @@ impl AudioOut {
                 let _ = self.element.pause();
             }
             Act::SeekTo(seconds) => self.element.set_current_time(seconds),
-            Act::SetSpeed(rate) => self.apply_speed(rate),
+            Act::SetSpeed(rate) => {
+                self.apply_speed(rate);
+                if self.media_session.get()
+                    && let Some((duration, position)) = audio::position_state(self.state())
+                {
+                    set_position(duration, position, self.element.playback_rate());
+                }
+            }
             Act::Stop => return self.stop(shell.video_active()),
         }
         None
@@ -516,8 +523,9 @@ pub(crate) fn set_playback_state(state: &str) {
     }
 }
 
-/// The lock screen's progress.
-pub(crate) fn set_position(duration: f64, position: f64) {
+/// The lock screen's progress, reporting the actual playback rate so the lock-screen
+/// scrubber advances at the real speed between position updates.
+pub(crate) fn set_position(duration: f64, position: f64, playback_rate: f64) {
     let Some(session) = media_session() else {
         return;
     };
@@ -527,9 +535,14 @@ pub(crate) fn set_position(duration: f64, position: f64) {
     else {
         return;
     };
+    let rate = if playback_rate.is_finite() && playback_rate > 0.0 {
+        playback_rate
+    } else {
+        1.0
+    };
     let state = Object::new();
     let _ = Reflect::set(&state, &"duration".into(), &duration.into());
-    let _ = Reflect::set(&state, &"playbackRate".into(), &1.0.into());
+    let _ = Reflect::set(&state, &"playbackRate".into(), &rate.into());
     let _ = Reflect::set(&state, &"position".into(), &position.into());
     // It throws where the numbers do not fit, which `position_state` prevents.
     let _ = set.call1(&session, &state);
