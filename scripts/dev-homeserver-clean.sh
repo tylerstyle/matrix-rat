@@ -141,7 +141,8 @@ for user in ("alice", "bob"):
     storage = status == 200 and bool(current)
     if storage:
         status, _ = call("PUT", default_key, token, {})
-        if status != 200:
+        storage = status == 200
+        if not storage:
             print(f"{user}: could not reset the secret storage ({status})")
 
     call("POST", "/_matrix/client/v3/logout", token, {})
