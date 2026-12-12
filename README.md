@@ -417,9 +417,10 @@ most 500 messages can be saved.
 
 `i` on a message (or **Message details** in its menu) shows who sent it, when to the
 second (and when it was last edited), its event ID, whether it was encrypted and any doubt
-about who sent it, how far a message of yours got, who has read up to it, and who reacted
-per emoji. `v` there shows its source: the event as the server sent it, or as this device
-decrypted it, which `c` copies.
+about who sent it, how far a message of yours got, who has read up to it, who reacted
+per emoji, and—for an edited message—its current and previous versions newest first with
+the original marked (up to 50 versions, edits by the original sender only). `v` there shows
+the event as the server sent it, or as this device decrypted it, which `c` copies.
 
 Click a sender's name, choose **User info** from the message menu (`m` or palette
 `Ctrl-P`), press `Enter` on a member in Room info (`F4`), or open a `matrix.to` user link
