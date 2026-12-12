@@ -32,6 +32,17 @@ pub enum Click {
     RecoveryKey,
     Export,
     Import,
+    /// Set up key backup and recovery. From anywhere, it opens the key backup popup
+    /// there.
+    SetUpRecovery,
+    /// Make a new recovery key. From anywhere, it opens the key backup popup there.
+    ResetRecoveryKey,
+    /// The recovery key that is shown: to the clipboard.
+    CopyKey,
+    /// The recovery key that is shown: into a file (the browser downloads it).
+    SaveKey,
+    /// "I've saved it": the only way out of the page that shows the recovery key.
+    KeySaved,
 }
 
 /// What the app keeps for both popups. The list and the backup's state are only kept
@@ -51,6 +62,22 @@ pub struct DevicesState {
     /// Messages "try again" was asked for and has not been answered: by event id,
     /// why each could not be decrypted.
     pub retried: std::collections::HashMap<String, UtdWhy>,
+    /// Setting up recovery, or making a new key, is under way: its request.
+    pub recovery_request: Option<u64>,
+    /// Whether that is a new key.
+    pub recovery_reset: bool,
+    /// The worker said the hint to set up recovery may be offered, and it has not been
+    /// shown yet.
+    pub recovery_hint: bool,
+    /// A new recovery key that came while another popup was open: shown as soon as
+    /// none is.
+    pub pending_key: Option<crate::recovery::ShownKey>,
+    /// The user tried to leave while recovery was under way (refused, with the word
+    /// that a second try goes ahead): how, and when.
+    pub leave_asked: Option<(crate::recovery::Leave, crate::time::Instant)>,
+    /// The user chose to leave anyway: nothing holds it up any more (not the browser's
+    /// question on closing the page either).
+    pub leaving_anyway: bool,
 }
 
 /// Session ids, event ids and the reasons of failures stay out of a log: counts and
@@ -68,6 +95,11 @@ impl std::fmt::Debug for DevicesState {
             .field("upload", &self.upload)
             .field("watch", &self.watch)
             .field("retried", &self.retried.len())
+            .field("recovery_request", &self.recovery_request)
+            .field("recovery_hint", &self.recovery_hint)
+            .field("pending_key", &self.pending_key.is_some())
+            .field("leave_asked", &self.leave_asked.map(|(how, _)| how))
+            .field("leaving_anyway", &self.leaving_anyway)
             .finish_non_exhaustive()
     }
 }
@@ -439,42 +471,56 @@ pub enum KeysStage {
     Status,
     Export(ExportForm),
     Import(ImportForm),
+    /// Setting up recovery, or making a new key: the steps before the key.
+    SetUp(crate::recovery::SetUpForm),
+    /// The new recovery key, until the user says it is saved.
+    Key(crate::recovery::ShownKey),
 }
 
-/// The buttons of the status page, in order.
-pub const STATUS_BUTTONS: [Click; 4] = [
-    Click::RecoveryKey,
-    Click::Export,
-    Click::Import,
-    Click::Cancel,
-];
+/// The buttons of the status page, in order. The first is what recovery needs next:
+/// set it up, enter its key on this device, or make a new key.
+pub fn status_buttons(security: Option<Security>) -> [Click; 4] {
+    let first = match security.map(|security| security.recovery) {
+        Some(RecoveryStatus::NotSetUp) => Click::SetUpRecovery,
+        Some(RecoveryStatus::Ready) => Click::ResetRecoveryKey,
+        Some(RecoveryStatus::NeedsKey | RecoveryStatus::Unknown) | None => Click::RecoveryKey,
+    };
+    [first, Click::Export, Click::Import, Click::Cancel]
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct KeysPopup {
     pub stage: KeysStage,
-    /// Index into [`STATUS_BUTTONS`]; `None` means "Close".
+    /// Index into [`status_buttons`]; `None` means "Close".
     pub focus: Option<usize>,
 }
 
 impl KeysPopup {
-    pub fn focused(&self) -> Click {
+    pub fn focused(&self, security: Option<Security>) -> Click {
         self.focus
-            .and_then(|at| STATUS_BUTTONS.get(at).copied())
+            .and_then(|at| status_buttons(security).get(at).copied())
             .unwrap_or(Click::Cancel)
     }
 
     pub fn step_for(&mut self, delta: isize, platform: crate::platform::Platform) {
-        let count = STATUS_BUTTONS.len() as isize;
-        let mut at = self.focus.unwrap_or(STATUS_BUTTONS.len() - 1) as isize;
-        for _ in 0..STATUS_BUTTONS.len() {
+        // The first button changes with the state, the places stay.
+        let buttons = status_buttons(None);
+        let count = buttons.len() as isize;
+        let mut at = self.focus.unwrap_or(buttons.len() - 1) as isize;
+        for _ in 0..buttons.len() {
             at = (at + delta).rem_euclid(count);
-            let click = STATUS_BUTTONS[at as usize];
+            let click = buttons[at as usize];
             if !platform.has_key_files() && matches!(click, Click::Export | Click::Import) {
                 continue;
             }
             self.focus = Some(at as usize);
             break;
         }
+    }
+
+    /// The page shows a recovery key that the user has not said is saved.
+    pub fn shows_key(&self) -> bool {
+        matches!(self.stage, KeysStage::Key(_))
     }
 }
 
@@ -551,6 +597,7 @@ pub fn backup_setting(security: Option<Security>) -> (&'static str, Tone) {
         (BackupStatus::Enabling, _) => ("turning on…", Tone::Plain),
         (BackupStatus::Downloading, _) => ("downloading keys…", Tone::Plain),
         (BackupStatus::Disabling, _) => ("turning off…", Tone::Plain),
+        (BackupStatus::Inactive, RecoveryStatus::NotSetUp) => ("not set up", Tone::Plain),
         (BackupStatus::Inactive, _) => ("not in use on this device", Tone::Plain),
     }
 }
@@ -572,8 +619,7 @@ pub fn no_recovery_key_reason(security: Option<Security>) -> &'static str {
             "Nothing to unlock: this device already has everything the recovery key gives."
         }
         Some(RecoveryStatus::NotSetUp) => {
-            "Your account has no recovery key. Set up recovery in Element (Settings → \
-             Encryption)."
+            "Your account has no recovery key yet: set up recovery first."
         }
         _ => "The state of recovery is not known yet. Try again in a moment.",
     }
@@ -677,8 +723,12 @@ pub fn backup_lines(
         }
         (BackupStatus::Inactive, ServerBackup::Missing) => lines.push((
             Tone::Plain,
-            "matrix-rat cannot create a backup yet: use Element (Settings → Encryption)."
-                .to_owned(),
+            if security.recovery == RecoveryStatus::NotSetUp {
+                "Setting up recovery makes one."
+            } else {
+                "This device is not using a key backup."
+            }
+            .to_owned(),
         )),
         (BackupStatus::Inactive, ServerBackup::Unknown) => lines.push((
             Tone::Plain,
@@ -690,6 +740,10 @@ pub fn backup_lines(
                 "This device cannot read the backup: enter your recovery key."
             } else if security.device != DeviceTrust::Verified {
                 "This device cannot read the backup: verify it with another of your devices."
+            } else if security.recovery == RecoveryStatus::NotSetUp {
+                "This device is not using the backup, which another app made without \
+                 recovery. Connect it there (Element: Settings → Encryption), or verify \
+                 this device with one that uses it."
             } else {
                 "This device is not using the backup. Check the key storage in Element \
                  (Settings → Encryption)."
@@ -714,7 +768,7 @@ pub fn backup_lines(
         RecoveryStatus::NotSetUp => lines.push((
             Tone::Warn,
             "Recovery is not set up: there is no recovery key that would unlock your keys \
-             on a new device. Set it up in Element (Settings → Encryption)."
+             on a new device."
                 .to_owned(),
         )),
         RecoveryStatus::Unknown => {
@@ -857,30 +911,34 @@ mod tests {
             ),
             "{text}"
         );
-        // An account without backup and recovery: say where to get them, offer nothing.
+        // An account without backup and recovery: both are made here.
         let bare = security(B::Inactive, R::NotSetUp, D::Verified);
         let lines = texts(&backup_lines(
             Some(bare),
             &ServerBackup::Missing,
             U::Unknown,
         ));
-        assert!(
-            lines.starts_with("Warn: There is no key backup on the server"),
-            "{lines}"
+        assert_eq!(
+            lines,
+            "Warn: There is no key backup on the server: message keys exist only on your \
+             devices.\n\
+             Plain: Setting up recovery makes one.\n\
+             Warn: Recovery is not set up: there is no recovery key that would unlock your \
+             keys on a new device."
         );
-        assert!(
-            lines.contains("matrix-rat cannot create a backup yet: use Element"),
-            "{lines}"
-        );
-        assert!(
-            lines.contains("Recovery is not set up") && lines.contains("Set it up in Element"),
-            "{lines}"
-        );
+        assert!(!lines.contains("Element"), "{lines}");
         assert!(!wants_recovery_key(Some(bare)));
         assert!(no_recovery_key_reason(Some(bare)).contains("no recovery key"));
+        // A backup that another app made without recovery: where to connect it.
+        let lines = texts(&backup_lines(Some(bare), &present(4), U::Unknown));
+        assert!(
+            lines.contains("Warn: This device is not using the backup, which another app made"),
+            "{lines}"
+        );
         // Not in use, in progress, unknown: nothing to be alarmed about by itself.
+        assert_eq!(backup_setting(Some(bare)), ("not set up", Tone::Plain));
         assert_eq!(
-            backup_setting(Some(bare)),
+            backup_setting(Some(security(B::Inactive, R::Ready, D::Verified))),
             ("not in use on this device", Tone::Plain)
         );
         for backup in [B::Enabling, B::Downloading, B::Disabling] {
@@ -1132,9 +1190,33 @@ mod tests {
         state
             .retried
             .insert("$event-one:example.org".into(), UtdWhy::NoKey);
-        let text =
-            format!("{export:?}{import:?}{sign_out:?}{rename:?}{sessions:?}{keys:?}{state:?}");
+        // The recovery key while it is shown, and the password on the way to it.
+        let shown = KeysPopup {
+            stage: KeysStage::Key(crate::recovery::ShownKey::new(
+                crate::matrix::RecoveryKey::new("EsTx Secr etKe y123".into()),
+                false,
+                false,
+            )),
+            ..KeysPopup::default()
+        };
+        let mut set_up = crate::recovery::SetUpForm::new(false, false);
+        let mut typed = LineEdit::secret();
+        typed.set("hunter2");
+        set_up.step = crate::recovery::SetUpStep::Password {
+            field: typed,
+            rejected: true,
+        };
+        let set_up = KeysPopup {
+            stage: KeysStage::SetUp(set_up),
+            ..KeysPopup::default()
+        };
+        let text = format!(
+            "{export:?}{import:?}{sign_out:?}{rename:?}{sessions:?}{keys:?}{state:?}{shown:?}\
+             {set_up:?}"
+        );
         for secret in [
+            "EsTx",
+            "Secr",
             "hunter2",
             "someone",
             "secret name",

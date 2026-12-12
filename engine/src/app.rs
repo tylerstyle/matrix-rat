@@ -33,6 +33,7 @@ mod platform;
 mod playback;
 mod poll;
 mod previews;
+mod recovery;
 mod rooms;
 mod rooms_bar;
 mod safety;
@@ -159,6 +160,13 @@ pub enum OsRequest {
         name: String,
         mime: String,
         bytes: Vec<u8>,
+    },
+    /// [`OsRequest::Download`] of a text that is secret (the recovery key, from the key
+    /// backup popup): a `text/plain` file under `name`. The text is wiped from memory
+    /// when the request is dropped, once handed to the browser.
+    DownloadSecret {
+        name: String,
+        text: zeroize::Zeroizing<String>,
     },
     /// Read plain text from the browser clipboard (`navigator.clipboard.readText()`)
     /// inside a user gesture (the composer menu's or key bar's "Paste" entry on mobile
@@ -303,6 +311,7 @@ impl std::fmt::Debug for OsRequest {
             Self::Download { bytes, .. } => {
                 return write!(f, "Download({} bytes)", bytes.len());
             }
+            Self::DownloadSecret { .. } => "DownloadSecret",
             Self::ReadClipboard { .. } => "ReadClipboard",
             Self::EstimateStorage { generation } => {
                 return write!(f, "EstimateStorage({generation})");
@@ -632,8 +641,9 @@ pub struct App {
     pub(crate) history_run: crate::matrix::HistoryRun,
     /// Whether clicks go to the app; the event loop applies changes to the terminal.
     pub(crate) mouse: bool,
-    /// Text on its way to the system clipboard; the event loop sends it.
-    pub(crate) pending_copy: Option<String>,
+    /// Text on its way to the system clipboard; the event loop sends it. It may be a
+    /// recovery key: wiped from memory once sent, replaced, or dropped.
+    pub(crate) pending_copy: Option<zeroize::Zeroizing<String>>,
     /// How notifications are shown, and the mode to return to when switched back on.
     pub(crate) notify_mode: crate::notify::NotifyMode,
     notify_mode_on: crate::notify::NotifyMode,
@@ -1510,6 +1520,11 @@ impl App {
         if !self.platform.is_browser() {
             return;
         }
+        // The page that loads again would not have the recovery key that is shown, or
+        // waits to be, or is being made: it is not shown again.
+        if self.recovery_holds_leaving(crate::recovery::Leave::Reload) {
+            return;
+        }
         match self.banner() {
             UpdateBanner::Offer => self.os_requests.push(OsRequest::ApplyUpdate),
             UpdateBanner::SyncReload => {
@@ -1650,6 +1665,16 @@ impl App {
         self.should_quit = true;
     }
 
+    /// The user asked to quit (a key, the palette, a command, a menu). Quitting would
+    /// throw a recovery key away unseen: one on screen is saved first, and one being
+    /// made is left only when asked twice. (The shell ending the app, by a signal or a
+    /// closed window, is not held up: [`Self::quit`].)
+    pub(super) fn quit_asked(&mut self) {
+        if !self.recovery_holds_leaving(crate::recovery::Leave::Quit) {
+            self.should_quit = true;
+        }
+    }
+
     /// Whether something changed since the last frame, cleared by asking: the shell
     /// draws when it did.
     pub fn take_dirty(&mut self) -> bool {
@@ -1667,8 +1692,9 @@ impl App {
         std::mem::take(&mut self.repaint)
     }
 
-    /// Text for the system clipboard, for the shell to send.
-    pub fn take_pending_copy(&mut self) -> Option<String> {
+    /// Text for the system clipboard, for the shell to send. It may be a recovery key:
+    /// wiped from memory when the shell drops it.
+    pub fn take_pending_copy(&mut self) -> Option<zeroize::Zeroizing<String>> {
         self.pending_copy.take()
     }
 
@@ -1767,6 +1793,7 @@ impl App {
         {
             popup.notice = None;
         }
+        self.recovery_copy_failed();
         self.show_toast("Could not copy");
         self.dirty = true;
     }
@@ -1994,6 +2021,7 @@ impl App {
                 | OsRequest::Reload
                 | OsRequest::PickFiles { .. }
                 | OsRequest::Download { .. }
+                | OsRequest::DownloadSecret { .. }
                 | OsRequest::ReadClipboard { .. }
                 | OsRequest::EstimateStorage { .. }
                 | OsRequest::ApplyUpdate
@@ -2697,6 +2725,7 @@ impl App {
     /// names no room, and opens the list of saved messages.
     fn on_notice_click(&mut self, room_id: &str, event: Option<(String, Option<String>)>) {
         if self.logged_out
+            || self.recovery_key_shown()
             || matches!(
                 self.modal,
                 Some(Modal::Login(_) | Modal::Recovery(_) | Modal::Verify(_))
@@ -2934,6 +2963,8 @@ impl App {
         bump_search_gen(&mut self.user_search_gen, &mut self.user_search_debounce);
         bump_search_gen(&mut self.dir_search_gen, &mut self.dir_search_debounce);
         self.devices = Default::default();
+        // A copy not sent yet may be the account's recovery key: wiped as it goes.
+        self.pending_copy = None;
         // The worker's watch ended with the session.
         self.keywords.watch = None;
         // No reminder comes due over the login form, and what is saved there belongs
@@ -4359,7 +4390,7 @@ impl App {
             return;
         }
         match action {
-            Action::Quit => self.should_quit = true,
+            Action::Quit => self.quit_asked(),
             Action::Suspend => {
                 // Nothing could stop it while the app is away, and no microphone
                 // stays open behind a stopped app.
@@ -4615,7 +4646,7 @@ impl App {
                     .map(|message| message.body.clone())
                     .filter(|body| !body.is_empty());
                 if let Some(text) = text {
-                    self.pending_copy = Some(text);
+                    self.pending_copy = Some(text.into());
                     self.show_toast("Copied");
                 } else {
                     self.show_toast("Nothing to copy");
@@ -4799,6 +4830,10 @@ impl App {
                 (Some(Modal::Sessions(_) | Modal::Keys(_)), _) => self.devices_click(click),
                 (_, crate::devices::Click::Export) => self.open_key_export(),
                 (_, crate::devices::Click::Import) => self.open_key_import(),
+                (
+                    _,
+                    crate::devices::Click::SetUpRecovery | crate::devices::Click::ResetRecoveryKey,
+                ) => self.open_recovery_at(click),
                 _ => {}
             },
             Action::UserInfo => self.open_user_info_from_selection(),
@@ -4827,6 +4862,11 @@ impl App {
 
     /// Only one popup is shown at a time; the help overlay makes way too.
     fn open_modal(&mut self, modal: Modal) {
+        // The recovery key that is shown stays until the user says it is saved.
+        if self.recovery_key_shown() {
+            self.show_toast(recovery::SAVE_FIRST);
+            return;
+        }
         if !matches!(modal, Modal::Recovery(_)) {
             self.cancel_pending_jump();
         }
@@ -5269,7 +5309,11 @@ impl App {
             MatrixEvent::NeedReauth { target, reason } => {
                 // Soft logout: keep notes.json on disk until reauth, as with saved.json.
                 self.composer.set_selection(None);
+                // The same login goes on after it (the form keeps the account): a
+                // recovery key on screen is shown again then, as it cannot be later.
+                let shown_key = self.take_shown_recovery_key();
                 self.reset_session();
+                self.devices.pending_key = shown_key;
                 let form = LoginForm::reauth(target, reason).browser_login(self.browser_login);
                 self.open_modal(Modal::Login(form));
             }
@@ -6918,7 +6962,9 @@ impl App {
                     Some(HitId::ReasonConfirmBtn(false)) => self.modal = None,
                     Some(HitId::Toast) => self.click_forward_toast(),
                     Some(HitId::ToastDetails) => {
-                        if let Some((text, _)) = &self.toast {
+                        if let Some((text, _)) = &self.toast
+                            && !self.recovery_key_shown()
+                        {
                             self.composer.set_selection(None);
                             self.modal = Some(Modal::Toast(crate::modal::ToastPopup {
                                 text: text.clone(),
@@ -7343,6 +7389,7 @@ impl App {
         self.gallery_back();
         self.end_lost_gallery_walk();
         self.maybe_open_startup_target();
+        self.recovery_tick();
         self.devices_watch();
         self.keywords_watch();
         self.saved_tick(saved::TEXT_WAIT);
@@ -8184,7 +8231,10 @@ mod tests {
 
         // Copying hands the text to the event loop.
         app.on_event(key(KeyCode::Char('c')));
-        assert_eq!(app.pending_copy.as_deref(), Some("congrats!"));
+        assert_eq!(
+            app.pending_copy.as_deref().map(String::as_str),
+            Some("congrats!")
+        );
 
         // Delete own, refuse to delete or edit someone else's.
         app.on_event(key(KeyCode::Delete));
@@ -13302,7 +13352,7 @@ mod tests {
         app.link_previews = crate::config::LinkPreviews::All;
         app.download_dir = "/home/alice/Downloads".into();
         app.notification_click_command = Some("raise-alice-terminal".into());
-        app.pending_copy = Some("copied secret".into());
+        app.pending_copy = Some(zeroize::Zeroizing::new("copied secret".into()));
         app.toast = Some(("toast about Secret Garden".into(), Instant::now()));
         app.ignored_users.insert("@troll:example.org".into());
         app.timeline.marked_read = Some("$needle:example.org".into());
@@ -13388,6 +13438,48 @@ mod tests {
         )));
         type_text(&mut app, "typed into the password");
         shown.push(format!("{app:?} {:?}", app.text_focus()));
+
+        // A recovery key on its page, being saved under a private name, another
+        // waiting to be shown, and a password typed for setting recovery up.
+        let recovery_key = || {
+            crate::recovery::ShownKey::new(
+                crate::matrix::RecoveryKey::new("Hush Hush Hush".to_owned()),
+                false,
+                false,
+            )
+        };
+        let mut shown_key = recovery_key();
+        shown_key.save = Some(crate::recovery::SaveForm {
+            path: LineEdit::from("/home/alice/key.txt"),
+            focus: 0,
+            request: None,
+            error: Some("Could not save /home/alice/key.txt".into()),
+        });
+        shown_key.note = Some("Saved to /home/alice/key.txt".into());
+        app.modal = Some(Modal::Keys(Box::new(crate::devices::KeysPopup {
+            stage: crate::devices::KeysStage::Key(shown_key),
+            focus: None,
+        })));
+        app.devices.pending_key = Some(recovery_key());
+        // Its file, on its way to the browser.
+        app.os_requests.push(OsRequest::DownloadSecret {
+            name: "matrix-rat-recovery-key-Hush.txt".into(),
+            text: zeroize::Zeroizing::new("Hush Hush Hush".into()),
+        });
+        shown.push(format!("{app:?} {:?}", app.text_focus()));
+        app.os_requests.clear();
+        let mut form = crate::recovery::SetUpForm::new(false, false);
+        form.step = crate::recovery::SetUpStep::Password {
+            field: LineEdit::secret(),
+            rejected: false,
+        };
+        app.modal = Some(Modal::Keys(Box::new(crate::devices::KeysPopup {
+            stage: crate::devices::KeysStage::SetUp(form),
+            focus: None,
+        })));
+        type_text(&mut app, "typed into the password");
+        shown.push(format!("{app:?} {:?}", app.text_focus()));
+        app.devices.pending_key = None;
 
         // A waiting voice note, a draft playback, and a running recording with private
         // folders/commands: none of them leak into Debug.

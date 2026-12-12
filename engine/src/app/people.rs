@@ -451,7 +451,7 @@ impl App {
         let user_id = popup.user_id.clone();
         popup.error = None;
         popup.notice = Some("Copied Matrix ID".to_owned());
-        self.pending_copy = Some(user_id);
+        self.pending_copy = Some(user_id.into());
         self.show_toast("Matrix ID copied");
     }
 
@@ -1654,9 +1654,15 @@ mod tests {
 
         // Pressing `c` or clicking `[copy]` copies user ID cleanly.
         app.on_event(key(KeyCode::Char('c')));
-        assert_eq!(app.pending_copy.take().as_deref(), Some(BOB));
+        assert_eq!(
+            app.pending_copy.take().as_deref().map(String::as_str),
+            Some(BOB)
+        );
         click_on(&mut app, &mut terminal, "[copy]");
-        assert_eq!(app.pending_copy.take().as_deref(), Some(BOB));
+        assert_eq!(
+            app.pending_copy.take().as_deref().map(String::as_str),
+            Some(BOB)
+        );
 
         // Direct chat tries existing room first, then asks before creating on NoDirectChat.
         click_on(&mut app, &mut terminal, "Direct chat");
