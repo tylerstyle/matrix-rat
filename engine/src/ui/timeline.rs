@@ -1008,7 +1008,7 @@ fn message_rows(i: usize, message: &Message, before: Before, lay: &Lay, out: &mu
             // one under a spoiler only while the message is uncovered.
             if emote_pictures(message, images, emotes.ignored) {
                 let mut hidden = vec![false; rich.emotes.len()];
-                for segment in rich.lines.iter().flat_map(|line| &line.segments) {
+                for segment in rich.all_segments() {
                     if let Some(e) = segment.format.emote
                         && segment.format.spoiler
                         && !reveal
@@ -1360,6 +1360,9 @@ fn styled(segment: &Segment, base: Style, theme: &Theme, reveal: bool) -> (Strin
         return ("▒".repeat(width(&segment.text)), theme.style(Role::Spoiler));
     }
     let mut style = base;
+    if format.muted {
+        style = style.patch(theme.style(Role::Muted));
+    }
     if format.code {
         style = style.patch(theme.style(Role::Code));
     }
@@ -2847,6 +2850,25 @@ mod tests {
         assert_eq!(layout.emote_wants, [(0, PARTY.to_owned())]);
         assert!(!text.contains("blob"), "{text}");
         let (layout, _) = emoji_layout(spoiler(), &images, &nobody, Some(0));
+        assert_eq!(
+            layout.emote_wants,
+            [(0, BLOB.to_owned()), (0, PARTY.to_owned())]
+        );
+
+        // Under a spoiler inside a table cell: hidden until uncovered too.
+        let table_spoiler = || {
+            emoji_message(
+                alice,
+                (
+                    "<table><tr><th>Note</th></tr><tr><td><span data-mx-spoiler>",
+                    "</span></td></tr></table>",
+                ),
+            )
+        };
+        let (layout, text) = emoji_layout(table_spoiler(), &images, &nobody, None);
+        assert_eq!(layout.emote_wants, [(0, PARTY.to_owned())]);
+        assert!(!text.contains("blob"), "{text}");
+        let (layout, _) = emoji_layout(table_spoiler(), &images, &nobody, Some(0));
         assert_eq!(
             layout.emote_wants,
             [(0, BLOB.to_owned()), (0, PARTY.to_owned())]
