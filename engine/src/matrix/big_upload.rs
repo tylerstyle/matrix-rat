@@ -776,6 +776,8 @@ mod tests {
         answers: Vec<Result<OwnedMxcUri, UploadError>>,
         /// The uploads asked for: their type and length.
         uploads: Vec<(String, usize)>,
+        /// The session's token at each upload.
+        tokens: Vec<Option<String>>,
     }
 
     impl FakeIo {
@@ -812,11 +814,12 @@ mod tests {
 
         async fn upload(
             &mut self,
-            _client: &Client,
+            client: &Client,
             content_type: &str,
             mut progress: impl FnMut(u64, u64),
         ) -> Result<OwnedMxcUri, UploadError> {
             self.uploads.push((content_type.to_owned(), self.out.len()));
+            self.tokens.push(client.access_token());
             let total = self.out.len() as u64;
             progress(total / 2, total);
             progress(total, total);
@@ -1151,6 +1154,106 @@ mod tests {
         };
         let done = upload_renewing(&mut io, &client, ENCRYPTED_TYPE, |_, _| {}).await;
         assert_eq!(done, Err("too large for the server".to_owned()));
+    }
+
+    /// A session the server refused is renewed with its refresh token, and the upload
+    /// tried again once, with the new token. Against a stand-in server here, which
+    /// answers the renewal (and the question of its versions).
+    #[tokio::test]
+    async fn a_renewed_session_carries_the_upload_on() {
+        use matrix_sdk::authentication::matrix::MatrixSession;
+        use matrix_sdk::{AuthSession, SessionMeta, SessionTokens};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&asked);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let seen = Arc::clone(&seen);
+                tokio::spawn(async move {
+                    // The whole request, so that closing does not cut the answer off.
+                    let mut request = Vec::new();
+                    let mut buffer = [0u8; 4096];
+                    let head_end = loop {
+                        let read = stream.read(&mut buffer).await.unwrap_or(0);
+                        if read == 0 {
+                            return;
+                        }
+                        request.extend_from_slice(&buffer[..read]);
+                        if let Some(at) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break at + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&request[..head_end]).into_owned();
+                    let length = head
+                        .lines()
+                        .filter_map(|line| line.split_once(':'))
+                        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                        .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    while request.len() < head_end + length {
+                        match stream.read(&mut buffer).await {
+                            Ok(read) if read > 0 => request.extend_from_slice(&buffer[..read]),
+                            _ => break,
+                        }
+                    }
+                    let path = head.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                    let body = if path.ends_with("/refresh") {
+                        r#"{"access_token":"renewed","refresh_token":"second"}"#
+                    } else {
+                        r#"{"versions":["v1.11"]}"#
+                    };
+                    seen.lock().unwrap().push(path);
+                    let answer = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(answer.as_bytes()).await;
+                });
+            }
+        });
+        let client = Client::builder()
+            .homeserver_url(format!("http://{address}"))
+            .build()
+            .await
+            .unwrap();
+        let session = MatrixSession {
+            meta: SessionMeta {
+                user_id: "@me:example.org".try_into().unwrap(),
+                device_id: "STANDIN".into(),
+            },
+            tokens: SessionTokens {
+                access_token: "first".into(),
+                refresh_token: Some("refresh".into()),
+            },
+        };
+        client
+            .restore_session(AuthSession::Matrix(session))
+            .await
+            .unwrap();
+
+        let uri = OwnedMxcUri::from("mxc://example.org/renewed");
+        let mut io = FakeIo {
+            answers: vec![Err(UploadError::Unauthorized), Ok(uri.clone())],
+            ..FakeIo::default()
+        };
+        let done = upload_renewing(&mut io, &client, ENCRYPTED_TYPE, |_, _| {}).await;
+        assert_eq!(done, Ok(uri));
+        assert_eq!(
+            io.tokens,
+            [Some("first".to_owned()), Some("renewed".to_owned())]
+        );
+        let asked = asked.lock().unwrap().clone();
+        assert_eq!(
+            asked
+                .iter()
+                .filter(|path| path.ends_with("/refresh"))
+                .count(),
+            1,
+            "{asked:?}"
+        );
     }
 
     /// The message says what the SDK's would: the name as its body, or with a caption
