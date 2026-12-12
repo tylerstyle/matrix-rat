@@ -621,14 +621,16 @@ impl App {
     /// Called a few times a second, and when the worker says this device needs the
     /// recovery key: opens the popup that asks for it, once a session. It waits until
     /// the user pauses typing (what they type would go into its key field, and an Enter
-    /// would send it as a key), and it never opens over the login form or another popup
-    /// but the emoji picker. Its Unlock counts only after the guard time.
+    /// would send it as a key), and until nothing else is open, the help included: it
+    /// never takes the place of the login form or of another popup (the emoji picker
+    /// has a search field of its own). Its Unlock counts only after the guard time.
     pub(super) fn recovery_prompt_tick(&mut self) {
         if !self.recovery_due
             || self.recovery_prompted
             || self.logged_out
             || self.verify.typing()
-            || !matches!(self.modal, None | Some(Modal::Emoji(_)))
+            || self.modal.is_some()
+            || self.help_open
         {
             return;
         }

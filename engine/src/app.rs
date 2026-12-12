@@ -9558,8 +9558,9 @@ mod tests {
         pause_typing(&mut app);
         assert!(app.modal.is_none());
 
-        // A new login starts clean and asks again; the prompt replaces the emoji picker
-        // and the help overlay, and Ctrl-Z still works behind a popup.
+        // A new login starts clean and asks again, once the emoji picker and the help
+        // are closed (it waits for them, as for the typing); Ctrl-Z still works behind a
+        // popup.
         type_text(&mut app, "left over");
         app.on_matrix(MatrixEvent::NeedLogin {
             reason: Some("expired".into()),
@@ -9573,10 +9574,26 @@ mod tests {
         app.on_event(alt('e'));
         app.help_open = true;
         app.on_matrix(MatrixEvent::Recovery(RecoveryStatus::NeedsKey));
+        pause_typing(&mut app);
         assert!(matches!(app.modal, Some(Modal::Emoji(_))));
+        assert!(app.help_open);
+        redraw(&mut app, &mut terminal);
+        assert!(!screen_text(&terminal).contains("Unlock encrypted history"));
+        // The emoji picker closes; the help is still open.
+        app.on_event(key(KeyCode::Esc));
+        assert!(app.modal.is_none());
+        assert!(app.help_open);
+        pause_typing(&mut app);
+        assert!(app.modal.is_none());
+        redraw(&mut app, &mut terminal);
+        assert!(!screen_text(&terminal).contains("Unlock encrypted history"));
+        // The help closes too: now it is asked.
+        app.on_event(key(KeyCode::Esc));
+        assert!(!app.help_open);
         pause_typing(&mut app);
         assert!(matches!(app.modal, Some(Modal::Recovery(_))));
-        assert!(!app.help_open);
+        redraw(&mut app, &mut terminal);
+        find(&terminal, "Unlock encrypted history");
         type_text(&mut app, "abc");
         app.on_event(key_mod(KeyCode::Char('u'), KeyModifiers::CONTROL));
         let Some(Modal::Recovery(form)) = &app.modal else {
