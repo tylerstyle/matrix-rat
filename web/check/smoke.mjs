@@ -94,6 +94,9 @@ function mediaOf(pathname) {
   const m = /^\/_matrix\/(?:client\/v1\/media|media\/v3)\/(?:download|thumbnail)\/([^/]+)\/([^/]+)/.exec(pathname);
   return m ? `${m[1]}/${m[2]}` : null;
 }
+// The origin the live session's homeserver is reached at (the page's own, which passes
+// it on): only its media are asked about at the end.
+const sessionOrigin = sessionUrl ? new URL(sessionUrl).origin : null;
 // Self-test for `sanitizeNetworkPath`: representative Matrix paths must never print IDs.
 {
   const cases = [
@@ -188,7 +191,8 @@ ws.onmessage = (message) => {
     if (entry.source === "network") {
       // Matrix API paths carry user, room, alias, event, session, device and media IDs: redact them.
       const shown = sanitizeNetworkPath(pathname);
-      networkLines.push({ level: entry.level, text: entry.text, path: shown, offline: cut, media: mediaOf(pathname) });
+      const media = sessionOrigin && pathname && new URL(url).origin === sessionOrigin ? mediaOf(pathname) : null;
+      networkLines.push({ level: entry.level, text: entry.text, path: shown, offline: cut, media });
       consoleLines.push(`${mark}[network ${entry.level}] ${entry.text} (${shown})`);
     } else {
       consoleLines.push(`${mark}[browser ${entry.level}] ${entry.text}${pathname ? ` (${pathname})` : ""}`);
@@ -13986,15 +13990,18 @@ ok("no exception, CSP violation, panic or error on the console", bad.length === 
 // address, which says 404 (`matrix::media`). Such a room is the shared Test Lounge, where
 // a server test leaves a sticker without a file. So a failed download or thumbnail is
 // expected only for a medium the server, asked here with an account of its own, says it
-// does not have; a failed request of one it has stays unexpected.
-const notThere = (line) => /status of 40[04] /.test(line.text);
+// does not have (a 404, or a 400 whose errcode says so: any other 400 is a bad request,
+// which stays unexpected); a failed request of one it has stays unexpected. Each request
+// of the probe is bounded (10 s); one that runs out answers nothing.
+const notThere = (line) => /status of 40[04]\b/.test(line.text);
 const mediaAsked = [...new Set(networkLines
   .filter((line) => line.level === "error" && line.media && notThere(line))
   .map((line) => line.media))];
 const mediaMissing = new Set();
 let mediaUnasked = 0;
 if (mediaAsked.length > 0 && sessionUrl) {
-  const hs = new URL(sessionUrl).origin;
+  const hs = sessionOrigin;
+  const bounded = () => AbortSignal.timeout(10000);
   const asked = mediaAsked.slice(0, 50);
   mediaUnasked = mediaAsked.length - asked.length;
   let probeToken = null;
@@ -14004,21 +14011,32 @@ if (mediaAsked.length > 0 && sessionUrl) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ type: "m.login.password", identifier: { type: "m.id.user", user: "bob" },
         password: "bobpass", initial_device_display_name: "smoke media probe" }),
+      signal: bounded(),
     });
     probeToken = login.ok ? (await login.json()).access_token ?? null : null;
     if (probeToken) secret(probeToken);
     for (const medium of probeToken ? asked : []) {
-      const res = await fetch(`${hs}/_matrix/client/v1/media/download/${medium}`,
-        { headers: { Authorization: `Bearer ${probeToken}` } });
-      await res.arrayBuffer().catch(() => null);
-      if (res.status === 404 || res.status === 400) mediaMissing.add(medium);
+      try {
+        const res = await fetch(`${hs}/_matrix/client/v1/media/download/${medium}`,
+          { headers: { Authorization: `Bearer ${probeToken}` }, signal: bounded() });
+        if (res.status === 400) {
+          const err = await res.json().catch(() => null);
+          if (err?.errcode === "M_UNKNOWN" || err?.errcode === "M_NOT_FOUND") mediaMissing.add(medium);
+        } else {
+          await res.arrayBuffer().catch(() => null);
+          if (res.status === 404) mediaMissing.add(medium);
+        }
+      } catch {
+        // No answer in time: not taken for missing.
+      }
     }
   } catch (e) {
     info("could not ask the server about the media that failed to load");
   } finally {
     if (probeToken) {
       await fetch(`${hs}/_matrix/client/v3/logout`, { method: "POST",
-        headers: { Authorization: `Bearer ${probeToken}`, "Content-Type": "application/json" }, body: "{}" })
+        headers: { Authorization: `Bearer ${probeToken}`, "Content-Type": "application/json" }, body: "{}",
+        signal: bounded() })
         .catch(() => {});
     }
   }
