@@ -605,11 +605,19 @@ impl EmojiPicker {
                 let custom = custom_ordered(emoji::search_custom(&self.query, &self.custom));
                 results.extend(custom.into_iter().map(Pick::Custom));
             }
-            cat if cat.group().is_some() => {
-                let unicode = emoji::search_in_group(&self.query, cat.group());
+            EmojiCategory::SmileysAndEmotion
+            | EmojiCategory::PeopleAndBody
+            | EmojiCategory::AnimalsAndNature
+            | EmojiCategory::FoodAndDrink
+            | EmojiCategory::TravelAndPlaces
+            | EmojiCategory::Activities
+            | EmojiCategory::Objects
+            | EmojiCategory::Symbols
+            | EmojiCategory::Flags => {
+                let unicode = emoji::search_in_group(&self.query, self.category.group());
                 results.extend(unicode.into_iter().map(Pick::Unicode));
             }
-            EmojiCategory::All | _ => {
+            EmojiCategory::All => {
                 let mut rest = emoji::search(&self.query);
                 let custom = custom_ordered(emoji::search_custom(&self.query, &self.custom));
                 results.reserve(rest.len() + custom.len());
