@@ -12,7 +12,7 @@
 // test account it logs in.
 
 import { execFileSync } from "node:child_process";
-import { createCipheriv, createHash, randomBytes } from "node:crypto";
+import { createCipheriv, createHash, createHmac, randomBytes } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -256,7 +256,7 @@ const versionStates = new Map();
 const workerLog = [];
 // SMOKE_ONLY=<part>: only that part (plain, leftovers, demo, touch, keybar, viewport,
 // field, kb, doctor, framed, scheme, session, leftovers-live, avatars, decode, playback,
-// video-poster, send-memory, video, voice, links, files, worker).
+// video-poster, send-memory, video, voice, links, files, push, worker).
 const only = process.env.SMOKE_ONLY || null;
 const part = (name) => !only || only === name;
 function send(method, params = {}, sessionId) {
@@ -13175,6 +13175,184 @@ const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const origin = new URL(pageUrl).origin;
 const homeserver = new URL("_matrix/client/versions", pageUrl).href;
 const VERSIONS = `fetch(${JSON.stringify(homeserver)}, { cache: "no-store" }).then((r) => r.json()).then(() => "answered", () => "failed")`;
+
+// --- Notifications while the app is closed (Web Push) ---------------------------------
+
+// Headless Chromium reaches no push service: the pushes are made here as the worker gets
+// them (a PushEvent with the gateway's payload), and so are the taps on them.
+if (part("push")) {
+  const page = await Page.open("push", demoUrl);
+  await page.cmd("ServiceWorker.enable");
+  await page.waitText("Rooms");
+  let registration = null;
+  for (let i = 0; i < 150 && registration?.active !== "activated"; i++) {
+    await sleep(100);
+    registration = await page.eval(REGISTRATION);
+  }
+  await send("Browser.grantPermissions", {
+    permissions: ["notifications"],
+    origin,
+    browserContextId: page.browserContextId,
+  });
+  const key = randomBytes(32).toString("hex");
+  const roomId = "!pushroom-secret:example.org";
+  const roomName = "Push Secret Room";
+  const senderName = "Push Secret Sender";
+  secret(key, roomId, roomName, senderName);
+  // The page's notify::room_tag: HMAC-SHA256 over "room", the id and "", each after its
+  // length (8 bytes, little-endian); the first 16 bytes in hex.
+  const tagOf = (hexKey, room) => {
+    const mac = createHmac("sha256", Buffer.from(hexKey, "hex"));
+    for (const piece of ["room", room, ""]) {
+      const bytes = Buffer.from(piece, "utf8");
+      const length = Buffer.alloc(8);
+      length.writeBigUInt64LE(BigInt(bytes.length));
+      mac.update(length);
+      mac.update(bytes);
+    }
+    return mac.digest().subarray(0, 16).toString("hex");
+  };
+  const tag = tagOf(key, roomId);
+  const roomTag = `mr-room-${tag}`;
+  const inWorker = (expression) => evalInWorker(page.browserContextId, pageUrl, expression);
+  const postKey = (value) =>
+    page.eval(`navigator.serviceWorker.ready.then((r) => {
+      r.active.postMessage({ type: "push-key", key: ${JSON.stringify(value)} });
+      return true;
+    })`);
+  const keptKey = async (want) => {
+    let kept = null;
+    for (let i = 0; i < 50; i++) {
+      kept = await inWorker("readPushKey().then((k) => k ?? null)").catch(() => "unread");
+      if (kept === want) break;
+      await sleep(100);
+    }
+    return kept;
+  };
+  // A push as the worker gets it; what is shown afterwards (the earlier ones closed).
+  const push = (data) =>
+    inWorker(`(async () => {
+      for (const n of await self.registration.getNotifications()) n.close();
+      const ev = new PushEvent("push", ${data === undefined ? "{}" : `{ data: ${JSON.stringify(data)} }`});
+      // Script-made ExtendableEvents forbid the native waitUntil: the promise is kept.
+      const waited = [];
+      ev.waitUntil = (p) => waited.push(Promise.resolve(p));
+      self.dispatchEvent(ev);
+      await Promise.all(waited);
+      return (await self.registration.getNotifications()).map((n) => ({
+        title: n.title, body: n.body, tag: n.tag, icon: n.icon, badge: n.badge, data: n.data,
+      }));
+    })()`);
+  // A tap on the newest notification, with openWindow and focus counted, not done.
+  const tap = () =>
+    inWorker(`(async () => {
+      const all = await self.registration.getNotifications();
+      const n = all[all.length - 1];
+      if (!n) return null;
+      const ev = new NotificationEvent("notificationclick", { notification: n });
+      const waited = [];
+      ev.waitUntil = (p) => waited.push(Promise.resolve(p));
+      const opened = [];
+      let focused = 0;
+      const origOpen = self.clients.openWindow;
+      const origFocus = WindowClient.prototype.focus;
+      self.clients.openWindow = (url) => { opened.push(String(url)); return Promise.resolve(null); };
+      WindowClient.prototype.focus = function () { focused++; return Promise.resolve(this); };
+      try {
+        self.dispatchEvent(ev);
+        await Promise.all(waited);
+      } finally {
+        self.clients.openWindow = origOpen;
+        WindowClient.prototype.focus = origFocus;
+      }
+      return { opened, focused, left: (await self.registration.getNotifications()).length };
+    })()`);
+
+  await postKey(key);
+  ok("the page hands the service worker its tag key, which it keeps for its scope",
+    registration?.active === "activated" && (await keptKey(key)) === key);
+
+  const icon = new URL("icons/icon-192.png", pageUrl).href;
+  const badge = new URL("icons/badge-96.png", pageUrl).href;
+  const payload = { room_id: roomId, event_id: "$push1", room_name: roomName, sender_display_name: senderName, unread: 3 };
+  let shown = await push(JSON.stringify(payload));
+  let mine = shown.filter((n) => n.tag === roomTag);
+  ok("a push shows the room's name and who wrote, from our own icons, tagged as the page tags the room",
+    shown.length === 1 && mine.length === 1 && mine[0].title === roomName &&
+      mine[0].body === `New message from ${senderName}` && mine[0].icon === icon && mine[0].badge === badge &&
+      mine[0].data?.room_id === roomId && mine[0].data?.push === true && mine[0].data?.tag === tag &&
+      mine[0].data?.kind === "notice",
+    `${shown.length} shown, ${mine.length} with the room's tag`);
+  shown = await push(JSON.stringify({ room_id: roomId, sender_display_name: senderName }));
+  ok("without the room's name the sender's is the title",
+    shown.length === 1 && shown[0].tag === roomTag && shown[0].title === senderName &&
+      shown[0].body === `New message from ${senderName}`);
+  shown = await push(JSON.stringify({
+    room_id: roomId,
+    room_name: "Push\u202e Secret\u0007 Room",
+    sender_display_name: "\u200bPush Secret Sender",
+  }));
+  ok("control, invisible and direction characters are taken out of the names",
+    shown.length === 1 && shown[0].title === roomName && shown[0].body === `New message from ${senderName}`);
+
+  // Whatever comes, a notification is shown (iOS takes a silent subscription back).
+  const bad = [
+    [undefined, "matrix-rat"],
+    ["", "matrix-rat"],
+    ["not json", "matrix-rat"],
+    ["[1, 2]", "matrix-rat"],
+    ["x".repeat(5000), "matrix-rat"],
+    [JSON.stringify({ room_id: "no sigil", room_name: roomName }), roomName],
+    [JSON.stringify({ room_id: `!${"a".repeat(300)}` }), "matrix-rat"],
+  ];
+  const badShown = [];
+  for (const [data, title] of bad) {
+    const got = await push(data);
+    badShown.push(got.length === 1 && got[0].tag === "mr-push" && got[0].title === title &&
+      got[0].body === "New message" && got[0].data?.push === true && typeof got[0].data?.room_id !== "string");
+  }
+  ok("a push that cannot be read still shows a notification: New message, untagged by room",
+    badShown.every(Boolean), badShown.map((good) => (good ? "shown" : "WRONG")).join(" "));
+
+  // A tap with no page of the session: the app opens with the room's tag in the
+  // fragment, never the room itself.
+  await push(JSON.stringify(payload));
+  const tapped = await tap();
+  ok("a tap with no page of the session opens the app with only the room's opaque tag in the address",
+    tapped?.opened.length === 1 && tapped.opened[0] === `${pageUrl}#notice=${tag}` &&
+      !tapped.opened[0].includes("pushroom") && tapped.left === 0,
+    tapped ? `${tapped.opened.length} opened, ${tapped.focused} focused` : "no notification");
+  await push(undefined);
+  const tappedPlain = await tap();
+  ok("a tap on a push without a room brings the app's window to the front, opening none",
+    tappedPlain?.opened.length === 0 && tappedPlain.focused === 1,
+    tappedPlain ? `${tappedPlain.opened.length} opened, ${tappedPlain.focused} focused` : "no notification");
+
+  // Push off (or a logout): the key goes, and a push no longer names the room's tag.
+  await postKey(null);
+  const forgot = await keptKey(null);
+  shown = await push(JSON.stringify(payload));
+  ok("without the key the worker tags no room, and still shows the push",
+    forgot === null && shown.length === 1 && shown[0].tag === "mr-push" && shown[0].data?.tag === null &&
+      shown[0].title === roomName);
+  await inWorker("self.registration.getNotifications().then((all) => { all.forEach((n) => n.close()); return true; })");
+  await page.close();
+
+  // The app opened for a tap reads the tag and takes it out of the address at once
+  // (with no session here it opens nothing: the room is matched after the login).
+  const tapUrl = `${pageUrl}#notice=${tag}`;
+  const opened = await Page.open("push-open", tapUrl);
+  const loginShown = await opened.waitText("Log in to Matrix", 60000);
+  const address = await opened.eval("({ hash: location.hash, path: location.pathname, search: location.search })");
+  ok("the app opened for a tap takes the room's tag out of the address",
+    loginShown && address.hash === "" && address.path === new URL(pageUrl).pathname && address.search === "",
+    `hash ${address.hash === "" ? "gone" : "kept"}`);
+  await opened.close();
+  const other = await Page.open("push-other", `${pageUrl}#notice=not-a-tag`);
+  await other.waitText("Log in to Matrix", 60000);
+  ok("another fragment is left alone", (await other.eval("location.hash")) === "#notice=not-a-tag");
+  await other.close();
+}
 
 if (part("worker")) {
   const dist = process.env.SMOKE_DIST;
