@@ -284,8 +284,14 @@ pub(super) fn draw_paste_text(frame: &mut Frame, app: &mut App, row_rect: Rect) 
 }
 
 /// What the selected row does, for the bottom of the settings. In the browser the
-/// notifications row also says what the browser answered.
+/// notifications row also says what the browser answered, and the row for
+/// notifications when closed why it cannot be used.
 fn settings_hint(app: &App, setting: Setting) -> &'static str {
+    if setting == Setting::PushWhenClosed
+        && let Some(why) = app.push_shown().why
+    {
+        return why;
+    }
     if setting != Setting::Notifications || !app.platform.is_browser() {
         return setting.hint_for(app.platform);
     }
@@ -302,6 +308,10 @@ fn settings_hint(app: &App, setting: Setting) -> &'static str {
         }
     }
 }
+
+/// The settings' label column: room for the labels that fit beside their values
+/// ("Notification keywords") and a space.
+const SETTING_LABEL: u16 = 22;
 
 #[derive(Clone, Copy)]
 struct SettingWidths {
@@ -393,6 +403,15 @@ fn toggle_dot_role(app: &App, setting: Setting, value: &str) -> (&'static str, R
         }
     } else if setting == Setting::RecordVoice && !app.browser_voice_supported() {
         ("○ ", Role::Muted)
+    } else if setting == Setting::PushWhenClosed {
+        let shown = app.push_shown();
+        if shown.on {
+            ("● ", Role::StatusOk)
+        } else if matches!(shown.value, "blocked" | "not working") {
+            ("○ ", Role::Error)
+        } else {
+            ("○ ", Role::Muted)
+        }
     } else if value != "off" {
         ("● ", Role::StatusOk)
     } else {
@@ -488,6 +507,7 @@ fn setting_status_text_role(
         | Setting::PlaybackSpeed
         | Setting::AudioRecorder
         | Setting::RecordVoice
+        | Setting::PushWhenClosed
         | Setting::TranscribeCommand
         | Setting::TranscribeModel
         | Setting::TranslateCommand
@@ -506,6 +526,9 @@ fn push_setting_visuals(
     out: &mut Vec<SettingVisual>,
 ) {
     let value = app.setting_value(setting);
+    // A longer label ("Notifications when closed") would run into its value: the value
+    // goes on the next line.
+    let label_fits = width(setting.label()) < usize::from(SETTING_LABEL);
     match setting {
         Setting::Theme
         | Setting::ThemeDark
@@ -514,7 +537,7 @@ fn push_setting_visuals(
         | Setting::TextSize
         | Setting::LinkPreviews
         | Setting::PhoneEnter => {
-            if 4 + width(&value) <= widths.inline_room {
+            if label_fits && 4 + width(&value) <= widths.inline_room {
                 out.push(SettingVisual::Inline { index, setting });
             } else {
                 out.push(SettingVisual::WrappedLabel { index, setting });
@@ -558,11 +581,13 @@ fn push_setting_visuals(
         | Setting::RoomPreviews
         | Setting::KeepNotes
         | Setting::RecordVoice
+        | Setting::PushWhenClosed
         | Setting::Notifications => {
             let (dot, role, wants_allow) = toggle_dot_role(app, setting, &value);
             let state = format!("{dot}{value}");
             let state_w = width(&state);
-            let inline_fits = state_w <= widths.inline_room
+            let inline_fits = label_fits
+                && state_w <= widths.inline_room
                 && (!wants_allow || allow_button_fit(state_w, widths.inline_room).is_some());
             if inline_fits {
                 out.push(SettingVisual::Inline { index, setting });
@@ -737,8 +762,7 @@ fn notify_spans(
 }
 
 fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMenu) {
-    /// Room for the longest label ("Notification keywords") and a space.
-    const LABEL: u16 = 22;
+    const LABEL: u16 = SETTING_LABEL;
     /// Indentation for wrapped values on continuation lines.
     const CONT_INDENT: u16 = 4;
 
@@ -1031,6 +1055,7 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
                     | Setting::RoomPreviews
                     | Setting::KeepNotes
                     | Setting::RecordVoice
+                    | Setting::PushWhenClosed
                     | Setting::Notifications => {
                         let (dot, role, wants_allow) = toggle_dot_role(app, setting, &value);
                         let state = truncate(&format!("{dot}{value}"), room);

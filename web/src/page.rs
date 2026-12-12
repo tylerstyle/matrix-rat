@@ -178,6 +178,12 @@ impl BadgeSync {
             true
         }
     }
+
+    /// The badge was set by someone else (the service worker, for a push): the next
+    /// [`Self::update`] writes the page's own count again, also a 0, which clears it.
+    pub fn forget(&mut self) {
+        self.last_sent = None;
+    }
 }
 
 #[cfg(test)]
@@ -297,6 +303,23 @@ mod tests {
             "ratzilla-7e2b124d88432e8b/2f6f7ef/src/backend/dom.rs"
         );
         assert_eq!(place("/home/someone/elsewhere/lib.rs"), "lib.rs");
+    }
+
+    #[test]
+    fn a_badge_a_push_set_is_written_over_with_the_pages_own_count() {
+        let mut sync = BadgeSync::default();
+        assert_eq!(sync.update(true, 0, false), Some(0));
+        assert_eq!(sync.update(true, 0, false), None);
+        // The service worker set the badge from a push; the page has read everything.
+        sync.forget();
+        assert_eq!(sync.update(true, 0, false), Some(0));
+        assert_eq!(sync.update(true, 0, false), None);
+        // Or the count is the page's to show, or not shown at all.
+        assert_eq!(sync.update(true, 2, false), Some(2));
+        sync.forget();
+        assert_eq!(sync.update(true, 2, false), Some(2));
+        sync.forget();
+        assert_eq!(sync.update(false, 2, false), Some(0));
     }
 
     #[test]

@@ -93,6 +93,10 @@ pub struct Config {
     /// Whether voice message recording is offered in the browser (off by default, so the
     /// microphone is never requested unless wanted). The terminal app reads and ignores it.
     pub record_voice: bool,
+    /// Whether this device gets notifications through Web Push while the browser app is
+    /// closed (off by default; switched on with a tap, which asks the browser). The
+    /// terminal app reads and ignores it.
+    pub push_when_closed: bool,
     /// Where saved attachments go. Empty: the desktop's download folder.
     pub download_dir: String,
     /// What plays voice and audio messages: "auto" (the first of mpv, ffplay, pw-play,
@@ -172,6 +176,8 @@ impl std::fmt::Debug for Config {
             .field("link_previews", &self.link_previews)
             .field("phone_enter", &self.phone_enter)
             .field("text_size", &self.text_size)
+            .field("record_voice", &self.record_voice)
+            .field("push_when_closed", &self.push_when_closed)
             .field("download_dir", &!self.download_dir.is_empty())
             .field(
                 "audio_player_auto",
@@ -355,6 +361,7 @@ impl Default for Config {
             phone_enter: PhoneEnter::Newline,
             text_size: TEXT_SIZE_DEFAULT,
             record_voice: false,
+            push_when_closed: false,
             download_dir: String::new(),
             audio_player: "auto".to_owned(),
             audio_speed: crate::audio::PlaybackSpeed::X1,
@@ -1079,6 +1086,21 @@ mod tests {
         assert!(!config.mouse);
         // Debug names the enum, nothing else of the file.
         assert!(format!("{:?}", Config::default()).contains("phone_enter: Newline"));
+    }
+
+    #[test]
+    fn push_when_closed_is_off_unless_switched_on_and_a_wrong_value_is_named() {
+        assert!(!Config::default().push_when_closed);
+        assert!(
+            Config::parse("push_when_closed = true")
+                .unwrap()
+                .push_when_closed
+        );
+        let config = Config::parse("push_when_closed = \"yes\"\nmouse = false").unwrap();
+        assert!(!config.push_when_closed);
+        assert_eq!(config.ignored, vec!["push_when_closed".to_owned()]);
+        assert!(!config.mouse);
+        assert!(format!("{:?}", Config::default()).contains("push_when_closed: false"));
     }
 
     #[test]

@@ -427,6 +427,49 @@ async fn the_browser_gets_the_payload_encrypted_with_the_headers_of_web_push() {
     assert_ne!(seen[0].body[..86], seen[1].body[..86]);
 }
 
+/// The pusher the browser app sets (`crate::push::pusher`), as the homeserver hands its
+/// data on (all but `url`, which it posts to): the gateway takes it, and the browser
+/// reads who wrote in which room.
+#[tokio::test]
+async fn the_pusher_the_browser_app_sets_is_one_the_gateway_delivers_to() {
+    let service = PushService::start().await;
+    let gateway = Running::start(Allowlist::Local(service.port)).await;
+    let browser = Browser::new();
+    let announced = crate::push::Gateway::for_test(&gateway.url, &gateway.public_key);
+    let subscription = crate::push::Subscription::for_test(
+        &service.endpoint("ok/app"),
+        &browser.pushkey,
+        &URL_SAFE_NO_PAD.encode(browser.auth),
+    );
+    let pusher = crate::push::pusher(&announced, &subscription, "en");
+    let mut pusher = serde_json::to_value(&pusher).unwrap();
+    assert_eq!(pusher["kind"], "http");
+    let data = pusher["data"].as_object_mut().unwrap();
+    let url = data.remove("url").unwrap();
+    assert_eq!(url, gateway.url.as_str());
+    // As the homeserver names the device in a notification.
+    let device = json!({
+        "app_id": pusher["app_id"],
+        "pushkey": pusher["pushkey"],
+        "pushkey_ts": 1765000000,
+        "data": pusher["data"],
+        "tweaks": { "sound": "default" }
+    });
+    assert_eq!(device["app_id"], APP_ID);
+    let (status, answer) = gateway.post(&tuwunel_notify(json!([device]))).await;
+    assert_eq!((status, rejected(&answer)), (200, Vec::<String>::new()));
+    let seen = service.seen();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].path, "/ok/app");
+    let payload = browser.read(&seen[0].body);
+    assert_eq!(payload.room_name.as_deref(), Some("Mission Control"));
+    assert_eq!(payload.sender_display_name.as_deref(), Some("Major Tom"));
+    assert_eq!(
+        payload.room_id.as_deref(),
+        Some("!slw48wfj34rtnrf:example.org")
+    );
+}
+
 /// A notification of counts alone is answered and goes nowhere.
 #[tokio::test]
 async fn a_count_only_notify_reaches_no_push_service() {

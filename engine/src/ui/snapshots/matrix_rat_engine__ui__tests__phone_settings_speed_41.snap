@@ -3,9 +3,7 @@ source: engine/src/ui/mod.rs
 expression: speed_v
 ---
 " ╭ Settings ───────────────────────────╮ "
-"╭│     ◂ rat-dark ▸                  ▲ │╮"
-"││   Follow dark/light     ○ off       ││"
-"││   Room list width       ◂ 24 ▸      ││"
+"╭│   Room list width       ◂ 24 ▸    ▲ │╮"
 "││   Text size             ◂ 15 px ▸   ││"
 "││   Room previews         ○ off       ││"
 "││   Rooms bar             ● on        ││"
@@ -18,6 +16,8 @@ expression: speed_v
 "││   Read receipts         ● on        ││"
 "││   Read markers          ● on        ││"
 "││   Notifications         ○ off Allow ││"
+"││   Notifications when closed         ││"
+"││     ○ not available                 ││"
 "││   Do not disturb        ○ off       ││"
 "││   Unread count in title ● on        ││"
 "││   Notification keywords             ││"

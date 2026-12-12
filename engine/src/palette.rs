@@ -468,6 +468,11 @@ pub struct PaletteContext {
     /// Why recording a voice message is not offered here, in a few words; `None`
     /// where it is.
     pub record_refused: Option<&'static str>,
+    /// The browser's "Notifications when closed": the value, or why it cannot be
+    /// switched here, in a few words.
+    pub push_when_closed: &'static str,
+    /// Whether that row can be switched now.
+    pub push_switchable: bool,
     /// What the settings show for the summary command.
     pub summary_command: String,
     /// Why catching up is not on offer (no summary command, or one that is not
@@ -563,6 +568,7 @@ impl std::fmt::Debug for PaletteContext {
             .field("notifications", &self.notifications)
             .field("notification_permission", &self.notification_permission)
             .field("recording", &self.recording)
+            .field("push_switchable", &self.push_switchable)
             .field("can_play_voice_note", &self.can_play_voice_note)
             .field("playing_voice_note", &self.playing_voice_note)
             .field("audio", &self.audio)
@@ -2506,6 +2512,19 @@ fn collect_settings(ctx: &PaletteContext, out: &mut Vec<Entry>) {
             enabled: true,
         },
         SettingItem {
+            target: Target::Action(Action::Setting(Setting::PushWhenClosed)),
+            title: Setting::PushWhenClosed.label(),
+            hint: Some(ctx.push_when_closed.to_owned()),
+            aliases: &[
+                "web push",
+                "push notifications",
+                "background notifications",
+                "closed app",
+                "setting",
+            ],
+            enabled: ctx.push_switchable,
+        },
+        SettingItem {
             target: Target::Action(Action::Setting(Setting::RoomsBar)),
             title: Setting::RoomsBar.label(),
             hint: Some(switch(ctx.rooms_bar)),
@@ -2974,6 +2993,8 @@ mod tests {
             record_voice: false,
             record_voice_supported: false,
             record_refused: None,
+            push_when_closed: "not available",
+            push_switchable: false,
             summary_command: "not set".to_owned(),
             no_summary: Some("set summary_command first"),
             recording: false,

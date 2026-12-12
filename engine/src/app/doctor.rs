@@ -76,6 +76,7 @@ impl App {
             } else {
                 crate::doctor::BrowserVoice::Off
             },
+            browser_push: self.push_doctor(),
             ..environment
         }
     }
