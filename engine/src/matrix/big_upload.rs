@@ -10,7 +10,8 @@
 //!
 //! An upload lives while the page does: the file is the page's, and a reload loses it.
 //! Trying again reuses it while the page lives (the app sends [`BigUploadCmd::Start`]
-//! again); cancelled, nothing is sent.
+//! again). Cancelled before its message is in the send queue, nothing is sent; once it
+//! is there it goes, and the answer to the cancel says so ([`BigUploadState::Cancelled`]).
 //!
 //! The slices, the encryption, the upload's answer and the message are here, on both
 //! targets (natively only tests make a big file, [`MemoryIo`]); reading the browser's
@@ -77,7 +78,9 @@ pub enum BigUploadCmd {
         /// Event id of the message it answers.
         reply_to: Option<String>,
     },
-    /// Stops the upload: nothing is sent, and nothing more is told of it.
+    /// Stops the upload, if its message is not in the send queue yet: then nothing is
+    /// sent. Answered with [`BigUploadState::Cancelled`], the last word on it, which
+    /// says whether the message had gone to the queue already.
     Cancel { upload: u64 },
 }
 
@@ -127,6 +130,12 @@ pub enum BigUploadState {
     /// It could not be sent: why, in a few words for the user (they may come from the
     /// server: never logged).
     Failed(String),
+    /// The answer to a [`BigUploadCmd::Cancel`]: `sent` when the message had been
+    /// handed to the send queue already, and goes out; else nothing was sent. A queued
+    /// message is not taken back: the send queue's `abort` (matrix-sdk 0.20) answers
+    /// the same whether it was still waiting or already on its way, and one on its way
+    /// is sent and then deleted, which the room sees.
+    Cancelled { sent: bool },
 }
 
 /// Hand-written: a reason may be the server's words.
@@ -137,6 +146,7 @@ impl std::fmt::Debug for BigUploadState {
             Self::Uploading { sent, total } => write!(f, "Uploading({sent}/{total})"),
             Self::Sent => f.write_str("Sent"),
             Self::Failed(_) => f.write_str("Failed"),
+            Self::Cancelled { sent } => write!(f, "Cancelled(sent: {sent})"),
         }
     }
 }
@@ -146,8 +156,17 @@ pub struct BigUploads {
     client: Client,
     events: UnboundedSender<MatrixEvent>,
     tasks: JoinSet<()>,
-    /// What stops each, by its number.
-    running: HashMap<u64, rt::AbortHandle>,
+    /// The uploads by their numbers: what stops each, and where it is. One whose message
+    /// is in the send queue is kept after its task ended, for a cancel that crossed the
+    /// news of it on its way to the app.
+    running: HashMap<u64, Running>,
+}
+
+/// An upload of the session.
+struct Running {
+    attempt: u32,
+    task: rt::AbortHandle,
+    control: Arc<Control>,
 }
 
 impl BigUploads {
@@ -164,27 +183,40 @@ impl BigUploads {
     /// for). Another attempt at the same one stops what may be left of the last.
     pub fn start(&mut self, command: Started, timeline: Arc<Timeline>) {
         while self.tasks.try_join_next().is_some() {}
-        self.running.retain(|_, task| !task.is_finished());
-        self.cancel(command.upload);
+        self.running.retain(|_, running| {
+            !running.task.is_finished() || running.control.step() == Step::Queued
+        });
+        if let Some(earlier) = self.running.remove(&command.upload) {
+            earlier.task.abort();
+        }
         let client = self.client.clone();
         let events = self.events.clone();
-        let upload = command.upload;
-        let task = self.tasks.spawn(async move {
-            let (upload, attempt) = (command.upload, command.attempt);
-            let tell = |state| {
-                let _ = events.send(MatrixEvent::BigUpload(BigUploadUpdate {
-                    upload,
-                    attempt,
-                    state,
-                }));
-            };
-            let state = match send(&client, &timeline, command, &tell).await {
-                Ok(()) => BigUploadState::Sent,
-                Err(reason) => BigUploadState::Failed(reason),
-            };
-            tell(state);
+        let (upload, attempt) = (command.upload, command.attempt);
+        let control = Arc::new(Control::default());
+        let task = self.tasks.spawn({
+            let control = Arc::clone(&control);
+            async move {
+                let tell = |state| {
+                    let _ = events.send(MatrixEvent::BigUpload(BigUploadUpdate {
+                        upload,
+                        attempt,
+                        state,
+                    }));
+                };
+                let outcome = send(&client, &timeline, command, &tell, &control).await;
+                if let Some(state) = control.end(outcome) {
+                    tell(state);
+                }
+            }
         });
-        self.running.insert(upload, task);
+        self.running.insert(
+            upload,
+            Running {
+                attempt,
+                task,
+                control,
+            },
+        );
     }
 
     /// Answers a start that could not even begin.
@@ -197,18 +229,125 @@ impl BigUploads {
         }));
     }
 
-    /// Stops the upload numbered `upload`, if it runs: what was gathered is dropped
-    /// (the browser's upload with it), and nothing is sent.
+    /// Stops the upload numbered `upload` if its message is not in the send queue yet:
+    /// what was gathered is dropped (the browser's upload with it), and nothing is
+    /// sent. Answers whether its message went to the queue; for one whose message is
+    /// being handed to it right now, its task answers once that is done.
     pub fn cancel(&mut self, upload: u64) {
-        if let Some(task) = self.running.remove(&upload) {
-            task.abort();
+        let Some(running) = self.running.get(&upload) else {
+            // Never started, or ended without a message and forgotten.
+            self.cancelled(upload, 0, false);
+            return;
+        };
+        let Some(sent) = running.control.cancel() else {
+            return;
+        };
+        if !sent {
+            running.task.abort();
         }
+        let attempt = running.attempt;
+        self.running.remove(&upload);
+        self.cancelled(upload, attempt, sent);
+    }
+
+    fn cancelled(&self, upload: u64, attempt: u32, sent: bool) {
+        let _ = self.events.send(MatrixEvent::BigUpload(BigUploadUpdate {
+            upload,
+            attempt,
+            state: BigUploadState::Cancelled { sent },
+        }));
     }
 
     /// At the end of the session: every upload stops, nothing more is sent.
     pub fn stop(&mut self) {
         self.running.clear();
         self.tasks.abort_all();
+    }
+}
+
+/// Where an upload is, for a cancel: until its message is handed to the send queue it
+/// can be stopped, and nothing is sent; from then on it goes. The task and a cancel each
+/// take the step under the lock, so that one of them is first: never held across a wait.
+#[derive(Default)]
+struct Control(std::sync::Mutex<Step>);
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// Reading, encrypting, uploading: a cancel stops it, and nothing is sent.
+    #[default]
+    Uploading,
+    /// Its message is being handed to the send queue: it is not stopped there (it may
+    /// be in the queue already), and `cancel` says a cancel came meanwhile.
+    Queueing { cancel: bool },
+    /// Its message is in the send queue: it goes out.
+    Queued,
+    /// Nothing more is to be said of it: it failed, was cancelled, or a cancel was
+    /// answered.
+    Ended,
+}
+
+impl Control {
+    fn step(&self) -> Step {
+        self.0.lock().map_or(Step::Ended, |step| *step)
+    }
+
+    /// The task is about to hand the message to the send queue: whether it may (no
+    /// cancel came first).
+    fn begin_queueing(&self) -> bool {
+        let Ok(mut step) = self.0.lock() else {
+            return false;
+        };
+        if *step != Step::Uploading {
+            return false;
+        }
+        *step = Step::Queueing { cancel: false };
+        true
+    }
+
+    /// A cancel came: whether the message went to the queue, if that is known now (the
+    /// task is to be stopped when it did not); `None` while it is being handed over,
+    /// when the task answers once that is done.
+    fn cancel(&self) -> Option<bool> {
+        let Ok(mut step) = self.0.lock() else {
+            return Some(false);
+        };
+        match *step {
+            Step::Uploading | Step::Ended => {
+                *step = Step::Ended;
+                Some(false)
+            }
+            Step::Queueing { .. } => {
+                *step = Step::Queueing { cancel: true };
+                None
+            }
+            Step::Queued => {
+                *step = Step::Ended;
+                Some(true)
+            }
+        }
+    }
+
+    /// The task's end, `outcome` as `send` had it: what to tell the app, if anything is
+    /// left to tell (nothing after a cancel that stopped it).
+    fn end(&self, outcome: Result<(), String>) -> Option<BigUploadState> {
+        let Ok(mut step) = self.0.lock() else {
+            return None;
+        };
+        let state = match (*step, outcome) {
+            (Step::Ended | Step::Queued, _) => return None,
+            (Step::Queueing { cancel: true }, outcome) => BigUploadState::Cancelled {
+                sent: outcome.is_ok(),
+            },
+            (Step::Uploading | Step::Queueing { cancel: false }, Ok(())) => {
+                *step = Step::Queued;
+                return Some(BigUploadState::Sent);
+            }
+            (Step::Uploading | Step::Queueing { cancel: false }, Err(reason)) => {
+                BigUploadState::Failed(reason)
+            }
+        };
+        *step = Step::Ended;
+        Some(state)
     }
 }
 
@@ -227,6 +366,7 @@ async fn send(
     timeline: &Timeline,
     command: Started,
     tell: &impl Fn(BigUploadState),
+    control: &Control,
 ) -> Result<(), String> {
     let room = timeline.room();
     if room.state() != matrix_sdk::RoomState::Joined {
@@ -296,6 +436,10 @@ async fn send(
     ));
     if let Some(mentions) = mentions {
         content = content.add_mentions(mentions);
+    }
+    // From here it goes: a cancel that comes now is answered once it is in the queue.
+    if !control.begin_queueing() {
+        return Err("cancelled".to_owned());
     }
     let queued = match reply_to {
         Some(event_id) => timeline
@@ -1254,6 +1398,142 @@ mod tests {
             1,
             "{asked:?}"
         );
+    }
+
+    /// Each upload's step decides what a cancel does, whichever of the task and the
+    /// cancel comes first: before the message is handed to the send queue the upload
+    /// stops and nothing is sent (its task queues nothing and says nothing more); while
+    /// it is being handed over, the task answers once it is in the queue (sent) or could
+    /// not be (not sent); once queued, the answer is that it was sent.
+    #[test]
+    fn a_cancel_stops_an_upload_only_before_its_message_is_queued() {
+        let uploading = Control::default();
+        assert_eq!(uploading.cancel(), Some(false));
+        assert!(!uploading.begin_queueing(), "queued after a cancel");
+        assert_eq!(uploading.end(Err("cancelled".into())), None);
+
+        let crossed = Control::default();
+        assert!(crossed.begin_queueing());
+        assert_eq!(crossed.cancel(), None);
+        assert_eq!(
+            crossed.end(Ok(())),
+            Some(BigUploadState::Cancelled { sent: true })
+        );
+        assert_eq!(crossed.step(), Step::Ended);
+
+        let refused = Control::default();
+        assert!(refused.begin_queueing());
+        assert_eq!(refused.cancel(), None);
+        assert_eq!(
+            refused.end(Err("the message about it could not be queued".into())),
+            Some(BigUploadState::Cancelled { sent: false })
+        );
+
+        let queued = Control::default();
+        assert!(queued.begin_queueing());
+        assert_eq!(queued.end(Ok(())), Some(BigUploadState::Sent));
+        assert_eq!(queued.step(), Step::Queued);
+        assert_eq!(queued.cancel(), Some(true));
+
+        let failed = Control::default();
+        assert_eq!(
+            failed.end(Err("too large for the server".into())),
+            Some(BigUploadState::Failed("too large for the server".into()))
+        );
+        assert_eq!(failed.cancel(), Some(false));
+    }
+
+    /// The worker answers every cancel once: an upload on its way is stopped (its task
+    /// ends) and nothing was sent; one whose message was queued before the cancel came
+    /// was sent, and is not stopped; one not known (never started, or failed and
+    /// forgotten) sent nothing; one being queued is left to its task to answer.
+    #[tokio::test]
+    async fn the_worker_answers_a_cancel_with_whether_the_file_was_sent() {
+        let client = Client::builder()
+            .homeserver_url("http://127.0.0.1:1")
+            .build()
+            .await
+            .unwrap();
+        let (events, mut answers) = tokio::sync::mpsc::unbounded_channel();
+        let mut uploads = BigUploads::new(client, events);
+        /// Set when the task holding it ends (an abort drops it).
+        struct Ends(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Ends {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        // An upload at `step`, whose task waits for ever: whether it ended.
+        fn add(
+            uploads: &mut BigUploads,
+            upload: u64,
+            step: Step,
+        ) -> Arc<std::sync::atomic::AtomicBool> {
+            let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let ends = Ends(Arc::clone(&ended));
+            let task = uploads.tasks.spawn(async move {
+                let _ends = ends;
+                std::future::pending::<()>().await;
+            });
+            let control = Arc::new(Control::default());
+            if let Ok(mut now) = control.0.lock() {
+                *now = step;
+            }
+            uploads.running.insert(
+                upload,
+                Running {
+                    attempt: 2,
+                    task,
+                    control,
+                },
+            );
+            ended
+        }
+        let mut answer = || match answers.try_recv() {
+            Ok(MatrixEvent::BigUpload(update)) => Some((update.upload, update.state)),
+            _ => None,
+        };
+        let on_its_way = add(&mut uploads, 1, Step::Uploading);
+        let queued = add(&mut uploads, 2, Step::Queued);
+        add(&mut uploads, 3, Step::Queueing { cancel: false });
+
+        uploads.cancel(1);
+        assert_eq!(
+            answer(),
+            Some((1, BigUploadState::Cancelled { sent: false }))
+        );
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            on_its_way.load(std::sync::atomic::Ordering::SeqCst),
+            "the upload went on"
+        );
+        assert!(!uploads.running.contains_key(&1));
+
+        uploads.cancel(2);
+        assert_eq!(
+            answer(),
+            Some((2, BigUploadState::Cancelled { sent: true }))
+        );
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!queued.load(std::sync::atomic::Ordering::SeqCst));
+
+        uploads.cancel(9);
+        assert_eq!(
+            answer(),
+            Some((9, BigUploadState::Cancelled { sent: false }))
+        );
+
+        uploads.cancel(3);
+        assert_eq!(answer(), None, "its task answers");
+        assert_eq!(
+            uploads.running[&3].control.step(),
+            Step::Queueing { cancel: true }
+        );
+        uploads.stop();
     }
 
     /// The message says what the SDK's would: the name as its body, or with a caption

@@ -237,7 +237,8 @@ no analytics, and nothing loaded from another origin.
   never held whole in the page: it is read, encrypted and uploaded in slices on its own,
   shown at the end of the chat as "encrypting…" and then "uploading 45%"; what you write
   meanwhile goes out at once, and the file lands when it is done. `Del` on it (or
-  **Cancel upload** in its menu) stops it and sends nothing. It goes while the page stays
+  **Cancel upload** in its menu) stops it and sends nothing (if it had just finished
+  uploading, it is sent all the same, and the app says so). It goes while the page stays
   open: the browser asks before you leave it. One that could not be sent can be tried
   again with the reply key (**Try sending again**) while the page is open; after a reload
   attach the file again. A video you send gets its size, its length and a poster frame,

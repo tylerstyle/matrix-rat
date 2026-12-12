@@ -2,15 +2,16 @@
 //! ([`PickedFile`], over [`crate::files::BIG_FILE`]) is sent around the send queue
 //! (`matrix::big_upload`): until its message is in the queue, the app shows a stand-in
 //! for it at the end of its conversation, "encrypting…" and then "uploading 45%", with
-//! Cancel (Del: nothing is sent). Text written meanwhile goes out at once; the file
-//! lands when it is done.
+//! Cancel (Del). Text written meanwhile goes out at once; the file lands when it is done.
 //!
 //! Each upload is a small state machine: running (encrypting, then uploading) until the
 //! worker says it was sent (the stand-in goes: the queue's own message shows) or why
 //! not. A failed one waits on its stand-in, to be tried again (the page still holds the
-//! file) or discarded. Every start is a new attempt; what an earlier attempt, a
-//! cancelled upload or another session says is dropped. A reload loses the file, and
-//! the failure says to attach it again.
+//! file) or discarded. A cancelled one leaves the conversation at once and waits for the
+//! worker's answer, which says whether nothing was sent or the file had finished
+//! uploading and its message was in the send queue already (it goes out). Every start
+//! is a new attempt; what an earlier attempt or another session says is dropped. A
+//! reload loses the file, and the failure says to attach it again.
 
 use super::App;
 use super::attach::Scope;
@@ -49,11 +50,10 @@ impl BigUploads {
         self.list.clear();
     }
 
-    /// Some upload is still on its way (not failed): leaving the page loses it.
+    /// Some upload is still on its way (not failed, not cancelled): leaving the page
+    /// loses it.
     pub(crate) fn running(&self) -> bool {
-        self.list
-            .iter()
-            .any(|upload| !matches!(upload.phase, Phase::Failed(_)))
+        self.list.iter().any(BigUpload::running)
     }
 }
 
@@ -109,6 +109,9 @@ enum Phase {
     },
     /// Why not, in a few words (maybe the server's).
     Failed(String),
+    /// Cancelled: no longer shown, waiting for the worker to say whether its message had
+    /// gone to the send queue already.
+    Cancelling,
 }
 
 /// Hand-written: a reason may be the server's words.
@@ -118,11 +121,17 @@ impl std::fmt::Debug for Phase {
             Self::Encrypting => f.write_str("Encrypting"),
             Self::Uploading { sent, total } => write!(f, "Uploading({sent}/{total})"),
             Self::Failed(_) => f.write_str("Failed"),
+            Self::Cancelling => f.write_str("Cancelling"),
         }
     }
 }
 
 impl BigUpload {
+    /// On its way: encrypting or uploading.
+    fn running(&self) -> bool {
+        matches!(self.phase, Phase::Encrypting | Phase::Uploading { .. })
+    }
+
     /// Where a new attempt starts.
     fn first_phase(&self) -> Phase {
         if self.encrypted {
@@ -153,7 +162,8 @@ impl BigUpload {
             body.push_str(plain);
         }
         let (state, upload, send_error) = match &self.phase {
-            Phase::Encrypting => (SendState::Sending, None, None),
+            // A cancelled one is not shown (`big_upload_messages`).
+            Phase::Encrypting | Phase::Cancelling => (SendState::Sending, None, None),
             Phase::Uploading { sent, total } => (SendState::Sending, Some((*sent, *total)), None),
             Phase::Failed(reason) => (SendState::Failed, None, Some(format!("{reason}; {AGAIN}"))),
         };
@@ -268,13 +278,35 @@ impl App {
     /// for: anything else is late (an earlier attempt, a cancelled upload, a session
     /// before) and dropped.
     pub(super) fn on_big_upload(&mut self, update: BigUploadUpdate) {
-        let Some(at) = self.big_uploads.list.iter().position(|upload| {
-            upload.id == update.upload
-                && upload.attempt == update.attempt
-                && !matches!(upload.phase, Phase::Failed(_))
-        }) else {
+        let Some(at) = self
+            .big_uploads
+            .list
+            .iter()
+            .position(|upload| upload.id == update.upload)
+        else {
             return;
         };
+        let upload = &self.big_uploads.list[at];
+        if upload.phase == Phase::Cancelling {
+            // Only the answer to the cancel counts now: what the upload said on its way
+            // to it (it was sent, it failed) is said by the answer.
+            if let BigUploadState::Cancelled { sent } = update.state {
+                let upload = self.big_uploads.list.remove(at);
+                self.show_toast(if sent {
+                    format!(
+                        "{}: the file had finished uploading; it was sent",
+                        upload.name
+                    )
+                } else {
+                    format!("{}: upload cancelled, nothing was sent", upload.name)
+                });
+                self.dirty = true;
+            }
+            return;
+        }
+        if upload.attempt != update.attempt || !upload.running() {
+            return;
+        }
         match update.state {
             BigUploadState::Encrypting => self.big_uploads.list[at].phase = Phase::Encrypting,
             BigUploadState::Uploading { sent, total } => {
@@ -294,6 +326,8 @@ impl App {
                     self.show_toast(format!("{} was not sent: {reason}", upload.name));
                 }
             }
+            // No cancel was asked of this one.
+            BigUploadState::Cancelled { .. } => {}
         }
         self.dirty = true;
         self.show_big_uploads();
@@ -313,8 +347,9 @@ impl App {
             .is_some_and(|message| message.local.is_some() && message.state == SendState::Sending)
     }
 
-    /// Del on the stand-in at `index`: a running upload is cancelled (nothing is
-    /// sent), a failed one discarded. False if it is no stand-in.
+    /// Del on the stand-in at `index`: a running upload is cancelled (its stand-in
+    /// goes; the worker's answer says whether anything was sent), a failed one
+    /// discarded. False if it is no stand-in.
     pub(super) fn drop_big_upload_at(&mut self, index: usize) -> bool {
         let Some(local) = self.big_upload_at(index) else {
             return false;
@@ -322,15 +357,13 @@ impl App {
         let Some(at) = self.big_uploads.list.iter().position(|u| u.id == local.id) else {
             return true;
         };
-        let upload = self.big_uploads.list.remove(at);
-        if !matches!(upload.phase, Phase::Failed(_)) {
-            self.send_matrix(MatrixCmd::BigUpload(BigUploadCmd::Cancel {
-                upload: upload.id,
-            }));
-            self.show_toast(format!(
-                "{}: upload cancelled, nothing was sent",
-                upload.name
-            ));
+        if self.big_uploads.list[at].running() {
+            let upload = &mut self.big_uploads.list[at];
+            upload.phase = Phase::Cancelling;
+            let id = upload.id;
+            self.send_matrix(MatrixCmd::BigUpload(BigUploadCmd::Cancel { upload: id }));
+        } else {
+            self.big_uploads.list.remove(at);
         }
         self.show_big_uploads();
         true
@@ -368,7 +401,7 @@ impl App {
             .partition(|upload| upload.scope.0 == room_id);
         self.big_uploads.list = kept;
         for upload in gone {
-            if !matches!(upload.phase, Phase::Failed(_)) {
+            if upload.running() {
                 self.send_matrix(MatrixCmd::BigUpload(BigUploadCmd::Cancel {
                     upload: upload.id,
                 }));
@@ -386,7 +419,7 @@ impl App {
             match upload.phase {
                 Phase::Encrypting => Some((room, None)),
                 Phase::Uploading { sent, total } => Some((room, Some((sent, total)))),
-                Phase::Failed(_) => None,
+                Phase::Failed(_) | Phase::Cancelling => None,
             }
         })
     }
@@ -399,7 +432,7 @@ impl App {
         self.big_uploads
             .list
             .iter()
-            .filter(|upload| upload.scope == scope)
+            .filter(|upload| upload.scope == scope && upload.phase != Phase::Cancelling)
             .map(BigUpload::message)
             .collect()
     }
@@ -429,11 +462,10 @@ impl App {
         };
         let shown = room.messages.iter().any(|message| message.local.is_some());
         let wanted = !self.timeline.detached
-            && self
-                .big_uploads
-                .list
-                .iter()
-                .any(|upload| Some(&upload.scope) == self.attach_scope().as_ref());
+            && self.big_uploads.list.iter().any(|upload| {
+                upload.phase != Phase::Cancelling
+                    && Some(&upload.scope) == self.attach_scope().as_ref()
+            });
         if !shown && !wanted {
             return;
         }
@@ -788,8 +820,9 @@ mod tests {
         assert!(commands(&mut receiver).is_empty());
     }
 
-    /// Del on a running upload's stand-in cancels it: the worker stops it, nothing is
-    /// sent, and anything it says of it later is dropped.
+    /// Del on a running upload's stand-in cancels it: the stand-in goes at once, the
+    /// worker stops the upload and answers that nothing was sent, which is said then;
+    /// what it says of the upload in between is dropped.
     #[test]
     fn a_running_upload_is_cancelled_and_nothing_is_sent() {
         let (mut app, mut receiver) = connected();
@@ -809,8 +842,12 @@ mod tests {
         app.perform(Action::Delete);
         assert_eq!(cancels(&commands(&mut receiver)), [1]);
         assert!(stand_in(&app, 1).is_none());
-        assert_eq!(toast(&app), "film.mp4: upload cancelled, nothing was sent");
         assert!(!app.sends_out());
+        assert!(app.upload_progress().is_none());
+        assert!(
+            !toast(&app).contains("nothing was sent"),
+            "said before the worker answers"
+        );
         app.on_matrix(update(
             1,
             1,
@@ -820,6 +857,42 @@ mod tests {
             },
         ));
         assert!(stand_in(&app, 1).is_none());
+        app.on_matrix(update(1, 1, BigUploadState::Cancelled { sent: false }));
+        assert_eq!(toast(&app), "film.mp4: upload cancelled, nothing was sent");
+        assert_eq!(
+            format!("{:?}", app.big_uploads),
+            "BigUploads { list: [], next: 1 }"
+        );
+    }
+
+    /// A cancel that crossed the end of the upload (its message was in the send queue
+    /// already, and goes out) never says that nothing was sent: the worker's answer
+    /// says it was, and so does the app.
+    #[test]
+    fn a_cancel_too_late_to_stop_the_file_says_it_was_sent() {
+        let (mut app, mut receiver) = connected();
+        app.on_files(vec![big("film.mp4")]);
+        key(&mut app, KeyCode::Enter);
+        commands(&mut receiver);
+        app.timeline.selected = Some(app.messages().len() - 1);
+        app.perform(Action::Delete);
+        assert_eq!(cancels(&commands(&mut receiver)), [1]);
+        // The worker's news that it went, sent before the cancel reached it.
+        app.on_matrix(update(1, 1, BigUploadState::Sent));
+        assert!(!toast(&app).contains("nothing was sent"), "{}", toast(&app));
+        app.on_matrix(update(1, 1, BigUploadState::Cancelled { sent: true }));
+        assert_eq!(
+            toast(&app),
+            "film.mp4: the file had finished uploading; it was sent"
+        );
+        assert!(stand_in(&app, 1).is_none());
+        assert!(!app.big_uploads.running());
+        // A late word of it changes nothing.
+        app.on_matrix(update(1, 1, BigUploadState::Cancelled { sent: false }));
+        assert_eq!(
+            toast(&app),
+            "film.mp4: the file had finished uploading; it was sent"
+        );
     }
 
     /// The message menu of a stand-in offers only what can be done with it.
