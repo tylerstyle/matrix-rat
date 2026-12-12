@@ -592,6 +592,7 @@ impl App {
                 | MatrixCmd::CancelUserSearch
                 | MatrixCmd::Devices(_)
                 | MatrixCmd::Keywords(_)
+                | MatrixCmd::Push(_)
                 | MatrixCmd::Identity(_)
                 | MatrixCmd::Saved(_)
                 | MatrixCmd::FetchUserProfile { .. }

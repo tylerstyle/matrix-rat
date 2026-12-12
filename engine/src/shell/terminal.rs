@@ -436,6 +436,8 @@ fn carry_out(requests: Vec<OsRequest>, notice_icons: &icon_cache::IconCache) {
             | OsRequest::EstimateStorage { .. } => {}
             // The browser's: the terminal's app never asks for them.
             OsRequest::Navigate(_)
+            | OsRequest::PushSubscribe { .. }
+            | OsRequest::PushUnsubscribe { .. }
             | OsRequest::Reload
             | OsRequest::ApplyUpdate
             | OsRequest::DecodeImage { .. }

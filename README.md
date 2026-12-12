@@ -268,8 +268,27 @@ no analytics, and nothing loaded from another origin.
 - **Notifications and app badge** while the page is open: Settings → Notifications →
   **Allow**. A tap on one brings the tab that has the session to the front, in that room.
   Installed apps also sync their unread count via the Badging API (and clear it on log
-  out). There is no push yet: a closed tab gets none, and Android may pause a tab in the
-  background.
+  out). Android may pause a tab in the background for a while.
+- **Notifications when closed** (Web Push), off until you switch on **Settings →
+  Notifications when closed** on that device (the command palette has it too: type
+  `push`). It is offered only where your account's server runs a [push
+  gateway](#a-push-gateway-for-your-server) for this app and says so in its
+  `/.well-known/matrix/client`; elsewhere the setting is greyed: "Your server offers no push
+  for this app". People on other servers get no push, and the gateway never sees anything
+  of them. Switching it on asks the browser to allow notifications (if it does not yet)
+  and to subscribe at its push service (Apple's, Google's, Mozilla's or Microsoft's);
+  then the app tells your homeserver to hand this device's notifications to the gateway.
+  A notification shows **the room's name (or the sender's) and "New message from
+  <sender>"**, never the message, which the gateway never gets; one per room, replaced by
+  the next, and gone when you open the room. A tap opens the app in that room (the address
+  names the room only by an opaque tag, which the app reads and removes). The unread
+  count goes on the app's icon where the browser can (an open app puts its own count
+  back). Switching it off, logging out, or taking back the site's permission for
+  notifications removes the subscription and tells the homeserver to stop. On iPhone and
+  iPad it needs iOS 16.4 or later and the app on the Home Screen (Share → Add to Home
+  Screen); the setting says so in Safari. Your homeserver's push rules decide what is
+  pushed (mentions, direct chats, …); the app's own Notifications and Do not disturb
+  switches apply to the open page only.
 - **Terminal-only features** stay in the terminal app: converting HEVC videos (see Good to
   know), local transcripts, translations and summaries, writing in `$EDITOR`, searching
   across all rooms (`Ctrl-G`), opening a picture or file in the system's viewer (`O`; the
@@ -783,9 +802,13 @@ There is no command that lists or removes profiles; a profile is its two folders
   `notification_click_command` in the config file to the command your desktop offers
   for that, for example `hyprctl dispatch focuswindow class:kitty` on Hyprland or
   `swaymsg '[app_id="kitty"] focus'` on sway.
-- **Browser notifications** need the page open (there is no Web Push yet): a closed tab
-  receives no notifications, and Android may pause a background tab for a while before
-  delivering them.
+- **Browser notifications** need the page open, unless **Notifications when closed** is
+  on (which needs your server's push gateway, see the browser app above): a closed tab
+  receives none, and Android may pause a background tab for a while before delivering
+  them. At each login the browser app asks your account's own server for its
+  `/.well-known/matrix/client`, to know whether it offers push; with push on, the
+  subscription's address at the push service and its keys go to your homeserver, which
+  keeps them as this device's pusher.
 - **Link previews** (Settings → Link previews, off by default) show the title and a short
   description of the *first* link of a message, under it, for the messages that are on
   screen. They come from your homeserver (`/_matrix/client/v1/media/preview_url`), which
@@ -1380,7 +1403,8 @@ push service knows it is yours.
    }
    ```
 
-   The browser app offers push only to accounts whose server says this.
+   The browser app offers push only to accounts whose server says this, and only to a
+   device where the user switches it on (**Settings → Notifications when closed**).
 
 | `push-gateway …` | Does |
 |---|---|

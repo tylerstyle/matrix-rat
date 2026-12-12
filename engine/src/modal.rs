@@ -926,10 +926,13 @@ pub enum Setting {
     Doctor,
     /// Browser-only switch enabling voice message recording (off by default).
     RecordVoice,
+    /// Browser-only: notifications through Web Push while the app is closed, for an
+    /// account whose server offers them (off by default, kept on each device).
+    PushWhenClosed,
 }
 
 impl Setting {
-    pub const ALL: [Setting; 40] = [
+    pub const ALL: [Setting; 41] = [
         Setting::Theme,
         Setting::ThemePairing,
         Setting::ThemeDark,
@@ -947,6 +950,7 @@ impl Setting {
         Setting::ReadMarkers,
         Setting::SearchHistory,
         Setting::Notifications,
+        Setting::PushWhenClosed,
         Setting::DoNotDisturb,
         Setting::WindowTitle,
         Setting::Keywords,
@@ -992,6 +996,7 @@ impl Setting {
             | Setting::ReadMarkers
             | Setting::SearchHistory
             | Setting::Notifications
+            | Setting::PushWhenClosed
             | Setting::DoNotDisturb
             | Setting::WindowTitle
             | Setting::Keywords
@@ -1036,6 +1041,7 @@ impl Setting {
             Setting::ReadMarkers => "Read markers",
             Setting::SearchHistory => "Search history",
             Setting::Notifications => "Notifications",
+            Setting::PushWhenClosed => "Notifications when closed",
             Setting::DoNotDisturb => "Do not disturb",
             Setting::Keywords => "Notification keywords",
             Setting::DownloadDir => "Download folder",
@@ -1074,7 +1080,7 @@ impl Setting {
         if platform.is_browser() {
             match self {
                 Setting::Notifications => {
-                    return "Needs this page open: a closed tab gets none, and Android may pause a background tab.";
+                    return "Needs this page open, and Android may pause a background tab. For a closed app: the row below.";
                 }
                 Setting::WindowTitle => {
                     return "The tab's title shows how many messages wait: matrix-rat (3). Off: the tab's title is left alone.";
@@ -1110,6 +1116,7 @@ impl Setting {
                 | Setting::AudioPlayer
                 | Setting::AudioRecorder
                 | Setting::RecordVoice
+                | Setting::PushWhenClosed
                 | Setting::TranscribeCommand
                 | Setting::TranscribeModel
                 | Setting::TranslateCommand
@@ -1181,6 +1188,9 @@ impl Setting {
             }
             Setting::RecordVoice => {
                 "Off by default; asks for the microphone only on your first recording. Stops at 10 minutes without sending."
+            }
+            Setting::PushWhenClosed => {
+                "Through your server's push gateway, on this device: room and sender, never the text. Off by default."
             }
             Setting::TranscribeCommand => {
                 "Audio to text on this machine: auto (whisper-cli, model below), or a command: given the file, it prints the text."

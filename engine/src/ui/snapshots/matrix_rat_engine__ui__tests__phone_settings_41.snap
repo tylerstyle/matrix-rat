@@ -3,7 +3,7 @@ source: engine/src/ui/mod.rs
 expression: v
 ---
 " ╭ Settings ───────────────────────────╮ "
-"╭│     ○ browser   Allow             ▲ │╮"
+"╭│     ○ not available               ▲ │╮"
 "││   Do not disturb        ○ off       ││"
 "││   Unread count in title ● on        ││"
 "││   Notification keywords             ││"
