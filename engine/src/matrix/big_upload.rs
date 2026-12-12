@@ -901,7 +901,7 @@ fn answer(status: u16, text: &str) -> Result<OwnedMxcUri, UploadError> {
 /// text came), is copied into the app's memory by `read` only when it is short; a
 /// longer one is taken as no text (see [`answer`]).
 #[cfg(any(target_family = "wasm", test))]
-fn ended(
+fn upload_answered(
     status: u16,
     length: Option<usize>,
     read: impl FnOnce() -> String,
@@ -1296,31 +1296,31 @@ mod tests {
         let mut bars = Vec::new();
         let mut progress = |sent, total| bars.push((sent, total));
         assert_eq!(
-            ended(401, long, never, 10, &mut progress),
+            upload_answered(401, long, never, 10, &mut progress),
             Err(UploadError::Unauthorized)
         );
         assert_eq!(
-            ended(413, long, never, 10, &mut progress),
+            upload_answered(413, long, never, 10, &mut progress),
             failed("too large for the server")
         );
         assert_eq!(
-            ended(502, long, never, 10, &mut progress),
+            upload_answered(502, long, never, 10, &mut progress),
             failed("the server said: 502")
         );
         assert_eq!(
-            ended(200, long, never, 10, &mut progress),
+            upload_answered(200, long, never, 10, &mut progress),
             failed("the server's answer was not understood")
         );
         assert_eq!(
-            ended(0, None, never, 10, &mut progress),
+            upload_answered(0, None, never, 10, &mut progress),
             failed("the server could not be reached")
         );
         assert_eq!(
-            ended(413, Some(2), || "{}".to_owned(), 10, &mut progress),
+            upload_answered(413, Some(2), || "{}".to_owned(), 10, &mut progress),
             failed("too large for the server")
         );
         assert_eq!(
-            ended(
+            upload_answered(
                 200,
                 Some(40),
                 || r#"{"content_uri":"mxc://example.org/abc"}"#.to_owned(),

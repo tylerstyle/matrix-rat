@@ -17,7 +17,7 @@ use wasm_bindgen_futures::JsFuture;
 use web_sys::{Blob, BlobPropertyBag, File, ProgressEvent, XmlHttpRequest, XmlHttpRequestUpload};
 use zeroize::Zeroizing;
 
-use super::{Io, UploadError, ended, upload_url};
+use super::{Io, UploadError, upload_answered, upload_url};
 use crate::files::PickedFile;
 use crate::rt;
 use crate::time::Instant;
@@ -179,7 +179,7 @@ async fn post(
         .ok()
         .and_then(|text| text.dyn_into::<JsString>().ok());
     // Its length first: a long one is never copied into the app's memory.
-    ended(
+    upload_answered(
         status,
         text.as_ref().map(|text| text.length() as usize),
         || text.map(String::from).unwrap_or_default(),
