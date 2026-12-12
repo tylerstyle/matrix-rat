@@ -2492,6 +2492,8 @@ pub enum Modal {
     Threads(ThreadsPopup),
     /// The account's notification keywords.
     Keywords(crate::keywords::KeywordsPopup),
+    /// The people in the open room whose encryption identity changed.
+    Identities(crate::identity::IdentitiesPopup),
     /// What the app found where it runs, for a bug report.
     Doctor(crate::doctor::Popup),
     /// The messages saved for later, of all rooms, and the form that sets a reminder.
@@ -2552,6 +2554,8 @@ impl std::fmt::Debug for Modal {
             Self::Details(popup) => ("Details", popup),
             Self::Threads(popup) => ("Threads", popup),
             Self::Keywords(popup) => ("Keywords", popup),
+            // Its rows are the app's list of people: it holds no name itself.
+            Self::Identities(popup) => ("Identities", popup),
             Self::Doctor(popup) => ("Doctor", popup),
             Self::Saved(popup) => ("Saved", popup),
             Self::Collect(popup) => ("Collect", popup),
@@ -2952,6 +2956,7 @@ mod tests {
             Modal::Details(Box::new(details)),
             Modal::Threads(threads),
             Modal::Keywords(keywords),
+            Modal::Identities(crate::identity::IdentitiesPopup::new()),
         ];
         for popup in &popups {
             let shown = format!("{popup:?}");

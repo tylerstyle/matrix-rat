@@ -1,0 +1,28 @@
+---
+source: engine/src/app/identity.rs
+expression: shown
+---
+"╭ 1 Rooms ────────── + ╮╭ 2 #rust ─────────────────────────────────────────────╮"
+"│ Filter rooms…        ││ ⚠ 5 people's identities changed             Details  │"
+"│ ○ Unread  ○ People   ││· Back-pagination also survives restarts, which is a ││"
+"│ Favourites           ││  big deal for large rooms like this one where       ││"
+"│▌R  rust              ││  scrolling up used to refetch everything from the   ││"
+"│ M  matrix-rat        ││  server every single time.                          ││"
+"│ Pe╭ Identity changes ────────────────────────────────────────────────────╮──││"
+"│ B │ These people have a new encryption identity. They may have reset it  │  ┃│"
+"│ C │ themselves, or someone may be listening in. Messages still reach     │  ┃│"
+"│ Ro│ them. Ask them another way; then accept the new identity, or verify  │  ┃│"
+"│ D │ them.                                                                │  ┃│"
+"│ N │                                                                      │ …┃│"
+"│ O │ › Carol (was verified) · @carol:example.org                Withdraw  │  ┃│"
+"│   │   Bob · @bob:example.org                                     Accept  │  ┃│"
+"│   │ … and 3 more                                                         │  ┃│"
+"│   │ 5 people                                                             │  ┃│"
+"│   ╰────────────────────────────── Enter withdraw · i details · Esc close ╯  ┃│"
+"│                      ││● dave  10:02                                        ┃│"
+"│                      ││  Shipping a TUI client on top of it this week 🐀    ┃│" Hidden by multi-width symbols: [(73, " ")]
+"│                      │╰ carol is typing… ────────────────────────────────────╯"
+"│                      │╭ 3 Message ───────────────────────────────────────────╮"
+"│                      ││ Type a message…                                📎 🙂 │" Hidden by multi-width symbols: [(74, " "), (77, " ")]
+"╰──────────────────────╯╰──────────────────────────────────────────────────────╯"
+" ● demo data  Enter send      Ctrl-P palette  F1 help  F2 settings  F3 rat-dark "

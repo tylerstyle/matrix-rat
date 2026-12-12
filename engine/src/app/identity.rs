@@ -1,0 +1,848 @@
+//! The app's side of the warnings about changed identities: which room the worker
+//! watches, the banner and the list and what they ask for, and the worker's answers.
+
+use super::App;
+use crate::identity::{Banner, ChangedPerson, Click, IdentitiesPopup, Pending, Warning, done_note};
+use crate::input::{KeyCode, KeyModifiers};
+use crate::matrix::{IdentityCmd, IdentityEvent, IdentityWatch, MatrixCmd, UserVerifyStatus};
+use crate::modal::Modal;
+use crate::people::UserPending;
+
+/// Said where there is nothing to act on.
+const NOBODY: &str = "Nobody's identity changed in this room";
+
+impl App {
+    /// The room the worker is to watch: the active one, joined and encrypted, while an
+    /// account is logged in. The active room, not only
+    /// a shown one: a look at the room list on a phone does not end the watch.
+    fn identity_room(&self) -> Option<&str> {
+        if self.logged_out || self.user_id.is_none() {
+            return None;
+        }
+        let room = self.rooms.get(self.active)?;
+        (!room.is_pending() && room.encrypted).then_some(room.id.as_str())
+    }
+
+    /// Called after every frame and a few times a second: moves the worker's watch to
+    /// the room there is now, or ends it.
+    pub(super) fn identity_watch(&mut self) {
+        // Without a worker (the demo) there is nothing to watch with.
+        if self.matrix.is_none() {
+            return;
+        }
+        let wanted = self.identity_room().map(str::to_owned);
+        let watched = self.identities.watch.as_ref().map(|watch| &watch.room_id);
+        if wanted.as_ref() == watched {
+            return;
+        }
+        let watch = match wanted {
+            Some(room_id) => Some(IdentityWatch {
+                id: self.identities.watch(room_id.clone()),
+                room_id,
+            }),
+            None => {
+                self.identities.unwatch();
+                None
+            }
+        };
+        self.dirty = true;
+        self.send_matrix(MatrixCmd::Identity(IdentityCmd::Watch(watch)));
+    }
+
+    pub(super) fn on_identity_event(&mut self, event: IdentityEvent) {
+        match event {
+            IdentityEvent::Changed {
+                watch,
+                people,
+                total,
+            } => {
+                if self.identities.listed(watch, people, total) {
+                    self.dirty = true;
+                }
+            }
+            IdentityEvent::Resolved { request, result } => {
+                self.on_identity_resolved(request, result)
+            }
+        }
+    }
+
+    fn on_identity_resolved(&mut self, request: u64, result: Result<(), String>) {
+        let Some(asked) = self.identities.answered(request) else {
+            return;
+        };
+        self.dirty = true;
+        if result.is_ok() {
+            self.identities.resolved(&asked.user_id);
+        }
+        let note = match &result {
+            Ok(()) => done_note(&asked.name, asked.warning),
+            Err(error) => error.clone(),
+        };
+        // The person's details, if they are open, say what it is now.
+        if let Some(Modal::UserInfo(popup)) = &mut self.modal
+            && popup.user_id == asked.user_id
+        {
+            popup.answered(UserPending::Identity(request));
+            match result {
+                Ok(()) => {
+                    if let Some(profile) = &mut popup.profile {
+                        profile.verify = UserVerifyStatus::Unverified;
+                    }
+                    popup.error = None;
+                    popup.notice = Some(note);
+                }
+                Err(_) => popup.error = Some(note),
+            }
+            return;
+        }
+        self.show_toast(note);
+    }
+
+    /// Asks the worker to accept the person's new identity or withdraw their
+    /// verification. Returns the request, or `None` where it was not sent: one for
+    /// them is under way already, or there is no account.
+    pub(super) fn resolve_identity(&mut self, person: ChangedPerson) -> Option<u64> {
+        if self.matrix.is_none() {
+            self.show_toast(super::rooms::NO_ACCOUNT);
+            return None;
+        }
+        let request = self.next_request();
+        let ChangedPerson {
+            user_id,
+            name,
+            warning,
+        } = person;
+        if !self.identities.ask(Pending {
+            request,
+            user_id: user_id.clone(),
+            name,
+            warning,
+        }) {
+            return None;
+        }
+        self.send_matrix(MatrixCmd::Identity(IdentityCmd::Resolve {
+            request,
+            user_id,
+            warning,
+        }));
+        Some(request)
+    }
+
+    /// The banner's button (or the action from a key or the palette): acts on the one
+    /// person it names where that is what they need; otherwise lists them.
+    pub(super) fn resolve_banner_identity(&mut self, wanted: Warning) {
+        let Some(room_id) = self.room().map(|room| room.id.clone()) else {
+            return;
+        };
+        match self.identities.banner(&room_id) {
+            Some(Banner::One(person)) if person.warning == wanted => {
+                let person = person.clone();
+                self.resolve_identity(person);
+            }
+            Some(Banner::One(_) | Banner::Many(_)) => self.open_identities(),
+            None => self.show_toast(NOBODY),
+        }
+    }
+
+    /// Lists the people of the open room whose identity changed.
+    pub(super) fn open_identities(&mut self) {
+        let listed = self
+            .room()
+            .is_some_and(|room| self.identities.banner(&room.id).is_some());
+        if !listed {
+            self.show_toast(NOBODY);
+            return;
+        }
+        self.open_modal(Modal::Identities(IdentitiesPopup::new()));
+    }
+
+    /// A control of the list, clicked or chosen by key.
+    pub(super) fn identity_click(&mut self, click: Click) {
+        let count = self.identities.people.len();
+        let Some(Modal::Identities(popup)) = &mut self.modal else {
+            return;
+        };
+        let (Click::Resolve(index) | Click::Details(index)) = click;
+        if index >= count {
+            return;
+        }
+        popup.select(index, count);
+        let person = self.identities.people[index].clone();
+        match click {
+            Click::Resolve(_) => {
+                self.resolve_identity(person);
+            }
+            Click::Details(_) => {
+                let room_id = self.identities.watch.as_ref().map(|w| w.room_id.clone());
+                self.modal = None;
+                self.open_user_info(person.user_id, room_id, Some(person.name));
+            }
+        }
+    }
+
+    pub(super) fn on_identities_key(&mut self, code: KeyCode, mods: KeyModifiers) {
+        let count = self.identities.people.len();
+        let Some(Modal::Identities(popup)) = &mut self.modal else {
+            return;
+        };
+        if mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+            return;
+        }
+        let page = popup.page.max(2) as isize - 1;
+        let selected = popup.current(count);
+        #[expect(
+            clippy::wildcard_enum_match_arm,
+            reason = "input events stand in for the terminal's (crate::input)"
+        )]
+        match code {
+            KeyCode::Up | KeyCode::Char('k') => popup.step(-1, count),
+            KeyCode::Down | KeyCode::Char('j') => popup.step(1, count),
+            KeyCode::PageUp => popup.step(-page, count),
+            KeyCode::PageDown => popup.step(page, count),
+            KeyCode::Home => popup.select(0, count),
+            KeyCode::End => popup.select(count.saturating_sub(1), count),
+            KeyCode::Enter => {
+                if let Some(index) = selected {
+                    self.identity_click(Click::Resolve(index));
+                }
+            }
+            KeyCode::Char('i') => {
+                if let Some(index) = selected {
+                    self.identity_click(Click::Details(index));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use tokio::sync::mpsc::UnboundedReceiver;
+
+    use super::*;
+    use crate::action::Action;
+    use crate::input::{InputEvent, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
+    use crate::matrix::{MatrixEvent, MatrixHandle};
+    use crate::people::{UserAction, UserInfoRow};
+    use crate::ui::hit::HitId;
+
+    const BOB: &str = "@bob:example.org";
+    const CAROL: &str = "@carol:example.org";
+
+    /// The demo, with an account to ask and the person's details at hand.
+    fn connected() -> (App, UnboundedReceiver<MatrixCmd>) {
+        let mut app = App::demo();
+        let (handle, commands) = MatrixHandle::for_test();
+        app.matrix = Some(handle);
+        app.user_id = Some("@you:example.org".into());
+        (app, commands)
+    }
+
+    fn open_room(app: &App) -> String {
+        app.room().expect("a room is open").id.clone()
+    }
+
+    fn person(user_id: &str, name: &str, warning: Warning) -> ChangedPerson {
+        ChangedPerson::new(user_id.into(), Some(name), false, warning)
+    }
+
+    /// The worker's list for the watch there is now.
+    fn listed(app: &mut App, people: Vec<ChangedPerson>) {
+        let watch = app.identities.watch.as_ref().expect("a watch").id;
+        let total = people.len();
+        app.on_matrix(MatrixEvent::Identity(IdentityEvent::Changed {
+            watch,
+            people,
+            total,
+        }));
+    }
+
+    fn identity_commands(commands: &mut UnboundedReceiver<MatrixCmd>) -> Vec<IdentityCmd> {
+        let mut out = Vec::new();
+        while let Ok(command) = commands.try_recv() {
+            if let MatrixCmd::Identity(command) = command {
+                out.push(command);
+            }
+        }
+        out
+    }
+
+    fn screen(app: &mut App, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+        format!("{}", terminal.backend())
+    }
+
+    fn click(app: &mut App, hit: HitId) {
+        let rect = app
+            .hits
+            .rect_of(hit)
+            .unwrap_or_else(|| panic!("{hit:?} drawn"));
+        app.on_event(InputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rect.x,
+            row: rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+    }
+
+    fn key(app: &mut App, code: KeyCode) {
+        app.on_event(InputEvent::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+    }
+
+    #[test]
+    fn the_open_encrypted_room_is_watched_and_the_watch_follows_it_and_ends_with_it() {
+        let (mut app, mut commands) = connected();
+        app.on_tick();
+        let room = open_room(&app);
+        let first = match identity_commands(&mut commands).as_slice() {
+            [IdentityCmd::Watch(Some(watch))] if watch.room_id == room => watch.id,
+            other => panic!("{other:?}"),
+        };
+        // Nothing new: nothing sent.
+        app.on_tick();
+        assert!(identity_commands(&mut commands).is_empty());
+        // Another room: watched under another number.
+        let other = (0..app.rooms.len())
+            .find(|&index| index != app.active && !app.rooms[index].is_pending())
+            .expect("another room");
+        app.show_room(other);
+        app.after_draw();
+        match identity_commands(&mut commands).as_slice() {
+            [IdentityCmd::Watch(Some(watch))]
+                if watch.room_id == app.rooms[other].id && watch.id != first => {}
+            other => panic!("{other:?}"),
+        }
+        // A room that is not encrypted: no watch.
+        app.rooms[other].encrypted = false;
+        app.on_tick();
+        assert!(matches!(
+            identity_commands(&mut commands).as_slice(),
+            [IdentityCmd::Watch(None)]
+        ));
+        assert!(app.identities.watch.is_none());
+        // Logged out: nothing is watched, and nothing waits.
+        app.rooms[other].encrypted = true;
+        app.on_tick();
+        identity_commands(&mut commands);
+        app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+        assert!(app.identities.watch.is_none());
+        assert!(app.identities.people.is_empty());
+    }
+
+    #[test]
+    fn the_demo_without_an_account_watches_nothing() {
+        let mut app = App::demo();
+        app.on_tick();
+        app.after_draw();
+        assert!(app.identities.watch.is_none());
+    }
+
+    #[test]
+    fn a_list_for_a_room_watched_before_is_dropped() {
+        let (mut app, mut commands) = connected();
+        app.on_tick();
+        let old = app.identities.watch.as_ref().unwrap().id;
+        let other = (0..app.rooms.len())
+            .find(|&index| index != app.active && !app.rooms[index].is_pending())
+            .unwrap();
+        app.show_room(other);
+        app.on_tick();
+        identity_commands(&mut commands);
+        app.on_matrix(MatrixEvent::Identity(IdentityEvent::Changed {
+            watch: old,
+            people: vec![person(BOB, "Bob", Warning::Changed)],
+            total: 1,
+        }));
+        assert!(app.identities.people.is_empty());
+        assert_eq!(app.identities.banner(&open_room(&app)), None);
+    }
+
+    #[test]
+    fn the_banner_accepts_the_one_person_and_the_warning_goes_at_once() {
+        let (mut app, mut commands) = connected();
+        app.on_tick();
+        listed(&mut app, vec![person(BOB, "Bob", Warning::Changed)]);
+        identity_commands(&mut commands);
+        let shown = screen(&mut app, 100, 30);
+        assert!(shown.contains("⚠ Bob's identity changed"), "{shown}");
+        click(&mut app, HitId::Do(Action::AcceptIdentity));
+        let request = match identity_commands(&mut commands).as_slice() {
+            [
+                IdentityCmd::Resolve {
+                    request,
+                    user_id,
+                    warning: Warning::Changed,
+                },
+            ] if user_id == BOB => *request,
+            other => panic!("{other:?}"),
+        };
+        // Clicked again while it is on its way: not asked twice.
+        click(&mut app, HitId::Do(Action::AcceptIdentity));
+        assert!(identity_commands(&mut commands).is_empty());
+        app.on_matrix(MatrixEvent::Identity(IdentityEvent::Resolved {
+            request,
+            result: Ok(()),
+        }));
+        assert_eq!(app.identities.banner(&open_room(&app)), None);
+        let shown = screen(&mut app, 100, 30);
+        assert!(!shown.contains("identity changed"), "{shown}");
+        assert_eq!(
+            app.toast.as_ref().map(|(text, _)| text.as_str()),
+            Some("Accepted the new identity of Bob")
+        );
+    }
+
+    /// The decision is about the person: the worker's lists for every room say so. Here
+    /// two rooms one after the other, the second watched after the acceptance, and the
+    /// first, watched again: neither names Bob (the worker's own test shows the SDK
+    /// does this; this one, that the app takes it so).
+    #[test]
+    fn an_acceptance_is_asked_once_for_the_person_and_no_room_warns_of_them_afterwards() {
+        let (mut app, mut commands) = connected();
+        app.on_tick();
+        let first_room = app.active;
+        listed(&mut app, vec![person(BOB, "Bob", Warning::Changed)]);
+        let other = (0..app.rooms.len())
+            .find(|&index| index != app.active && !app.rooms[index].is_pending())
+            .unwrap();
+        app.show_room(other);
+        app.on_tick();
+        listed(&mut app, vec![person(BOB, "Bob", Warning::Changed)]);
+        identity_commands(&mut commands);
+        app.perform(Action::AcceptIdentity);
+        let request = match identity_commands(&mut commands).as_slice() {
+            [IdentityCmd::Resolve { request, .. }] => *request,
+            other => panic!("{other:?}"),
+        };
+        app.on_matrix(MatrixEvent::Identity(IdentityEvent::Resolved {
+            request,
+            result: Ok(()),
+        }));
+        assert_eq!(app.identities.banner(&app.rooms[other].id), None);
+        // Back in the first room: a new watch, and its list has nobody.
+        app.show_room(first_room);
+        app.on_tick();
+        listed(&mut app, Vec::new());
+        assert_eq!(app.identities.banner(&open_room(&app)), None);
+        assert!(
+            identity_commands(&mut commands)
+                .iter()
+                .all(|command| matches!(command, IdentityCmd::Watch(_)))
+        );
+    }
+
+    #[test]
+    fn a_failure_is_said_and_the_warning_stays() {
+        let (mut app, mut commands) = connected();
+        app.on_tick();
+        listed(&mut app, vec![person(BOB, "Bob", Warning::Changed)]);
+        identity_commands(&mut commands);
+        app.perform(Action::AcceptIdentity);
+        let request = match identity_commands(&mut commands).as_slice() {
+            [IdentityCmd::Resolve { request, .. }] => *request,
+            other => panic!("{other:?}"),
+        };
+        app.on_matrix(MatrixEvent::Identity(IdentityEvent::Resolved {
+            request,
+            result: Err("Could not save that: the encryption store failed.".into()),
+        }));
+        assert!(app.identities.banner(&open_room(&app)).is_some());
+        assert_eq!(
+            app.toast.as_ref().map(|(text, _)| text.as_str()),
+            Some("Could not save that: the encryption store failed.")
+        );
+        // And it can be tried again.
+        app.perform(Action::AcceptIdentity);
+        assert_eq!(identity_commands(&mut commands).len(), 1);
+    }
+
+    #[test]
+    fn a_verified_person_gets_withdraw_and_accept_does_not_touch_their_verification() {
+        let (mut app, mut commands) = connected();
+        app.on_tick();
+        listed(
+            &mut app,
+            vec![person(CAROL, "Carol", Warning::VerifiedChanged)],
+        );
+        identity_commands(&mut commands);
+        let shown = screen(&mut app, 100, 30);
+        assert!(
+            shown.contains("Carol's verified identity changed"),
+            "{shown}"
+        );
+        assert!(
+            app.hits
+                .rect_of(HitId::Do(Action::AcceptIdentity))
+                .is_none()
+        );
+        // Accept is not what she needs: it lists her instead.
+        app.perform(Action::AcceptIdentity);
+        assert!(identity_commands(&mut commands).is_empty());
+        assert!(matches!(app.modal, Some(Modal::Identities(_))));
+        app.modal = None;
+        screen(&mut app, 100, 30);
+        click(&mut app, HitId::Do(Action::WithdrawVerification));
+        assert!(matches!(
+            identity_commands(&mut commands).as_slice(),
+            [IdentityCmd::Resolve {
+                warning: Warning::VerifiedChanged,
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn several_people_are_counted_and_the_list_resolves_and_shows_each() {
+        let (mut app, mut commands) = connected();
+        app.on_tick();
+        listed(
+            &mut app,
+            vec![
+                person(CAROL, "Carol", Warning::VerifiedChanged),
+                person(BOB, "Bob", Warning::Changed),
+            ],
+        );
+        identity_commands(&mut commands);
+        let shown = screen(&mut app, 100, 30);
+        assert!(shown.contains("2 people's identities changed"), "{shown}");
+        // The banner's "Details" lists them.
+        click(&mut app, HitId::Do(Action::IdentityChanges));
+        assert!(matches!(app.modal, Some(Modal::Identities(_))));
+        let shown = screen(&mut app, 100, 30);
+        assert!(shown.contains("Carol"), "{shown}");
+        assert!(shown.contains("Bob"), "{shown}");
+        // Down to Bob, Enter: his new identity is accepted.
+        key(&mut app, KeyCode::Down);
+        key(&mut app, KeyCode::Enter);
+        assert!(matches!(
+            identity_commands(&mut commands).as_slice(),
+            [IdentityCmd::Resolve { user_id, warning: Warning::Changed, .. }] if user_id == BOB
+        ));
+        // Carol's row button withdraws her verification.
+        screen(&mut app, 100, 30);
+        click(&mut app, HitId::Do(Action::Identity(Click::Resolve(0))));
+        assert!(matches!(
+            identity_commands(&mut commands).as_slice(),
+            [IdentityCmd::Resolve { user_id, warning: Warning::VerifiedChanged, .. }]
+                if user_id == CAROL
+        ));
+        // Her name opens her details.
+        click(&mut app, HitId::Do(Action::Identity(Click::Details(0))));
+        match &app.modal {
+            Some(Modal::UserInfo(popup)) => assert_eq!(popup.user_id, CAROL),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn accept_and_the_list_are_offered_in_the_palette_only_with_a_warning() {
+        let (mut app, _commands) = connected();
+        app.on_tick();
+        let offered = |app: &App| -> Vec<(Action, String)> {
+            crate::palette::Palette::open(app.palette_context())
+                .entries
+                .into_iter()
+                .filter_map(|entry| match entry.target {
+                    crate::palette::Target::Action(
+                        action @ (Action::AcceptIdentity
+                        | Action::WithdrawVerification
+                        | Action::IdentityChanges),
+                    ) => Some((action, entry.title.to_string())),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert!(offered(&app).is_empty());
+        listed(&mut app, vec![person(BOB, "Bob", Warning::Changed)]);
+        let entries = offered(&app);
+        assert!(
+            entries.contains(&(Action::AcceptIdentity, "Accept Bob's new identity".into())),
+            "{entries:?}"
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|(action, _)| *action == Action::IdentityChanges),
+            "{entries:?}"
+        );
+        assert!(
+            !entries
+                .iter()
+                .any(|(action, _)| *action == Action::WithdrawVerification),
+            "{entries:?}"
+        );
+        listed(
+            &mut app,
+            vec![person(CAROL, "Carol", Warning::VerifiedChanged)],
+        );
+        let entries = offered(&app);
+        assert!(
+            entries.contains(&(
+                Action::WithdrawVerification,
+                "Withdraw the verification of Carol".into()
+            )),
+            "{entries:?}"
+        );
+    }
+
+    #[test]
+    fn the_details_of_a_person_with_a_changed_identity_offer_to_accept_it() {
+        let (mut app, mut commands) = connected();
+        app.on_tick();
+        listed(&mut app, vec![person(BOB, "Bob", Warning::Changed)]);
+        identity_commands(&mut commands);
+        app.open_user_info(BOB.into(), None, Some("Bob".into()));
+        let Some(Modal::UserInfo(popup)) = &mut app.modal else {
+            panic!("no details");
+        };
+        popup.loading = false;
+        popup.profile = Some(crate::matrix::UserProfile {
+            user_id: BOB.into(),
+            display_name: Some("Bob".into()),
+            verify: UserVerifyStatus::Changed,
+            ..Default::default()
+        });
+        let accept = UserInfoRow::Action(UserAction::AcceptIdentity);
+        let ctx = app.user_info_ctx(BOB);
+        let Some(Modal::UserInfo(popup)) = &app.modal else {
+            unreachable!();
+        };
+        let rows = popup.rows(&ctx);
+        assert!(rows.contains(&accept), "{rows:?}");
+        assert!(
+            !rows.contains(&UserInfoRow::Action(UserAction::WithdrawVerification)),
+            "{rows:?}"
+        );
+        let shown = screen(&mut app, 100, 30);
+        assert!(shown.contains("identity changed"), "{shown}");
+        assert!(shown.contains("Accept new identity"), "{shown}");
+        app.activate_user_info_row(accept);
+        let request = match identity_commands(&mut commands).as_slice() {
+            [
+                IdentityCmd::Resolve {
+                    request,
+                    user_id,
+                    warning: Warning::Changed,
+                },
+            ] if user_id == BOB => *request,
+            other => panic!("{other:?}"),
+        };
+        app.on_matrix(MatrixEvent::Identity(IdentityEvent::Resolved {
+            request,
+            result: Ok(()),
+        }));
+        let Some(Modal::UserInfo(popup)) = &app.modal else {
+            panic!("the details closed");
+        };
+        assert_eq!(popup.verify_status(), UserVerifyStatus::Unverified);
+        assert!(popup.busy.is_none());
+        assert_eq!(
+            popup.notice.as_deref(),
+            Some("Accepted the new identity of Bob")
+        );
+        // The banner went with it.
+        assert_eq!(app.identities.banner(&open_room(&app)), None);
+    }
+
+    /// The person's details as the worker answered them: `verify` says what changed.
+    fn details_of(app: &mut App, user_id: &str, name: &str, verify: UserVerifyStatus) {
+        app.open_user_info(user_id.into(), None, Some(name.into()));
+        let Some(Modal::UserInfo(popup)) = &mut app.modal else {
+            panic!("no details");
+        };
+        popup.loading = false;
+        popup.profile = Some(crate::matrix::UserProfile {
+            user_id: user_id.into(),
+            display_name: Some(name.into()),
+            verify,
+            ..Default::default()
+        });
+    }
+
+    #[test]
+    fn the_details_of_a_person_whose_verified_identity_changed_offer_to_withdraw_it() {
+        let (mut app, mut commands) = connected();
+        app.on_tick();
+        listed(
+            &mut app,
+            vec![person(CAROL, "Carol", Warning::VerifiedChanged)],
+        );
+        identity_commands(&mut commands);
+        details_of(&mut app, CAROL, "Carol", UserVerifyStatus::Violation);
+        let withdraw = UserInfoRow::Action(UserAction::WithdrawVerification);
+        let ctx = app.user_info_ctx(CAROL);
+        let Some(Modal::UserInfo(popup)) = &app.modal else {
+            unreachable!();
+        };
+        let rows = popup.rows(&ctx);
+        assert!(rows.contains(&withdraw), "{rows:?}");
+        assert!(
+            !rows.contains(&UserInfoRow::Action(UserAction::AcceptIdentity)),
+            "{rows:?}"
+        );
+        let shown = screen(&mut app, 100, 30);
+        assert!(shown.contains("verified identity changed"), "{shown}");
+        assert!(shown.contains("Withdraw verification"), "{shown}");
+        app.activate_user_info_row(withdraw);
+        let request = match identity_commands(&mut commands).as_slice() {
+            [
+                IdentityCmd::Resolve {
+                    request,
+                    user_id,
+                    warning: Warning::VerifiedChanged,
+                },
+            ] if user_id == CAROL => *request,
+            other => panic!("{other:?}"),
+        };
+        let Some(Modal::UserInfo(popup)) = &app.modal else {
+            panic!("the details closed");
+        };
+        assert_eq!(popup.busy, Some("Withdrawing…"));
+        app.on_matrix(MatrixEvent::Identity(IdentityEvent::Resolved {
+            request,
+            result: Ok(()),
+        }));
+        let Some(Modal::UserInfo(popup)) = &app.modal else {
+            panic!("the details closed");
+        };
+        assert_eq!(popup.verify_status(), UserVerifyStatus::Unverified);
+        assert!(popup.busy.is_none());
+        assert_eq!(
+            popup.notice.as_deref(),
+            Some("Withdrew the verification of Carol")
+        );
+        assert_eq!(app.identities.banner(&open_room(&app)), None);
+    }
+
+    /// The worker refused (Bob had been verified meanwhile and changed again): the
+    /// details say why, and nothing is taken as done.
+    #[test]
+    fn a_refused_acceptance_says_why_and_the_warning_stays() {
+        const WHY: &str =
+            "Their verified identity changed: withdraw the verification, or verify them again.";
+        let (mut app, mut commands) = connected();
+        app.on_tick();
+        listed(&mut app, vec![person(BOB, "Bob", Warning::Changed)]);
+        identity_commands(&mut commands);
+        details_of(&mut app, BOB, "Bob", UserVerifyStatus::Changed);
+        app.activate_user_info_row(UserInfoRow::Action(UserAction::AcceptIdentity));
+        let request = match identity_commands(&mut commands).as_slice() {
+            [IdentityCmd::Resolve { request, .. }] => *request,
+            other => panic!("{other:?}"),
+        };
+        app.on_matrix(MatrixEvent::Identity(IdentityEvent::Resolved {
+            request,
+            result: Err(WHY.into()),
+        }));
+        let Some(Modal::UserInfo(popup)) = &app.modal else {
+            panic!("the details closed");
+        };
+        assert_eq!(popup.error.as_deref(), Some(WHY));
+        assert!(popup.notice.is_none());
+        assert!(popup.busy.is_none());
+        assert_eq!(popup.verify_status(), UserVerifyStatus::Changed);
+        assert!(app.identities.banner(&open_room(&app)).is_some());
+    }
+
+    /// The demo's open room with one person, or several, whose identity changed.
+    fn warned_demo(people: Vec<ChangedPerson>) -> App {
+        let mut app = App::demo();
+        let room = open_room(&app);
+        let id = app.identities.watch(room);
+        let total = people.len();
+        app.identities.listed(id, people, total);
+        app
+    }
+
+    #[test]
+    fn one_changed_identity_80x24() {
+        let mut app = warned_demo(vec![person(BOB, "Bob", Warning::Changed)]);
+        let shown = screen(&mut app, 80, 24);
+        assert!(shown.contains("Bob's identity changed"), "{shown}");
+        assert!(shown.contains(" Accept "), "{shown}");
+        insta::assert_snapshot!(shown);
+    }
+
+    /// A phone: the browser's narrow page with its key bar.
+    fn phone(app: &mut App) {
+        app.set_platform(crate::platform::Platform::Browser);
+        app.set_key_bar(true);
+    }
+
+    #[test]
+    fn one_changed_identity_phone() {
+        let mut app = warned_demo(vec![person(
+            CAROL,
+            "Carol Ann Longname-Smith",
+            Warning::VerifiedChanged,
+        )]);
+        phone(&mut app);
+        let shown = screen(&mut app, 41, 24);
+        assert!(shown.contains("identity changed"), "{shown}");
+        assert!(shown.contains(" Withdraw "), "{shown}");
+        insta::assert_snapshot!(shown);
+    }
+
+    #[test]
+    fn the_list_of_changed_identities_80x24() {
+        let mut app = warned_demo(vec![
+            person(CAROL, "Carol", Warning::VerifiedChanged),
+            person(BOB, "Bob", Warning::Changed),
+        ]);
+        app.identities.total = 5;
+        app.perform(Action::IdentityChanges);
+        let shown = screen(&mut app, 80, 24);
+        assert!(shown.contains("… and 3 more"), "{shown}");
+        assert!(shown.contains("Esc close"), "{shown}");
+        insta::assert_snapshot!(shown);
+    }
+
+    #[test]
+    fn the_list_of_changed_identities_phone() {
+        let mut app = warned_demo(vec![
+            person(CAROL, "Carol", Warning::VerifiedChanged),
+            person(BOB, "Bob", Warning::Changed),
+        ]);
+        phone(&mut app);
+        app.perform(Action::IdentityChanges);
+        let shown = screen(&mut app, 41, 24);
+        assert!(shown.contains("Bob"), "{shown}");
+        assert!(shown.contains("Esc close"), "{shown}");
+        insta::assert_snapshot!(shown);
+    }
+
+    #[test]
+    fn the_banner_keeps_its_button_and_its_hits_at_any_width() {
+        for warning in [Warning::Changed, Warning::VerifiedChanged] {
+            for width in [30u16, 41, 60, 80, 120] {
+                let mut app = warned_demo(vec![person(BOB, &"B".repeat(80), warning)]);
+                let mut terminal = Terminal::new(TestBackend::new(width, 20)).unwrap();
+                terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+                let action = match warning {
+                    Warning::Changed => Action::AcceptIdentity,
+                    Warning::VerifiedChanged => Action::WithdrawVerification,
+                };
+                let button = app
+                    .hits
+                    .rect_of(HitId::Do(action))
+                    .unwrap_or_else(|| panic!("no button at {width} for {warning:?}"));
+                let buffer = terminal.backend().buffer();
+                let label: String = (button.x..button.right())
+                    .map(|x| buffer.cell((x, button.y)).unwrap().symbol().to_owned())
+                    .collect();
+                assert!(
+                    label.trim_start().starts_with("Accept")
+                        || label.trim_start().starts_with("Withdraw"),
+                    "{width}: {label:?}"
+                );
+                if let Some(text) = app.hits.rect_of(HitId::Do(Action::IdentityChanges)) {
+                    assert!(text.right() <= button.x, "{width}: {text:?} {button:?}");
+                }
+            }
+        }
+    }
+}

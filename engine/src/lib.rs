@@ -39,6 +39,7 @@ mod files;
 mod format;
 mod gallery;
 mod highlight;
+mod identity;
 mod images;
 mod input;
 mod keybar;

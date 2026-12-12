@@ -70,7 +70,8 @@ pub fn draw_user_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut U
     let (verify_text, verify_role) = match info.verify_status() {
         UserVerifyStatus::Verified => ("verified", Role::StatusOk),
         UserVerifyStatus::Unverified => ("unverified", Role::Muted),
-        UserVerifyStatus::Violation => ("keys changed — verify again", Role::Error),
+        UserVerifyStatus::Changed => ("identity changed — accept it or verify", Role::Error),
+        UserVerifyStatus::Violation => ("verified identity changed — verify again", Role::Error),
         UserVerifyStatus::NoKeys => ("no encryption keys", Role::Muted),
         UserVerifyStatus::Unknown if info.loading => ("checking…", Role::Muted),
         UserVerifyStatus::Unknown => ("unknown", Role::Muted),

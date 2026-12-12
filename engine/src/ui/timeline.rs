@@ -2073,6 +2073,18 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
             return;
         }
     }
+    // Someone's identity changed: said above the messages, never in the way of sending.
+    if !room.is_pending()
+        && let Some(banner) = app.identities.banner(&room.id)
+    {
+        let banner_rect = Rect::new(inner.x, inner.y, inner.width, 1);
+        super::identity::draw_banner(frame, &mut app.hits, theme, banner_rect, banner);
+        inner.y += 1;
+        inner.height = inner.height.saturating_sub(1);
+        if inner.height == 0 {
+            return;
+        }
+    }
     if room.is_pending() {
         let (prompt, actions): (&str, &[(&str, Action)]) = if room.kind == RoomKind::Invite {
             (
@@ -4206,5 +4218,122 @@ mod tests {
         assert_eq!(format_call_banner(1), "call in progress · 1 person");
         assert_eq!(format_call_banner(2), "call in progress · 2 people");
         assert_eq!(format_call_banner(5), "call in progress · 5 people");
+    }
+
+    /// The demo's open room, replaced by its "design" room (which it is in), where
+    /// Bob's identity changed too: a banner about the room and one about him.
+    fn replaced_and_warned() -> crate::app::App {
+        let mut app = crate::app::App::demo();
+        let open = app.open_index().expect("a room is open");
+        assert_ne!(app.rooms[open].id, "design");
+        app.rooms[open].lineage = crate::replaced::Lineage {
+            tombstoned: true,
+            successor: Some("design".into()),
+            reason: Some("This room has been replaced".into()),
+            ..crate::replaced::Lineage::default()
+        };
+        let watch = app.identities.watch(app.rooms[open].id.clone());
+        app.identities.listed(
+            watch,
+            vec![crate::identity::ChangedPerson::new(
+                "@bob:example.org".into(),
+                Some("Bob"),
+                false,
+                crate::identity::Warning::Changed,
+            )],
+            1,
+        );
+        app
+    }
+
+    /// The text of row `y` of the buffer, columns `from..to`.
+    fn row_text(buffer: &ratatui::buffer::Buffer, y: u16, from: u16, to: u16) -> String {
+        (from..to)
+            .map(|x| buffer.cell((x, y)).unwrap().symbol().to_owned())
+            .collect()
+    }
+
+    /// Both banners at the top of the chat, the room's first, each on its own row and
+    /// each with its own button; the messages go on below them.
+    #[test]
+    fn an_old_room_where_an_identity_changed_shows_both_banners_80x24() {
+        let mut app = replaced_and_warned();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        let go = app
+            .hits
+            .rect_of(HitId::Do(Action::GoToNewRoom))
+            .expect("the replaced room's button");
+        let accept = app
+            .hits
+            .rect_of(HitId::Do(Action::AcceptIdentity))
+            .expect("the identity banner's button");
+        assert_eq!(accept.y, go.y + 1, "{go:?} {accept:?}");
+        // Each button is on top where it is drawn: a click there is its own.
+        assert_eq!(
+            app.hits.at(go.x, go.y),
+            Some(HitId::Do(Action::GoToNewRoom))
+        );
+        assert_eq!(
+            app.hits.at(accept.x, accept.y),
+            Some(HitId::Do(Action::AcceptIdentity))
+        );
+        let buffer = terminal.backend().buffer().clone();
+        let room_row = row_text(&buffer, go.y, 0, 80);
+        let person_row = row_text(&buffer, accept.y, 0, 80);
+        assert!(
+            room_row.contains("This room continues in design"),
+            "{room_row}"
+        );
+        assert!(
+            person_row.contains("⚠ Bob's identity changed"),
+            "{person_row}"
+        );
+        // The identity banner's words list the people, below the room's banner.
+        let words = app
+            .hits
+            .rect_of(HitId::Do(Action::IdentityChanges))
+            .expect("the identity banner's words");
+        assert_eq!(words.y, accept.y);
+        // The newest message is still there, below both.
+        let newest = (accept.y + 1..24)
+            .find(|&y| row_text(&buffer, y, 0, 80).contains("Shipping a TUI client"))
+            .expect("the messages are drawn below the banners");
+        assert!(newest > accept.y);
+        insta::assert_snapshot!(format!("{}", terminal.backend()));
+    }
+
+    /// A chat too low for everything: what fits is drawn, the room's banner first, the
+    /// identity banner on the next row (the last, where there is no more), a message
+    /// row after them where there is one; nothing panics.
+    #[test]
+    fn a_low_chat_with_both_banners_draws_what_fits() {
+        // Chats of no rows up to five: one, two and three rows among them.
+        for height in 1..=7u16 {
+            let mut app = replaced_and_warned();
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, height)).unwrap();
+            terminal
+                .draw(|f| draw(f, &mut app, f.area(), None))
+                .unwrap();
+            // The pane's border takes a row above and one below.
+            let inner = height.saturating_sub(2);
+            let go = app.hits.rect_of(HitId::Do(Action::GoToNewRoom));
+            let accept = app.hits.rect_of(HitId::Do(Action::AcceptIdentity));
+            assert_eq!(go.map(|rect| rect.y), (inner >= 1).then_some(1), "{height}");
+            assert_eq!(
+                accept.map(|rect| rect.y),
+                (inner >= 2).then_some(2),
+                "{height}"
+            );
+            if inner >= 3 {
+                // The newest message's last line, on the last row (the scrollbar's
+                // column aside).
+                let buffer = terminal.backend().buffer();
+                let below = row_text(buffer, height - 2, 1, 58);
+                assert!(!below.trim().is_empty(), "{height}: {below:?}");
+            }
+        }
     }
 }

@@ -13,6 +13,7 @@ mod devices;
 mod directory;
 mod drafts;
 mod emotes;
+mod identity;
 #[cfg(not(target_family = "wasm"))]
 mod keyring;
 mod keywords;
@@ -78,6 +79,7 @@ pub use directory::{DirectoryPage, PreviewMembership, PublicRoom, RoomPreview};
 pub use emotes::EmotePack;
 pub(crate) use emotes::clean_shortcode;
 pub use emotes::{CustomEmoji, EmoteCatalog, MAX_SHORTCODE_LEN, StickerItem, is_valid_mxc};
+pub use identity::{IdentityCmd, IdentityEvent, Watch as IdentityWatch};
 pub use recovery::{RecoveryKey, RecoveryOutcome};
 // For `crate::logsafe`, which turns it into a word for the log.
 #[cfg(not(target_family = "wasm"))]
@@ -503,6 +505,9 @@ pub enum MatrixCmd {
     Devices(DevicesCmd),
     /// The account's notification keywords: list, add, remove.
     Keywords(KeywordsCmd),
+    /// People whose encryption identity changed: the open room's list, and the
+    /// answers to it.
+    Identity(IdentityCmd),
     /// Saved messages: who wrote them and what they say, for their list.
     Saved(SavedCmd),
     /// Try once more to read a message that could not be decrypted: look for its key
@@ -771,6 +776,8 @@ impl MatrixCmd {
             Self::Devices(command) => ("Devices", vec![Some(format!("{command:?}"))]),
             // The inner command prints no keyword.
             Self::Keywords(command) => ("Keywords", vec![Some(format!("{command:?}"))]),
+            // Nor this one a room or a person.
+            Self::Identity(command) => ("Identity", vec![Some(format!("{command:?}"))]),
             // The inner command prints no room and no message.
             Self::Saved(command) => ("Saved", vec![Some(format!("{command:?}"))]),
             Self::RetryDecryption { room_id, .. } => ("RetryDecryption", vec![id(room_id)]),
@@ -1294,6 +1301,8 @@ pub enum MatrixEvent {
     Devices(DevicesEvent),
     /// An answer to a [`MatrixCmd::Keywords`], or the list for the keywords popup.
     Keywords(KeywordsEvent),
+    /// An answer to a [`MatrixCmd::Identity`], or the list for the watched room.
+    Identity(IdentityEvent),
     /// An answer to a [`MatrixCmd::Saved`].
     Saved(SavedEvent),
     /// Outcome of [`MatrixCmd::RetryDecryption`]: whether the message can be read
@@ -1650,6 +1659,7 @@ impl MatrixEvent {
             } => ("ForwardResult", vec![id(to_room_id), ok(result.is_ok())]),
             Self::Devices(event) => ("Devices", vec![Some(format!("{event:?}"))]),
             Self::Keywords(event) => ("Keywords", vec![Some(format!("{event:?}"))]),
+            Self::Identity(event) => ("Identity", vec![Some(format!("{event:?}"))]),
             Self::Saved(event) => ("Saved", vec![Some(format!("{event:?}"))]),
             Self::DecryptionRetried {
                 room_id, result, ..
@@ -2218,6 +2228,7 @@ impl Worker {
                 | MatrixCmd::CancelUserSearch
                 | MatrixCmd::Devices(_)
                 | MatrixCmd::Keywords(_)
+                | MatrixCmd::Identity(_)
                 | MatrixCmd::Saved(_)
                 | MatrixCmd::RetryDecryption { .. }
                 | MatrixCmd::FetchSource { .. }
@@ -2568,6 +2579,7 @@ impl Worker {
         )
         .with_bridges(bridges.clone());
         let mut devices = devices::Devices::new(client.clone(), self.events.clone());
+        let mut identities = identity::Identities::new(client.clone(), self.events.clone());
         devices.offer_recovery_hint(&self.options);
         #[cfg(not(target_family = "wasm"))]
         let mut agent = agent::Agent::new(
@@ -2964,6 +2976,7 @@ impl Worker {
                     }
                     Some(MatrixCmd::Devices(command)) => devices.handle(command),
                     Some(MatrixCmd::Keywords(command)) => keywords.handle(command),
+                    Some(MatrixCmd::Identity(command)) => identities.handle(command),
                     #[cfg(not(target_family = "wasm"))]
                     Some(MatrixCmd::Agent(command)) => agent.handle(command),
                     Some(MatrixCmd::Collect(command)) => collector.handle(command),
@@ -3064,6 +3077,7 @@ impl Worker {
         manager.stop();
         devices.stop();
         keywords.stop();
+        identities.stop();
         #[cfg(not(target_family = "wasm"))]
         agent.stop();
         collector.stop();
@@ -4304,6 +4318,55 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("RecoveryKeySaved(3, ok: false)"), "{text}");
+
+        // Changed identities: neither the room watched, nor the people and their names,
+        // nor what went wrong; not even in `describe`.
+        use crate::identity::{ChangedPerson, Warning};
+        let commands = [
+            MatrixCmd::Identity(IdentityCmd::Watch(Some(IdentityWatch {
+                id: 2,
+                room_id: "!hidden:example.org".into(),
+            }))),
+            MatrixCmd::Identity(IdentityCmd::Resolve {
+                request: 5,
+                user_id: "@bob:example.org".into(),
+                warning: Warning::VerifiedChanged,
+            }),
+        ];
+        let events = [
+            MatrixEvent::Identity(IdentityEvent::Changed {
+                watch: 2,
+                people: vec![ChangedPerson::new(
+                    "@bob:example.org".into(),
+                    Some("Bob Secret"),
+                    true,
+                    Warning::Changed,
+                )],
+                total: 3,
+            }),
+            MatrixEvent::Identity(IdentityEvent::Resolved {
+                request: 5,
+                result: Err("raw error detail".into()),
+            }),
+        ];
+        let mut text = String::new();
+        for command in &commands {
+            text.push_str(&format!("{command:?} {}\n", command.describe()));
+        }
+        for event in &events {
+            text.push_str(&format!("{event:?} {}\n", event.describe()));
+        }
+        for private in ["hidden", "bob", "Bob", "Secret", "raw error detail"] {
+            assert!(!text.contains(private), "{private} in {text}");
+        }
+        assert!(
+            text.contains("Identity(Resolve(request 5, VerifiedChanged))"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Identity(Changed(watch 2, 1 of 3))"),
+            "{text}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
