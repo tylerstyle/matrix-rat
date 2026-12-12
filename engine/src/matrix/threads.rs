@@ -56,13 +56,16 @@ pub fn is_thread(key: &str) -> bool {
 /// clients without threads show it as a reply.
 pub async fn open(room: &Room, root: &str) -> Result<Timeline> {
     let root_event_id = EventId::parse(root).map_err(|_| anyhow!("invalid event id"))?;
-    room.timeline_builder()
+    let build = room
+        .timeline_builder()
         .with_internal_id_prefix(super::next_timeline_prefix())
         .with_focus(TimelineFocus::Thread {
             thread_id: root_event_id,
         })
         .track_read_marker_and_receipts(TimelineReadReceiptTracking::MessageLikeEvents)
-        .build()
+        .build();
+    // On the heap, as a room's (see `rooms::room_timeline`).
+    Box::pin(build)
         .await
         .sdk_context("could not open the thread")
 }
