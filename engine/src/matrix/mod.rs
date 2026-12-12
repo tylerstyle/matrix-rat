@@ -3422,7 +3422,30 @@ fn room_display_name(room: &matrix_sdk_base::Room) -> String {
     .to_string()
 }
 
-async fn summarize(
+/// [`summarize_rooms`], made on the heap here: what it waits for comes to a future of
+/// some 9 KB, and the session loop waits for it at seven places. Each would hold that
+/// much in the loop's future and, in a build without optimisation, again on its stack,
+/// under every command the worker handles (see
+/// `the_future_of_the_session_loop_stays_small`).
+fn summarize<'a>(
+    rooms: &'a Vector<RoomListItem>,
+    previews: &'a mut Previews,
+    ignored: &'a tokio::sync::watch::Receiver<safety::IgnoredSet>,
+    left: &'a left::LeftRooms,
+    notify_settings: &'a matrix_sdk::notification_settings::NotificationSettings,
+    own_members: &'a mut notify::OwnMembers,
+) -> matrix_sdk::BoxFuture<'a, Vec<RoomSummary>> {
+    Box::pin(summarize_rooms(
+        rooms,
+        previews,
+        ignored,
+        left,
+        notify_settings,
+        own_members,
+    ))
+}
+
+async fn summarize_rooms(
     rooms: &Vector<RoomListItem>,
     previews: &mut Previews,
     ignored: &tokio::sync::watch::Receiver<safety::IgnoredSet>,
@@ -3579,6 +3602,63 @@ mod tests {
             Duration::from_secs(30),
             SYNC_NUDGE_STALE
         ));
+    }
+
+    /// The future of the session loop stays small. It is the bottom of the stack of
+    /// every command the worker handles, and whatever it waits for inline (for
+    /// `Timelines::handle` among them: see `the_futures_of_handling_a_command_stay_small`
+    /// in `rooms`) is part of it, and, in a build without optimisation, again on its
+    /// stack for each place that waits.
+    ///
+    /// Measured in 1.6 (debug, x86-64): 21.3 KB and 261 KB of stack, with the
+    /// timeline's build inline in `handle` and the room list's summaries (9 KB) waited
+    /// for at seven places. With both on the heap: 9.3 KB and 86 KB. The budget leaves
+    /// room to grow, and fails if a wait of either size comes back.
+    #[tokio::test]
+    async fn the_future_of_the_session_loop_stays_small() {
+        const BUDGET: usize = 12 * 1024;
+        // Only measured: nothing is polled, so no file is opened and nothing is asked
+        // of the server.
+        let client = Client::builder()
+            .homeserver_url("http://127.0.0.1:1")
+            .build()
+            .await
+            .unwrap();
+        let (_commands, command_rx) = unbounded_channel();
+        let (events, _events) = unbounded_channel();
+        let nowhere = std::env::temp_dir().join("matrix-rat-never-opened");
+        let mut worker = Worker {
+            paths: Paths {
+                config_dir: nowhere.join("config"),
+                data_dir: nowhere.join("data"),
+                log_dir: nowhere.join("log"),
+                runtime_dir: nowhere.join("run"),
+                profile: "it".into(),
+            },
+            options: WorkerOptions::app(SecretStoreMode::File, false),
+            commands: command_rx,
+            events,
+        };
+        let active = session::ActiveSession {
+            client,
+            passphrase: String::new(),
+            in_keyring: false,
+            target: ReauthTarget {
+                homeserver: String::new(),
+                user_id: String::new(),
+                device_id: String::new(),
+                kind: ReauthKind::Password,
+                client_id: None,
+            },
+        };
+        let left = left::LeftRooms::default();
+        let session = worker.run_session(&active, None, &left);
+        let size = std::mem::size_of_val(&session);
+        drop(session);
+        assert!(
+            size <= BUDGET,
+            "the future of the session loop is {size} bytes, over {BUDGET}: put what it waits for on the heap"
+        );
     }
 
     /// The app always has the back-pagination queue, so that search history turned on
