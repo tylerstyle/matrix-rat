@@ -87,6 +87,13 @@ function sanitizeNetworkPath(pathname) {
     })
     .join("/");
 }
+// The medium (`server/id`, as the path has them) a download or thumbnail request was
+// for: kept only to ask the server at the end whether it has it (a failed request of a
+// medium that is not there is expected), never printed.
+function mediaOf(pathname) {
+  const m = /^\/_matrix\/(?:client\/v1\/media|media\/v3)\/(?:download|thumbnail)\/([^/]+)\/([^/]+)/.exec(pathname);
+  return m ? `${m[1]}/${m[2]}` : null;
+}
 // Self-test for `sanitizeNetworkPath`: representative Matrix paths must never print IDs.
 {
   const cases = [
@@ -181,7 +188,7 @@ ws.onmessage = (message) => {
     if (entry.source === "network") {
       // Matrix API paths carry user, room, alias, event, session, device and media IDs: redact them.
       const shown = sanitizeNetworkPath(pathname);
-      networkLines.push({ level: entry.level, text: entry.text, path: shown, offline: cut });
+      networkLines.push({ level: entry.level, text: entry.text, path: shown, offline: cut, media: mediaOf(pathname) });
       consoleLines.push(`${mark}[network ${entry.level}] ${entry.text} (${shown})`);
     } else {
       consoleLines.push(`${mark}[browser ${entry.level}] ${entry.text}${pathname ? ` (${pathname})` : ""}`);
@@ -13951,15 +13958,61 @@ ok("zero securitypolicyviolation events across the entire run",
   cspViolations.length ? cspViolations.join("; ") : "0 violations");
 const bad = consoleLines.filter((line) => !expected(line) && /exception|csp-violation|panic|\[error\]|(?:browser|worker) error/i.test(line));
 ok("no exception, CSP violation, panic or error on the console", bad.length === 0);
+// A medium the server does not have fails to load, as it should: Continuwuity answers
+// 400 (M_UNKNOWN) where Tuwunel says 404, and the app then tries the old unauthenticated
+// address, which says 404 (`matrix::media`). Such a room is the shared Test Lounge, where
+// a server test leaves a sticker without a file. So a failed download or thumbnail is
+// expected only for a medium the server, asked here with an account of its own, says it
+// does not have; a failed request of one it has stays unexpected.
+const notThere = (line) => /status of 40[04] /.test(line.text);
+const mediaAsked = [...new Set(networkLines
+  .filter((line) => line.level === "error" && line.media && notThere(line))
+  .map((line) => line.media))];
+const mediaMissing = new Set();
+let mediaUnasked = 0;
+if (mediaAsked.length > 0 && sessionUrl) {
+  const hs = new URL(sessionUrl).origin;
+  const asked = mediaAsked.slice(0, 50);
+  mediaUnasked = mediaAsked.length - asked.length;
+  let probeToken = null;
+  try {
+    const login = await fetch(`${hs}/_matrix/client/v3/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ type: "m.login.password", identifier: { type: "m.id.user", user: "bob" },
+        password: "bobpass", initial_device_display_name: "smoke media probe" }),
+    });
+    probeToken = login.ok ? (await login.json()).access_token ?? null : null;
+    if (probeToken) secret(probeToken);
+    for (const medium of probeToken ? asked : []) {
+      const res = await fetch(`${hs}/_matrix/client/v1/media/download/${medium}`,
+        { headers: { Authorization: `Bearer ${probeToken}` } });
+      await res.arrayBuffer().catch(() => null);
+      if (res.status === 404 || res.status === 400) mediaMissing.add(medium);
+    }
+  } catch (e) {
+    info("could not ask the server about the media that failed to load");
+  } finally {
+    if (probeToken) {
+      await fetch(`${hs}/_matrix/client/v3/logout`, { method: "POST",
+        headers: { Authorization: `Bearer ${probeToken}`, "Content-Type": "application/json" }, body: "{}" })
+        .catch(() => {});
+    }
+  }
+}
 // The browser's lines of failed requests: only the Matrix API's answers that something
-// is not there (the SDK asks for the secret storage's key, which a new account has not).
-// (And, while the network is cut on purpose, its own failures.)
+// is not there (the SDK asks for the secret storage's key, which a new account has not;
+// a medium the server has not, as above). (And, while the network is cut on purpose, its
+// own failures.)
 const unexpected = networkLines.filter((line) => line.level === "error" &&
   !(line.text.includes("status of 404") && line.path.startsWith("/_matrix/client/")) &&
+  !(line.media && notThere(line) && mediaMissing.has(line.media)) &&
   !expectedFailures.some((f) => line.path === f.path && line.text.includes(`status of ${f.status}`)) &&
   !(line.offline && /ERR_INTERNET_DISCONNECTED|Failed to fetch/i.test(line.text)));
-ok("failed requests: only the Matrix API's 404s", unexpected.length === 0,
-  `${networkLines.length} line(s) of the browser's`);
+ok("failed requests: only the Matrix API's 404s and media the server does not have", unexpected.length === 0,
+  `${networkLines.length} line(s) of the browser's, ${unexpected.length} unexpected; ` +
+  `${mediaMissing.size} of ${mediaAsked.length} failed media not on the server` +
+  (mediaUnasked ? `, ${mediaUnasked} not asked about` : ""));
 const leaked = secrets.filter((value) => value && consoleLines.some((line) => line.includes(value)));
 ok("the console names no password, token, passphrase, store, account or device",
   leaked.length === 0, `${secrets.filter(Boolean).length} values looked for`);
