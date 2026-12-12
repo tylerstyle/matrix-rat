@@ -62,6 +62,7 @@ mod people;
 mod platform;
 mod previews;
 mod probes;
+mod push;
 mod rich;
 mod rt;
 mod saved;
@@ -221,7 +222,7 @@ pub mod cli {
         pub use crate::lock::ProfileLock;
     }
     pub mod logging {
-        pub use crate::logging::init;
+        pub use crate::logging::{init, init_stderr};
     }
     pub mod logsafe {
         pub use crate::logsafe::kind_any;
@@ -231,6 +232,9 @@ pub mod cli {
     }
     pub mod paths {
         pub use crate::paths::Paths;
+    }
+    pub mod push {
+        pub use crate::push::gateway::{Config, keygen, keygen_hint, public_key, run};
     }
     pub mod runtime {
         pub use crate::runtime::build_runtime;

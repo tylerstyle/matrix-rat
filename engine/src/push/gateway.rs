@@ -1,0 +1,456 @@
+//! `matrix-rat push-gateway`: a Matrix push gateway that delivers Web Push, so that the
+//! browser app gets notifications while it is closed.
+//!
+//! The homeserver posts each notification to [`NOTIFY_PATH`] (the Push Gateway API).
+//! For each device of the browser app ([`APP_ID`](crate::push::APP_ID)) the gateway sends a small
+//! [`Payload`](crate::push::Payload) (who wrote in which room, the unread count; never
+//! the message) to that browser's push service: encrypted for that browser alone
+//! (RFC 8291) and signed with the gateway's key (VAPID, RFC 8292). It answers the
+//! homeserver with the pushkeys whose pushers can go (`rejected`): those it can never
+//! serve, and those the push service no longer knows.
+//!
+//! Both sides are treated as hostile: the request is bounded in size and time and must
+//! be a notification in JSON; only the browsers' push services are reached, with
+//! timeouts, without following redirects, and their answers are read only so far.
+//! Nothing of a notification is logged: counts, kinds and the push service's family
+//! only.
+//!
+//! It is meant to be reached by the homeserver alone (see the README): whoever can post
+//! to it can make the browsers of everyone whose subscription they know show a
+//! notification.
+
+mod deliver;
+mod ece;
+mod notify;
+#[cfg(test)]
+mod tests;
+mod vapid;
+
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Context as _;
+use axum::Router;
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use futures::StreamExt as _;
+use matrix_sdk::reqwest;
+use tokio::net::TcpListener;
+use tokio::signal::unix::{Signal, SignalKind, signal};
+use tokio::sync::Semaphore;
+
+use self::deliver::{Allowlist, Message, Outcome, Subscription};
+use self::vapid::VapidKey;
+use crate::push::{NOTIFY_PATH, WELL_KNOWN_KEY};
+
+pub use self::vapid::{keygen, public_key};
+
+/// The largest request taken. A notification is a few KiB at most, most of it the
+/// event's content, which is left behind.
+const MAX_BODY: usize = 64 * 1024;
+
+/// How long the request's body may take to arrive.
+const READ_TIME: Duration = Duration::from_secs(10);
+
+/// How many notifications are handled at once, and how long one waits for its turn.
+const MAX_NOTIFIES: usize = 32;
+const QUEUE_TIME: Duration = Duration::from_secs(30);
+
+/// How many messages are on their way to the push services at once, and how long one
+/// may take with its wait for a turn.
+const MAX_SENDING: usize = 32;
+const DELIVER_TIME: Duration = Duration::from_secs(20);
+
+/// How long the requests that are open get to finish once the gateway is told to stop.
+const DRAIN_TIME: Duration = Duration::from_secs(15);
+
+/// base64url, with or without its padding (browsers write it either way).
+mod b64 {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD_INDIFFERENT;
+
+    /// The bytes of `text`, if it is base64url of at most `max` bytes. Longer text is
+    /// not decoded at all.
+    pub fn decode(text: &str, max: usize) -> Option<Vec<u8>> {
+        if text.len() > max.div_ceil(3) * 4 {
+            return None;
+        }
+        let bytes = URL_SAFE_NO_PAD_INDIFFERENT.decode(text).ok()?;
+        (bytes.len() <= max).then_some(bytes)
+    }
+}
+
+/// What `matrix-rat push-gateway run` is given, checked.
+pub struct Config {
+    listen: SocketAddr,
+    key: VapidKey,
+    subject: String,
+}
+
+/// Hand-written: the address, the key and the contact are the server's.
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("loopback", &self.listen.ip().is_loopback())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Config {
+    /// Checks the contact and reads the key file. What is wrong is said in words that
+    /// hold neither the file's path nor its content.
+    pub fn new(listen: SocketAddr, key_file: &Path, subject: String) -> anyhow::Result<Self> {
+        vapid::check_subject(&subject).map_err(anyhow::Error::msg)?;
+        let key = vapid::read_key_file(key_file)?;
+        Ok(Self {
+            listen,
+            key,
+            subject,
+        })
+    }
+}
+
+/// What `keygen` says after the public key, on standard error.
+pub fn keygen_hint() -> String {
+    format!(
+        "matrix-rat push-gateway: key written. Its public key (above) goes into the server's \
+         /.well-known/matrix/client as \"{WELL_KNOWN_KEY}\": {{\"url\": \
+         \"https://<server>{NOTIFY_PATH}\", \"vapid_public_key\": \"<public key>\"}}"
+    )
+}
+
+/// `matrix-rat push-gateway run`: serves until SIGTERM or `Ctrl-C`, then lets the
+/// requests that are open finish (for [`DRAIN_TIME`] at most). Says one line on
+/// standard error when it listens.
+pub async fn run(config: Config) -> anyhow::Result<()> {
+    let Config {
+        listen,
+        key,
+        subject,
+    } = config;
+    let mut signals = Signals::new().context("could not listen for signals")?;
+    let listener = TcpListener::bind(listen)
+        .await
+        .context("could not listen on the address of --listen")?;
+    let gateway = Arc::new(Gateway::new(key, subject, Allowlist::PushServices)?);
+    tracing::info!(
+        loopback = listen.ip().is_loopback(),
+        "push gateway: listening"
+    );
+    eprintln!("matrix-rat push-gateway: listening");
+    serve(listener, gateway, async move { signals.stop().await }).await;
+    tracing::info!("push gateway: stopped");
+    Ok(())
+}
+
+/// The signals that end the gateway.
+struct Signals {
+    terminate: Signal,
+    interrupt: Signal,
+}
+
+impl Signals {
+    fn new() -> std::io::Result<Self> {
+        Ok(Self {
+            terminate: signal(SignalKind::terminate())?,
+            interrupt: signal(SignalKind::interrupt())?,
+        })
+    }
+
+    async fn stop(&mut self) {
+        tokio::select! {
+            _ = self.terminate.recv() => {}
+            _ = self.interrupt.recv() => {}
+        }
+    }
+}
+
+/// Serves on `listener` until `stop` ends; then no new connection is taken, and the
+/// open requests get [`DRAIN_TIME`] to finish.
+async fn serve(
+    listener: TcpListener,
+    gateway: Arc<Gateway>,
+    stop: impl Future<Output = ()> + Send + 'static,
+) {
+    let stopping = Arc::new(tokio::sync::Notify::new());
+    let told = Arc::clone(&stopping);
+    let server = axum::serve(listener, router(gateway)).with_graceful_shutdown(async move {
+        stop.await;
+        tracing::info!("push gateway: stopping");
+        told.notify_one();
+    });
+    tokio::select! {
+        served = server.into_future() => {
+            if served.is_err() {
+                tracing::error!("push gateway: the server failed");
+            }
+        }
+        () = async {
+            stopping.notified().await;
+            tokio::time::sleep(DRAIN_TIME).await;
+        } => {
+            tracing::warn!("push gateway: stopped before every request was answered");
+        }
+    }
+}
+
+fn router(gateway: Arc<Gateway>) -> Router {
+    Router::new()
+        .route(NOTIFY_PATH, post(notified))
+        .fallback(unknown)
+        .with_state(gateway)
+}
+
+/// The gateway while it runs: its key, where it may send, and its client.
+struct Gateway {
+    key: VapidKey,
+    subject: String,
+    allow: Allowlist,
+    http: reqwest::Client,
+    notifies: Semaphore,
+    sending: Semaphore,
+}
+
+/// Hand-written: the key and the contact stay out.
+impl std::fmt::Debug for Gateway {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Gateway")
+            .field("allow", &self.allow)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Gateway {
+    fn new(key: VapidKey, subject: String, allow: Allowlist) -> anyhow::Result<Self> {
+        // No proxy from the environment: the endpoints are the browsers' addresses, and
+        // the push services are reached directly.
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(deliver::CONNECT_TIME)
+            .timeout(deliver::SEND_TIME)
+            .https_only(allow.https_only())
+            .no_proxy()
+            .user_agent(concat!(
+                "matrix-rat-push-gateway/",
+                env!("CARGO_PKG_VERSION")
+            ))
+            .build()
+            .context("could not set up the client for the push services")?;
+        Ok(Self {
+            key,
+            subject,
+            allow,
+            http,
+            notifies: Semaphore::new(MAX_NOTIFIES),
+            sending: Semaphore::new(MAX_SENDING),
+        })
+    }
+
+    /// Sends a notification to its devices, at the same time, and returns the pushkeys
+    /// whose pushers can go. Logs the counts.
+    async fn deliver(&self, notification: notify::Notification) -> Vec<String> {
+        let devices = notification.devices.len();
+        let mut rejected: Vec<String> = Vec::new();
+        let mut reject = |pushkey: String| {
+            if !rejected.contains(&pushkey) {
+                rejected.push(pushkey);
+            }
+        };
+        let mut unusable = 0usize;
+        let mut usable = Vec::with_capacity(devices);
+        for device in notification.devices {
+            match Subscription::of(&device.app_id, &device.pushkey, device.data, self.allow) {
+                Ok(subscription) => usable.push((device.pushkey, subscription)),
+                Err(why) => {
+                    tracing::debug!(why = why.name(), "push gateway: a pusher it cannot serve");
+                    unusable += 1;
+                    reject(device.pushkey);
+                }
+            }
+        }
+        let room_id = notification.payload.room_id.as_deref();
+        let outcomes = futures::future::join_all(usable.iter().map(|(_, subscription)| {
+            self.send_one(
+                subscription,
+                &notification.json,
+                room_id,
+                notification.urgent,
+            )
+        }))
+        .await;
+        let (mut delivered, mut gone, mut failed) = (0usize, 0usize, 0usize);
+        for ((pushkey, _), outcome) in usable.into_iter().zip(outcomes) {
+            match outcome {
+                Outcome::Delivered => delivered += 1,
+                Outcome::Gone => {
+                    gone += 1;
+                    reject(pushkey);
+                }
+                Outcome::Failed => failed += 1,
+            }
+        }
+        tracing::info!(
+            devices,
+            delivered,
+            gone,
+            unusable,
+            failed,
+            "push gateway: notified"
+        );
+        rejected
+    }
+
+    async fn send_one(
+        &self,
+        subscription: &Subscription,
+        payload: &[u8],
+        room_id: Option<&str>,
+        urgent: bool,
+    ) -> Outcome {
+        let message = Message {
+            payload,
+            topic: room_id.map(|room_id| subscription.topic(room_id)),
+            urgent,
+        };
+        let sending = async {
+            let Ok(_turn) = self.sending.acquire().await else {
+                return Outcome::Failed;
+            };
+            deliver::send(&self.http, &self.key, &self.subject, subscription, &message).await
+        };
+        match tokio::time::timeout(DELIVER_TIME, sending).await {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                tracing::warn!(
+                    service = subscription.service().name(),
+                    "push gateway: timed out"
+                );
+                Outcome::Failed
+            }
+        }
+    }
+}
+
+/// `POST /_matrix/push/v1/notify`.
+async fn notified(State(gateway): State<Arc<Gateway>>, headers: HeaderMap, body: Body) -> Response {
+    let Ok(Ok(_turn)) = tokio::time::timeout(QUEUE_TIME, gateway.notifies.acquire()).await else {
+        tracing::warn!("push gateway: too many notifications at once");
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "M_LIMIT_EXCEEDED",
+            "too many notifications at once",
+        );
+    };
+    if !is_json(&headers) {
+        tracing::warn!("push gateway: refused a body that is not JSON by its type");
+        return error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "M_NOT_JSON",
+            "the body must be application/json",
+        );
+    }
+    let declared = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok());
+    if declared.is_some_and(|length| length > MAX_BODY as u64) {
+        return too_large();
+    }
+    let body = match tokio::time::timeout(READ_TIME, read_body(body)).await {
+        Ok(Ok(body)) => body,
+        Ok(Err(BodyError::TooLarge)) => return too_large(),
+        Ok(Err(BodyError::Broken)) => {
+            tracing::warn!("push gateway: the body could not be read");
+            return error(
+                StatusCode::BAD_REQUEST,
+                "M_UNKNOWN",
+                "the body could not be read",
+            );
+        }
+        Err(_) => {
+            tracing::warn!("push gateway: the body took too long");
+            return error(
+                StatusCode::REQUEST_TIMEOUT,
+                "M_UNKNOWN",
+                "the body took too long",
+            );
+        }
+    };
+    match notify::parse(&body) {
+        Err(refused) => {
+            let (code, words) = refused.says();
+            tracing::warn!(why = words, "push gateway: refused a notification");
+            error(StatusCode::BAD_REQUEST, code, words)
+        }
+        Ok(notify::Notify::CountOnly) => {
+            tracing::debug!("push gateway: dropped a notification of counts only");
+            answer(Vec::new())
+        }
+        Ok(notify::Notify::Event(notification)) => answer(gateway.deliver(notification).await),
+    }
+}
+
+/// Whether the request says its body is JSON (`application/json`, with or without
+/// parameters).
+fn is_json(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("application/json"))
+}
+
+enum BodyError {
+    TooLarge,
+    Broken,
+}
+
+/// The request's body, read up to [`MAX_BODY`] and no further.
+async fn read_body(body: Body) -> Result<Vec<u8>, BodyError> {
+    let mut stream = body.into_data_stream();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| BodyError::Broken)?;
+        if bytes.len() + chunk.len() > MAX_BODY {
+            return Err(BodyError::TooLarge);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+/// The answer to a notification: the pushkeys whose pushers can go.
+fn answer(rejected: Vec<String>) -> Response {
+    (
+        StatusCode::OK,
+        axum::Json(serde_json::json!({ "rejected": rejected })),
+    )
+        .into_response()
+}
+
+fn too_large() -> Response {
+    tracing::warn!("push gateway: refused a body that is too large");
+    error(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "M_TOO_LARGE",
+        "the body is too large",
+    )
+}
+
+/// Any other path.
+async fn unknown() -> Response {
+    error(StatusCode::NOT_FOUND, "M_UNRECOGNIZED", "unknown request")
+}
+
+fn error(status: StatusCode, code: &'static str, words: &'static str) -> Response {
+    (
+        status,
+        axum::Json(serde_json::json!({ "errcode": code, "error": words })),
+    )
+        .into_response()
+}
