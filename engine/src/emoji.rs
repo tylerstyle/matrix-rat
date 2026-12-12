@@ -277,9 +277,7 @@ impl RecentEmoji {
             if json.len() <= max_bytes {
                 return Some(json);
             }
-            if entries.pop().is_none() {
-                return None;
-            }
+            entries.pop()?;
         }
     }
 

@@ -6512,7 +6512,7 @@ mod tests {
         use crate::emoji::EmojiCategory;
         use ratatui::layout::Rect;
 
-        let cases: &[((u16, u16), bool, Option<(u16, u16)>)] = &[
+        let cases = [
             ((80, 24), false, Some((48, 15))),
             ((60, 20), false, Some((48, 15))),
             ((120, 40), false, Some((72, 24))),
@@ -6529,7 +6529,7 @@ mod tests {
             ((13, 20), true, None),
             ((41, 3), true, None),
         ];
-        for &((w, h), touch, expected) in cases {
+        for ((w, h), touch, expected) in cases {
             assert_eq!(
                 super::modal::emoji_popup_size(Rect::new(0, 0, w, h), touch),
                 expected,
