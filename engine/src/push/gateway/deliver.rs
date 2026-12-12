@@ -33,7 +33,7 @@ const TTL: &str = "86400";
 
 /// How much of a push service's answer is read. Only its status counts; the rest is
 /// read (up to this) so that the connection can be used again.
-const MAX_ANSWER: usize = 4096;
+pub const MAX_ANSWER: usize = 4096;
 
 /// How long a connection to a push service may take, and a whole message with its
 /// answer.
@@ -43,7 +43,8 @@ pub const SEND_TIME: Duration = Duration::from_secs(10);
 /// The push services the gateway sends to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Service {
-    /// `web.push.apple.com`: Safari, and every browser on iOS.
+    /// `*.push.apple.com` (`web.push.apple.com` today): Safari, and every browser on
+    /// iOS.
     Apple,
     /// `fcm.googleapis.com`: Chrome, and the browsers built on it.
     Google,
@@ -99,16 +100,16 @@ impl Allowlist {
                 let Some(Host::Domain(host)) = url.host() else {
                     return None;
                 };
+                // Apple's endpoints may be on any subdomain of `push.apple.com`, as
+                // WebKit tells servers that allow endpoints by name; Microsoft's are on
+                // subdomains of `notify.windows.com`. The bare names are no endpoint's
+                // (`web.push.apple.com` and `*.notify.windows.com` are), so they are not
+                // taken: a wildcard stands for a subdomain.
                 match host {
-                    "web.push.apple.com" => Service::Apple,
                     "fcm.googleapis.com" => Service::Google,
                     "updates.push.services.mozilla.com" => Service::Mozilla,
-                    host if host.strip_suffix(".notify.windows.com").is_some_and(|sub| {
-                        !sub.is_empty() && !sub.split('.').any(str::is_empty)
-                    }) =>
-                    {
-                        Service::Microsoft
-                    }
+                    host if is_subdomain(host, ".push.apple.com") => Service::Apple,
+                    host if is_subdomain(host, ".notify.windows.com") => Service::Microsoft,
                     _ => return None,
                 }
             }
@@ -134,6 +135,26 @@ impl Allowlist {
             Self::Local(_) => false,
         }
     }
+}
+
+/// Whether `host` is a subdomain of `suffix` (given with its leading dot): one or more
+/// labels in front of it, each a DNS name's label. The URL parser takes more than DNS
+/// does (`a!b`, `_`), so the labels are checked here.
+fn is_subdomain(host: &str, suffix: &str) -> bool {
+    host.len() <= 253
+        && host
+            .strip_suffix(suffix)
+            .is_some_and(|labels| !labels.is_empty() && labels.split('.').all(is_dns_label))
+}
+
+/// A DNS label: 1 to 63 letters, digits and `-`, neither first nor last a `-`.
+fn is_dns_label(label: &str) -> bool {
+    (1..=63).contains(&label.len())
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && !label.starts_with('-')
+        && !label.ends_with('-')
 }
 
 /// Why a pusher can never be served: its pushkey goes back as `rejected`.
@@ -338,12 +359,13 @@ pub fn outcome(status: StatusCode) -> Outcome {
     }
 }
 
-/// Reads what is left of an answer, up to [`MAX_ANSWER`], and drops it.
+/// Reads what is left of an answer, up to [`MAX_ANSWER`], and drops it. Once that much
+/// is read it stops, without waiting for more.
 async fn drain(mut response: reqwest::Response) {
-    let mut read = 0;
-    while read <= MAX_ANSWER {
+    let mut read = 0usize;
+    while read < MAX_ANSWER {
         match response.chunk().await {
-            Ok(Some(chunk)) => read += chunk.len(),
+            Ok(Some(chunk)) => read = read.saturating_add(chunk.len()),
             Ok(None) | Err(_) => return,
         }
     }
@@ -377,6 +399,14 @@ mod tests {
                 Service::Microsoft,
             ),
             ("https://db5p.wns.notify.windows.com/w/", Service::Microsoft),
+            ("https://web.push.apple.com/abc", Service::Apple),
+            ("https://api.push.apple.com/abc", Service::Apple),
+            ("https://eu-1.web.push.apple.com/abc", Service::Apple),
+            ("https://WEB.Push.Apple.com/abc", Service::Apple),
+            (
+                "https://xn--bcher-kva.notify.windows.com/w/",
+                Service::Microsoft,
+            ),
         ] {
             let (url, found) = allow
                 .check(endpoint)
@@ -385,6 +415,10 @@ mod tests {
             assert_eq!(url.scheme(), "https");
         }
         let long = format!("https://fcm.googleapis.com/{}", "a".repeat(MAX_ENDPOINT));
+        let long_label = format!("https://{}.push.apple.com/abc", "a".repeat(64));
+        let longest_label = format!("https://{}.push.apple.com/abc", "a".repeat(63));
+        assert!(allow.check(&longest_label).is_some());
+        let long_host = format!("https://{}push.apple.com/abc", "abcdefgh.".repeat(28));
         for endpoint in [
             "http://fcm.googleapis.com/wp/abc",
             "https://fcm.googleapis.com:8443/wp/abc",
@@ -398,6 +432,21 @@ mod tests {
             "https://.notify.windows.com/w/",
             "https://x.notify.windows.com.example.org/w/",
             "https://notify-windows.com/w/",
+            "https://push.apple.com/abc",
+            "https://.push.apple.com/abc",
+            "https://apple.com/abc",
+            "https://webpush.apple.com/abc",
+            "https://web.push.apple.com.example.org/abc",
+            "https://a!b.notify.windows.com/w/",
+            "https://a_b.notify.windows.com/w/",
+            "https://-bad.notify.windows.com/w/",
+            "https://bad-.notify.windows.com/w/",
+            "https://x..notify.windows.com/w/",
+            "https://a$b.push.apple.com/abc",
+            "https://a_b.push.apple.com/abc",
+            "https://-web.push.apple.com/abc",
+            long_label.as_str(),
+            long_host.as_str(),
             "https://push.example.org/wp/abc",
             "https://127.0.0.1/wp/abc",
             "https://[::1]/wp/abc",
@@ -449,7 +498,6 @@ mod tests {
         let mut off_curve = URL_SAFE_NO_PAD.decode(&pushkey).unwrap();
         off_curve[64] ^= 1;
         let off_curve = URL_SAFE_NO_PAD.encode(off_curve);
-        let standard_alphabet = pushkey.replace('-', "+").replace('_', "/");
         let long_key = "A".repeat(600);
         let cases: Vec<(&str, &str, Option<serde_json::Value>, Unusable)> = vec![
             (
@@ -533,15 +581,16 @@ mod tests {
                 Unusable::NotAllowed,
             ),
         ];
-        // Only the standard alphabet's own characters make it another string; a key
-        // without `-` or `_` reads the same in both.
-        if standard_alphabet != pushkey {
-            assert_eq!(
-                Subscription::of(APP_ID, &standard_alphabet, data(endpoint, &auth), allow)
-                    .unwrap_err(),
-                Unusable::BadKey
-            );
-        }
+        // base64url only: the standard alphabet's `+` and `/` are no pushkey's. The key
+        // is RFC 8291's receiver key, which has both `-` and `_` to be written as them.
+        let fixed = "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4";
+        assert!(fixed.contains('-') && fixed.contains('_'));
+        assert!(Subscription::of(APP_ID, fixed, data(endpoint, &auth), allow).is_ok());
+        let standard_alphabet = fixed.replace('-', "+").replace('_', "/");
+        assert_eq!(
+            Subscription::of(APP_ID, &standard_alphabet, data(endpoint, &auth), allow).unwrap_err(),
+            Unusable::BadKey
+        );
         for (app_id, pushkey, data, why) in cases {
             assert_eq!(
                 Subscription::of(app_id, pushkey, data, allow).unwrap_err(),

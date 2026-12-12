@@ -36,7 +36,8 @@ struct Seen {
 /// takes the message, `gone` and `missing` know the subscription no more (410, 404),
 /// `busy` asks to wait (429), `unauthorized` and `forbidden` refuse the gateway's
 /// token (401, 403), `broken` fails (500), `moved` points elsewhere (307),
-/// `slow` takes it after half a second, `large` answers with a megabyte.
+/// `slow` takes it after half a second, `large` answers with a megabyte, `stall`
+/// answers with as much as the gateway reads of an answer and then nothing more.
 struct PushService {
     port: u16,
     seen: Arc<Mutex<Vec<Seen>>>,
@@ -76,6 +77,14 @@ impl PushService {
                         StatusCode::CREATED.into_response()
                     }
                     "large" => (StatusCode::CREATED, vec![b'x'; 1 << 20]).into_response(),
+                    "stall" => {
+                        let first = futures::stream::once(async {
+                            Ok::<_, std::io::Error>(Bytes::from(vec![b'x'; deliver::MAX_ANSWER]))
+                        });
+                        let body =
+                            axum::body::Body::from_stream(first.chain(futures::stream::pending()));
+                        (StatusCode::CREATED, body).into_response()
+                    }
                     _ => StatusCode::BAD_REQUEST.into_response(),
                 }
             }
@@ -137,8 +146,9 @@ struct Running {
     url: String,
     base: String,
     public_key: String,
+    gateway: Arc<Gateway>,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
-    done: tokio::task::JoinHandle<()>,
+    done: tokio::task::JoinHandle<std::io::Result<()>>,
     client: reqwest::Client,
 }
 
@@ -150,13 +160,14 @@ impl Running {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-        let done = tokio::spawn(serve(listener, gateway, async move {
+        let done = tokio::spawn(serve(listener, Arc::clone(&gateway), async move {
             let _ = stopped.await;
         }));
         Self {
             url: format!("{base}{NOTIFY_PATH}"),
             base,
             public_key,
+            gateway,
             stop: Some(stop),
             done,
             client: reqwest::Client::builder().no_proxy().build().unwrap(),
@@ -565,10 +576,11 @@ async fn stopping_lets_the_open_requests_finish() {
     assert_eq!(response.status().as_u16(), 200);
     let answer: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
     assert_eq!(rejected(&answer), Vec::<String>::new());
-    tokio::time::timeout(Duration::from_secs(5), &mut gateway.done)
+    let served = tokio::time::timeout(Duration::from_secs(5), &mut gateway.done)
         .await
         .expect("the gateway stopped")
         .unwrap();
+    assert!(served.is_ok(), "{served:?}");
     // Nobody listens any more.
     assert!(
         reqwest::Client::builder()
@@ -580,6 +592,107 @@ async fn stopping_lets_the_open_requests_finish() {
             .await
             .is_err()
     );
+}
+
+/// A push service that sends as much of an answer as is read and then nothing more
+/// holds no message up: the answer is read to its limit and not waited on beyond it.
+#[tokio::test]
+async fn an_answer_is_read_up_to_its_limit_and_no_further() {
+    let service = PushService::start().await;
+    let gateway = Running::start(Allowlist::Local(service.port)).await;
+    let browser = Browser::new();
+    let notify = tuwunel_notify(json!([browser.device(&service.endpoint("stall/1"))]));
+    let (status, answer) = tokio::time::timeout(Duration::from_secs(5), gateway.post(&notify))
+        .await
+        .expect("the answer was waited on beyond its limit");
+    assert_eq!((status, rejected(&answer)), (200, Vec::<String>::new()));
+    assert_eq!(service.seen().len(), 1);
+}
+
+/// What the headers refuse is refused at once, also while every turn is taken: a
+/// type that is not JSON, two types (whatever they say), a declared length over the
+/// limit. A notification waits for its turn.
+#[tokio::test]
+async fn what_the_headers_refuse_waits_for_no_turn() {
+    let service = PushService::start().await;
+    let gateway = Running::start(Allowlist::Local(service.port)).await;
+    let browser = Browser::new();
+    let good = serde_json::to_vec(&tuwunel_notify(json!([
+        browser.device(&service.endpoint("ok/1"))
+    ])))
+    .unwrap();
+    let all_turns = gateway
+        .gateway
+        .notifies
+        .acquire_many(u32::try_from(MAX_NOTIFIES).unwrap())
+        .await
+        .unwrap();
+    let at_once = Duration::from_secs(5);
+
+    let refused = tokio::time::timeout(at_once, gateway.post_as(good.clone(), Some("text/plain")))
+        .await
+        .expect("a type that is not JSON waited for a turn");
+    assert_eq!(
+        (refused.0, &refused.1["errcode"]),
+        (415, &json!("M_NOT_JSON"))
+    );
+
+    for second in ["application/json", "text/plain"] {
+        let posted = gateway
+            .client
+            .post(&gateway.url)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONTENT_TYPE, second)
+            .body(good.clone())
+            .send();
+        let response = tokio::time::timeout(at_once, posted)
+            .await
+            .expect("two types waited for a turn")
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 415, "{second}");
+    }
+
+    let mut over = good.clone();
+    over.resize(MAX_BODY + 1, b' ');
+    gateway.post_too_large(over).await;
+
+    // A notification waits for its turn, and is served once it has one.
+    let waiting = {
+        let client = gateway.client.clone();
+        let url = gateway.url.clone();
+        let body = good.clone();
+        tokio::spawn(async move {
+            client
+                .post(url)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(body)
+                .send()
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!waiting.is_finished());
+    assert!(service.seen().is_empty());
+    drop(all_turns);
+    let response = waiting.await.unwrap().unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    assert_eq!(service.seen().len(), 1);
+}
+
+/// A server that fails ends `run` with an error, so that the service manager starts the
+/// gateway again; one that ends because it was told to is a clean stop, also when
+/// requests were still open.
+#[tokio::test]
+async fn a_server_that_fails_ends_the_gateway_with_an_error() {
+    let stopping = tokio::sync::Notify::new();
+    let failed = until_served(
+        async { Err(std::io::Error::other("the listener broke")) },
+        &stopping,
+    )
+    .await;
+    let err = stopped(failed).unwrap_err();
+    assert!(err.to_string().contains("server failed"), "{err}");
+    assert!(stopped(until_served(async { Ok(()) }, &stopping).await).is_ok());
 }
 
 /// What a subscriber of the log collects, kept in memory.

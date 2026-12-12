@@ -46,6 +46,7 @@ use tokio::sync::Semaphore;
 
 use self::deliver::{Allowlist, Message, Outcome, Subscription};
 use self::vapid::VapidKey;
+use crate::logsafe;
 use crate::push::{NOTIFY_PATH, WELL_KNOWN_KEY};
 
 pub use self::vapid::{keygen, public_key};
@@ -126,7 +127,8 @@ pub fn keygen_hint() -> String {
 
 /// `matrix-rat push-gateway run`: serves until SIGTERM or `Ctrl-C`, then lets the
 /// requests that are open finish (for [`DRAIN_TIME`] at most). Says one line on
-/// standard error when it listens.
+/// standard error when it listens. Should the server fail, it ends with an error, so
+/// that the service manager starts it again (`Restart=on-failure`).
 pub async fn run(config: Config) -> anyhow::Result<()> {
     let Config {
         listen,
@@ -143,9 +145,22 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         "push gateway: listening"
     );
     eprintln!("matrix-rat push-gateway: listening");
-    serve(listener, gateway, async move { signals.stop().await }).await;
-    tracing::info!("push gateway: stopped");
-    Ok(())
+    stopped(serve(listener, gateway, async move { signals.stop().await }).await)
+}
+
+/// How `run` ends once the server has: cleanly when it was told to stop, with an error
+/// when it failed. Logs which (an error by its kind).
+fn stopped(served: std::io::Result<()>) -> anyhow::Result<()> {
+    match served {
+        Ok(()) => {
+            tracing::info!("push gateway: stopped");
+            Ok(())
+        }
+        Err(err) => {
+            tracing::error!(why = %logsafe::kind(&err), "push gateway: the server failed");
+            Err(anyhow::Error::new(err).context("the push gateway's server failed"))
+        }
+    }
 }
 
 /// The signals that end the gateway.
@@ -171,12 +186,13 @@ impl Signals {
 }
 
 /// Serves on `listener` until `stop` ends; then no new connection is taken, and the
-/// open requests get [`DRAIN_TIME`] to finish.
+/// open requests get [`DRAIN_TIME`] to finish. The server's error, should it fail, is
+/// handed on.
 async fn serve(
     listener: TcpListener,
     gateway: Arc<Gateway>,
     stop: impl Future<Output = ()> + Send + 'static,
-) {
+) -> std::io::Result<()> {
     let stopping = Arc::new(tokio::sync::Notify::new());
     let told = Arc::clone(&stopping);
     let server = axum::serve(listener, router(gateway)).with_graceful_shutdown(async move {
@@ -184,17 +200,24 @@ async fn serve(
         tracing::info!("push gateway: stopping");
         told.notify_one();
     });
+    until_served(server.into_future(), &stopping).await
+}
+
+/// Waits for `server` to end, and once it was told to stop (`stopping`), for
+/// [`DRAIN_TIME`] at most. A server that ends with an error hands it on; one that is
+/// stopped while requests are still open has stopped all the same.
+async fn until_served(
+    server: impl Future<Output = std::io::Result<()>>,
+    stopping: &tokio::sync::Notify,
+) -> std::io::Result<()> {
     tokio::select! {
-        served = server.into_future() => {
-            if served.is_err() {
-                tracing::error!("push gateway: the server failed");
-            }
-        }
+        served = server => served,
         () = async {
             stopping.notified().await;
             tokio::time::sleep(DRAIN_TIME).await;
         } => {
             tracing::warn!("push gateway: stopped before every request was answered");
+            Ok(())
         }
     }
 }
@@ -336,16 +359,9 @@ impl Gateway {
     }
 }
 
-/// `POST /_matrix/push/v1/notify`.
+/// `POST /_matrix/push/v1/notify`. What the headers alone refuse is refused at once,
+/// without waiting for a turn; the body is read in a turn.
 async fn notified(State(gateway): State<Arc<Gateway>>, headers: HeaderMap, body: Body) -> Response {
-    let Ok(Ok(_turn)) = tokio::time::timeout(QUEUE_TIME, gateway.notifies.acquire()).await else {
-        tracing::warn!("push gateway: too many notifications at once");
-        return error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "M_LIMIT_EXCEEDED",
-            "too many notifications at once",
-        );
-    };
     if !may_be_json(&headers) {
         tracing::warn!("push gateway: refused a body that is not JSON by its type");
         return error(
@@ -361,6 +377,14 @@ async fn notified(State(gateway): State<Arc<Gateway>>, headers: HeaderMap, body:
     if declared.is_some_and(|length| length > MAX_BODY as u64) {
         return too_large();
     }
+    let Ok(Ok(_turn)) = tokio::time::timeout(QUEUE_TIME, gateway.notifies.acquire()).await else {
+        tracing::warn!("push gateway: too many notifications at once");
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "M_LIMIT_EXCEEDED",
+            "too many notifications at once",
+        );
+    };
     let body = match tokio::time::timeout(READ_TIME, read_body(body)).await {
         Ok(Ok(body)) => body,
         Ok(Err(BodyError::TooLarge)) => return too_large(),
@@ -399,16 +423,19 @@ async fn notified(State(gateway): State<Arc<Gateway>>, headers: HeaderMap, body:
 /// without parameters such as `charset`), or it says nothing. A request without a type
 /// is taken (and must then parse as a notification all the same): a homeserver that
 /// leaves the header out would otherwise have every push refused, and nobody would
-/// see why. Only a type that is another one is refused.
+/// see why. A type that is another one is refused, and so are two types, whatever they
+/// say: which of them would count is anybody's guess.
 fn may_be_json(headers: &HeaderMap) -> bool {
-    let Some(value) = headers.get(header::CONTENT_TYPE) else {
-        return true;
-    };
-    value
-        .to_str()
-        .ok()
-        .and_then(|value| value.split(';').next())
-        .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("application/json"))
+    let mut types = headers.get_all(header::CONTENT_TYPE).iter();
+    match (types.next(), types.next()) {
+        (None, _) => true,
+        (Some(value), None) => value
+            .to_str()
+            .ok()
+            .and_then(|value| value.split(';').next())
+            .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("application/json")),
+        (Some(_), Some(_)) => false,
+    }
 }
 
 enum BodyError {

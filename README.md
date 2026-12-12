@@ -1327,7 +1327,8 @@ push service knows it is yours.
    mailto:you@example.org`. It needs no login and no profile, makes no folders and can
    run as a user of its own without a home (a systemd `DynamicUser`, with the key handed
    over by `LoadCredential`). It serves until SIGTERM or `Ctrl-C`, then takes no new
-   request and lets the open ones finish (15 seconds at most).
+   request and lets the open ones finish (15 seconds at most). Should its server fail,
+   it ends with an error (a non-zero exit), for `Restart=on-failure` to start it again.
 3. Let your reverse proxy pass `https://<your server>/_matrix/push/v1/notify` to that
    address, **for the homeserver's own addresses only** (below).
 4. Announce it in your server's `/.well-known/matrix/client`, beside `m.homeserver`:
