@@ -817,6 +817,7 @@ mod tests {
             direct: category == RoomCategory::Person,
             muted: false,
             call_participants: 0,
+            lineage: Default::default(),
         }
     }
 

@@ -26,9 +26,9 @@ expression: text
 "│            │     Addresses       #main:example.org (+2)                             │            │"
 "│            │     Direct chat     ○ no                                               │            │"
 "│            │     Permissions     edit…                                              │            │"
-"│            │                                                                        │            │"
-"│            │ Members  ⌕ type to filter…                                             │────────────╯"
-"│            │   me (you)                  @me:example.org                      admin │──── M  me ─╮"
-"│            │ Enter to choose who can read future message history.                   │      📎 🙂 │" Hidden by multi-width symbols: [(94, " "), (97, " ")]
+"│            │     Upgrade room…   version unknown · upgrade…                         │            │"
+"│            │                                                                        │────────────╯"
+"│            │ Members  ⌕ type to filter…                                             │──── M  me ─╮"
+"│            │ Enter to choose who can read future message history.            ↓ more │      📎 🙂 │" Hidden by multi-width symbols: [(94, " "), (97, " ")]
 "╰────────────╰───────────────────────────────────────── ↑↓ select · Enter · Esc close ╯────────────╯"
 " ◌ connecting…   Who can join updated                             F1 help  F2 settings  F3 rat-dark "

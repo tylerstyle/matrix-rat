@@ -163,6 +163,12 @@ impl App {
             can_open_call: self.can_open_call(),
             ringing_call: self.ringing_call.is_some(),
             has_last_room: self.last_room_index().is_some(),
+            has_successor: self
+                .room()
+                .is_some_and(|room| room.lineage.successor.is_some()),
+            has_predecessor: self
+                .room()
+                .is_some_and(|room| room.lineage.predecessor.is_some()),
             keymap: self.keymap.clone(),
         }
     }

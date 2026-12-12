@@ -209,6 +209,8 @@ action_table! {
     Action::Open => ("open", Context::Timeline, "Open link, picture or file"),
     Action::OpenExternal => ("open_external", Context::Timeline, "Open in system viewer"),
     Action::OpenCall => ("open_call", Context::Timeline, "Open call in browser"),
+    Action::GoToNewRoom => ("go_to_new_room", Context::Timeline, "Go to the new room of a replaced room"),
+    Action::GoToOldRoom => ("go_to_old_room", Context::Timeline, "Go to the old room this one replaced"),
     Action::OpenThread => ("open_thread", Context::Timeline, "Open the message's thread"),
     Action::JumpToReply => ("jump_to_reply", Context::Timeline, "Go to replied message"),
     Action::PinMessage => ("pin_message", Context::Timeline, "Pin or unpin message"),
