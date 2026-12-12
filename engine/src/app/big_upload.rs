@@ -1,0 +1,920 @@
+//! Big files in the browser, the app's side (PLAN §6.1 item 10). A file the page holds
+//! ([`PickedFile`], over [`crate::files::BIG_FILE`]) is sent around the send queue
+//! (`matrix::big_upload`): until its message is in the queue, the app shows a stand-in
+//! for it at the end of its conversation, "encrypting…" and then "uploading 45%", with
+//! Cancel (Del: nothing is sent). Text written meanwhile goes out at once; the file
+//! lands when it is done.
+//!
+//! Each upload is a small state machine: running (encrypting, then uploading) until the
+//! worker says it was sent (the stand-in goes: the queue's own message shows) or why
+//! not. A failed one waits on its stand-in, to be tried again (the page still holds the
+//! file) or discarded. Every start is a new attempt; what an earlier attempt, a
+//! cancelled upload or another session says is dropped. A reload loses the file, and
+//! the failure says to attach it again.
+
+use super::App;
+use super::attach::Scope;
+use crate::files::{PickedFile, Source};
+use crate::format::Outgoing;
+use crate::images::human_size;
+use crate::matrix::{BigUploadCmd, BigUploadState, BigUploadUpdate, MatrixCmd};
+use crate::model::{LocalUpload, Message, OWN_NAME, SendState};
+use crate::upload::Chosen;
+
+/// What a failure adds: how to try again, and what a reload does.
+const AGAIN: &str = "try again while this page is open; after a reload, attach the file again";
+
+/// The big uploads of the session, by their numbers.
+#[derive(Default)]
+pub(crate) struct BigUploads {
+    list: Vec<BigUpload>,
+    /// Uploads numbered so far; kept by `clear`, so an answer from before a logout is
+    /// never taken for one of the next session.
+    next: u64,
+}
+
+/// Hand-written: names, captions and rooms stay out of logs; counts say enough.
+impl std::fmt::Debug for BigUploads {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BigUploads")
+            .field("list", &self.list)
+            .field("next", &self.next)
+            .finish()
+    }
+}
+
+impl BigUploads {
+    /// Forgets every upload (a logout: the worker stops them), keeping the count.
+    pub(super) fn clear(&mut self) {
+        self.list.clear();
+    }
+
+    /// Some upload is still on its way (not failed): leaving the page loses it.
+    pub(crate) fn running(&self) -> bool {
+        self.list
+            .iter()
+            .any(|upload| !matches!(upload.phase, Phase::Failed(_)))
+    }
+}
+
+/// One big file on its way.
+struct BigUpload {
+    id: u64,
+    /// The worker's attempt at it: one more for each try.
+    attempt: u32,
+    /// The conversation it goes to: where its stand-in shows.
+    scope: Scope,
+    /// Event id of the message its thread starts at, in a thread.
+    thread_root: Option<String>,
+    file: PickedFile,
+    /// As shown (cleaned).
+    name: String,
+    size: u64,
+    caption: Option<Outgoing>,
+    reply_to: Option<String>,
+    /// The room is encrypted (as far as the app knew at the start): it is encrypted
+    /// before it uploads.
+    encrypted: bool,
+    /// How its stand-in shows who sent it and when.
+    sender: String,
+    sender_id: Option<String>,
+    time: String,
+    sent_at: Option<u64>,
+    phase: Phase,
+}
+
+/// Hand-written: the room, the name and the caption are the user's.
+impl std::fmt::Debug for BigUpload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BigUpload")
+            .field("id", &self.id)
+            .field("attempt", &self.attempt)
+            .field("thread", &self.thread_root.is_some())
+            .field("size", &self.size)
+            .field("caption", &self.caption.is_some())
+            .field("reply", &self.reply_to.is_some())
+            .field("encrypted", &self.encrypted)
+            .field("phase", &self.phase)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Where an upload is.
+#[derive(Clone, PartialEq, Eq)]
+enum Phase {
+    Encrypting,
+    Uploading {
+        sent: u64,
+        total: u64,
+    },
+    /// Why not, in a few words (maybe the server's).
+    Failed(String),
+}
+
+/// Hand-written: a reason may be the server's words.
+impl std::fmt::Debug for Phase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Encrypting => f.write_str("Encrypting"),
+            Self::Uploading { sent, total } => write!(f, "Uploading({sent}/{total})"),
+            Self::Failed(_) => f.write_str("Failed"),
+        }
+    }
+}
+
+impl BigUpload {
+    /// Where a new attempt starts.
+    fn first_phase(&self) -> Phase {
+        if self.encrypted {
+            Phase::Encrypting
+        } else {
+            Phase::Uploading {
+                sent: 0,
+                total: self.size,
+            }
+        }
+    }
+
+    /// Its stand-in in the conversation.
+    fn message(&self) -> Message {
+        // The icons of the timeline's own media messages.
+        let kind = match self.file.video() {
+            Some(_) => "video",
+            None => self.file.mime().split('/').next().unwrap_or_default(),
+        };
+        let icon = match kind {
+            "video" => "🎞 ",
+            "audio" => "🔊",
+            _ => "📎",
+        };
+        let mut body = format!("{icon} {} · {}", self.name, human_size(self.size));
+        if let Some(Outgoing::Text { plain, .. }) = &self.caption {
+            body.push('\n');
+            body.push_str(plain);
+        }
+        let (state, upload, send_error) = match &self.phase {
+            Phase::Encrypting => (SendState::Sending, None, None),
+            Phase::Uploading { sent, total } => (SendState::Sending, Some((*sent, *total)), None),
+            Phase::Failed(reason) => (SendState::Failed, None, Some(format!("{reason}; {AGAIN}"))),
+        };
+        Message {
+            id: format!("big-upload-{}", self.id),
+            state,
+            sender: self.sender.clone(),
+            sender_id: self.sender_id.clone(),
+            time: self.time.clone(),
+            day: "Today".to_owned(),
+            sent_at: self.sent_at,
+            encrypted: self.encrypted,
+            body,
+            own: true,
+            upload,
+            send_error,
+            local: Some(LocalUpload {
+                id: self.id,
+                encrypting: self.phase == Phase::Encrypting,
+            }),
+            ..Message::default()
+        }
+    }
+}
+
+impl App {
+    /// Sends the big files among `files` (those the page holds) to the conversation
+    /// `scope`, each on its own; the first gets `caption` and `reply_to`.
+    pub(super) fn start_big_uploads(
+        &mut self,
+        scope: &Scope,
+        files: &[Chosen],
+        mut caption: Option<Outgoing>,
+        mut reply_to: Option<String>,
+    ) {
+        let encrypted = self
+            .rooms
+            .iter()
+            .find(|room| room.id == scope.0)
+            .is_some_and(|room| room.encrypted);
+        let thread_root = scope
+            .1
+            .as_ref()
+            .and(self.threads.open_root())
+            .map(str::to_owned);
+        let sender = self.own_name_in(&scope.0);
+        let now = crate::time::Zone::Local.now();
+        let sent_at = crate::time::SystemTime::now()
+            .duration_since(crate::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|since| u64::try_from(since.as_millis()).ok());
+        for file in files {
+            let Source::Picked(picked) = &file.source else {
+                continue;
+            };
+            self.big_uploads.next += 1;
+            let mut upload = BigUpload {
+                id: self.big_uploads.next,
+                attempt: 1,
+                scope: scope.clone(),
+                thread_root: thread_root.clone(),
+                file: picked.clone(),
+                name: file.name.clone(),
+                size: file.size,
+                caption: caption.take(),
+                reply_to: reply_to.take(),
+                encrypted,
+                sender: sender.clone(),
+                sender_id: self.user_id.clone(),
+                time: now.strftime("%H:%M").to_string(),
+                sent_at,
+                phase: Phase::Encrypting,
+            };
+            upload.phase = upload.first_phase();
+            self.send_big_upload(&upload);
+            self.big_uploads.list.push(upload);
+        }
+        self.show_big_uploads();
+    }
+
+    /// Hands an attempt at `upload` to the worker, in its thread if it has one.
+    fn send_big_upload(&self, upload: &BigUpload) {
+        let start = MatrixCmd::BigUpload(BigUploadCmd::Start {
+            upload: upload.id,
+            attempt: upload.attempt,
+            room_id: upload.scope.0.clone(),
+            file: upload.file.clone(),
+            caption: upload.caption.clone(),
+            reply_to: upload.reply_to.clone(),
+        });
+        let command = match &upload.thread_root {
+            Some(root) => MatrixCmd::InThread {
+                root: root.clone(),
+                command: Box::new(start),
+            },
+            None => start,
+        };
+        self.send_matrix(command);
+    }
+
+    /// How we are named in `room_id`, as our messages there show it.
+    fn own_name_in(&self, room_id: &str) -> String {
+        let profile = self.own_profile.as_ref();
+        profile
+            .and_then(|profile| profile.room_names.get(room_id).cloned().flatten())
+            .or_else(|| profile.and_then(|profile| profile.display_name.clone()))
+            .or_else(|| self.user_id.clone())
+            .unwrap_or_else(|| OWN_NAME.to_owned())
+    }
+
+    /// What the worker says of a big upload. Only of the attempt the app is waiting
+    /// for: anything else is late (an earlier attempt, a cancelled upload, a session
+    /// before) and dropped.
+    pub(super) fn on_big_upload(&mut self, update: BigUploadUpdate) {
+        let Some(at) = self.big_uploads.list.iter().position(|upload| {
+            upload.id == update.upload
+                && upload.attempt == update.attempt
+                && !matches!(upload.phase, Phase::Failed(_))
+        }) else {
+            return;
+        };
+        match update.state {
+            BigUploadState::Encrypting => self.big_uploads.list[at].phase = Phase::Encrypting,
+            BigUploadState::Uploading { sent, total } => {
+                self.big_uploads.list[at].phase = Phase::Uploading { sent, total };
+            }
+            // Its message is in the send queue, and shows as any of ours on its way.
+            BigUploadState::Sent => {
+                self.big_uploads.list.remove(at);
+            }
+            BigUploadState::Failed(reason) => {
+                let room_id = &self.big_uploads.list[at].scope.0;
+                if self.rooms.iter().any(|room| &room.id == room_id) {
+                    self.big_uploads.list[at].phase = Phase::Failed(reason);
+                } else {
+                    // The room is gone: there is no conversation to try again in.
+                    let upload = self.big_uploads.list.remove(at);
+                    self.show_toast(format!("{} was not sent: {reason}", upload.name));
+                }
+            }
+        }
+        self.dirty = true;
+        self.show_big_uploads();
+    }
+
+    /// The big upload whose stand-in is the message at `index` of those shown.
+    fn big_upload_at(&self, index: usize) -> Option<LocalUpload> {
+        self.messages().get(index).and_then(|message| message.local)
+    }
+
+    /// The selected message is the stand-in of a big upload still on its way: Del
+    /// cancels it.
+    pub(crate) fn selected_big_upload_running(&self) -> bool {
+        self.timeline
+            .selected
+            .and_then(|index| self.messages().get(index))
+            .is_some_and(|message| message.local.is_some() && message.state == SendState::Sending)
+    }
+
+    /// Del on the stand-in at `index`: a running upload is cancelled (nothing is
+    /// sent), a failed one discarded. False if it is no stand-in.
+    pub(super) fn drop_big_upload_at(&mut self, index: usize) -> bool {
+        let Some(local) = self.big_upload_at(index) else {
+            return false;
+        };
+        let Some(at) = self.big_uploads.list.iter().position(|u| u.id == local.id) else {
+            return true;
+        };
+        let upload = self.big_uploads.list.remove(at);
+        if !matches!(upload.phase, Phase::Failed(_)) {
+            self.send_matrix(MatrixCmd::BigUpload(BigUploadCmd::Cancel {
+                upload: upload.id,
+            }));
+            self.show_toast(format!(
+                "{}: upload cancelled, nothing was sent",
+                upload.name
+            ));
+        }
+        self.show_big_uploads();
+        true
+    }
+
+    /// The reply key on the stand-in at `index` of a failed upload: it is tried again,
+    /// with the file the page still holds. False if it is no stand-in.
+    pub(super) fn retry_big_upload_at(&mut self, index: usize) -> bool {
+        let Some(local) = self.big_upload_at(index) else {
+            return false;
+        };
+        let Some(at) = self
+            .big_uploads
+            .list
+            .iter()
+            .position(|upload| upload.id == local.id)
+        else {
+            return true;
+        };
+        let upload = &mut self.big_uploads.list[at];
+        if !matches!(upload.phase, Phase::Failed(_)) {
+            return true;
+        }
+        upload.attempt += 1;
+        upload.phase = upload.first_phase();
+        self.send_big_upload(&self.big_uploads.list[at]);
+        self.show_big_uploads();
+        true
+    }
+
+    /// A room is gone from the list: its uploads stop, and nothing of them is sent.
+    pub(super) fn forget_big_uploads(&mut self, room_id: &str) {
+        let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.big_uploads.list)
+            .into_iter()
+            .partition(|upload| upload.scope.0 == room_id);
+        self.big_uploads.list = kept;
+        for upload in gone {
+            if !matches!(upload.phase, Phase::Failed(_)) {
+                self.send_matrix(MatrixCmd::BigUpload(BigUploadCmd::Cancel {
+                    upload: upload.id,
+                }));
+            }
+        }
+    }
+
+    /// Big uploads on their way, for the status line's bar: the room each goes to (its
+    /// index), and bytes sent and in all where it is uploading.
+    pub(super) fn big_upload_progress(
+        &self,
+    ) -> impl Iterator<Item = (Option<usize>, Option<(u64, u64)>)> {
+        self.big_uploads.list.iter().filter_map(|upload| {
+            let room = self.rooms.iter().position(|room| room.id == upload.scope.0);
+            match upload.phase {
+                Phase::Encrypting => Some((room, None)),
+                Phase::Uploading { sent, total } => Some((room, Some((sent, total)))),
+                Phase::Failed(_) => None,
+            }
+        })
+    }
+
+    /// The stand-ins of the open conversation, in the order the uploads began.
+    fn big_upload_messages(&self) -> Vec<Message> {
+        let Some(scope) = self.attach_scope() else {
+            return Vec::new();
+        };
+        self.big_uploads
+            .list
+            .iter()
+            .filter(|upload| upload.scope == scope)
+            .map(BigUpload::message)
+            .collect()
+    }
+
+    /// An update of the open conversation's messages (`messages`), with the stand-ins
+    /// of its big uploads at the end: not in a slice around an older message (`detached`),
+    /// whose end is not the conversation's. Stand-ins left in other rooms' messages go.
+    pub(super) fn with_big_uploads(
+        &mut self,
+        mut messages: Vec<Message>,
+        detached: bool,
+    ) -> Vec<Message> {
+        self.strip_other_rooms();
+        messages.retain(|message| message.local.is_none());
+        if !detached {
+            messages.extend(self.big_upload_messages());
+        }
+        messages
+    }
+
+    /// Shows the big uploads as they are now: their stand-ins at the end of the open
+    /// conversation, the selection and a reply staying on their messages.
+    pub(super) fn show_big_uploads(&mut self) {
+        self.strip_other_rooms();
+        let Some(room) = self.room() else {
+            return;
+        };
+        let shown = room.messages.iter().any(|message| message.local.is_some());
+        let wanted = !self.timeline.detached
+            && self
+                .big_uploads
+                .list
+                .iter()
+                .any(|upload| Some(&upload.scope) == self.attach_scope().as_ref());
+        if !shown && !wanted {
+            return;
+        }
+        let messages = room.messages.clone();
+        let messages = self.with_big_uploads(messages, self.timeline.detached);
+        self.apply_timeline(messages, true);
+    }
+
+    /// Stand-ins kept in the messages of rooms that are not open go: they are shown
+    /// afresh when the room opens again.
+    fn strip_other_rooms(&mut self) {
+        let open = self.open_index();
+        for (index, room) in self.rooms.iter_mut().enumerate() {
+            if Some(index) != open && room.messages.iter().any(|m| m.local.is_some()) {
+                room.messages.retain(|message| message.local.is_none());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::sync::mpsc::UnboundedReceiver;
+
+    use super::*;
+    use crate::action::Action;
+    use crate::files::Picked;
+    use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
+    use crate::matrix::{MatrixEvent, MatrixHandle};
+    use crate::model::{ItemRef, Room, RoomKind};
+    use crate::platform::Platform;
+
+    fn key(app: &mut App, code: KeyCode) {
+        app.on_event(InputEvent::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+    }
+
+    fn type_text(app: &mut App, text: &str) {
+        for c in text.chars() {
+            key(app, KeyCode::Char(c));
+        }
+    }
+
+    fn toast(app: &App) -> &str {
+        app.toast.as_ref().map_or("", |(text, _)| text.as_str())
+    }
+
+    /// In the browser, connected, with two rooms (the first encrypted, open).
+    fn connected() -> (App, UnboundedReceiver<MatrixCmd>) {
+        let mut app = App::demo();
+        app.set_platform(Platform::Browser);
+        let (handle, commands) = MatrixHandle::for_test();
+        app.matrix = Some(handle);
+        app.user_id = Some("@me:example.org".into());
+        let mut secret = Room::new("!a", "Alpha", RoomKind::Room);
+        secret.encrypted = true;
+        let mut open = Room::new("!b", "Beta", RoomKind::Room);
+        open.encrypted = false;
+        app.rooms = vec![secret, open];
+        app.active = 0;
+        (app, commands)
+    }
+
+    fn commands(receiver: &mut UnboundedReceiver<MatrixCmd>) -> Vec<MatrixCmd> {
+        std::iter::from_fn(|| receiver.try_recv().ok()).collect()
+    }
+
+    /// A big file the page holds (its bytes are few: only its kind matters here).
+    fn big(name: &str) -> Picked {
+        Picked::Read(Source::Picked(PickedFile::from_bytes(
+            name,
+            "video/mp4",
+            vec![7; 1000],
+        )))
+    }
+
+    fn small(name: &str) -> Picked {
+        Picked::Read(Source::Bytes {
+            name: name.to_owned(),
+            mime: String::new(),
+            data: b"notes".as_slice().into(),
+            video: None,
+        })
+    }
+
+    /// The starts among `sent`: upload, attempt, room, thread root, caption, reply.
+    type Start = (u64, u32, String, Option<String>, bool, Option<String>);
+
+    fn starts(sent: &[MatrixCmd]) -> Vec<Start> {
+        sent.iter()
+            .filter_map(|command| {
+                let (root, command) = match command {
+                    MatrixCmd::InThread { root, command } => (Some(root.clone()), &**command),
+                    other => (None, other),
+                };
+                match command {
+                    MatrixCmd::BigUpload(BigUploadCmd::Start {
+                        upload,
+                        attempt,
+                        room_id,
+                        caption,
+                        reply_to,
+                        ..
+                    }) => Some((
+                        *upload,
+                        *attempt,
+                        room_id.clone(),
+                        root,
+                        caption.is_some(),
+                        reply_to.clone(),
+                    )),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    fn cancels(sent: &[MatrixCmd]) -> Vec<u64> {
+        sent.iter()
+            .filter_map(|command| match command {
+                MatrixCmd::BigUpload(BigUploadCmd::Cancel { upload }) => Some(*upload),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn update(upload: u64, attempt: u32, state: BigUploadState) -> MatrixEvent {
+        MatrixEvent::BigUpload(BigUploadUpdate {
+            upload,
+            attempt,
+            state,
+        })
+    }
+
+    /// The stand-in shown for `upload`, if it is shown.
+    fn stand_in(app: &App, upload: u64) -> Option<&Message> {
+        app.messages()
+            .iter()
+            .find(|message| message.local.is_some_and(|local| local.id == upload))
+    }
+
+    fn label(app: &App, upload: u64) -> String {
+        let message = stand_in(app, upload).expect("its stand-in");
+        match message.state {
+            SendState::Failed => message.failed_label(),
+            SendState::Sending | SendState::Sent => message.sending_label(),
+        }
+    }
+
+    fn timeline(app: &mut App, messages: Vec<Message>) {
+        let generation = app.generation;
+        let room_id = app.room_id().unwrap();
+        app.on_matrix(MatrixEvent::Timeline {
+            room_id,
+            generation,
+            messages,
+            reached_start: true,
+            detached: None,
+        });
+    }
+
+    fn remote(id: &str) -> Message {
+        Message {
+            id: id.to_owned(),
+            item: Some(ItemRef::Event(format!("${id}"))),
+            sender: "ann".to_owned(),
+            body: "hello".to_owned(),
+            ..Message::default()
+        }
+    }
+
+    /// Enter with a big file waiting starts its upload on its own, around the send
+    /// queue: the caption goes with it, it shows at the end of the conversation as
+    /// "encrypting…" (an encrypted room), then "uploading 45%", and once its message is
+    /// in the queue its stand-in goes.
+    #[test]
+    fn a_big_file_goes_its_own_way_and_shows_how_far_it_is() {
+        let (mut app, mut receiver) = connected();
+        timeline(&mut app, vec![remote("one")]);
+        app.on_files(vec![big("holiday.mp4")]);
+        assert_eq!(app.attachments().len(), 1, "{}", toast(&app));
+        type_text(&mut app, "our holiday");
+        key(&mut app, KeyCode::Enter);
+        let sent = commands(&mut receiver);
+        assert_eq!(starts(&sent), [(1, 1, "!a".to_owned(), None, true, None)]);
+        assert!(
+            !sent
+                .iter()
+                .any(|command| matches!(command, MatrixCmd::SendFiles { .. })),
+            "nothing for the send queue"
+        );
+        assert!(app.attachments().is_empty());
+        assert!(app.composer.is_empty());
+        assert!(app.sends_out(), "leaving the page now would lose it");
+
+        let last = app.messages().last().unwrap();
+        assert_eq!(
+            last.local,
+            Some(LocalUpload {
+                id: 1,
+                encrypting: true
+            })
+        );
+        assert!(last.own && last.body.starts_with("🎞 holiday.mp4 · 1.0 kB"));
+        assert!(last.body.ends_with("\nour holiday"), "{}", last.body);
+        assert_eq!(label(&app, 1), "◌ encrypting…");
+
+        app.on_matrix(update(1, 1, BigUploadState::Encrypting));
+        app.on_matrix(update(
+            1,
+            1,
+            BigUploadState::Uploading {
+                sent: 45,
+                total: 100,
+            },
+        ));
+        assert_eq!(label(&app, 1), "◌ uploading 45%");
+        // The status line's bar counts it.
+        assert!(matches!(
+            app.upload_progress(),
+            Some((crate::app::UploadBar::Percent(45), Some(0)))
+        ));
+        // Messages coming meanwhile keep it at the end.
+        timeline(&mut app, vec![remote("one"), remote("two")]);
+        assert_eq!(app.messages().len(), 3);
+        assert_eq!(app.messages()[2].local.map(|local| local.id), Some(1));
+
+        app.on_matrix(update(1, 1, BigUploadState::Sent));
+        assert!(stand_in(&app, 1).is_none());
+        assert!(!app.sends_out());
+        assert!(app.upload_progress().is_none());
+    }
+
+    /// In a room that is not encrypted the upload starts at once, with nothing to
+    /// encrypt; small files with it go through the send queue as before, the caption
+    /// with the first file of all.
+    #[test]
+    fn small_files_go_through_the_send_queue_and_big_ones_around_it() {
+        let (mut app, mut receiver) = connected();
+        app.show_room(1);
+        commands(&mut receiver);
+        app.on_files(vec![small("notes.txt"), big("film.mp4"), big("other.mp4")]);
+        assert_eq!(app.attachments().len(), 3, "{}", toast(&app));
+        type_text(&mut app, "look");
+        key(&mut app, KeyCode::Enter);
+        let sent = commands(&mut receiver);
+        let queued = sent
+            .iter()
+            .find_map(|command| match command {
+                MatrixCmd::SendFiles { files, caption, .. } => {
+                    Some((files.len(), caption.is_some()))
+                }
+                _ => None,
+            })
+            .expect("the small file for the send queue");
+        assert_eq!(queued, (1, true));
+        assert_eq!(
+            starts(&sent),
+            [
+                (1, 1, "!b".to_owned(), None, false, None),
+                (2, 1, "!b".to_owned(), None, false, None)
+            ]
+        );
+        assert_eq!(label(&app, 1), "◌ uploading 0%");
+        assert_eq!(label(&app, 2), "◌ uploading 0%");
+    }
+
+    /// A reply goes with the big file when it is the first; text written while it
+    /// uploads goes out at once.
+    #[test]
+    fn text_written_meanwhile_goes_out_at_once() {
+        let (mut app, mut receiver) = connected();
+        timeline(&mut app, vec![remote("one")]);
+        app.timeline.selected = Some(0);
+        app.perform(Action::Reply);
+        app.on_files(vec![big("film.mp4")]);
+        key(&mut app, KeyCode::Enter);
+        let sent = commands(&mut receiver);
+        assert_eq!(
+            starts(&sent),
+            [(1, 1, "!a".to_owned(), None, false, Some("$one".to_owned()))]
+        );
+        type_text(&mut app, "it is on its way");
+        key(&mut app, KeyCode::Enter);
+        let sent = commands(&mut receiver);
+        assert!(
+            sent.iter()
+                .any(|command| matches!(command, MatrixCmd::Send { .. })),
+            "{sent:?}"
+        );
+        assert!(stand_in(&app, 1).is_some());
+    }
+
+    /// A failed upload waits on its stand-in, saying why and what a reload does; the
+    /// reply key tries it again (a new attempt, with the same file), and what the first
+    /// attempt says late is dropped. Del discards a failed one.
+    #[test]
+    fn a_failed_upload_is_tried_again_or_discarded() {
+        let (mut app, mut receiver) = connected();
+        app.on_files(vec![big("film.mp4")]);
+        key(&mut app, KeyCode::Enter);
+        let file = |sent: &[MatrixCmd]| {
+            sent.iter().find_map(|command| match command {
+                MatrixCmd::BigUpload(BigUploadCmd::Start { file, .. }) => Some(file.clone()),
+                _ => None,
+            })
+        };
+        let first = file(&commands(&mut receiver)).expect("a start");
+        app.on_matrix(update(
+            1,
+            1,
+            BigUploadState::Failed("too large for the server".into()),
+        ));
+        assert_eq!(
+            label(&app, 1),
+            "✕ not sent: too large for the server; try again while this page is open; \
+             after a reload, attach the file again"
+        );
+        assert!(
+            !app.sends_out(),
+            "nothing is lost by leaving now but the file"
+        );
+        assert!(app.upload_progress().is_none());
+
+        let at = app.messages().len() - 1;
+        app.timeline.selected = Some(at);
+        assert!(app.selected_failed());
+        app.perform(Action::Reply);
+        let sent = commands(&mut receiver);
+        assert_eq!(starts(&sent), [(1, 2, "!a".to_owned(), None, false, None)]);
+        // The same file the page holds: nothing is picked again.
+        assert_eq!(file(&sent), Some(first));
+        assert_eq!(label(&app, 1), "◌ encrypting…");
+        // The first attempt's late words change nothing.
+        app.on_matrix(update(1, 1, BigUploadState::Failed("late".into())));
+        app.on_matrix(update(1, 1, BigUploadState::Sent));
+        assert_eq!(label(&app, 1), "◌ encrypting…");
+        // Failed again, then discarded: gone, nothing asked of the worker.
+        app.on_matrix(update(
+            1,
+            2,
+            BigUploadState::Failed("the server could not be reached".into()),
+        ));
+        app.timeline.selected = Some(app.messages().len() - 1);
+        app.perform(Action::Delete);
+        assert!(stand_in(&app, 1).is_none());
+        assert!(commands(&mut receiver).is_empty());
+    }
+
+    /// Del on a running upload's stand-in cancels it: the worker stops it, nothing is
+    /// sent, and anything it says of it later is dropped.
+    #[test]
+    fn a_running_upload_is_cancelled_and_nothing_is_sent() {
+        let (mut app, mut receiver) = connected();
+        app.on_files(vec![big("film.mp4")]);
+        key(&mut app, KeyCode::Enter);
+        commands(&mut receiver);
+        app.on_matrix(update(
+            1,
+            1,
+            BigUploadState::Uploading {
+                sent: 10,
+                total: 100,
+            },
+        ));
+        app.timeline.selected = Some(app.messages().len() - 1);
+        assert!(app.selected_big_upload_running());
+        app.perform(Action::Delete);
+        assert_eq!(cancels(&commands(&mut receiver)), [1]);
+        assert!(stand_in(&app, 1).is_none());
+        assert_eq!(toast(&app), "film.mp4: upload cancelled, nothing was sent");
+        assert!(!app.sends_out());
+        app.on_matrix(update(
+            1,
+            1,
+            BigUploadState::Uploading {
+                sent: 20,
+                total: 100,
+            },
+        ));
+        assert!(stand_in(&app, 1).is_none());
+    }
+
+    /// The message menu of a stand-in offers only what can be done with it.
+    #[test]
+    fn a_stand_ins_menu_offers_cancel_or_try_again() {
+        let (mut app, mut receiver) = connected();
+        app.on_files(vec![big("film.mp4")]);
+        key(&mut app, KeyCode::Enter);
+        commands(&mut receiver);
+        let facts = crate::menu::MessageFacts {
+            connected: true,
+            ..Default::default()
+        };
+        let labels = |app: &App| {
+            let message = app.messages().last().unwrap();
+            crate::menu::message_items(message, facts, &app.keymap)
+                .into_iter()
+                .map(|item| item.label)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(labels(&app), ["Cancel upload"]);
+        app.on_matrix(update(1, 1, BigUploadState::Failed("x".into())));
+        assert_eq!(labels(&app), ["Try sending again", "Discard"]);
+    }
+
+    /// A stand-in shows in its own conversation only: a thread's in the thread (its
+    /// start goes there), a room's in the room; in another room nothing of it shows,
+    /// and its bar leads back to its room.
+    #[test]
+    fn a_stand_in_shows_in_its_own_conversation_only() {
+        let (mut app, mut receiver) = connected();
+        app.on_files(vec![big("film.mp4")]);
+        key(&mut app, KeyCode::Enter);
+        commands(&mut receiver);
+        assert!(stand_in(&app, 1).is_some());
+        app.show_room(1);
+        timeline(&mut app, vec![remote("other")]);
+        assert!(stand_in(&app, 1).is_none());
+        assert!(app.rooms[0].messages.iter().all(|m| m.local.is_none()));
+        assert!(matches!(app.upload_progress(), Some((_, Some(0)))));
+        app.click_status_upload();
+        assert_eq!(app.open_index(), Some(0));
+        timeline(&mut app, vec![remote("one")]);
+        assert!(stand_in(&app, 1).is_some());
+        // A detached slice around an older message is not the conversation's end.
+        let generation = app.generation;
+        app.on_matrix(MatrixEvent::Timeline {
+            room_id: "!a".into(),
+            generation,
+            messages: vec![remote("old")],
+            reached_start: false,
+            detached: Some(crate::matrix::DetachedTimeline {
+                target_event: "$old".into(),
+                thread_root: None,
+                reached_end: false,
+            }),
+        });
+        assert!(stand_in(&app, 1).is_none());
+    }
+
+    /// Logging out forgets the uploads (the worker stops them); an answer from before
+    /// is never taken for one of the next session.
+    #[test]
+    fn a_logout_forgets_the_uploads_and_their_late_answers() {
+        let (mut app, mut receiver) = connected();
+        app.on_files(vec![big("film.mp4")]);
+        key(&mut app, KeyCode::Enter);
+        commands(&mut receiver);
+        app.reset_session();
+        assert!(!app.big_uploads.running());
+        app.on_matrix(update(1, 1, BigUploadState::Failed("late".into())));
+        assert!(!app.big_uploads.running());
+        assert_eq!(app.big_uploads.next, 1, "numbers are not used again");
+    }
+
+    /// A room that is left takes its uploads with it: they stop, and nothing is sent.
+    #[test]
+    fn a_room_that_is_gone_stops_its_uploads() {
+        let (mut app, mut receiver) = connected();
+        app.on_files(vec![big("film.mp4")]);
+        key(&mut app, KeyCode::Enter);
+        commands(&mut receiver);
+        app.forget_big_uploads("!a");
+        assert_eq!(cancels(&commands(&mut receiver)), [1]);
+        assert!(!app.big_uploads.running());
+    }
+
+    /// Nothing of the user's in the app's `Debug`: no name, no caption, no room.
+    #[test]
+    fn big_uploads_print_nothing_private() {
+        let (mut app, mut receiver) = connected();
+        app.on_files(vec![big("secret-holiday.mp4")]);
+        type_text(&mut app, "secret caption");
+        key(&mut app, KeyCode::Enter);
+        commands(&mut receiver);
+        app.on_matrix(update(1, 1, BigUploadState::Failed("secret reason".into())));
+        let shown = format!("{:?}", app.big_uploads);
+        assert!(
+            !shown.contains("secret") && !shown.contains("!a"),
+            "{shown}"
+        );
+        assert!(shown.contains("Failed"), "{shown}");
+    }
+}

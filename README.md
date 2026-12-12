@@ -232,8 +232,15 @@ no analytics, and nothing loaded from another origin.
   finish). Offline, the app still opens and shows stored rooms; Matrix itself needs the
   network.
 - **Files and encryption.** Attach files through the picker, paste or drag-and-drop (up to
-  64 MB a file on a phone or tablet, 100 MB on a computer); archiving a room downloads its
-  archive (up to 100 MB too). A video you send gets its size, its length and a poster frame,
+  100 MiB a file on a phone or tablet as on a computer, or less where your server takes
+  less); archiving a room downloads its archive (up to 100 MB). A file over about 50 MB is
+  never held whole in the page: it is read, encrypted and uploaded in slices on its own,
+  shown at the end of the chat as "encrypting…" and then "uploading 45%"; what you write
+  meanwhile goes out at once, and the file lands when it is done. `Del` on it (or
+  **Cancel upload** in its menu) stops it and sends nothing. It goes while the page stays
+  open: the browser asks before you leave it. One that could not be sent can be tried
+  again with the reply key (**Try sending again**) while the page is open; after a reload
+  attach the file again. A video you send gets its size, its length and a poster frame,
   read in the page within 3 seconds (one the browser cannot read goes out as before,
   without them). Room key export and
   import are not available in the browser: unlock history with your recovery key (key

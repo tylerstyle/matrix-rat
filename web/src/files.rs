@@ -1,7 +1,8 @@
 //! Pure rules for files in the browser (docs/WEB-PHASE-2.md §4): picker attributes,
-//! pre-read size checks against what the app sends (`App::send_limit`: 64 MB on a phone
-//! or tablet, 100 MB on a computer), fallback names for unnamed pasted files,
-//! drag-type detection and download defaults. Tested natively in `cargo test --workspace`.
+//! pre-read size checks against what the app sends (`App::send_limit`: 100 MiB, or the
+//! server's limit where that is smaller) and what it reads whole ([`read_whole`]),
+//! fallback names for unnamed pasted files, drag-type detection and download defaults.
+//! Tested natively in `cargo test --workspace`.
 
 use std::time::Duration;
 
@@ -60,6 +61,13 @@ pub fn check_size(size: f64, limit: u64) -> SizeDecision {
         return SizeDecision::TooLarge(reported);
     }
     SizeDecision::Read(size.trunc() as u64)
+}
+
+/// Whether a file of `size` bytes (within what the app sends) is read into memory whole:
+/// up to `BIG_FILE` (about 50 MB). A larger one is not read here at all: the page holds
+/// it (`PickedFile`), and the app reads it in slices as it sends it.
+pub fn read_whole(size: u64) -> bool {
+    size <= matrix_rat_engine::engine::BIG_FILE
 }
 
 /// Whether an actual byte count returned by `arrayBuffer()` exceeds `limit` (as for
@@ -129,7 +137,7 @@ pub fn download_mime(mime: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use matrix_rat_engine::engine::{LARGE_FILE, PHONE_SEND_LIMIT};
+    use matrix_rat_engine::engine::{BIG_FILE, BROWSER_SEND_LIMIT, LARGE_FILE};
 
     use super::*;
 
@@ -189,25 +197,29 @@ mod tests {
         assert_eq!(check(-1.0), SizeDecision::Invalid);
     }
 
-    /// A phone or tablet's limit (64 MB): a 70 MB file is not read there, as it is on a
-    /// computer.
+    /// The browser's limit (100 MiB, on a phone as on a computer): a 70 MB file is taken,
+    /// a 105 MB one is not; a server's smaller limit holds where it is the limit.
     #[test]
-    fn size_check_holds_to_a_touch_screens_limit() {
+    fn size_check_holds_to_the_browsers_limit() {
         assert_eq!(
-            check_size(PHONE_SEND_LIMIT as f64, PHONE_SEND_LIMIT),
-            SizeDecision::Read(PHONE_SEND_LIMIT)
+            check_size(BROWSER_SEND_LIMIT as f64, BROWSER_SEND_LIMIT),
+            SizeDecision::Read(BROWSER_SEND_LIMIT)
         );
         assert_eq!(
-            check_size(PHONE_SEND_LIMIT as f64 + 0.5, PHONE_SEND_LIMIT),
-            SizeDecision::TooLarge(PHONE_SEND_LIMIT + 1)
+            check_size(BROWSER_SEND_LIMIT as f64 + 0.5, BROWSER_SEND_LIMIT),
+            SizeDecision::TooLarge(BROWSER_SEND_LIMIT + 1)
         );
         assert_eq!(
-            check_size(70_000_000.0, PHONE_SEND_LIMIT),
-            SizeDecision::TooLarge(70_000_000)
-        );
-        assert_eq!(
-            check_size(70_000_000.0, LARGE_FILE),
+            check_size(70_000_000.0, BROWSER_SEND_LIMIT),
             SizeDecision::Read(70_000_000)
+        );
+        assert_eq!(
+            check_size(105_000_000.0, BROWSER_SEND_LIMIT),
+            SizeDecision::TooLarge(105_000_000)
+        );
+        assert_eq!(
+            check_size(70_000_000.0, 64_000_000),
+            SizeDecision::TooLarge(70_000_000)
         );
         assert_eq!(
             check_size(1.0, u64::MAX),
@@ -221,8 +233,19 @@ mod tests {
         assert!(!exceeds_limit(0, LARGE_FILE));
         assert!(!exceeds_limit(LARGE_FILE, LARGE_FILE));
         assert!(exceeds_limit(LARGE_FILE + 1, LARGE_FILE));
-        assert!(!exceeds_limit(PHONE_SEND_LIMIT, PHONE_SEND_LIMIT));
-        assert!(exceeds_limit(PHONE_SEND_LIMIT + 1, PHONE_SEND_LIMIT));
+        assert!(!exceeds_limit(BROWSER_SEND_LIMIT, BROWSER_SEND_LIMIT));
+        assert!(exceeds_limit(BROWSER_SEND_LIMIT + 1, BROWSER_SEND_LIMIT));
+    }
+
+    /// Up to about 50 MB a file is read whole (and goes through the send queue); a larger
+    /// one is held by the page and read in slices as it is sent.
+    #[test]
+    fn only_files_up_to_big_file_are_read_whole() {
+        assert_eq!(BIG_FILE, 50_000_000);
+        assert!(read_whole(0));
+        assert!(read_whole(BIG_FILE));
+        assert!(!read_whole(BIG_FILE + 1));
+        assert!(!read_whole(70_000_000));
     }
 
     #[test]
