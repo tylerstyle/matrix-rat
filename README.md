@@ -328,7 +328,7 @@ You need an existing Matrix account; matrix-rat does not register new ones.
 | `Ctrl-Q` | quit |
 
 What you type is sent as Markdown: `**bold**`, `*italic*`, `` `code` ``, `||spoiler||`,
-`> quote`, lists and links (the composer shows the plain text; the formatting appears in
+`> quote`, lists, tables and links (the composer shows the plain text; the formatting appears in
 the sent message). `/me`, `/spoiler`, `/plain`, `/shrug` and friends work as commands,
 `/code` sends a code block, `/poll` starts a poll and `/sticker` picks a sticker to send; `@`, `:`, `#` and `/` open
 completions (`:` offers your custom emoji too).
@@ -814,6 +814,12 @@ There is no command that lists or removes profiles; a profile is its two folders
   coloured. The colours belong to the theme: `code_text`, `code_keyword`, `code_string`,
   `code_comment`, `code_constant`, `code_type` and `code_function` in a theme's `[ui]`
   table (set them all to the same colour to have none).
+- **Tables**: Markdown and HTML tables draw as an aligned box-drawing grid (with column
+  alignment and cell wrapping) whenever the pane is wide enough; on narrower terminals and
+  phones each row falls back to `Header: value` lines. Tables are bounded to 32 columns,
+  200 rows per table (400 table rows per message), and 4096 bytes / 32 lines per cell;
+  trimmed tables end with `… (N more rows, M more columns omitted)` (or only the rows or
+  columns part when only one hit the limit).
 - **Polls**: `/poll` (with the question after it, if you like) or "Start a poll…" in the
   command palette opens the form: 2 to 20 answers, one choice or several, counts shown
   while it runs or only at the end. In the timeline, click an answer to vote, or select
