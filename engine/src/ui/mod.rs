@@ -4863,6 +4863,20 @@ mod tests {
             );
             insta::assert_snapshot!(format!("phone_settings_{width}"), v);
 
+            // Enabled Playback speed row on phone widths (when browser supports audio).
+            let mut speed_app = App::demo();
+            speed_app.set_platform(crate::platform::Platform::Browser);
+            speed_app.set_audio_formats(crate::audio::Formats::ALL);
+            let speed_menu =
+                SettingsMenu::select_on(Setting::PlaybackSpeed, false, speed_app.platform);
+            speed_app.modal = Some(Modal::Settings(speed_menu));
+            let speed_v = render(&mut speed_app, width, 24);
+            assert!(
+                speed_v.contains("Playback speed") && speed_v.contains("◂ 1× ▸"),
+                "enabled Playback speed row must render cleanly at {width} cols:\n{speed_v}"
+            );
+            insta::assert_snapshot!(format!("phone_settings_speed_{width}"), speed_v);
+
             // Top view: Theme and Notifications wrap cleanly and keep interactive hit targets.
             let top_menu = SettingsMenu::select_on(Setting::Notifications, false, app.platform);
             app.modal = Some(Modal::Settings(top_menu));

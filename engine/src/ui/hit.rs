@@ -233,6 +233,8 @@ pub enum HitId {
     StatusMentions,
     /// Active audio/voice playback indicator on the browser bottom bar.
     StatusPlayback,
+    /// Clickable playback speed pill (`1×` / `1.25×` / `1.5×` / `2×`) on the audio bar.
+    AudioSpeed,
     /// Active voice recording indicator on the browser bottom bar.
     StatusRecording,
     /// Active file/media upload progress indicator on the browser bottom bar.

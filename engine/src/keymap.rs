@@ -236,6 +236,7 @@ action_table! {
     Action::PauseAudio => ("pause_audio", Context::Timeline, "Pause or resume audio (mpv)"),
     Action::SeekAudio(Dir::Left) => ("audio_back", Context::Timeline, "Audio back 5 s (mpv)"),
     Action::SeekAudio(Dir::Right) => ("audio_forward", Context::Timeline, "Audio forward 5 s (mpv)"),
+    Action::PlaybackSpeed => ("audio_speed", Context::Timeline, "Audio playback speed"),
     Action::Transcribe => ("transcribe", Context::Timeline, "Transcribe voice or audio"),
     Action::TranscribeAgain => ("transcribe_again", Context::Timeline, "Transcribe again"),
     Action::TranslateAgain => ("translate_again", Context::Timeline, "Translate again"),
@@ -816,6 +817,14 @@ pub const DEFAULT: &[Binding] = &[
         Action::SeekAudio(Dir::Right),
         "→",
         "Audio forward 5 s (mpv)",
+    ),
+    bind(
+        Timeline,
+        Char('X'),
+        NONE,
+        Action::PlaybackSpeed,
+        "X",
+        "Audio playback speed",
     ),
     bind(
         Timeline,

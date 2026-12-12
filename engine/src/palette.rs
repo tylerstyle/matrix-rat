@@ -171,7 +171,7 @@ pub struct MessageCaps {
     pub undecryptable: bool,
 }
 
-/// What `x` and `Space` would do: voice and audio played in the app.
+/// What `x`, `Space` and `X` would do: voice and audio played in the app.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AudioCaps {
     /// Something plays (or loads): `x` stops it, unless another such message is selected.
@@ -183,6 +183,11 @@ pub struct AudioCaps {
     /// What plays can be paused (mpv), and whether it is.
     pub can_pause: bool,
     pub paused: bool,
+    /// Current playback speed setting (`1×`, `1.25×`, `1.5×`, `2×`).
+    pub speed: crate::audio::PlaybackSpeed,
+    /// Why playback speed cannot be changed here (e.g. `paplay`, SSH, no player); `None`
+    /// when supported (`mpv`, `ffplay`, or browser).
+    pub speed_refused: Option<&'static str>,
 }
 
 impl AudioCaps {
@@ -194,6 +199,8 @@ impl AudioCaps {
         selected: false,
         can_pause: false,
         paused: false,
+        speed: crate::audio::PlaybackSpeed::X1,
+        speed_refused: None,
     };
 }
 
@@ -1571,6 +1578,7 @@ fn include_keymap_action(action: Action) -> ActionInclusion {
         | Action::PlayAudio
         | Action::PlayVoiceNote
         | Action::PauseAudio
+        | Action::PlaybackSpeed
         | Action::Transcribe
         | Action::Translate
         | Action::TranscribeAgain
@@ -1636,6 +1644,7 @@ fn action_enabled(action: Action, ctx: &PaletteContext) -> bool {
         Action::Save | Action::OpenExternal => sel.can_save || ctx.viewer_saves,
         Action::PlayAudio => ctx.audio.can_play || ctx.audio.active,
         Action::PauseAudio => ctx.audio.can_pause,
+        Action::PlaybackSpeed => ctx.audio.speed_refused.is_none(),
         Action::Transcribe => ctx.notes.transcribe.possible(),
         Action::TranscribeAgain => ctx.notes.transcribe_again,
         Action::TranslateAgain => ctx.notes.translate_again,
@@ -1814,6 +1823,22 @@ fn action_meta<'a>(
                 "Pause audio"
             }),
             &["sound", "voice message"],
+        ),
+        Action::PlaybackSpeed => (
+            match ctx.audio.speed_refused {
+                Some(why) => Cow::Owned(format!("{description} ({why})")),
+                None => Cow::Owned(format!("{description} ({})", ctx.audio.speed.label())),
+            },
+            &[
+                "playback speed",
+                "speed",
+                "faster",
+                "slower",
+                "voice message",
+                "1.25x",
+                "1.5x",
+                "2x",
+            ],
         ),
         // Greyed with the reason where it is not set up.
         Action::Transcribe => (
@@ -2153,6 +2178,7 @@ fn action_contextual(action: Action, ctx: &PaletteContext) -> bool {
                 | Action::OpenExternal
                 | Action::PlayAudio
                 | Action::PauseAudio
+                | Action::PlaybackSpeed
                 | Action::Transcribe
                 | Action::Translate
                 | Action::TranscribeAgain
@@ -2594,6 +2620,25 @@ fn collect_settings(ctx: &PaletteContext, out: &mut Vec<Entry>) {
             hint: Some(ctx.audio_player.clone()),
             aliases: &["voice messages", "sound", "mpv", "setting"],
             enabled: true,
+        },
+        SettingItem {
+            target: Target::Action(Action::Setting(Setting::PlaybackSpeed)),
+            title: Setting::PlaybackSpeed.label(),
+            hint: Some(match ctx.audio.speed_refused {
+                Some(why) => format!("{} ({why})", ctx.audio.speed.label()),
+                None => ctx.audio.speed.label().to_owned(),
+            }),
+            aliases: &[
+                "audio speed",
+                "speed",
+                "voice messages",
+                "faster",
+                "1.25x",
+                "1.5x",
+                "2x",
+                "setting",
+            ],
+            enabled: ctx.audio.speed_refused.is_none(),
         },
         SettingItem {
             target: Target::Action(Action::Setting(Setting::AudioRecorder)),

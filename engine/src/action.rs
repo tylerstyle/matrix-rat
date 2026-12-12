@@ -190,6 +190,8 @@ pub enum Action {
     PauseAudio,
     /// Jump back (`Left`) or forward (`Right`) in what plays (mpv only).
     SeekAudio(Dir),
+    /// Cycle voice and audio playback speed (`1× → 1.25× → 1.5× → 2×`).
+    PlaybackSpeed,
     /// Transcribe the selected voice or audio message with a local program: the text
     /// goes under it, for the user only. Again: stop it, hide the text, show it.
     Transcribe,
@@ -380,7 +382,8 @@ impl Action {
             // Calls can ring session-wide (even across rooms or when chat is closed).
             | Action::OpenCall
             | Action::DeclineCall
-            | Action::LastRoom => false,
+            | Action::LastRoom
+            | Action::PlaybackSpeed => false,
         }
     }
 }

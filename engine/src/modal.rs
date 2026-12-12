@@ -881,6 +881,8 @@ pub enum Setting {
     DownloadDir,
     /// What plays voice and audio messages (text, like the download folder).
     AudioPlayer,
+    /// Voice and audio playback speed (`1×`, `1.25×`, `1.5×`, `2×`).
+    PlaybackSpeed,
     /// What records voice messages (text, like the audio player).
     AudioRecorder,
     /// What transcribes voice and audio messages (text): `auto`, or a command.
@@ -927,7 +929,7 @@ pub enum Setting {
 }
 
 impl Setting {
-    pub const ALL: [Setting; 39] = [
+    pub const ALL: [Setting; 40] = [
         Setting::Theme,
         Setting::ThemePairing,
         Setting::ThemeDark,
@@ -950,6 +952,7 @@ impl Setting {
         Setting::Keywords,
         Setting::DownloadDir,
         Setting::AudioPlayer,
+        Setting::PlaybackSpeed,
         Setting::AudioRecorder,
         Setting::RecordVoice,
         Setting::TranscribeCommand,
@@ -994,6 +997,7 @@ impl Setting {
             | Setting::Keywords
             | Setting::DownloadDir
             | Setting::AudioPlayer
+            | Setting::PlaybackSpeed
             | Setting::AudioRecorder
             | Setting::RecordVoice
             | Setting::TranscribeCommand
@@ -1036,6 +1040,7 @@ impl Setting {
             Setting::Keywords => "Notification keywords",
             Setting::DownloadDir => "Download folder",
             Setting::AudioPlayer => "Audio player",
+            Setting::PlaybackSpeed => "Playback speed",
             Setting::AudioRecorder => "Voice recorder",
             Setting::RecordVoice => "Record voice messages",
             Setting::TranscribeCommand => "Transcribe with",
@@ -1079,6 +1084,9 @@ impl Setting {
                 }
                 Setting::Connection => {
                     return "Sync state with your homeserver. Offline or errors also show at the bottom.";
+                }
+                Setting::PlaybackSpeed => {
+                    return "1×, 1.25×, 1.5× or 2× for voice and audio messages (pitch kept).";
                 }
                 Setting::Theme
                 | Setting::ThemePairing
@@ -1164,6 +1172,9 @@ impl Setting {
             }
             Setting::AudioPlayer => {
                 "What x plays voice and audio with: auto, or a command (the file is added). Enter to change."
+            }
+            Setting::PlaybackSpeed => {
+                "1×, 1.25×, 1.5× or 2× for voice and audio. mpv changes it while playing; ffplay from the next play."
             }
             Setting::AudioRecorder => {
                 "What records voice messages: auto, or a command that writes raw sound (16-bit, mono, 48 kHz) to its output."

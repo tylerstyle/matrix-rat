@@ -485,6 +485,7 @@ fn setting_status_text_role(
         | Setting::Doctor
         | Setting::DownloadDir
         | Setting::AudioPlayer
+        | Setting::PlaybackSpeed
         | Setting::AudioRecorder
         | Setting::RecordVoice
         | Setting::TranscribeCommand
@@ -514,6 +515,30 @@ fn push_setting_visuals(
         | Setting::LinkPreviews
         | Setting::PhoneEnter => {
             if 4 + width(&value) <= widths.inline_room {
+                out.push(SettingVisual::Inline { index, setting });
+            } else {
+                out.push(SettingVisual::WrappedLabel { index, setting });
+                out.push(SettingVisual::WrappedCycle { index, value });
+            }
+        }
+        Setting::PlaybackSpeed => {
+            let refused = app.audio_speed_refused().is_some();
+            if refused {
+                if width(&value) < widths.inline_room {
+                    out.push(SettingVisual::Inline { index, setting });
+                } else {
+                    out.push(SettingVisual::WrappedLabel { index, setting });
+                    for part in crate::text::wrap_at_spaces(&value, widths.wrap_w) {
+                        out.push(SettingVisual::WrappedText {
+                            index,
+                            text: part,
+                            role: Role::Muted,
+                        });
+                    }
+                }
+            } else if 4 + width(crate::audio::PlaybackSpeed::X1_25.label()) < widths.inline_room {
+                // Leave 1 column for ▲/▼ scroll markers and size for the widest speed
+                // ("1.25×") so stepping speeds never bounces between 1-line and 2-line rows.
                 out.push(SettingVisual::Inline { index, setting });
             } else {
                 out.push(SettingVisual::WrappedLabel { index, setting });
@@ -975,6 +1000,23 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
                             &value,
                             room,
                         ));
+                    }
+                    Setting::PlaybackSpeed => {
+                        if app.audio_speed_refused().is_none() {
+                            spans.extend(cycle_spans(
+                                app,
+                                &theme,
+                                index,
+                                Position::new(value_x, rect.y),
+                                &value,
+                                room,
+                            ));
+                        } else {
+                            spans.push(Span::styled(
+                                truncate(&value, room),
+                                theme.style(Role::Muted),
+                            ));
+                        }
                     }
                     Setting::ThemePairing
                     | Setting::Mouse

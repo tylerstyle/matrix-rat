@@ -9,7 +9,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use crate::app::AudioView;
-use crate::audio::{self, WAVE_BARS};
+use crate::audio::{self, PlaybackSpeed, WAVE_BARS};
 use crate::model::{Attachment, MediaKind};
 use crate::text::{split_at_width, truncate, width};
 use crate::theme::{Role, Theme};
@@ -43,7 +43,14 @@ pub fn head(
         of: 1,
         full: max_width,
     };
-    head_row(view, file, indent, max_width, spinner, theme, at)
+    head_row(view, file, indent, max_width, spinner, None, theme, at).line
+}
+
+/// What [`head_row`] draws and, on row 0 when playback speed fits, the column range
+/// (`[start, end)`) of the clickable speed pill (`1×`, `1.25×`, `1.5×`, `2×`).
+pub struct HeadLine {
+    pub line: Line<'static>,
+    pub speed_cols: Option<(u16, u16)>,
 }
 
 /// Which of the rows that the message's first line took, and how wide those before it
@@ -57,21 +64,25 @@ pub struct HeadRow {
 }
 
 /// Row `at.nth` of the first line, `max_width` columns wide, starting with `indent`.
-/// `spinner`: the loading indicator's current frame.
+/// `spinner`: the loading indicator's current frame. `speed`: shown as a clickable pill
+/// when supported by the active player (`None` when unsupported, e.g. `paplay`).
+#[expect(clippy::too_many_arguments)]
 pub fn head_row(
     view: AudioView,
     file: &Attachment,
     indent: &str,
     max_width: usize,
     spinner: &str,
+    speed: Option<PlaybackSpeed>,
     theme: &Theme,
     at: HeadRow,
-) -> Line<'static> {
+) -> HeadLine {
     let muted = fg(theme, Role::Muted);
     let last = at.nth + 1 >= at.of;
     // The first row decides where the name starts, whichever row is asked for.
     let first_width = if at.nth == 0 { max_width } else { at.full };
-    let (mut spans, used) = status(view, file, indent, first_width, spinner, theme);
+    let (mut spans, used, speed_cols) =
+        status(view, file, indent, first_width, spinner, speed, theme);
     let icon = match file.kind {
         MediaKind::Voice => "🎤",
         MediaKind::File | MediaKind::Audio | MediaKind::Video | MediaKind::Picture => "🔊",
@@ -93,11 +104,17 @@ pub fn head_row(
                 split_at_width(rest, room).0.to_owned()
             };
             spans.push(Span::styled(shown, muted));
-            return Line::from(spans);
+            return HeadLine {
+                line: Line::from(spans),
+                speed_cols,
+            };
         }
         rest = split_at_width(rest, room).1;
     } else if at.nth == 0 {
-        return Line::from(spans);
+        return HeadLine {
+            line: Line::from(spans),
+            speed_cols,
+        };
     }
     // The rows between the first and this one, each as wide as a row is.
     let between = at.full.saturating_sub(width(indent));
@@ -110,21 +127,26 @@ pub fn head_row(
     } else {
         split_at_width(rest, here).0.to_owned()
     };
-    Line::from(vec![
-        Span::raw(indent.to_owned()),
-        Span::styled(shown, muted),
-    ])
+    HeadLine {
+        line: Line::from(vec![
+            Span::raw(indent.to_owned()),
+            Span::styled(shown, muted),
+        ]),
+        speed_cols: None,
+    }
 }
 
-/// What the first row says before the name, and the columns it takes.
+/// What the first row says before the name, the columns it takes, and the optional
+/// `[start, end)` column range of the clickable speed pill.
 fn status(
     view: AudioView,
     file: &Attachment,
     indent: &str,
     max_width: usize,
     spinner: &str,
+    speed: Option<PlaybackSpeed>,
     theme: &Theme,
-) -> (Vec<Span<'static>>, usize) {
+) -> (Vec<Span<'static>>, usize, Option<(u16, u16)>) {
     let muted = fg(theme, Role::Muted);
     let mark = fg(theme, Role::Link).add_modifier(Modifier::BOLD);
     let mut spans = vec![Span::raw(indent.to_owned())];
@@ -132,7 +154,7 @@ fn status(
     let room = |used: usize| max_width.saturating_sub(used);
     if room(used) < 2 {
         // Nothing fits, a name neither.
-        return (spans, max_width);
+        return (spans, max_width, None);
     }
     spans.push(Span::styled("■ ", mark));
     used += 2;
@@ -148,6 +170,19 @@ fn status(
     let status = truncate(&status, room(used));
     used += width(&status);
     spans.push(Span::styled(status, fg(theme, Role::Text)));
+    let mut speed_cols = None;
+    if let Some(speed) = speed {
+        let label = speed.label();
+        let label_w = width(label);
+        if room(used) > label_w {
+            spans.push(Span::raw(" "));
+            used += 1;
+            let start = used as u16;
+            spans.push(Span::styled(label, fg(theme, Role::Link)));
+            used += label_w;
+            speed_cols = Some((start, used as u16));
+        }
+    }
     if let AudioView::Playing { paused: true, .. } = view
         && room(used) >= " paused".len()
     {
@@ -174,7 +209,7 @@ fn status(
         spans.push(Span::styled("─".repeat(cells - done), muted));
         used += 1 + cells;
     }
-    (spans, used)
+    (spans, used, speed_cols)
 }
 
 /// The waveform's row: the bars it has at rest, those played in the primary colour.
@@ -297,7 +332,18 @@ mod tests {
         long.name = "a_recording_with_quite_a_long_name.ogg".into();
         let row = |nth, of, width| {
             let at = HeadRow { nth, of, full: 30 };
-            head_row(playing(5, Some(12)), &long, "  ", width, "", &theme, at).to_string()
+            head_row(
+                playing(5, Some(12)),
+                &long,
+                "  ",
+                width,
+                "",
+                None,
+                &theme,
+                at,
+            )
+            .line
+            .to_string()
         };
         // Three rows of 30 columns: nothing is cut, nothing said twice.
         assert_eq!(row(0, 3, 30), "  ■ 0:05 / 0:12 · 🎤 a_recordi");
@@ -314,7 +360,19 @@ mod tests {
             of: 3,
             full: 22,
         };
-        let narrow = |nth| head_row(playing(5, Some(12)), &long, "  ", 22, "", &theme, at(nth));
+        let narrow = |nth| {
+            head_row(
+                playing(5, Some(12)),
+                &long,
+                "  ",
+                22,
+                "",
+                None,
+                &theme,
+                at(nth),
+            )
+            .line
+        };
         assert_eq!(narrow(0).to_string(), "  ■ 0:05 / 0:12");
         assert_eq!(narrow(1).to_string(), "  🎤 a_recording_with_");
         assert_eq!(narrow(2).to_string(), "  quite_a_long_name.o…");
@@ -325,7 +383,17 @@ mod tests {
                     of: 4,
                     full: width,
                 };
-                let shown = head_row(playing(5, Some(12)), &long, "  ", width, "", &theme, at);
+                let shown = head_row(
+                    playing(5, Some(12)),
+                    &long,
+                    "  ",
+                    width,
+                    "",
+                    None,
+                    &theme,
+                    at,
+                )
+                .line;
                 assert!(shown.width() <= width.max(2), "{width}/{nth}: {shown}");
             }
         }
@@ -404,5 +472,47 @@ mod tests {
         let line = at(6, 80);
         assert_eq!(line.spans[2].style.fg, theme.style(Role::Muted).fg);
         assert_eq!(line.spans[1].style.fg, theme.style(Role::BorderFocused).fg);
+    }
+
+    #[test]
+    fn speed_pill_shows_with_exact_hit_columns_when_it_fits() {
+        let theme = theme();
+        let wave = file(vec![100, 900]);
+        let at = HeadRow {
+            nth: 0,
+            of: 1,
+            full: 60,
+        };
+        let shown = head_row(
+            playing(5, Some(12)),
+            &wave,
+            "  ",
+            60,
+            "",
+            Some(PlaybackSpeed::X1_25),
+            &theme,
+            at,
+        );
+        let text = shown.line.to_string();
+        assert_eq!(text, "  ■ 0:05 / 0:12 1.25× · 🎤 note.ogg");
+        // "  ■ 0:05 / 0:12 " is 16 columns; "1.25×" is 5 columns (cols 16..21).
+        assert_eq!(shown.speed_cols, Some((16, 21)));
+        // Too narrow for the pill: omitted cleanly with no hit columns.
+        let tight = head_row(
+            playing(5, Some(12)),
+            &wave,
+            "  ",
+            17,
+            "",
+            Some(PlaybackSpeed::X1_25),
+            &theme,
+            HeadRow {
+                nth: 0,
+                of: 1,
+                full: 17,
+            },
+        );
+        assert_eq!(tight.speed_cols, None);
+        assert!(tight.line.width() <= 17);
     }
 }
