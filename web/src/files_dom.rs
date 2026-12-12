@@ -11,7 +11,7 @@ use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 use js_sys::Uint8Array;
-use matrix_rat_engine::engine::{Instant, Picked, Source, sleep_until};
+use matrix_rat_engine::engine::{Instant, Picked, PickedFile, Source, sleep_until};
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
@@ -125,9 +125,10 @@ async fn drain_batches(weak: &Weak<Shell>) {
 }
 
 /// Reads one batch of `File` handles sequentially, checking size against what the app
-/// sends of one file (`App::send_limit`: 64 MB on a phone or tablet, 100 MB on a
-/// computer) BEFORE calling `arrayBuffer()` and re-checking the returned buffer length
-/// before copying into WASM memory.
+/// sends of one file (`App::send_limit`: 100 MiB, or the server's limit where that is
+/// smaller) BEFORE calling `arrayBuffer()` and re-checking the returned buffer length
+/// before copying into WASM memory. A file larger than `BIG_FILE` (about 50 MB) is not
+/// read at all: the page holds it, and the app reads it in slices as it sends it.
 async fn read_batch(weak: &Weak<Shell>, batch: Vec<File>) -> Vec<Picked> {
     let mut picked = Vec::with_capacity(batch.len());
     for file in batch {
@@ -150,6 +151,18 @@ async fn read_batch(weak: &Weak<Shell>, batch: Vec<File>) -> Vec<Picked> {
                 // `size: 0` tells `App::on_files` the file could not be read without
                 // calling `arrayBuffer()`.
                 picked.push(Picked::TooLarge { name, size: 0 });
+            }
+            SizeDecision::Read(size) if !files::read_whole(size) => {
+                let video = if video_poster::is_video_candidate(&mime, &name) {
+                    video_poster_dom::extract(&file).await
+                } else {
+                    None
+                };
+                if weak.upgrade().is_none_or(|shell| shell.stopped()) {
+                    return Vec::new();
+                }
+                let held = PickedFile::new(file, name, mime, size, video);
+                picked.push(Picked::Read(Source::Picked(held)));
             }
             SizeDecision::Read(_) => match JsFuture::from(file.array_buffer()).await {
                 Ok(buffer) => {

@@ -1,0 +1,1885 @@
+//! Big files in the browser (PLAN §6.1 item 10). A file larger than
+//! [`crate::files::BIG_FILE`] is never read whole: the SDK's send queue would hold it
+//! several times over at once, more than a phone's tab survives. Its slices are read one
+//! after another from the browser's file instead, encrypted as they come in an encrypted
+//! room (AES-CTR with the SHA-256 of what goes out kept as it goes: the SDK's own
+//! `AttachmentEncryptor`), and gathered outside the app's memory, in a `Blob` the browser
+//! keeps. That is uploaded on its own, around the send queue; the message about it then
+//! goes through the send queue as any other. Text written meanwhile goes out at once,
+//! and the file lands when it is done.
+//!
+//! An upload lives while the page does: the file is the page's, and a reload loses it.
+//! Trying again reuses it while the page lives (the app sends [`BigUploadCmd::Start`]
+//! again). Cancelled before its message is in the send queue, nothing is sent; once it
+//! is there it goes, and the answer to the cancel says so ([`BigUploadState::Cancelled`]).
+//!
+//! The slices, the encryption, the upload's answer and the message are here, on both
+//! targets (natively only tests make a big file, [`MemoryIo`]); reading the browser's
+//! file, the `Blob` and the upload with XMLHttpRequest are in `browser`.
+
+#[cfg(target_family = "wasm")]
+mod browser;
+
+use std::collections::HashMap;
+use std::io::Read;
+use std::sync::Arc;
+
+use matrix_sdk::Client;
+use matrix_sdk::encryption::MediaEncryptionInfo;
+use matrix_sdk::ruma::events::room::message::{
+    AudioInfo, AudioMessageEventContent, FileInfo, FileMessageEventContent, MessageType,
+    RoomMessageEventContent, TextMessageEventContent, VideoInfo, VideoMessageEventContent,
+};
+use matrix_sdk::ruma::events::room::{EncryptedFile, MediaSource, ThumbnailInfo};
+use matrix_sdk::ruma::{EventId, OwnedMxcUri, UInt};
+use matrix_sdk_base::crypto::AttachmentEncryptor;
+use matrix_sdk_ui::timeline::Timeline;
+use tokio::sync::mpsc::UnboundedSender;
+
+use super::MatrixEvent;
+use crate::files::PickedFile;
+use crate::format::Outgoing;
+use crate::logsafe;
+use crate::movie::{self, Movie};
+use crate::rt::{self, JoinSet};
+#[cfg(any(target_family = "wasm", test))]
+use crate::text::{sanitize_line, truncate};
+use crate::upload::{self, BigFile, Thumbnail};
+
+/// How much of a file is read, encrypted and gathered at a time: a few megabytes. AES
+/// runs at some tens of megabytes a second in the browser (no help from the processor
+/// there), so a slice holds the page's thread for tens of milliseconds at most.
+const SLICE: usize = 2 * 1024 * 1024;
+/// The most of a video's `moov` box that is read to learn its size and length: a
+/// phone's is well under a megabyte for an hour of video.
+const MAX_MOOV: u64 = 8 << 20;
+/// Content type of what goes out of an encrypted room: no one but its members can tell.
+const ENCRYPTED_TYPE: &str = "application/octet-stream";
+/// Why an upload failed when the server refused the session, even after it was renewed.
+const SESSION_REFUSED: &str = "the server did not accept this session";
+/// The most of the server's answer to an upload that is read.
+#[cfg(any(target_family = "wasm", test))]
+const MAX_ANSWER: usize = 64 * 1024;
+
+/// What the app asks of a big upload.
+pub enum BigUploadCmd {
+    /// Sends `file` to `room_id` (to a thread in it when the command comes in a
+    /// `MatrixCmd::InThread`), with the caption and the reply. Answered with
+    /// [`BigUploadUpdate`]s, the last of them [`BigUploadState::Sent`] or
+    /// [`BigUploadState::Failed`]. Sent again with the next `attempt` to try again.
+    Start {
+        /// The app's number for this upload.
+        upload: u64,
+        attempt: u32,
+        room_id: String,
+        file: PickedFile,
+        /// Text that goes with the file.
+        caption: Option<Outgoing>,
+        /// Event id of the message it answers.
+        reply_to: Option<String>,
+    },
+    /// Stops the upload, if its message is not in the send queue yet: then nothing is
+    /// sent. Answered with [`BigUploadState::Cancelled`], the last word on it, which
+    /// says whether the message had gone to the queue already.
+    Cancel { upload: u64 },
+}
+
+/// Hand-written: the room, the file's name, the caption and the message replied to are
+/// the user's; the numbers and the size say enough.
+impl std::fmt::Debug for BigUploadCmd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Start {
+                upload,
+                attempt,
+                file,
+                caption,
+                reply_to,
+                ..
+            } => write!(
+                f,
+                "Start(upload {upload}, attempt {attempt}, {} bytes, caption: {}, reply: {})",
+                file.size(),
+                caption.is_some(),
+                reply_to.is_some()
+            ),
+            Self::Cancel { upload } => write!(f, "Cancel(upload {upload})"),
+        }
+    }
+}
+
+/// How a big upload goes, as the worker tells the app.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BigUploadUpdate {
+    pub upload: u64,
+    /// The attempt this is about: what an earlier one says is out of date.
+    pub attempt: u32,
+    pub state: BigUploadState,
+}
+
+/// Where a big upload is.
+#[derive(Clone, PartialEq, Eq)]
+pub enum BigUploadState {
+    /// Its slices are being read and encrypted (an encrypted room).
+    Encrypting,
+    /// `sent` bytes of `total` are with the server.
+    Uploading { sent: u64, total: u64 },
+    /// Uploaded, and the message about it handed to the send queue: it shows in the
+    /// timeline as any message of ours on its way.
+    Sent,
+    /// It could not be sent: why, in a few words for the user (they may come from the
+    /// server: never logged).
+    Failed(String),
+    /// The answer to a [`BigUploadCmd::Cancel`]: `sent` when the message had been
+    /// handed to the send queue already, and goes out; else nothing was sent. A queued
+    /// message is not taken back: the send queue's `abort` (matrix-sdk 0.20) answers
+    /// the same whether it was still waiting or already on its way, and one on its way
+    /// is sent and then deleted, which the room sees.
+    Cancelled { sent: bool },
+}
+
+/// Hand-written: a reason may be the server's words.
+impl std::fmt::Debug for BigUploadState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Encrypting => f.write_str("Encrypting"),
+            Self::Uploading { sent, total } => write!(f, "Uploading({sent}/{total})"),
+            Self::Sent => f.write_str("Sent"),
+            Self::Failed(_) => f.write_str("Failed"),
+            Self::Cancelled { sent } => write!(f, "Cancelled(sent: {sent})"),
+        }
+    }
+}
+
+/// The big uploads of the session.
+pub struct BigUploads {
+    client: Client,
+    events: UnboundedSender<MatrixEvent>,
+    tasks: JoinSet<()>,
+    /// The uploads by their numbers: what stops each, and where it is. One whose message
+    /// is in the send queue is kept after its task ended, for a cancel that crossed the
+    /// news of it on its way to the app.
+    running: HashMap<u64, Running>,
+}
+
+/// An upload of the session.
+struct Running {
+    attempt: u32,
+    task: rt::AbortHandle,
+    control: Arc<Control>,
+}
+
+impl BigUploads {
+    pub fn new(client: Client, events: UnboundedSender<MatrixEvent>) -> Self {
+        Self {
+            client,
+            events,
+            tasks: JoinSet::new(),
+            running: HashMap::new(),
+        }
+    }
+
+    /// Starts an upload into `timeline` (the room's, or the thread's the command was
+    /// for). Another attempt at the same one stops what may be left of the last.
+    pub fn start(&mut self, command: Started, timeline: Arc<Timeline>) {
+        while self.tasks.try_join_next().is_some() {}
+        self.running.retain(|_, running| {
+            !running.task.is_finished() || running.control.step() == Step::Queued
+        });
+        if let Some(earlier) = self.running.remove(&command.upload) {
+            earlier.task.abort();
+        }
+        let client = self.client.clone();
+        let events = self.events.clone();
+        let (upload, attempt) = (command.upload, command.attempt);
+        let control = Arc::new(Control::default());
+        let task = self.tasks.spawn({
+            let control = Arc::clone(&control);
+            async move {
+                let tell = |state| {
+                    let _ = events.send(MatrixEvent::BigUpload(BigUploadUpdate {
+                        upload,
+                        attempt,
+                        state,
+                    }));
+                };
+                let outcome = send(&client, &timeline, command, &tell, &control).await;
+                if let Some(state) = control.end(outcome) {
+                    tell(state);
+                }
+            }
+        });
+        self.running.insert(
+            upload,
+            Running {
+                attempt,
+                task,
+                control,
+            },
+        );
+    }
+
+    /// Answers a start that could not even begin.
+    pub fn refuse(&self, upload: u64, attempt: u32, reason: &str) {
+        tracing::warn!("a big upload could not start");
+        let _ = self.events.send(MatrixEvent::BigUpload(BigUploadUpdate {
+            upload,
+            attempt,
+            state: BigUploadState::Failed(reason.to_owned()),
+        }));
+    }
+
+    /// Stops the upload numbered `upload` if its message is not in the send queue yet:
+    /// what was gathered is dropped (the browser's upload with it), and nothing is
+    /// sent. Answers whether its message went to the queue; for one whose message is
+    /// being handed to it right now, its task answers once that is done.
+    pub fn cancel(&mut self, upload: u64) {
+        let Some(running) = self.running.get(&upload) else {
+            // Never started, or ended without a message and forgotten.
+            self.cancelled(upload, 0, false);
+            return;
+        };
+        let Some(sent) = running.control.cancel() else {
+            return;
+        };
+        if !sent {
+            running.task.abort();
+        }
+        let attempt = running.attempt;
+        self.running.remove(&upload);
+        self.cancelled(upload, attempt, sent);
+    }
+
+    fn cancelled(&self, upload: u64, attempt: u32, sent: bool) {
+        let _ = self.events.send(MatrixEvent::BigUpload(BigUploadUpdate {
+            upload,
+            attempt,
+            state: BigUploadState::Cancelled { sent },
+        }));
+    }
+
+    /// At the end of the session: every upload stops, nothing more is sent.
+    pub fn stop(&mut self) {
+        self.running.clear();
+        self.tasks.abort_all();
+    }
+}
+
+/// Where an upload is, for a cancel: until its message is handed to the send queue it
+/// can be stopped, and nothing is sent; from then on it goes. The task and a cancel each
+/// take the step under the lock, so that one of them is first: never held across a wait.
+#[derive(Default)]
+struct Control(std::sync::Mutex<Step>);
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// Reading, encrypting, uploading: a cancel stops it, and nothing is sent.
+    #[default]
+    Uploading,
+    /// Its message is being handed to the send queue: it is not stopped there (it may
+    /// be in the queue already), and `cancel` says a cancel came meanwhile.
+    Queueing { cancel: bool },
+    /// Its message is in the send queue: it goes out.
+    Queued,
+    /// Nothing more is to be said of it: it failed, was cancelled, or a cancel was
+    /// answered.
+    Ended,
+}
+
+impl Control {
+    fn step(&self) -> Step {
+        self.0.lock().map_or(Step::Ended, |step| *step)
+    }
+
+    /// The task is about to hand the message to the send queue: whether it may (no
+    /// cancel came first).
+    fn begin_queueing(&self) -> bool {
+        let Ok(mut step) = self.0.lock() else {
+            return false;
+        };
+        if *step != Step::Uploading {
+            return false;
+        }
+        *step = Step::Queueing { cancel: false };
+        true
+    }
+
+    /// A cancel came: whether the message went to the queue, if that is known now (the
+    /// task is to be stopped when it did not); `None` while it is being handed over,
+    /// when the task answers once that is done.
+    fn cancel(&self) -> Option<bool> {
+        let Ok(mut step) = self.0.lock() else {
+            return Some(false);
+        };
+        match *step {
+            Step::Uploading | Step::Ended => {
+                *step = Step::Ended;
+                Some(false)
+            }
+            Step::Queueing { .. } => {
+                *step = Step::Queueing { cancel: true };
+                None
+            }
+            Step::Queued => {
+                *step = Step::Ended;
+                Some(true)
+            }
+        }
+    }
+
+    /// The task's end, `outcome` as `send` had it: what to tell the app, if anything is
+    /// left to tell (nothing after a cancel that stopped it).
+    fn end(&self, outcome: Result<(), String>) -> Option<BigUploadState> {
+        let Ok(mut step) = self.0.lock() else {
+            return None;
+        };
+        let state = match (*step, outcome) {
+            (Step::Ended | Step::Queued, _) => return None,
+            (Step::Queueing { cancel: true }, outcome) => BigUploadState::Cancelled {
+                sent: outcome.is_ok(),
+            },
+            (Step::Uploading | Step::Queueing { cancel: false }, Ok(())) => {
+                *step = Step::Queued;
+                return Some(BigUploadState::Sent);
+            }
+            (Step::Uploading | Step::Queueing { cancel: false }, Err(reason)) => {
+                BigUploadState::Failed(reason)
+            }
+        };
+        *step = Step::Ended;
+        Some(state)
+    }
+}
+
+/// A [`BigUploadCmd::Start`], taken apart.
+pub struct Started {
+    pub upload: u64,
+    pub attempt: u32,
+    pub file: PickedFile,
+    pub caption: Option<Outgoing>,
+    pub reply_to: Option<String>,
+}
+
+/// Uploads the file and hands the message about it to the send queue; or why not.
+async fn send(
+    client: &Client,
+    timeline: &Timeline,
+    command: Started,
+    tell: &impl Fn(BigUploadState),
+    control: &Control,
+) -> Result<(), String> {
+    let room = timeline.room();
+    if room.state() != matrix_sdk::RoomState::Joined {
+        return Err("you are not in this room".to_owned());
+    }
+    let reply_to = command
+        .reply_to
+        .as_deref()
+        .map(EventId::parse)
+        .transpose()
+        .map_err(|_| "the message it answers is not known".to_owned())?;
+    let encrypted = room
+        .latest_encryption_state()
+        .await
+        .map_err(|err| {
+            tracing::warn!(why = %logsafe::kind(&err), "could not tell whether a room is encrypted");
+            "the room could not be asked whether it is encrypted".to_owned()
+        })?
+        .is_encrypted();
+    if encrypted {
+        tell(BigUploadState::Encrypting);
+    }
+    let mut io = PlatformIo::new(&command.file)?;
+    let gathered = gather(&mut io, &command.file, encrypted).await?;
+    let content_type = match gathered.keys {
+        Some(_) => ENCRYPTED_TYPE,
+        None => gathered.big.mime.as_str(),
+    };
+    let mut shown = None;
+    let progress = |sent: u64, total: u64| {
+        // A whole percent at a time: the app redraws for each.
+        let percent = sent.min(total).saturating_mul(100).checked_div(total);
+        if shown != Some(percent) {
+            shown = Some(percent);
+            tell(BigUploadState::Uploading { sent, total });
+        }
+    };
+    let uri = upload_renewing(&mut io, client, content_type, progress).await?;
+    drop(io);
+    let source = match gathered.keys {
+        Some(keys) => MediaSource::Encrypted(Box::new(EncryptedFile::new(
+            uri,
+            keys.encryption_info,
+            keys.hashes,
+        ))),
+        None => MediaSource::Plain(uri),
+    };
+    let poster = match gathered
+        .big
+        .video
+        .as_ref()
+        .and_then(|v| v.thumbnail.as_ref())
+    {
+        Some(small) => poster(client, encrypted, small).await,
+        None => None,
+    };
+    let (caption, mentions) = command
+        .caption
+        .map(super::upload::caption_content)
+        .unwrap_or((None, None));
+    let mut content = RoomMessageEventContent::new(message_type(
+        &gathered.big,
+        gathered.size,
+        source,
+        caption,
+        poster,
+    ));
+    if let Some(mentions) = mentions {
+        content = content.add_mentions(mentions);
+    }
+    // From here it goes: a cancel that comes now is answered once it is in the queue.
+    if !control.begin_queueing() {
+        return Err("cancelled".to_owned());
+    }
+    let queued = match reply_to {
+        Some(event_id) => timeline
+            .send_reply(content.into(), event_id)
+            .await
+            .map(drop),
+        None => timeline.send(content.into()).await.map(drop),
+    };
+    queued.map_err(|err| {
+        tracing::warn!(why = %logsafe::kind(&err), "could not queue the message about a big file");
+        "the message about it could not be queued".to_owned()
+    })
+}
+
+/// Uploads what `io` gathered; a session the server does not accept is renewed once
+/// (where it can be: `refresh_access_token`) and the upload tried again.
+async fn upload_renewing<I: Io>(
+    io: &mut I,
+    client: &Client,
+    content_type: &str,
+    mut progress: impl FnMut(u64, u64),
+) -> Result<OwnedMxcUri, String> {
+    match io.upload(client, content_type, &mut progress).await {
+        Ok(uri) => return Ok(uri),
+        Err(UploadError::Failed(why)) => return Err(why),
+        Err(UploadError::Unauthorized) => {}
+    }
+    if let Err(err) = client.refresh_access_token().await {
+        tracing::warn!(why = %logsafe::kind(&err), "could not renew the session for a big upload");
+        return Err(SESSION_REFUSED.to_owned());
+    }
+    match io.upload(client, content_type, &mut progress).await {
+        Ok(uri) => Ok(uri),
+        Err(UploadError::Failed(why)) => Err(why),
+        Err(UploadError::Unauthorized) => Err(SESSION_REFUSED.to_owned()),
+    }
+}
+
+/// Uploads a video's poster, the SDK's way (it is small), encrypted in an encrypted
+/// room. `None` if it cannot be: the video goes without one.
+async fn poster(
+    client: &Client,
+    encrypted: bool,
+    small: &Thumbnail,
+) -> Option<(MediaSource, Box<ThumbnailInfo>)> {
+    let mime: mime::Mime = small.mime.parse().ok()?;
+    let source = if encrypted {
+        let mut reader = std::io::Cursor::new(&small.bytes);
+        match client.upload_encrypted_file(&mut reader).await {
+            Ok(file) => MediaSource::Encrypted(Box::new(file)),
+            Err(err) => {
+                tracing::warn!(why = %logsafe::kind(&err), "could not upload a video's poster");
+                return None;
+            }
+        }
+    } else {
+        match client
+            .media()
+            .upload(&mime, small.bytes.clone(), None)
+            .await
+        {
+            Ok(answer) => MediaSource::Plain(answer.content_uri),
+            Err(err) => {
+                tracing::warn!(why = %logsafe::kind(&err), "could not upload a video's poster");
+                return None;
+            }
+        }
+    };
+    let mut info = ThumbnailInfo::new();
+    info.width = Some(small.width.into());
+    info.height = Some(small.height.into());
+    info.mimetype = Some(small.mime.to_owned());
+    info.size = UInt::new(small.bytes.len() as u64);
+    Some((source, Box::new(info)))
+}
+
+/// The message about a big file of `size` bytes found at `source`, as the SDK makes one
+/// for a file it sends (`make_media_type` in matrix-sdk 0.20, after MSC2530): with a
+/// caption, the caption is its body and the name its file name; without, the name is
+/// its body. A video, a sound, or any other file: a picture this large is sent as a
+/// file, which no one's app tries to show at once.
+fn message_type(
+    big: &BigFile,
+    size: u64,
+    source: MediaSource,
+    caption: Option<TextMessageEventContent>,
+    poster: Option<(MediaSource, Box<ThumbnailInfo>)>,
+) -> MessageType {
+    let (body, formatted, filename) = match caption {
+        Some(TextMessageEventContent {
+            body, formatted, ..
+        }) => (body, formatted, Some(big.name.clone())),
+        None => (big.name.clone(), None, None),
+    };
+    let size = UInt::new(size);
+    let mimetype = Some(big.mime.clone());
+    match big.mime.split('/').next() {
+        Some("video") => {
+            let (thumbnail_source, thumbnail_info) = poster.unzip();
+            let mut info = VideoInfo::new();
+            info.mimetype = mimetype;
+            info.size = size;
+            if let Some(video) = &big.video {
+                info.width = Some(video.width.into());
+                info.height = Some(video.height.into());
+                info.duration = video.duration;
+            }
+            info.thumbnail_source = thumbnail_source;
+            info.thumbnail_info = thumbnail_info;
+            let mut content = VideoMessageEventContent::new(body, source);
+            content.info = Some(Box::new(info));
+            content.formatted = formatted;
+            content.filename = filename;
+            MessageType::Video(content)
+        }
+        Some("audio") => {
+            let mut info = AudioInfo::new();
+            info.mimetype = mimetype;
+            info.size = size;
+            let mut content = AudioMessageEventContent::new(body, source);
+            content.info = Some(Box::new(info));
+            content.formatted = formatted;
+            content.filename = filename;
+            MessageType::Audio(content)
+        }
+        Some(_) | None => {
+            let mut info = FileInfo::new();
+            info.mimetype = mimetype;
+            info.size = size;
+            let mut content = FileMessageEventContent::new(body, source);
+            content.info = Some(Box::new(info));
+            content.formatted = formatted;
+            content.filename = filename;
+            MessageType::File(content)
+        }
+    }
+}
+
+// ----- the slices ------------------------------------------------------------------
+
+/// What a big upload needs of the place it runs: the file, read slice by slice; a
+/// place outside the app's memory where what goes out is gathered, in order; and the
+/// upload of that.
+trait Io {
+    /// `len` bytes of the file from `at`, into `into` (in place of what it held): all of
+    /// them, or why not.
+    async fn read(&mut self, at: u64, len: usize, into: &mut Vec<u8>) -> Result<(), String>;
+    /// Adds `bytes` to what goes out.
+    fn keep(&mut self, bytes: &[u8]) -> Result<(), String>;
+    /// Adds the file from `at` to its end, as it is, to what goes out (an unencrypted
+    /// room: nothing of it is read).
+    fn keep_rest(&mut self, at: u64) -> Result<(), String>;
+    /// Uploads what was gathered, as `content_type`; `progress` is told the bytes sent
+    /// so far and in all as they go.
+    async fn upload(
+        &mut self,
+        client: &Client,
+        content_type: &str,
+        progress: impl FnMut(u64, u64),
+    ) -> Result<OwnedMxcUri, UploadError>;
+}
+
+/// Why an upload did not work.
+#[derive(Debug, PartialEq, Eq)]
+enum UploadError {
+    /// The server did not take the session's token (401): a renewed one may do. Only
+    /// the browser's own upload sees one: natively the SDK uploads, and renews itself.
+    #[cfg_attr(
+        not(any(target_family = "wasm", test)),
+        expect(dead_code, reason = "only the browser's upload reads a 401")
+    )]
+    Unauthorized,
+    /// Anything else: why, in a few words for the user.
+    Failed(String),
+}
+
+#[cfg(target_family = "wasm")]
+type PlatformIo = browser::BrowserIo;
+#[cfg(not(target_family = "wasm"))]
+type PlatformIo = MemoryIo;
+
+/// What was gathered of a big file, ready to go.
+struct Gathered {
+    big: BigFile,
+    /// The file's size: what goes out is as long (AES-CTR adds nothing).
+    size: u64,
+    /// The key and the hash of what goes out, in an encrypted room.
+    keys: Option<MediaEncryptionInfo>,
+}
+
+/// Reads the file in slices and gathers what goes out: in an encrypted room each slice
+/// encrypted as it comes; in another the file as it is (its first slice rewritten when
+/// it is a QuickTime video that goes as an MP4). What its message says is found on the
+/// way: the type from the first slice, a video's size and length from its boxes.
+async fn gather<I: Io>(io: &mut I, file: &PickedFile, encrypted: bool) -> Result<Gathered, String> {
+    let size = file.size();
+    let name = upload::bytes_name(file.name());
+    let unreadable = format!("{name} could not be read (was it changed or moved?)");
+    let mut slice = Vec::with_capacity(SLICE.min(usize::try_from(size).unwrap_or(SLICE)));
+    io.read(0, slice_len(0, size), &mut slice)
+        .await
+        .map_err(|_| unreadable.clone())?;
+    let mime = upload::big_file_type(&name, file.mime(), &slice);
+    let movie = if mime.starts_with("video/") {
+        read_movie(io, &slice, size).await
+    } else {
+        None
+    };
+    let big = upload::big_file(name, mime, &mut slice, movie, file.video());
+    if !encrypted {
+        if big.rewritten {
+            io.keep(&slice)?;
+            io.keep_rest(slice.len() as u64)?;
+        } else {
+            io.keep_rest(0)?;
+        }
+        return Ok(Gathered {
+            big,
+            size,
+            keys: None,
+        });
+    }
+    let mut encryptor = SliceEncryptor::new();
+    let mut at = 0;
+    loop {
+        encryptor
+            .encrypt(&mut slice)
+            .map_err(|_| unreadable.clone())?;
+        io.keep(&slice)?;
+        at += slice.len() as u64;
+        if at >= size {
+            break;
+        }
+        io.read(at, slice_len(at, size), &mut slice)
+            .await
+            .map_err(|_| unreadable.clone())?;
+    }
+    Ok(Gathered {
+        big,
+        size,
+        keys: Some(encryptor.finish()),
+    })
+}
+
+/// How long the slice from `at` of a file of `size` bytes is.
+fn slice_len(at: u64, size: u64) -> usize {
+    usize::try_from(size.saturating_sub(at)).map_or(SLICE, |rest| rest.min(SLICE))
+}
+
+/// A video's boxes, read from the file a few bytes at a time as [`Movie::read_from`]
+/// reads them from a disk: its `ftyp` (which comes first, in `head`), then box after
+/// box until `moov`, which is read whole unless it is larger than [`MAX_MOOV`]. `None`
+/// as there.
+async fn read_movie<I: Io>(io: &mut I, head: &[u8], size: u64) -> Option<Movie> {
+    let (kind, header, length) = movie::header(head, size)?;
+    if kind != *b"ftyp" || length > movie::MAX_FTYP {
+        return None;
+    }
+    let ftyp = head.get(usize::try_from(header).ok()?..usize::try_from(length).ok()?)?;
+    let mut at = length;
+    let mut buffer = Vec::new();
+    for _ in 0..movie::MAX_BOXES {
+        let rest = size.checked_sub(at)?;
+        io.read(at, usize::try_from(rest.min(16)).ok()?, &mut buffer)
+            .await
+            .ok()?;
+        let (kind, header, length) = movie::header(&buffer, rest)?;
+        if kind == *b"moov" {
+            let body = length - header;
+            if body > MAX_MOOV {
+                return None;
+            }
+            io.read(at + header, usize::try_from(body).ok()?, &mut buffer)
+                .await
+                .ok()?;
+            return Movie::from_boxes(ftyp, &buffer);
+        }
+        at += length;
+    }
+    None
+}
+
+/// AES-CTR over a file's slices, one after another, with the SHA-256 of what comes
+/// out: the SDK's [`AttachmentEncryptor`], which encrypts what it reads from a reader.
+/// A slice is already where it goes; the reader ([`InPlace`]) only says so, and the
+/// encryptor encrypts it there: no copy is made, and nothing waits for a reader.
+struct SliceEncryptor(AttachmentEncryptor<'static, InPlace>);
+
+/// A reader that has read what its buffer holds already: all of it.
+struct InPlace;
+
+impl Read for InPlace {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        Ok(buf.len())
+    }
+}
+
+impl SliceEncryptor {
+    fn new() -> Self {
+        // The encryptor borrows its reader for as long as it lives. This one holds
+        // nothing: a box of it takes no memory, and is leaked for nothing.
+        Self(AttachmentEncryptor::new(Box::leak(Box::new(InPlace))))
+    }
+
+    /// Encrypts `slice` in place: the next part of the file.
+    fn encrypt(&mut self, slice: &mut [u8]) -> std::io::Result<()> {
+        self.0.read_exact(slice)
+    }
+
+    /// The key, and the hash of all that came out.
+    fn finish(self) -> MediaEncryptionInfo {
+        self.0.finish()
+    }
+}
+
+/// Natively a big file's bytes are in memory (only tests make one), and the SDK uploads
+/// them: what the browser does with its own file, its `Blob` and XMLHttpRequest
+/// (`browser::BrowserIo`), done the plain way.
+#[cfg(not(target_family = "wasm"))]
+struct MemoryIo {
+    file: Arc<[u8]>,
+    out: Vec<u8>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl MemoryIo {
+    fn new(file: &PickedFile) -> Result<Self, String> {
+        Ok(Self {
+            file: Arc::clone(file.bytes()),
+            out: Vec::new(),
+        })
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl Io for MemoryIo {
+    async fn read(&mut self, at: u64, len: usize, into: &mut Vec<u8>) -> Result<(), String> {
+        let at = usize::try_from(at).map_err(|_| "past its end".to_owned())?;
+        let bytes = at
+            .checked_add(len)
+            .and_then(|end| self.file.get(at..end))
+            .ok_or_else(|| "past its end".to_owned())?;
+        into.clear();
+        into.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn keep(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.out.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn keep_rest(&mut self, at: u64) -> Result<(), String> {
+        let rest = usize::try_from(at)
+            .ok()
+            .and_then(|at| self.file.get(at..))
+            .ok_or_else(|| "past its end".to_owned())?;
+        self.out.extend_from_slice(rest);
+        Ok(())
+    }
+
+    async fn upload(
+        &mut self,
+        client: &Client,
+        content_type: &str,
+        mut progress: impl FnMut(u64, u64),
+    ) -> Result<OwnedMxcUri, UploadError> {
+        let mime: mime::Mime = content_type
+            .parse()
+            .map_err(|_| UploadError::Failed("its type cannot be sent".to_owned()))?;
+        let total = self.out.len() as u64;
+        progress(0, total);
+        // The SDK renews the session itself here.
+        let answer = client
+            .media()
+            .upload(&mime, self.out.clone(), None)
+            .await
+            .map_err(|err| {
+                tracing::warn!(why = %logsafe::kind(&err), "could not upload a big file");
+                UploadError::Failed(super::upload::failure_reason(&err))
+            })?;
+        progress(total, total);
+        Ok(answer.content_uri)
+    }
+}
+
+// ----- the server's answer (the browser's own upload) ------------------------------
+
+/// The address to upload to on `homeserver`: its media API's upload, under whatever
+/// path the server's address has.
+#[cfg(any(target_family = "wasm", test))]
+fn upload_url(homeserver: &url::Url) -> Option<url::Url> {
+    let mut url = homeserver.clone();
+    url.path_segments_mut()
+        .ok()?
+        .pop_if_empty()
+        .extend(["_matrix", "media", "v3", "upload"]);
+    url.set_query(None);
+    url.set_fragment(None);
+    Some(url)
+}
+
+/// What the server's answer to an upload (its `status` and its `text`) says: where the
+/// file now is, or why not. The server's words are made safe and short.
+#[cfg(any(target_family = "wasm", test))]
+fn answer(status: u16, text: &str) -> Result<OwnedMxcUri, UploadError> {
+    #[derive(serde::Deserialize)]
+    struct Uploaded {
+        content_uri: String,
+    }
+    #[derive(serde::Deserialize, Default)]
+    #[serde(default)]
+    struct Refused {
+        errcode: String,
+        error: String,
+    }
+    let failed = |why: &str| Err(UploadError::Failed(why.to_owned()));
+    // An answer too long to read (a proxy's error page, say) is taken as no text: its
+    // status still counts, and a 2xx without an address is not understood.
+    let text = if text.len() > MAX_ANSWER { "" } else { text };
+    let refused = || serde_json::from_str::<Refused>(text).unwrap_or_default();
+    match status {
+        200..=299 => match serde_json::from_str::<Uploaded>(text) {
+            Ok(Uploaded { content_uri }) => {
+                let uri = OwnedMxcUri::from(content_uri);
+                if uri.is_valid() {
+                    Ok(uri)
+                } else {
+                    failed("the server's answer was not understood")
+                }
+            }
+            Err(_) => failed("the server's answer was not understood"),
+        },
+        // No answer at all: the network, or the browser (a page going away).
+        0 => failed("the server could not be reached"),
+        401 => Err(UploadError::Unauthorized),
+        413 => failed("too large for the server"),
+        403 => failed("the server did not allow it"),
+        429 => failed("the server asks to slow down"),
+        _ if refused().errcode == "M_TOO_LARGE" => failed("too large for the server"),
+        _ => {
+            let Refused { errcode, error } = refused();
+            let said = match (errcode.is_empty(), error.is_empty()) {
+                (true, true) => format!("the server said: {status}"),
+                (false, true) => format!("the server said: {status} {errcode}"),
+                (true, false) => format!("the server said: {status}: {error}"),
+                (false, false) => format!("the server said: {status} {errcode}: {error}"),
+            };
+            Err(UploadError::Failed(truncate(
+                sanitize_line(&said).trim(),
+                120,
+            )))
+        }
+    }
+}
+
+/// The end of the browser's upload: what the server's answer says, with the bar at
+/// 100% only for a file the server took. The answer's text, `length` long (`None`: no
+/// text came), is copied into the app's memory by `read` only when it is short; a
+/// longer one is taken as no text (see [`answer`]).
+#[cfg(any(target_family = "wasm", test))]
+fn upload_answered(
+    status: u16,
+    length: Option<usize>,
+    read: impl FnOnce() -> String,
+    total: u64,
+    progress: &mut impl FnMut(u64, u64),
+) -> Result<OwnedMxcUri, UploadError> {
+    let text = match length {
+        Some(length) if length <= MAX_ANSWER => read(),
+        Some(_) | None => String::new(),
+    };
+    let result = answer(status, &text);
+    if result.is_ok() {
+        progress(total, total);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use futures::executor::block_on;
+    use matrix_sdk_base::crypto::AttachmentDecryptor;
+
+    use super::*;
+    use crate::movie::tests::{bx, iphone_mov};
+
+    /// A big file's bytes in memory, read and gathered as the browser does it, with
+    /// what it was asked.
+    #[derive(Default)]
+    struct FakeIo {
+        file: Vec<u8>,
+        out: Vec<u8>,
+        /// The slices read: where and how long.
+        reads: Vec<(u64, usize)>,
+        /// The parts kept: their lengths (`None` for the rest of the file).
+        parts: Vec<Option<usize>>,
+        /// Answers to give to uploads, in turn.
+        answers: Vec<Result<OwnedMxcUri, UploadError>>,
+        /// The uploads asked for: their type and length.
+        uploads: Vec<(String, usize)>,
+        /// The session's token at each upload.
+        tokens: Vec<Option<String>>,
+    }
+
+    impl FakeIo {
+        fn of(file: &[u8]) -> Self {
+            Self {
+                file: file.to_vec(),
+                ..Self::default()
+            }
+        }
+    }
+
+    impl Io for FakeIo {
+        async fn read(&mut self, at: u64, len: usize, into: &mut Vec<u8>) -> Result<(), String> {
+            self.reads.push((at, len));
+            let at = at as usize;
+            let bytes = self.file.get(at..at + len).ok_or("past its end")?;
+            into.clear();
+            into.extend_from_slice(bytes);
+            Ok(())
+        }
+
+        fn keep(&mut self, bytes: &[u8]) -> Result<(), String> {
+            self.parts.push(Some(bytes.len()));
+            self.out.extend_from_slice(bytes);
+            Ok(())
+        }
+
+        fn keep_rest(&mut self, at: u64) -> Result<(), String> {
+            self.parts.push(None);
+            let rest = self.file[at as usize..].to_vec();
+            self.out.extend_from_slice(&rest);
+            Ok(())
+        }
+
+        async fn upload(
+            &mut self,
+            client: &Client,
+            content_type: &str,
+            mut progress: impl FnMut(u64, u64),
+        ) -> Result<OwnedMxcUri, UploadError> {
+            self.uploads.push((content_type.to_owned(), self.out.len()));
+            self.tokens.push(client.access_token());
+            let total = self.out.len() as u64;
+            progress(total / 2, total);
+            progress(total, total);
+            self.answers.remove(0)
+        }
+    }
+
+    /// Bytes that are no particular file.
+    fn noise(len: usize) -> Vec<u8> {
+        (0..len).map(|n| (n * 7919 % 251) as u8).collect()
+    }
+
+    fn picked(name: &str, mime: &str, bytes: &[u8]) -> PickedFile {
+        PickedFile::from_bytes(name, mime, bytes.to_vec())
+    }
+
+    fn copy(keys: &MediaEncryptionInfo) -> MediaEncryptionInfo {
+        MediaEncryptionInfo {
+            encryption_info: keys.encryption_info.clone(),
+            hashes: keys.hashes.clone(),
+        }
+    }
+
+    /// Decrypts what went out with what the message says of it, as anyone's app does:
+    /// the SDK's decryptor, which checks the hash over all of it at the end.
+    fn decrypted(out: &[u8], keys: MediaEncryptionInfo) -> Vec<u8> {
+        let mut input = Cursor::new(out);
+        let mut reader = AttachmentDecryptor::new(&mut input, keys).unwrap();
+        let mut plain = Vec::new();
+        reader.read_to_end(&mut plain).unwrap();
+        plain
+    }
+
+    /// An iPhone's QuickTime video with `media` bytes of video data: `ftyp`, `wide`,
+    /// `mdat`, then `moov` at the end, as the camera writes it.
+    fn big_mov(media: usize) -> Vec<u8> {
+        let small = iphone_mov(b"hvc1", true);
+        // `ftyp` (20 bytes), `wide` (8), `mdat` (72), then `moov`.
+        let mut file = small[..28].to_vec();
+        file.extend_from_slice(&bx(b"mdat", &noise(media)));
+        file.extend_from_slice(&small[100..]);
+        assert_eq!(&small[104..108], b"moov");
+        file
+    }
+
+    /// Encrypted slice by slice, the file decrypts back whole and its hash is right,
+    /// whatever the length of the file (the counter runs on across the slices); each
+    /// byte is read once, a slice at a time.
+    #[test]
+    fn a_file_encrypted_in_slices_decrypts_back_whole() {
+        for len in [
+            0,
+            1,
+            15,
+            16,
+            17,
+            SLICE - 1,
+            SLICE,
+            SLICE + 1,
+            2 * SLICE + 12_345,
+        ] {
+            let file = noise(len);
+            let mut io = FakeIo::of(&file);
+            let gathered = block_on(gather(&mut io, &picked("data.bin", "", &file), true)).unwrap();
+            assert_eq!(io.out.len(), len, "{len}");
+            if len > 0 {
+                assert_ne!(io.out, file, "{len}: not encrypted");
+            }
+            assert_eq!(gathered.size, len as u64);
+            assert_eq!(decrypted(&io.out, gathered.keys.unwrap()), file, "{len}");
+            assert!(io.reads.iter().all(|(_, read)| *read <= SLICE), "{len}");
+            assert_eq!(io.reads.iter().map(|(_, read)| read).sum::<usize>(), len);
+            assert!(io.parts.iter().all(|part| part.is_some_and(|n| n <= SLICE)));
+        }
+    }
+
+    /// What goes out is what the SDK's encryption makes of the file in one go with the
+    /// same key: the slices change nothing of it. (AES-CTR is its own inverse, so the
+    /// SDK's decryptor run over the plain file, short of its end where it would check
+    /// the hash, encrypts it.) A changed slice no longer decrypts.
+    #[test]
+    fn slices_encrypt_as_the_sdk_does_in_one_go() {
+        let file = noise(3 * SLICE + 99);
+        let mut io = FakeIo::of(&file);
+        let keys = block_on(gather(&mut io, &picked("x", "", &file), true))
+            .unwrap()
+            .keys
+            .unwrap();
+        let mut plain = Cursor::new(file.clone());
+        let mut one_go = AttachmentDecryptor::new(&mut plain, copy(&keys)).unwrap();
+        let mut whole = vec![0; file.len()];
+        one_go.read_exact(&mut whole).unwrap();
+        assert_eq!(whole, io.out);
+        // The hash covers every slice.
+        let mut tampered = io.out.clone();
+        tampered[SLICE + 5] ^= 1;
+        let mut input = Cursor::new(tampered);
+        let mut reader = AttachmentDecryptor::new(&mut input, keys).unwrap();
+        assert!(reader.read_to_end(&mut Vec::new()).is_err());
+    }
+
+    /// In a room that is not encrypted nothing of the file is read but its first
+    /// slice (for its type): the file goes as it is.
+    #[test]
+    fn an_unencrypted_room_gets_the_file_as_it_is() {
+        let file = noise(2 * SLICE + 7);
+        let mut io = FakeIo::of(&file);
+        let gathered = block_on(gather(&mut io, &picked("data.bin", "", &file), false)).unwrap();
+        assert!(gathered.keys.is_none());
+        assert_eq!(io.reads, [(0, SLICE)]);
+        assert_eq!(io.parts, [None]);
+        assert_eq!(io.out, file);
+        assert_eq!(gathered.big.mime, "application/octet-stream");
+        assert_eq!(gathered.big.name, "data.bin");
+    }
+
+    /// An iPhone's QuickTime video goes as an MP4: its brand rewritten in its first
+    /// slice (and nowhere else), its name `.mp4`, its size from its `moov` box at the
+    /// end, read a box header at a time and then whole; encrypted or not.
+    #[test]
+    fn a_big_quicktime_video_goes_as_an_mp4_rewritten_in_its_first_slice() {
+        let file = big_mov(2 * SLICE + SLICE / 2);
+        let mut expected = file.clone();
+        assert!(movie::quicktime_to_mp4(&mut expected));
+        let given = picked("IMG_0042.MOV", "video/quicktime", &file);
+
+        let mut io = FakeIo::of(&file);
+        let gathered = block_on(gather(&mut io, &given, true)).unwrap();
+        assert_eq!(gathered.big.name, "IMG_0042.mp4");
+        assert_eq!(gathered.big.mime, "video/mp4");
+        let video = gathered.big.video.as_ref().unwrap();
+        assert_eq!((video.width, video.height), (1080, 1920));
+        assert_eq!(video.duration, Some(std::time::Duration::from_millis(7500)));
+        assert_eq!(decrypted(&io.out, gathered.keys.unwrap()), expected);
+        // The first slice, the headers of `wide`, `mdat` and `moov`, the body of `moov`,
+        // then the slices after the first: never the video data but to send it.
+        assert_eq!(io.reads[0], (0, SLICE));
+        assert!(io.reads[1..4].iter().all(|(_, len)| *len == 16));
+        let moov = (file.len() - (iphone_mov(b"hvc1", true).len() - 100)) as u64;
+        assert_eq!(io.reads[3].0, moov);
+        assert_eq!(io.reads[4].0, moov + 8);
+        assert_eq!(io.reads[5], (SLICE as u64, SLICE));
+
+        let mut io = FakeIo::of(&file);
+        let gathered = block_on(gather(&mut io, &given, false)).unwrap();
+        assert!(gathered.keys.is_none() && gathered.big.rewritten);
+        assert_eq!(io.parts, [Some(SLICE), None]);
+        assert_eq!(io.out, expected);
+    }
+
+    /// What the browser found of a big video (its size and a poster frame) goes in its
+    /// message; its length comes from its boxes when the browser found none.
+    #[test]
+    fn what_the_browser_found_of_a_big_video_goes_with_it() {
+        use crate::files::{VideoMeta, VideoThumbnail};
+
+        let file = big_mov(SLICE);
+        let poster = VideoThumbnail {
+            width: 320,
+            height: 568,
+            mime: "image/jpeg",
+            bytes: [0xff, 0xd8, 0xff, 0xe0, 1, 2, 3].as_slice().into(),
+        };
+        let given = picked("IMG_0043.MOV", "video/quicktime", &file).with_video(VideoMeta {
+            width: 720,
+            height: 1280,
+            duration: None,
+            thumbnail: Some(poster),
+        });
+        let mut io = FakeIo::of(&file);
+        let gathered = block_on(gather(&mut io, &given, true)).unwrap();
+        let video = gathered.big.video.unwrap();
+        assert_eq!((video.width, video.height), (720, 1280));
+        assert_eq!(video.duration, Some(std::time::Duration::from_millis(7500)));
+        let small = video.thumbnail.expect("the poster");
+        assert_eq!(
+            (small.width, small.height, small.mime),
+            (320, 568, "image/jpeg")
+        );
+    }
+
+    /// A video's boxes read a few bytes at a time say what they say read whole, for a
+    /// `moov` at the end or at the start; a file that does not add up is no movie, and
+    /// nothing panics on it.
+    #[test]
+    fn a_movie_read_in_slices_is_the_movie_read_whole() {
+        let at_end = big_mov(5000);
+        let small = iphone_mov(b"avc1", false);
+        // `moov` right after `ftyp`, as a streaming MP4 has it.
+        let mut at_start = small[..20].to_vec();
+        at_start.extend_from_slice(&small[100..]);
+        at_start.extend_from_slice(&small[20..100]);
+        for file in [&at_end, &small, &at_start] {
+            let whole = Movie::read(file);
+            assert!(whole.is_some());
+            let mut io = FakeIo::of(file);
+            let head = &file[..file.len().min(SLICE)];
+            assert_eq!(
+                block_on(read_movie(&mut io, head, file.len() as u64)),
+                whole
+            );
+        }
+        for end in (0..at_end.len()).step_by(97) {
+            let cut = &at_end[..end];
+            let mut io = FakeIo::of(cut);
+            let movie = block_on(read_movie(&mut io, cut, cut.len() as u64));
+            assert_eq!(movie, Movie::read(cut), "{end}");
+        }
+        // A `moov` larger than is read: no movie, and nothing of it read.
+        let mut huge = small[..28].to_vec();
+        huge.extend_from_slice(&((MAX_MOOV + 9) as u32).to_be_bytes());
+        huge.extend_from_slice(b"moov");
+        huge.resize(huge.len() + MAX_MOOV as usize + 1, 0);
+        let mut io = FakeIo::of(&huge);
+        assert_eq!(
+            block_on(read_movie(&mut io, &huge[..64], huge.len() as u64)),
+            None
+        );
+        assert!(io.reads.iter().all(|(_, len)| *len <= 16));
+    }
+
+    /// The upload goes to the server's media API under its own path; the session is
+    /// given in a header, never in the address.
+    #[test]
+    fn the_upload_address_is_under_the_servers_path() {
+        for (server, upload) in [
+            (
+                "https://example.org",
+                "https://example.org/_matrix/media/v3/upload",
+            ),
+            (
+                "https://example.org/",
+                "https://example.org/_matrix/media/v3/upload",
+            ),
+            (
+                "https://example.org/matrix/",
+                "https://example.org/matrix/_matrix/media/v3/upload",
+            ),
+            (
+                "http://127.0.0.1:6167?x=1#y",
+                "http://127.0.0.1:6167/_matrix/media/v3/upload",
+            ),
+        ] {
+            let url = upload_url(&url::Url::parse(server).unwrap()).unwrap();
+            assert_eq!(url.as_str(), upload, "{server}");
+        }
+    }
+
+    /// The server's answer: where the file is, a session it did not take, or why not in
+    /// a few safe words; an answer too long or not understood is no address.
+    #[test]
+    fn the_servers_answer_to_an_upload_is_read() {
+        let failed = |why: &str| Err(UploadError::Failed(why.to_owned()));
+        assert_eq!(
+            answer(200, r#"{"content_uri":"mxc://example.org/abc"}"#),
+            Ok(OwnedMxcUri::from("mxc://example.org/abc"))
+        );
+        let not_understood = failed("the server's answer was not understood");
+        assert_eq!(
+            answer(200, r#"{"content_uri":"https://x/y"}"#),
+            not_understood
+        );
+        assert_eq!(answer(200, "<html>"), not_understood);
+        assert_eq!(answer(200, &" ".repeat(MAX_ANSWER + 1)), not_understood);
+        // Too long to read, its status still counts.
+        let long = " ".repeat(MAX_ANSWER + 1);
+        assert_eq!(answer(401, &long), Err(UploadError::Unauthorized));
+        assert_eq!(answer(413, &long), failed("too large for the server"));
+        assert_eq!(answer(502, &long), failed("the server said: 502"));
+        assert_eq!(answer(401, ""), Err(UploadError::Unauthorized));
+        assert_eq!(answer(0, ""), failed("the server could not be reached"));
+        assert_eq!(answer(413, ""), failed("too large for the server"));
+        assert_eq!(
+            answer(400, r#"{"errcode":"M_TOO_LARGE","error":"big"}"#),
+            failed("too large for the server")
+        );
+        assert_eq!(answer(429, ""), failed("the server asks to slow down"));
+        assert_eq!(answer(403, ""), failed("the server did not allow it"));
+        assert_eq!(answer(502, "Bad gateway"), failed("the server said: 502"));
+        let Err(UploadError::Failed(why)) = answer(
+            500,
+            &format!(
+                r#"{{"errcode":"M_UNKNOWN","error":"broke\u001b[31m{}"}}"#,
+                "x".repeat(300)
+            ),
+        ) else {
+            panic!("not a failure");
+        };
+        assert!(
+            why.starts_with("the server said: 500 M_UNKNOWN: broke"),
+            "{why}"
+        );
+        assert!(
+            !why.contains('\u{1b}') && why.chars().count() <= 120,
+            "{why}"
+        );
+    }
+
+    /// The end of the browser's upload: an answer too long to read is never copied and
+    /// its status still counts (a 401 renews the session, a 413 is too large); the bar
+    /// reaches 100% only once the server has taken the file, never for a failure.
+    #[test]
+    fn the_browsers_upload_ends_on_the_status_and_fills_its_bar_only_when_taken() {
+        let failed = |why: &str| Err(UploadError::Failed(why.to_owned()));
+        let long = Some(MAX_ANSWER + 1);
+        let never = || -> String { panic!("a long answer was copied") };
+        let mut bars = Vec::new();
+        let mut progress = |sent, total| bars.push((sent, total));
+        assert_eq!(
+            upload_answered(401, long, never, 10, &mut progress),
+            Err(UploadError::Unauthorized)
+        );
+        assert_eq!(
+            upload_answered(413, long, never, 10, &mut progress),
+            failed("too large for the server")
+        );
+        assert_eq!(
+            upload_answered(502, long, never, 10, &mut progress),
+            failed("the server said: 502")
+        );
+        assert_eq!(
+            upload_answered(200, long, never, 10, &mut progress),
+            failed("the server's answer was not understood")
+        );
+        assert_eq!(
+            upload_answered(0, None, never, 10, &mut progress),
+            failed("the server could not be reached")
+        );
+        assert_eq!(
+            upload_answered(413, Some(2), || "{}".to_owned(), 10, &mut progress),
+            failed("too large for the server")
+        );
+        assert_eq!(
+            upload_answered(
+                200,
+                Some(40),
+                || r#"{"content_uri":"mxc://example.org/abc"}"#.to_owned(),
+                10,
+                &mut progress
+            ),
+            Ok(OwnedMxcUri::from("mxc://example.org/abc"))
+        );
+        assert_eq!(bars, [(10, 10)], "full only for the file taken");
+    }
+
+    /// A session the server does not take is renewed once and the upload tried again;
+    /// where it cannot be renewed (here: no session to renew), the upload fails saying
+    /// so, and is not tried again. Any other failure is said as it is.
+    #[tokio::test]
+    async fn an_upload_refused_for_its_session_is_tried_again_after_renewal_only() {
+        let client = Client::builder()
+            .homeserver_url("http://127.0.0.1:1")
+            .build()
+            .await
+            .unwrap();
+        let uri = OwnedMxcUri::from("mxc://example.org/abc");
+        let mut io = FakeIo {
+            answers: vec![Ok(uri.clone())],
+            ..FakeIo::default()
+        };
+        let mut told = Vec::new();
+        let done = upload_renewing(&mut io, &client, "video/mp4", |sent, total| {
+            told.push((sent, total))
+        })
+        .await;
+        assert_eq!(done, Ok(uri));
+        assert_eq!(io.uploads, [("video/mp4".to_owned(), 0)]);
+        assert_eq!(told.len(), 2);
+
+        let mut io = FakeIo {
+            answers: vec![
+                Err(UploadError::Unauthorized),
+                Ok(OwnedMxcUri::from("mxc://a/b")),
+            ],
+            ..FakeIo::default()
+        };
+        let done = upload_renewing(&mut io, &client, ENCRYPTED_TYPE, |_, _| {}).await;
+        assert_eq!(done, Err(SESSION_REFUSED.to_owned()));
+        assert_eq!(io.uploads.len(), 1);
+
+        let mut io = FakeIo {
+            answers: vec![Err(UploadError::Failed("too large for the server".into()))],
+            ..FakeIo::default()
+        };
+        let done = upload_renewing(&mut io, &client, ENCRYPTED_TYPE, |_, _| {}).await;
+        assert_eq!(done, Err("too large for the server".to_owned()));
+    }
+
+    /// A session the server refused is renewed with its refresh token, and the upload
+    /// tried again once, with the new token. Against a stand-in server here, which
+    /// answers the renewal (and the question of its versions).
+    #[tokio::test]
+    async fn a_renewed_session_carries_the_upload_on() {
+        use matrix_sdk::authentication::matrix::MatrixSession;
+        use matrix_sdk::{AuthSession, SessionMeta, SessionTokens};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&asked);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let seen = Arc::clone(&seen);
+                tokio::spawn(async move {
+                    // The whole request, so that closing does not cut the answer off.
+                    let mut request = Vec::new();
+                    let mut buffer = [0u8; 4096];
+                    let head_end = loop {
+                        let read = stream.read(&mut buffer).await.unwrap_or(0);
+                        if read == 0 {
+                            return;
+                        }
+                        request.extend_from_slice(&buffer[..read]);
+                        if let Some(at) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break at + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&request[..head_end]).into_owned();
+                    let length = head
+                        .lines()
+                        .filter_map(|line| line.split_once(':'))
+                        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                        .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    while request.len() < head_end + length {
+                        match stream.read(&mut buffer).await {
+                            Ok(read) if read > 0 => request.extend_from_slice(&buffer[..read]),
+                            _ => break,
+                        }
+                    }
+                    let path = head.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                    let body = if path.ends_with("/refresh") {
+                        r#"{"access_token":"renewed","refresh_token":"second"}"#
+                    } else {
+                        r#"{"versions":["v1.11"]}"#
+                    };
+                    seen.lock().unwrap().push(path);
+                    let answer = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(answer.as_bytes()).await;
+                });
+            }
+        });
+        let client = Client::builder()
+            .homeserver_url(format!("http://{address}"))
+            .build()
+            .await
+            .unwrap();
+        let session = MatrixSession {
+            meta: SessionMeta {
+                user_id: "@me:example.org".try_into().unwrap(),
+                device_id: "STANDIN".into(),
+            },
+            tokens: SessionTokens {
+                access_token: "first".into(),
+                refresh_token: Some("refresh".into()),
+            },
+        };
+        client
+            .restore_session(AuthSession::Matrix(session))
+            .await
+            .unwrap();
+
+        let uri = OwnedMxcUri::from("mxc://example.org/renewed");
+        let mut io = FakeIo {
+            answers: vec![Err(UploadError::Unauthorized), Ok(uri.clone())],
+            ..FakeIo::default()
+        };
+        let done = upload_renewing(&mut io, &client, ENCRYPTED_TYPE, |_, _| {}).await;
+        assert_eq!(done, Ok(uri));
+        assert_eq!(
+            io.tokens,
+            [Some("first".to_owned()), Some("renewed".to_owned())]
+        );
+        let asked = asked.lock().unwrap().clone();
+        assert_eq!(
+            asked
+                .iter()
+                .filter(|path| path.ends_with("/refresh"))
+                .count(),
+            1,
+            "{asked:?}"
+        );
+    }
+
+    /// Each upload's step decides what a cancel does, whichever of the task and the
+    /// cancel comes first: before the message is handed to the send queue the upload
+    /// stops and nothing is sent (its task queues nothing and says nothing more); while
+    /// it is being handed over, the task answers once it is in the queue (sent) or could
+    /// not be (not sent); once queued, the answer is that it was sent.
+    #[test]
+    fn a_cancel_stops_an_upload_only_before_its_message_is_queued() {
+        let uploading = Control::default();
+        assert_eq!(uploading.cancel(), Some(false));
+        assert!(!uploading.begin_queueing(), "queued after a cancel");
+        assert_eq!(uploading.end(Err("cancelled".into())), None);
+
+        let crossed = Control::default();
+        assert!(crossed.begin_queueing());
+        assert_eq!(crossed.cancel(), None);
+        assert_eq!(
+            crossed.end(Ok(())),
+            Some(BigUploadState::Cancelled { sent: true })
+        );
+        assert_eq!(crossed.step(), Step::Ended);
+
+        let refused = Control::default();
+        assert!(refused.begin_queueing());
+        assert_eq!(refused.cancel(), None);
+        assert_eq!(
+            refused.end(Err("the message about it could not be queued".into())),
+            Some(BigUploadState::Cancelled { sent: false })
+        );
+
+        let queued = Control::default();
+        assert!(queued.begin_queueing());
+        assert_eq!(queued.end(Ok(())), Some(BigUploadState::Sent));
+        assert_eq!(queued.step(), Step::Queued);
+        assert_eq!(queued.cancel(), Some(true));
+
+        let failed = Control::default();
+        assert_eq!(
+            failed.end(Err("too large for the server".into())),
+            Some(BigUploadState::Failed("too large for the server".into()))
+        );
+        assert_eq!(failed.cancel(), Some(false));
+    }
+
+    /// The worker answers every cancel once: an upload on its way is stopped (its task
+    /// ends) and nothing was sent; one whose message was queued before the cancel came
+    /// was sent, and is not stopped; one not known (never started, or failed and
+    /// forgotten) sent nothing; one being queued is left to its task to answer.
+    #[tokio::test]
+    async fn the_worker_answers_a_cancel_with_whether_the_file_was_sent() {
+        let client = Client::builder()
+            .homeserver_url("http://127.0.0.1:1")
+            .build()
+            .await
+            .unwrap();
+        let (events, mut answers) = tokio::sync::mpsc::unbounded_channel();
+        let mut uploads = BigUploads::new(client, events);
+        /// Set when the task holding it ends (an abort drops it).
+        struct Ends(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Ends {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        // An upload at `step`, whose task waits for ever: whether it ended.
+        fn add(
+            uploads: &mut BigUploads,
+            upload: u64,
+            step: Step,
+        ) -> Arc<std::sync::atomic::AtomicBool> {
+            let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let ends = Ends(Arc::clone(&ended));
+            let task = uploads.tasks.spawn(async move {
+                let _ends = ends;
+                std::future::pending::<()>().await;
+            });
+            let control = Arc::new(Control::default());
+            if let Ok(mut now) = control.0.lock() {
+                *now = step;
+            }
+            uploads.running.insert(
+                upload,
+                Running {
+                    attempt: 2,
+                    task,
+                    control,
+                },
+            );
+            ended
+        }
+        let mut answer = || match answers.try_recv() {
+            Ok(MatrixEvent::BigUpload(update)) => Some((update.upload, update.state)),
+            _ => None,
+        };
+        let on_its_way = add(&mut uploads, 1, Step::Uploading);
+        let queued = add(&mut uploads, 2, Step::Queued);
+        add(&mut uploads, 3, Step::Queueing { cancel: false });
+
+        uploads.cancel(1);
+        assert_eq!(
+            answer(),
+            Some((1, BigUploadState::Cancelled { sent: false }))
+        );
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            on_its_way.load(std::sync::atomic::Ordering::SeqCst),
+            "the upload went on"
+        );
+        assert!(!uploads.running.contains_key(&1));
+
+        uploads.cancel(2);
+        assert_eq!(
+            answer(),
+            Some((2, BigUploadState::Cancelled { sent: true }))
+        );
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!queued.load(std::sync::atomic::Ordering::SeqCst));
+
+        uploads.cancel(9);
+        assert_eq!(
+            answer(),
+            Some((9, BigUploadState::Cancelled { sent: false }))
+        );
+
+        uploads.cancel(3);
+        assert_eq!(answer(), None, "its task answers");
+        assert_eq!(
+            uploads.running[&3].control.step(),
+            Step::Queueing { cancel: true }
+        );
+        uploads.stop();
+    }
+
+    /// The message says what the SDK's would: the name as its body, or with a caption
+    /// the caption as its body and the name as its file name; the type, the size, a
+    /// video's size, length and poster. A big picture goes as a file.
+    #[test]
+    fn the_message_about_a_big_file_says_what_the_sdks_would() {
+        let source = MediaSource::Plain(OwnedMxcUri::from("mxc://example.org/big"));
+        let video = BigFile {
+            name: "clip.mp4".into(),
+            mime: "video/mp4".into(),
+            video: Some(upload::Video {
+                width: 1920,
+                height: 1080,
+                duration: Some(std::time::Duration::from_secs(90)),
+                thumbnail: None,
+            }),
+            rewritten: false,
+        };
+        let poster = {
+            let mut info = ThumbnailInfo::new();
+            info.width = Some(800u32.into());
+            Some((
+                MediaSource::Plain(OwnedMxcUri::from("mxc://example.org/poster")),
+                Box::new(info),
+            ))
+        };
+        let caption = TextMessageEventContent::plain("our holiday");
+        let json = |message: MessageType| {
+            serde_json::to_value(RoomMessageEventContent::new(message)).unwrap()
+        };
+        let sent = json(message_type(
+            &video,
+            75_000_000,
+            source.clone(),
+            Some(caption),
+            poster,
+        ));
+        assert_eq!(sent["msgtype"], "m.video");
+        assert_eq!(sent["body"], "our holiday");
+        assert_eq!(sent["filename"], "clip.mp4");
+        assert_eq!(sent["url"], "mxc://example.org/big");
+        assert_eq!(sent["info"]["mimetype"], "video/mp4");
+        assert_eq!(sent["info"]["size"], 75_000_000);
+        assert_eq!(
+            (sent["info"]["w"].clone(), sent["info"]["h"].clone()),
+            (1920.into(), 1080.into())
+        );
+        assert_eq!(sent["info"]["duration"], 90_000);
+        assert_eq!(sent["info"]["thumbnail_url"], "mxc://example.org/poster");
+
+        let mut file = video;
+        file.name = "huge.png".into();
+        file.mime = "image/png".into();
+        file.video = None;
+        let sent = json(message_type(&file, 60_000_000, source.clone(), None, None));
+        assert_eq!(sent["msgtype"], "m.file");
+        assert_eq!(sent["body"], "huge.png");
+        assert!(sent.get("filename").is_none());
+        assert_eq!(sent["info"]["mimetype"], "image/png");
+
+        file.mime = "audio/flac".into();
+        let sent = json(message_type(&file, 60_000_000, source, None, None));
+        assert_eq!(sent["msgtype"], "m.audio");
+        assert_eq!(sent["info"]["size"], 60_000_000);
+    }
+
+    /// What is said of a big upload in the log or a `Debug` print holds nothing of the
+    /// user's: no room, no name, no caption, no reason (which may be the server's).
+    #[test]
+    fn big_uploads_print_nothing_private() {
+        let start = BigUploadCmd::Start {
+            upload: 3,
+            attempt: 2,
+            room_id: "!secret-room:example.org".into(),
+            file: picked("secret-holiday.mov", "video/secret", &[1, 2, 3]),
+            caption: Some(Outgoing::Text {
+                plain: "secret caption".into(),
+                html: None,
+                mentions: None,
+            }),
+            reply_to: Some("$secret-event".into()),
+        };
+        assert_eq!(
+            format!("{start:?}"),
+            "Start(upload 3, attempt 2, 3 bytes, caption: true, reply: true)"
+        );
+        let failed = BigUploadUpdate {
+            upload: 3,
+            attempt: 2,
+            state: BigUploadState::Failed("the server said: secret words".into()),
+        };
+        let shown = format!("{failed:?}");
+        assert!(!shown.contains("secret"), "{shown}");
+        assert_eq!(
+            format!("{:?}", BigUploadState::Uploading { sent: 5, total: 10 }),
+            "Uploading(5/10)"
+        );
+    }
+
+    /// A big file sent through the worker into an encrypted room arrives as the SDK's
+    /// own would: one message with an `EncryptedFile` that another session of ours
+    /// (made before the send, so the room's key reaches it) downloads and decrypts back
+    /// to the same bytes, the hash over all slices checked. Natively the bytes are in
+    /// memory and the SDK uploads them ([`MemoryIo`]); the slices, the keys and the
+    /// message are those of the browser's way.
+    ///
+    /// `MATRIX_RAT_TEST_USER=alice MATRIX_RAT_TEST_PASSWORD=alicepass cargo test
+    /// big_upload -- --ignored` against `scripts/dev-homeserver.sh`.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver"]
+    async fn a_big_file_sent_in_slices_is_decrypted_by_another_session() {
+        use std::time::Duration;
+
+        use matrix_sdk::config::SyncSettings;
+        use matrix_sdk::media::{MediaFormat, MediaRequestParameters};
+        use matrix_sdk::room::MessagesOptions;
+        use matrix_sdk::ruma::api::client::room::create_room::v3::Request as CreateRoom;
+        use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
+        use matrix_sdk::ruma::events::{
+            AnySyncMessageLikeEvent, AnySyncTimelineEvent, InitialStateEvent, SyncMessageLikeEvent,
+        };
+
+        use super::super::{MatrixCmd, spawn};
+        use crate::paths::Paths;
+
+        let homeserver = std::env::var("MATRIX_RAT_TEST_HOMESERVER")
+            .unwrap_or_else(|_| "http://127.0.0.1:6167".to_owned());
+        let username = std::env::var("MATRIX_RAT_TEST_USER").expect("MATRIX_RAT_TEST_USER");
+        let password = std::env::var("MATRIX_RAT_TEST_PASSWORD").expect("MATRIX_RAT_TEST_PASSWORD");
+        let run = std::process::id();
+
+        // The other session first: its keys are on the server before the file is sent.
+        let other = Client::builder()
+            .homeserver_url(&homeserver)
+            .build()
+            .await
+            .unwrap();
+        other
+            .matrix_auth()
+            .login_username(&username, &password)
+            .initial_device_display_name("big upload reader")
+            .send()
+            .await
+            .unwrap();
+        other.sync_once(SyncSettings::default()).await.unwrap();
+        let mut create = CreateRoom::new();
+        create.name = Some(format!("big upload {run}"));
+        create.initial_state = vec![
+            InitialStateEvent::with_empty_state_key(
+                RoomEncryptionEventContent::with_recommended_defaults(),
+            )
+            .to_raw_any(),
+        ];
+        let room_id = other
+            .create_room(create)
+            .await
+            .unwrap()
+            .room_id()
+            .to_owned();
+
+        let root = std::env::temp_dir().join(format!("matrix-rat-big-upload-{run}"));
+        let paths = Paths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            log_dir: root.join("log"),
+            runtime_dir: root.join("run"),
+            profile: "it".into(),
+        };
+        paths.create_dirs().unwrap();
+        let name = format!("big-{run}.bin");
+        let bytes = noise(2 * SLICE + 54_321);
+        let (handle, mut events) = spawn(paths);
+        handle.send(MatrixCmd::LoginPassword {
+            homeserver,
+            username,
+            password: password.into(),
+        });
+        let sending = async {
+            let mut started = false;
+            let mut seen = Vec::new();
+            loop {
+                match events.recv().await.expect("worker stopped") {
+                    MatrixEvent::LoginFailed(err) | MatrixEvent::Error(err) => panic!("{err}"),
+                    MatrixEvent::Rooms(rooms)
+                        if !started && rooms.iter().any(|room| room.id == room_id.as_str()) =>
+                    {
+                        started = true;
+                        handle.send(MatrixCmd::OpenRoom {
+                            room_id: room_id.to_string(),
+                            generation: 1,
+                        });
+                        handle.send(MatrixCmd::BigUpload(BigUploadCmd::Start {
+                            upload: 1,
+                            attempt: 1,
+                            room_id: room_id.to_string(),
+                            file: picked(&name, "", &bytes),
+                            caption: None,
+                            reply_to: None,
+                        }));
+                    }
+                    MatrixEvent::BigUpload(BigUploadUpdate { state, .. }) => match state {
+                        BigUploadState::Sent => return seen,
+                        BigUploadState::Failed(why) => panic!("not sent: {why}"),
+                        going => seen.push(going),
+                    },
+                    _ => {}
+                }
+            }
+        };
+        let seen = tokio::time::timeout(Duration::from_secs(90), sending)
+            .await
+            .expect("timed out sending the big file");
+        assert_eq!(seen.first(), Some(&BigUploadState::Encrypting));
+        assert!(
+            seen.iter()
+                .any(|state| matches!(state, BigUploadState::Uploading { .. })),
+            "{seen:?}"
+        );
+
+        // The other session reads it.
+        let reading = async {
+            loop {
+                other.sync_once(SyncSettings::default()).await.unwrap();
+                let room = other.get_room(&room_id).expect("the room");
+                let found = room.messages(MessagesOptions::backward()).await.unwrap();
+                for event in found.chunk {
+                    let Ok(AnySyncTimelineEvent::MessageLike(
+                        AnySyncMessageLikeEvent::RoomMessage(SyncMessageLikeEvent::Original(
+                            message,
+                        )),
+                    )) = event.raw().deserialize()
+                    else {
+                        continue;
+                    };
+                    let MessageType::File(file) = message.content.msgtype else {
+                        continue;
+                    };
+                    if file.body != name {
+                        continue;
+                    }
+                    return file;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        };
+        let file = tokio::time::timeout(Duration::from_secs(60), reading)
+            .await
+            .expect("the other session never read the message");
+        assert!(matches!(file.source, MediaSource::Encrypted(_)));
+        assert_eq!(
+            file.info.as_ref().and_then(|info| info.size),
+            UInt::new(bytes.len() as u64)
+        );
+        let request = MediaRequestParameters {
+            source: file.source.clone(),
+            format: MediaFormat::File,
+        };
+        let fetched = other
+            .media()
+            .get_media_content(&request, false)
+            .await
+            .unwrap();
+        assert!(fetched == bytes, "the file came back different");
+
+        handle.send(MatrixCmd::Shutdown);
+        while events.recv().await.is_some() {}
+        if let Some(room) = other.get_room(&room_id) {
+            let _ = room.leave().await;
+        }
+        let _ = other.matrix_auth().logout().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
