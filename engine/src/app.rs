@@ -605,6 +605,9 @@ pub struct App {
     pub(crate) own_profile: Option<crate::matrix::OwnProfile>,
     user_info_requests: u64,
     recovery_prompted: bool,
+    /// This device needs the recovery key, and the popup that asks for it has not opened
+    /// yet: it waits for a pause in the typing (`recovery_prompt_tick`).
+    recovery_due: bool,
     /// Counts timeline requests; see `request_timeline`.
     generation: u64,
     /// Monotonic allocator shared by live timeline opens and speculative `/context` jumps.
@@ -1115,6 +1118,7 @@ impl App {
             own_profile: None,
             user_info_requests: 0,
             recovery_prompted: false,
+            recovery_due: false,
             generation: 0,
             next_gen: 0,
             auto_opened: true,
@@ -2984,6 +2988,7 @@ impl App {
         self.threads = Default::default();
         self.user_id = None;
         self.recovery_prompted = false;
+        self.recovery_due = false;
         self.verify = Default::default();
         self.logged_out = true;
         self.spaces.clear();
@@ -3855,10 +3860,12 @@ impl App {
             && (self.logged_out
                 || self.user_id.is_none()
                 || !self.rooms_received
-                || self.modal.is_some())
+                || self.modal.is_some()
+                || self.recovery_due)
         {
             // The wait for a missing room does not run behind a login or another
-            // popup: it starts again when the way is clear.
+            // popup (nor before the recovery key popup that waits for a pause in the
+            // typing): it starts again when the way is clear.
             self.startup_missing_since = None;
             return;
         }
@@ -4968,7 +4975,11 @@ impl App {
             self.show_toast(recovery::SAVE_FIRST);
             return;
         }
-        if !matches!(modal, Modal::Recovery(_)) {
+        if matches!(modal, Modal::Recovery(_)) {
+            // However it opened: the popup that waited for a pause in the typing is
+            // this one.
+            self.recovery_due = false;
+        } else {
             self.cancel_pending_jump();
         }
         self.composer.set_selection(None);
@@ -5054,7 +5065,8 @@ impl App {
         let Some(Modal::Recovery(form)) = &mut self.modal else {
             return;
         };
-        if form.busy || form.key.trim().is_empty() {
+        // Not in the first moment of a popup that opened by itself.
+        if form.busy || !form.armed() || form.key.trim().is_empty() {
             return;
         }
         form.busy = true;
@@ -5539,13 +5551,16 @@ impl App {
                 self.search_check_room();
                 self.maybe_open_startup_target();
             }
+            // News of a session that has ended must not ask the next one for its key.
+            MatrixEvent::Recovery(_) if self.logged_out => {}
             MatrixEvent::Recovery(status) => {
-                // Takes precedence over the emoji picker, never over the login form.
-                let free = matches!(self.modal, None | Some(Modal::Emoji(_)));
-                if status == RecoveryStatus::NeedsKey && !self.recovery_prompted && free {
-                    self.recovery_prompted = true;
-                    self.open_modal(Modal::Recovery(RecoveryForm::default()));
-                }
+                // The latest word counts: a device that got its keys meanwhile (by a
+                // verification) is not asked for the key any more. Asked once a session.
+                // A popup for it that is open already (by hand) is the one asked.
+                self.recovery_due = status == RecoveryStatus::NeedsKey
+                    && !self.recovery_prompted
+                    && !matches!(self.modal, Some(Modal::Recovery(_)));
+                self.recovery_prompt_tick();
             }
             MatrixEvent::RecoverResult(Ok(())) => {
                 if matches!(self.modal, Some(Modal::Recovery(_))) {
@@ -5554,6 +5569,7 @@ impl App {
                 // Asked and answered: not asked for again this session, also when the
                 // window was opened by hand before any prompt.
                 self.recovery_prompted = true;
+                self.recovery_due = false;
                 self.show_toast("Encrypted history unlocked");
                 self.maybe_open_startup_target();
             }
@@ -7563,6 +7579,7 @@ impl App {
         self.gallery_back();
         self.end_lost_gallery_walk();
         self.maybe_open_startup_target();
+        self.recovery_prompt_tick();
         self.recovery_tick();
         self.devices_watch();
         self.keywords_watch();
@@ -9525,7 +9542,11 @@ mod tests {
         });
         assert!(app.modal.is_none());
         app.on_matrix(MatrixEvent::Recovery(RecoveryStatus::NeedsKey));
+        // The login was typed a moment ago: asked at the pause.
+        assert!(app.modal.is_none());
+        pause_typing(&mut app);
         assert!(matches!(app.modal, Some(Modal::Recovery(_))));
+        arm_recovery(&mut app);
         type_text(&mut app, "EsTc 1234");
         app.on_event(key(KeyCode::Enter));
         app.on_matrix(MatrixEvent::RecoverResult(Err("bad key".into())));
@@ -9535,6 +9556,7 @@ mod tests {
         assert!(app.modal.is_none());
         // Asked once per session only.
         app.on_matrix(MatrixEvent::Recovery(RecoveryStatus::NeedsKey));
+        pause_typing(&mut app);
         assert!(app.modal.is_none());
 
         // A new login starts clean and asks again; the prompt replaces the emoji picker
@@ -9552,6 +9574,8 @@ mod tests {
         app.on_event(alt('e'));
         app.help_open = true;
         app.on_matrix(MatrixEvent::Recovery(RecoveryStatus::NeedsKey));
+        assert!(matches!(app.modal, Some(Modal::Emoji(_))));
+        pause_typing(&mut app);
         assert!(matches!(app.modal, Some(Modal::Recovery(_))));
         assert!(!app.help_open);
         type_text(&mut app, "abc");
@@ -9582,6 +9606,182 @@ mod tests {
         assert!(app.modal.is_none());
         app.on_matrix(MatrixEvent::Recovery(RecoveryStatus::NeedsKey));
         assert!(app.modal.is_none());
+        pause_typing(&mut app);
+        assert!(app.modal.is_none());
+    }
+
+    /// The user paused typing (rather than waiting for it), and the tick saw it.
+    fn pause_typing(app: &mut App) {
+        app.verify.last_key = Instant::now().checked_sub(crate::verify::TYPING_PAUSE);
+        app.on_tick();
+    }
+
+    /// The guard time of the recovery key popup that opened by itself is over (rather
+    /// than waited for).
+    fn arm_recovery(app: &mut App) {
+        if let Some(Modal::Recovery(form)) = &mut app.modal {
+            form.armed_at = Instant::now().checked_sub(crate::verify::GUARD);
+        }
+    }
+
+    /// The recovery key popup does not open in the middle of typing (what is typed
+    /// would go into its key field, and an Enter would send it as a key): it waits for
+    /// the pause, and so does a room given on the command line.
+    #[test]
+    fn the_recovery_key_is_asked_for_at_a_pause_in_the_typing() {
+        let (mut app, mut terminal, mut commands) = connected();
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:example.org".into(),
+        });
+        app.on_matrix(MatrixEvent::Rooms(vec![
+            summary("!a:example.org", "Alpha", RoomCategory::Room, 0),
+            summary("!b:example.org", "Beta", RoomCategory::Room, 0),
+        ]));
+        drain(&mut commands);
+        assert_eq!(app.focus, Pane::Composer);
+        type_text(&mut app, "Lounge");
+        app.on_matrix(MatrixEvent::Recovery(RecoveryStatus::NeedsKey));
+        assert!(app.modal.is_none());
+        // A room given on the command line waits too: the key comes first.
+        app.startup_target = Some("!b:example.org".into());
+        type_text(&mut app, " plans");
+        app.on_tick();
+        assert!(app.modal.is_none());
+        assert_eq!(app.composer.text(), "Lounge plans");
+        assert!(app.startup_target.is_some());
+        // The Enter sends the message, not a key.
+        app.on_event(key(KeyCode::Enter));
+        assert!(app.composer.is_empty());
+        let sent = drain(&mut commands);
+        assert!(!sent.iter().any(|command| command == "Recover"), "{sent:?}");
+        app.on_tick();
+        assert!(app.modal.is_none());
+
+        // The pause: asked now, with an empty key field.
+        pause_typing(&mut app);
+        let Some(Modal::Recovery(form)) = &app.modal else {
+            panic!("not asked at the pause: {:?}", app.modal);
+        };
+        assert!(form.key.is_empty());
+        redraw(&mut app, &mut terminal);
+        find(&terminal, "Unlock");
+        assert!(app.startup_target.is_some());
+        // Later: the room given opens, and the popup is not asked again this session.
+        app.on_event(key(KeyCode::Esc));
+        assert!(app.modal.is_none());
+        assert!(app.startup_target.is_none());
+        assert_eq!(app.room_id().as_deref(), Some("!b:example.org"));
+        app.on_matrix(MatrixEvent::Recovery(RecoveryStatus::NeedsKey));
+        pause_typing(&mut app);
+        assert!(app.modal.is_none());
+        assert!(!app.recovery_due);
+
+        // Not over another popup, nor the login form: it waits for them to close.
+        let (mut app, _terminal, _commands) = connected();
+        app.on_event(key(KeyCode::F(2)));
+        app.on_matrix(MatrixEvent::Recovery(RecoveryStatus::NeedsKey));
+        pause_typing(&mut app);
+        assert!(matches!(app.modal, Some(Modal::Settings(_))));
+        app.on_event(key(KeyCode::Esc));
+        assert!(app.modal.is_none());
+        pause_typing(&mut app);
+        assert!(matches!(app.modal, Some(Modal::Recovery(_))));
+        let (mut app, _terminal, _commands) = connected();
+        app.modal = Some(Modal::Login(LoginForm::default()));
+        app.on_matrix(MatrixEvent::Recovery(RecoveryStatus::NeedsKey));
+        pause_typing(&mut app);
+        assert!(matches!(app.modal, Some(Modal::Login(_))));
+
+        // A device that got its keys before the pause (by a verification) is not
+        // asked.
+        let (mut app, _terminal, _commands) = connected();
+        type_text(&mut app, "hi");
+        app.on_matrix(MatrixEvent::Recovery(RecoveryStatus::NeedsKey));
+        app.on_matrix(MatrixEvent::Recovery(RecoveryStatus::Ready));
+        pause_typing(&mut app);
+        assert!(app.modal.is_none());
+        // Nor is the next session, for news of the one that ended.
+        type_text(&mut app, "hi");
+        app.on_matrix(MatrixEvent::Recovery(RecoveryStatus::NeedsKey));
+        app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+        app.on_matrix(MatrixEvent::Recovery(RecoveryStatus::NeedsKey));
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:example.org".into(),
+        });
+        pause_typing(&mut app);
+        assert!(app.modal.is_none());
+    }
+
+    /// An Enter (or a click on Unlock) right as the popup opened by itself was meant
+    /// for what was there before: it sends nothing. After the guard time it does.
+    #[test]
+    fn an_enter_right_as_the_recovery_prompt_opens_sends_no_key() {
+        let (mut app, mut terminal, mut commands) = connected();
+        drain(&mut commands);
+        app.on_matrix(MatrixEvent::Recovery(RecoveryStatus::NeedsKey));
+        // Nobody typing: at once.
+        assert!(matches!(app.modal, Some(Modal::Recovery(_))));
+        type_text(&mut app, "EsTc 1234");
+        app.on_event(key(KeyCode::Enter));
+        redraw(&mut app, &mut terminal);
+        let (col, row) = find(&terminal, " Unlock ");
+        app.on_event(click(col + 1, row));
+        assert_eq!(commands_sent(&mut commands), Vec::<String>::new());
+        let Some(Modal::Recovery(form)) = &app.modal else {
+            panic!("the popup closed: {:?}", app.modal);
+        };
+        assert!(!form.busy);
+        assert_eq!(form.key.as_str(), "EsTc 1234");
+        assert!(form.armed_at.is_some_and(|at| at > Instant::now()));
+        // Its guard time is the set-up offer's.
+        assert!(!RecoveryForm::prompted().armed());
+        assert!(
+            RecoveryForm::prompted()
+                .armed_at
+                .is_some_and(|at| at <= Instant::now() + crate::verify::GUARD)
+        );
+
+        arm_recovery(&mut app);
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(commands_sent(&mut commands), ["Recover"]);
+        assert!(matches!(&app.modal, Some(Modal::Recovery(form)) if form.busy));
+    }
+
+    /// Opened by hand ("Verify this device" from the palette or the status line, with
+    /// no other device to ask) the popup is there at once, typing or not, and Unlock
+    /// counts at once: the user asked for it.
+    #[test]
+    fn the_recovery_key_popup_opened_by_hand_is_there_at_once() {
+        let (mut app, _terminal, mut commands) = connected();
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:example.org".into(),
+        });
+        app.on_matrix(MatrixEvent::Security(crate::matrix::Security {
+            device: crate::matrix::DeviceTrust::Unverified,
+            identity: crate::matrix::Identity::Present,
+            other_devices: false,
+            recovery: RecoveryStatus::NeedsKey,
+            ..Default::default()
+        }));
+        type_text(&mut app, "draft");
+        assert!(app.verify.typing());
+        drain(&mut commands);
+        app.perform(Action::StartVerification);
+        let Some(Modal::Recovery(form)) = &app.modal else {
+            panic!("not opened by hand: {:?}", app.modal);
+        };
+        assert!(form.armed_at.is_none() && form.armed());
+        type_text(&mut app, "EsTc 1234");
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(commands_sent(&mut commands), ["Recover"]);
+        // A "needs the key" arriving while it is open does not open a second one
+        // later.
+        app.on_matrix(MatrixEvent::RecoverResult(Err("bad key".into())));
+        app.on_matrix(MatrixEvent::Recovery(RecoveryStatus::NeedsKey));
+        app.on_event(key(KeyCode::Esc));
+        assert!(app.modal.is_none());
+        pause_typing(&mut app);
+        assert!(app.modal.is_none(), "{:?}", app.modal);
     }
 
     #[test]
@@ -12030,6 +12230,7 @@ mod tests {
         app.on_matrix(MatrixEvent::Recovery(
             crate::matrix::RecoveryStatus::NeedsKey,
         ));
+        arm_recovery(&mut app);
         type_text(&mut app, "EsTj abcd");
         app.on_event(ctrl_key(KeyCode::Left));
         type_text(&mut app, "MID ");

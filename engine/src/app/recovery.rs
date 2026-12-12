@@ -7,7 +7,7 @@ use crate::devices::{Click, KeysPopup, KeysStage, key_file_path};
 use crate::input::{KeyCode, KeyModifiers};
 use crate::lineedit::{EditKeys, LineEdit};
 use crate::matrix::{DevicesCmd, MatrixCmd, RecoveryOutcome, RecoveryStatus};
-use crate::modal::Modal;
+use crate::modal::{Modal, RecoveryForm};
 use crate::recovery::{
     KEY_BUTTONS, LEAVE_AGAIN, Leave, Refusal, SaveForm, SetUpForm, SetUpStep, ShownKey,
     key_file_name, key_file_text, reset_refusal, set_up_refusal,
@@ -615,6 +615,25 @@ impl App {
             // Not opened after all: kept for the next tick.
             _ => self.devices.pending_key = Some(shown),
         }
+        self.dirty = true;
+    }
+
+    /// Called a few times a second, and when the worker says this device needs the
+    /// recovery key: opens the popup that asks for it, once a session. It waits until
+    /// the user pauses typing (what they type would go into its key field, and an Enter
+    /// would send it as a key), and it never opens over the login form or another popup
+    /// but the emoji picker. Its Unlock counts only after the guard time.
+    pub(super) fn recovery_prompt_tick(&mut self) {
+        if !self.recovery_due
+            || self.recovery_prompted
+            || self.logged_out
+            || self.verify.typing()
+            || !matches!(self.modal, None | Some(Modal::Emoji(_)))
+        {
+            return;
+        }
+        self.recovery_prompted = true;
+        self.open_modal(Modal::Recovery(RecoveryForm::prompted()));
         self.dirty = true;
     }
 
