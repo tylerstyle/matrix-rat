@@ -80,9 +80,7 @@ use crate::lineedit::{EditKeys, EditOutcome, LineEdit};
 use crate::matrix::{
     MatrixCmd, MatrixEvent, MatrixHandle, RecoveryStatus, RoomCategory, RoomSummary, SyncStatus,
 };
-use crate::modal::{
-    EmojiPicker, LoginForm, Modal, Pick, RecoveryForm, ReportForm, Setting, SettingsMenu,
-};
+use crate::modal::{EmojiPicker, LoginForm, Modal, Pick, ReportForm, Setting, SettingsMenu};
 use crate::model::{
     ItemRef, Message, MsgKind, OWN_NAME, Reaction, Room, RoomKind, SendState, demo_rooms,
 };
@@ -7727,6 +7725,7 @@ pub(super) fn validate_avatar_source(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::modal::RecoveryForm;
     use crate::ui;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
