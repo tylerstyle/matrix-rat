@@ -292,8 +292,9 @@ no analytics, and nothing loaded from another origin.
 - **Terminal-only features** stay in the terminal app: converting HEVC videos (see Good to
   know), local transcripts, translations and summaries, writing in `$EDITOR`, searching
   across all rooms (`Ctrl-G`), opening a picture or file in the system's viewer (`O`; the
-  browser offers `"Download original"`), theme files of your own, and the agent commands
-  (`serve`, `mcp`).
+  browser offers `"Download original"`), theme files of your own, exporting and importing
+  room keys to a file, the agent commands (`serve`, `mcp`) and the
+  [`push-gateway`](#a-push-gateway-for-your-server).
 
 **The address rule (origin security).** A browser keeps a site's storage per origin, and
 the app shares its origin (`https://tergelius.de`) with the rest of that site. A script
@@ -1461,8 +1462,8 @@ cargo test write_screenshots -- --ignored   # regenerate the terminal pictures a
 
 The code is a Cargo workspace of three packages: the `matrix-rat` command at the root
 (`src/main.rs`), the library it runs on, `matrix-rat-engine` in `engine/` (the app, the
-drawing, the Matrix worker, the terminal shell and `serve`), and `matrix-rat-web` in `web/`,
-the browser's page around the engine. The commands above are run at the root and cover all
+drawing, the Matrix worker, the terminal shell, `serve` and the push gateway), and
+`matrix-rat-web` in `web/`, the browser's page around the engine. The commands above are run at the root and cover all
 three (the browser's package is checked and tested natively, and its code with clippy for
 `wasm32-unknown-unknown`); the browser app itself is built with
 `nix-shell web/shell.nix --run 'cd web && trunk build --release --cargo-profile web'`.
