@@ -31,7 +31,18 @@ Only **who wrote in which room, never what**: the room's ID and name, the event'
      --key /var/lib/matrix-rat-push/vapid.key \
      --subject mailto:you@example.org
    ```
-   It needs no Matrix login and no profile, creates no folders, and can run as an unprivileged service without a home directory (for example, a systemd `DynamicUser` with the key passed via `LoadCredential`). It serves until `SIGTERM` or `Ctrl-C`, then stops accepting new requests and waits up to 15 seconds for in-flight deliveries to finish. If the HTTP listener fails, it exits non-zero so `Restart=on-failure` restarts it.
+   It needs no Matrix login and no profile, creates no folders, and can run as an unprivileged service without a home directory. Because `keygen` writes the key with mode `0600` owned by whoever ran it, a systemd `DynamicUser` service should pass the key via `LoadCredential` instead of reading `/var/lib/…` directly:
+   ```ini
+   [Service]
+   DynamicUser=yes
+   LoadCredential=vapid.key:/var/lib/matrix-rat-push/vapid.key
+   ExecStart=/path/to/matrix-rat push-gateway run \
+     --listen 127.0.0.1:8787 \
+     --key ${CREDENTIALS_DIRECTORY}/vapid.key \
+     --subject mailto:you@example.org
+   Restart=on-failure
+   ```
+   It serves until `SIGTERM` or `Ctrl-C`, then stops accepting new requests and waits up to 15 seconds for in-flight deliveries to finish. If the HTTP listener fails, it exits non-zero so `Restart=on-failure` restarts it.
 
 3. **Expose it through your reverse proxy — for your homeserver only:**
    Proxy `https://<your-server>/_matrix/push/v1/notify` to the gateway's `--listen` address, **restricting access to your homeserver's own IP address** (see [Why a public address that only the server may use](#why-a-public-address-that-only-the-server-may-use)).

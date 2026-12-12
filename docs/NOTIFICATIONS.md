@@ -42,14 +42,14 @@ Without Web Push enabled, a closed tab receives no notifications, and Android ma
 ### Requirements
 
 - **Your account's homeserver must offer a push gateway for this app.** At each browser login, matrix-rat checks your account's own server at `https://<your-server>/.well-known/matrix/client` for a `de.tergelius.matrix_rat.push` entry.
-  - If your server does not announce one, the setting is greyed out (`"Your server offers no push for this app."`), and nothing leaves your browser for push.
+  - If your server does not announce one, the setting is greyed out (`"Your server offers no push for this app."`), and nothing leaves your browser for push — people on other servers get no push, and any gateway never sees anything of them.
   - If you run your own homeserver, see [A push gateway for your server](PUSH-GATEWAY.md) to set up `matrix-rat push-gateway`.
 - **iPhone and iPad:** Requires **iOS / iPadOS 16.4 or later** and the app added to your Home Screen (**Safari → Share → Add to Home Screen**). Regular Safari tabs cannot receive Web Push; the setting explains this when opened in a Safari tab.
 - **Android and desktop:** Works in browsers with the Push API (Chrome, Edge, Firefox, Safari).
 
 ### Turning it on and off
 
-- **Switching on:** One tap asks the browser for notification permission (if not already granted), subscribes with your browser's push service (Apple, Google, Mozilla, or Microsoft) using your server's VAPID public key, and registers this device's pusher with your homeserver.
+- **Switching on:** One tap asks the browser for notification permission (if not already granted), subscribes with your browser's push service (Apple, Google, Mozilla, or Microsoft) using your server's VAPID public key, and sends that subscription's endpoint URL and encryption keys to your homeserver, which stores them as this device's pusher.
 - **Switching off:** Turning off **Settings → Notifications when closed**, logging out, or revoking the site's notification permission in your browser removes the push subscription, clears the service worker's tag key, and tells your homeserver to delete this device's pusher.
 
 ### Privacy
@@ -69,7 +69,7 @@ Your **homeserver's push rules** decide which messages trigger a push (mentions,
 ## Notification keywords and Do not disturb
 
 - **Notification keywords** (**Settings → Notification keywords**, or `Ctrl-P` → `keywords`): Words that notify you like a mention and highlight the room badge. They are stored as push rules on your homeserver, so Element and your other Matrix clients share the same list automatically. Press `Enter` to add a keyword, `Del` twice to remove the selected one.
-- **Do not disturb** (**Settings → Do not disturb**, `do_not_disturb = true`, or `Ctrl-P` → `dnd`): Silences in-app notifications until turned off (the status line shows when it is active). Does not suppress server-side Web Push notifications while the browser tab is closed.
+- **Do not disturb** (**Settings → Do not disturb**, `do_not_disturb = true`, or `Ctrl-P` → `dnd`): Silences matrix-rat's own notifications (desktop, terminal, and the open browser tab) until turned off (the status line shows when it is active). Does not suppress server-side Web Push notifications while the browser tab is closed.
 
 ---
 

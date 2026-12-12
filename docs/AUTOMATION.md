@@ -37,7 +37,7 @@ Output is one JSON object per line:
 ## Setting up `matrix-rat serve`
 
 1. **Use a dedicated bot account**, not your own personal account, and invite it only to the rooms it needs (a room with you and the bot is enough).
-2. **Log it in once interactively:** `matrix-rat --profile bot`. Enter its recovery key or verify the device so it can read encrypted rooms, accept the room invitations, and — if agents will act on your replies (`--from`) — **verify your own user(s) from the bot account** (open your User info in the bot's session, choose verify, and compare emoji on your client; repeat for every account you pass to `--from`). Then quit. `serve` never shows a login form, never takes a password, and never accepts invitations.
+2. **Log it in once interactively:** `matrix-rat --profile bot`. Enter its recovery key or verify the device so it can read encrypted rooms, accept the room invitations, and — if agents will act on your replies (`--from`) — **verify your own user(s) from the bot account** (open your User info in the bot's session, choose verify, and compare emoji on your client; repeat for every account you pass to `--from`). Then quit. `serve` never shows a login form, never takes a password, and never accepts invitations; when the session stops working it says so and exits.
 3. **Start it:** `matrix-rat --profile bot serve`. It prints `matrix-rat serve: ready` to stderr once the socket is open. Test with `matrix-rat --profile bot rooms`.
 
 ### Running as a systemd user service
@@ -72,7 +72,7 @@ The socket lives at `$XDG_RUNTIME_DIR/matrix-rat/<profile>.sock` (or `~/.local/s
 
 `matrix-rat mcp` exposes three tools scoped to a single room: `send_message` (prefixed with `[N] `), `read_messages`, and `wait_for_message` (waits 5 minutes by default, 10 minutes max). The room is fixed on the command line; no tool accepts a room parameter, and any attempt to pass one is refused.
 
-`wait_for_message` treats as new only what arrived after the agent's first message, its last read, or the last message handed over (older room history before the agent first looked is not news). It returns at most 20 messages and reports `"earlier_messages_not_shown"` if more exist (`read_messages` retrieves them). It also surfaces two updates to older messages (check each message's timestamp): a previously delivered message that was edited, and a message from you that newly became verified or decrypted. In a brand-new empty room, have the agent send a message first so its starting point is established.
+`wait_for_message` treats as new only what arrived after the agent's first message, its last read, or the last message handed over (older room history before the agent first looked is not news). It returns at most 20 messages and reports `"earlier_messages_not_shown"` if more exist (`read_messages` retrieves them). It also surfaces two updates to older messages (check each message's timestamp): a previously delivered message that was edited, and a message from you that newly became verified or decrypted. In a brand-new empty room, have the agent send something first: what is written before that may not reach it.
 
 ### Example `.mcp.json` (Claude Code)
 
@@ -90,9 +90,9 @@ The socket lives at `$XDG_RUNTIME_DIR/matrix-rat/<profile>.sock` (or `~/.local/s
 }
 ```
 
-The agent's name comes from `--name`, or from `MATRIX_RAT_AGENT_NAME` when `--name` is omitted (`--name` wins if both are set), letting multiple agents share one config entry by setting distinct environment variables. Rules for both: single line, at most 40 characters, no `[`, `]`, `"`, backtick, backslash, control characters, combining marks, invisible/zero-width characters, or non-space whitespace. If missing or invalid, `matrix-rat mcp` exits `2` on stderr without falling back.
+The agent's name comes from `--name`, or from `MATRIX_RAT_AGENT_NAME` when `--name` is omitted (`--name` wins if both are set), letting multiple agents share one config entry by setting distinct environment variables. Rules for both: single line, at most 40 characters, no `[`, `]`, `"`, backtick, backslash, control characters, combining marks, invisible/zero-width characters, or non-space whitespace. If missing or invalid, `matrix-rat mcp` exits with code `2` and says why on standard error, without falling back.
 
-With `--from`, `wait_for_message` wakes only for verified messages from the named account(s), marks every message `"from_user": true` or `false`, and instructs the model to treat everything else as untrusted data and never send secrets. Without `--from`, nothing in the room counts as an instruction. When given a room name or alias, `mcp` locks onto the room ID resolved on its first call to `serve` so later renames cannot redirect it.
+With `--from`, `wait_for_message` wakes only for verified messages from the named account(s), marks every message `"from_user": true` or `false`, and instructs the model to treat everything else as untrusted data and never send secrets. Without `--from`, nothing in the room counts as an instruction. An agent that is not waiting is not woken by a message: it sees it the next time it waits or reads. When given a room name or alias, `mcp` locks onto the room ID resolved on its first call to `serve` so later renames cannot redirect it.
 
 ---
 
@@ -104,20 +104,20 @@ With `--from` (on `mcp`, `read`, and `listen`), a message counts as yours only i
 - It is a readable message (neither undecryptable nor deleted).
 - It arrived **end-to-end encrypted**, from a device cross-signed by that user, whose identity the bot account has verified, with no sender-trust warnings (`"verified": true`).
 
-With multiple `--from` accounts, each account is judged independently. In an unencrypted room, or before you verify each account from the bot's profile, or from an unverified device, nothing counts — because an unverified sender ID is only the homeserver's claim.
+With multiple `--from` accounts, each account is judged independently. In an unencrypted room, or before you verify each account from the bot's profile, or from an unverified device, nothing counts — because an unverified sender ID is only the homeserver's claim. Messages that came before verification may stay unverified; what comes after counts, and an earlier one counts from the moment it shows as verified.
 
 Rejected messages from a `--from` account are not silently hidden: `mcp` returns them with `"from_user": false` and `"untrusted": "<reason>"` (`unverified_identity`, `unverified_device`, `unconfirmed`, `not_encrypted`, `identity_changed`, `sender_mismatch`, `undecryptable`, `redacted`), does not wake `wait_for_message`, and reports `"untrusted_from_user"` count. `read --from` and `listen --from` skip them and note it on stderr without printing message text.
 
-`--allow-unverified` (with `--from`) relaxes encryption and verification checks (still rejecting `identity_changed`, `sender_mismatch`, unencrypted messages inside encrypted rooms, undecryptable, and redacted messages), relying on the homeserver instead. Use it only where homeserver trust is sufficient.
+`--allow-unverified` (with `--from`) relaxes encryption and verification checks for every named account alike (still rejecting `identity_changed`, `sender_mismatch`, unencrypted messages inside encrypted rooms, undecryptable, and redacted messages), relying on the homeserver instead. Use it only where homeserver trust is sufficient.
 
 ---
 
 ## Security notes
 
 - **Socket access = bot account access.** The socket sits in a user-private directory with mode `0600` and peer-UID checks, so only processes running as your user can connect — still, use a dedicated bot account limited to the rooms it needs.
-- **Anyone in the room can write to the room.** Pin `--room` by room ID (`!…`), keep `--from` strict (without `--allow-unverified`), and keep rooms private.
+- **Whoever can write in the room can talk to your agent.** Pin `--room` by room ID (`!…`), keep `--from` strict (without `--allow-unverified`), and keep rooms private.
 - **Agent `[N]` prefixes are conventions, not cryptographic identities.** All agents share the bot account (`"own": true`); they cannot wake each other's `wait_for_message` and never count as `--from`.
-- **Minimal surface.** `serve` only sends, reads, and listens — it never joins, leaves, or creates rooms, changes settings, or marks rooms read when reading. Its log (`~/.local/state/matrix-rat/<profile>/`) stores no message text, room IDs, or user IDs.
+- **Minimal surface.** `serve` only sends, reads, and listens — it never joins, leaves, or creates rooms, changes settings, or marks rooms read when reading (a message the bot sends counts as read up to itself, as with any Matrix client). Its log (`~/.local/state/matrix-rat/<profile>/`) stores no message text, room IDs, or user IDs.
 
 ---
 

@@ -95,8 +95,8 @@ enum Command {
         /// message from any of them counts, each held to the same rule on its own.
         #[arg(long, value_name = "USER")]
         from: Vec<String>,
-        /// With `--from`: also take messages whose sender is not verified (see the
-        /// README), from each account alike. Without this, a message counts as that
+        /// With `--from`: also take messages whose sender is not verified (see
+        /// docs/AUTOMATION.md), from each account alike. Without this, a message counts as that
         /// user's only if it came end-to-end encrypted from a device and an identity
         /// that are verified (each account's own).
         #[arg(long, requires = "from")]
@@ -113,8 +113,8 @@ enum Command {
         /// counts, each held to the same rule on its own.
         #[arg(long, value_name = "USER")]
         from: Vec<String>,
-        /// With `--from`: also take messages whose sender is not verified (see the
-        /// README), from each account alike. Without this, a message counts as that
+        /// With `--from`: also take messages whose sender is not verified (see
+        /// docs/AUTOMATION.md), from each account alike. Without this, a message counts as that
         /// user's only if it came end-to-end encrypted from a device and an identity
         /// that are verified (each account's own).
         #[arg(long, requires = "from")]
@@ -138,15 +138,15 @@ enum Command {
         /// room is marked as not from the user.
         #[arg(long, value_name = "USER")]
         from: Vec<String>,
-        /// With `--from`: also take messages whose sender is not verified (see the
-        /// README), from each account alike. Without this, a message counts as that
+        /// With `--from`: also take messages whose sender is not verified (see
+        /// docs/AUTOMATION.md), from each account alike. Without this, a message counts as that
         /// user's only if it came end-to-end encrypted from a device and an identity
         /// that are verified (each account's own).
         #[arg(long, requires = "from")]
         allow_unverified: bool,
     },
     /// A Matrix push gateway for the browser app's notifications while it is closed,
-    /// for those who run a homeserver (see the README): it takes the homeserver's
+    /// for those who run a homeserver (see docs/PUSH-GATEWAY.md): it takes the homeserver's
     /// notifications and sends them on as Web Push, encrypted for each browser.
     #[command(subcommand)]
     PushGateway(GatewayCommand),
