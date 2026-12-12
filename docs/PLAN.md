@@ -10,7 +10,8 @@ what comes next. It is kept current. Two things that used to live here have thei
 - the log of every review: [`docs/REVIEW-LOG.md`](REVIEW-LOG.md), with the reviews in
   [`docs/reviews/`](reviews/).
 
-Last brought up to date: 2026-12-11, with 1.6 planned (§6.1); releases up to 1.5.0. The plans of 0.8 and
+Last brought up to date: 2026-12-12, with 1.6 merged on main (all eleven items of §6.1), its
+release check under way; releases up to 1.5.0. The plans of 0.8 and
 0.9 moved to [`docs/history/`](history/) on 2026-11-20, the road to 1.0 on
 2026-11-21, the plan of 1.1.0 on 2026-11-28, the plan of 1.2.0 on 2026-11-30, the plan of
 1.3.0 on 2026-12-02, the plan of 1.4.0 on 2026-12-04, the plan of 1.5.0 on 2026-12-11.
@@ -57,6 +58,7 @@ Not goals: calls, widgets, creating or deactivating accounts, a Windows build.
 | 1.4.2 | 2026-12-04 | An Enter key (`↵`) on the phone's key bar between `Alt` and `←` (the user's idea): with the on-screen keyboard closed the arrows pick and `↵` acts (a Settings row changes, a room opens, a menu item runs); in the message box it does what the phone keyboard's Enter does (Settings > Enter on phones: a line break, or send), and `Alt` then `↵` is always a line break. The bar's shrink cascade became a table of steps (`Ctrl` to `Ctl` and `☰` to `≡` before the keys get narrower). And nothing more is asked of a room that is no longer joined: no read receipts, no older messages, no member list (the server refused them after a leave, also one from another device; on Tuwunel this failed the headless check). A room new to the session no longer shows as "Empty Room": the app no longer asks the SDK to work out a room's name while a sync answer is being stored (that early answer could overwrite the right name until the room's next update; on Tuwunel it failed the headless check now and then since 1.4.1); `Room::display_name` is banned in `clippy.toml`. |
 | 1.4.3 | 2026-12-08 | Three fixes from use, built on 1.4.2 (the 1.5 work stays on main): room pictures in the browser no longer swap places after scrolling (seen on the iPad; each picture is scaled by the app and put on its own canvas, nothing shared); "Join a room" and "Browse public rooms" are one entry (the user's decision): an address or a link goes to its room's preview or the person's profile, words search this server's public rooms and matrix.org's when it has none for them; a bridged room says "via Signal" in its header (read from `m.bridge`), the label "sent on the sender's behalf" is gone from its bridge's messages, and a real mismatch keeps a short ⚠ in the warning colour. |
 | 1.5.0 | 2026-12-09 | Videos play in the browser, in its own player, and the browser records voice messages once **Settings → Record voice messages** is on; an iPhone's `.mov` goes out as an MP4 so bridges take it, and the terminal app converts an HEVC video to H.264 with ffmpeg; **Media and files** lists a room's pictures, videos and files in both apps; sending a video from an iPhone no longer runs the page out of memory, and the browser sends at most 64 MB a file from a phone or tablet (100 MB from a computer); room pictures stay while the message menu is open, a person's shared rooms fill in on a fresh login, and a message already read no longer notifies a second time. |
+| 1.6.0 | 2026-12-12 <!-- TODO: the date of the tag --> | Key backup and recovery set up in both apps (shown once, "I've saved it"; a new recovery key from a verified device; one offer after login), a room's warning when someone's encryption identity changes (Accept, Withdraw verification), replaced rooms that lead to the room they continue in and **Upgrade room…**, notices in a muted style with `/notice` to send one, tables aligned with box-drawing borders, the edit history in Message details, playback speed (1× to 2×, `X`), a larger emoji picker with recently used emoji and a category bar. In the browser: files of up to 100 MiB from phones too, a file over 50 MB read, encrypted and uploaded in slices around the send queue; notifications while the app is closed (Web Push), through `matrix-rat push-gateway` on the user's own server, never with the text. The Unlock prompt no longer takes typed text; a refusal rounds the file up and the limit down. ratatui-image 12, cargo-deny 0.22.3; the server tests run on Continuwuity and Tuwunel 2.1. |
 
 Each release is a tag, a release with notes, the Nix package in the NUR with a binary cache,
 and (from 0.7.0) archives for x86-64 and ARM64 Linux; from 1.2.0 also the browser app, on
@@ -67,7 +69,7 @@ package `matrix-rat-web`, pinned by hash. GitHub mirrors branches and tags only.
 
 ## 3. How it is built
 
-About 315,000 lines of Rust with its tests, in a Cargo workspace since 1.2.0: the package
+About 345,000 lines of Rust with its tests, in a Cargo workspace since 1.2.0: the package
 `matrix-rat` at the root is the terminal app (`src/main.rs`, the command line),
 `matrix-rat-engine` in `engine/` the library with everything else, which also builds for the
 browser, and `matrix-rat-web` in `web/` the browser's page around it. Before, one package: a binary crate up to 1.0.3, in 1.1 a library and the binary (945
@@ -79,7 +81,9 @@ and 6 doc-tests in vendored `ratzilla` and 277 headless browser checks; 2235 and
 with 36 tests of the browser build's tools and 23 of the release workflow, and 290 headless
 browser checks; 2253 and 84 at 1.4.1; 2265 and 84 at 1.4.2, with 37 tests of the browser build's
 tools and 294 headless browser checks; 2286 and 85 at 1.4.3; 2503 and 86 at 1.5.0, with 37 tests of the browser build's tools, 27 of the
-release workflow and 346 headless browser checks; besides 13 measurements that are run by hand).
+release workflow and 346 headless browser checks; 2759 at 1.6.0, with 37 tests of the browser build's
+tools and 27 of the release workflow<!-- TODO: the server tests and the headless checks at 1.6.0 -->;
+besides 13 measurements that are run by hand).
 
 **Stack.** `matrix-sdk`, `matrix-sdk-ui` and `matrix-sdk-base` 0.20.0 (0.19.1 up to 1.0.3),
 and in the browser since 1.5.0 `matrix-sdk-indexeddb` 0.20.0 too, all pinned exactly (every
@@ -90,7 +94,8 @@ for code colours; `nucleo-matcher` for fuzzy search; `toml` and `toml_edit` for 
 theme files; `insta` for snapshots. In the browser: vendored patched `ratzilla` in `web/vendor/ratzilla/`
 (its DOM grid with CSSOM diffing and `webgl2`/`canvas` disabled by default),
 `wasm-bindgen` and `web-sys`, `createImageBitmap` and `<canvas>` overlays for pictures, the SDK's IndexedDB stores; `jpeg-decoder` decodes large photos
-scaled down in both apps.
+scaled down in both apps. Since 1.6.0 the push gateway (terminal binary only): `axum` for its route, RustCrypto's
+`p256` and `aes-gcm` for Web Push's encryption (RFC 8291) and its signed token (VAPID, RFC 8292).
 Rust 1.99 or newer.
 
 **The two halves.**
@@ -136,6 +141,7 @@ Rust 1.99 or newer.
 | Worker | `engine/src/matrix/mod.rs` (session loop), `rooms.rs` (timelines), `manage.rs` (rooms and their settings), `spaces.rs`, `left.rs` (rooms left in a session), `session.rs` and `keyring.rs` (login and the store key), `verify.rs`, `devices.rs`, `search.rs`, `notify.rs` |
 | Desktop | `engine/src/notify.rs`, `engine/src/portal.rs` (dark/light), `engine/src/focus.rs` (window focus), `engine/src/clipboard.rs`, `engine/src/editor.rs` |
 | Config, themes, keys | `engine/src/config.rs`, `engine/src/theme.rs`, `themes/`, `contrib/themes/`, `engine/src/keymap.rs` |
+| Push (since 1.6.0) | `engine/src/push.rs` (what the browser app asks and keeps), `engine/src/app/push.rs`, `engine/src/matrix/push.rs` (the server's `.well-known`, the pusher), `engine/src/push/gateway.rs` and `engine/src/push/gateway/` (`matrix-rat push-gateway`), `web/sw.js` (shows the pushes) |
 | Browser | `web/src/*.rs` (the page: start, the session lock, the grid's shell, pointer and keys, the field, the key bar, files, notifications, avatars, the viewport, updates), `web/sw.js` (the service worker), `web/index.html`, `web/tools/` (build checks), `web/check/` (the headless check); in the engine `engine/src/platform.rs`, `engine/src/rt.rs`, `engine/src/keybar.rs` and `engine/src/matrix/auth/` (the browser's session, OAuth by redirect) |
 
 ## 4. How the work is done
@@ -219,7 +225,7 @@ it would ship: the user, 2026-11-20); the plans of 1.1.0 to 1.5.0 in
 [`history/1.3-plan.md`](history/1.3-plan.md), [`history/1.4-plan.md`](history/1.4-plan.md) and
 [`history/1.5-plan.md`](history/1.5-plan.md).
 
-### 6.1 1.6 (planned)
+### 6.1 1.6 (merged on main, release check under way)
 
 Decided by the user on 2026-12-11 ("Sounds all very good. Do it!"), after a joint proposal by both agents (an audit
 of dependencies, the server and Matrix, then the feature-parity list of 2026-12-09) and a round of questions on every
@@ -229,8 +235,9 @@ since 1.5.0 (the agents' standards, a PLAN line) go out with 1.6, not before.
 The housekeeping branch comes first; the rest follow as branches of their own, the other agent reviewing each. Items 10
 and 11 change the user's server too: its half (the upload limit, the push gateway's service, the Caddy route, the
 `.well-known` entry) goes to the server's configuration once the code is reviewed (the user's OK, 2026-12-11). The
-server tests run on Continuwuity, Tuwunel 2.0 and 2.1 before the release; items 10 and 11 get the user's iPhone and
-iPad check after the merge.
+server tests run on Continuwuity and Tuwunel 2.1 before the release (Tuwunel 2.0 was retired with item 1: no NixOS
+channel carries it any more); items 10 and 11 get the user's iPhone and iPad check after the merge. All eleven were
+merged on main on 2026-12-11 and 12-12, each reviewed by the other agent (`docs/REVIEW-LOG.md`).
 
 1. **Housekeeping.** `cargo update` (38 compatible crates); ratatui-image 12.0.0 (sliced pictures no longer cut at
    top and bottom, tmux passthrough; it takes ratatui 0.30, ours; 13 waits until it is stable); cargo-deny 0.22.3 in
@@ -264,7 +271,8 @@ iPad check after the merge.
    plus one hint after login on an account without a backup, which can be dismissed. The recovery key is shown once,
    grouped, with Copy and Save as .txt; closing needs "I've saved it"; no passphrase. "Reset recovery key" while this
    device is verified. A backup that an older client left on the server without secret storage needs its own path
-   (to be read in the SDK first). Resetting the whole identity stays Later.
+   (to be read in the SDK first; as built, matrix-rat neither uses nor replaces it, and says to connect it in that
+   app or to verify with a device that uses it). Resetting the whole identity stays Later.
 9. **Identity changes.** When a person's identity changed: a banner in the room and a mark in the person's details;
    it never blocks sending (matrix-sdk 0.20 shares room keys with all devices, `CollectStrategy::AllDevices`).
    "Accept" for an unverified person (pinning the new identity), "Withdraw verification" for a verified one; one
@@ -273,7 +281,8 @@ iPad check after the merge.
 10. **Big uploads in the browser, and 100 MiB on the server.** Files above about 50 MB (the figure set by a
     measurement on the iPhone) take a new path: slices of the picked file are encrypted in Rust (AES-CTR, with the
     SHA-256 over the ciphertext kept as it goes), gathered in a `Blob`, and sent with `fetch` and the session's
-    token, around the SDK's send queue (Safari and Firefox cannot stream a request body); the message then goes
+    token, around the SDK's send queue (Safari and Firefox cannot stream a request body; as built, with
+    `XMLHttpRequest`, which reports the upload's progress); the message then goes
     through the send queue. Smaller files keep the send queue (kept for retries, in order). A big upload lives while
     the page is open and in front (iOS pauses a page that is left; Matrix has no resumable upload): Retry reuses the
     picked file while the page lives, after a reload the file is picked again. Text written meanwhile goes out at
@@ -379,8 +388,12 @@ iPad check after the merge.
   from a new invitation. Left as it is on the reviewer's advice.
 - **Signing another session out** on a homeserver that has handed its accounts to an
   authentication service goes through that service's page; the app only links there.
-- **Key backup and recovery are not created here**, only used; setting them up needs another
-  client (planned for 1.6, §6.1 item 8).
+- **Room keys cannot be exported or imported in the browser**: matrix-sdk 0.20 offers both only
+  outside the browser, with a file path. There the history is unlocked with the recovery key or
+  by verifying from another device. Key backup and recovery are set up here since 1.6, in both
+  apps (§6.1 item 8); a key backup that another app made without recovery is neither used nor
+  replaced, and resetting the whole encryption identity (every device and the recovery key lost)
+  still needs another client, such as Element.
 - **Verification by another person in a direct chat** has not been tried on real hardware.
 - **The ARM64 binary** was built and reported its version on the build runner. No ARM machine is at
   hand (the user, 2026-12-04); the 1.4.2 release binary ran under user-mode emulation (qemu-aarch64 with
