@@ -1,6 +1,7 @@
 //! Application state and input handling. The event loop is the shell's (`shell::terminal`).
 
 mod attach;
+mod big_upload;
 mod code;
 pub mod collect;
 mod commands;
@@ -793,6 +794,8 @@ pub struct App {
     pub(crate) threads: thread::Threads,
     /// Files waiting in the composer to be sent.
     pub(crate) attach: attach::AttachState,
+    /// Big files of ours on their way in the browser, around the send queue.
+    pub(crate) big_uploads: big_upload::BigUploads,
     /// What of the unsent text is in the store, to have it back after a restart.
     drafts: drafts::Drafts,
     /// The "new" line of the open room, and rooms marked as unread by hand.
@@ -933,6 +936,7 @@ impl std::fmt::Debug for App {
             .field("images", &self.images)
             .field("threads", &self.threads)
             .field("attach", &self.attach)
+            .field("big_uploads", &self.big_uploads)
             .field("drafts", &self.drafts)
             .field("unread", &self.unread)
             .field("complete", &self.complete)
@@ -1222,6 +1226,7 @@ impl App {
             images: crate::images::ImageStore::new(crate::images::Graphics::halfblocks()),
             threads: Default::default(),
             attach: Default::default(),
+            big_uploads: Default::default(),
             drafts: Default::default(),
             unread: Default::default(),
             complete: Default::default(),
@@ -1359,7 +1364,9 @@ impl App {
         let mut sent_sum = 0u128;
         let mut total_sum = 0u128;
         let mut consider = |room_idx: Option<usize>, m: &Message| {
+            // A big file's stand-in: counted below, in whichever room it goes to.
             if m.state == SendState::Sending
+                && m.local.is_none()
                 && (m.upload.is_some() || m.file.is_some() || m.image.is_some())
             {
                 first_room = first_room.or(room_idx);
@@ -1381,6 +1388,16 @@ impl App {
             let room_idx = self.open_index();
             for m in thread.room_messages() {
                 consider(room_idx, m);
+            }
+        }
+        for (room_idx, upload) in self.big_upload_progress() {
+            first_room = first_room.or(room_idx);
+            any = true;
+            if let Some((sent, total)) = upload
+                && total > 0
+            {
+                sent_sum += u128::from(sent.min(total));
+                total_sum += u128::from(total);
             }
         }
         if !any {
@@ -3036,6 +3053,8 @@ impl App {
         self.images.clear();
         self.previews.clear();
         self.attach.clear();
+        // The worker stops them with the session.
+        self.big_uploads.clear();
         self.drafts = Default::default();
         self.unread = Default::default();
         self.complete.reset_session();
@@ -3293,6 +3312,9 @@ impl App {
         self.timeline = TimelineState::default();
         self.row_cache = None;
         self.timeline_rev += 1;
+        // Its big uploads show at once, before its timeline comes again: their stand-ins
+        // were taken out of its messages while another room was open.
+        self.show_big_uploads();
         self.request_timeline();
         self.set_focus(Pane::Composer);
     }
@@ -4395,6 +4417,10 @@ impl App {
     }
 
     fn delete_message(&mut self, index: usize) {
+        // A big file of ours on its way: cancelled, or discarded if it failed.
+        if self.drop_big_upload_at(index) {
+            return;
+        }
         match self.messages().get(index) {
             None => return,
             // A change of ours that could not be sent is discarded, on anyone's message:
@@ -4677,6 +4703,12 @@ impl App {
                         .and_then(|i| self.messages().get(i))
                         .is_some_and(Message::failed_any) =>
             {
+                // A big file of ours: tried again with the file the page holds.
+                if let Some(at) = self.timeline.selected
+                    && self.retry_big_upload_at(at)
+                {
+                    return;
+                }
                 let selected = self.timeline.selected.and_then(|i| self.messages().get(i));
                 // A send whose file was lost: trying again cannot help, and is not asked
                 // for. What works is said again.
@@ -5615,6 +5647,7 @@ impl App {
                 {
                     let messages = self.place_unread_line(messages, detached.is_some());
                     let messages = self.thread_snapshot(messages, reached_start);
+                    let messages = self.with_big_uploads(messages, detached.is_some());
                     let same_timeline = self.timeline.generation == Some(generation);
                     self.apply_timeline(messages, same_timeline);
                     self.timeline.generation = Some(generation);
@@ -5757,6 +5790,7 @@ impl App {
             MatrixEvent::UploadLimit(bytes) => self.attach.limit = Some(bytes),
             MatrixEvent::FilesNotSent { send, reason } => self.on_files_not_sent(send, reason),
             MatrixEvent::FilesSent(send) => self.on_files_sent(send),
+            MatrixEvent::BigUpload(update) => self.on_big_upload(update),
             MatrixEvent::RoomMembers {
                 room_id,
                 members,
@@ -7737,6 +7771,7 @@ pub(super) fn validate_avatar_source(
         crate::files::Source::Bytes { name, data, .. } => {
             crate::upload::avatar_type(&crate::upload::bytes_name(name), data, limit).map(|_| ())
         }
+        crate::files::Source::Picked(file) => Err(crate::upload::too_large_for_a_picture(file)),
     }
 }
 
@@ -13773,6 +13808,30 @@ mod tests {
         redraw(&mut app, &mut terminal);
         assert!(app.row_cache.is_some());
 
+        // A big file on its way, with a caption, in answer to a message; and one that
+        // failed, for a reason the server gave.
+        let film = crate::upload::Chosen {
+            source: crate::files::Source::Picked(crate::files::PickedFile::from_bytes(
+                "/home/alice/launch codes.mov",
+                "video/quicktime",
+                vec![0; 9],
+            )),
+            name: "launch codes.mov".into(),
+            size: 9,
+        };
+        let scope = ("!hidden-room:example.org".to_owned(), None);
+        let caption = crate::format::parse("my private draft about the garden");
+        app.start_big_uploads(
+            &scope,
+            &[film.clone(), film],
+            Some(caption),
+            Some("$launch".into()),
+        );
+        app.on_big_upload(crate::matrix::BigUploadUpdate {
+            upload: 2,
+            attempt: 1,
+            state: crate::matrix::BigUploadState::Failed("private.example said no".into()),
+        });
         let mut shown = Vec::new();
         // A draft, and a mention being completed in it.
         app.on_room_members(

@@ -207,6 +207,19 @@ pub struct Message {
     /// The line of the room's creation, where the room continues an older one (it was
     /// made by an upgrade): it links back there.
     pub continues: bool,
+    /// Set for a big file of ours on its way in the browser (`app::big_upload`): no
+    /// event yet, only the app's stand-in for it at the end of the conversation.
+    pub local: Option<LocalUpload>,
+}
+
+/// What stands in for a big file of ours on its way, sent around the send queue
+/// (`matrix::big_upload`) until its message is in the queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LocalUpload {
+    /// The app's number for the upload.
+    pub id: u64,
+    /// Its slices are being encrypted: not uploading yet.
+    pub encrypting: bool,
 }
 
 /// Who deleted a message, and why.
@@ -297,6 +310,7 @@ impl fmt::Debug for Message {
             .field("utd", &self.utd)
             .field("deleted", &self.deleted)
             .field("continues", &self.continues)
+            .field("local", &self.local)
             .finish_non_exhaustive()
     }
 }
@@ -897,6 +911,9 @@ impl Message {
 
     /// What is shown after a message of ours that is on its way.
     pub fn sending_label(&self) -> String {
+        if self.local.is_some_and(|local| local.encrypting) {
+            return "◌ encrypting…".to_owned();
+        }
         match self.upload {
             Some((sent, total)) if total > 0 => {
                 format!("◌ uploading {}%", sent.min(total) * 100 / total)
@@ -950,6 +967,7 @@ impl Message {
         self.own
             && self.image.is_none()
             && self.file.is_none()
+            && self.local.is_none()
             && matches!(self.kind, MsgKind::Text | MsgKind::Emote)
     }
 

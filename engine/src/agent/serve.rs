@@ -558,6 +558,7 @@ impl Hub {
             | MatrixEvent::UploadLimit(_)
             | MatrixEvent::FilesNotSent { .. }
             | MatrixEvent::FilesSent(_)
+            | MatrixEvent::BigUpload(_)
             | MatrixEvent::RoomMembers { .. }
             | MatrixEvent::Manage(_)
             | MatrixEvent::SearchHistory(_)

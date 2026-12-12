@@ -245,7 +245,7 @@ impl App {
     /// A send was handed to the worker and not answered yet: at the end, the shell
     /// gives the worker longer to finish.
     pub fn sends_out(&self) -> bool {
-        self.attach.sends_out()
+        self.attach.sends_out() || self.big_uploads.running()
     }
 
     /// The files waiting to be sent to the open room.
@@ -286,6 +286,7 @@ impl App {
         let mut refusal = None;
         let mut videos = Vec::new();
         for file in files {
+            let too_large = self.size_refusal(&file.name, file.size);
             let waiting = self.attach.pending.entry(scope.clone()).or_default();
             // The same file, or a video converted from it.
             let converted = &self.attach.converted;
@@ -295,8 +296,7 @@ impl App {
             };
             if waiting.iter().any(same) {
                 refusal = Some(format!("{} is already attached", file.name));
-            } else if let Some(reason) = upload::too_large(&file.name, file.size, self.attach.limit)
-            {
+            } else if let Some(reason) = too_large {
                 refusal = Some(reason);
             } else {
                 if let Some(path) = file.path() {
@@ -594,12 +594,15 @@ impl App {
         for file in &files {
             let is_voice = self.attach.voice(file).is_some();
             let problem = match &file.source {
-                // In memory, as it was: only the server's limit may have come since.
-                Source::Bytes { .. } => upload::too_large(&file.name, file.size, self.attach.limit),
+                // In memory or held by the page, as it was: only the server's limit may
+                // have come since.
+                Source::Bytes { .. } | Source::Picked(_) => {
+                    self.size_refusal(&file.name, file.size)
+                }
                 Source::Path(path) => match upload::check(path) {
                     Ok(now) => {
                         let name = if is_voice { &file.name } else { &now.name };
-                        upload::too_large(name, now.size, self.attach.limit)
+                        self.size_refusal(name, now.size)
                     }
                     Err(_) if is_voice => {
                         Some("The voice message is no longer available".to_owned())
@@ -613,26 +616,49 @@ impl App {
             }
         }
 
+        // Big files the page holds go around the send queue, each on its own
+        // (`app::big_upload`); the others through it, together. The caption and the
+        // reply go with the first file of all, whichever way it goes.
+        let (big, queued): (Vec<Chosen>, Vec<Chosen>) = files
+            .iter()
+            .cloned()
+            .partition(|file| matches!(file.source, Source::Picked(_)));
+        let big_first = files
+            .first()
+            .is_some_and(|file| matches!(file.source, Source::Picked(_)));
+        let (big_caption, big_reply, caption, reply_to) = if big_first {
+            (caption, reply_to, None, None)
+        } else {
+            (None, None, caption, reply_to)
+        };
+        let handed_text = if big_first {
+            String::new()
+        } else {
+            self.composer.text().to_owned()
+        };
         if self.matrix.is_some() {
             if let Some(open) = self.open_index() {
                 self.clear_marked_unread(open);
             }
-            self.attach.sends += 1;
-            self.send_matrix(MatrixCmd::SendFiles {
-                send: self.attach.sends,
-                room_id: room_id.clone(),
-                // A recording of ours goes as a voice message, any other file as
-                // what it is.
-                files: files
-                    .iter()
-                    .map(|file| crate::matrix::OutgoingFile {
-                        source: file.source.clone(),
-                        voice: self.attach.voice(file).map(|voice| voice.meta()),
-                    })
-                    .collect(),
-                caption,
-                reply_to,
-            });
+            if !queued.is_empty() {
+                self.attach.sends += 1;
+                self.send_matrix(MatrixCmd::SendFiles {
+                    send: self.attach.sends,
+                    room_id: room_id.clone(),
+                    // A recording of ours goes as a voice message, any other file as
+                    // what it is.
+                    files: queued
+                        .iter()
+                        .map(|file| crate::matrix::OutgoingFile {
+                            source: file.source.clone(),
+                            voice: self.attach.voice(file).map(|voice| voice.meta()),
+                        })
+                        .collect(),
+                    caption,
+                    reply_to,
+                });
+            }
+            self.start_big_uploads(&scope, &big, big_caption, big_reply);
         } else {
             // Demo mode: everything happens locally.
             let replied = match self.compose_mode {
@@ -666,11 +692,13 @@ impl App {
         }
         self.stop_draft_audio();
         self.attach.pending.remove(&scope);
-        if self.matrix.is_some() {
+        if self.matrix.is_some() && !queued.is_empty() {
+            // What comes back if none of it can be sent: the text only if it was their
+            // caption.
             let handed = Handed {
                 scope,
-                files,
-                text: self.composer.text().to_owned(),
+                files: queued,
+                text: handed_text,
             };
             self.attach.handed.insert(self.attach.sends, handed);
         }

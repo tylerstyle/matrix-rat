@@ -111,6 +111,8 @@ pub(super) enum VoiceData {
 pub(crate) enum DraftKey {
     Path(std::path::PathBuf),
     Bytes(Arc<[u8]>),
+    /// A big file the browser holds (by its number): never a recording, never previewed.
+    Picked(u64),
 }
 
 impl PartialEq for DraftKey {
@@ -118,7 +120,8 @@ impl PartialEq for DraftKey {
         match (self, other) {
             (Self::Path(a), Self::Path(b)) => a == b,
             (Self::Bytes(a), Self::Bytes(b)) => Arc::ptr_eq(a, b),
-            (Self::Path(_), Self::Bytes(_)) | (Self::Bytes(_), Self::Path(_)) => false,
+            (Self::Picked(a), Self::Picked(b)) => a == b,
+            (Self::Path(_) | Self::Bytes(_) | Self::Picked(_), _) => false,
         }
     }
 }
@@ -130,6 +133,7 @@ impl DraftKey {
         match source {
             Source::Path(path) => Self::Path(path.clone()),
             Source::Bytes { data, .. } => Self::Bytes(Arc::clone(data)),
+            Source::Picked(file) => Self::Picked(file.id()),
         }
     }
 
@@ -137,7 +141,8 @@ impl DraftKey {
         match (self, source) {
             (Self::Path(path), Source::Path(other)) => path == other,
             (Self::Bytes(bytes), Source::Bytes { data, .. }) => Arc::ptr_eq(bytes, data),
-            (Self::Path(_), Source::Bytes { .. }) | (Self::Bytes(_), Source::Path(_)) => false,
+            (Self::Picked(id), Source::Picked(file)) => *id == file.id(),
+            (Self::Path(_) | Self::Bytes(_) | Self::Picked(_), _) => false,
         }
     }
 }
@@ -185,9 +190,7 @@ impl VoiceNote {
         match (&self.data, source) {
             (VoiceData::File(file), Source::Path(path)) => file.path() == path,
             (VoiceData::Bytes(bytes), Source::Bytes { data, .. }) => Arc::ptr_eq(bytes, data),
-            (VoiceData::File(_), Source::Bytes { .. }) | (VoiceData::Bytes(_), Source::Path(_)) => {
-                false
-            }
+            (VoiceData::File(_) | VoiceData::Bytes(_), _) => false,
         }
     }
 
@@ -786,7 +789,7 @@ impl App {
         let size = recording.size;
         let silent = recording.silent;
         let full = recording.full;
-        if let Some(reason) = crate::upload::too_large(VOICE_NAME, size, self.attach.limit) {
+        if let Some(reason) = self.size_refusal(VOICE_NAME, size) {
             self.show_toast(reason);
             return;
         }
@@ -2749,7 +2752,7 @@ mod tests {
                         assert_eq!(mime, "audio/ogg");
                         assert!(crate::audio::record::is_ogg_opus(data));
                     }
-                    Source::Path(_) => panic!("expected in-memory bytes"),
+                    Source::Path(_) | Source::Picked(_) => panic!("expected in-memory bytes"),
                 }
                 sent_voice = true;
             }

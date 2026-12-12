@@ -623,6 +623,7 @@ fn hash_message(message: &Message, h: &mut impl Hasher) {
         read_by,
         utd,
         deleted,
+        local,
         continues,
     } = message;
     id.hash(h);
@@ -776,6 +777,8 @@ fn hash_message(message: &Message, h: &mut impl Hasher) {
             }
         }
     }
+    // "encrypting…" is drawn from it.
+    local.hash(h);
 }
 
 fn hash_image(image: &ImageInfo, h: &mut impl Hasher) {

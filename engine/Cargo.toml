@@ -123,14 +123,22 @@ jiff = { version = "1.0.3", default-features = false, features = ["std", "js"] }
 gloo-timers = { version = "0.4.1", features = ["futures"] }
 wasm-bindgen-futures = "0.4.80"
 # The browser's session (matrix/auth/browser.rs): its storage, random numbers, the page's
-# address, IndexedDB's databases and the console. The versions Cargo.lock has already.
+# address, IndexedDB's databases and the console; and a big file's upload
+# (matrix/big_upload/browser.rs): the picked file, read in slices, the encrypted slices
+# gathered in a Blob, and XMLHttpRequest, which tells how far an upload is. The versions
+# Cargo.lock has already.
 wasm-bindgen = "0.2.130"
 js-sys = "0.3.107"
 web-sys = { version = "0.3.107", features = [
   "AbortController",
   "AbortSignal",
+  "Blob",
+  "BlobPropertyBag",
   "Crypto",
   "Document",
+  "Event",
+  "EventTarget",
+  "File",
   "Headers",
   "IdbFactory",
   "IdbOpenDbRequest",
@@ -138,6 +146,7 @@ web-sys = { version = "0.3.107", features = [
   "Location",
   "MessageChannel",
   "MessagePort",
+  "ProgressEvent",
   "ReferrerPolicy",
   "Request",
   "RequestCredentials",
@@ -146,6 +155,9 @@ web-sys = { version = "0.3.107", features = [
   "Response",
   "Storage",
   "Window",
+  "XmlHttpRequest",
+  "XmlHttpRequestEventTarget",
+  "XmlHttpRequestUpload",
   "console",
 ] }
 # PKCE's S256 challenge and base64url for a login by the browser (matrix/auth/oauth.rs);

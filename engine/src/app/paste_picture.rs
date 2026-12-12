@@ -80,7 +80,7 @@ impl App {
             self.restore_draft_for(&scope);
         } else if self.rooms.iter().any(|room| room.id == scope.0) {
             // The user went elsewhere meanwhile: it waits where it was asked for.
-            if let Some(reason) = upload::too_large(&file.name, file.size, self.attach.limit) {
+            if let Some(reason) = self.size_refusal(&file.name, file.size) {
                 return self.show_toast(reason);
             }
             self.attach

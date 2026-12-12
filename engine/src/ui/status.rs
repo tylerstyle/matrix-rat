@@ -702,6 +702,11 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
                     );
                 }
             }
+            // A big file of ours on its way: Del stops it, nothing is sent.
+            Pane::Timeline if app.selected_big_upload_running() => {
+                push_action(&mut hints, Context::Timeline, A::Delete, "cancel upload");
+                push_action(&mut hints, Context::Timeline, A::Back, "back");
+            }
             Pane::Timeline if app.selected_failed() => {
                 // A send whose file was lost is not tried again: it can only be discarded.
                 if !app.selected_lost() {

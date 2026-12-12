@@ -867,6 +867,7 @@ fn whole(message: &Message) -> String {
         read_by,
         utd,
         deleted,
+        local,
         continues,
     } = message;
     let item = item.as_ref().map(|item| match item {
@@ -993,7 +994,8 @@ fn whole(message: &Message) -> String {
          file {file:?}; thread {thread:?}; poll {poll:?}; upload {upload:?}; \
          send error {send_error:?} {send_lost}; edit error {edit_error:?}; delete error {delete_error:?}; \
          held {held}; shield {shield:?}; mentions {mentions:?}; \
-         read by {readers:?} {total}; utd {utd:?}; deleted {deleted:?}; continues {continues}"
+         read by {readers:?} {total}; utd {utd:?}; deleted {deleted:?}; continues {continues}; \
+         local {local:?}"
     )
 }
 

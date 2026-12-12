@@ -23,9 +23,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use matrix_rat_engine::engine::{
-    App, AudioEnd, ColorScheme, Config, InputEvent, Instant, KeyEvent, KeyModifiers, MatrixEvent,
-    MatrixHandle, MissedTickBehavior, MouseEvent, NothingHere, NotificationFailure,
-    NotificationPermission, OsRequest, PHONE_SEND_LIMIT, PageColors, Paths, Picked, PictureKind,
+    App, AudioEnd, BROWSER_SEND_LIMIT, ColorScheme, Config, InputEvent, Instant, KeyEvent,
+    KeyModifiers, MatrixEvent, MatrixHandle, MissedTickBehavior, MouseEvent, NothingHere,
+    NotificationFailure, NotificationPermission, OsRequest, PageColors, Paths, Picked, PictureKind,
     Platform, PlayerEvent, PlayerUpdate, PushSubscribeFailure, PushSubscription, ReadyNotices,
     RecordUpdate, SecretStoreMode, Storage, StorageEstimate, TextKind, UpdateBanner, VideoEvent,
     VideoUpdate, WorkerOptions, Zeroizing, browser_login_offered, draw, interval, sleep_until,
@@ -764,13 +764,13 @@ impl Shell {
         Ok(shell)
     }
 
-    /// The most one file the app sends ([`App::send_limit`]: 64 MB on a phone or tablet,
-    /// 100 MB on a computer): no larger file is read. While the app is busy (never
-    /// between two of its tasks), a phone's, the smaller.
+    /// The most one file the app sends ([`App::send_limit`]: 100 MiB, or the server's
+    /// limit where that is smaller): no larger file is read. While the app is busy
+    /// (never between two of its tasks), the browser's own; the app checks again.
     pub(crate) fn send_limit(&self) -> u64 {
         self.app
             .try_borrow()
-            .map_or(PHONE_SEND_LIMIT, |app| app.send_limit())
+            .map_or(BROWSER_SEND_LIMIT, |app| app.send_limit())
     }
 
     #[cfg(feature = "bench-pictures")]

@@ -90,19 +90,18 @@ pub const fn browser_download_limit(phone: bool) -> u64 {
     }
 }
 
-/// Most one file a phone or tablet sends from the browser: 64 MB (decimal). A touch
-/// screen is a coarse pointer, as for [`crate::video::PHONE_MAX_FILE`]. The page holds
-/// the file whole, and the SDK's copies to encrypt and upload it: some five times its
-/// size at once, which a phone's tab does not survive for much larger ones (1.4.3 lost a
-/// 50 MB video's send on an iPhone). 1.6 lifts it with a streaming upload.
-pub const PHONE_SEND_LIMIT: u64 = 64 * 1000 * 1000;
+/// Most one file the browser sends, on a phone or tablet as on a computer: 100 MiB,
+/// or the server's limit where that is smaller (`App::send_limit`). The terminal sends
+/// from its disk, up to what the server takes.
+pub const BROWSER_SEND_LIMIT: u64 = 100 * 1024 * 1024;
 
-/// Most one file the browser sends for the current pointer class: [`PHONE_SEND_LIMIT`]
-/// (64 MB) on a phone or tablet, [`LARGE_FILE`] (100 MB) on a computer. The terminal
-/// sends from its disk, up to what the server takes.
-pub const fn browser_send_limit(phone: bool) -> u64 {
-    if phone { PHONE_SEND_LIMIT } else { LARGE_FILE }
-}
+/// Files larger than this go the browser's own way (PLAN §6.1 item 10): read slice by
+/// slice, encrypted as they come, gathered outside the app's memory and uploaded around
+/// the SDK's send queue ([`PickedFile`], `matrix::big_upload`). Smaller ones are held
+/// whole and go through the send queue, which takes some five times a file's size at
+/// once (1.4.3 lost a 50 MB video's send on an iPhone). About 50 MB: the figure for a
+/// measurement on an iPhone to settle.
+pub const BIG_FILE: u64 = 50 * 1000 * 1000;
 
 /// Poster thumbnail extracted from a video frame in the browser before upload.
 #[derive(Clone, PartialEq, Eq)]
@@ -149,8 +148,9 @@ impl std::fmt::Debug for VideoMeta {
 
 /// Where a file to send comes from: a path on this machine's disk (the terminal: typed,
 /// dropped, pasted, recorded), or its bytes in memory (the browser: its file picker, a
-/// paste or a drop, docs/WEB-PHASE-2.md §4). Either goes wherever a file is sent: the
-/// composer's chips, [`crate::matrix::OutgoingFile`] and the two avatar commands.
+/// paste or a drop, docs/WEB-PHASE-2.md §4), or a big file the browser holds for us
+/// ([`PickedFile`]). Each goes wherever a file is sent: the composer's chips,
+/// [`crate::matrix::OutgoingFile`] and the two avatar commands (which refuse a big one).
 #[derive(Clone, PartialEq, Eq)]
 pub enum Source {
     /// A file on this machine's disk, read when it is sent.
@@ -170,6 +170,9 @@ pub enum Source {
         /// when the picked file is a video (fail-open: `None` on any decode/codec failure).
         video: Option<VideoMeta>,
     },
+    /// A file larger than [`BIG_FILE`] that the browser picked: it holds the file, read
+    /// in slices only as it is sent.
+    Picked(PickedFile),
 }
 
 /// Hand-written: a path or a name can say a lot about the user, and the content is
@@ -179,6 +182,7 @@ impl std::fmt::Debug for Source {
         match self {
             Self::Path(_) => f.write_str("Path"),
             Self::Bytes { data, .. } => write!(f, "Bytes({} bytes)", data.len()),
+            Self::Picked(file) => write!(f, "Picked({} bytes)", file.size()),
         }
     }
 }
@@ -188,9 +192,197 @@ impl Source {
     pub fn path(&self) -> Option<&Path> {
         match self {
             Self::Path(path) => Some(path),
-            Self::Bytes { .. } => None,
+            Self::Bytes { .. } | Self::Picked(_) => None,
         }
     }
+}
+
+/// A big file the browser's file picker (or a paste, or a drop) gave: more than
+/// [`BIG_FILE`], so not read into memory. The page holds the file itself (its `File`,
+/// which reads it from the disk when asked); this names it, with what the page said of
+/// it. Clones are the same file; the page lets go of it when the last one goes. Only
+/// while the page lives: a reload loses it, and the user picks it again.
+#[derive(Clone)]
+pub struct PickedFile(Arc<HeldFile>);
+
+/// What a [`PickedFile`] says of its file.
+struct HeldFile {
+    /// Its number in [`held`]: what the browser holds is found by it.
+    id: u64,
+    /// Its name as it was given (the browser's `File.name`): cleaned before it is
+    /// shown or sent ([`crate::upload::bytes_name`]).
+    name: String,
+    /// Its type as it was given (the browser's `File.type`), maybe empty: a hint only.
+    mime: String,
+    size: u64,
+    /// What the browser found of a video (its size, length and a poster frame).
+    video: Option<VideoMeta>,
+    /// The file itself, natively: only tests make one there.
+    #[cfg(not(target_family = "wasm"))]
+    bytes: Arc<[u8]>,
+}
+
+impl Drop for HeldFile {
+    fn drop(&mut self) {
+        held::release(self.id);
+    }
+}
+
+impl PartialEq for PickedFile {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.id == other.0.id
+    }
+}
+
+impl Eq for PickedFile {}
+
+/// Hand-written: the name is the user's; the size says enough.
+impl std::fmt::Debug for PickedFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PickedFile({} bytes)", self.0.size)
+    }
+}
+
+impl PickedFile {
+    /// The browser's `file`, called `name`, of type `mime`, `size` bytes long, with what
+    /// was found of it if it is a video.
+    #[cfg(target_family = "wasm")]
+    pub fn new(
+        file: web_sys::File,
+        name: String,
+        mime: String,
+        size: u64,
+        video: Option<VideoMeta>,
+    ) -> Self {
+        let id = held::keep(file);
+        Self(Arc::new(HeldFile {
+            id,
+            name,
+            mime,
+            size,
+            video,
+        }))
+    }
+
+    /// A file of these bytes, as the browser would hold it.
+    #[cfg(test)]
+    pub(crate) fn from_bytes(name: &str, mime: &str, bytes: Vec<u8>) -> Self {
+        Self(Arc::new(HeldFile {
+            id: held::next(),
+            name: name.to_owned(),
+            mime: mime.to_owned(),
+            size: bytes.len() as u64,
+            video: None,
+            bytes: bytes.into(),
+        }))
+    }
+
+    /// A file said to be `size` bytes long that holds none: for what looks only at the
+    /// size, such as the app's limits (a test needs no 100 MB for them).
+    #[cfg(test)]
+    pub(crate) fn sized(name: &str, mime: &str, size: u64) -> Self {
+        Self(Arc::new(HeldFile {
+            id: held::next(),
+            name: name.to_owned(),
+            mime: mime.to_owned(),
+            size,
+            video: None,
+            bytes: Vec::new().into(),
+        }))
+    }
+
+    /// The same, with what the browser found of a video.
+    #[cfg(test)]
+    pub(crate) fn with_video(self, video: VideoMeta) -> Self {
+        let held = &self.0;
+        Self(Arc::new(HeldFile {
+            id: held::next(),
+            name: held.name.clone(),
+            mime: held.mime.clone(),
+            size: held.size,
+            video: Some(video),
+            bytes: Arc::clone(&held.bytes),
+        }))
+    }
+
+    /// Its number: the same for every clone.
+    pub(crate) fn id(&self) -> u64 {
+        self.0.id
+    }
+
+    /// Its name as it was given (to be cleaned: [`crate::upload::bytes_name`]).
+    pub fn name(&self) -> &str {
+        &self.0.name
+    }
+
+    /// Its type as it was given, maybe empty.
+    pub fn mime(&self) -> &str {
+        &self.0.mime
+    }
+
+    pub fn size(&self) -> u64 {
+        self.0.size
+    }
+
+    /// What the browser found of it, if it is a video.
+    pub fn video(&self) -> Option<&VideoMeta> {
+        self.0.video.as_ref()
+    }
+
+    /// The browser's file, while the page holds it (as long as this lives).
+    #[cfg(target_family = "wasm")]
+    pub(crate) fn file(&self) -> Option<web_sys::File> {
+        held::get(self.0.id)
+    }
+
+    /// The file itself, natively (only tests make one there).
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn bytes(&self) -> &Arc<[u8]> {
+        &self.0.bytes
+    }
+}
+
+/// The browser's files that [`PickedFile`]s name, by their numbers: the page's own
+/// objects stay on the page's thread, and out of the app's types (which go between
+/// threads natively).
+mod held {
+    #[cfg(any(target_family = "wasm", test))]
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[cfg(any(target_family = "wasm", test))]
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+
+    #[cfg(any(target_family = "wasm", test))]
+    pub(super) fn next() -> u64 {
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+
+    #[cfg(target_family = "wasm")]
+    thread_local! {
+        static FILES: std::cell::RefCell<std::collections::HashMap<u64, web_sys::File>> =
+            std::cell::RefCell::default();
+    }
+
+    #[cfg(target_family = "wasm")]
+    pub(super) fn keep(file: web_sys::File) -> u64 {
+        let id = next();
+        FILES.with_borrow_mut(|files| files.insert(id, file));
+        id
+    }
+
+    #[cfg(target_family = "wasm")]
+    pub(super) fn get(id: u64) -> Option<web_sys::File> {
+        FILES.with_borrow(|files| files.get(&id).cloned())
+    }
+
+    #[cfg(target_family = "wasm")]
+    pub(super) fn release(id: u64) {
+        FILES.with_borrow_mut(|files| files.remove(&id));
+    }
+
+    /// Natively the bytes are the file's own (`HeldFile::bytes`): nothing is held here.
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) fn release(_id: u64) {}
 }
 
 impl From<PathBuf> for Source {
@@ -202,11 +394,11 @@ impl From<PathBuf> for Source {
 /// A file a shell was given (from the browser's file picker, a paste or a drop), as
 /// [`crate::engine::App::on_files`] takes it.
 pub enum Picked {
-    /// Read: in the browser a [`Source::Bytes`].
+    /// Taken: in the browser a [`Source::Bytes`], or a [`Source::Picked`] for a file
+    /// larger than [`BIG_FILE`].
     Read(Source),
-    /// Not read, being larger than the browser sends ([`browser_send_limit`]): it
-    /// would sit in memory whole. `App` says why it was not taken; the shell need not
-    /// read it for that. A size of 0: it could not be read.
+    /// Not taken, being larger than the browser sends (`App::send_limit`). `App` says
+    /// why; the shell need not read it for that. A size of 0: it could not be read.
     TooLarge { name: String, size: u64 },
 }
 
