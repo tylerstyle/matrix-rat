@@ -2,9 +2,9 @@
 //! worker for the message's source, and the keys and clicks inside it.
 
 use super::App;
-use crate::details::{DetailsPopup, DetailsView, SourceState};
+use crate::details::{DetailsPopup, DetailsView, EditHistoryState, SourceState};
 use crate::input::{KeyCode, KeyModifiers};
-use crate::matrix::{EventSource, MatrixCmd};
+use crate::matrix::{EditHistory, EventSource, MatrixCmd};
 use crate::modal::Modal;
 use crate::model::ItemRef;
 
@@ -27,17 +27,27 @@ impl App {
         let room_encrypted = self.room().is_some_and(|room| room.encrypted);
         let message = &self.messages()[index];
         let item = message.item.clone();
+        let edited = message.edited;
         let mut popup = DetailsPopup::new(message, room_encrypted, self.read_markers, request);
         let ask = match (&item, self.matrix.is_some()) {
             (Some(ItemRef::Event(_)), true) => true,
             (_, false) => {
                 popup.source = SourceState::Missing("The demo has no source to show".into());
+                if edited {
+                    popup.history =
+                        EditHistoryState::Failed("The demo has no edit history to show".into());
+                }
                 false
             }
             _ => {
                 popup.source = SourceState::Missing(
                     "This message has not reached the server yet, so it has no source".into(),
                 );
+                if edited {
+                    popup.history = EditHistoryState::Failed(
+                        "This message has not reached the server yet".into(),
+                    );
+                }
                 false
             }
         };
@@ -45,9 +55,16 @@ impl App {
         if ask && let (Some(room_id), Some(item)) = (self.room_id(), item) {
             self.send_matrix(MatrixCmd::FetchSource {
                 request,
-                room_id,
-                item,
+                room_id: room_id.clone(),
+                item: item.clone(),
             });
+            if edited {
+                self.send_matrix(MatrixCmd::FetchEditHistory {
+                    request,
+                    room_id,
+                    item,
+                });
+            }
         }
     }
 
@@ -60,6 +77,14 @@ impl App {
             && popup.request == request
         {
             popup.set_source(result);
+        }
+    }
+
+    pub(super) fn on_edit_history(&mut self, request: u64, result: Result<EditHistory, String>) {
+        if let Some(Modal::Details(popup)) = &mut self.modal
+            && popup.request == request
+        {
+            popup.set_edit_history(result);
         }
     }
 
@@ -449,5 +474,117 @@ mod tests {
         let text = screen(&mut app, &mut terminal);
         assert!(text.contains("Reactions"), "{text}");
         assert!(text.contains("Alice, Bob, and 2 more"), "{text}");
+    }
+
+    #[test]
+    fn edited_message_asks_for_history_drops_stale_replies_and_renders_snapshot() {
+        use crate::matrix::{EditHistory, EditVersion};
+
+        let (mut app, mut terminal, mut commands) = connected();
+        let mut edited = message("e1", false, ItemRef::Event("$e1:example.org".into()));
+        edited.edited = true;
+        edited.body = "third revision".into();
+        app.on_matrix(MatrixEvent::Timeline {
+            room_id: ROOM.into(),
+            generation: app.generation,
+            messages: vec![edited],
+            reached_start: false,
+            detached: None,
+        });
+        while commands.try_recv().is_ok() {}
+
+        app.perform(Action::Focus(crate::action::Pane::Timeline));
+        app.timeline.selected = Some(0);
+        app.perform(Action::MessageDetails);
+        let request = popup(&app).request;
+        let asked: Vec<String> = std::iter::from_fn(|| commands.try_recv().ok())
+            .map(|command| command.describe())
+            .collect();
+        assert_eq!(
+            asked,
+            [
+                format!("FetchSource(request {request})"),
+                format!("FetchEditHistory(request {request})"),
+            ]
+        );
+        assert!(matches!(popup(&app).history, EditHistoryState::Loading));
+
+        // Stale answer for another request is ignored.
+        app.on_matrix(MatrixEvent::EditHistory {
+            request: request + 99,
+            result: Ok(EditHistory {
+                versions: vec![EditVersion {
+                    body: "wrong message".into(),
+                    timestamp: None,
+                    original: true,
+                    undecryptable: false,
+                    shield: None,
+                }],
+                stopped: None,
+            }),
+        });
+        assert!(matches!(popup(&app).history, EditHistoryState::Loading));
+
+        // Matching answer renders newest first with original marked.
+        // Use None timestamps in the snapshot so it does not depend on local timezone.
+        app.on_matrix(MatrixEvent::Source {
+            request,
+            result: Ok(Box::new(EventSource {
+                kind: SourceKind::Decrypted,
+                json: "{}".into(),
+                edit_json: Some("{}".into()),
+                edited_at: None,
+                cut: false,
+                reactions: Vec::new(),
+            })),
+        });
+        app.on_matrix(MatrixEvent::EditHistory {
+            request,
+            result: Ok(EditHistory {
+                versions: vec![
+                    EditVersion {
+                        body: "third revision".into(),
+                        timestamp: None,
+                        original: false,
+                        undecryptable: false,
+                        shield: None,
+                    },
+                    EditVersion {
+                        body: "second revision".into(),
+                        timestamp: None,
+                        original: false,
+                        undecryptable: false,
+                        shield: None,
+                    },
+                    EditVersion {
+                        body: "first revision".into(),
+                        timestamp: None,
+                        original: false,
+                        undecryptable: false,
+                        shield: None,
+                    },
+                    EditVersion {
+                        body: "original message".into(),
+                        timestamp: None,
+                        original: true,
+                        undecryptable: false,
+                        shield: None,
+                    },
+                ],
+                stopped: None,
+            }),
+        });
+        let text = screen(&mut app, &mut terminal);
+        assert!(text.contains("History"), "{text}");
+        assert!(text.contains("latest"), "{text}");
+        assert!(text.contains("third revision"), "{text}");
+        assert!(text.contains("Esc close"), "{text}");
+        // Scroll down to see the original version too (popups scroll at 80x24).
+        app.on_event(key(KeyCode::End));
+        let scrolled = screen(&mut app, &mut terminal);
+        assert!(scrolled.contains("original message"), "{scrolled}");
+        assert!(scrolled.contains("· original"), "{scrolled}");
+        app.on_event(key(KeyCode::Home));
+        insta::assert_snapshot!("edited_message_details", screen(&mut app, &mut terminal));
     }
 }

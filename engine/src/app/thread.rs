@@ -522,7 +522,8 @@ impl App {
                 | MatrixCmd::Redact { item, .. }
                 | MatrixCmd::Retry { item, .. }
                 | MatrixCmd::Discard { item, .. }
-                | MatrixCmd::FetchSource { item, .. } => {
+                | MatrixCmd::FetchSource { item, .. }
+                | MatrixCmd::FetchEditHistory { item, .. } => {
                     matches!(item, ItemRef::Event(id) if id == root)
                 }
                 MatrixCmd::VotePoll { poll_event_id, .. }
@@ -587,6 +588,7 @@ impl App {
                 | MatrixCmd::CancelUserSearch
                 | MatrixCmd::Devices(_)
                 | MatrixCmd::Keywords(_)
+                | MatrixCmd::Identity(_)
                 | MatrixCmd::Saved(_)
                 | MatrixCmd::FetchUserProfile { .. }
                 | MatrixCmd::SetOwnDisplayName { .. }
@@ -623,6 +625,7 @@ impl App {
                 | MatrixCmd::Discard { .. }
                 | MatrixCmd::RetryDecryption { .. }
                 | MatrixCmd::FetchSource { .. }
+                | MatrixCmd::FetchEditHistory { .. }
                 | MatrixCmd::Paginate { .. }
                 | MatrixCmd::PaginateForwards { .. }
                 | MatrixCmd::MarkRead { .. }

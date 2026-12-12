@@ -145,9 +145,12 @@ mod tests {
         let argv = |name: &str, socket: Option<&Path>| {
             let found = dir.file(name, "", 0o755);
             let player = choose("auto", Some(dir.0.as_os_str()), None).unwrap();
-            assert_eq!(player.argv(file, socket).0, found);
+            assert_eq!(
+                player.argv(file, socket, super::super::PlaybackSpeed::X1).0,
+                found
+            );
             let args: Vec<String> = player
-                .argv(file, socket)
+                .argv(file, socket, super::super::PlaybackSpeed::X1)
                 .1
                 .into_iter()
                 .map(|arg| arg.into_string().unwrap())
@@ -169,6 +172,7 @@ mod tests {
                 "--save-position-on-quit=no",
                 "--resume-playback=no",
                 "--input-ipc-server=/run/user/1000/matrix-rat/default-audio/ipc-0123.sock",
+                "--speed=1",
                 "/run/user/1000/matrix-rat/default-audio/play-0123.ogg",
             ]
         );
@@ -212,7 +216,11 @@ mod tests {
         home.file("bin/my player", "", 0o755);
         let path = bin.0.display().to_string();
         let words = |player: &Player| -> Vec<String> {
-            let (program, args) = player.argv(file, Some(Path::new("/s.sock")));
+            let (program, args, _) = player.argv(
+                file,
+                Some(Path::new("/s.sock")),
+                super::super::PlaybackSpeed::X1,
+            );
             std::iter::once(program.into_os_string())
                 .chain(args)
                 .map(|word| word.into_string().unwrap())
@@ -247,6 +255,7 @@ mod tests {
             [
                 "--volume=60",
                 "--input-ipc-server=/s.sock",
+                "--speed=1",
                 "/tmp/x/play-1.ogg"
             ]
         );
@@ -276,5 +285,120 @@ mod tests {
         assert_eq!(words(&player)[1..4], [";", "rm", "-rf"]);
         // The user's command line stays out of debug output.
         assert_eq!(format!("{player:?}"), "Player(Other, custom: true)");
+    }
+
+    #[test]
+    fn playback_speed_argv_for_mpv_ffplay_and_unsupported_players() {
+        use super::super::{PlaybackSpeed, SpeedSupport};
+
+        let dir = Dir::new("speed-args");
+        let file = Path::new("/tmp/x/play-1.ogg");
+        let socket = Path::new("/tmp/x/ipc.sock");
+        for name in ["mpv", "ffplay", "paplay", "pw-play", "aplay"] {
+            dir.file(name, "", 0o755);
+        }
+        let path = dir.0.display().to_string();
+        let args_of =
+            |spec: &str, speed: PlaybackSpeed| -> (SpeedSupport, Vec<String>, PlaybackSpeed) {
+                let player = choose(spec, os(&path), None).unwrap();
+                let support = player.speed_support();
+                let (_, args, applied) = player.argv(file, Some(socket), speed);
+                assert_eq!(player.applied_speed(speed), applied, "{spec} @ {speed:?}");
+                (
+                    support,
+                    args.into_iter().map(|a| a.into_string().unwrap()).collect(),
+                    applied,
+                )
+            };
+
+        // mpv always gets --speed= (even at 1x, overriding mpv.conf or user --speed=).
+        let (sup, mpv_1, app_1) = args_of("auto", PlaybackSpeed::X1);
+        assert_eq!(sup, SpeedSupport::Live);
+        assert_eq!(app_1, PlaybackSpeed::X1);
+        assert!(mpv_1.contains(&"--speed=1".to_owned()), "{mpv_1:?}");
+        let (_, mpv_override, app_ov) = args_of("mpv --speed=1.25", PlaybackSpeed::X1);
+        assert_eq!(app_ov, PlaybackSpeed::X1);
+        assert_eq!(
+            mpv_override,
+            [
+                "--speed=1.25",
+                "--input-ipc-server=/tmp/x/ipc.sock",
+                "--speed=1",
+                "/tmp/x/play-1.ogg"
+            ]
+        );
+        let (_, mpv_15, app_15) = args_of("auto", PlaybackSpeed::X1_5);
+        assert_eq!(app_15, PlaybackSpeed::X1_5);
+        assert!(mpv_15.contains(&"--speed=1.5".to_owned()), "{mpv_15:?}");
+        assert_eq!(mpv_15.last().map(String::as_str), Some("/tmp/x/play-1.ogg"));
+        let (sup, custom_mpv, app_2) = args_of("mpv --volume=60", PlaybackSpeed::X2);
+        assert_eq!(sup, SpeedSupport::Live);
+        assert_eq!(app_2, PlaybackSpeed::X2);
+        assert_eq!(
+            custom_mpv,
+            [
+                "--volume=60",
+                "--input-ipc-server=/tmp/x/ipc.sock",
+                "--speed=2",
+                "/tmp/x/play-1.ogg"
+            ]
+        );
+
+        // ffplay gets -af atempo= when not 1x; custom ffplay with its own -af gets
+        // ,atempo= appended to the last -af value; trailing bare -af leaves applied=X1.
+        let (sup, ff_1, app_ff1) = args_of("ffplay", PlaybackSpeed::X1);
+        assert_eq!(sup, SpeedSupport::NextPlay);
+        assert_eq!(app_ff1, PlaybackSpeed::X1);
+        assert!(!ff_1.iter().any(|a| a == "-af"));
+        let (_, ff_125, app_ff125) = args_of("ffplay", PlaybackSpeed::X1_25);
+        assert_eq!(app_ff125, PlaybackSpeed::X1_25);
+        assert_eq!(ff_125, ["-af", "atempo=1.25", "/tmp/x/play-1.ogg"]);
+        let (_, ff_custom_af, app_custom) = args_of("ffplay -af volume=0.5", PlaybackSpeed::X1_5);
+        assert_eq!(app_custom, PlaybackSpeed::X1_5);
+        assert_eq!(
+            ff_custom_af,
+            ["-af", "volume=0.5,atempo=1.5", "/tmp/x/play-1.ogg"]
+        );
+        let (_, ff_two_af, app_two) =
+            args_of("ffplay -af volume=0.5 -af highpass=f=80", PlaybackSpeed::X2);
+        assert_eq!(app_two, PlaybackSpeed::X2);
+        assert_eq!(
+            ff_two_af,
+            [
+                "-af",
+                "volume=0.5",
+                "-af",
+                "highpass=f=80,atempo=2.0",
+                "/tmp/x/play-1.ogg"
+            ]
+        );
+        let (_, ff_bare_af, app_bare) = args_of("ffplay -af", PlaybackSpeed::X1_5);
+        assert_eq!(app_bare, PlaybackSpeed::X1);
+        assert_eq!(ff_bare_af, ["-af", "/tmp/x/play-1.ogg"]);
+        // Auto-found ffplay (remove mpv) gets quiet args + -af atempo=.
+        std::fs::remove_file(dir.0.join("mpv")).unwrap();
+        let (sup, auto_ff, app_auto) = args_of("auto", PlaybackSpeed::X2);
+        assert_eq!(sup, SpeedSupport::NextPlay);
+        assert_eq!(app_auto, PlaybackSpeed::X2);
+        assert_eq!(
+            auto_ff,
+            [
+                "-nodisp",
+                "-autoexit",
+                "-loglevel",
+                "quiet",
+                "-af",
+                "atempo=2.0",
+                "/tmp/x/play-1.ogg"
+            ]
+        );
+
+        // paplay / pw-play / aplay do not support speed and take no speed flags.
+        for name in ["paplay", "pw-play", "aplay"] {
+            let (sup, args, app) = args_of(name, PlaybackSpeed::X2);
+            assert_eq!(sup, SpeedSupport::Unsupported, "{name}");
+            assert_eq!(app, PlaybackSpeed::X1, "{name}");
+            assert_eq!(args, ["/tmp/x/play-1.ogg"], "{name}");
+        }
     }
 }

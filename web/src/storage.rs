@@ -69,6 +69,7 @@ fn name(key: &Key) -> String {
         Key::Theme(theme) => format!("{THEMES}{theme}"),
         Key::Notes => "mr.notes".to_owned(),
         Key::Saved => "mr.saved".to_owned(),
+        Key::RecentEmoji => "mr.recent_emoji".to_owned(),
     }
 }
 
@@ -81,6 +82,7 @@ fn aside_prefix(key: &Key) -> String {
         Key::Theme(theme) => format!("theme.{}", theme.replace('%', "%25").replace('.', "%2E")),
         Key::Notes => "notes".to_owned(),
         Key::Saved => "saved".to_owned(),
+        Key::RecentEmoji => "recent_emoji".to_owned(),
     };
     format!("{ASIDES}{part}.")
 }
@@ -424,7 +426,9 @@ mod tests {
         assert_eq!(name(&Key::Theme("a.b".into())), "mr.theme.a.b");
         assert_eq!(name(&Key::Notes), "mr.notes");
         assert_eq!(name(&Key::Saved), "mr.saved");
+        assert_eq!(name(&Key::RecentEmoji), "mr.recent_emoji");
         assert_eq!(aside_prefix(&Key::Saved), "mr.aside.saved.");
+        assert_eq!(aside_prefix(&Key::RecentEmoji), "mr.aside.recent_emoji.");
         assert_eq!(
             aside_prefix(&Key::Theme("50%.x".into())),
             "mr.aside.theme.50%25%2Ex."

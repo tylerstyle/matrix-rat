@@ -21,7 +21,7 @@ expression: shown
 "│                      ││  listen to this                                                          │"
 "│                      ││                                                                          │"
 "│                      ││● alice  10:00                                                            │"
-"│                      ││  ■ 0:05 / 0:12 · 🎤 waves.ogg                                            │" Hidden by multi-width symbols: [(44, " ")]
+"│                      ││  ■ 0:05 / 0:12 1× · 🎤 waves.ogg                                         │" Hidden by multi-width symbols: [(47, " ")]
 "│                      ││  ▁▃▅▇█▅▄▂▄▆▇▅▃▂▃▅▇▄▂▁▃▅▆▃                                                │"
 "│                      ││· ▶ 🎤 plain.ogg · 0:12 · 2.0 kB                                          │" Hidden by multi-width symbols: [(30, " ")]
 "│                      ││                                                                          │"
@@ -31,4 +31,4 @@ expression: shown
 "│                      │╭ 3 Message ───────────────────────────────────────────────────────────────╮"
 "│                      ││ Click here or press Alt-3 to write                                 📎 🙂 │" Hidden by multi-width symbols: [(94, " "), (97, " ")]
 "╰──────────────────────╯╰──────────────────────────────────────────────────────────────────────────╯"
-" ● synced  x stop  Space pause  ←→ seek  Enter reply  t thread    F1 help  F2 settings  F3 rat-dark "
+" ● synced  x stop  Space pause  ←→ seek  X speed  Enter reply     F1 help  F2 settings  F3 rat-dark "

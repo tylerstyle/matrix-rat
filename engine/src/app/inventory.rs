@@ -294,6 +294,12 @@ fn every_action_has_a_way_without_esc_ctrl_or_alt() {
     });
     collect_palette(&app, &mut palette_actions);
     app.ringing_call = None;
+    // People whose identity changed: what to do about them is offered.
+    let room = app.room().map(|room| room.id.clone()).unwrap_or_default();
+    let watch = app.identities.watch(room);
+    app.identities.listed(watch, changed_people(), 2);
+    collect_palette(&app, &mut palette_actions);
+    app.identities.unwatch();
 
     // Only keys present on a phone keyboard or the browser's key bar count as plain keys
     // (no Esc, Ctrl, Alt, Shift-Enter, F-keys, PgUp/PgDn, Del, Home/End, Insert, Menu,
@@ -395,6 +401,25 @@ fn every_action_has_a_way_without_esc_ctrl_or_alt() {
     }
 }
 
+/// Two people of the open room whose identity changed, one of them verified before.
+fn changed_people() -> Vec<crate::identity::ChangedPerson> {
+    use crate::identity::{ChangedPerson, Warning};
+    vec![
+        ChangedPerson::new(
+            "@carol:example.org".into(),
+            Some("Carol"),
+            false,
+            Warning::VerifiedChanged,
+        ),
+        ChangedPerson::new(
+            "@bob:example.org".into(),
+            Some("Bob"),
+            false,
+            Warning::Changed,
+        ),
+    ]
+}
+
 /// Exhaustive modal variant name so any new `Modal` variant fails to compile here until
 /// the fixture table below covers it.
 fn modal_variant(modal: &Modal) -> &'static str {
@@ -425,6 +450,7 @@ fn modal_variant(modal: &Modal) -> &'static str {
         Modal::Details(_) => "Details",
         Modal::Threads(_) => "Threads",
         Modal::Keywords(_) => "Keywords",
+        Modal::Identities(_) => "Identities",
         Modal::Doctor(_) => "Doctor",
         Modal::Saved(_) => "Saved",
         Modal::Collect(_) => "Collect",
@@ -522,6 +548,7 @@ fn popup_state(app: &App) -> String {
                 | Modal::PollVote(_)
                 | Modal::Stickers(_)
                 | Modal::Threads(_)
+                | Modal::Identities(_)
                 | Modal::Doctor(_)
                 | Modal::Collect(_)
                 | Modal::Gallery(_)
@@ -1303,6 +1330,17 @@ fn fixtures() -> Vec<Fixture> {
             backdrop_ignored: false,
         },
         Fixture {
+            name: "identities",
+            setup: |app| {
+                let room = app.room().map(|room| room.id.clone()).unwrap_or_default();
+                let watch = app.identities.watch(room);
+                app.identities.listed(watch, changed_people(), 2);
+                app.perform(Action::IdentityChanges);
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
             name: "doctor",
             setup: |app| app.perform(Action::Doctor),
             has_esc_footer: true,
@@ -1619,6 +1657,7 @@ fn every_popup_escape_footer_tap_and_backdrop_agree_and_fit_narrow() {
         "Details",
         "Threads",
         "Keywords",
+        "Identities",
         "Doctor",
         "Saved",
         "Collect",
@@ -1760,6 +1799,8 @@ fn every_modal_chord_is_reported_by_app_binds() {
     let plain = |code: KeyCode| KeyEvent::new(code, KeyModifiers::NONE);
     let ctrl_del = KeyEvent::new(KeyCode::Delete, KeyModifiers::CONTROL);
     let alt_bs = KeyEvent::new(KeyCode::Backspace, KeyModifiers::ALT);
+    let alt_left = KeyEvent::new(KeyCode::Left, KeyModifiers::ALT);
+    let alt_right = KeyEvent::new(KeyCode::Right, KeyModifiers::ALT);
 
     let all = fixtures();
     let open = |name: &str, platform: Platform| -> App {
@@ -1791,6 +1832,7 @@ fn every_modal_chord_is_reported_by_app_binds() {
         ("ignored users", &[alt('p'), ctrl('n')]),
         ("poll form", &[ctrl_del, alt_bs]),
         ("context menu", &[plain(KeyCode::Menu)]),
+        ("emoji picker", &[alt_left, alt_right]),
     ];
     for &(name, chords) in cases {
         let app = open(name, Platform::Browser);
@@ -1902,10 +1944,42 @@ fn every_popup_draws_non_empty_at_smallest_phone_sizes() {
             );
         }
     }
+    // Also verify the emoji picker's touch layout (`coarse_pointer = true`) draws
+    // non-empty at the smallest phone sizes.
+    let emoji_fixture = fixtures()
+        .into_iter()
+        .find(|f| f.name == "emoji picker")
+        .expect("emoji picker fixture");
+    for (w, h) in [(100u16, 8u16), (41, 12), (36, 12)] {
+        let mut base = App::demo();
+        base.set_platform(Platform::Browser);
+        base.set_key_bar(true);
+        base.coarse_pointer = true;
+        base.composer.insert(multi_line_draft);
+        let base_lines = buffer_lines(&render(&mut base, w, h));
+
+        let mut app = App::demo();
+        app.set_platform(Platform::Browser);
+        app.set_key_bar(true);
+        app.coarse_pointer = true;
+        app.composer.insert(multi_line_draft);
+        let _ = render(&mut app, w, h);
+        (emoji_fixture.setup)(&mut app);
+        let drawn = buffer_lines(&render(&mut app, w, h));
+        assert!(
+            drawn != base_lines
+                && app
+                    .hits
+                    .rect_of(HitId::Overlay)
+                    .is_some_and(|r| r.height >= 2),
+            "touch emoji picker drew empty at {w}x{h}:\n{}",
+            drawn.join("\n")
+        );
+    }
     assert_eq!(
         seen_variants.len(),
-        31,
-        "expected all 31 Modal variants tested, got {}",
+        32,
+        "expected all 32 Modal variants tested, got {}",
         seen_variants.len()
     );
 }

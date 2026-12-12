@@ -306,7 +306,7 @@ You need an existing Matrix account; matrix-rat does not register new ones.
 | Key | Does |
 |---|---|
 | `Enter` / `Shift-Enter` | send / line break |
-| `↑` from the composer | walk into the messages (from the first line of the composer); then `Enter` reply, `e` edit, `r` react, `t` thread, `p` replied message, `P` pinned messages, `T` the room's threads, `b` save for later, `B` saved messages and reminders, `o` open, `v` view picture, `V` open call in browser, `s` save, `O` open a picture or file in the system's viewer, `x` play or stop a voice or audio message (with mpv or in the browser: `Space` pause, `←` `→` 5 seconds back or on), `W` transcribe a voice or audio message, `L` translate a message (both only once set up, see Good to know), `c` copy, `C` copy a code block, `d` try decrypting again, `i` details, `m` menu, `Del` delete, `End` newest |
+| `↑` from the composer | walk into the messages (from the first line of the composer); then `Enter` reply, `e` edit, `r` react, `t` thread, `p` replied message, `P` pinned messages, `T` the room's threads, `b` save for later, `B` saved messages and reminders, `o` open, `v` view picture, `V` open call in browser, `s` save, `O` open a picture or file in the system's viewer, `x` play or stop a voice or audio message (`X` playback speed 1×/1.25×/1.5×/2×; with mpv or in the browser: `Space` pause, `←` `→` 5 seconds back or on), `W` transcribe a voice or audio message, `L` translate a message (both only once set up, see Good to know), `c` copy, `C` copy a code block, `d` try decrypting again, `i` details, `m` menu, `Del` delete, `End` newest |
 | `Tab`, `Alt-1`…`3`, `Alt-←→↑↓` | move between room list, messages and composer |
 | `Ctrl-↑` / `Ctrl-↓` | previous / next room |
 | `Alt-N` | open the room with the newest notifications (the first one in the rooms bar); again for the next one, round through all of them |
@@ -417,9 +417,10 @@ most 500 messages can be saved.
 
 `i` on a message (or **Message details** in its menu) shows who sent it, when to the
 second (and when it was last edited), its event ID, whether it was encrypted and any doubt
-about who sent it, how far a message of yours got, who has read up to it, and who reacted
-per emoji. `v` there shows its source: the event as the server sent it, or as this device
-decrypted it, which `c` copies.
+about who sent it, how far a message of yours got, who has read up to it, who reacted
+per emoji, and—for an edited message—its current and previous versions newest first with
+the original marked (up to 50 versions, edits by the original sender only). `v` there shows
+the event as the server sent it, or as this device decrypted it, which `c` copies.
 
 Click a sender's name, choose **User info** from the message menu (`m` or palette
 `Ctrl-P`), press `Enter` on a member in Room info (`F4`), or open a `matrix.to` user link
@@ -449,6 +450,17 @@ itself), and once you are in the new room the old one leaves the room list (a li
 `"↖ Go to the old room"`; both ways are in the command palette too. Rooms with an active call show `● call` in the list and a `"call in progress"`
 banner with `" Open call "` (`V` opens the room's verified `matrix.to` link in the browser);
 incoming calls show a ringing banner/notice with `" Decline "`.
+
+**When someone's encryption identity changes** (they reset it, or someone may be listening
+in), the room says so above its messages: `"⚠ Bob's identity changed"` with
+`" Accept "`, or, for someone you had verified, `"⚠ Bob's verified identity changed"` with
+`" Withdraw verification "`; with several people, `"⚠ 3 people's identities changed"` and
+`" Details "`, which lists them (`Enter` accepts or withdraws for the selected one, `i` or a
+click on the name shows their details). Their details say it too, under **Security**, with
+**Accept new identity** or **Withdraw verification**. Nothing is held back meanwhile:
+messages still reach them. Ask them another way first; then accept the new identity or
+verify them again. The decision is about the person, so it counts in every room at once.
+The palette (`Ctrl-P`) offers the same while a room warns.
 
 **Sessions and keys** live in the settings (`F2`) and the command palette (`Ctrl-P`):
 
@@ -589,9 +601,9 @@ Entries placed directly under `[keys]` (outside `[keys.<context>]`) apply to eac
 
 **Action names**
 
-- **Everywhere (`global`)**: `quit`, `suspend`, `focus_next`, `focus_prev`, `focus_sidebar`, `focus_timeline`, `focus_composer`, `focus_left`, `focus_right`, `focus_up`, `focus_down`, `focus_room_filter`, `help`, `cycle_theme`, `toggle_sidebar`, `back`, `page_up`, `page_down`, `emoji`, `attach`, `record_voice`, `search`, `search_all`, `space_next`, `space_prev`, `space_info` (unbound by default), `room_prev`, `room_next`, `room_active`, `last_room`, `jump_to_date` (unbound by default), `settings`, `palette`, `new_room`, `room_info`, `leave_room`, `invite_user`, `accept_invite`, `decline_invite`, `withdraw_knock`, `start_verification`, `close_thread`, `context_menu`, `jump_to_unread`, `toggle_unread`, `mark_all_read`, `close_chat` (unbound by default: close the chat and show the room list, what a click on **Rooms** in the rooms bar does), `doctor`, `gallery`, `archive_room`, `catch_up` (these four unbound by default), `filter_unread`, `filter_people`, `create_poll`, `stickers` (these two unbound by default), `decline_call` (unbound by default).
+- **Everywhere (`global`)**: `quit`, `suspend`, `focus_next`, `focus_prev`, `focus_sidebar`, `focus_timeline`, `focus_composer`, `focus_left`, `focus_right`, `focus_up`, `focus_down`, `focus_room_filter`, `help`, `cycle_theme`, `toggle_sidebar`, `back`, `page_up`, `page_down`, `emoji`, `attach`, `record_voice`, `search`, `search_all`, `space_next`, `space_prev`, `space_info` (unbound by default), `room_prev`, `room_next`, `room_active`, `last_room`, `jump_to_date` (unbound by default), `settings`, `palette`, `new_room`, `room_info`, `leave_room`, `invite_user`, `accept_invite`, `decline_invite`, `withdraw_knock`, `start_verification`, `close_thread`, `context_menu`, `jump_to_unread`, `toggle_unread`, `mark_all_read`, `close_chat` (unbound by default: close the chat and show the room list, what a click on **Rooms** in the rooms bar does), `doctor`, `gallery`, `archive_room`, `catch_up` (these four unbound by default), `filter_unread`, `filter_people`, `create_poll`, `stickers` (these two unbound by default), `decline_call`, `identity_changes`, `accept_identity`, `withdraw_verification` (these four unbound by default).
 - **Room list (`sidebar`)**: `sidebar_up`, `sidebar_down`, `sidebar_top`, `sidebar_bottom`, `sidebar_open`.
-- **Messages (`timeline`)**: `select_older`, `select_newer`, `reply`, `edit`, `react`, `delete`, `delete_with_reason` (unbound by default), `copy`, `copy_code`, `save`, `open`, `open_external`, `open_call`, `open_thread`, `jump_to_reply`, `pin_message`, `forward_message`, `user_info` (unbound by default), `message_details`, `open_pinned`, `threads`, `save_for_later`, `remind_me` (unbound by default), `saved_messages`, `retry_decryption`, `jump_to_newest`, `jump_to_oldest`, `play_audio`, `pause_audio`, `audio_back`, `audio_forward`, `transcribe`, `translate`, `transcribe_again`, `translate_again` (these two unbound by default), `go_to_new_room`, `go_to_old_room` (these two unbound by default: the banner of a replaced room and the first line of its new room lead there).
+- **Messages (`timeline`)**: `select_older`, `select_newer`, `reply`, `edit`, `react`, `delete`, `delete_with_reason` (unbound by default), `copy`, `copy_code`, `save`, `open`, `open_external`, `open_call`, `open_thread`, `jump_to_reply`, `pin_message`, `forward_message`, `user_info` (unbound by default), `message_details`, `open_pinned`, `threads`, `save_for_later`, `remind_me` (unbound by default), `saved_messages`, `retry_decryption`, `jump_to_newest`, `jump_to_oldest`, `play_audio`, `pause_audio`, `audio_back`, `audio_forward`, `audio_speed`, `transcribe`, `translate`, `transcribe_again`, `translate_again` (these two unbound by default), `go_to_new_room`, `go_to_old_room` (these two unbound by default: the banner of a replaced room and the first line of its new room lead there).
 - **Composer (`composer`)**: `send`, `newline`, `cancel_compose`, `compose_in_editor`, `paste_picture`, `play_voice_note`, `edit_last` (edit your last message; no key by default, so use "Edit your last message" in the command palette (`Ctrl-P`), or give it one, e.g. `edit_last = "f8"` under `[keys.composer]`; `Esc` cancels the edit, with the `vim` preset `Ctrl-C`).
 
 Many of these have no key by default and are reached from menus or `Ctrl-P` (open `F1` or **Settings → Key bindings** to see which ones are bound); give any of them a key here.
@@ -623,6 +635,7 @@ Setting `preset = "vim"` keeps the default keys and adds:
 | `notifications` | on or off in the menu; in the file also `"desktop"` or `"terminal"` instead of `"auto"` |
 | `download_dir` | where `s` saves attachments |
 | `audio_player` | what plays voice and audio messages in the app (`x`): `"auto"` (default) takes the first of `mpv`, `ffplay`, `pw-play`, `paplay` and `aplay` found on `PATH`; or a command line of your own, such as `"mpv --volume=70"`, to which the file is added at the end (split into words like `$EDITOR`, no shell). It must play the file and end when the sound does. Also **Audio player** in the settings, which says what was found. See Good to know |
+| `audio_speed` | voice and audio playback speed: `"1x"` (default), `"1.25x"`, `"1.5x"` or `"2x"`. Also `X`, clicking the speed on the audio bar, or **Playback speed** in the settings |
 | `audio_recorder` | what records voice messages: `"auto"` (default) takes the first of `parec`, `parecord`, `pw-record`, `ffmpeg` and `arecord` that is on `PATH` and whose sound server is there (PulseAudio's socket, which PipeWire usually answers on too, PipeWire's own, or an ALSA device that records), and offers recording only where a microphone is plausible (ALSA lists a device that records, or `PULSE_SERVER` names a server; with a server named there, only it is recorded from). **Over SSH** `"auto"` offers nothing, as with playing: the microphone would be the far machine's. Or a capture command of your own, to pick a device or to record over SSH all the same, such as `"parec --device=<your microphone> --raw --format=s16le --rate=48000 --channels=1"` or, with PipeWire 1.4 or newer (older ones cannot write to their output), `"pw-record --target=<your microphone> --raw --format=s16 --rate=48000 --channels=1 -"` (split into words like `$EDITOR`, no shell). It must write raw sound (signed 16-bit little-endian, mono, 48 kHz) to its standard output and end on `SIGTERM`. The sound is encoded to Opus by `opusenc` (the package `opus-tools`), else `ffmpeg`; `opusenc` writes its own name and version into the file, as encoders do, which the room can see, and nothing else of your machine is in it. Nothing is run to find all this out. Also **Voice recorder** in the settings, which says what was found |
 | `transcribe_command` | what turns a voice or audio message into text under it (`W`): `"auto"` (default) is `whisper-cli` of [whisper.cpp](https://github.com/ggml-org/whisper.cpp) if it is on `PATH` and `transcribe_model` names a model; or a command line of your own, to which the audio file is added at the end and which writes the text to its standard output (split into words like `$EDITOR`, no shell). Also **Transcribe with** in the settings. See Good to know |
 | `transcribe_model` | the model file for `whisper-cli`, e.g. `"~/models/ggml-base.bin"`. Empty (default): `"auto"` transcribes nothing and the button is not shown. Also **Whisper model** in the settings |
@@ -904,8 +917,14 @@ There is no command that lists or removes profiles; a profile is its two folders
   quit (`x` with no voice or audio message selected, or "Stop audio" in `Ctrl-P`, stops
   it from anywhere in the room).
   No sound library is built in: a player you have is started, see `audio_player`. With
-  **mpv**, the position is mpv's own, and on the message that plays `Space` pauses and
-  resumes and `←` `→` jump 5 seconds back or on (through mpv's control socket). Other
+  **mpv**, the position is mpv's own, on the message that plays `Space` pauses and
+  resumes and `←` `→` jump 5 seconds back or on, and `X` anywhere in the messages pane
+  (or clicking the speed on the audio bar) changes playback speed (`1×`, `1.25×`, `1.5×`,
+  `2×`) while playing with pitch kept (through mpv's control socket). With **ffplay**,
+  playback speed applies from the next play (`-af atempo=`); with other players
+  (`paplay`, `pw-play`, `aplay`) playback speed is greyed out with the reason. In the
+  browser, playback speed changes live with pitch kept and is remembered as the same
+  **Playback speed** setting. Other
   players show a position counted from their start, without pause or seek. The file is
   downloaded (and decrypted) into a temporary file readable by you only, in
   `$XDG_RUNTIME_DIR/matrix-rat/<profile>-audio/` (else under your state folder), under
@@ -1027,9 +1046,17 @@ There is no command that lists or removes profiles; a profile is its two folders
   `:shortcode:`, and a reaction with one as its shortcode when your packs know it, else
   `:?:`. Nothing is fetched for a message that is deleted, for a spoiler you have not
   uncovered, or for someone you ignore. The emoji picker (`Alt-E`, or `r` on a message)
-  lists your custom emoji by name: choosing one reacts with it (its shortcode goes along
-  for other clients) or puts it into your message, which, as with the `:` completions,
-  sends it as a picture. Stickers show as small pictures; "Send a sticker…" in the
+  grows with the window (larger cells and category tabs on touch screens), shows a
+  **recently used** row (after the ten quick reactions when reacting), lets you jump
+  between categories (Smileys … Flags, plus Custom when custom emoji exist) by clicking
+  the bar or with `Alt-←` / `Alt-→` (`Shift-←` / `Shift-→`) — typing searches across all
+  categories — and lists your custom emoji by name: choosing one reacts with it (its
+  shortcode goes along for other clients) or puts it into your message, which, as with
+  the `:` completions, sends it as a picture. The recently used list (at most 24 emoji,
+  Unicode or custom, never message text) belongs to the account and is kept on this
+  machine only, as plain JSON in `recent-emoji.json` in the profile's data folder
+  (readable by you alone; `mr.recent_emoji` in `localStorage` in the browser), loaded on
+  login and removed on logout. Stickers show as small pictures; "Send a sticker…" in the
   command palette (or `/sticker`, with words to filter by) lists yours by name.
 - **Key backup and recovery are set up here only where nothing is replaced.** An account
   that has recovery already is not set up again (enter its key, or make a new one from
@@ -1055,6 +1082,11 @@ There is no command that lists or removes profiles; a profile is its two folders
   verified itself; until then the list repeats what the server says ("says verified"),
   and nothing is shown as good news. A session's name is whatever that session (or
   anyone logged in to the account) set.
+- **"⚠ Bob's identity changed"** does not stop you from writing to Bob: the Matrix library
+  matrix-rat builds on shares a room's keys with all of a person's devices. Accepting a new
+  identity only stops the warning, in every room; it does not verify the person. The
+  open room is watched when it is encrypted, and it lists at most 50 people by name (the
+  rest are counted).
 - **"⚠ keys missing — fix"** in the status line: this device is verified, but it did not
   get your signing keys, so it cannot verify your other devices or other people, and
   older encrypted messages may stay locked. That can happen, rarely, when the new device

@@ -111,11 +111,13 @@ fn snapshot_of(event: &MatrixEvent) -> Option<Snapshot<'_>> {
         | MatrixEvent::ForwardResult { .. }
         | MatrixEvent::Devices(_)
         | MatrixEvent::Keywords(_)
+        | MatrixEvent::Identity(_)
         | MatrixEvent::Saved(_)
         | MatrixEvent::DecryptionRetried { .. }
         | MatrixEvent::OwnProfile(_)
         | MatrixEvent::OwnProfileResult { .. }
         | MatrixEvent::Source { .. }
+        | MatrixEvent::EditHistory { .. }
         | MatrixEvent::UserProfile { .. }
         | MatrixEvent::DirectoryResults(_)
         | MatrixEvent::DirectoryError { .. }
