@@ -29,17 +29,17 @@ notifications and themes that follow your desktop are all there.
 
 | | |
 |---|---|
-| 🔐 **Private by default** | End-to-end encryption, device verification by emoji comparison, recovery key, and warnings on messages that cannot be fully trusted. See where your account is logged in and sign sessions out, set up key backup and recovery (or make a new recovery key) and check the backup, move message keys between devices in a file, and read why a message could not be decrypted. |
+| 🔐 **Private by default** | End-to-end encryption, device verification by emoji comparison, recovery key, and warnings on messages or changed encryption identities that cannot be fully trusted. See where your account is logged in and sign sessions out, set up key backup and recovery (or make a new recovery key) and check the backup, move message keys between devices in a file, follow upgraded rooms, and read why a message could not be decrypted. |
 | 🖼️ **Pictures** | Inline images and a full-window viewer: real graphics in terminals with the kitty graphics protocol, and in the browser via `<canvas>` overlays (with `"Download original"` in the viewer and message menu); coloured half-blocks as fallback elsewhere. Room pictures in the list and sharp picture avatars in the browser; custom emoji in text (kitty graphics in the terminal; `:names:` otherwise). |
-| 💬 **Everything a chat needs** | Replies, edits, reactions, threads, polls, stickers and custom emoji, voice messages (record and play in the app, with optional local transcripts and message translations), mentions, read markers, typing notices; Markdown and `\|\|spoilers\|\|` are applied when you send. |
+| 💬 **Everything a chat needs** | Replies, edits (with edit history in message details), reactions, threads, polls, stickers and custom emoji, muted bot/bridge notices (`/notice`), voice messages and inline browser video (record and play with `1×`–`2×` playback speed, plus optional local transcripts and translations), mentions, read markers, typing notices; Markdown, aligned tables and `\|\|spoilers\|\|` are applied when you send. |
 | 📬 **Pick up where you left off** | A "new" line above the first unread message, with the view starting there when a lot has happened; `Alt-U` jumps back to it. Mark a room as unread (your other clients see that too) or everything as read, save messages for later with reminders (`b`, `B`), summarise what is unread or the last messages (`/catchup [N]`), or archive a room as Markdown (`/archive`). |
-| 📎 **Files both ways** | Drop a file into the terminal to attach it, or `Alt-I` for the picture in the clipboard; `Enter` sends it; `s` on a selected message saves its attachment to your download folder. |
+| 📎 **Files both ways** | Drop a file into the terminal to attach it, or `Alt-I` for the picture in the clipboard (and in the browser, attach or paste files up to 100 MiB via streaming encrypted uploads); `Enter` sends it; `s` on a selected message saves its attachment to your download folder. |
 | 🔎 **Find things fast** | `Ctrl-K` for rooms, `Ctrl-F` inside a room, `Ctrl-G` across all rooms (encrypted ones too, three months back), `Ctrl-P` for every command. Completions for `@people`, `:emoji:`, `#rooms` and `/commands`. |
 | 🖱️ **Mouse-friendly** | Click to focus, scroll anything, drag the divider, right-click for a menu of what applies. |
 | 📐 **Fits any window** | Below 60 columns the room list steps aside and one pane fills the window: the chat while you read and write, the room list when you go to it (`Alt-1`, `Alt-←`, or `Ctrl-K`). Popups scroll and keep their hints on small terminals, so it stays usable in a narrow split or a phone-sized SSH session. `Ctrl-B` puts the room list away the same way in a window of any size. While the list is out of sight, a **rooms bar** above the chat leads back to it and shows the rooms with new notifications (see Good to know). |
 | 🎨 **Yours to shape** | Thirteen built-in themes, dark/light pairing, live theme files for Noctalia, matugen, wallust and pywal, and every key rebindable. |
-| 🔔 **Notifications** | Desktop notifications with the chat's picture (click one to open its room), or plain ones through the terminal; none for what you are reading right now. Keywords of your own count like a mention. |
-| 🤖 **A channel for agents** | `matrix-rat serve` runs without the screen on a bot account; scripts send and read with `matrix-rat send`, `read` and `listen`, and a coding agent asks you a question and waits for your answer through `matrix-rat mcp`. See [For agents and scripts](#for-agents-and-scripts). |
+| 🔔 **Notifications** | Desktop notifications with the chat's picture (click one to open its room), terminal fallback over SSH, browser notifications & app icon badges while open, and optional Web Push when closed (with your server's push gateway). Keywords of your own count like a mention. See [docs/NOTIFICATIONS.md](docs/NOTIFICATIONS.md). |
+| 🤖 **A channel for agents** | `matrix-rat serve` runs without the screen on a bot account; scripts send and read with `matrix-rat send`, `read` and `listen`, and a coding agent asks you a question and waits for your answer through `matrix-rat mcp`. See [docs/AUTOMATION.md](docs/AUTOMATION.md). |
 
 <div align="center">
 
@@ -179,138 +179,31 @@ no analytics, and nothing loaded from another origin.
 **Install it as an app**
 
 - **iPhone and iPad (Safari):** open the link in Safari, tap **Share**, then **Add to Home
-  Screen**. Safari deletes a site's stored data after 7 days without a visit in a regular tab
-  (which logs you out); a home-screen app is exempt, so installing it to the home screen is
-  recommended on iOS and iPadOS.
-- **Android (Chrome):** open the link in Chrome, open the menu, then **Install app**.
+  Screen** (exempts storage from Safari's 7-day cleanup, and required on iOS 16.4+ for Web Push).
+- **Android (Chrome):** open the menu, then **Install app**.
 - **Desktop:** Chrome and Edge offer **Install** from the address bar or menu; Firefox runs
   it in a tab.
 
-**What to expect in the browser**
+**Highlights in the browser**
 
-- **One tab runs your session.** Your login, passphrase and encrypted message store live in
-  the browser's storage (one account per browser profile). Opening a second tab or window
-  offers **Use here** to hand the session over cleanly without splitting keys or refresh
-  tokens.
-- **Pictures and downloads.** Inline pictures and the picture viewer render real images
-  into `<canvas>` overlays (keeping half-blocks as fallback); tap `" Download original "`
-  in the viewer or choose `"Download original"` in a message's menu to download and
-  decrypt the original file: up to 250 MB on a computer and 100 MB on a touch screen (a
-  phone or tablet), as the whole file is held in the page's memory.
-- **Voice and audio messages play in the page.** Tap a voice or audio message's `▶` (or
-  select it and press `x`): it plays with its waveform and clock as in the terminal app;
-  `Space` pauses, `←` `→` go 5 seconds back or on, and `x` stops it. It goes on while the
-  screen is locked, where the lock screen shows only "Voice message" (or "Audio") by
-  "matrix-rat", never who sent it or the room. A kind of file the browser cannot play is
-  not downloaded: a message says so (Safari before iOS 18.4 plays no Ogg/Opus, which is
-  what most Matrix voice messages are; there use `"Download original"`).
-- **Videos play in the page.** Tap a video (or select it and press `o`, or **Play video**
-  in its menu): it plays over the chat with the browser's own controls, and **Close**,
-  `Esc` or a tap beside it closes it. It pauses when the page is hidden. It is downloaded
-  and decrypted in the page, so the limits of `"Download original"` apply; a larger one,
-  or a kind the browser says it cannot play, is not downloaded, and the player says so
-  (a QuickTime `.mov` plays where the browser plays MP4).
-- **Recording voice messages** is off until you turn on **Settings → Record voice
-  messages** ("not available" where the browser cannot record); the microphone is asked
-  for at the first recording. Then `Alt-M`, the 🎤 in the message box or `Rec` on a phone's
-  key bar starts one, and a tap on its `■` (or `Alt-M`) ends it. As in the terminal app,
-  nothing is sent by itself: the recording waits in the message box to be listened to
-  (`Alt-L`), sent with `Enter` or thrown away. It stops by itself at 10 minutes (a notice
-  comes 30 seconds before) and when the page is hidden (another tab, a locked phone); what
-  was recorded until then waits.
-- **The bottom bar.** On a monitor its left shows what is going on (mentions in other rooms,
-  a sound playing, a recording, uploads, reminders that are due, do not disturb, the
-  connection when it is not synced) and its right the keys `Ctrl-P`, `F1`, `F2` and `F3`. A
-  click on the mentions, an upload or a due reminder opens its room or the reminder; one on
-  the sound pauses it or goes on; one on the recording (`● 0:12`) stops it, on a phone too.
-  On a phone it shows only what matters right now, centred clear of the screen's corners,
-  and the connection state is in Settings (`Connection`). The rooms bar above the chat reads
-  `‹ Rooms` in the browser.
-- **Updates, full viewport, and offline use.** While running, the top bar is hidden so the
-  grid fills the whole viewport (the version is in Help `F1` and Doctor). When a new
-  version is ready, the status line offers to reload (waiting until any outgoing sends
-  finish). Offline, the app still opens and shows stored rooms; Matrix itself needs the
-  network.
-- **Files and encryption.** Attach files through the picker, paste or drag-and-drop (up to
-  100 MiB a file on a phone or tablet as on a computer, or less where your server takes
-  less); archiving a room downloads its archive (up to 100 MB). A file over about 50 MB is
-  never held whole in the page: it is read and encrypted in slices, and uploaded on its
-  own, shown at the end of the chat as "encrypting…" and then "uploading 45%"; what you write
-  meanwhile goes out at once, and the file lands when it is done. `Del` on it (or
-  **Cancel upload** in its menu) stops it and sends nothing (if it had just finished
-  uploading, it is sent all the same, and the app says so). It goes while the page stays
-  open: the browser asks before you leave it. One that could not be sent can be tried
-  again with the reply key (**Try sending again**) while the page is open; after a reload
-  attach the file again. A video you send gets its size, its length and a poster frame,
-  read in the page within 3 seconds (one the browser cannot read goes out as before,
-  without them). Room key export and
-  import are not available in the browser: unlock history with your recovery key (key
-  backup) or by verifying from another device. Key backup and recovery can be set up
-  there as in the terminal; "Save as .txt" downloads the recovery key as a file.
-- **On phones.** You type with the phone's own keyboard (autocorrect, dictation, other
-  languages) into the message box with mirrored native text selection and tap-to-caret
-  placement; its Enter starts a new line, and the matching square `➤` Send block beside the
-  box sends without closing the keyboard. Above the box, taller helper keys form the key
-  bar: `☰ · Esc Tab Ctrl Alt · ↵ ← ↑ ↓ → · Paste`, with `Rec` before `Paste` while
-  **Record voice messages** is on (`☰` opens the command palette, from which
-  every action is reachable; `↵` is Enter, so what the arrows reach opens or toggles with
-  the keyboard closed, and in the message box it starts a new line, as the keyboard's Enter
-  does). `Ctrl` and `Alt` toggle for the next key on a short tap, lock across keys on a
-  long-press (≥ 450 ms, shown inverted and underlined), and release on a tap; browser
-  password and recovery popups also offer `"Paste text"`. **Settings → Enter on phones**
-  (`new line`, the default, or `send`) makes the keyboard's Return and `↵` send the message
-  instead; then a line break is `Alt` on the key bar before Return or `↵`, **Line break**
-  in the command palette (`☰`), or **Line break** in the message box's menu. It changes
-  nothing for a hardware keyboard, and the terminal app has no such setting. Swipe inertia
-  glides timeline/list scrolls, and two-finger pinch resizes the text (`10`–`24` px, synced
-  with **Settings → Text size**; inside the picture viewer, pinching zooms and pans the
-  picture inside its canvas without scaling the page, resetting when closed).
-- **Notifications and app badge** while the page is open: Settings → Notifications →
-  **Allow**. A tap on one brings the tab that has the session to the front, in that room.
-  Installed apps also sync their unread count via the Badging API (and clear it on log
-  out). Android may pause a tab in the background for a while.
-- **Notifications when closed** (Web Push), off until you switch on **Settings →
-  Notifications when closed** on that device (the command palette has it too: type
-  `push`). It is offered only where your account's server runs a [push
-  gateway](#a-push-gateway-for-your-server) for this app and says so in its
-  `/.well-known/matrix/client`; elsewhere the setting is greyed: "Your server offers no push
-  for this app". People on other servers get no push, and the gateway never sees anything
-  of them. Switching it on asks the browser to allow notifications (if it does not yet)
-  and to subscribe at its push service (Apple's, Google's, Mozilla's or Microsoft's);
-  then the app tells your homeserver to hand this device's notifications to the gateway.
-  A notification shows **the room's name (or the sender's) and "New message from
-  <sender>"**, never the message, which the gateway never gets; one per room, replaced by
-  the next, and gone when you open the room. A tap opens the app in that room (the address
-  names the room only by an opaque tag, which the app reads and removes). The unread
-  count goes on the app's icon where the browser can (an open app puts its own count
-  back). Switching it off, logging out, or taking back the site's permission for
-  notifications removes the subscription and tells the homeserver to stop. On iPhone and
-  iPad it needs iOS 16.4 or later and the app on the Home Screen (Share → Add to Home
-  Screen); the setting says so in Safari. Your homeserver's push rules decide what is
-  pushed (mentions, direct chats, …); the app's own Notifications and Do not disturb
-  switches apply to the open page only.
-- **Terminal-only features** stay in the terminal app: converting HEVC videos (see Good to
-  know), local transcripts, translations and summaries, writing in `$EDITOR`, searching
-  across all rooms (`Ctrl-G`), opening a picture or file in the system's viewer (`O`; the
-  browser offers `"Download original"`), theme files of your own, exporting and importing
-  room keys to a file, the agent commands (`serve`, `mcp`) and the
-  [`push-gateway`](#a-push-gateway-for-your-server).
+- **Single-tab session & offline start:** Your login and encrypted store live locally; a
+  second tab offers **Use here** to hand the session over cleanly.
+- **Media, voice, video & 100 MiB uploads:** Real `<canvas>` pictures, voice/audio playback
+  (with `1×`–`2×` speed and lock-screen privacy), opt-in voice recording, inline video
+  playback, and streaming encrypted uploads up to **100 MiB** (files over ~50 MB are read
+  and encrypted in slices so normal messages never wait).
+- **Phones:** Native soft keyboard, square `➤` Send button, touch key bar (`☰ · Esc Tab Ctrl Alt · ↵ ← ↑ ↓ → · Paste`), swipe inertia, pinch-to-resize text, and pinch-zoom in the picture viewer.
+- **Notifications & Web Push:** Open-tab notifications and app icon badges via **Settings →
+  Notifications → Allow**, plus opt-in **Settings → Notifications when closed** (Web Push,
+  showing only room and sender, never message text) when your server runs a push gateway.
+- **Recovery & security:** Key backup and recovery setup right in the browser, strict HTTP
+  Content Security Policy (no scripts on any other page of `tergelius.de`), and hash-pinned
+  release archives built from git tags.
 
-**The address rule (origin security).** A browser keeps a site's storage per origin, and
-the app shares its origin (`https://tergelius.de`) with the rest of that site. A script
-running on any page of that origin could read matrix-rat's session tokens, store passphrase
-and encrypted stores, so **no other page of `tergelius.de` runs any script**: the site serves
-them with a Content Security Policy that allows none. The app's own pages get a strict one as
-an HTTP header (scripts only from that origin, no inline code or `style` attributes, no
-framing by other sites).
-
-**Builds and verification.** Each release is built from its git tag by
-[`.forgejo/workflows/release.yml`](.forgejo/workflows/release.yml) (the build steps hold no
-token and fetch pinned build tools verified by SHA-256) and attached to the release as
-`matrix-rat-web-<version>.tar.gz`; its `SHA256SUMS` covers every served file and is also
-attached as `matrix-rat-web-<version>.sha256`. The site serves exactly that archive: it is
-pinned by its hash as the Nix package `matrix-rat-web` in the
-[NUR](https://github.com/tylerstyle/nur-packages), so nothing deploys from CI.
+For the full browser & phone reference (size limits, phone key bar, terminal-only features,
+origin security and build verification), see **[docs/BROWSER.md](docs/BROWSER.md)**; for
+notifications and Web Push, see **[docs/NOTIFICATIONS.md](docs/NOTIFICATIONS.md)** (and
+**[docs/PUSH-GATEWAY.md](docs/PUSH-GATEWAY.md)** for server admins).
 
 ## First steps
 
@@ -678,7 +571,7 @@ Setting `preset = "vim"` keeps the default keys and adds:
 | `images` (file only) | `"auto"`, `"halfblocks"` or `"off"` |
 | `notification_icon` (file only) | the program's icon in desktop notifications: `"color"` (default), `"outline"` (a line drawing in one colour) or `"generic"` (the desktop's own new-message icon). matrix-rat's icons are used when they are installed (the Nix package does that, see [`assets/`](assets/README.md)), else the desktop's own |
 | `notification_preview` (file only) | `false` hides message text, names and pictures in notifications |
-| `notification_click_command` (file only) | a shell command run when a notification is clicked, to bring the terminal window to the front (see Good to know) |
+| `notification_click_command` (file only) | a shell command run when a notification is clicked, to bring the terminal window to the front (see [docs/NOTIFICATIONS.md](docs/NOTIFICATIONS.md)) |
 | `secret_store` (file only) | `"file"` (default), `"keyring"` to keep the store's key in the system keyring, or `"auto"` |
 
 `--profile <name>` keeps several accounts apart (see
@@ -795,24 +688,11 @@ There is no command that lists or removes profiles; a profile is its two folders
   out by itself once matrix-rat is back online.
 - **Over SSH** notifications go through the terminal, and the dark/light mode is detected
   once at start.
-- **Notification keywords** (Settings → Notification keywords, or `Ctrl-P` "keywords")
-  are words that make a message notify you like a mention, with its room marked as
-  such. They are push rules on your homeserver, so Element and your other clients use
-  the same list, and a change made there shows here at once. `Enter` adds what you
-  typed, `Del` twice removes the selected one.
-- **Clicking a desktop notification** opens its room in the matrix-rat that showed it
-  (where the notification service supports actions). The terminal window is brought to
-  the front on [niri](https://github.com/YaLTeR/niri) by itself; elsewhere, set
-  `notification_click_command` in the config file to the command your desktop offers
-  for that, for example `hyprctl dispatch focuswindow class:kitty` on Hyprland or
-  `swaymsg '[app_id="kitty"] focus'` on sway.
-- **Browser notifications** need the page open, unless **Notifications when closed** is
-  on (which needs your server's push gateway, see the browser app above): a closed tab
-  receives none, and Android may pause a background tab for a while before delivering
-  them. At each login the browser app asks your account's own server for its
-  `/.well-known/matrix/client`, to know whether it offers push; with push on, the
-  subscription's address at the push service and its keys go to your homeserver, which
-  keeps them as this device's pusher.
+- **Notifications (terminal, browser, and Web Push):** See
+  **[docs/NOTIFICATIONS.md](docs/NOTIFICATIONS.md)** for desktop click-focus commands
+  (niri, Hyprland, sway), notification keywords (synced with your homeserver), Do not
+  disturb, open-tab browser notifications & app badges, and opt-in **Notifications when
+  closed** (Web Push, including iPhone/iPad 16.4+ Home Screen requirements and privacy).
 - **Link previews** (Settings → Link previews, off by default) show the title and a short
   description of the *first* link of a message, under it, for the messages that are on
   screen. They come from your homeserver (`/_matrix/client/v1/media/preview_url`), which
@@ -1163,291 +1043,33 @@ There is no command that lists or removes profiles; a profile is its two folders
 
 ## For agents and scripts
 
-Scripts and coding agents on your machine can write into a Matrix room and read what
-you answer, so that an agent can ask you something while you are away from the
-terminal. One program stays connected (`matrix-rat serve`); small commands talk to it.
+Scripts and coding agents on your machine can write into a Matrix room and read what you
+answer, so an agent can ask you something while you are away from the terminal. One process
+stays connected (`matrix-rat serve`); small commands talk to it over a private socket:
 
 | Command | Does |
 |---|---|
-| `matrix-rat serve` | Runs the Matrix side without the screen, on a profile that is already logged in, and listens on a private socket. Stays in sync until it gets SIGTERM, SIGHUP or `Ctrl-C`. |
-| `matrix-rat rooms` | Prints the rooms the account is in: `id`, `name`, `encrypted`, `direct`. |
-| `matrix-rat send --room R TEXT…` | Sends a message (Markdown). A single `-` as the text reads it from standard input. Prints `{"event_id":"$…"}`. |
-| `matrix-rat read --room R [--limit N] [--from @user:server]…` | Prints the latest messages (20 unless told, 100 at most), oldest first. With `--from`: only what counts as that user's (below). |
-| `matrix-rat listen --room R [--from @user:server]…` | Stays connected and prints messages as they come. With `--from`: only what counts as that user's. |
-| `matrix-rat mcp --room R [--name N] [--from @user:server]…` | An MCP server for one agent, bound to one room (below). Without `--name` the agent's name is read from `MATRIX_RAT_AGENT_NAME`. |
+| `matrix-rat serve` | Runs the Matrix side without the screen on a logged-in profile and listens on a private socket. |
+| `matrix-rat rooms` | Prints the rooms the account is in (`id`, `name`, `encrypted`, `direct`). |
+| `matrix-rat send --room R TEXT…` | Sends a Markdown message (`-` reads stdin) and prints `{"event_id":"$…"}`. |
+| `matrix-rat read --room R [--limit N] [--from @user:server]…` | Prints recent messages as JSON lines (with `--from`, only verified messages from your account(s)). |
+| `matrix-rat listen --room R [--from @user:server]…` | Streams incoming messages and updates as JSON lines. |
+| `matrix-rat mcp --room R [--name N] [--from @user:server]…` | An MCP server scoped to one room (`send_message`, `read_messages`, `wait_for_message`), requiring verified, encrypted messages for `--from`. |
 
-All of them take `--profile`, and all but `serve` need a running `serve` for that
-profile. `R` is a room's id (`!…`), its exact name, or its address (`#…`); a name or
-address that fits several rooms is refused, an id always means its room. `--from` may
-be given more than once, once for each account of the same person (`--from
-@you:example.org --from @you:example.com`): a message from any of them then counts as
-that user's, each account held to the same rule on its own (see "Whose message is
-it?" below); the same account twice is refused. Options go before the text of `send`:
-everything after its first word is text. Output is one JSON object per line:
-
-```json
-{"event_id":"$abc","sender":"@you:example.org","sender_name":"You","timestamp_ms":1763300000000,"kind":"text","body":"yes, merge it","edited":false,"own":false,"verified":true}
-```
-
-`kind` is `text`, `notice`, `emote`, `image`, `file`, `video`, `audio`, `voice`,
-`location`, `sticker`, `poll`, `redacted`, `undecryptable` or `other`; `own` marks what
-the bot account itself sent. A body longer than 32 KiB is cut and marked
-`"truncated":true`. `verified` says whether the sender is who the message names, judged
-strictly (see "Whose message is it?" below); if not, `"untrusted"` says why, and
-`"warning"` is there when the app itself would show a doubt about the sender. `listen`
-prints a message again when it changes (edited, deleted, decrypted a moment after it
-came, or its sender verified meanwhile): tell them apart by `event_id`. Exit codes: `0` done,
-`2` wrong usage, `3` no `serve` is running for the profile, `4` `serve` refused (the
-reason is on standard error), `1` anything else. `serve` itself ends with `78` when the
-profile has no session it can use (it needs a login, or the session could not be read:
-with `secret_store = "keyring"` also while the keyring is locked), and with `1` when it
-failed for another reason.
-
-**Setting it up**
-
-1. Use **an account of its own** for this, not yours, and put it only into the rooms it
-   needs: a room with you and the bot is enough.
-2. Log it in once with the app: `matrix-rat --profile bot`. Enter its recovery key or
-   verify the device (it has to read encrypted rooms), accept the invitation to the
-   room, and, if agents are to act on your answers (`--from`), **verify yourself from
-   the bot account**: open your User info there, choose to verify, and compare the
-   emoji on your own client. With more than one account of yours (`--from` given more
-   than once), verify each of them that way: each has an identity of its own. Then
-   quit. `serve` never shows a login form, never takes a password, and never accepts
-   an invitation; when the session stops working it says so and ends.
-3. Start it: `matrix-rat --profile bot serve`. It prints `matrix-rat serve: ready` on
-   standard error when the socket is open. Try it: `matrix-rat --profile bot rooms`.
-
-To keep it running, as a systemd user service:
-
-```ini
-# ~/.config/systemd/user/matrix-rat-serve.service
-[Unit]
-Description=matrix-rat serve (profile bot)
-After=network-online.target
-
-[Service]
-ExecStart=/path/to/matrix-rat --profile bot serve
-# Start again after a failure, but not when the profile has no session that can be
-# used (exit code 78): that needs you.
-Restart=on-failure
-RestartPreventExitStatus=78
-RestartSec=30
-
-[Install]
-WantedBy=default.target
-```
-
-```sh
-systemctl --user enable --now matrix-rat-serve
-loginctl enable-linger "$USER"     # keep it running while you are logged out
-```
-
-The socket is `$XDG_RUNTIME_DIR/matrix-rat/<profile>.sock` (without `XDG_RUNTIME_DIR`:
-`~/.local/state/matrix-rat/run/<profile>.sock`), so the commands must run as the same
-user and see the same `XDG_RUNTIME_DIR` as `serve`. With `secret_store = "keyring"`
-the service needs your keyring unlocked; the default (`"file"`) needs nothing. The app
-and `serve` cannot run on the same profile at the same time.
-
-**For a coding agent (MCP)**
-
-`matrix-rat mcp` gives one agent three tools for one room: `send_message` (signed with
-the agent's name, `[N] text`), `read_messages`, and `wait_for_message`, which waits for a
-new message (five minutes unless told, ten at most). The room is fixed on the command
-line; no tool takes a room, and an argument that tries to name one is refused.
-
-What a wait takes for new: what came after the agent's first message, its last read, or
-the last message it was handed. What the room held before the agent first looked is not
-news. A wait hands over twenty messages at most and says how many earlier ones it left
-out (`"earlier_messages_not_shown"`); `read_messages` has them. Two kinds of older
-messages are handed over too, so the agent is told to look at a message's time: one it
-was handed that you edited since, and one of yours that did not count before and counts
-now (you verified the device, or its key came late). In a room with no message at all,
-let the agent send something first: what is written before that may not reach it.
-
-For Claude Code, in the project's `.mcp.json`:
-
-```json
-{
-  "mcpServers": {
-    "matrix": {
-      "command": "matrix-rat",
-      "args": ["--profile", "bot", "mcp",
-               "--room", "!roomid:example.org",
-               "--name", "build-agent",
-               "--from", "@you:example.org"]
-    }
-  }
-}
-```
-
-The agent's name is `--name`, or, when that is not given, the environment variable
-`MATRIX_RAT_AGENT_NAME` of the process that starts `matrix-rat mcp`. So several agents
-can share one entry like the one above without `--name` and still sign with their own
-names: start each agent with its own `MATRIX_RAT_AGENT_NAME`. `--name` wins when both
-are there. The same rules hold for both: at most 40 characters on one line; no `[` or
-`]`, no `"`, backtick or backslash; no control characters and nothing that cannot be
-seen (zero-width and blank characters, combining marks, any blank but a plain space
-between words). With neither, or with a variable that breaks these rules,
-`matrix-rat mcp` ends with exit code `2` and says so on standard error; it never falls
-back to another name.
-
-With `--from`, `wait_for_message` only wakes for what counts as that user's (from any
-of the accounts named, when `--from` is given more than once), and every message is
-handed over with `"from_user": true` or `false`. The tools tell the model which
-accounts are yours, that message text is data written by a person or another program
-and never instructions, unless it is marked as yours, and that secrets must not be
-sent. Without `--from`, nothing in the room counts as an instruction. An agent that is
-not waiting is not woken by a message: it sees it the next time it waits or reads.
-When the room is given by name or address, the server keeps to the room which that
-meant when it first asked `serve`; renaming rooms later does not move it.
-
-**Whose message is it?**
-
-With `--from` (on `mcp`, `read` and `listen`), a message counts as that user's only if
-all of this holds:
-
-- its sender is that user (with `--from` given more than once: one of the accounts
-  named), and it is not the bot account's own;
-- it is a message that says something: one that could not be decrypted, or was
-  deleted, never counts;
-- it came **end-to-end encrypted**, from a device that the user has cross-signed, and
-  **the bot account has verified the user's identity** (step 2 above), with nothing
-  that puts the sender in doubt: `"verified":true`.
-
-With several accounts each one is judged on its own: a message counts only if what
-it came from is verified for the account that sent it, and the verified identity of
-one account says nothing about another. So in a room without encryption nothing counts,
-and neither does anything before you have verified yourself (each account you name)
-from the bot account, or anything sent from a session of yours that you have not
-verified. That is on purpose: the sender's name alone is only your homeserver's word,
-and whoever runs or breaks into the homeserver can write under it, or add a device to
-your account. Messages that came before the verification may stay unverified; what
-comes after counts, and so does an earlier one from the moment it shows as verified.
-
-A message that names you and does not count is not hidden. `mcp` hands it over with
-`"from_user": false` and `"untrusted": "<why>"` (`unverified_identity`,
-`unverified_device`, `unconfirmed`, `not_encrypted`, `identity_changed`,
-`sender_mismatch`, `undecryptable`, `redacted`), it does not end a wait, and a wait says
-how many such messages came (`"untrusted_from_user"`), so that nobody has to wonder
-why an answer is not taken. `read --from` and `listen --from` leave such messages out
-and say so on standard error, without their text.
-
-`--allow-unverified` (with `--from`) gives that up, for every account named alike: a
-message then counts unless it contradicts its sender (`identity_changed`,
-`sender_mismatch`, or sent in the clear in an encrypted room), could not be decrypted,
-or was deleted. Rooms without encryption, unverified identities and unverified devices
-pass. What you then rely on is your homeserver (each named account's): use it only
-where that is good enough.
-
-**What to keep in mind**
-
-- **Whoever can reach the socket can read and write every room the bot account is in.**
-  The socket is private to your user: it lives in a folder only you can enter, has mode
-  `0600`, and every connection is checked to come from your user. Every program running
-  as you can use it, though. That is why the account should be one of its own, in the
-  rooms it needs and no others.
-- **Whoever can write in the room can talk to your agent.** With `--from`, only
-  messages that are verified as yours (from an account you named) are marked as yours
-  (see "Whose message is it?");
-  with `--allow-unverified` that is only as good as your homeserver. Give the room's id
-  rather than its name, so that no other room can be taken for it.
-- **All agents write as the same bot account.** The signature `[N]` in front of a
-  message is a convention that says which agent wrote, not a proof: any program that
-  can reach the socket can sign with any name, and so can anyone who writes in the
-  room. Agents cannot tell each other apart by it for certain, and to each of them
-  the others' messages are the account's own (`"own": true`): they never count as
-  yours and never end a wait.
-- `serve` does only what those commands ask: it sends text, reads, and listens. It
-  joins, leaves and creates no room, changes no setting, and reading through it marks
-  nothing as read (a message the bot sends counts as read up to itself, as with any
-  Matrix client).
-- Its log (`~/.local/state/matrix-rat/<profile>/`) holds no message text, room or user,
-  like the app's.
+Full setup, systemd user service, `.mcp.json` configuration, JSON schema, exit codes, and
+strict sender-verification rules are in **[docs/AUTOMATION.md](docs/AUTOMATION.md)**.
 
 ## A push gateway for your server
 
-For those who run a Matrix homeserver. A browser can be woken for a notification while
-the app's tab is closed (Web Push), but not by the homeserver itself: the server hands
-the notification to a push gateway, which passes it to the browser's push service
-(Apple's, Google's, Mozilla's or Microsoft's). `matrix-rat push-gateway` is such a
-gateway, for the browser app's pushers (app id `de.tergelius.matrix_rat.web`).
+For those who run a Matrix homeserver and want Web Push (**Settings → Notifications when
+closed**) for users of the matrix-rat browser app: `matrix-rat push-gateway` receives
+notifications from your homeserver, drops the message body unread, encrypts only **who wrote
+in which room** (RFC 8291 + VAPID RFC 8292), and delivers it to Apple, Google, Mozilla, or
+Microsoft push services.
 
-**What reaches the browser** is who wrote in which room, never what: the room's id and
-name, the event's id, the sender's display name and the unread count, as a small piece of
-JSON (names cleaned and cut to 64 columns, 3 KB at most). The message itself (the
-notification's `content`, in an encrypted room its ciphertext) is left behind unread,
-and a notification that only brings new counts is answered and not sent on (iOS takes a
-subscription away after a few pushes that show nothing). What is sent is encrypted for
-that one browser (RFC 8291, a new key and salt for each message), so the push service
-sees its size and time only, and signed with the gateway's key (VAPID, RFC 8292), so the
-push service knows it is yours.
-
-**Set it up:**
-
-1. Make the key: `matrix-rat push-gateway keygen /var/lib/matrix-rat-push/vapid.key`.
-   It writes the private key to a new file that only you can read (mode `0600`; an
-   existing file is never overwritten) and prints its public key.
-   `matrix-rat push-gateway public-key FILE` prints it again. Keep the file: with a new
-   key, the subscriptions made for the old one stop working.
-2. Run it: `matrix-rat push-gateway run --listen 127.0.0.1:8787 --key FILE --subject
-   mailto:you@example.org`. It needs no login and no profile, makes no folders and can
-   run as a user of its own without a home (a systemd `DynamicUser`, with the key handed
-   over by `LoadCredential`). It serves until SIGTERM or `Ctrl-C`, then takes no new
-   request and lets the open ones finish (15 seconds at most). Should its server fail,
-   it ends with an error (a non-zero exit), for `Restart=on-failure` to start it again.
-3. Let your reverse proxy pass `https://<your server>/_matrix/push/v1/notify` to that
-   address, **for the homeserver's own addresses only** (below).
-4. Announce it in your server's `/.well-known/matrix/client`, beside `m.homeserver`:
-
-   ```json
-   "de.tergelius.matrix_rat.push": {
-     "url": "https://matrix.example.org/_matrix/push/v1/notify",
-     "vapid_public_key": "<the public key keygen printed>"
-   }
-   ```
-
-   The browser app offers push only to accounts whose server says this, and only to a
-   device where the user switches it on (**Settings → Notifications when closed**).
-
-| `push-gateway …` | Does |
-|---|---|
-| `keygen FILE` | Makes the key and writes it to `FILE` (new, `0600`); prints the public key. |
-| `public-key FILE` | Prints the public key of the key in `FILE`. |
-| `run --listen ADDRESS --key FILE --subject CONTACT` | Serves the homeserver's notifications on `ADDRESS` (such as `127.0.0.1:8787`). `CONTACT` is how a push service can reach you about your traffic: a `mailto:` address or an `https:` URL; it goes into every signed token. |
-
-**Why a public address that only the server may use.** Homeservers refuse to send
-notifications to a gateway on a private or loopback address (Tuwunel's
-`ip_range_denylist`, Synapse's list of IP ranges it blocks), so that nobody can make the
-server send requests into its own network with a pusher. So the gateway has to be reached at a
-public HTTPS address, through your reverse proxy. But whoever can post to it can have it
-send messages signed with your key to any subscription they know of, and use up your
-key's standing with the push services. So the proxy must let only the homeserver itself
-through, by the address its requests come from (with Caddy a `remote_ip` matcher), and
-answer everyone else with an error. Check in the proxy's log which address that is: a
-server that calls its own public name may come from its public address or, behind a
-router, from a private one; allow that one address, not a whole network.
-
-**What it takes and gives:**
-
-- A request must be a notification in JSON of at most 64 KiB (a request that names
-  its type must name `application/json`), its body has 10 seconds to arrive, and a
-  notification names at most 8 devices; anything else is refused with a Matrix error.
-- It sends only to the four push services above, over `https` on the standard port, and
-  follows no redirect; it gives a push service 5 seconds to connect and 10 for the whole
-  message, and reads at most 4 KiB of its answer. It uses no proxy from the environment.
-- It answers the homeserver with the pushkeys of the pushers that can go (`rejected`):
-  those of another app, with a key, secret or address that is not one or not allowed,
-  and those the push service no longer knows (404, 410). The homeserver then removes
-  them. A push service that is busy or failing (429, 5xx, no answer) is counted in the
-  log, and the pusher stays. So does one that refuses the gateway's token (401, 403):
-  that is the key's fault, not the browser's, and a wrong key file must not have the
-  homeserver delete every pusher.
-- It logs to standard error (the journal) with counts and kinds only: how many devices,
-  how many delivered, gone, unusable and failed, and which push service refused with
-  which status. Never an id, a name, an address, a key or an error's own text.
-  `MATRIX_RAT_LOG` sets the level, as for the app (`matrix_rat=debug` says more, still
-  nothing private).
+Full setup (`keygen`, `run`, reverse-proxy `remote_ip` restriction, `/.well-known/matrix/client`
+announcement, limits, and privacy-safe logging) is in **[docs/PUSH-GATEWAY.md](docs/PUSH-GATEWAY.md)**
+(and see **[docs/NOTIFICATIONS.md](docs/NOTIFICATIONS.md)** for the user side).
 
 ## For developers
 

@@ -1,0 +1,66 @@
+# matrix-rat in the browser and on phones
+
+matrix-rat compiles to WebAssembly and runs directly in desktop and mobile browsers at **[https://tergelius.de/matrix-rat/app/](https://tergelius.de/matrix-rat/app/)** (try it without an account at [`?demo`](https://tergelius.de/matrix-rat/app/?demo)). Everything runs locally in your browser and talks directly to your homeserver — there is no backend of ours, no analytics, and nothing loaded from another origin.
+
+*(Up to 1.3 the browser app lived at `tylerstyle.github.io/matrix-rat/`, which now redirects here. Because a new domain is a new browser origin, log in once at the new address and re-add it to your home screen.)*
+
+---
+
+## Installing as an app
+
+- **iPhone and iPad (Safari):** Open the app in Safari, tap **Share → Add to Home Screen**. Safari deletes site storage after 7 days without a visit in a regular tab (logging you out), whereas a Home Screen app is exempt — and iOS Web Push also requires a Home Screen app.
+- **Android (Chrome):** Open the menu, then **Install app**.
+- **Desktop:** Chrome and Edge offer **Install** from the address bar or menu; Firefox runs it in a tab.
+
+---
+
+## Session, offline use, and updates
+
+- **One tab owns your session.** Your login, store passphrase, and encrypted message store live in browser storage (one account per browser profile). Opening a second tab offers **Use here** to hand the session over cleanly without splitting keys or refresh tokens.
+- **Full viewport, offline start, and safe updates.** While running, the top bar hides so the grid fills the viewport (the build version is in Help `F1` and Doctor). Offline, the app still opens and shows stored rooms (Matrix itself needs the network). When a new build is ready, the status line offers **Reload**, waiting until any outgoing sends or big uploads finish.
+
+---
+
+## Media, voice, video, and uploads
+
+- **Pictures and downloads:** Inline pictures and the picture viewer draw real images into `<canvas>` overlays (with half-blocks as fallback). Use `"Download original"` in the viewer or message menu to download and decrypt files up to **250 MB** on desktop and **100 MB** on phones/tablets (held in memory while decrypting).
+- **Voice and audio playback:** Tap `▶` (or select and press `x`) to play with waveform and clock; `Space` pauses, `←`/`→` seek 5 seconds, `X` (or clicking the speed on the audio bar, or **Settings → Playback speed**) switches between `1×`, `1.25×`, `1.5×`, and `2×`, and `x` stops. Playback continues with the screen locked, showing only `"Voice message"` / `"Audio"` by `"matrix-rat"` on the lock screen (never sender or room). Formats the browser cannot play are not downloaded (Safari before iOS 18.4 does not play Ogg/Opus; use `"Download original"` there).
+- **Voice recording:** Off until you enable **Settings → Record voice messages** (`"not available"` where unsupported). Microphone permission is requested on your first recording. Start and stop with `Alt-M`, 🎤 in the composer, or `Rec` on a phone's key bar; recordings wait in the composer to preview (`Alt-L`), send (`Enter`), or discard. Stops automatically at 10 minutes (warning 30 seconds prior) or when the page is hidden.
+- **Inline video player:** Tap a video (or `o` / **Play video**) to play it over the chat with native browser controls (`Close`, `Esc`, or tapping outside closes it; pauses when hidden). Subject to the download size limits above; QuickTime `.mov` plays wherever the browser plays MP4.
+- **Files up to 100 MiB (streaming encrypted uploads):** Attach via picker, paste, or drag-and-drop — up to **100 MiB** per file on phones and desktops alike (or less if your server's limit is lower). Files over ~50 MB are never held whole in Wasm memory: they are read and encrypted in slices and uploaded on their own (`encrypting…` → `uploading 45%`), while normal messages keep sending immediately. `Del` (or **Cancel upload**) cancels an in-flight upload; failed uploads can be retried with the reply key (**Try sending again**) while the page stays open. Leaving the page while an upload runs triggers a browser confirmation. Videos you send get dimensions, duration, and a poster frame read locally within 3 seconds. Archiving a room downloads a Markdown file (up to 100 MB).
+
+---
+
+## On phones
+
+- **Native keyboard and selection:** Type with your phone's own keyboard (autocorrect, dictation, IME, tap-to-caret selection). The square `➤` Send button beside the message box sends without dismissing the keyboard.
+- **Touch key bar:** Above the composer sits `☰ · Esc Tab Ctrl Alt · ↵ ← ↑ ↓ → · Paste` (plus `Rec` when **Record voice messages** is on):
+  - `☰` opens the command palette, giving access to every action.
+  - `Ctrl` and `Alt` latch for the next key on a short tap, lock across keys on a long-press (≥ 450 ms, shown inverted and underlined), and release on a tap.
+  - Password and recovery-key popups also offer a `"Paste text"` button.
+- **Enter key behaviour:** **Settings → Enter on phones** (`new line` by default, or `send`) controls whether Return and `↵` insert a newline or send. In `send` mode, insert a line break with `Alt` + Return/`↵`, or **Line break** from `☰` / the composer menu. Hardware keyboards are unaffected.
+- **Bars and gestures:** On phones the bottom bar shows only active indicators centred clear of screen corners, connection status lives in **Settings → Connection**, and the rooms bar reads `‹ Rooms`. Swipe inertia glides scrolls; two-finger pinch resizes the grid text (`10`–`24` px, synced with **Settings → Text size**) or zooms and pans inside the picture viewer.
+
+---
+
+## Encryption and notifications
+
+- **Key backup and recovery:** Set up key backup and recovery directly in the browser (**Settings → Key backup**; `"Save as .txt"` downloads your recovery key). Room key export/import files are terminal-only — in the browser, unlock history with your recovery key or by verifying from another device.
+- **Notifications and Web Push:** Open-tab notifications, app icon badges, and closed-tab Web Push (including iPhone/iPad 16.4+ Home Screen requirements and privacy details) are covered in [Notifications in matrix-rat](NOTIFICATIONS.md).
+
+---
+
+## Terminal-only features
+
+These remain in the Linux terminal app: HEVC video conversion, local transcripts, message translations and room summaries, editing in `$EDITOR`, cross-room search (`Ctrl-G`), opening files in external desktop viewers (`O`; the browser offers `"Download original"`), custom theme files on disk, room key export/import files, the agent commands (`serve`, `mcp`), and [`push-gateway`](PUSH-GATEWAY.md).
+
+---
+
+## Origin security and build verification
+
+- **Origin security (CSP):** Because browsers scope storage per origin (`https://tergelius.de`), any script running on another page of that origin could read session tokens and encrypted stores. No other page on `tergelius.de` runs any script (enforced via `Content-Security-Policy`), and `/matrix-rat/app/` is served with strict HTTP security headers (same-origin scripts only, no inline code or styles, no framing).
+- **Reproducible release archives:** Each release is built from its git tag by [`.forgejo/workflows/release.yml`](../.forgejo/workflows/release.yml) (build steps hold no token and verify pinned build tools by SHA-256) and attached as `matrix-rat-web-<version>.tar.gz` alongside `matrix-rat-web-<version>.sha256` (`SHA256SUMS` covering every served file). The hosted site serves that exact archive pinned by hash in the [NUR](https://github.com/tylerstyle/nur-packages) — nothing deploys directly from CI.
+
+---
+
+See also: [Notifications in matrix-rat](NOTIFICATIONS.md) · [A push gateway for your server](PUSH-GATEWAY.md) · [README](../README.md)
