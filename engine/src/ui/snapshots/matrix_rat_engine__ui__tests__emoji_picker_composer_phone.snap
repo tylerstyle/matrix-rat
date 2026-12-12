@@ -5,14 +5,14 @@ expression: p_comp
 " ‹ Rooms B ² D ⁵ O ¹²                    "
 "╭ Emoji ──────────────────────────────╮─╮"
 "│ ⌕ type to search…                   │││"
-"│ All 😀 👋 🐾 🍎 🚗 ⚽ 💡 🔣 🏁 ★    │││" Hidden by multi-width symbols: [(7, " "), (10, " "), (13, " "), (16, " "), (19, " "), (22, " "), (25, " "), (28, " "), (31, " ")]
+"│ All 😀  👋  🐾  🍎  🚗  ⚽  💡    › │││" Hidden by multi-width symbols: [(7, " "), (11, " "), (15, " "), (19, " "), (23, " "), (27, " "), (31, " ")]
+"│                                     │││"
 "│  🚀   🥳   🐙                       │││" Hidden by multi-width symbols: [(4, " "), (9, " "), (14, " ")]
 "│                                     │││"
 "│  😀   😃   😄   😁   😆   😅   🤣   │││" Hidden by multi-width symbols: [(4, " "), (9, " "), (14, " "), (19, " "), (24, " "), (29, " "), (34, " ")]
 "│                                     │││"
-"│  😂   🙂   🙃   🫠   🫫   😉   😊   │││" Hidden by multi-width symbols: [(4, " "), (9, " "), (14, " "), (19, " "), (24, " "), (29, " "), (34, " ")]
+"│  😂   🙂   🙃   🫠   🫫   😉   😊   │┃│" Hidden by multi-width symbols: [(4, " "), (9, " "), (14, " "), (19, " "), (24, " "), (29, " "), (34, " ")]
 "│                                     │┃│"
-"│  😇   🥰   😍   🤩   😘   😗   ☺️   │┃│" Hidden by multi-width symbols: [(4, " "), (9, " "), (14, " "), (19, " "), (24, " "), (29, " "), (34, " ")]
 "│                                     │┃│"
 "│ rocket  :rocket: · recent           │┃│"
 "╰────────────────────────── Esc close ╯─╯"
@@ -21,7 +21,7 @@ expression: p_comp
 "≡ Esc Tab Ctl Alt  ↵   ←   ↑   ↓   →  Pst"
 "                                         "
 "                                         "
-"╭ 3 Message ─────────────────────╮       "
+"╭ 3 Message ────────── A  alice ─╮       "
 "│ Type a message…          📎 🙂 │   ➤   " Hidden by multi-width symbols: [(28, " "), (31, " ")]
 "╰────────────────────────────────╯       "
 "                   @1                    "

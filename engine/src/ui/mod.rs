@@ -6351,7 +6351,7 @@ mod tests {
         use crate::storage::{Key, MemStorage, Storage};
 
         let storage = MemStorage::default();
-        let make_app = |platform: Platform, touch: bool| {
+        let make_app = |storage: &MemStorage, platform: Platform, touch: bool, seed: bool| {
             let mut app = App::new_in_scheme(
                 &crate::config::Config::default(),
                 Box::new(storage.clone()),
@@ -6361,21 +6361,23 @@ mod tests {
             );
             app.set_platform(platform);
             app.set_saved_stored(true);
+            app.user_id = Some("@alice:example.org".into());
+            app.recent_emoji = crate::emoji::RecentEmoji::for_owner("@alice:example.org");
             app.coarse_pointer = touch;
             if touch {
                 app.set_key_bar(true);
             }
-            // Seed recent emoji via picker selection so persistence is exercised end-to-end.
-            app.recent_emoji.record_unicode("🐙");
-            app.recent_emoji.record_unicode("🥳");
-            app.recent_emoji.record_unicode("🚀");
-            app.recent_emoji.save(&storage);
+            if seed {
+                app.recent_emoji.record_unicode("🐙");
+                app.recent_emoji.record_unicode("🥳");
+                app.recent_emoji.record_unicode("🚀");
+            }
             app
         };
 
         // 1. Reaction flow across 80x24, 120x40, 200x60: quick reactions on row 0, recent row
         //    right after, category bar visible, popup grows with viewport.
-        let mut react_app = make_app(Platform::Terminal, false);
+        let mut react_app = make_app(&storage, Platform::Terminal, false, true);
         react_app.perform(Action::Focus(Pane::Timeline));
         react_app.timeline.selected = Some(0);
         react_app.perform(Action::React);
@@ -6418,7 +6420,7 @@ mod tests {
         ));
 
         // 2. Composer flow at 80x24 (recent row first, category bar, Enter inserts).
-        let mut comp_app = make_app(Platform::Terminal, false);
+        let mut comp_app = make_app(&storage, Platform::Terminal, false, true);
         comp_app.perform(Action::OpenEmoji);
         assert!(matches!(
             &comp_app.modal,
@@ -6427,8 +6429,9 @@ mod tests {
         let comp80 = render(&mut comp_app, 80, 24);
         insta::assert_snapshot!("emoji_picker_composer_80x24", comp80);
 
-        // 3. Phone touch grid (41x23): larger 5x2 touch cells for both reaction and composer flows.
-        let mut phone_react = make_app(Platform::Browser, true);
+        // 3. Phone touch grid (41x23): larger 5x2 touch cells AND 2-row category pills for
+        //    both reaction and composer flows.
+        let mut phone_react = make_app(&storage, Platform::Browser, true, true);
         phone_react.perform(Action::Focus(Pane::Timeline));
         phone_react.timeline.selected = Some(0);
         phone_react.perform(Action::React);
@@ -6439,9 +6442,15 @@ mod tests {
             .expect("emoji cell 0 hit rect on phone");
         assert_eq!(cell0.width, crate::modal::EMOJI_CELL_TOUCH);
         assert_eq!(cell0.height, crate::modal::EMOJI_ROW_HEIGHT_TOUCH);
+        let cat0 = phone_react
+            .hits
+            .rect_of(HitId::EmojiCategory(0))
+            .expect("category 0 pill hit rect on phone");
+        assert!(cat0.width >= 3, "touch category pill width {}", cat0.width);
+        assert_eq!(cat0.height, crate::modal::EMOJI_ROW_HEIGHT_TOUCH);
         insta::assert_snapshot!("emoji_picker_react_phone", p_react);
 
-        let mut phone_comp = make_app(Platform::Browser, true);
+        let mut phone_comp = make_app(&storage, Platform::Browser, true, true);
         phone_comp.perform(Action::OpenEmoji);
         let p_comp = render(&mut phone_comp, 41, 23);
         let c_cell0 = phone_comp
@@ -6452,12 +6461,145 @@ mod tests {
         assert_eq!(c_cell0.height, crate::modal::EMOJI_ROW_HEIGHT_TOUCH);
         insta::assert_snapshot!("emoji_picker_composer_phone", p_comp);
 
-        // Selecting an emoji in composer flow persists it into Key::RecentEmoji.
-        phone_comp.on_event(InputEvent::Key(KeyEvent::new(
+        // 4. Narrow viewport with scrolled category bar: active Flags tab stays visible.
+        let mut narrow = make_app(&storage, Platform::Terminal, false, false);
+        narrow.perform(Action::OpenEmoji);
+        if let Some(Modal::Emoji(p)) = &mut narrow.modal {
+            p.set_category(EmojiCategory::Flags);
+        }
+        let s24 = render(&mut narrow, 24, 20);
+        let flags_idx = EmojiCategory::ALL
+            .iter()
+            .position(|c| *c == EmojiCategory::Flags)
+            .unwrap();
+        assert!(
+            narrow
+                .hits
+                .rect_of(HitId::EmojiCategory(flags_idx))
+                .is_some(),
+            "Flags tab must remain scrolled into view at 24x20:\n{s24}"
+        );
+        assert!(
+            s24.contains('‹') && s24.contains('🏁'),
+            "narrow bar:\n{s24}"
+        );
+        insta::assert_snapshot!("emoji_picker_narrow_flags", s24);
+
+        // 5. Starting from empty storage, pressing Enter persists the picked emoji at the
+        //    front of Key::RecentEmoji for the logged-in owner.
+        let fresh_storage = MemStorage::default();
+        assert!(!fresh_storage.exists(&Key::RecentEmoji));
+        let mut fresh_app = make_app(&fresh_storage, Platform::Browser, true, false);
+        fresh_app.perform(Action::OpenEmoji);
+        let _ = render(&mut fresh_app, 41, 23);
+        fresh_app.on_event(InputEvent::Key(KeyEvent::new(
             KeyCode::Enter,
             KeyModifiers::NONE,
         )));
-        assert!(storage.exists(&Key::RecentEmoji));
-        assert!(phone_comp.composer.text().contains('🚀'));
+        assert!(fresh_storage.exists(&Key::RecentEmoji));
+        let reloaded = crate::emoji::RecentEmoji::load(&fresh_storage, "@alice:example.org");
+        assert_eq!(
+            reloaded.entries().first(),
+            Some(&crate::emoji::RecentEntry::Unicode {
+                emoji: "😀".to_owned(),
+            })
+        );
+        assert!(fresh_app.composer.text().contains('😀'));
+    }
+
+    #[test]
+    fn emoji_popup_size_and_category_bar_table_tests() {
+        use crate::emoji::EmojiCategory;
+        use ratatui::layout::Rect;
+
+        let cases: &[((u16, u16), bool, Option<(u16, u16)>)] = &[
+            ((80, 24), false, Some((48, 15))),
+            ((60, 20), false, Some((48, 15))),
+            ((120, 40), false, Some((72, 24))),
+            ((200, 60), false, Some((84, 30))),
+            ((100, 8), false, Some((60, 7))),
+            ((20, 6), false, Some((18, 5))),
+            ((13, 24), false, None),
+            ((80, 3), false, None),
+            ((10, 3), false, None),
+            ((41, 23), true, Some((39, 22))),
+            ((36, 24), true, Some((34, 23))),
+            ((100, 8), true, Some((72, 7))),
+            ((20, 6), true, Some((18, 5))),
+            ((13, 20), true, None),
+            ((41, 3), true, None),
+        ];
+        for &((w, h), touch, expected) in cases {
+            assert_eq!(
+                super::modal::emoji_popup_size(Rect::new(0, 0, w, h), touch),
+                expected,
+                "size {w}x{h} touch={touch}"
+            );
+            let mut app = App::demo();
+            app.coarse_pointer = touch;
+            app.perform(crate::action::Action::OpenEmoji);
+            let _ = render(&mut app, w, h);
+        }
+
+        // Category bar layout always keeps the active tab visible and within `0..width`.
+        let cats = &EmojiCategory::WITHOUT_CUSTOM;
+        for (width, touch) in [
+            (44u16, false),
+            (22, false),
+            (16, false),
+            (35, true),
+            (20, true),
+        ] {
+            for &active in cats {
+                let (left, right, pills) =
+                    super::modal::category_bar_layout(cats, active, width, touch);
+                assert!(
+                    pills.iter().any(|(c, _, _)| *c == active),
+                    "active {active:?} missing at width={width} touch={touch}"
+                );
+                for &(_, x, w) in &pills {
+                    assert!(
+                        x + w <= width.saturating_sub(u16::from(right)),
+                        "pill {x}+{w} overflows width={width} right={right}"
+                    );
+                    if left {
+                        assert!(x >= 1, "left indicator overwritten at width={width}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn popup_left_border_clears_wide_glyph_under_edge() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        use ratatui::layout::Rect;
+        use ratatui::text::Line;
+
+        let mut app = App::demo();
+        let backend = TestBackend::new(40, 10);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let rect = Rect::new(10, 2, 24, 6);
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                // Place a 2-column wide glyph at x=9 (straddling columns 9 and 10, right
+                // underneath the popup's left border at rect.x = 10).
+                frame.render_widget(Line::from("👍"), Rect::new(9, 4, 2, 1));
+                let _ = super::modal::popup(frame, &mut app, area, rect, "Test", "Esc close");
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        assert_eq!(
+            buf[(9, 4)].symbol(),
+            " ",
+            "wide glyph left of popup border must be blanked"
+        );
+        assert_eq!(
+            buf[(10, 4)].symbol(),
+            "│",
+            "popup left border must remain intact"
+        );
     }
 }

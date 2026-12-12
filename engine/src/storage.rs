@@ -742,6 +742,7 @@ mod tests {
         )
         .unwrap();
         files.write(&Key::Saved, b"{}").unwrap();
+        files.write(&Key::RecentEmoji, b"{}").unwrap();
         files.write(&Key::Notes, b"{}").unwrap();
         files
             .set_aside(&Key::Saved, "before-repair", Aside::Copy)
@@ -749,9 +750,19 @@ mod tests {
         let data = dir.0.join("data");
         assert_eq!(
             names(&data),
-            ["notes.json", "saved.json", "saved.json.before-repair"]
+            [
+                "notes.json",
+                "recent-emoji.json",
+                "saved.json",
+                "saved.json.before-repair"
+            ]
         );
-        for name in ["notes.json", "saved.json", "saved.json.before-repair"] {
+        for name in [
+            "notes.json",
+            "recent-emoji.json",
+            "saved.json",
+            "saved.json.before-repair",
+        ] {
             assert_eq!(mode(&data.join(name)), 0o600, "{name}");
         }
 
@@ -770,6 +781,7 @@ mod tests {
         std::fs::write(data.join("session.json"), b"x").unwrap();
         files.remove(&Key::Notes, Removal::All).unwrap();
         files.remove(&Key::Saved, Removal::All).unwrap();
+        files.remove(&Key::RecentEmoji, Removal::All).unwrap();
         assert_eq!(names(&data), ["session.json"]);
     }
 

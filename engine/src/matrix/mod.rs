@@ -76,6 +76,7 @@ pub use directory::PreviewJoinRule;
 pub use directory::{DirectoryPage, PreviewMembership, PublicRoom, RoomPreview};
 #[cfg(test)]
 pub use emotes::EmotePack;
+pub(crate) use emotes::clean_shortcode;
 pub use emotes::{CustomEmoji, EmoteCatalog, MAX_SHORTCODE_LEN, StickerItem, is_valid_mxc};
 pub use recovery::{RecoveryKey, RecoveryOutcome};
 // For `crate::logsafe`, which turns it into a word for the log.

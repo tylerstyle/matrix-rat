@@ -17,8 +17,7 @@ pub const MAX_RECENT_EMOJI: usize = 24;
 pub const MAX_RECENT_ROW: usize = 10;
 /// Maximum persisted file size for `Key::RecentEmoji` (16 KiB).
 pub const MAX_RECENT_FILE_BYTES: u64 = 16 * 1024;
-const MAX_SHORTCODE_BYTES: usize = 128;
-const MAX_URL_BYTES: usize = 512;
+const RECENT_FILE_VERSION: u32 = 1;
 
 /// Tabs on the emoji picker's category bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -38,6 +37,19 @@ pub enum EmojiCategory {
 }
 
 impl EmojiCategory {
+    pub const WITHOUT_CUSTOM: [Self; 10] = [
+        Self::All,
+        Self::SmileysAndEmotion,
+        Self::PeopleAndBody,
+        Self::AnimalsAndNature,
+        Self::FoodAndDrink,
+        Self::TravelAndPlaces,
+        Self::Activities,
+        Self::Objects,
+        Self::Symbols,
+        Self::Flags,
+    ];
+
     pub const ALL: [Self; 11] = [
         Self::All,
         Self::SmileysAndEmotion,
@@ -102,10 +114,13 @@ impl EmojiCategory {
         }
     }
 
-    /// Steps forward or backward round the category tabs.
-    pub fn step(self, delta: isize) -> Self {
-        let at = Self::ALL.iter().position(|c| *c == self).unwrap_or(0) as isize;
-        Self::ALL[(at + delta).rem_euclid(Self::ALL.len() as isize) as usize]
+    /// Steps forward or backward round `categories` (empty falls back to `Self::All`).
+    pub fn step_in(self, categories: &[Self], delta: isize) -> Self {
+        if categories.is_empty() {
+            return Self::All;
+        }
+        let at = categories.iter().position(|c| *c == self).unwrap_or(0) as isize;
+        categories[(at + delta).rem_euclid(categories.len() as isize) as usize]
     }
 }
 
@@ -127,13 +142,22 @@ impl fmt::Debug for RecentEntry {
     }
 }
 
-/// Bounded MRU list of recently used emoji, persisted on the device (`Key::RecentEmoji`).
-#[derive(Clone, Default, PartialEq, Eq)]
-pub struct RecentEmoji {
+#[derive(Serialize, Deserialize)]
+struct RecentFile {
+    version: u32,
+    owner: String,
     entries: Vec<RecentEntry>,
 }
 
-/// Hand-written: only the count appears in logs.
+/// Bounded MRU list of recently used emoji, tied to an account and persisted on the device
+/// (`Key::RecentEmoji`).
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct RecentEmoji {
+    owner: Option<String>,
+    entries: Vec<RecentEntry>,
+}
+
+/// Hand-written: only the count appears in logs (never owner, emoji, shortcodes, or URLs).
 impl fmt::Debug for RecentEmoji {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RecentEmoji")
@@ -142,44 +166,61 @@ impl fmt::Debug for RecentEmoji {
     }
 }
 
+fn validate_custom_entry(shortcode: &str, url: &str) -> Option<RecentEntry> {
+    let code = crate::matrix::clean_shortcode(shortcode)?;
+    let url = crate::text::sanitize_line(url).trim().to_owned();
+    crate::matrix::is_valid_mxc(&url).then_some(RecentEntry::Custom {
+        shortcode: code,
+        url,
+    })
+}
+
 impl RecentEmoji {
+    /// Starts an empty recent list owned by `owner`.
+    pub fn for_owner(owner: impl Into<String>) -> Self {
+        Self {
+            owner: Some(owner.into()),
+            entries: Vec::new(),
+        }
+    }
+
+    pub fn owner(&self) -> Option<&str> {
+        self.owner.as_deref()
+    }
+
+    pub fn set_owner(&mut self, owner: impl Into<String>) {
+        self.owner = Some(owner.into());
+    }
+
     pub fn entries(&self) -> &[RecentEntry] {
         &self.entries
     }
 
-    /// Loads recent emoji from `storage`; missing, oversized, or corrupt data falls back
-    /// cleanly to an empty list without disturbing startup.
-    pub fn load(storage: &dyn Storage) -> Self {
+    /// Loads recent emoji for `owner` from `storage`; missing, oversized, corrupt, newer-
+    /// version, or other-account data falls back cleanly to an empty list for `owner`.
+    pub fn load(storage: &dyn Storage, owner: &str) -> Self {
+        let empty = || Self::for_owner(owner);
         let Ok(Some(text)) = crate::storage::read_text(storage, &Key::RecentEmoji) else {
-            return Self::default();
+            return empty();
         };
         if (text.len() as u64) > MAX_RECENT_FILE_BYTES {
-            return Self::default();
+            return empty();
         }
-        let Ok(raw) = serde_json::from_str::<Vec<RecentEntry>>(&text) else {
-            return Self::default();
+        let Ok(file) = serde_json::from_str::<RecentFile>(&text) else {
+            return empty();
         };
-        let mut entries = Vec::with_capacity(raw.len().min(MAX_RECENT_EMOJI));
-        for entry in raw {
+        if file.version != RECENT_FILE_VERSION || file.owner != owner || file.owner.is_empty() {
+            return empty();
+        }
+        let mut entries = Vec::with_capacity(file.entries.len().min(MAX_RECENT_EMOJI));
+        for entry in file.entries {
             let valid = match entry {
                 RecentEntry::Unicode { emoji } => {
                     emojis::get(&emoji).map(|e| RecentEntry::Unicode {
                         emoji: e.as_str().to_owned(),
                     })
                 }
-                RecentEntry::Custom { shortcode, url } => {
-                    let code = crate::text::sanitize_line(&shortcode).trim().to_owned();
-                    let url = crate::text::sanitize_line(&url).trim().to_owned();
-                    let ok = !code.is_empty()
-                        && code.len() <= MAX_SHORTCODE_BYTES
-                        && url.starts_with("mxc://")
-                        && url.len() <= MAX_URL_BYTES
-                        && !url.contains(char::is_whitespace);
-                    ok.then_some(RecentEntry::Custom {
-                        shortcode: code,
-                        url,
-                    })
-                }
+                RecentEntry::Custom { shortcode, url } => validate_custom_entry(&shortcode, &url),
             };
             if let Some(item) = valid
                 && !entries.contains(&item)
@@ -190,7 +231,10 @@ impl RecentEmoji {
                 }
             }
         }
-        Self { entries }
+        Self {
+            owner: Some(owner.to_owned()),
+            entries,
+        }
     }
 
     /// Records a Unicode emoji as most recently used (validated against the Unicode set).
@@ -203,22 +247,13 @@ impl RecentEmoji {
         });
     }
 
-    /// Records a custom emoji as most recently used.
+    /// Records a custom emoji as most recently used (using the catalog's shortcode and
+    /// `mxc://` validation rules).
     pub fn record_custom(&mut self, shortcode: &str, url: &str) {
-        let code = crate::text::sanitize_line(shortcode).trim().to_owned();
-        let url = crate::text::sanitize_line(url).trim().to_owned();
-        if code.is_empty()
-            || code.len() > MAX_SHORTCODE_BYTES
-            || !url.starts_with("mxc://")
-            || url.len() > MAX_URL_BYTES
-            || url.contains(char::is_whitespace)
-        {
+        let Some(entry) = validate_custom_entry(shortcode, url) else {
             return;
-        }
-        self.push(RecentEntry::Custom {
-            shortcode: code,
-            url,
-        });
+        };
+        self.push(entry);
     }
 
     fn push(&mut self, entry: RecentEntry) {
@@ -227,9 +262,30 @@ impl RecentEmoji {
         self.entries.truncate(MAX_RECENT_EMOJI);
     }
 
-    /// Persists the bounded recent emoji list to `storage`.
+    /// Serialises the owner-tagged list within `max_bytes`, dropping the oldest entries
+    /// first if JSON escaping or long URLs would otherwise push it past the limit.
+    fn encode_bounded(&self, max_bytes: usize) -> Option<Vec<u8>> {
+        let owner = self.owner.as_deref().filter(|o| !o.is_empty())?;
+        let mut entries = self.entries.clone();
+        loop {
+            let payload = RecentFile {
+                version: RECENT_FILE_VERSION,
+                owner: owner.to_owned(),
+                entries: entries.clone(),
+            };
+            let json = serde_json::to_vec(&payload).ok()?;
+            if json.len() <= max_bytes {
+                return Some(json);
+            }
+            if entries.pop().is_none() {
+                return None;
+            }
+        }
+    }
+
+    /// Persists the bounded recent emoji list for its owner to `storage`.
     pub fn save(&self, storage: &dyn Storage) {
-        let Ok(json) = serde_json::to_vec(&self.entries) else {
+        let Some(json) = self.encode_bounded(MAX_RECENT_FILE_BYTES as usize) else {
             return;
         };
         if let Err(err) = storage.write(&Key::RecentEmoji, &json) {
@@ -423,12 +479,18 @@ mod tests {
         use crate::storage::MemStorage;
 
         let storage = MemStorage::default();
-        let mut recent = RecentEmoji::load(&storage);
+        let owner = "@alice:example.org";
+        let mut recent = RecentEmoji::load(&storage, owner);
         assert!(recent.entries().is_empty());
 
         recent.record_unicode("🚀");
         recent.record_unicode("🐙");
         recent.record_custom("partyblob", "mxc://example.org/blob1");
+        // Invalid custom shortcodes (spaces, >64 bytes) and invalid mxc URLs are rejected.
+        recent.record_custom("two words", "mxc://example.org/blob2");
+        recent.record_custom(&"a".repeat(65), "mxc://example.org/blob2");
+        recent.record_custom("badurl", "https://evil.example/x");
+        recent.record_custom("badmxc", "mxc://example.org/a/b");
         // Re-using moves to front without duplicating.
         recent.record_unicode("🚀");
         assert_eq!(recent.entries().len(), 3);
@@ -438,15 +500,26 @@ mod tests {
                 emoji: "🚀".to_owned()
             }
         );
-        // Debug prints no emoji, shortcode, or URL.
+        // Debug prints no owner, emoji, shortcode, or URL.
         let dbg = format!("{recent:?} {:?}", recent.entries());
-        for secret in ["🚀", "partyblob", "example.org", "blob1"] {
+        for secret in ["@alice", "🚀", "partyblob", "example.org", "blob1"] {
             assert!(!dbg.contains(secret), "{secret} leaked in {dbg}");
         }
 
         recent.save(&storage);
-        let loaded = RecentEmoji::load(&storage);
+        let loaded = RecentEmoji::load(&storage, owner);
         assert_eq!(loaded, recent);
+        // Another account on the same profile does not receive Alice's recent emoji.
+        let other = RecentEmoji::load(&storage, "@bob:example.org");
+        assert!(other.entries().is_empty());
+        assert_eq!(other.owner(), Some("@bob:example.org"));
+
+        // Unowned list does not write to storage.
+        let empty_storage = MemStorage::default();
+        let mut unowned = RecentEmoji::default();
+        unowned.record_unicode("🚀");
+        unowned.save(&empty_storage);
+        assert!(!empty_storage.exists(&Key::RecentEmoji));
 
         // Bounded at MAX_RECENT_EMOJI even when many emoji are recorded.
         for emoji in emojis::iter().take(MAX_RECENT_EMOJI + 20) {
@@ -454,25 +527,69 @@ mod tests {
         }
         assert_eq!(recent.entries().len(), MAX_RECENT_EMOJI);
 
-        // Hostile / invalid storage payloads are ignored or filtered safely.
+        // Size cap enforcement: encode_bounded drops oldest entries until JSON fits.
+        let mut long_list = RecentEmoji::for_owner(owner);
+        for i in 0..8 {
+            long_list.record_custom(
+                &format!("code_{i:02}"),
+                &format!("mxc://example.org/media_{i:02}"),
+            );
+        }
+        let encoded = long_list
+            .encode_bounded(240)
+            .expect("fits after dropping oldest");
+        assert!(encoded.len() <= 240, "encoded size {}", encoded.len());
+        let cap_storage = MemStorage::default();
+        cap_storage.put(&Key::RecentEmoji, &encoded);
+        let trimmed = RecentEmoji::load(&cap_storage, owner);
+        assert!(!trimmed.entries().is_empty());
+        assert!(trimmed.entries().len() < 8);
+        assert_eq!(
+            trimmed.entries()[0],
+            RecentEntry::Custom {
+                shortcode: "code_07".to_owned(),
+                url: "mxc://example.org/media_07".to_owned(),
+            }
+        );
+
+        // Hostile / invalid / newer-version storage payloads are ignored or filtered safely.
         storage.put(&Key::RecentEmoji, b"not json at all");
-        assert!(RecentEmoji::load(&storage).entries().is_empty());
+        assert!(RecentEmoji::load(&storage, owner).entries().is_empty());
         storage.put(
             &Key::RecentEmoji,
-            r#"[
-                {"kind":"unicode","emoji":"not-an-emoji\u001b[31m"},
-                {"kind":"custom","shortcode":"bad","url":"https://evil.example/x"},
-                {"kind":"unicode","emoji":"🚀"},
-                {"kind":"unicode","emoji":"🚀"}
-            ]"#
+            r#"{"version":99,"owner":"@alice:example.org","entries":[{"kind":"unicode","emoji":"🚀"}]}"#
+                .as_bytes(),
+        );
+        assert!(RecentEmoji::load(&storage, owner).entries().is_empty());
+        storage.put(
+            &Key::RecentEmoji,
+            format!(
+                r#"{{"version":1,"owner":"{owner}","entries":[
+                    {{"kind":"unicode","emoji":"not-an-emoji\u001b[31m"}},
+                    {{"kind":"custom","shortcode":"bad","url":"https://evil.example/x"}},
+                    {{"kind":"custom","shortcode":"has space","url":"mxc://example.org/ok"}},
+                    {{"kind":"custom","shortcode":"{}","url":"mxc://example.org/ok"}},
+                    {{"kind":"custom","shortcode":"badmxc","url":"mxc://example.org/a/b"}},
+                    {{"kind":"custom","shortcode":"good","url":"mxc://example.org/good1"}},
+                    {{"kind":"unicode","emoji":"🚀"}},
+                    {{"kind":"unicode","emoji":"🚀"}}
+                ]}}"#,
+                "x".repeat(65)
+            )
             .as_bytes(),
         );
-        let filtered = RecentEmoji::load(&storage);
+        let filtered = RecentEmoji::load(&storage, owner);
         assert_eq!(
             filtered.entries(),
-            &[RecentEntry::Unicode {
-                emoji: "🚀".to_owned()
-            }]
+            &[
+                RecentEntry::Custom {
+                    shortcode: "good".to_owned(),
+                    url: "mxc://example.org/good1".to_owned(),
+                },
+                RecentEntry::Unicode {
+                    emoji: "🚀".to_owned(),
+                },
+            ]
         );
     }
 }

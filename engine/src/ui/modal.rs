@@ -165,6 +165,19 @@ pub(super) fn popup(
     app.hits.add(rect, HitId::Overlay);
     register_popup_escape(app, rect, &footer_text, esc_span);
     let theme = &app.theme;
+    // A wide glyph immediately to the left of the popup's left border occupies two
+    // columns; leaving it intact makes ratatui skip the border cell at `rect.x`.
+    if rect.x > area.x {
+        let left_x = rect.x - 1;
+        let buf = frame.buffer_mut();
+        for y in rect.y..rect.bottom() {
+            if let Some(cell) = buf.cell_mut(Position::new(left_x, y))
+                && crate::text::width(cell.symbol()) > 1
+            {
+                cell.set_symbol(" ");
+            }
+        }
+    }
     frame.render_widget(Clear, rect);
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
@@ -1773,12 +1786,9 @@ fn recovery(frame: &mut Frame, app: &mut App, area: Rect, form: &mut RecoveryFor
     }
 }
 
-fn emoji(frame: &mut Frame, app: &mut App, area: Rect, picker: &mut EmojiPicker) {
-    // Sits above the composer's right end, next to the button that opens it.
-    // Grows with the screen while staying compact enough to fit 80×24 with its hint line,
-    // and fills phone viewports comfortably for larger touch cells.
-    let touch = app.coarse_pointer;
-    let anchor = app.composer_view.area;
+/// Responsive outer size `(width, height)` for the emoji picker popup, or `None` when
+/// the viewport is too small to draw it meaningfully.
+pub(crate) fn emoji_popup_size(area: Rect, touch: bool) -> Option<(u16, u16)> {
     let width = if touch {
         area.width.saturating_sub(2).min(72)
     } else {
@@ -1793,9 +1803,100 @@ fn emoji(frame: &mut Frame, app: &mut App, area: Rect, picker: &mut EmojiPicker)
             .clamp(15, 30)
             .min(u32::from(area.height.saturating_sub(1))) as u16
     };
-    if width < 12 || height < 3 {
-        return;
+    (width >= 12 && height >= 3).then_some((width, height))
+}
+
+/// Computes the visible category-bar pills inside `width` columns, scrolling when needed
+/// so `active` stays in view. Returns `(left_overflow, right_overflow, pills)` where each
+/// pill is `(category, rel_x, pill_width)`.
+pub(crate) fn category_bar_layout(
+    cats: &[EmojiCategory],
+    active: EmojiCategory,
+    width: u16,
+    touch: bool,
+) -> (bool, bool, Vec<(EmojiCategory, u16, u16)>) {
+    if cats.is_empty() || width == 0 {
+        return (false, false, Vec::new());
     }
+    let pill_w = |cat: EmojiCategory| -> u16 {
+        let icon_w = crate::text::width(cat.icon()) as u16;
+        if touch { icon_w.max(3) } else { icon_w }
+    };
+    let gap: u16 = if width >= 32 || touch { 1 } else { 0 };
+    let span_width = |start: usize, end: usize| -> u16 {
+        let mut total = 0u16;
+        for (i, &cat) in cats[start..end].iter().enumerate() {
+            if i > 0 {
+                total = total.saturating_add(gap);
+            }
+            total = total.saturating_add(pill_w(cat));
+        }
+        total
+    };
+    if span_width(0, cats.len()) <= width {
+        let mut x = 0u16;
+        let mut items = Vec::with_capacity(cats.len());
+        for &cat in cats {
+            let w = pill_w(cat);
+            items.push((cat, x, w));
+            x = x.saturating_add(w).saturating_add(gap);
+        }
+        return (false, false, items);
+    }
+
+    let active_idx = cats.iter().position(|&c| c == active).unwrap_or(0);
+    // Pick the earliest start index whose visible slice still includes `active_idx`,
+    // reserving 1 column for `‹` when `start > 0` and 1 column for `›` when `end < len`.
+    let mut chosen: Option<(usize, usize)> = None;
+    for start in 0..=active_idx {
+        let left_res = u16::from(start > 0);
+        let mut end = start;
+        while end < cats.len() {
+            let next_end = end + 1;
+            let right_res = u16::from(next_end < cats.len());
+            let avail = width.saturating_sub(left_res + right_res);
+            if span_width(start, next_end) <= avail {
+                end = next_end;
+            } else {
+                break;
+            }
+        }
+        if end > active_idx {
+            chosen = Some((start, end));
+            break;
+        }
+    }
+
+    let Some((start, end)) = chosen else {
+        // Ultra-narrow fallback: show the active tab alone if it fits without arrows.
+        let w = pill_w(cats[active_idx]);
+        if w <= width {
+            return (false, false, vec![(cats[active_idx], 0, w)]);
+        }
+        return (false, false, Vec::new());
+    };
+
+    let left_more = start > 0;
+    let right_more = end < cats.len();
+    let mut x = u16::from(left_more);
+    let mut items = Vec::with_capacity(end - start);
+    for &cat in &cats[start..end] {
+        let w = pill_w(cat);
+        items.push((cat, x, w));
+        x = x.saturating_add(w).saturating_add(gap);
+    }
+    (left_more, right_more, items)
+}
+
+fn emoji(frame: &mut Frame, app: &mut App, area: Rect, picker: &mut EmojiPicker) {
+    // Sits above the composer's right end, next to the button that opens it.
+    // Grows with the screen while staying compact enough to fit 80×24 with its hint line,
+    // and fills phone viewports comfortably for larger touch cells.
+    let touch = app.coarse_pointer;
+    let anchor = app.composer_view.area;
+    let Some((width, height)) = emoji_popup_size(area, touch) else {
+        return;
+    };
     let right = if anchor.width > 0 {
         (anchor.right() + 5).min(area.right())
     } else {
@@ -1871,55 +1972,78 @@ fn emoji(frame: &mut Frame, app: &mut App, area: Rect, picker: &mut EmojiPicker)
         HitId::Input(InputTarget::EmojiQuery),
     );
 
-    let show_cats = inner.height >= 4;
+    let cat_h: u16 = if touch { EMOJI_ROW_HEIGHT_TOUCH } else { 1 };
+    let min_grid_h: u16 = if touch { EMOJI_ROW_HEIGHT_TOUCH } else { 1 };
     let show_info = inner.height >= 3;
+    let show_cats = inner.height >= 1 + cat_h + min_grid_h + u16::from(show_info);
     if show_cats {
-        // Row 1: category bar (All, Smileys … Flags, Custom) by click or Alt-←→ / Shift-←→.
-        let cat_bar = row(inner, 1);
-        let tab_gap: u16 = if cat_bar.width >= 32 { 1 } else { 0 };
-        let mut tab_x = cat_bar.x;
-        for (idx, &cat) in EmojiCategory::ALL.iter().enumerate() {
-            let icon = cat.icon();
-            let icon_w = crate::text::width(icon) as u16;
-            if tab_x.saturating_add(icon_w) > cat_bar.right() {
-                break;
-            }
-            let tab_rect = Rect::new(tab_x, cat_bar.y, icon_w, 1);
+        // Row 1 (2 rows tall on touch screens): scrollable category bar (All, Smileys …
+        // Flags, plus Custom when custom emoji exist) by click or Alt-←→ / Shift-←→.
+        let cat_bar = Rect::new(inner.x, inner.y + 1, inner.width, cat_h);
+        let cats = picker.categories();
+        let (left_more, right_more, tabs) =
+            category_bar_layout(cats, picker.category, cat_bar.width, touch);
+        if left_more {
+            frame.render_widget(
+                Line::from(Span::styled("‹", theme.style(Role::Muted))),
+                Rect::new(cat_bar.x, cat_bar.y, 1, 1),
+            );
+        }
+        let mut tabs_right = cat_bar.x;
+        for (cat, rel_x, pill_w) in tabs {
+            let tab_rect = Rect::new(cat_bar.x + rel_x, cat_bar.y, pill_w, cat_h);
+            let draw_row = Rect::new(tab_rect.x, tab_rect.y, tab_rect.width, 1);
             let style = if cat == picker.category {
                 theme.style(Role::TitleFocused)
             } else {
                 theme.style(Role::Muted)
             };
-            frame.render_widget(Line::from(Span::styled(icon, style)), tab_rect);
+            let icon = cat.icon();
+            let icon_w = crate::text::width(icon) as u16;
+            let text = if pill_w > icon_w && icon_w == 1 {
+                format!(" {icon} ")
+            } else {
+                icon.to_owned()
+            };
+            frame.render_widget(Line::from(Span::styled(text, style)), draw_row);
             // After drawing: rendering a wide glyph resets the style of its second column.
             if cat == picker.category {
                 frame
                     .buffer_mut()
                     .set_style(tab_rect, theme.style(Role::Pill));
             }
-            app.hits.add(tab_rect, HitId::EmojiCategory(idx));
-            tab_x = tab_x.saturating_add(icon_w).saturating_add(tab_gap);
+            if let Some(all_idx) = EmojiCategory::ALL.iter().position(|&c| c == cat) {
+                app.hits.add(tab_rect, HitId::EmojiCategory(all_idx));
+            }
+            tabs_right = tab_rect.right();
         }
-        // On wider viewports, show the active category name beside the tabs.
-        let active_label = picker.category.label();
-        let label_w = crate::text::width(active_label) as u16;
-        if tab_x.saturating_add(2).saturating_add(label_w) <= cat_bar.right() {
-            let label_rect = Rect::new(
-                cat_bar.right().saturating_sub(label_w),
-                cat_bar.y,
-                label_w,
-                1,
-            );
+        if right_more {
             frame.render_widget(
-                Line::from(Span::styled(active_label, theme.style(Role::Muted))),
-                label_rect,
+                Line::from(Span::styled("›", theme.style(Role::Muted))),
+                Rect::new(cat_bar.right().saturating_sub(1), cat_bar.y, 1, 1),
             );
+        } else {
+            // On wider viewports, show the active category name beside the tabs.
+            let active_label = picker.category.label();
+            let label_w = crate::text::width(active_label) as u16;
+            if tabs_right.saturating_add(2).saturating_add(label_w) <= cat_bar.right() {
+                let label_rect = Rect::new(
+                    cat_bar.right().saturating_sub(label_w),
+                    cat_bar.y,
+                    label_w,
+                    1,
+                );
+                frame.render_widget(
+                    Line::from(Span::styled(active_label, theme.style(Role::Muted))),
+                    label_rect,
+                );
+            }
         }
     }
 
     // Grid, with the last row kept for the selected emoji's name when height allows.
     // Touch screens get larger 5×2 cells (16×2 for custom emoji) for comfortable tapping.
-    let grid_top = 1 + u16::from(show_cats);
+    let grid_top = 1 + if show_cats { cat_h } else { 0 };
     let grid_height = inner.height.saturating_sub(grid_top + u16::from(show_info));
     if grid_height == 0 {
         return;

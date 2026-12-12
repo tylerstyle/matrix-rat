@@ -459,9 +459,23 @@ impl EmojiPicker {
         self.refilter();
     }
 
+    /// Category tabs currently offered: `Custom` is included only when custom emoji exist.
+    pub fn categories(&self) -> &'static [emoji::EmojiCategory] {
+        if self.custom.is_empty() {
+            &emoji::EmojiCategory::WITHOUT_CUSTOM
+        } else {
+            &emoji::EmojiCategory::ALL
+        }
+    }
+
     /// Switches to `category` (clearing any search query when changing tabs) and
-    /// refreshes results.
+    /// refreshes results. `Custom` falls back to `All` when no custom emoji are available.
     pub fn set_category(&mut self, category: emoji::EmojiCategory) {
+        let category = if category == emoji::EmojiCategory::Custom && self.custom.is_empty() {
+            emoji::EmojiCategory::All
+        } else {
+            category
+        };
         if self.category == category {
             return;
         }
@@ -471,9 +485,9 @@ impl EmojiPicker {
         self.reveal = true;
     }
 
-    /// Steps forward (`1`) or backward (`-1`) through the category bar tabs.
+    /// Steps forward (`1`) or backward (`-1`) through the currently offered category tabs.
     pub fn step_category(&mut self, delta: isize) {
-        let next = self.category.step(delta);
+        let next = self.category.step_in(self.categories(), delta);
         self.set_category(next);
     }
 
@@ -511,6 +525,9 @@ impl EmojiPicker {
         let (selected, scroll, goal) = (self.selected, self.scroll, self.goal);
         self.custom = custom;
         self.custom_targets = custom_targets;
+        if self.custom.is_empty() && self.category == emoji::EmojiCategory::Custom {
+            self.category = emoji::EmojiCategory::All;
+        }
         self.refilter();
         let found = chosen.and_then(|chosen| {
             self.results
@@ -560,17 +577,21 @@ impl EmojiPicker {
         self.refilter();
     }
 
-    /// The results for the active category and query: on `All` with an empty query, the
+    /// The results for the active category and query: typing a query switches to `All`
+    /// so every category and custom pack is searched. On `All` with an empty query, the
     /// ten fixed quick reactions (in reaction mode) come first, then a bounded "recently
-    /// used" row, then custom emoji (recently used custom first), then the remaining
-    /// Unicode emoji. On a specific category tab, results are restricted to that group
-    /// (or custom emoji).
+    /// used" row (both Unicode and currently available custom emoji), then remaining
+    /// custom emoji, then the remaining Unicode emoji. On a specific category tab with an
+    /// empty query, results are restricted to that group (or custom emoji).
     pub fn refilter(&mut self) {
         use emoji::EmojiCategory;
 
         self.quick_len = 0;
         self.recent_len = 0;
         let query_empty = self.query.is_empty();
+        if !query_empty && self.category != EmojiCategory::All {
+            self.category = EmojiCategory::All;
+        }
 
         // Order custom emoji with recently used ones first when browsing (empty query).
         let custom_ordered = |indices: Vec<usize>| -> Vec<usize> {
@@ -619,34 +640,56 @@ impl EmojiPicker {
             }
             EmojiCategory::All => {
                 let mut rest = emoji::search(&self.query);
-                let custom = custom_ordered(emoji::search_custom(&self.query, &self.custom));
+                let mut custom = custom_ordered(emoji::search_custom(&self.query, &self.custom));
                 results.reserve(rest.len() + custom.len());
                 if query_empty {
-                    let mut shown: Vec<&'static Emoji> = Vec::new();
+                    let mut shown_unicode: Vec<&'static Emoji> = Vec::new();
+                    let mut shown_custom: Vec<usize> = Vec::new();
                     if self.react_to.is_some() {
                         let quick: Vec<_> = QUICK_REACTIONS
                             .iter()
                             .filter_map(|e| emojis::get(e))
                             .collect();
                         self.quick_len = quick.len();
-                        shown.extend(&quick);
+                        shown_unicode.extend(&quick);
                         results.extend(quick.into_iter().map(Pick::Unicode));
                     }
-                    let recent_unicode: Vec<&'static Emoji> = self
-                        .recent
-                        .iter()
-                        .filter_map(|entry| match entry {
-                            emoji::RecentEntry::Unicode { emoji } => emojis::get(emoji),
-                            emoji::RecentEntry::Custom { .. } => None,
-                        })
-                        .filter(|e| !shown.contains(e))
-                        .take(emoji::MAX_RECENT_ROW)
-                        .collect();
-                    self.recent_len = recent_unicode.len();
-                    shown.extend(&recent_unicode);
-                    results.extend(recent_unicode.into_iter().map(Pick::Unicode));
-                    if !shown.is_empty() {
-                        rest.retain(|e| !shown.contains(e));
+                    let mut recent_picks: Vec<Pick> = Vec::new();
+                    for entry in &self.recent {
+                        if recent_picks.len() >= emoji::MAX_RECENT_ROW {
+                            break;
+                        }
+                        match entry {
+                            emoji::RecentEntry::Unicode { emoji } => {
+                                if let Some(e) = emojis::get(emoji)
+                                    && !shown_unicode.contains(&e)
+                                {
+                                    shown_unicode.push(e);
+                                    recent_picks.push(Pick::Unicode(e));
+                                }
+                            }
+                            emoji::RecentEntry::Custom { shortcode, url } => {
+                                let matched = self
+                                    .custom
+                                    .iter()
+                                    .position(|c| c.url == *url && c.shortcode == *shortcode)
+                                    .or_else(|| self.custom.iter().position(|c| c.url == *url));
+                                if let Some(idx) = matched
+                                    && !shown_custom.contains(&idx)
+                                {
+                                    shown_custom.push(idx);
+                                    recent_picks.push(Pick::Custom(idx));
+                                }
+                            }
+                        }
+                    }
+                    self.recent_len = recent_picks.len();
+                    results.extend(recent_picks);
+                    if !shown_custom.is_empty() {
+                        custom.retain(|idx| !shown_custom.contains(idx));
+                    }
+                    if !shown_unicode.is_empty() {
+                        rest.retain(|e| !shown_unicode.contains(e));
                     }
                 }
                 results.extend(custom.into_iter().map(Pick::Custom));
@@ -2610,7 +2653,7 @@ mod tests {
         use crate::model::{Message, PollAnswer, PollInfo, RoomKind, ThreadInfo};
 
         const PRIVATE: &[&str] = &[
-            "secret", "Secret", "alice", "Alice", "hunter2", "DEVHUSH", "/home/", "mxc:",
+            "secret", "Secret", "alice", "Alice", "hunter2", "DEVHUSH", "/home/", "mxc:", "🐙",
         ];
         let typed = |text: &str| LineEdit::from(text);
         let secret = |text: &str| {
@@ -2640,6 +2683,15 @@ mod tests {
         };
 
         let mut emoji = EmojiPicker::for_reaction(0, "$secret-event:example.org".into());
+        emoji.set_recent(&[
+            crate::emoji::RecentEntry::Unicode {
+                emoji: "🐙".into()
+            },
+            crate::emoji::RecentEntry::Custom {
+                shortcode: "secretcat".into(),
+                url: "mxc://secret.example.org/secretcat".into(),
+            },
+        ]);
         emoji.set_query("secret query".into());
 
         let settings = SettingsMenu {
@@ -3132,6 +3184,10 @@ mod tests {
                 shortcode: "partyblob".to_owned(),
                 url: "mxc://example.org/partyblob".to_owned(),
             },
+            RecentEntry::Custom {
+                shortcode: "gone".to_owned(),
+                url: "mxc://example.org/gone".to_owned(),
+            },
         ];
         let custom_emoji = |code: &str| CustomEmoji {
             shortcode: code.into(),
@@ -3149,25 +3205,46 @@ mod tests {
             }],
         };
 
-        // Reaction mode: row 0 = 10 quick reactions, row 1 = recently used (deduped against quick),
-        // row 2 = custom emoji (with recently used custom first), row 3+ = rest.
+        // Without custom emoji, the Custom tab is hidden and stepping wraps around Flags -> All.
+        let mut no_custom = EmojiPicker::default();
+        assert!(!no_custom.categories().contains(&EmojiCategory::Custom));
+        no_custom.set_category(EmojiCategory::Flags);
+        no_custom.step_category(1);
+        assert_eq!(no_custom.category, EmojiCategory::All);
+        no_custom.set_category(EmojiCategory::Custom);
+        assert_eq!(no_custom.category, EmojiCategory::All);
+
+        // Reaction mode: row 0 = 10 quick reactions, recent section = 🚀, 🐙, and matching
+        // custom `:partyblob:` (stale `:gone:` skipped), remaining custom = `:blob:`, then rest.
         let mut react = EmojiPicker::for_reaction(0, "$m".into());
         react.set_recent(&recent);
         react.set_custom(&catalog);
+        assert!(react.categories().contains(&EmojiCategory::Custom));
         assert_eq!(react.quick_len(), 10);
-        assert_eq!(react.recent_len(), 2);
+        assert_eq!(react.recent_len(), 3);
         assert!(!react.is_recent(9));
         assert!(react.is_recent(10));
         assert!(react.is_recent(11));
+        assert!(react.is_recent(12));
         assert_eq!(react.results[10], Pick::Unicode(emojis::get("🚀").unwrap()));
         assert_eq!(react.results[11], Pick::Unicode(emojis::get("🐙").unwrap()));
+        assert_eq!(react.custom_at(12).unwrap().shortcode, "partyblob");
         assert_eq!(react.cell_of(9), Some((0, 27, EMOJI_CELL)));
         assert_eq!(react.cell_of(10), Some((1, 0, EMOJI_CELL)));
         assert_eq!(react.cell_of(11), Some((1, 3, EMOJI_CELL)));
-        // Custom row starts on row 2, with recently used `partyblob` sorted first.
+        // Custom recent `:partyblob:` sits on its own wide-cell sub-row in the recent section,
+        // and the remaining custom block starts after it without duplicating `:partyblob:`.
         assert_eq!(react.cell_of(12), Some((2, 0, CUSTOM_CELL)));
-        assert_eq!(react.custom_at(12).unwrap().shortcode, "partyblob");
+        assert_eq!(react.cell_of(13), Some((3, 0, CUSTOM_CELL)));
         assert_eq!(react.custom_at(13).unwrap().shortcode, "blob");
+        let partyblob_count = (0..react.results.len())
+            .filter(|&i| {
+                react
+                    .custom_at(i)
+                    .is_some_and(|c| c.shortcode == "partyblob")
+            })
+            .count();
+        assert_eq!(partyblob_count, 1);
         // No duplicates of quick or recent emoji in the rest of the list.
         let rocket_count = react
             .results
@@ -3175,6 +3252,17 @@ mod tests {
             .filter(|&&p| p == Pick::Unicode(emojis::get("🚀").unwrap()))
             .count();
         assert_eq!(rocket_count, 1);
+
+        // Custom-only recents still produce a recent row when matched in the catalog.
+        let mut custom_only = EmojiPicker::default();
+        custom_only.set_recent(&[RecentEntry::Custom {
+            shortcode: "partyblob".to_owned(),
+            url: "mxc://example.org/partyblob".to_owned(),
+        }]);
+        custom_only.set_custom(&catalog);
+        assert_eq!(custom_only.recent_len(), 1);
+        assert!(custom_only.is_recent(0));
+        assert_eq!(custom_only.custom_at(0).unwrap().shortcode, "partyblob");
 
         // Composer mode: no quick reactions, so recently used (including 👍) sits on row 0.
         let mut compose = EmojiPicker::default();
@@ -3201,10 +3289,25 @@ mod tests {
             p,
             Pick::Unicode(e) if e.group() == emojis::Group::SmileysAndEmotion
         )));
+        // Typing while on a specific category tab (e.g. Flags) switches to All and finds matches
+        // across every category.
+        react.set_category(EmojiCategory::Flags);
+        react.set_query("thumbs".into());
+        assert_eq!(react.category, EmojiCategory::All);
+        assert!(
+            react
+                .results
+                .iter()
+                .any(|p| *p == Pick::Unicode(emojis::get("👍").unwrap()))
+        );
         react.set_category(EmojiCategory::Custom);
         assert_eq!(react.results.len(), 2);
         assert_eq!(react.custom_at(0).unwrap().shortcode, "partyblob");
         react.step_category(1);
+        assert_eq!(react.category, EmojiCategory::All);
+        // If custom packs disappear while on Custom, the picker returns to All.
+        react.set_category(EmojiCategory::Custom);
+        react.set_custom(&EmoteCatalog::default());
         assert_eq!(react.category, EmojiCategory::All);
     }
 
