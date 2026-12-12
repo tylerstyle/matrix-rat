@@ -11093,7 +11093,7 @@ if (sessionUrl && part("send-memory")) {
       });
     }
     const touchRefused = !!touchChooser && (await page.waitText(
-      "clip5.mp4 is 110 MB, too large to send from the browser (limit 105 MB)", 15000));
+      "clip5.mp4 is 110 MB, too large to send from the browser (limit 104 MB)", 15000));
     const touchTaken = touchRefused && (await page.waitFor(
       (t) => t.includes("clip4.mp4") && t.includes("✕"), "clip4.mp4 attached", 15000));
     const touchReads = await page.eval("window.__reads");
@@ -13588,7 +13588,7 @@ if (fixturesDir && part("files")) {
     `text=${textPasted}, file=${pastedShown}, leakedText=${leakedText}`);
 
   // 6f. Too-large file (huge.bin, 105,000,000 bytes, just over the 100 MiB the browser
-  // sends of one file since 1.6, which the app writes as 105 MB): named in UI as too large,
+  // sends of one file since 1.6, which a refusal writes as 104 MB): named in UI as too large,
   // NEVER read (0 arrayBuffer calls).
   await page.eval("window.__reads = []");
   const hugeChooserP = waitEvent("Page.fileChooserOpened", (d) => d.sessionId === page.sessionId);
