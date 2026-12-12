@@ -60,6 +60,9 @@ pub enum Tone {
     Warning,
 }
 
+/// One wrapped fact row cached per value-column width: `(label, line, tone)`.
+pub type WrappedFact = (&'static str, String, Tone);
+
 /// One fact: a label and its value.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Fact {
@@ -119,7 +122,7 @@ pub struct DetailsPopup {
     /// The source's lines wrapped to the width they were last drawn at.
     pub wrapped: Option<(usize, Vec<(String, Tone)>)>,
     /// The facts' lines wrapped to the value-column width they were last drawn at.
-    pub wrapped_facts: Option<(usize, Vec<(&'static str, String, Tone)>)>,
+    pub wrapped_facts: Option<(usize, Vec<WrappedFact>)>,
 }
 
 /// Hand-written: who sent what, and the source, stay out of logs.
@@ -312,7 +315,7 @@ impl DetailsPopup {
 
     /// The facts wrapped to `value_room` columns (cached per width until source or edit
     /// history changes), capping long history version bodies at [`MAX_EDIT_VERSION_LINES`].
-    pub fn wrapped_facts(&mut self, value_room: usize) -> &[(&'static str, String, Tone)] {
+    pub fn wrapped_facts(&mut self, value_room: usize) -> &[WrappedFact] {
         let value_room = value_room.max(8);
         if self
             .wrapped_facts
