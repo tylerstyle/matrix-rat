@@ -3849,6 +3849,17 @@ mod tests {
             shown.contains("upload: 4, attempt: 2, state: Failed"),
             "{shown}"
         );
+        // The answer to a cancel: only whether the file went.
+        let event = MatrixEvent::BigUpload(BigUploadUpdate {
+            upload: 4,
+            attempt: 2,
+            state: BigUploadState::Cancelled { sent: true },
+        });
+        let shown = format!("{event:?} {}", event.describe());
+        assert!(
+            shown.contains("upload: 4, attempt: 2, state: Cancelled(sent: true)"),
+            "{shown}"
+        );
         // A sound to transcribe: its number, and no reason as anything worded it.
         let event = MatrixEvent::SpeechFetched {
             id: 3,
