@@ -174,7 +174,7 @@ fn status(
     if let Some(speed) = speed {
         let label = speed.label();
         let label_w = width(label);
-        if room(used) >= 1 + label_w {
+        if room(used) > label_w {
             spans.push(Span::raw(" "));
             used += 1;
             let start = used as u16;
