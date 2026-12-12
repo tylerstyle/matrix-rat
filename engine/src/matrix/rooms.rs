@@ -1094,6 +1094,12 @@ impl Timelines {
             | MatrixCmd::Discard { .. }) => {
                 Box::pin(self.handle_change(command)).await;
             }
+            // And for files, through the send queue or in slices: the big uploads' wait
+            // for a timeline, inline here, was what took a command in a thread past the
+            // worker thread's stack (see `the_futures_of_handling_a_command_stay_small`).
+            command @ (MatrixCmd::SendFiles { .. } | MatrixCmd::BigUpload(_)) => {
+                Box::pin(self.handle_files(command)).await;
+            }
             MatrixCmd::OpenRoom {
                 room_id,
                 generation,
@@ -1801,52 +1807,6 @@ impl Timelines {
                 Box::pin(self.handle(*command)).await;
                 self.thread = None;
             }
-            MatrixCmd::SendFiles {
-                send,
-                room_id,
-                files,
-                caption,
-                reply_to,
-            } => {
-                let reply_to = match reply_to.map(EventId::parse).transpose() {
-                    Ok(reply_to) => reply_to,
-                    Err(_) => return self.files_not_sent(send, "invalid event id"),
-                };
-                match self.timeline(&room_id).await {
-                    Ok(timeline) => self.uploads.send(send, timeline, files, caption, reply_to),
-                    Err(err) => self.files_not_sent(send, format!("{err:#}")),
-                }
-            }
-            MatrixCmd::BigUpload(BigUploadCmd::Start {
-                upload,
-                attempt,
-                room_id,
-                file,
-                caption,
-                reply_to,
-            }) => match self.timeline(&room_id).await {
-                Ok(timeline) => {
-                    let start = super::big_upload::Started {
-                        upload,
-                        attempt,
-                        file,
-                        caption,
-                        reply_to,
-                    };
-                    self.big_uploads.start(start, timeline);
-                }
-                Err(err) => {
-                    tracing::warn!(why = %logsafe::kind_any(&err), "no timeline for a big upload");
-                    self.big_uploads.refuse(
-                        upload,
-                        attempt,
-                        "the room's messages could not be opened",
-                    );
-                }
-            },
-            MatrixCmd::BigUpload(BigUploadCmd::Cancel { upload }) => {
-                self.big_uploads.cancel(upload);
-            }
             MatrixCmd::FetchMembers { room_id } => {
                 let Ok(room) = self.room(&room_id) else {
                     return;
@@ -2094,6 +2054,64 @@ impl Timelines {
                     Ok(())
                 })
                 .await;
+            }
+            _ => {}
+        }
+    }
+
+    /// Files, through the send queue or (the browser's big ones) in slices; called from
+    /// `handle` on the heap (see there).
+    async fn handle_files(&mut self, command: MatrixCmd) {
+        #[expect(
+            clippy::wildcard_enum_match_arm,
+            reason = "only called from handle for files"
+        )]
+        match command {
+            MatrixCmd::SendFiles {
+                send,
+                room_id,
+                files,
+                caption,
+                reply_to,
+            } => {
+                let reply_to = match reply_to.map(EventId::parse).transpose() {
+                    Ok(reply_to) => reply_to,
+                    Err(_) => return self.files_not_sent(send, "invalid event id"),
+                };
+                match self.timeline(&room_id).await {
+                    Ok(timeline) => self.uploads.send(send, timeline, files, caption, reply_to),
+                    Err(err) => self.files_not_sent(send, format!("{err:#}")),
+                }
+            }
+            MatrixCmd::BigUpload(BigUploadCmd::Start {
+                upload,
+                attempt,
+                room_id,
+                file,
+                caption,
+                reply_to,
+            }) => match self.timeline(&room_id).await {
+                Ok(timeline) => {
+                    let start = super::big_upload::Started {
+                        upload,
+                        attempt,
+                        file,
+                        caption,
+                        reply_to,
+                    };
+                    self.big_uploads.start(start, timeline);
+                }
+                Err(err) => {
+                    tracing::warn!(why = %logsafe::kind_any(&err), "no timeline for a big upload");
+                    self.big_uploads.refuse(
+                        upload,
+                        attempt,
+                        "the room's messages could not be opened",
+                    );
+                }
+            },
+            MatrixCmd::BigUpload(BigUploadCmd::Cancel { upload }) => {
+                self.big_uploads.cancel(upload);
             }
             _ => {}
         }
@@ -2538,14 +2556,20 @@ fn content_without_relation(message: &Outgoing) -> Result<RoomMessageEventConten
 
 /// The timeline of a room as the app shows it.
 async fn room_timeline(room: &Room) -> Result<Timeline> {
-    room.timeline_builder()
+    let build = room
+        .timeline_builder()
         .with_internal_id_prefix(super::next_timeline_prefix())
         .with_focus(TimelineFocus::Live {
             // Replies in a thread are shown in the thread (see `threads`).
             hide_threaded_events: true,
         })
         .track_read_marker_and_receipts(TimelineReadReceiptTracking::MessageLikeEvents)
-        .build()
+        .build();
+    // On the heap: the SDK's build is a future of some 13 KB, which every command that
+    // waits for a timeline would carry otherwise, in its own future and, in a build
+    // without optimisation, again on the stack for each place in `Timelines::handle`
+    // that waits (see `the_futures_of_handling_a_command_stay_small`).
+    Box::pin(build)
         .await
         .sdk_context("could not open the room's messages")
 }
@@ -3649,6 +3673,56 @@ mod tests {
             left.clone(),
         );
         (timelines, received)
+    }
+
+    /// The futures of handling a command stay small, and with them the stack it takes.
+    /// Whatever `Timelines::handle` waits for inline is part of its future, and, in a
+    /// build without optimisation (the tests', and the one the server suite runs), each
+    /// place that waits holds copies of it on the function's stack as well: nothing
+    /// there is shared between the arms. A command in a thread (`InThread`,
+    /// `OpenThread`) is handled inside another, with that stack twice.
+    ///
+    /// Measured in 1.6 (debug, x86-64): the SDK's timeline build was a future of 13.4
+    /// KB inside every wait for a timeline; `handle` waited for one at fifteen places,
+    /// a future of 14.8 KB and 484 KB of stack, and the big uploads' wait, the
+    /// fifteenth, took the server suite's thread test past the 2 MiB of the worker's
+    /// thread. With the build on the heap (`room_timeline`, `threads::open`): 2.8 KB,
+    /// a timeline's 216 bytes, 139 KB of stack. The budgets leave room to grow, and
+    /// fail well before a wait of that size comes back.
+    #[tokio::test]
+    async fn the_futures_of_handling_a_command_stay_small() {
+        use crate::matrix::MatrixCmd;
+        use std::mem::size_of_val;
+
+        const HANDLE: usize = 4096;
+        const TIMELINE: usize = 1024;
+        // Only measured: nothing is polled, so nothing is asked of the server.
+        let client = matrix_sdk::Client::builder()
+            .homeserver_url("http://127.0.0.1:1")
+            .build()
+            .await
+            .unwrap();
+        let (mut timelines, _events) =
+            timelines_of(client, &crate::matrix::left::LeftRooms::default());
+
+        let handle = timelines.handle(MatrixCmd::InThread {
+            root: "$root:localhost".into(),
+            command: Box::new(MatrixCmd::CloseRoom),
+        });
+        let size = size_of_val(&handle);
+        drop(handle);
+        assert!(
+            size <= HANDLE,
+            "the future of Timelines::handle is {size} bytes, over {HANDLE}: put what it waits for on the heap"
+        );
+        let timeline = size_of_val(&timelines.timeline("!room:localhost"));
+        let active = size_of_val(&timelines.active_timeline("!room:localhost"));
+        for (what, size) in [("timeline", timeline), ("active_timeline", active)] {
+            assert!(
+                size <= TIMELINE,
+                "the future of Timelines::{what} is {size} bytes, over {TIMELINE}: is the SDK's build on the heap?"
+            );
+        }
     }
 
     #[tokio::test]
