@@ -89,7 +89,16 @@ self.addEventListener("activate", (event) => {
 
 // What the app's pages say (only pages of this origin can).
 self.addEventListener("message", (event) => {
-  switch (event.data) {
+  const data = event.data;
+  // Notifications while the app is closed: the page's tag key, or none (see "push").
+  if (data && typeof data === "object" && data.type === "push-key") {
+    const source = event.source;
+    if (!source || typeof source.url !== "string" || !source.url.startsWith(SCOPE)) return;
+    const key = typeof data.key === "string" && PUSH_KEY.test(data.key) ? data.key : null;
+    event.waitUntil(keepPushKey(key).catch(() => {}));
+    return;
+  }
+  switch (data) {
     // The user chose Reload, and nothing is being sent: this build takes over now.
     case "activate":
       event.waitUntil(self.skipWaiting());
@@ -122,10 +131,215 @@ self.addEventListener("fetch", (event) => {
   );
 });
 
+// Notifications while the app is closed (Web Push, README "Notifications when closed"):
+// the user's homeserver hands each notification to the push gateway its server runs,
+// which encrypts who wrote in which room (never what) for this browser alone. A push is
+// ALWAYS shown, a payload that cannot be read too, as "New message": iOS takes back a
+// subscription whose pushes show nothing. The notification is tagged as the page tags a
+// room's own (keyed with the session's key, which the page hands over while push is on),
+// so each replaces the other, and opening the room closes both.
+const ICON = new URL("icons/icon-192.png", SCOPE).href;
+const BADGE = new URL("icons/badge-96.png", SCOPE).href;
+// The tag of a push whose room is not known, or while no key is.
+const PUSH_TAG = "mr-push";
+// A push is at most 4096 bytes; the gateway's payload at most 3072.
+const PUSH_TEXT_MAX = 4096;
+// Names as the gateway cuts them (it is ours, but the names are other people's).
+const PUSH_NAME_MAX = 64;
+const PUSH_KEY = /^[0-9a-f]{64}$/;
+const PUSH_KEY_WAIT_MS = 2000;
+const PUSH_DB = "matrix-rat-push";
+const PUSH_STORE = "keys";
+
+// Control characters, invisible ones and those that turn the direction of text.
+const UNSAFE = /[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb]/g;
+
+function cleanName(value) {
+  if (typeof value !== "string") return "";
+  const line = value.slice(0, PUSH_TEXT_MAX).replace(UNSAFE, "").trim();
+  const chars = Array.from(line);
+  return chars.length > PUSH_NAME_MAX ? `${chars.slice(0, PUSH_NAME_MAX - 1).join("")}…` : line;
+}
+
+// A room id as the page takes one: "!", printable ASCII, at most 255 bytes.
+function validRoomId(value) {
+  return typeof value === "string" && /^![\x21-\x7e]{1,254}$/.test(value);
+}
+
+// What a push's notification shows: the room's name or the sender's, and who wrote.
+// Anything unreadable gives "New message" from "matrix-rat".
+function pushNotice(text) {
+  let payload = null;
+  if (typeof text === "string" && text.length <= PUSH_TEXT_MAX) {
+    try {
+      payload = JSON.parse(text);
+    } catch {
+      payload = null;
+    }
+  }
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) payload = {};
+  const room = cleanName(payload.room_name);
+  const sender = cleanName(payload.sender_display_name);
+  return {
+    title: room || sender || "matrix-rat",
+    body: sender ? `New message from ${sender}` : "New message",
+    roomId: validRoomId(payload.room_id) ? payload.room_id : null,
+    unread: Number.isSafeInteger(payload.unread) && payload.unread > 0 ? payload.unread : 0,
+  };
+}
+
+// The page's tag key, kept for this scope in a database of its own (not in the build's
+// caches, which go with each build).
+function pushDb() {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open(PUSH_DB, 1);
+    request.onupgradeneeded = () => request.result.createObjectStore(PUSH_STORE);
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+    request.onblocked = () => reject(new Error("blocked"));
+  });
+}
+
+async function withPushStore(mode, action) {
+  const db = await pushDb();
+  try {
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction(PUSH_STORE, mode);
+      const request = action(tx.objectStore(PUSH_STORE));
+      tx.oncomplete = () => resolve(request.result);
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
+    });
+  } finally {
+    db.close();
+  }
+}
+
+function keepPushKey(key) {
+  return withPushStore("readwrite", (store) => (key ? store.put(key, SCOPE) : store.delete(SCOPE)));
+}
+
+function readPushKey() {
+  return withPushStore("readonly", (store) => store.get(SCOPE));
+}
+
+function hexOf(bytes) {
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+// The room's tag, as the page's notify::room_tag writes it (without "mr-room-"): HMAC-
+// SHA256 with the key over "room", the room id and "", each after its length (8 bytes,
+// little-endian); the first 16 bytes, in hex.
+async function roomTag(keyHex, roomId) {
+  if (typeof keyHex !== "string" || !PUSH_KEY.test(keyHex)) return null;
+  const raw = new Uint8Array(32);
+  for (let i = 0; i < 32; i += 1) raw[i] = parseInt(keyHex.slice(2 * i, 2 * i + 2), 16);
+  const key = await crypto.subtle.importKey("raw", raw, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const parts = ["room", roomId, ""].map((part) => new TextEncoder().encode(part));
+  const framed = new Uint8Array(parts.reduce((total, part) => total + 8 + part.length, 0));
+  let at = 0;
+  for (const part of parts) {
+    // The upper four bytes of the length stay 0.
+    new DataView(framed.buffer, at, 8).setUint32(0, part.length, true);
+    at += 8;
+    framed.set(part, at);
+    at += part.length;
+  }
+  const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key, framed));
+  return hexOf(mac.subarray(0, 16));
+}
+
+// At most `ms` for `promise`; then null.
+function within(ms, promise) {
+  return Promise.race([promise, new Promise((resolve) => setTimeout(() => resolve(null), ms))]);
+}
+
+// The app's windows: top-level, of this origin and scope.
+async function appWindows() {
+  const all = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+  return all.filter((client) => {
+    if (client.frameType !== "top-level") return false;
+    try {
+      return new URL(client.url).origin === self.location.origin && client.url.startsWith(SCOPE);
+    } catch {
+      return false;
+    }
+  });
+}
+
+self.addEventListener("push", (event) => {
+  let text = null;
+  try {
+    text = event.data ? event.data.text() : null;
+  } catch {
+    text = null;
+  }
+  const notice = pushNotice(text);
+  event.waitUntil(
+    (async () => {
+      let tag = null;
+      if (notice.roomId) {
+        try {
+          tag = await within(PUSH_KEY_WAIT_MS, readPushKey().then((key) => roomTag(key, notice.roomId)));
+        } catch {
+          tag = null;
+        }
+      }
+      const data = notice.roomId
+        ? { kind: "notice", room_id: notice.roomId, event_id: null, thread: null, push: true, tag }
+        : { push: true, tag: null };
+      try {
+        await self.registration.showNotification(notice.title, {
+          body: notice.body,
+          icon: ICON,
+          badge: BADGE,
+          tag: tag ? `mr-room-${tag}` : PUSH_TAG,
+          renotify: true,
+          data,
+        });
+      } catch {
+        // Not allowed any more: the browser takes the subscription back itself.
+      }
+      if (notice.unread > 0 && typeof self.navigator.setAppBadge === "function") {
+        await self.navigator.setAppBadge(notice.unread).catch(() => {});
+      }
+      // A page in front closes the one for the room it shows.
+      try {
+        for (const client of await appWindows()) client.postMessage({ type: "push-shown" });
+      } catch {
+        // No page: nothing to close.
+      }
+    })(),
+  );
+});
+
+// The browser renewed or dropped the subscription: a new one is made with the same
+// key where the browser made none, and the app's pages set its pusher (a page that
+// starts later does so at its start).
+self.addEventListener("pushsubscriptionchange", (event) => {
+  event.waitUntil(
+    (async () => {
+      const key = event.oldSubscription?.options?.applicationServerKey || null;
+      if (!event.newSubscription && key) {
+        await self.registration.pushManager
+          .subscribe({ userVisibleOnly: true, applicationServerKey: key })
+          .catch(() => null);
+      }
+      try {
+        for (const client of await appWindows()) client.postMessage({ type: "push-changed" });
+      } catch {
+        // No page: the next start sets the pusher.
+      }
+    })(),
+  );
+});
+
 // Notifications while the app is open (docs/WEB-PHASE-2.md §2): a click closes the
 // notification, probes top-level in-scope windows to find the one owning the live session
-// (opening SCOPE if none owns it, with nothing of the room in the URL), focuses it, and
-// posts the target back to it. Same-origin windows of this scope only; nothing is logged.
+// (opening SCOPE if none owns it, with nothing of the room in the URL: for a push's
+// notification, its room's opaque tag in the fragment, which the page reads), focuses
+// it, and posts the target back to it. Same-origin windows of this scope only; nothing
+// is logged.
 const PROBE_TIMEOUT_MS = 1000;
 const OPEN_POLL_MS = 500;
 const OPEN_WAIT_MS = 20000;
@@ -178,9 +392,27 @@ function sleepMs(ms) {
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
   const data = event.notification.data;
+  // A push's notification whose room is not known: the app, in front or opened.
+  if (data && typeof data === "object" && data.push === true && typeof data.room_id !== "string") {
+    event.waitUntil(
+      (async () => {
+        const [first] = await appWindows();
+        if (first && typeof first.focus === "function") {
+          await first.focus().catch(() => {});
+        } else if (typeof self.clients.openWindow === "function") {
+          await self.clients.openWindow(SCOPE).catch(() => null);
+        }
+      })(),
+    );
+    return;
+  }
   if (!data || typeof data !== "object" || typeof data.room_id !== "string") {
     return;
   }
+  // A push's notification carries its room's tag: an app opened for it reads the room
+  // from the fragment (never the room's id or name in the address).
+  const pushTag =
+    data.push === true && typeof data.tag === "string" && /^[0-9a-f]{32}$/.test(data.tag) ? data.tag : null;
   const message = {
     type: "notice-click",
     kind: typeof data.kind === "string" ? data.kind : "notice",
@@ -300,6 +532,12 @@ self.addEventListener("notificationclick", (event) => {
       // already spent.
       if (candidates.length === 0 || unresolved.length === 0) {
         if (typeof self.clients.openWindow !== "function") return;
+        if (pushTag) {
+          // The page opens the room itself once its rooms are there, however long its
+          // start takes.
+          await self.clients.openWindow(`${SCOPE}#notice=${pushTag}`).catch(() => null);
+          return;
+        }
         const opened = await self.clients.openWindow(SCOPE).catch(() => null);
         if (!opened) return;
         const deadline = Date.now() + OPEN_WAIT_MS;

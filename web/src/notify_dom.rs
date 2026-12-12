@@ -33,7 +33,7 @@ use crate::notify::{
     StorageRead,
 };
 use crate::shell::{self, STOPPED, Shell, Work};
-use crate::{dom, service_worker};
+use crate::{dom, push, push_dom, service_worker};
 
 thread_local! {
     /// Per-tab resolver for `mr.notice_key` (reads storage first; uses in-tab cache only
@@ -144,7 +144,7 @@ fn fill_crypto_random(buf: &mut [u8; NOTICE_KEY_BYTES]) -> bool {
         .is_some()
 }
 
-fn existing_notice_key() -> Option<[u8; NOTICE_KEY_BYTES]> {
+pub(crate) fn existing_notice_key() -> Option<[u8; NOTICE_KEY_BYTES]> {
     NOTICE_KEY_STORE.with(|store| {
         store
             .try_borrow_mut()
@@ -153,7 +153,7 @@ fn existing_notice_key() -> Option<[u8; NOTICE_KEY_BYTES]> {
     })
 }
 
-fn get_or_create_notice_key() -> Option<[u8; NOTICE_KEY_BYTES]> {
+pub(crate) fn get_or_create_notice_key() -> Option<[u8; NOTICE_KEY_BYTES]> {
     NOTICE_KEY_STORE.with(|store| {
         store.try_borrow_mut().ok()?.get_or_create(
             read_storage_notice_key,
@@ -404,7 +404,8 @@ pub(crate) fn close_room_notifications(shell: &Rc<Shell>, room_id: &str) {
 /// the transferred `MessageChannel` port with whether this page owns the live session
 /// (answering `{ owns: false, ready: false }` even before a shell starts, while sitting
 /// on "Open elsewhere / Use here", or after stop), and routes `{ type: "notice-click", .. }`
-/// to `App` when this page owns the session.
+/// to `App` when this page owns the session, as it does the words about pushes
+/// (`push-changed`, `push-shown`).
 fn on_worker_message(event: &MessageEvent) {
     let Some(page_origin) = dom::window().and_then(|window| window.location().origin().ok()) else {
         return;
@@ -438,6 +439,22 @@ fn on_worker_message(event: &MessageEvent) {
     };
     if !shell.owns_session() {
         return;
+    }
+    match msg_type.as_deref() {
+        // The browser made a new subscription itself: its pusher is set again.
+        Some(push::CHANGED_MESSAGE_TYPE) => {
+            shell.run(Work::PushChanged);
+            return;
+        }
+        // A push's notification is always shown, also for the room in front of the
+        // user: that one goes again at once.
+        Some(push::SHOWN_MESSAGE_TYPE) => {
+            if push_dom::page_in_front() {
+                shell.close_open_room_notifications();
+            }
+            return;
+        }
+        Some(_) | None => {}
     }
     let kind = string_prop(&data, "kind");
     let room_id = string_prop(&data, "room_id");
