@@ -886,22 +886,53 @@ function fits(g) {
 }
 const sizeNote = (g) => `${g.columns}x${g.rows} cells of ${g.cellW.toFixed(2)}x${g.cellH.toFixed(2)} px`;
 const demoUrl = new URL("?demo", pageUrl).href;
-// A fresh login to an account without a key backup is offered to set up recovery (1.6:
-// "Set up recovery", over everything, "Set up" focused): "Not now" (Esc) puts it away
-// for that login. It comes once the account's state is known, shortly after the first
-// sync, so it is waited for (up to `wait` ms) before keys meant for anything else are
-// pressed: an Enter would take it up. Whether the screen is free of it.
-async function notNowToRecovery(page, wait = 20000) {
-  const offered = (t) => t.includes("Set up recovery");
+// What a start of the app may put over everything by itself, depending on what the test
+// account's server holds (which an earlier run may have changed, and which
+// scripts/dev-homeserver-clean.sh takes away again):
+// - "Set up recovery" (1.6, "Set up" focused): a fresh login to an account with neither
+//   recovery nor a key backup, once the account's state is known shortly after the first
+//   sync. "Not now" (Esc) puts it away for that login: its stores remember it.
+// - "Unlock encrypted history": an account with recovery whose key this device does not
+//   have, at every start of the app. "Later" (Esc) puts it away for that start.
+// An Enter would answer either and typed text would go into the second one's field, so
+// keys meant for anything else wait until it is put away. A check never takes one up.
+const OFFERS = ["Set up recovery", "Unlock encrypted history"];
+// Waits up to `wait` ms for either offer and puts it away. What came (or null), and
+// whether the screen is free of it.
+async function putAwayOffers(page, wait = 20000) {
+  const offered = (t) => OFFERS.find((offer) => t.includes(offer)) ?? null;
   const end = Date.now() + wait;
   let text = await page.text().catch(() => "");
   while (!offered(text) && Date.now() < end) {
     await sleep(200);
     text = await page.text().catch(() => "");
   }
-  if (!offered(text)) return true;
-  await page.key("Escape", "Escape", 27);
-  return page.waitGone("Set up recovery", 10000);
+  const offer = offered(text);
+  if (!offer) return { offer: null, free: true };
+  info(`[${page.name}] put away "${offer}"`);
+  let free = false;
+  for (let i = 0; i < 3 && !free; i++) {
+    await page.key("Escape", "Escape", 27);
+    free = await page.waitGone(offer, 5000);
+  }
+  return { offer, free };
+}
+// What each test account's starts offered, as last seen: "" for nothing.
+const offersSeen = new Map();
+// After a fresh login of `account`: waits for its offer, unless the account was seen to
+// offer nothing at an earlier login of this run. Whether the screen is free.
+async function afterLogin(page, account, wait = 20000) {
+  const { offer, free } = await putAwayOffers(page, offersSeen.get(account) === "" ? 0 : wait);
+  offersSeen.set(account, offer ?? "");
+  return free;
+}
+// After another start of the app with the stores of a login (a reload, "Use here", a
+// login again after a soft logout): waits only when the account was seen to ask for its
+// recovery key at every start; otherwise puts away what is there now. Whether the screen
+// is free.
+async function afterStart(page, account, wait = 20000) {
+  const everyStart = offersSeen.get(account) === OFFERS[1];
+  return (await putAwayOffers(page, everyStart ? wait : 0)).free;
 }
 
 function isSyncedScreen(t, requireRooms = true) {
@@ -4175,7 +4206,10 @@ if (part("doctor")) {
         await live.key("Tab", "Tab", 9);
         await live.type("bobpass");
         await live.key("Enter", "Enter", 13);
-        const syncedLive = await live.waitFor((t) => isSyncedScreen(t), "the doctor session's sync", 60000);
+        // What bob's account puts over everything by itself (OFFERS) goes away first,
+        // or it takes the room filter's keys.
+        const syncedLive = await live.waitFor((t) => isSyncedScreen(t), "the doctor session's sync", 60000) &&
+          (await afterLogin(live, "bob"));
         const doctorRec = (await live.eval(`(() => { try { return JSON.parse(localStorage.getItem('mr.session')); } catch (e) { return null; } })()`));
         if (doctorRec) {
           secret(doctorRec.store, doctorRec.tokens?.access, doctorRec.tokens?.refresh);
@@ -4452,6 +4486,14 @@ if (sessionUrl && part("session")) {
   const synced = (t) => isSyncedScreen(t);
   const loggedIn = await page.waitFor(synced, "the synced room list", 60000);
   ok("a password login shows the room list", loggedIn);
+  // What the account's state offers by itself (OFFERS) goes away before any key: "Set up
+  // recovery" for this login (its stores remember it, so the reloads, the second page
+  // and the soft logout below never meet it again), "Unlock encrypted history" for this
+  // start (afterStart puts it away at the next ones).
+  const firstOffer = await putAwayOffers(page);
+  offersSeen.set("alice", firstOffer.offer ?? "");
+  ok("what a fresh login puts over everything by itself (an offer to set up recovery, or to unlock with the recovery key) goes away with Esc",
+    firstOffer.free, firstOffer.offer ?? "nothing offered");
   // The list fills as the sync goes on: the picture a little later.
   await sleep(3000);
   await page.screenshot("9-logged-in.png");
@@ -4597,6 +4639,8 @@ if (sessionUrl && part("session")) {
       });
 
       const openRoomOn = async (targetPage, roomName) => {
+        // An offer of the account's that is on screen now goes first (OFFERS).
+        await putAwayOffers(targetPage, 0);
         // Use the room filter (Ctrl-K) with a lowercase query so the filtered room sits
         // at cursor 0 regardless of invites above joined rooms, then press Enter to open it.
         await targetPage.key("k", "KeyK", 75, 2);
@@ -4698,6 +4742,7 @@ if (sessionUrl && part("session")) {
       // NotificationPermission::Granted and active registration ready.
       await page.navigate(sessionUrl);
       await page.waitFor(synced, "synced with notifications granted", 60000);
+      await afterStart(page, "alice");
       const swReady = await page.eval("navigator.serviceWorker.controller !== null");
       await installShowSpy();
       const onAway = await openRoom("Notice Away");
@@ -4934,7 +4979,8 @@ if (sessionUrl && part("session")) {
         await installShowSpy(elsewhereTab);
         const takeoverAt = Date.now();
         await elsewhereTab.clickOverlayButton();
-        const tookOverNotify = await elsewhereTab.waitFor(synced, "elsewhereTab synced for notify", 60000);
+        const tookOverNotify = await elsewhereTab.waitFor(synced, "elsewhereTab synced for notify", 60000) &&
+          (await afterStart(elsewhereTab, "alice"));
         const takeoverSyncedAt = Date.now();
         const pageStoppedNow = !!(await page.waitOverlay((o) => o.shown, "page stopped after notify takeover"))?.shown;
         const openedAway2 = await openRoomOn(elsewhereTab, "Notice Away");
@@ -6012,6 +6058,7 @@ if (sessionUrl && part("session")) {
       await page.eval(`localStorage.setItem('mr.config', 'notification_preview = false\\n')`);
       await page.navigate(sessionUrl);
       await page.waitFor(synced, "synced with preview off", 60000);
+      await afterStart(page, "alice");
       await installShowSpy();
       await openRoom("Notice Away");
       await sleep(1500);
@@ -6087,6 +6134,7 @@ if (sessionUrl && part("session")) {
       try {
         await page.navigate(sessionUrl);
         await page.waitFor(synced, "synced with pending serviceWorker.ready", 60000);
+        await afterStart(page, "alice");
         await openRoom("Notice Away");
         await sleep(1500);
         const pendingMsg = "arrived while worker installing";
@@ -6138,6 +6186,7 @@ if (sessionUrl && part("session")) {
       try {
         await page.navigate(sessionUrl);
         await page.waitFor(synced, "synced with rejected sw.register", 60000);
+        await afterStart(page, "alice");
         await openRoom("Notice Away");
         await sleep(1500);
         const logStart = consoleLines.length;
@@ -6191,6 +6240,7 @@ if (sessionUrl && part("session")) {
       try {
         await page.navigate(sessionUrl);
         await page.waitFor(synced, "synced without serviceWorker (fallback)", 60000);
+        await afterStart(page, "alice");
         await openRoom("Notice Away");
         await sleep(1500);
         const fbMsg1 = "fallback without worker 1";
@@ -6240,6 +6290,7 @@ if (sessionUrl && part("session")) {
       try {
         await page.navigate(sessionUrl);
         await page.waitFor(synced, "synced with throwing Notification", 60000);
+        await afterStart(page, "alice");
         await openRoom("Notice Away");
         await sleep(1500);
         const logStart = consoleLines.length;
@@ -6303,6 +6354,7 @@ if (sessionUrl && part("session")) {
     // Reload cleanly with service worker restored before the rest of part 5.
     await page.navigate(sessionUrl);
     await page.waitFor(synced, "clean session reload after notification checks", 60000);
+    await afterStart(page, "alice");
   }
 
   // Task 193 live session checks: no "● synced" on bottom bar, Settings Connection shows
@@ -6487,7 +6539,8 @@ if (sessionUrl && part("session")) {
     elsewhere.button === "Use here" && !elsewhere.grid && elsewhereBarShown, elsewhere?.text ?? "no overlay");
   await second.screenshot("10-elsewhere.png");
   await second.clickOverlayButton();
-  const tookOver = await second.waitFor(synced, "the session in the second page", 60000);
+  const tookOver = await second.waitFor(synced, "the session in the second page", 60000) &&
+    (await afterStart(second, "alice"));
   const tookOverBarHidden = await second.eval("document.getElementById('bar').hidden === true");
   ok("Use here: the second page runs the session (#bar hides again)",
     tookOver && !(await second.overlay()).shown && tookOverBarHidden);
@@ -6508,7 +6561,7 @@ if (sessionUrl && part("session")) {
   await second.close();
   await page.navigate(sessionUrl);
   ok("Reload on the first page, the second gone: the session runs there again",
-    await page.waitFor(synced, "the session back in the first page", 60000));
+    (await page.waitFor(synced, "the session back in the first page", 60000)) && (await afterStart(page, "alice")));
 
   // A soft logout's mark (as mark_soft_logout writes it): the next start asks to log in
   // again, and the same device and stores are kept.
@@ -6519,7 +6572,8 @@ if (sessionUrl && part("session")) {
   await page.screenshot("9-reauth.png");
   await page.type("alicepass");
   await page.key("Enter", "Enter", 13);
-  const back = await page.waitFor(synced, "the sync after logging in again", 60000);
+  const back = await page.waitFor(synced, "the sync after logging in again", 60000) &&
+    (await afterStart(page, "alice"));
   const renewed = await page.eval(read);
   if (renewed.r?.tokens) secret(renewed.r.tokens.access, renewed.r.tokens.refresh);
   ok("logging in again keeps the device and the stores; the mark goes", back &&
@@ -6798,6 +6852,10 @@ if (sessionUrl && part("session")) {
     await page.type("alicepass");
     await page.key("Enter", "Enter", 13);
     await page.waitFor(synced, "Step 12 live synced room list", 60000);
+    // A fresh login again (the stores went with the logout): what the account offers by
+    // itself (OFFERS) comes once more, and would take the room filter's keys or, after
+    // the reloads below, the palette's "log out".
+    await afterLogin(page, "alice");
     const s12Rec = (await page.eval(read)).r;
     if (s12Rec) {
       step12AliceToken = s12Rec.tokens?.access ?? "";
@@ -7050,6 +7108,7 @@ if (sessionUrl && part("session")) {
     await sleep(200);
     await page.navigate(sessionUrl);
     await page.waitFor(synced, "synced after visibilitychange draft flush", 60000);
+    await afterStart(page, "alice");
     const visRoomReopened = await openStep12Room();
     const visDraftRestored = visRoomReopened && await page.waitText(visDraft, 10000);
     ok("visibilitychange(hidden) flushes typed draft immediately (survives reload before 3 s idle timer)",
@@ -7066,6 +7125,7 @@ if (sessionUrl && part("session")) {
     await sleep(200);
     await page.navigate(sessionUrl);
     await page.waitFor(synced, "synced after pagehide draft flush", 60000);
+    await afterStart(page, "alice");
     const phRoomReopened = await openStep12Room();
     const phDraftRestored = phRoomReopened && await page.waitText(phDraft, 10000);
     ok("pagehide flushes typed draft immediately (survives reload before 3 s idle timer)",
@@ -8060,11 +8120,13 @@ if (sessionUrl && part("avatars")) {
     await avPage.type("bobpass");
     await avPage.key("Enter", "Enter", 13);
 
+    // What bob's account puts over everything by itself (OFFERS) goes away first,
+    // or it covers the chat whose pictures are checked and takes the keys.
     const syncedAv = await avPage.waitFor(
       (t) => isSyncedScreen(t, false),
       "synced session for avatars",
       60000,
-    );
+    ) && (await afterLogin(avPage, "bob"));
     const avSess = await avPage.eval(`(() => {
       let r = null; try { r = JSON.parse(localStorage.getItem('mr.session')); } catch (e) {}
       return { r, p: localStorage.getItem('mr.passphrase') };
@@ -9405,11 +9467,13 @@ if (sessionUrl && part("decode")) {
     await decPage.key("Tab", "Tab", 9);
     await decPage.type("bobpass");
     await decPage.key("Enter", "Enter", 13);
+    // What bob's account puts over everything by itself (OFFERS) goes away first,
+    // or it takes the keys meant for the room.
     const syncedDec = await decPage.waitFor(
       (t) => isSyncedScreen(t, false),
       "synced session for browser decode",
       60000,
-    );
+    ) && (await afterLogin(decPage, "bob"));
     const decSess = await decPage.eval(`(() => {
       let r = null; try { r = JSON.parse(localStorage.getItem('mr.session')); } catch (e) {}
       return { r, p: localStorage.getItem('mr.passphrase') };
@@ -9868,7 +9932,7 @@ if (sessionUrl && part("decode")) {
       (t) => isSyncedScreen(t, false),
       "reloaded session synced",
       15000,
-    );
+    ) && (await afterStart(decPage, "bob"));
     const reloadedFont = await decPage.eval(`getComputedStyle(document.documentElement).getPropertyValue("--mr-font-size").trim()`);
     const expectedPx = parseInt(pinchedFont, 10);
     ok("pinch-to-resize persists text_size in mr.config and survives reload",
@@ -10122,7 +10186,10 @@ if (sessionUrl && part("playback")) {
       await playPage.key("Enter", "Enter", 13);
       // The bar says nothing of a sync that is fine (web4-bars): the rooms are there and
       // no connection trouble is shown.
-      return playPage.waitFor((t) => isSyncedScreen(t), "synced session for playback", 60000);
+      // What bob's account puts over everything by itself (OFFERS) goes away first,
+      // or it takes the room filter's keys.
+      return (await playPage.waitFor((t) => isSyncedScreen(t), "synced session for playback", 60000)) &&
+        (await afterLogin(playPage, "bob"));
     };
     const openRoom = async () => {
       await playPage.key("k", "KeyK", 75, 2);
@@ -10248,7 +10315,8 @@ if (sessionUrl && part("playback")) {
     // X cycles 1.5x -> 2x -> 1x live; a click on the bar's playback item pauses it in the
     // page (App::click_status_playback -> OsRequest::AudioControl); x again stops it.
     await playPage.navigate(sessionUrl);
-    const speedReloaded = await playPage.waitFor((t) => isSyncedScreen(t), "reloaded session for playback speed", 30000);
+    const speedReloaded = await playPage.waitFor((t) => isSyncedScreen(t), "reloaded session for playback speed", 30000) &&
+      (await afterStart(playPage, "bob"));
     const speedReopened = speedReloaded && (await openRoom());
     const storedCfg = await playPage.eval(`localStorage.getItem('mr.config') || ''`);
     await playPage.key("x", "KeyX", 88);
@@ -10291,7 +10359,8 @@ if (sessionUrl && part("playback")) {
     // A browser that cannot play Ogg/Opus (an iPhone before iOS 18.4): told so, nothing fetched.
     await playPage.cmd("Page.addScriptToEvaluateOnNewDocument", { source: NO_OGG });
     await playPage.navigate(sessionUrl);
-    const resynced = await playPage.waitFor((t) => isSyncedScreen(t), "reloaded session for playback", 30000);
+    const resynced = await playPage.waitFor((t) => isSyncedScreen(t), "reloaded session for playback", 30000) &&
+      (await afterStart(playPage, "bob"));
     const reopened = resynced && (await openRoom());
     await playPage.key("x", "KeyX", 88);
     const toast = await playPage.waitText("This browser can't play Ogg/Opus; use Download original", 5000);
@@ -10447,11 +10516,13 @@ if (sessionUrl && part("video-poster")) {
     await videoPage.key("Tab", "Tab", 9);
     await videoPage.type("bobpass");
     await videoPage.key("Enter", "Enter", 13);
+    // What bob's account puts over everything by itself (OFFERS) goes away first,
+    // or it takes the room filter's keys.
     const synced = await videoPage.waitFor(
       (t) => isSyncedScreen(t),
       "synced session for video-poster",
       60000,
-    );
+    ) && (await afterLogin(videoPage, "bob"));
     const sess = await videoPage.eval(`(() => {
       let r = null; try { r = JSON.parse(localStorage.getItem('mr.session')); } catch (e) {}
       return { r, p: localStorage.getItem('mr.passphrase') };
@@ -10784,9 +10855,10 @@ if (sessionUrl && part("send-memory")) {
       await page.type("bobpass");
       await page.key("Enter", "Enter", 13);
     };
-    const openRoom = async () => {
+    // After the login (`fresh`) or a reload with its stores.
+    const openRoom = async (fresh = true) => {
       const synced = await page.waitFor((t) => isSyncedScreen(t), "synced session for send-memory", 60000) &&
-        (await notNowToRecovery(page));
+        (await (fresh ? afterLogin(page, "bob") : afterStart(page, "bob")));
       await page.key("k", "KeyK", 75, 2);
       await page.type("send memory");
       await page.waitFor(
@@ -10838,7 +10910,7 @@ if (sessionUrl && part("send-memory")) {
     // Picks `name` with Alt-A and sends it with Enter: whether its chip came and went.
     const pickAndSend = async (name) => {
       // An offer that came late is put away first.
-      if (!(await notNowToRecovery(page, 0))) return false;
+      if (!(await putAwayOffers(page, 0)).free) return false;
       const chooserP = waitEvent("Page.fileChooserOpened", (d) => d.sessionId === page.sessionId, 15000);
       await page.key("a", "KeyA", 65, 1);
       const chooser = await chooserP.catch(() => null);
@@ -10926,7 +10998,7 @@ if (sessionUrl && part("send-memory")) {
       if (!heldSeen) await sleep(250);
     }
     await page.navigate(sessionUrl);
-    const reopened = heldSeen && (await openRoom());
+    const reopened = heldSeen && (await openRoom(false));
     // "✕ not sent: the file was lost when the page reloaded. Discard this message, then
     // attach the file again."
     const failed = reopened && (await page.waitFor(
@@ -11153,7 +11225,7 @@ if (sessionUrl && part("big-upload")) {
       await page.type(password);
       await page.key("Enter", "Enter", 13);
       const synced = await page.waitFor((t) => isSyncedScreen(t), `synced session for ${name}`, 60000) &&
-        (await notNowToRecovery(page));
+        (await afterLogin(page, user));
       const kept = await page.eval(`(() => {
         let r = null; try { r = JSON.parse(localStorage.getItem('mr.session')); } catch (e) {}
         return { r, p: localStorage.getItem('mr.passphrase') };
@@ -11209,7 +11281,7 @@ if (sessionUrl && part("big-upload")) {
     await bobPage.cmd("Page.setInterceptFileChooserDialog", { enabled: true });
     // An offer that came late is put away first.
     const ready = bob.opened && alice.opened && joined &&
-      (await notNowToRecovery(bobPage, 0)) && (await notNowToRecovery(alicePage, 0));
+      (await putAwayOffers(bobPage, 0)).free && (await putAwayOffers(alicePage, 0)).free;
     const chooserP = waitEvent("Page.fileChooserOpened", (d) => d.sessionId === bobPage.sessionId, 15000);
     if (ready) await bobPage.key("a", "KeyA", 65, 1);
     const chooser = ready ? await chooserP.catch(() => null) : null;
@@ -11772,6 +11844,9 @@ if (sessionUrl && part("video")) {
       await page.type("bobpass");
       await page.key("Enter", "Enter", 13);
       await page.waitFor((t) => isSyncedScreen(t), "synced session for video", 60000);
+      // What bob's account puts over everything by itself (OFFERS) goes away first,
+      // or it takes the room filter's keys.
+      await afterLogin(page, "bob");
       const sess = await page.eval(`(() => {
         let r = null; try { r = JSON.parse(localStorage.getItem('mr.session')); } catch (e) {}
         return { r, p: localStorage.getItem('mr.passphrase') };
@@ -12608,7 +12683,10 @@ if (sessionUrl && part("voice")) {
     await deskPage.key("Tab", "Tab", 9);
     await deskPage.type("bobpass");
     await deskPage.key("Enter", "Enter", 13);
-    const synced = await deskPage.waitFor((t) => isSyncedScreen(t), "synced session for voice", 60000);
+    // What bob's account puts over everything by itself (OFFERS) goes away first,
+    // or it takes the room filter's keys.
+    const synced = await deskPage.waitFor((t) => isSyncedScreen(t), "synced session for voice", 60000) &&
+      (await afterLogin(deskPage, "bob"));
     const sess = await deskPage.eval(`(() => {
       let r = null; try { r = JSON.parse(localStorage.getItem('mr.session')); } catch (e) {}
       return { r, p: localStorage.getItem('mr.passphrase') };
