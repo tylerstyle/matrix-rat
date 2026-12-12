@@ -33,6 +33,7 @@ mod platform;
 mod playback;
 mod poll;
 mod previews;
+mod push;
 mod recovery;
 mod replaced;
 mod rooms;
@@ -140,6 +141,17 @@ pub enum OsRequest {
     /// Ask the browser for notification permission (emitted from "Allow notifications"
     /// inside a user gesture; ignored by the terminal shell).
     RequestNotificationPermission,
+    /// The browser's: subscribe for pushes with the gateway's key (asking for
+    /// notifications first where they are not allowed yet, inside the user's gesture),
+    /// keeping a subscription made with this key, and answer
+    /// `App::on_push_subscribed`. The terminal never gets it.
+    PushSubscribe {
+        request: u64,
+        key: [u8; crate::push::KEY_LEN],
+    },
+    /// The browser's: drop the subscription for pushes, if there is one, and answer
+    /// `App::on_push_unsubscribed` with it. The terminal never gets it.
+    PushUnsubscribe { request: u64 },
     /// The browser's: the page goes to this address (a login by the browser, to the
     /// account service). The terminal never gets it.
     Navigate(String),
@@ -297,6 +309,12 @@ impl std::fmt::Debug for OsRequest {
             Self::RaiseWindow(_) => "RaiseWindow",
             Self::ClearNoticeIcons => "ClearNoticeIcons",
             Self::RequestNotificationPermission => "RequestNotificationPermission",
+            Self::PushSubscribe { request, .. } => {
+                return write!(f, "PushSubscribe(request {request})");
+            }
+            Self::PushUnsubscribe { request } => {
+                return write!(f, "PushUnsubscribe(request {request})");
+            }
             Self::Navigate(_) => "Navigate",
             Self::Reload => "Reload",
             Self::PickFiles {
@@ -669,6 +687,8 @@ pub struct App {
     pub(crate) text_size: u8,
     /// Opt-in browser switch `"Record voice messages"` (off by default; terminal ignores).
     pub(crate) record_voice: bool,
+    /// The browser's "Notifications when closed" (Web Push), and what the server offers.
+    pub(crate) push: push::PushState,
     /// Which opening of the doctor the measurements asked for belong to (each opening
     /// counts up; an answer for another is dropped).
     pub(crate) doctor_generation: u64,
@@ -778,6 +798,9 @@ pub struct App {
     pub(super) pending_date_jump: Option<(u64, String)>,
     /// Matrix link or address passed on the command line, opened once after login/rooms arrive.
     pub(crate) startup_target: Option<String>,
+    /// The browser's: a room named only by a test (the opaque tag of a notification that
+    /// was tapped), opened once the rooms are there, as `startup_target`.
+    pub(crate) startup_room: Option<Box<dyn Fn(&str) -> bool>>,
     /// Since when the target's room has been missing from a list that counts as synced.
     startup_missing_since: Option<Instant>,
     /// How long such a room is waited for: right after a login the first lists are not
@@ -898,6 +921,8 @@ impl std::fmt::Debug for App {
             .field("pending_jump", &self.pending_jump)
             .field("pending_date_jump", &self.pending_date_jump.is_some())
             .field("startup_target", &self.startup_target.is_some())
+            .field("startup_room", &self.startup_room.is_some())
+            .field("push", &self.push)
             .field("ignored_users", &self.ignored_users.len())
             .field("devices", &self.devices)
             .field("keywords", &self.keywords)
@@ -1005,6 +1030,7 @@ impl App {
             .text_size
             .clamp(crate::config::TEXT_SIZE_MIN, crate::config::TEXT_SIZE_MAX);
         app.record_voice = config.record_voice;
+        app.push.wanted = config.push_when_closed;
         app.notify_mode = config.notifications;
         app.notify_auto = app.probes.notify_auto();
         if config.notifications != crate::notify::NotifyMode::Off {
@@ -1126,6 +1152,7 @@ impl App {
             phone_enter: crate::config::PhoneEnter::Newline,
             text_size: crate::config::TEXT_SIZE_DEFAULT,
             record_voice: false,
+            push: Default::default(),
             doctor_generation: 0,
             previews: crate::previews::PreviewStore::default(),
             spaces: Vec::new(),
@@ -1182,6 +1209,7 @@ impl App {
             pending_jump: None,
             pending_date_jump: None,
             startup_target: None,
+            startup_room: None,
             startup_missing_since: None,
             startup_room_wait: if cfg!(test) {
                 Duration::ZERO
@@ -1458,6 +1486,12 @@ impl App {
     /// comes from the command line).
     pub fn set_startup_target(&mut self, target: Option<String>) {
         self.startup_target = target;
+    }
+
+    /// The room for which `matches` holds, to open once the rooms are there (the
+    /// browser's: a tapped notification names its room only by an opaque tag).
+    pub fn set_startup_room(&mut self, matches: Box<dyn Fn(&str) -> bool>) {
+        self.startup_room = Some(matches);
     }
 
     /// Whether `Shift-Enter` is told from `Enter` here (in the terminal, its keyboard
@@ -2022,6 +2056,8 @@ impl App {
                 OsRequest::RaiseWindow(_)
                 | OsRequest::ClearNoticeIcons
                 | OsRequest::RequestNotificationPermission
+                | OsRequest::PushSubscribe { .. }
+                | OsRequest::PushUnsubscribe { .. }
                 | OsRequest::Navigate(_)
                 | OsRequest::Reload
                 | OsRequest::PickFiles { .. }
@@ -2388,6 +2424,7 @@ impl App {
                     "off".to_owned()
                 }
             }
+            Setting::PushWhenClosed => self.push_shown().value.to_owned(),
             Setting::Logout => self.user_id.clone().unwrap_or_default(),
         }
     }
@@ -2553,6 +2590,7 @@ impl App {
                     self.save_setting("notifications", self.notify_mode.name());
                 }
             }
+            Setting::PushWhenClosed => self.change_push(delta),
             Setting::RecordVoice => {
                 if !self.browser_voice_supported() {
                     self.record_voice = false;
@@ -2679,6 +2717,9 @@ impl App {
         }
         self.remove_all_notes();
         self.pending_pastes.clear();
+        // This device's subscription goes with the account (the worker removes its
+        // pusher before it logs out).
+        self.forget_push();
     }
 
     /// A message that deserves a notification arrived. It is shown unless the user is
@@ -2972,6 +3013,7 @@ impl App {
         self.pending_copy = None;
         // The worker's watch ended with the session.
         self.keywords.watch = None;
+        self.push.reset_session();
         // No reminder comes due over the login form, and what is saved there belongs
         // to the account that left: the list is read again when a session is up.
         self.bookmarks.store = Default::default();
@@ -3784,11 +3826,12 @@ impl App {
         since.elapsed() >= self.startup_room_wait
     }
 
-    /// Opens `startup_target` once login/rooms/sync conditions allow it.
+    /// Opens `startup_target` (or `startup_room`) once login/rooms/sync conditions
+    /// allow it.
     pub fn maybe_open_startup_target(&mut self) {
-        let Some(raw) = self.startup_target.as_deref() else {
+        if self.startup_target.is_none() && self.startup_room.is_none() {
             return;
-        };
+        }
         if self.matrix.is_some()
             && (self.logged_out
                 || self.user_id.is_none()
@@ -3800,6 +3843,20 @@ impl App {
             self.startup_missing_since = None;
             return;
         }
+        if let Some(matches) = &self.startup_room {
+            if let Some(index) = self.rooms.iter().position(|room| matches(&room.id)) {
+                self.startup_room = None;
+                self.show_room(index);
+            } else if self.startup_room_is_missing() {
+                // Left since, or of an account that was here before: nothing to open.
+                self.startup_room = None;
+                self.show_toast("The room of that notification is not in your list");
+            }
+            return;
+        }
+        let Some(raw) = self.startup_target.as_deref() else {
+            return;
+        };
         let parsed = crate::manage::parse_address(raw);
         match parsed {
             Err(reason) => {
@@ -5234,6 +5291,7 @@ impl App {
                             | Setting::Keywords
                             | Setting::KeepNotes
                             | Setting::RecordVoice
+                            | Setting::PushWhenClosed
                             | Setting::Keys
                             | Setting::Connection
                             | Setting::Encryption
@@ -5331,6 +5389,8 @@ impl App {
                 self.composer.set_selection(None);
                 self.reset_session();
                 self.remove_notes_file();
+                // The session ended for good: a login again is a new device.
+                self.forget_push();
                 let form = LoginForm::new(reason).browser_login(self.browser_login);
                 self.open_modal(Modal::Login(form));
             }
@@ -5404,6 +5464,7 @@ impl App {
                 self.logged_out = false;
                 self.session_started = Some(Instant::now());
                 self.unread.session_begins();
+                self.discover_push();
                 self.maybe_open_startup_target();
             }
             MatrixEvent::CaughtUp => self.unread.caught_up(),
@@ -5705,6 +5766,7 @@ impl App {
             }
             MatrixEvent::Devices(event) => self.on_devices_event(event),
             MatrixEvent::Keywords(event) => self.on_keywords_event(event),
+            MatrixEvent::Push(event) => self.on_push_event(event),
             MatrixEvent::Saved(event) => self.on_saved_event(event),
             // Answers for `matrix-rat serve`; the app never asks for them.
             #[cfg(not(target_family = "wasm"))]
@@ -13562,6 +13624,21 @@ mod tests {
         type_text(&mut app, "typed into the password");
         shown.push(format!("{app:?} {:?}", app.text_focus()));
         app.devices.pending_key = None;
+
+        // Pushes while closed: the gateway the server offers, the browser's language,
+        // a subscription on its way, and a room a tapped notification named.
+        app.push.wanted = true;
+        app.set_push_support(crate::push::Support::Supported, "x-Hush");
+        app.push.reset_session();
+        app.on_push_offer_for_test(crate::push::Offer::read(
+            br#"{"de.tergelius.matrix_rat.push": {
+                "url": "https://private.example/_matrix/push/v1/notify",
+                "vapid_public_key": "BAcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc"
+            }}"#,
+        ));
+        app.set_startup_room(Box::new(|room| room == "!hidden-room:private.example"));
+        shown.push(format!("{app:?} {:?}", app.take_os_requests()));
+        app.startup_room = None;
 
         // A waiting voice note, a draft playback, and a running recording with private
         // folders/commands: none of them leak into Debug.

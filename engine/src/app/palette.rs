@@ -116,6 +116,8 @@ impl App {
             record_voice: self.record_voice,
             record_voice_supported: self.browser_voice_supported(),
             record_refused: self.recording_refused().map(|why| why.short()),
+            push_when_closed: self.push_shown().short,
+            push_switchable: self.push_shown().enabled,
             summary_command: self.summary_setting_text(),
             no_summary: self.summary_command().err().map(|why| why.short()),
             recording: self.recording().is_some(),
@@ -360,9 +362,12 @@ impl App {
             | Setting::PhoneEnter
             | Setting::KeepNotes
             | Setting::RecordVoice
+            | Setting::PushWhenClosed
             | Setting::Notifications => {
                 self.change_setting(setting, 0);
-                if setting != Setting::RecordVoice {
+                // These two say themselves what came of it (a switch that waits for the
+                // browser, or a refusal).
+                if !matches!(setting, Setting::RecordVoice | Setting::PushWhenClosed) {
                     self.show_toast(format!(
                         "{}: {}",
                         setting.label(),

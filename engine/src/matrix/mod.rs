@@ -27,6 +27,7 @@ mod notify;
 mod paging;
 mod people;
 mod previews;
+mod push;
 mod receipts;
 mod recovery;
 mod rooms;
@@ -89,6 +90,7 @@ pub use manage::{
     RoomImagePackInfo, RoomJoinRule, RoomKnockRequest, RoomMember, RoomPermissions, RoomRetention,
 };
 pub use notify::Notice;
+pub use push::{PushCmd, PushEvent};
 // For `crate::logsafe` too.
 pub(crate) use paging::PageError;
 pub use people::{
@@ -497,6 +499,9 @@ pub enum MatrixCmd {
     Devices(DevicesCmd),
     /// The account's notification keywords: list, add, remove.
     Keywords(KeywordsCmd),
+    /// Push while the browser app is closed: what the server offers, this device's
+    /// pusher.
+    Push(PushCmd),
     /// Saved messages: who wrote them and what they say, for their list.
     Saved(SavedCmd),
     /// Try once more to read a message that could not be decrypted: look for its key
@@ -758,6 +763,7 @@ impl MatrixCmd {
             Self::Devices(command) => ("Devices", vec![Some(format!("{command:?}"))]),
             // The inner command prints no keyword.
             Self::Keywords(command) => ("Keywords", vec![Some(format!("{command:?}"))]),
+            Self::Push(command) => ("Push", vec![Some(format!("{command:?}"))]),
             // The inner command prints no room and no message.
             Self::Saved(command) => ("Saved", vec![Some(format!("{command:?}"))]),
             Self::RetryDecryption { room_id, .. } => ("RetryDecryption", vec![id(room_id)]),
@@ -1278,6 +1284,8 @@ pub enum MatrixEvent {
     Devices(DevicesEvent),
     /// An answer to a [`MatrixCmd::Keywords`], or the list for the keywords popup.
     Keywords(KeywordsEvent),
+    /// An answer to a [`MatrixCmd::Push`].
+    Push(PushEvent),
     /// An answer to a [`MatrixCmd::Saved`].
     Saved(SavedEvent),
     /// Outcome of [`MatrixCmd::RetryDecryption`]: whether the message can be read
@@ -1629,6 +1637,7 @@ impl MatrixEvent {
             } => ("ForwardResult", vec![id(to_room_id), ok(result.is_ok())]),
             Self::Devices(event) => ("Devices", vec![Some(format!("{event:?}"))]),
             Self::Keywords(event) => ("Keywords", vec![Some(format!("{event:?}"))]),
+            Self::Push(event) => ("Push", vec![Some(format!("{event:?}"))]),
             Self::Saved(event) => ("Saved", vec![Some(format!("{event:?}"))]),
             Self::DecryptionRetried {
                 room_id, result, ..
@@ -2187,6 +2196,7 @@ impl Worker {
                 | MatrixCmd::CancelUserSearch
                 | MatrixCmd::Devices(_)
                 | MatrixCmd::Keywords(_)
+                | MatrixCmd::Push(_)
                 | MatrixCmd::Saved(_)
                 | MatrixCmd::RetryDecryption { .. }
                 | MatrixCmd::FetchSource { .. }
@@ -2521,6 +2531,7 @@ impl Worker {
             notification_settings.clone(),
             self.events.clone(),
         );
+        let mut pusher = push::Push::new(client.clone(), self.events.clone());
         // Room management asks for the room list to be made again (a room muted here).
         let relist = std::sync::Arc::new(tokio::sync::Notify::new());
         let mut manager = manage::Manager::new(
@@ -2894,7 +2905,11 @@ impl Worker {
                         });
                     }
                     Some(MatrixCmd::Shutdown) | None => break SessionEnd::Shutdown,
-                    Some(MatrixCmd::Logout) => break SessionEnd::LoggedOut,
+                    Some(MatrixCmd::Logout) => {
+                        // While the session can still say so: this device's pusher goes.
+                        pusher.before_logout().await;
+                        break SessionEnd::LoggedOut;
+                    }
                     Some(MatrixCmd::NudgeSync) => {
                         let current = sync.state().get();
                         // A start that waits for its pause comes now; what failed
@@ -2932,6 +2947,7 @@ impl Worker {
                     }
                     Some(MatrixCmd::Devices(command)) => devices.handle(command),
                     Some(MatrixCmd::Keywords(command)) => keywords.handle(command),
+                    Some(MatrixCmd::Push(command)) => pusher.handle(command),
                     #[cfg(not(target_family = "wasm"))]
                     Some(MatrixCmd::Agent(command)) => agent.handle(command),
                     Some(MatrixCmd::Collect(command)) => collector.handle(command),
@@ -3032,6 +3048,7 @@ impl Worker {
         manager.stop();
         devices.stop();
         keywords.stop();
+        pusher.stop();
         #[cfg(not(target_family = "wasm"))]
         agent.stop();
         collector.stop();
@@ -3709,6 +3726,28 @@ mod tests {
             room_id: "!room:example.org".into(),
         });
         assert_eq!(format!("{command:?}"), "Manage(Upgrade(request 2))");
+        // Push while the browser app is closed: no key, no address, no server's words.
+        let command = MatrixCmd::Push(PushCmd::Unregister {
+            request: 3,
+            pushkey: Some("BPrivateKeyOfTheBrowser".into()),
+        });
+        assert_eq!(
+            format!("{command:?}"),
+            "Push(Unregister(request 3, key given: true))"
+        );
+        let event = MatrixEvent::Push(PushEvent::Registered {
+            request: 4,
+            result: Err("refused by example.org".into()),
+        });
+        assert_eq!(
+            format!("{event:?}"),
+            "Push(Registered(request 4, ok: false))"
+        );
+        let event = MatrixEvent::Push(PushEvent::Offer {
+            request: 5,
+            offer: crate::push::Offer::Unusable,
+        });
+        assert_eq!(format!("{event:?}"), "Push(Offer(request 5, unusable))");
         let rooms = MatrixEvent::Rooms(vec![RoomSummary {
             id: "!room:example.org".into(),
             name: "Secret Garden".into(),

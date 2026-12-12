@@ -163,6 +163,7 @@ impl Facts {
                 .then_some(crate::transcode::Found::NoFfmpeg),
             browser_video: None,
             browser_voice: crate::doctor::BrowserVoice::Unsupported,
+            browser_push: None,
             editor_set: crate::editor::command_from_env().is_ok(),
             secret_store: SecretStoreMode::File,
             own_theme: false,

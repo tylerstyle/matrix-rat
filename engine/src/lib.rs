@@ -180,6 +180,11 @@ pub mod engine {
     pub use crate::paths::Paths;
     pub use crate::platform::Platform;
     pub use crate::probes::{NothingHere, Probes};
+    // What the browser's shell needs for pushes while the app is closed.
+    pub use crate::push::{
+        SubscribeFailure as PushSubscribeFailure, Subscription as PushSubscription,
+        Support as PushSupport,
+    };
     // The app's clock, and the timers its shell waits with: a tick for
     // `App::on_tick`, the debounce deadlines it gives (`App::search_debounce_deadline`),
     // and bounded waits such as service worker readiness.
