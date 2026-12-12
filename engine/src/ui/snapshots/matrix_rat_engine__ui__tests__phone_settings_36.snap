@@ -20,7 +20,7 @@ expression: v
 "││     up                         ││"
 "││   Sessions                     ││"
 "││   Key backup                   ││"
-"││     not in use on this device  ││"
+"││     not set up                 ││"
 "││   Ignored users         None   ││"
 "││ › Log out                      ││"
 "││     @alice:localhost           ││"
