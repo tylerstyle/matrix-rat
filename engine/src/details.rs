@@ -4,9 +4,12 @@
 
 use jiff::ZonedDateTime;
 
-use crate::matrix::{EventSource, ReactionSenders, SOURCE_MAX, SourceKind};
+use crate::matrix::{
+    EDIT_HISTORY_BUDGET, EditHistory, EventSource, MAX_EDIT_VERSIONS, ReactionSenders, SOURCE_MAX,
+    SourceKind,
+};
 use crate::model::{DeletedBy, ItemRef, Message, MsgKind, SendState, Shield};
-use crate::text::sanitize_line;
+use crate::text::{sanitize, sanitize_line};
 use crate::time::Zone;
 
 /// Which page of the popup is shown.
@@ -22,6 +25,28 @@ pub enum SourceState {
     Loading,
     Ready(Box<EventSource>),
     Missing(String),
+}
+
+/// Edit history for an edited message while it is asked for, once it is there, or why it
+/// could not be fetched.
+#[derive(Clone)]
+pub enum EditHistoryState {
+    NotEdited,
+    Loading,
+    Ready(EditHistory),
+    Failed(String),
+}
+
+/// Counts and flags only: message content stays out of logs.
+impl std::fmt::Debug for EditHistoryState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotEdited => f.write_str("NotEdited"),
+            Self::Loading => f.write_str("Loading"),
+            Self::Ready(history) => f.debug_tuple("Ready").field(history).finish(),
+            Self::Failed(_) => f.write_str("Failed(..)"),
+        }
+    }
 }
 
 /// How a line is shown.
@@ -61,6 +86,7 @@ pub struct DetailsPopup {
     more_readers: usize,
     has_reactions: bool,
     reactions: Vec<ReactionSenders>,
+    pub history: EditHistoryState,
     pub source: SourceState,
     pub view: DetailsView,
     /// First line shown, and how many fit (as of the last draw).
@@ -77,6 +103,7 @@ impl std::fmt::Debug for DetailsPopup {
             .field("request", &self.request)
             .field("view", &self.view)
             .field("loading", &matches!(self.source, SourceState::Loading))
+            .field("history", &self.history)
             .finish_non_exhaustive()
     }
 }
@@ -195,6 +222,11 @@ impl DetailsPopup {
             more_readers,
             has_reactions: !message.reactions.is_empty(),
             reactions: Vec::new(),
+            history: if message.edited {
+                EditHistoryState::Loading
+            } else {
+                EditHistoryState::NotEdited
+            },
             source: SourceState::Loading,
             view: DetailsView::Facts,
             scroll: 0,
@@ -233,6 +265,26 @@ impl DetailsPopup {
             }
         };
         self.wrapped = None;
+    }
+
+    /// Takes the worker's edit-history answer.
+    pub fn set_edit_history(&mut self, result: Result<EditHistory, String>) {
+        self.history = match result {
+            Ok(mut history) => {
+                for version in &mut history.versions {
+                    version.body = sanitize(&version.body);
+                }
+                if self.edited_at.is_none()
+                    && let Some(latest) = history.versions.first()
+                    && !latest.original
+                    && let Some(ts) = latest.timestamp.and_then(local)
+                {
+                    self.edited_at = Some(exact(&ts));
+                }
+                EditHistoryState::Ready(history)
+            }
+            Err(reason) => EditHistoryState::Failed(sanitize_line(&reason)),
+        };
     }
 
     /// The facts, top to bottom. A label is given once, for the first line of its value.
@@ -313,6 +365,63 @@ impl DetailsPopup {
             }
         } else if self.has_reactions && matches!(self.source, SourceState::Loading) {
             out.push(fact("Reactions", "asking who…".to_owned(), Tone::Muted));
+        }
+        match &self.history {
+            EditHistoryState::NotEdited => {}
+            EditHistoryState::Loading => {
+                out.push(fact(
+                    "History",
+                    "asking for previous versions…".to_owned(),
+                    Tone::Muted,
+                ));
+            }
+            EditHistoryState::Failed(reason) => {
+                out.push(fact("History", reason.clone(), Tone::Muted));
+            }
+            EditHistoryState::Ready(history) => {
+                if history.versions.is_empty() {
+                    out.push(fact(
+                        "History",
+                        "no previous versions found".to_owned(),
+                        Tone::Muted,
+                    ));
+                } else {
+                    for (idx, version) in history.versions.iter().enumerate() {
+                        let when = version
+                            .timestamp
+                            .and_then(local)
+                            .map_or_else(|| "time not known".to_owned(), |at| exact(&at));
+                        let heading = if version.original {
+                            format!("{when} · original")
+                        } else if idx == 0 {
+                            format!("{when} · latest")
+                        } else {
+                            when
+                        };
+                        let label = if idx == 0 { "History" } else { "" };
+                        out.push(fact(label, heading, Tone::Muted));
+                        let (body, tone) = if version.body.is_empty() {
+                            ("(empty)".to_owned(), Tone::Muted)
+                        } else if version.undecryptable {
+                            (version.body.clone(), Tone::Warning)
+                        } else {
+                            (version.body.clone(), Tone::Normal)
+                        };
+                        out.push(fact("", body, tone));
+                    }
+                    if history.truncated {
+                        let note = if history.timed_out {
+                            format!(
+                                "… stopped after {} s; older edits may be missing",
+                                EDIT_HISTORY_BUDGET.as_secs()
+                            )
+                        } else {
+                            format!("… older edits not shown (limit {MAX_EDIT_VERSIONS} versions)")
+                        };
+                        out.push(fact("", note, Tone::Muted));
+                    }
+                }
+            }
         }
         out
     }
@@ -821,5 +930,79 @@ mod tests {
         for secret in ["Alice", "Bob", "Carol", "👍", "mxc://", "custom"] {
             assert!(!debug.contains(secret), "{secret} in {debug}");
         }
+    }
+
+    #[test]
+    fn edit_history_renders_versions_newest_first_with_original_marked_and_stays_out_of_debug() {
+        use crate::matrix::{EditHistory, EditVersion};
+
+        // Unedited messages carry no History row.
+        let plain = DetailsPopup::new(&message(), false, true, 1);
+        assert!(plain.facts().iter().all(|f| f.label != "History"));
+
+        // Edited message starts in Loading state.
+        let mut edited = message();
+        edited.edited = true;
+        let mut popup = DetailsPopup::new(&edited, true, true, 1);
+        assert_eq!(value(&popup, "History"), "asking for previous versions…");
+
+        popup.set_edit_history(Ok(EditHistory {
+            versions: vec![
+                EditVersion {
+                    body: "latest secret\u{1b}[31m".into(),
+                    timestamp: Some(1_700_000_060_000),
+                    original: false,
+                    undecryptable: false,
+                },
+                EditVersion {
+                    body: "middle revision".into(),
+                    timestamp: Some(1_700_000_030_000),
+                    original: false,
+                    undecryptable: false,
+                },
+                EditVersion {
+                    body: "original words".into(),
+                    timestamp: Some(1_700_000_000_000),
+                    original: true,
+                    undecryptable: false,
+                },
+            ],
+            truncated: true,
+            timed_out: false,
+        }));
+
+        // Also populates `Edited` when source hasn't supplied edited_at yet.
+        assert_eq!(
+            value(&popup, "Edited"),
+            exact(&local(1_700_000_060_000).unwrap())
+        );
+
+        let rows: Vec<(&str, String, Tone)> = popup
+            .facts()
+            .into_iter()
+            .skip_while(|f| f.label != "History")
+            .map(|f| (f.label, f.value, f.tone))
+            .collect();
+        assert_eq!(rows.len(), 7, "{rows:?}");
+        assert_eq!(rows[0].0, "History");
+        assert!(rows[0].1.ends_with(" · latest"), "{}", rows[0].1);
+        assert_eq!(rows[0].2, Tone::Muted);
+        assert_eq!(rows[1].1, "latest secret[31m");
+        assert_eq!(rows[1].2, Tone::Normal);
+        assert!(!rows[2].1.contains("latest") && !rows[2].1.contains("original"));
+        assert_eq!(rows[3].1, "middle revision");
+        assert!(rows[4].1.ends_with(" · original"), "{}", rows[4].1);
+        assert_eq!(rows[5].1, "original words");
+        assert!(rows[6].1.contains("limit 50 versions"), "{}", rows[6].1);
+
+        // Neither version text nor error details leak into Debug.
+        let debug = format!("{popup:?}");
+        for secret in ["latest secret", "middle revision", "original words"] {
+            assert!(!debug.contains(secret), "{secret} in {debug}");
+        }
+        popup.set_edit_history(Err("secret server error\u{1b}[31m".into()));
+        assert_eq!(value(&popup, "History"), "secret server error[31m");
+        let debug_err = format!("{popup:?}");
+        assert!(!debug_err.contains("secret server error"), "{debug_err}");
     }
 }

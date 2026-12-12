@@ -99,7 +99,12 @@ use sdk_error::SdkResult;
 pub use search::SearchHit;
 pub use search_history::HistoryRun;
 pub use session::{ReauthKind, ReauthTarget};
-pub use source::{EventSource, ReactionSenders, SOURCE_MAX, SourceKind};
+#[cfg(test)]
+pub use source::EditVersion;
+pub use source::{
+    EDIT_HISTORY_BUDGET, EditHistory, EventSource, MAX_EDIT_VERSIONS, ReactionSenders, SOURCE_MAX,
+    SourceKind,
+};
 pub use spaces::{SpaceChild, SpaceDetails, SpaceEdit, SpaceSummary};
 pub use threads::ThreadPage;
 pub use upload::OutgoingFile;
@@ -511,6 +516,13 @@ pub enum MatrixCmd {
         room_id: String,
         item: ItemRef,
     },
+    /// Edit history (`m.replace` relations) of an edited message, for Message details.
+    /// Answered with [`MatrixEvent::EditHistory`].
+    FetchEditHistory {
+        request: u64,
+        room_id: String,
+        item: ItemRef,
+    },
     /// Fetches profile, verification state, and shared rooms for User Info.
     FetchUserProfile {
         request: u64,
@@ -762,6 +774,9 @@ impl MatrixCmd {
             // Which message is private too.
             Self::FetchSource { request, .. } => {
                 ("FetchSource", vec![Some(format!("request {request}"))])
+            }
+            Self::FetchEditHistory { request, .. } => {
+                ("FetchEditHistory", vec![Some(format!("request {request}"))])
             }
             Self::FetchUserProfile {
                 request, room_id, ..
@@ -1294,6 +1309,11 @@ pub enum MatrixEvent {
         request: u64,
         result: Result<Box<EventSource>, String>,
     },
+    /// Outcome of [`MatrixCmd::FetchEditHistory`].
+    EditHistory {
+        request: u64,
+        result: Result<EditHistory, String>,
+    },
     /// Outcome of [`MatrixCmd::FetchUserProfile`].
     UserProfile {
         request: u64,
@@ -1639,6 +1659,16 @@ impl MatrixEvent {
             Self::Source { request, result } => (
                 "Source",
                 vec![Some(format!("request {request}")), ok(result.is_ok())],
+            ),
+            Self::EditHistory { request, result } => (
+                "EditHistory",
+                vec![
+                    Some(format!("request {request}")),
+                    match result {
+                        Ok(history) => Some(format!("{history:?}")),
+                        Err(_) => Some("Err".to_owned()),
+                    },
+                ],
             ),
             Self::UserProfile { request, result } => (
                 "UserProfile",
@@ -2178,6 +2208,7 @@ impl Worker {
                 | MatrixCmd::Saved(_)
                 | MatrixCmd::RetryDecryption { .. }
                 | MatrixCmd::FetchSource { .. }
+                | MatrixCmd::FetchEditHistory { .. }
                 | MatrixCmd::FetchUserProfile { .. }
                 | MatrixCmd::SetOwnDisplayName { .. }
                 | MatrixCmd::SetOwnAvatar { .. }

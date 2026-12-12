@@ -116,6 +116,7 @@ fn snapshot_of(event: &MatrixEvent) -> Option<Snapshot<'_>> {
         | MatrixEvent::OwnProfile(_)
         | MatrixEvent::OwnProfileResult { .. }
         | MatrixEvent::Source { .. }
+        | MatrixEvent::EditHistory { .. }
         | MatrixEvent::UserProfile { .. }
         | MatrixEvent::DirectoryResults(_)
         | MatrixEvent::DirectoryError { .. }
