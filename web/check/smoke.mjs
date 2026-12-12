@@ -13583,7 +13583,9 @@ if (fixturesDir && part("files")) {
     textPasted && textPastePrevented && pastedShown && filePastePrevented && !leakedText,
     `text=${textPasted}, file=${pastedShown}, leakedText=${leakedText}`);
 
-  // 6f. Too-large file (>100 MB): named in UI as too large, NEVER read (0 arrayBuffer calls).
+  // 6f. Too-large file (huge.bin, 105,000,000 bytes, just over the 100 MiB the browser
+  // sends of one file since 1.6, which the app writes as 105 MB): named in UI as too large,
+  // NEVER read (0 arrayBuffer calls).
   await page.eval("window.__reads = []");
   const hugeChooserP = waitEvent("Page.fileChooserOpened", (d) => d.sessionId === page.sessionId);
   await page.key("a", "KeyA", 65, 1); // Alt-A
@@ -13595,7 +13597,7 @@ if (fixturesDir && part("files")) {
     });
   }
   const hugeToast = !!hugeChooser && (await page.waitFor(
-    (t) => t.includes("huge.bin is") && t.includes("too large to send from the browser (limit 100 MB)"),
+    (t) => t.includes("huge.bin is") && t.includes("too large to send from the browser (limit 105 MB)"),
     "huge.bin refused"));
   const hugeReads = await page.eval("window.__reads.slice()");
   ok("too-large file (picker): named as too large and never read",
