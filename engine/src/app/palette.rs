@@ -167,6 +167,12 @@ impl App {
                 .and_then(|room| self.identities.banner(&room.id))
                 .map(crate::identity::Offer::from),
             has_last_room: self.last_room_index().is_some(),
+            has_successor: self
+                .room()
+                .is_some_and(|room| room.lineage.successor.is_some()),
+            has_predecessor: self
+                .room()
+                .is_some_and(|room| room.lineage.predecessor.is_some()),
             keymap: self.keymap.clone(),
         }
     }

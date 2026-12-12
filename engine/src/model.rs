@@ -204,6 +204,9 @@ pub struct Message {
     /// Who deleted it and why (`kind` is `Redacted`). `None` for demo data; `body`
     /// still says "Message deleted", for previews, replies, notifications and agents.
     pub deleted: Option<Deletion>,
+    /// The line of the room's creation, where the room continues an older one (it was
+    /// made by an upgrade): it links back there.
+    pub continues: bool,
 }
 
 /// Who deleted a message, and why.
@@ -293,6 +296,7 @@ impl fmt::Debug for Message {
             .field("shield", &self.shield)
             .field("utd", &self.utd)
             .field("deleted", &self.deleted)
+            .field("continues", &self.continues)
             .finish_non_exhaustive()
     }
 }
@@ -1294,6 +1298,8 @@ pub struct Room {
     pub bridges: Vec<String>,
     /// Number of unique participants currently in an active room call (`m.call.member`).
     pub call_participants: usize,
+    /// The room it continues in (it was upgraded or closed), and the room it continues.
+    pub lineage: crate::replaced::Lineage,
 }
 
 /// Hand-written: which room, its name, its messages and the draft stay out of logs.
@@ -1315,6 +1321,7 @@ impl fmt::Debug for Room {
             .field("pinned", &self.pinned_ids.len())
             .field("bridges", &self.bridges.len())
             .field("call_participants", &self.call_participants)
+            .field("lineage", &self.lineage)
             .finish_non_exhaustive()
     }
 }
@@ -1543,6 +1550,7 @@ fn room(name: &str, kind: RoomKind, unread: u32, messages: Vec<Message>) -> Room
         pinned_ids: Vec::new(),
         bridges: Vec::new(),
         call_participants: 0,
+        lineage: Default::default(),
     }
 }
 
@@ -1997,6 +2005,13 @@ mod tests {
             pinned_ids: vec!["$event:example.org".into()],
             bridges: vec!["Signal".into()],
             call_participants: 0,
+            lineage: crate::replaced::Lineage {
+                tombstoned: true,
+                successor: Some("!new-secret:example.org".into()),
+                reason: Some("Secret move".into()),
+                predecessor: Some("!old-secret:example.org".into()),
+                predecessor_via: vec!["example.org".into()],
+            },
         };
         for text in [format!("{message:?}"), format!("{room:?}")] {
             for private in ["example.org", "secret", "Secret", "Alice", "Bob", "Signal"] {

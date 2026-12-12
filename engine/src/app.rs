@@ -35,6 +35,7 @@ mod playback;
 mod poll;
 mod previews;
 mod recovery;
+mod replaced;
 mod rooms;
 mod rooms_bar;
 mod safety;
@@ -767,6 +768,8 @@ pub struct App {
     pub(crate) complete: complete::CompleteState,
     /// Joining, creating and leaving rooms.
     manage: rooms::ManageState,
+    /// Rooms replaced by others: left out of the list, and the way between them.
+    replaced: replaced::Replaced,
     /// Active key bindings and preset.
     pub(crate) keymap: Keymap,
     /// Monotonic counter for active/debounced global search requests.
@@ -896,6 +899,7 @@ impl std::fmt::Debug for App {
             .field("unread", &self.unread)
             .field("complete", &self.complete)
             .field("manage", &self.manage)
+            .field("replaced", &self.replaced)
             .field("pending_jump", &self.pending_jump)
             .field("pending_date_jump", &self.pending_date_jump.is_some())
             .field("startup_target", &self.startup_target.is_some())
@@ -1178,6 +1182,7 @@ impl App {
             unread: Default::default(),
             complete: Default::default(),
             manage: Default::default(),
+            replaced: Default::default(),
             keymap: Keymap::default(),
             search_gen: 0,
             pending_jump: None,
@@ -3194,6 +3199,8 @@ impl App {
         }
         // Everything moves: the chat makes way.
         self.repaint = true;
+        // A replaced room kept in the list while it was open is left now.
+        self.hide_left_replaced();
     }
 
     fn open_room(&mut self, index: usize) {
@@ -3684,7 +3691,10 @@ impl App {
         }
         match crate::manage::parse_address(url) {
             Ok(crate::manage::Address::Event { room, event, .. }) => {
-                if let Some(index) = self.find_joined_room(&room) {
+                if let Some(index) = self
+                    .find_joined_room(&room)
+                    .or_else(|| self.reveal_replaced(&room))
+                {
                     let room_id = self.rooms[index].id.clone();
                     self.jump_to_event(room_id, event, None);
                 } else {
@@ -3692,7 +3702,10 @@ impl App {
                 }
             }
             Ok(crate::manage::Address::Room { target, via }) => {
-                if let Some(index) = self.find_joined_room(&target) {
+                if let Some(index) = self
+                    .find_joined_room(&target)
+                    .or_else(|| self.reveal_replaced(&target))
+                {
                     self.show_room(index);
                 } else {
                     self.open_room_preview(&target, via);
@@ -3803,7 +3816,10 @@ impl App {
                 self.show_toast(reason);
             }
             Ok(crate::manage::Address::Event { room, event, .. }) => {
-                if let Some(index) = self.find_joined_room(&room) {
+                if let Some(index) = self
+                    .find_joined_room(&room)
+                    .or_else(|| self.reveal_replaced(&room))
+                {
                     self.startup_target = None;
                     let room_id = self.rooms[index].id.clone();
                     self.jump_to_event(room_id, event, None);
@@ -3813,7 +3829,10 @@ impl App {
                 }
             }
             Ok(crate::manage::Address::Room { target, via }) => {
-                if let Some(index) = self.find_joined_room(&target) {
+                if let Some(index) = self
+                    .find_joined_room(&target)
+                    .or_else(|| self.reveal_replaced(&target))
+                {
                     self.startup_target = None;
                     self.show_room(index);
                 } else if self.startup_room_is_missing() {
@@ -4851,6 +4870,8 @@ impl App {
             Action::Doctor => self.open_doctor(),
             Action::ApplyUpdate => self.apply_update(),
             Action::OpenCall => self.open_call(),
+            Action::GoToNewRoom => self.go_to_new_room(),
+            Action::GoToOldRoom => self.go_to_old_room(),
             Action::DeclineCall => self.decline_call(),
             Action::IdentityChanges => self.open_identities(),
             Action::AcceptIdentity => self.resolve_banner_identity(Warning::Changed),
@@ -5313,6 +5334,13 @@ impl App {
     // ----- Matrix events -------------------------------------------------------------
 
     pub fn on_matrix(&mut self, event: MatrixEvent) {
+        self.on_matrix_event(event);
+        // A room the answer opened (a join, an upgrade, a link) may have been opened
+        // from a replaced room kept in the list only while it was open.
+        self.hide_left_replaced();
+    }
+
+    fn on_matrix_event(&mut self, event: MatrixEvent) {
         self.dirty = true;
         match event {
             MatrixEvent::NeedLogin { reason } => {
@@ -5665,6 +5693,12 @@ impl App {
                 }
             }
             MatrixEvent::RoomBridges { room_id, networks } => {
+                // A bridged room is not upgraded from its info.
+                if let Some(Modal::RoomInfo(info)) = &mut self.modal
+                    && info.room_id == room_id
+                {
+                    info.set_bridged(!networks.is_empty());
+                }
                 if let Some(room) = self.rooms.iter_mut().find(|r| r.id == room_id)
                     && room.bridges != networks
                 {
@@ -5793,6 +5827,8 @@ impl App {
     /// Replaces the room list with the server's, keeping what belongs to the UI (drafts,
     /// loaded messages) and keeping the same room open even if its position changed.
     fn apply_rooms(&mut self, summaries: Vec<RoomSummary>) {
+        // An old room whose new room is joined is not listed (see `replaced`).
+        let summaries = self.leave_out_replaced(summaries);
         let mut open_id = self.room().map(|room| room.id.clone());
         let prev_open_id = open_id.clone();
         // With no chat open, `active` is the room that was left: followed to its new
@@ -5878,6 +5914,7 @@ impl App {
                 room.muted = summary.muted;
                 room.encrypted = summary.encrypted;
                 room.call_participants = summary.call_participants;
+                room.lineage = summary.lineage;
                 if had_call && summary.call_participants == 0 {
                     ended_calls.push(room.id.clone());
                 }
@@ -5885,15 +5922,16 @@ impl App {
             })
             .collect();
 
-        // What is left over is gone from the list, and its drafts with it, and its
-        // gallery.
+        // What is left over is gone from the list, and its drafts with it. An old room
+        // left out as replaced is not gone: it keeps its drafts. The gallery of either
+        // closes, and a recording for a room that is gone ends (see `end_work_in`).
         for room_id in old.keys() {
-            self.forget_room_drafts(room_id);
-            self.unread.forget(room_id);
-            if self.cancel_recording_in(room_id) {
-                self.show_toast("That room is gone: the recording was discarded");
+            let replaced = self.is_left_out(room_id);
+            if !replaced {
+                self.forget_room_drafts(room_id);
+                self.unread.forget(room_id);
             }
-            self.close_gallery_of(room_id);
+            self.end_work_in(room_id, replaced);
         }
         if self.ringing_call.as_ref().is_some_and(|ring| {
             ended_calls.contains(&ring.room_id) || old.contains_key(&ring.room_id)
@@ -6141,6 +6179,11 @@ impl App {
         // meanwhile, closed: the gallery shows again.
         self.gallery_back();
         self.prune_pending_pastes();
+        // A replaced room kept in the list while it was open goes once another room is
+        // open, however that came about (the list, the rooms bar, a key, the palette, a
+        // command). Here, after the input is done with, not where a room is opened: what
+        // opened it may still look rooms up by their place in the list.
+        self.hide_left_replaced();
     }
 
     /// Mirrors a non-collapsed DOM text selection (or clears it) in the focused composer
@@ -7439,6 +7482,7 @@ impl App {
         self.audio_tick();
         self.video_tick();
         self.recording_tick();
+        self.hide_left_replaced();
     }
 }
 
@@ -9179,6 +9223,7 @@ mod tests {
             direct: category == RoomCategory::Person,
             muted: false,
             call_participants: 0,
+            lineage: Default::default(),
         }
     }
 
@@ -13344,8 +13389,46 @@ mod tests {
             html: Some(format!("<b>{body}</b>")),
             ..Message::default()
         };
+        // An old room left out of the list as replaced, which the app keeps all the same.
+        app.on_matrix(MatrixEvent::Rooms(vec![
+            RoomSummary {
+                lineage: crate::replaced::Lineage {
+                    tombstoned: true,
+                    successor: Some("!hidden-room-new:private.example".into()),
+                    reason: Some("Hush, we moved".into()),
+                    ..Default::default()
+                },
+                ..summary(
+                    "!hidden-room-old:private.example",
+                    "Secret Garden",
+                    RoomCategory::Room,
+                    0,
+                )
+            },
+            RoomSummary {
+                lineage: crate::replaced::Lineage {
+                    predecessor: Some("!hidden-room-old:private.example".into()),
+                    predecessor_via: vec!["private.example".into()],
+                    ..Default::default()
+                },
+                ..summary(
+                    "!hidden-room-new:private.example",
+                    "Secret Garden",
+                    RoomCategory::Room,
+                    0,
+                )
+            },
+        ]));
+        assert!(app.is_left_out("!hidden-room-old:private.example"));
         let mut room = Room::new("!hidden-room:example.org", "Secret Garden", RoomKind::Room);
         room.alias = Some("#garden:example.org".into());
+        room.lineage = crate::replaced::Lineage {
+            tombstoned: true,
+            successor: Some("!hidden-room-next:private.example".into()),
+            reason: Some("Hush".into()),
+            predecessor: Some("!hidden-room-before:private.example".into()),
+            predecessor_via: vec!["private.example".into()],
+        };
         room.messages = vec![
             message(
                 "launch",
@@ -14195,6 +14278,7 @@ mod tests {
                 muted: false,
                 encrypted: false,
                 call_participants: 0,
+                lineage: Default::default(),
             },
             RoomSummary {
                 id: "!inv:example.org".into(),
@@ -14213,6 +14297,7 @@ mod tests {
                 muted: false,
                 encrypted: false,
                 call_participants: 0,
+                lineage: Default::default(),
             },
         ]));
         app.on_matrix(MatrixEvent::Timeline {

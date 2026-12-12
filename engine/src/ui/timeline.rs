@@ -19,9 +19,7 @@ use crate::config::LinkPreviews;
 use crate::highlight::Syntax;
 use crate::images::{EMOTE_CELLS, ImageStore, Slot};
 use crate::matrix::{EmoteCatalog, is_valid_mxc};
-#[cfg(test)]
-use crate::model::Room;
-use crate::model::{Message, MsgKind, RoomKind, SendState, Shield, ThreadSummary};
+use crate::model::{Message, MsgKind, Room, RoomKind, SendState, Shield, ThreadSummary};
 use crate::previews::{Preview, PreviewStore};
 use crate::rich::{self, Format, Rich, Segment};
 use crate::text::{truncate, width, wrap};
@@ -604,7 +602,7 @@ pub fn build_layout(
     previews: Option<&PreviewView>,
     emotes: &EmoteView,
 ) -> Layout {
-    let lay = Lay::new(max_width, theme, revealed, images, previews, emotes);
+    let lay = Lay::new(max_width, theme, revealed, images, previews, emotes).for_room(room);
     let mut layout = Layout::default();
     let mut flow = Flow::default();
     for (i, message) in room.messages.iter().enumerate() {
@@ -629,6 +627,9 @@ struct Lay<'a> {
     images: &'a ImageStore,
     previews: Option<&'a PreviewView<'a>>,
     emotes: &'a EmoteView<'a>,
+    /// The room continues an older one, as its lineage has it (checked, and never the
+    /// room itself): its creation line leads back there.
+    way_back: bool,
 }
 
 impl<'a> Lay<'a> {
@@ -652,6 +653,15 @@ impl<'a> Lay<'a> {
             images,
             previews,
             emotes,
+            way_back: false,
+        }
+    }
+
+    /// The same, for `room`: whether its creation line leads back.
+    fn for_room(self, room: &Room) -> Self {
+        Self {
+            way_back: room.lineage.predecessor.is_some(),
+            ..self
         }
     }
 }
@@ -739,6 +749,7 @@ fn message_rows(i: usize, message: &Message, before: Before, lay: &Lay, out: &mu
         images,
         previews,
         emotes,
+        way_back,
     } = *lay;
     let Layout {
         rows,
@@ -772,6 +783,24 @@ fn message_rows(i: usize, message: &Message, before: Before, lay: &Lay, out: &mu
                         ]),
                         None,
                     ));
+                }
+                // The room continues an older one: the way back, at the top of it. Only
+                // where the room's lineage names that room too: it knows the room's own
+                // id, and a creation naming its own room leads nowhere.
+                if message.continues && way_back {
+                    let link = truncate("↖ Go to the old room", body_width);
+                    let start = width(INDENT) as u16;
+                    let cols = width(&link) as u16;
+                    rows.push(Row {
+                        hits: vec![(start, start + cols, HitId::Do(Action::GoToOldRoom))],
+                        ..Row::plain(
+                            Line::from(vec![
+                                Span::raw(INDENT),
+                                Span::styled(link, theme.style(Role::Link)),
+                            ]),
+                            None,
+                        )
+                    });
                 }
                 break 'message;
             }
@@ -979,7 +1008,7 @@ fn message_rows(i: usize, message: &Message, before: Before, lay: &Lay, out: &mu
             // one under a spoiler only while the message is uncovered.
             if emote_pictures(message, images, emotes.ignored) {
                 let mut hidden = vec![false; rich.emotes.len()];
-                for segment in rich.lines.iter().flat_map(|line| &line.segments) {
+                for segment in rich.all_segments() {
                     if let Some(e) = segment.format.emote
                         && segment.format.spoiler
                         && !reveal
@@ -1331,6 +1360,9 @@ fn styled(segment: &Segment, base: Style, theme: &Theme, reveal: bool) -> (Strin
         return ("▒".repeat(width(&segment.text)), theme.style(Role::Spoiler));
     }
     let mut style = base;
+    if format.muted {
+        style = style.patch(theme.style(Role::Muted));
+    }
     if format.code {
         style = style.patch(theme.style(Role::Code));
     }
@@ -1603,6 +1635,8 @@ struct RowKey {
     emote_pictures: u64,
     /// Changes when a transcript or translation comes, goes, is hidden or shown.
     notes: u64,
+    /// Changes when the room is found to continue an older one (see `Lay::way_back`).
+    way_back: bool,
 }
 
 /// Hand-written: the room's id and the theme's name stay out of logs.
@@ -1617,6 +1651,7 @@ impl std::fmt::Debug for RowKey {
             .field("emotes", &self.emotes)
             .field("emote_pictures", &self.emote_pictures)
             .field("notes", &self.notes)
+            .field("way_back", &self.way_back)
             .finish_non_exhaustive()
     }
 }
@@ -1845,6 +1880,65 @@ fn draw_call_banner(
     }
 }
 
+/// The banner over a replaced room: where it continues and, when it names a room,
+/// the button that goes there (as the call banner's, on the right; on a narrow screen
+/// first, so that it can still be clicked).
+fn draw_replaced_banner(
+    frame: &mut Frame,
+    hits: &mut crate::ui::hit::HitMap,
+    theme: &Theme,
+    banner_rect: Rect,
+    text: &str,
+    go: bool,
+) {
+    if !go {
+        frame.render_widget(
+            Line::from(Span::styled(
+                truncate(text, banner_rect.width as usize),
+                theme.style(Role::Banner),
+            )),
+            banner_rect,
+        );
+        return;
+    }
+    let go_label = " Go to new room ";
+    let go_w = width(go_label) as u16;
+    // Room for a few letters of the text besides the button, or the button alone.
+    if banner_rect.width >= go_w + 8 {
+        let right_pad = u16::from(banner_rect.width >= go_w + 11);
+        let go_rect = Rect::new(
+            banner_rect.right() - right_pad - go_w,
+            banner_rect.y,
+            go_w,
+            1,
+        );
+        let text_w = go_rect.x.saturating_sub(banner_rect.x + 1);
+        frame.render_widget(
+            Line::from(Span::styled(
+                truncate(text, text_w as usize),
+                theme.style(Role::Banner),
+            )),
+            Rect::new(banner_rect.x, banner_rect.y, go_rect.x - banner_rect.x, 1),
+        );
+        frame.render_widget(
+            Line::from(Span::styled(go_label, theme.style(Role::Pill))),
+            go_rect,
+        );
+        hits.add(go_rect, HitId::Do(Action::GoToNewRoom));
+    } else {
+        let go_fit = go_w.min(banner_rect.width);
+        let go_rect = Rect::new(banner_rect.x, banner_rect.y, go_fit, 1);
+        frame.render_widget(
+            Line::from(Span::styled(
+                truncate(go_label, go_fit as usize),
+                theme.style(Role::Pill),
+            )),
+            go_rect,
+        );
+        hits.add(go_rect, HitId::Do(Action::GoToNewRoom));
+    }
+}
+
 /// Builds the timeline pane title (`#room`, `@person`, or `Thread · …`), appending
 /// ` · via <networks>` for bridged rooms. When the full title does not fit in
 /// `max_width`, the room name is shortened first so ` · via …` stays visible.
@@ -1958,6 +2052,18 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
         let banner_rect = Rect::new(inner.x, inner.y, inner.width, 1);
         let text = format!(" {}", format_call_banner(room.call_participants));
         draw_call_banner(frame, &mut app.hits, theme, banner_rect, &text, false);
+        inner.y += 1;
+        inner.height = inner.height.saturating_sub(1);
+        if inner.height == 0 {
+            return;
+        }
+    }
+    // A room replaced by another one says so, and leads there.
+    if !room.is_pending()
+        && let Some((text, go)) = app.replaced_banner()
+    {
+        let banner_rect = Rect::new(inner.x, inner.y, inner.width, 1);
+        draw_replaced_banner(frame, &mut app.hits, theme, banner_rect, &text, go);
         inner.y += 1;
         inner.height = inner.height.saturating_sub(1);
         if inner.height == 0 {
@@ -2086,6 +2192,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
         emotes: app.emotes.rev,
         emote_pictures: app.images.emote_rev,
         notes: app.notes().rev,
+        way_back: room.lineage.predecessor.is_some(),
     };
     let previous = app.row_cache.take();
     let mut cache = match previous {
@@ -2755,6 +2862,25 @@ mod tests {
         assert_eq!(layout.emote_wants, [(0, PARTY.to_owned())]);
         assert!(!text.contains("blob"), "{text}");
         let (layout, _) = emoji_layout(spoiler(), &images, &nobody, Some(0));
+        assert_eq!(
+            layout.emote_wants,
+            [(0, BLOB.to_owned()), (0, PARTY.to_owned())]
+        );
+
+        // Under a spoiler inside a table cell: hidden until uncovered too.
+        let table_spoiler = || {
+            emoji_message(
+                alice,
+                (
+                    "<table><tr><th>Note</th></tr><tr><td><span data-mx-spoiler>",
+                    "</span></td></tr></table>",
+                ),
+            )
+        };
+        let (layout, text) = emoji_layout(table_spoiler(), &images, &nobody, None);
+        assert_eq!(layout.emote_wants, [(0, PARTY.to_owned())]);
+        assert!(!text.contains("blob"), "{text}");
+        let (layout, _) = emoji_layout(table_spoiler(), &images, &nobody, Some(0));
         assert_eq!(
             layout.emote_wants,
             [(0, BLOB.to_owned()), (0, PARTY.to_owned())]
@@ -3665,6 +3791,147 @@ mod tests {
     /// The rows of the message at `i`.
     fn rows_of(rows: &[Row], i: usize) -> Vec<&Row> {
         rows.iter().filter(|row| row.source == i).collect()
+    }
+
+    /// The creation line of a room that continues an older one leads back to it, at the
+    /// top of the room, at any width; the creation line of any other room does not.
+    #[test]
+    fn a_room_that_continues_an_older_one_leads_back_at_its_top() {
+        let theme = Theme::builtin(DEFAULT_THEME).unwrap();
+        let images = ImageStore::new(Graphics::off());
+        let created = |continues: bool| Message {
+            kind: MsgKind::System,
+            continues,
+            ..by("@alice:example.org", "alice", "alice created the room")
+        };
+        let room = Room {
+            messages: vec![created(true), by("@alice:example.org", "alice", "hello")],
+            lineage: crate::replaced::Lineage {
+                predecessor: Some("!old:example.org".into()),
+                ..crate::replaced::Lineage::default()
+            },
+            ..Room::new("!new:example.org", "test", RoomKind::Room)
+        };
+        for max in [12, 30, 80] {
+            let rows = build_rows(&room, max, &theme, None, &images);
+            let links: Vec<&Row> = rows
+                .iter()
+                .filter(|row| {
+                    row.hits
+                        .iter()
+                        .any(|hit| hit.2 == HitId::Do(Action::GoToOldRoom))
+                })
+                .collect();
+            assert_eq!(links.len(), 1, "width {max}");
+            let link = links[0];
+            assert_eq!(link.source, 0);
+            assert!(
+                link.line.to_string().starts_with("  ↖ Go to"),
+                "width {max}"
+            );
+            assert!(width(&link.line.to_string()) <= max, "width {max}");
+            let (start, end, _) = link.hits[0];
+            assert_eq!(start, 2);
+            assert!(usize::from(end) <= max, "width {max}");
+        }
+        let room = Room {
+            messages: vec![created(false)],
+            ..Room::new("!r:example.org", "test", RoomKind::Room)
+        };
+        let rows = build_rows(&room, 80, &theme, None, &images);
+        assert!(rows.iter().all(|row| row.hits.is_empty()));
+        // A creation naming an old room that the room's lineage does not have (it named
+        // the room itself, say): no way back to click.
+        let room = Room {
+            messages: vec![created(true)],
+            ..Room::new("!r:example.org", "test", RoomKind::Room)
+        };
+        let rows = build_rows(&room, 80, &theme, None, &images);
+        assert!(rows.iter().all(|row| row.hits.is_empty()));
+    }
+
+    /// The way back follows the room's lineage when it comes after the timeline was
+    /// laid out: the rows kept from before are not taken as they were.
+    #[test]
+    fn the_way_back_shows_once_the_room_is_known_to_continue_an_older_one() {
+        let mut app = crate::app::App::demo();
+        let open = app.open_index().expect("a room is open");
+        app.rooms[open].messages.insert(
+            0,
+            Message {
+                kind: MsgKind::System,
+                continues: true,
+                ..by("@alice:example.org", "alice", "alice created the room")
+            },
+        );
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        assert!(app.row_cache.as_ref().is_some_and(|cache| {
+            !cache.rows.iter().any(|row| {
+                row.hits
+                    .iter()
+                    .any(|hit| hit.2 == HitId::Do(Action::GoToOldRoom))
+            })
+        }));
+        app.rooms[open].lineage.predecessor = Some("!old:example.org".into());
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        assert!(app.row_cache.as_ref().is_some_and(|cache| {
+            cache.rows.iter().any(|row| {
+                row.hits
+                    .iter()
+                    .any(|hit| hit.2 == HitId::Do(Action::GoToOldRoom))
+            })
+        }));
+    }
+
+    /// The banner of a replaced room keeps its button at any width, the text where
+    /// there is room for it; with no room named, the text alone and nothing to click.
+    #[test]
+    fn the_banner_of_a_replaced_room_keeps_its_button_at_any_width() {
+        use crate::ui::hit::HitMap;
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let theme = Theme::builtin(DEFAULT_THEME).unwrap();
+        let text = " This room continues in a new room";
+        for (cols, text_shown) in [(80, true), (30, true), (20, false), (10, false)] {
+            let mut terminal = Terminal::new(TestBackend::new(cols, 1)).unwrap();
+            let mut hits = HitMap::default();
+            terminal
+                .draw(|frame| {
+                    let rect = Rect::new(0, 0, cols, 1);
+                    draw_replaced_banner(frame, &mut hits, &theme, rect, text, true);
+                })
+                .unwrap();
+            let shown = format!("{}", terminal.backend());
+            let button = hits
+                .rect_of(HitId::Do(Action::GoToNewRoom))
+                .unwrap_or_else(|| panic!("width {cols}: {shown}"));
+            assert!(button.right() <= cols, "width {cols}");
+            assert!(shown.contains(" Go to"), "width {cols}: {shown}");
+            assert_eq!(
+                shown.contains("This room"),
+                text_shown,
+                "width {cols}: {shown}"
+            );
+        }
+        let mut terminal = Terminal::new(TestBackend::new(40, 1)).unwrap();
+        let mut hits = HitMap::default();
+        terminal
+            .draw(|frame| {
+                let rect = Rect::new(0, 0, 40, 1);
+                draw_replaced_banner(
+                    frame,
+                    &mut hits,
+                    &theme,
+                    rect,
+                    " This room was closed",
+                    false,
+                );
+            })
+            .unwrap();
+        assert!(format!("{}", terminal.backend()).contains("This room was closed"));
+        assert!(hits.rect_of(HitId::Do(Action::GoToNewRoom)).is_none());
     }
 
     #[test]

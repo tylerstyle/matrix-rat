@@ -754,7 +754,8 @@ impl App {
                         | SettingSubview::Addresses { .. }
                         | SettingSubview::JoinRule { .. }
                         | SettingSubview::History { .. }
-                        | SettingSubview::Permissions { .. } => None,
+                        | SettingSubview::Permissions { .. }
+                        | SettingSubview::UpgradeConfirm { .. } => None,
                     };
                 }
                 if let Some(prompt) = &info.ban_prompt {

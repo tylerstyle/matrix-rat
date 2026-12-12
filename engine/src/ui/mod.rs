@@ -1551,6 +1551,87 @@ mod tests {
     }
 
     #[test]
+    fn table_messages() {
+        use crate::model::Message;
+        let msg = |html: &str| Message {
+            sender: "alice".into(),
+            time: "12:00".into(),
+            day: "Today".into(),
+            body: "plain table fallback".into(),
+            html: Some(html.into()),
+            ..Message::default()
+        };
+
+        // 80x24: aligned table with right-aligned numbers & inline formatting + wrapped multi-line table.
+        let mut app = App::demo();
+        app.rooms[0].typing = None;
+        app.rooms[0].messages = vec![
+            msg("<table>\
+                    <thead><tr>\
+                        <th>Client</th>\
+                        <th align=\"center\">Status</th>\
+                        <th align=\"right\">Ms</th>\
+                    </tr></thead>\
+                    <tbody>\
+                        <tr><td><strong>Terminal</strong></td><td align=\"center\"><code>ok</code></td><td align=\"right\">12</td></tr>\
+                        <tr><td><a href=\"https://example.org\">Browser</a></td><td align=\"center\"><em>ready</em></td><td align=\"right\">108</td></tr>\
+                    </tbody>\
+                </table>"),
+            msg("<table>\
+                    <thead><tr><th>ID</th><th>Notes</th></tr></thead>\
+                    <tbody>\
+                        <tr><td>1</td><td>Cells wrap cleanly inside their column when a note is longer than the pane</td></tr>\
+                        <tr><td>2</td><td>Short</td></tr>\
+                    </tbody>\
+                </table>"),
+        ];
+        insta::assert_snapshot!("tables_80x24", render(&mut app, 80, 24));
+
+        // 40-col phone width: compact 2-column table with CJK/emoji and empty cell still fits as a grid.
+        let mut narrow_fit = App::demo();
+        narrow_fit.rooms[0].typing = None;
+        narrow_fit.rooms[0].messages = vec![msg("<table>\
+                <thead><tr><th>項目</th><th>値</th></tr></thead>\
+                <tbody>\
+                    <tr><td>日本語</td><td>確認 🦀</td></tr>\
+                    <tr><td>Empty</td><td></td></tr>\
+                </tbody>\
+            </table>")];
+        insta::assert_snapshot!("tables_narrow_fits_40", render(&mut narrow_fit, 40, 24));
+
+        // 40-col phone width: wide 4-column table with ragged row flips to "Header: value" blocks.
+        let mut narrow_fallback = App::demo();
+        narrow_fallback.rooms[0].typing = None;
+        narrow_fallback.rooms[0].messages = vec![msg("<table>\
+                <thead><tr><th>Server</th><th>Version</th><th>Memory</th><th>Notes</th></tr></thead>\
+                <tbody>\
+                    <tr><td><strong>Tuwunel</strong></td><td>2.1.0</td><td>640 MB</td><td>Live homeserver with Matrix v1.19</td></tr>\
+                    <tr><td>Continuwuity</td><td>26.11</td></tr>\
+                </tbody>\
+            </table>")];
+        insta::assert_snapshot!(
+            "tables_narrow_fallback_40",
+            render(&mut narrow_fallback, 40, 24)
+        );
+
+        // Huge table hitting column cap shows the truncation note cleanly at 80x24.
+        let huge_cols = format!(
+            "<table><thead><tr>{}</tr></thead><tbody><tr>{}</tr></tbody></table>",
+            (1..=40)
+                .map(|i| format!("<th>C{i}</th>"))
+                .collect::<String>(),
+            (1..=40)
+                .map(|i| format!("<td>{i}</td>"))
+                .collect::<String>(),
+        );
+        let mut huge_app = App::demo();
+        huge_app.rooms[0].typing = None;
+        huge_app.rooms[0].messages = vec![msg(&huge_cols)];
+        let huge_text = render(&mut huge_app, 80, 24);
+        assert!(huge_text.contains("8 more columns omitted"), "{huge_text}");
+    }
+
+    #[test]
     fn login_form() {
         let mut app = App::demo();
         app.rooms.clear();

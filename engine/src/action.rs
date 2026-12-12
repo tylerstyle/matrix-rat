@@ -226,6 +226,11 @@ pub enum Action {
     LastRoom,
     /// Pre-fill `/goto ` in the composer (stashing any existing draft) to jump to a date.
     JumpToDate,
+    /// Go to the room the open room continues in (it was upgraded or replaced): joins it
+    /// first if need be. Only ever joined by this action, never on its own.
+    GoToNewRoom,
+    /// Go back to the room the open room continues (the room it was upgraded from).
+    GoToOldRoom,
     /// List the people in the open room whose encryption identity changed (the
     /// banner's text and its "Details").
     IdentityChanges,
@@ -311,6 +316,8 @@ impl Action {
             | Action::JumpToDate
             | Action::ToggleUnread
             | Action::OpenPinned
+            | Action::GoToNewRoom
+            | Action::GoToOldRoom
             | Action::IdentityChanges
             | Action::AcceptIdentity
             | Action::WithdrawVerification
