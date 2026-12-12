@@ -17,7 +17,7 @@ use wasm_bindgen_futures::JsFuture;
 use web_sys::{Blob, BlobPropertyBag, File, ProgressEvent, XmlHttpRequest, XmlHttpRequestUpload};
 use zeroize::Zeroizing;
 
-use super::{Io, MAX_ANSWER, UploadError, answer, upload_url};
+use super::{Io, UploadError, ended, upload_url};
 use crate::files::PickedFile;
 use crate::rt;
 use crate::time::Instant;
@@ -174,22 +174,18 @@ async fn post(
         }
     }
     drop(running);
-    progress(total, total);
     let status = request.status().unwrap_or(0);
-    // Bounded before it is copied into the app's memory.
     let text = js_sys::Reflect::get(&request, &"responseText".into())
         .ok()
         .and_then(|text| text.dyn_into::<JsString>().ok());
-    let text = match text {
-        Some(text) if text.length() as usize <= MAX_ANSWER => String::from(text),
-        Some(_) => {
-            return Err(UploadError::Failed(
-                "the server's answer was not understood".to_owned(),
-            ));
-        }
-        None => String::new(),
-    };
-    answer(status, &text)
+    // Its length first: a long one is never copied into the app's memory.
+    ended(
+        status,
+        text.as_ref().map(|text| text.length() as usize),
+        || text.map(String::from).unwrap_or_default(),
+        total,
+        &mut progress,
+    )
 }
 
 /// An upload going on: stopped if this is dropped before it ends (a cancel drops it

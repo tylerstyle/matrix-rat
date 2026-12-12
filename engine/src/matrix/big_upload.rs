@@ -857,9 +857,9 @@ fn answer(status: u16, text: &str) -> Result<OwnedMxcUri, UploadError> {
         error: String,
     }
     let failed = |why: &str| Err(UploadError::Failed(why.to_owned()));
-    if text.len() > MAX_ANSWER {
-        return failed("the server's answer was not understood");
-    }
+    // An answer too long to read (a proxy's error page, say) is taken as no text: its
+    // status still counts, and a 2xx without an address is not understood.
+    let text = if text.len() > MAX_ANSWER { "" } else { text };
     let refused = || serde_json::from_str::<Refused>(text).unwrap_or_default();
     match status {
         200..=299 => match serde_json::from_str::<Uploaded>(text) {
@@ -894,6 +894,29 @@ fn answer(status: u16, text: &str) -> Result<OwnedMxcUri, UploadError> {
             )))
         }
     }
+}
+
+/// The end of the browser's upload: what the server's answer says, with the bar at
+/// 100% only for a file the server took. The answer's text, `length` long (`None`: no
+/// text came), is copied into the app's memory by `read` only when it is short; a
+/// longer one is taken as no text (see [`answer`]).
+#[cfg(any(target_family = "wasm", test))]
+fn ended(
+    status: u16,
+    length: Option<usize>,
+    read: impl FnOnce() -> String,
+    total: u64,
+    progress: &mut impl FnMut(u64, u64),
+) -> Result<OwnedMxcUri, UploadError> {
+    let text = match length {
+        Some(length) if length <= MAX_ANSWER => read(),
+        Some(_) | None => String::new(),
+    };
+    let result = answer(status, &text);
+    if result.is_ok() {
+        progress(total, total);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -1228,6 +1251,11 @@ mod tests {
         );
         assert_eq!(answer(200, "<html>"), not_understood);
         assert_eq!(answer(200, &" ".repeat(MAX_ANSWER + 1)), not_understood);
+        // Too long to read, its status still counts.
+        let long = " ".repeat(MAX_ANSWER + 1);
+        assert_eq!(answer(401, &long), Err(UploadError::Unauthorized));
+        assert_eq!(answer(413, &long), failed("too large for the server"));
+        assert_eq!(answer(502, &long), failed("the server said: 502"));
         assert_eq!(answer(401, ""), Err(UploadError::Unauthorized));
         assert_eq!(answer(0, ""), failed("the server could not be reached"));
         assert_eq!(answer(413, ""), failed("too large for the server"));
@@ -1255,6 +1283,53 @@ mod tests {
             !why.contains('\u{1b}') && why.chars().count() <= 120,
             "{why}"
         );
+    }
+
+    /// The end of the browser's upload: an answer too long to read is never copied and
+    /// its status still counts (a 401 renews the session, a 413 is too large); the bar
+    /// reaches 100% only once the server has taken the file, never for a failure.
+    #[test]
+    fn the_browsers_upload_ends_on_the_status_and_fills_its_bar_only_when_taken() {
+        let failed = |why: &str| Err(UploadError::Failed(why.to_owned()));
+        let long = Some(MAX_ANSWER + 1);
+        let never = || -> String { panic!("a long answer was copied") };
+        let mut bars = Vec::new();
+        let mut progress = |sent, total| bars.push((sent, total));
+        assert_eq!(
+            ended(401, long, never, 10, &mut progress),
+            Err(UploadError::Unauthorized)
+        );
+        assert_eq!(
+            ended(413, long, never, 10, &mut progress),
+            failed("too large for the server")
+        );
+        assert_eq!(
+            ended(502, long, never, 10, &mut progress),
+            failed("the server said: 502")
+        );
+        assert_eq!(
+            ended(200, long, never, 10, &mut progress),
+            failed("the server's answer was not understood")
+        );
+        assert_eq!(
+            ended(0, None, never, 10, &mut progress),
+            failed("the server could not be reached")
+        );
+        assert_eq!(
+            ended(413, Some(2), || "{}".to_owned(), 10, &mut progress),
+            failed("too large for the server")
+        );
+        assert_eq!(
+            ended(
+                200,
+                Some(40),
+                || r#"{"content_uri":"mxc://example.org/abc"}"#.to_owned(),
+                10,
+                &mut progress
+            ),
+            Ok(OwnedMxcUri::from("mxc://example.org/abc"))
+        );
+        assert_eq!(bars, [(10, 10)], "full only for the file taken");
     }
 
     /// A session the server does not take is renewed once and the upload tried again;
