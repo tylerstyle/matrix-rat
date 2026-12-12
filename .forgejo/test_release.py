@@ -276,8 +276,9 @@ def pack_release(root: Path) -> tuple[Path, Path]:
     web.mkdir()
     for target in release.TARGETS:
         top = f"matrix-rat-{VERSION}-{target}"
-        entries = [(name, "dir", b"") for name in (top, f"{top}/share")]
-        for name in sorted(release.binary_inventory(top) - {top, f"{top}/share"}):
+        dirs = release.binary_dirs(top)
+        entries = [(name, "dir", b"") for name in sorted(dirs)]
+        for name in sorted(release.binary_inventory(top) - dirs):
             entries.append((name, "exe" if name.endswith("/matrix-rat") else "file", name.encode()))
         archive = tar_of(binaries / f"{top}.tar.gz", entries)
         (binaries / f"{top}.tar.gz.sha256").write_text(f"{release.sha256(archive)}  {archive.name}\n")
@@ -372,6 +373,21 @@ class CheckThenPublish(unittest.TestCase):
         (self.binaries / "extra").unlink()
         (self.binaries / f"{name}.sha256").write_text("0" * 64 + f"  {name}\n")
         dies(self, self.check, "binaries", self.binaries)
+
+    def test_a_binary_archive_has_its_folders_as_folders(self) -> None:
+        top = f"matrix-rat-{VERSION}-x86_64-unknown-linux-gnu"
+        name = f"{top}.tar.gz"
+        dirs = release.binary_dirs(top)
+        files = sorted(release.binary_inventory(top) - dirs)
+        for wrong, as_dir in ((f"{top}/docs", False), (f"{top}/README.md", True)):
+            with self.subTest(wrong=wrong):
+                entries = [(n, "dir", b"") for n in sorted(dirs) if n != wrong]
+                entries += [(n, "exe" if n.endswith("/matrix-rat") else "file", n.encode())
+                            for n in files if n != wrong]
+                entries.append((wrong, "dir" if as_dir else "file", b"" if as_dir else wrong.encode()))
+                archive = tar_of(self.binaries / name, entries)
+                (self.binaries / f"{name}.sha256").write_text(f"{release.sha256(archive)}  {name}\n")
+                dies(self, self.check, "binaries", self.binaries)
 
     def test_records_must_be_whole_and_well_formed(self) -> None:
         good = self.records()

@@ -28,7 +28,8 @@ new `matrix-rat push-gateway`.
   gives another action of the messages pane (under `[keys.timeline]`, or under `[keys]` for
   an action that lives there) still wins, but the app starts with "Key bindings: 1
   problem(s), see the log", the log says
-  `[keys.timeline].<action>: 'X' overrides 'audio_speed' in Messages`, and
+  `[keys.timeline].<action>: 'X' overrides 'audio_speed' in Messages` (or `[keys].<action>`
+  for the flat table), and
   `matrix-rat doctor` counts it under **Key bindings in the config** and names **Audio
   playback speed** under **Without a key**. Giving `audio_speed` a key of its own in the
   same file (or `"none"`) ends the warning; the speed is also on the audio bar and in the
@@ -319,7 +320,7 @@ new `matrix-rat push-gateway`.
 - **Testing**: 2,761 unit tests (`matrix-rat` 7, `matrix-rat-engine` 2,575, `matrix-rat-web`
   179, plus 3 unit and 6 doc-tests in vendored `ratzilla`), 92 tests against a real
   homeserver (the whole server suite passing in one run on Continuwuity 26.11 and in one on
-  Tuwunel 2.1), 37 browser-tool tests and 27 tests of the release workflow, and 367 headless
+  Tuwunel 2.1), 37 browser-tool tests and 28 tests of the release workflow, and 367 headless
   Chromium checks (0 CSP violations, 0 console errors). Not yet tried on a real iPhone or
   iPad: push and big uploads.
   New among them: notices drawn at 80 and 40 columns, and `/notice` sent and edited; tables at every width from 2 to 80 columns, with hostile cells; the

@@ -82,7 +82,7 @@ with 36 tests of the browser build's tools and 23 of the release workflow, and 2
 browser checks; 2253 and 84 at 1.4.1; 2265 and 84 at 1.4.2, with 37 tests of the browser build's
 tools and 294 headless browser checks; 2286 and 85 at 1.4.3; 2503 and 86 at 1.5.0, with 37 tests of the browser build's tools, 27 of the
 release workflow and 346 headless browser checks; 2761 and 92 at 1.6.0, with 37 tests of the browser build's
-tools, 27 of the release workflow and 367 headless browser checks;
+tools, 28 of the release workflow and 367 headless browser checks;
 besides 13 measurements that are run by hand).
 
 **Stack.** `matrix-sdk`, `matrix-sdk-ui` and `matrix-sdk-base` 0.20.0 (0.19.1 up to 1.0.3),
