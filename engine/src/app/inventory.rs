@@ -273,6 +273,19 @@ fn every_action_has_a_way_without_esc_ctrl_or_alt() {
         app.active = idx;
         collect_palette(&app, &mut palette_actions);
     }
+    // A room in a chain of replaced rooms: the ways to the new room and the old one.
+    let idx = app.rooms.len();
+    app.rooms.push(Room {
+        lineage: crate::replaced::Lineage {
+            tombstoned: true,
+            successor: Some("!newer:example.org".into()),
+            predecessor: Some("!older:example.org".into()),
+            ..crate::replaced::Lineage::default()
+        },
+        ..Room::new("!middle:example.org", "Middle", RoomKind::Room)
+    });
+    app.active = idx;
+    collect_palette(&app, &mut palette_actions);
     app.ringing_call = Some(crate::matrix::RingingCall {
         room_id: "!ring:example.org".into(),
         room_name: "Ring".into(),
@@ -281,6 +294,12 @@ fn every_action_has_a_way_without_esc_ctrl_or_alt() {
     });
     collect_palette(&app, &mut palette_actions);
     app.ringing_call = None;
+    // People whose identity changed: what to do about them is offered.
+    let room = app.room().map(|room| room.id.clone()).unwrap_or_default();
+    let watch = app.identities.watch(room);
+    app.identities.listed(watch, changed_people(), 2);
+    collect_palette(&app, &mut palette_actions);
+    app.identities.unwatch();
 
     // Only keys present on a phone keyboard or the browser's key bar count as plain keys
     // (no Esc, Ctrl, Alt, Shift-Enter, F-keys, PgUp/PgDn, Del, Home/End, Insert, Menu,
@@ -382,6 +401,25 @@ fn every_action_has_a_way_without_esc_ctrl_or_alt() {
     }
 }
 
+/// Two people of the open room whose identity changed, one of them verified before.
+fn changed_people() -> Vec<crate::identity::ChangedPerson> {
+    use crate::identity::{ChangedPerson, Warning};
+    vec![
+        ChangedPerson::new(
+            "@carol:example.org".into(),
+            Some("Carol"),
+            false,
+            Warning::VerifiedChanged,
+        ),
+        ChangedPerson::new(
+            "@bob:example.org".into(),
+            Some("Bob"),
+            false,
+            Warning::Changed,
+        ),
+    ]
+}
+
 /// Exhaustive modal variant name so any new `Modal` variant fails to compile here until
 /// the fixture table below covers it.
 fn modal_variant(modal: &Modal) -> &'static str {
@@ -412,6 +450,7 @@ fn modal_variant(modal: &Modal) -> &'static str {
         Modal::Details(_) => "Details",
         Modal::Threads(_) => "Threads",
         Modal::Keywords(_) => "Keywords",
+        Modal::Identities(_) => "Identities",
         Modal::Doctor(_) => "Doctor",
         Modal::Saved(_) => "Saved",
         Modal::Collect(_) => "Collect",
@@ -477,10 +516,14 @@ fn popup_state(app: &App) -> String {
                 ),
                 Modal::Keys(k) => format!(
                     "stage={}",
-                    match k.stage {
+                    match &k.stage {
                         KeysStage::Status => "Status",
                         KeysStage::Export(_) => "Export",
                         KeysStage::Import(_) => "Import",
+                        KeysStage::SetUp(form) if form.request.is_some() => "SetUp busy",
+                        KeysStage::SetUp(_) => "SetUp",
+                        KeysStage::Key(shown) if shown.save.is_some() => "Key saving",
+                        KeysStage::Key(_) => "Key",
                     }
                 ),
                 Modal::Keywords(k) => format!("confirm={}", k.confirm.is_some()),
@@ -505,6 +548,7 @@ fn popup_state(app: &App) -> String {
                 | Modal::PollVote(_)
                 | Modal::Stickers(_)
                 | Modal::Threads(_)
+                | Modal::Identities(_)
                 | Modal::Doctor(_)
                 | Modal::Collect(_)
                 | Modal::Gallery(_)
@@ -528,6 +572,17 @@ struct Fixture {
     has_esc_footer: bool,
     /// True when a stray tap on the backdrop must leave the state unchanged.
     backdrop_ignored: bool,
+}
+
+/// A recovery key on its page, made up for the tests.
+fn test_shown_key() -> crate::recovery::ShownKey {
+    crate::recovery::ShownKey::new(
+        crate::matrix::RecoveryKey::new(
+            "EsTx Test Key1 2345 6789 abcd efgh ijkm nopq rstu vwxy zABC".to_owned(),
+        ),
+        false,
+        false,
+    )
 }
 
 fn user_info_base() -> UserInfoPopup {
@@ -1082,6 +1137,91 @@ fn fixtures() -> Vec<Fixture> {
             backdrop_ignored: false,
         },
         Fixture {
+            name: "keys set up recovery",
+            setup: |app| {
+                app.modal = Some(Modal::Keys(Box::new(KeysPopup {
+                    stage: KeysStage::SetUp(crate::recovery::SetUpForm::new(false, false)),
+                    focus: None,
+                })));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        // The hint after login: Esc is "Not now", which closes it.
+        Fixture {
+            name: "keys set up recovery hint",
+            setup: |app| {
+                app.modal = Some(Modal::Keys(Box::new(KeysPopup {
+                    stage: KeysStage::SetUp(crate::recovery::SetUpForm::new(false, true)),
+                    focus: None,
+                })));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        // Under way: Esc steps back to the status page, and the request goes on.
+        Fixture {
+            name: "keys set up recovery busy",
+            setup: |app| {
+                let mut form = crate::recovery::SetUpForm::new(true, false);
+                form.request = Some(1);
+                app.modal = Some(Modal::Keys(Box::new(KeysPopup {
+                    stage: KeysStage::SetUp(form),
+                    focus: None,
+                })));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "keys set up recovery password",
+            setup: |app| {
+                let mut form = crate::recovery::SetUpForm::new(false, false);
+                form.step = crate::recovery::SetUpStep::Password {
+                    field: crate::lineedit::LineEdit::secret(),
+                    rejected: true,
+                };
+                app.modal = Some(Modal::Keys(Box::new(KeysPopup {
+                    stage: KeysStage::SetUp(form),
+                    focus: None,
+                })));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        // The key: neither Esc nor a stray tap takes it away, and the footer offers no
+        // Esc.
+        Fixture {
+            name: "keys recovery key",
+            setup: |app| {
+                app.modal = Some(Modal::Keys(Box::new(KeysPopup {
+                    stage: KeysStage::Key(test_shown_key()),
+                    focus: None,
+                })));
+            },
+            has_esc_footer: false,
+            backdrop_ignored: true,
+        },
+        // Naming its file: Esc steps back to the key.
+        Fixture {
+            name: "keys recovery key saving",
+            setup: |app| {
+                let mut shown = test_shown_key();
+                shown.save = Some(crate::recovery::SaveForm {
+                    path: crate::lineedit::LineEdit::from("recovery-key.txt"),
+                    focus: 0,
+                    request: None,
+                    error: None,
+                });
+                app.modal = Some(Modal::Keys(Box::new(KeysPopup {
+                    stage: KeysStage::Key(shown),
+                    focus: None,
+                })));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
             name: "poll form",
             setup: |app| {
                 app.modal = Some(Modal::PollForm(PollFormPopup::create(
@@ -1185,6 +1325,17 @@ fn fixtures() -> Vec<Fixture> {
                 let mut popup = KeywordsPopup::new(Some((vec!["lunch".into()], 1)));
                 popup.confirm = Some("lunch".into());
                 app.modal = Some(Modal::Keywords(popup));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "identities",
+            setup: |app| {
+                let room = app.room().map(|room| room.id.clone()).unwrap_or_default();
+                let watch = app.identities.watch(room);
+                app.identities.listed(watch, changed_people(), 2);
+                app.perform(Action::IdentityChanges);
             },
             has_esc_footer: true,
             backdrop_ignored: false,
@@ -1343,7 +1494,11 @@ fn every_popup_escape_footer_tap_and_backdrop_agree_and_fit_narrow() {
             let after_esc = popup_state(&app_esc);
             // Only idle Login and busy OwnProfile intentionally wait on Esc; every other
             // fixture must change state (step back or close) so no fixture proves nothing.
-            if matches!(fixture.name, "login idle" | "own profile busy") {
+            // The recovery key waits for "I've saved it" (`App::recovery_click`).
+            if matches!(
+                fixture.name,
+                "login idle" | "own profile busy" | "keys recovery key"
+            ) {
                 assert_eq!(
                     after_esc, before,
                     "{label}: Esc should leave state unchanged"
@@ -1502,6 +1657,7 @@ fn every_popup_escape_footer_tap_and_backdrop_agree_and_fit_narrow() {
         "Details",
         "Threads",
         "Keywords",
+        "Identities",
         "Doctor",
         "Saved",
         "Collect",
@@ -1643,6 +1799,8 @@ fn every_modal_chord_is_reported_by_app_binds() {
     let plain = |code: KeyCode| KeyEvent::new(code, KeyModifiers::NONE);
     let ctrl_del = KeyEvent::new(KeyCode::Delete, KeyModifiers::CONTROL);
     let alt_bs = KeyEvent::new(KeyCode::Backspace, KeyModifiers::ALT);
+    let alt_left = KeyEvent::new(KeyCode::Left, KeyModifiers::ALT);
+    let alt_right = KeyEvent::new(KeyCode::Right, KeyModifiers::ALT);
 
     let all = fixtures();
     let open = |name: &str, platform: Platform| -> App {
@@ -1674,6 +1832,7 @@ fn every_modal_chord_is_reported_by_app_binds() {
         ("ignored users", &[alt('p'), ctrl('n')]),
         ("poll form", &[ctrl_del, alt_bs]),
         ("context menu", &[plain(KeyCode::Menu)]),
+        ("emoji picker", &[alt_left, alt_right]),
     ];
     for &(name, chords) in cases {
         let app = open(name, Platform::Browser);
@@ -1785,10 +1944,42 @@ fn every_popup_draws_non_empty_at_smallest_phone_sizes() {
             );
         }
     }
+    // Also verify the emoji picker's touch layout (`coarse_pointer = true`) draws
+    // non-empty at the smallest phone sizes.
+    let emoji_fixture = fixtures()
+        .into_iter()
+        .find(|f| f.name == "emoji picker")
+        .expect("emoji picker fixture");
+    for (w, h) in [(100u16, 8u16), (41, 12), (36, 12)] {
+        let mut base = App::demo();
+        base.set_platform(Platform::Browser);
+        base.set_key_bar(true);
+        base.coarse_pointer = true;
+        base.composer.insert(multi_line_draft);
+        let base_lines = buffer_lines(&render(&mut base, w, h));
+
+        let mut app = App::demo();
+        app.set_platform(Platform::Browser);
+        app.set_key_bar(true);
+        app.coarse_pointer = true;
+        app.composer.insert(multi_line_draft);
+        let _ = render(&mut app, w, h);
+        (emoji_fixture.setup)(&mut app);
+        let drawn = buffer_lines(&render(&mut app, w, h));
+        assert!(
+            drawn != base_lines
+                && app
+                    .hits
+                    .rect_of(HitId::Overlay)
+                    .is_some_and(|r| r.height >= 2),
+            "touch emoji picker drew empty at {w}x{h}:\n{}",
+            drawn.join("\n")
+        );
+    }
     assert_eq!(
         seen_variants.len(),
-        31,
-        "expected all 31 Modal variants tested, got {}",
+        32,
+        "expected all 32 Modal variants tested, got {}",
         seen_variants.len()
     );
 }

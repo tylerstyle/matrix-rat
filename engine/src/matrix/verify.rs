@@ -92,6 +92,9 @@ pub struct Security {
     /// This device holds the private self-signing and user-signing keys, so it can
     /// verify others. (The master key is not needed for that.)
     pub signing_keys: bool,
+    /// This device holds the private master key too: with all three, it can set up
+    /// recovery (which stores them).
+    pub master_key: bool,
     /// Another of the user's devices is cross-signed, so there is something to verify
     /// this one with.
     pub other_devices: bool,
@@ -107,6 +110,7 @@ impl Default for Security {
             device: DeviceTrust::Unknown,
             identity: Identity::Unknown,
             signing_keys: false,
+            master_key: false,
             other_devices: false,
             devices: 0,
             recovery: RecoveryStatus::Unknown,
@@ -1608,7 +1612,10 @@ struct IdentityChecks {
 /// Whether the server has the account's cross-signing identity. Asked directly, because
 /// the SDK keeps an identity it created locally even when the upload failed (a server
 /// that wants a password, and the user gave none).
-async fn identity_published(client: &Client, user_id: &UserId) -> matrix_sdk::Result<bool> {
+pub(super) async fn identity_published(
+    client: &Client,
+    user_id: &UserId,
+) -> matrix_sdk::Result<bool> {
     use matrix_sdk::ruma::api::client::keys::get_keys;
     let mut request = get_keys::v3::Request::new();
     request.device_keys.insert(user_id.to_owned(), Vec::new());
@@ -1627,7 +1634,11 @@ async fn security(client: &Client, user_id: &UserId, checks: &mut IdentityChecks
             VerificationState::Unknown => DeviceTrust::Unknown,
         },
     };
-    let signing_keys = has_signing_keys(client).await;
+    let cross_signing = client.encryption().cross_signing_status().await;
+    let signing_keys = cross_signing
+        .as_ref()
+        .is_some_and(|status| status.has_self_signing && status.has_user_signing);
+    let master_key = cross_signing.is_some_and(|status| status.has_master);
     let identity = match encryption.get_user_identity(user_id).await {
         // Made here but maybe never uploaded: only the server can tell. (Once this
         // device is signed by it, it is on the server.)
@@ -1672,6 +1683,7 @@ async fn security(client: &Client, user_id: &UserId, checks: &mut IdentityChecks
         device,
         identity,
         signing_keys,
+        master_key,
         other_devices,
         devices,
         recovery: recovery_here(client).await,

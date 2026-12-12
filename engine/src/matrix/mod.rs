@@ -4,6 +4,7 @@
 #[cfg(not(target_family = "wasm"))]
 mod agent;
 mod auth;
+mod big_upload;
 mod bridge;
 mod cache;
 mod calls;
@@ -13,6 +14,7 @@ mod devices;
 mod directory;
 mod drafts;
 mod emotes;
+mod identity;
 #[cfg(not(target_family = "wasm"))]
 mod keyring;
 mod keywords;
@@ -27,7 +29,9 @@ mod notify;
 mod paging;
 mod people;
 mod previews;
+mod push;
 mod receipts;
+mod recovery;
 mod rooms;
 mod safety;
 mod saved;
@@ -75,7 +79,10 @@ pub use directory::PreviewJoinRule;
 pub use directory::{DirectoryPage, PreviewMembership, PublicRoom, RoomPreview};
 #[cfg(test)]
 pub use emotes::EmotePack;
+pub(crate) use emotes::clean_shortcode;
 pub use emotes::{CustomEmoji, EmoteCatalog, MAX_SHORTCODE_LEN, StickerItem, is_valid_mxc};
+pub use identity::{IdentityCmd, IdentityEvent, Watch as IdentityWatch};
+pub use recovery::{RecoveryKey, RecoveryOutcome};
 // For `crate::logsafe`, which turns it into a word for the log.
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use keyring::KeyringError;
@@ -87,7 +94,9 @@ pub use manage::{
     RoomImagePackInfo, RoomJoinRule, RoomKnockRequest, RoomMember, RoomPermissions, RoomRetention,
 };
 pub use notify::Notice;
+pub use push::{PushCmd, PushEvent};
 // For `crate::logsafe` too.
+pub use big_upload::{BigUploadCmd, BigUploadState, BigUploadUpdate};
 pub(crate) use paging::PageError;
 pub use people::{
     OwnProfile, OwnProfileAction, UserProfile, UserSharedRoom, UserVerifyStatus, fallback_localpart,
@@ -99,7 +108,12 @@ use sdk_error::SdkResult;
 pub use search::SearchHit;
 pub use search_history::HistoryRun;
 pub use session::{ReauthKind, ReauthTarget};
-pub use source::{EventSource, ReactionSenders, SOURCE_MAX, SourceKind};
+#[cfg(test)]
+pub use source::EditVersion;
+pub use source::{
+    EDIT_HISTORY_BUDGET, EditHistory, EditHistoryStop, EventSource, MAX_EDIT_PAGES,
+    MAX_EDIT_VERSIONS, ReactionSenders, SOURCE_MAX, SourceKind,
+};
 pub use spaces::{SpaceChild, SpaceDetails, SpaceEdit, SpaceSummary};
 pub use threads::ThreadPage;
 pub use upload::OutgoingFile;
@@ -432,6 +446,10 @@ pub enum MatrixCmd {
         /// Event id of the message being replied to (by the first file).
         reply_to: Option<String>,
     },
+    /// A file larger than `files::BIG_FILE` that the browser holds: sent in slices,
+    /// around the send queue (`big_upload`). In a thread when it comes in an
+    /// [`MatrixCmd::InThread`].
+    BigUpload(BigUploadCmd),
     /// Load joined members (once per room open) for `@` completions.
     FetchMembers {
         room_id: String,
@@ -495,6 +513,12 @@ pub enum MatrixCmd {
     Devices(DevicesCmd),
     /// The account's notification keywords: list, add, remove.
     Keywords(KeywordsCmd),
+    /// Push while the browser app is closed: what the server offers, this device's
+    /// pusher.
+    Push(PushCmd),
+    /// People whose encryption identity changed: the open room's list, and the
+    /// answers to it.
+    Identity(IdentityCmd),
     /// Saved messages: who wrote them and what they say, for their list.
     Saved(SavedCmd),
     /// Try once more to read a message that could not be decrypted: look for its key
@@ -507,6 +531,13 @@ pub enum MatrixCmd {
     /// The JSON of a message as the timeline holds it, for the message details popup.
     /// Answered with [`MatrixEvent::Source`].
     FetchSource {
+        request: u64,
+        room_id: String,
+        item: ItemRef,
+    },
+    /// Edit history (`m.replace` relations) of an edited message, for Message details.
+    /// Answered with [`MatrixEvent::EditHistory`].
+    FetchEditHistory {
         request: u64,
         room_id: String,
         item: ItemRef,
@@ -723,6 +754,17 @@ impl MatrixCmd {
                     ],
                 )
             }
+            // The room only with ids; the file's name and the caption never.
+            Self::BigUpload(command) => (
+                "BigUpload",
+                vec![
+                    match command {
+                        BigUploadCmd::Start { room_id, .. } => id(room_id),
+                        BigUploadCmd::Cancel { .. } => None,
+                    },
+                    Some(format!("{command:?}")),
+                ],
+            ),
             Self::FetchMembers { room_id } => ("FetchMembers", vec![id(room_id)]),
             Self::Manage(command) => ("Manage", vec![Some(command.shown(ids))]),
             Self::ReauthPassword { .. } => ("ReauthPassword", vec![]),
@@ -756,12 +798,19 @@ impl MatrixCmd {
             Self::Devices(command) => ("Devices", vec![Some(format!("{command:?}"))]),
             // The inner command prints no keyword.
             Self::Keywords(command) => ("Keywords", vec![Some(format!("{command:?}"))]),
+            // Nor this one a key or an address.
+            Self::Push(command) => ("Push", vec![Some(format!("{command:?}"))]),
+            // Nor this one a room or a person.
+            Self::Identity(command) => ("Identity", vec![Some(format!("{command:?}"))]),
             // The inner command prints no room and no message.
             Self::Saved(command) => ("Saved", vec![Some(format!("{command:?}"))]),
             Self::RetryDecryption { room_id, .. } => ("RetryDecryption", vec![id(room_id)]),
             // Which message is private too.
             Self::FetchSource { request, .. } => {
                 ("FetchSource", vec![Some(format!("request {request}"))])
+            }
+            Self::FetchEditHistory { request, .. } => {
+                ("FetchEditHistory", vec![Some(format!("request {request}"))])
             }
             Self::FetchUserProfile {
                 request, room_id, ..
@@ -950,6 +999,8 @@ pub struct RoomSummary {
     pub encrypted: bool,
     /// Number of unique participants currently in an active room call (`m.call.member`).
     pub call_participants: usize,
+    /// The room it continues in (it was upgraded or closed), and the room it continues.
+    pub lineage: crate::replaced::Lineage,
 }
 
 /// Hand-written: which room, its name and its latest message stay out of logs.
@@ -966,6 +1017,7 @@ impl std::fmt::Debug for RoomSummary {
             .field("muted", &self.muted)
             .field("encrypted", &self.encrypted)
             .field("call_participants", &self.call_participants)
+            .field("lineage", &self.lineage)
             .finish_non_exhaustive()
     }
 }
@@ -1194,6 +1246,8 @@ pub enum MatrixEvent {
     /// own): none of them is needed on disk any more. Every `SendFiles` is answered by
     /// this or by [`MatrixEvent::FilesNotSent`].
     FilesSent(u64),
+    /// How a [`MatrixCmd::BigUpload`] goes.
+    BigUpload(BigUploadUpdate),
     /// Joined members and `@room` permission for a room, used for `@` completions.
     /// The members come in the order of their names (see `App::on_room_members`).
     RoomMembers {
@@ -1273,6 +1327,10 @@ pub enum MatrixEvent {
     Devices(DevicesEvent),
     /// An answer to a [`MatrixCmd::Keywords`], or the list for the keywords popup.
     Keywords(KeywordsEvent),
+    /// An answer to a [`MatrixCmd::Push`].
+    Push(PushEvent),
+    /// An answer to a [`MatrixCmd::Identity`], or the list for the watched room.
+    Identity(IdentityEvent),
     /// An answer to a [`MatrixCmd::Saved`].
     Saved(SavedEvent),
     /// Outcome of [`MatrixCmd::RetryDecryption`]: whether the message can be read
@@ -1293,6 +1351,11 @@ pub enum MatrixEvent {
     Source {
         request: u64,
         result: Result<Box<EventSource>, String>,
+    },
+    /// Outcome of [`MatrixCmd::FetchEditHistory`].
+    EditHistory {
+        request: u64,
+        result: Result<EditHistory, String>,
     },
     /// Outcome of [`MatrixCmd::FetchUserProfile`].
     UserProfile {
@@ -1531,6 +1594,8 @@ impl MatrixEvent {
             // The reason names a file.
             Self::FilesNotSent { .. } => ("FilesNotSent", vec![]),
             Self::FilesSent(_) => ("FilesSent", vec![]),
+            // A failure's reason may be the server's words: its `Debug` leaves it out.
+            Self::BigUpload(update) => ("BigUpload", vec![Some(format!("{update:?}"))]),
             // Member display names and user ids are omitted from the log.
             Self::RoomMembers {
                 room_id,
@@ -1624,6 +1689,8 @@ impl MatrixEvent {
             } => ("ForwardResult", vec![id(to_room_id), ok(result.is_ok())]),
             Self::Devices(event) => ("Devices", vec![Some(format!("{event:?}"))]),
             Self::Keywords(event) => ("Keywords", vec![Some(format!("{event:?}"))]),
+            Self::Push(event) => ("Push", vec![Some(format!("{event:?}"))]),
+            Self::Identity(event) => ("Identity", vec![Some(format!("{event:?}"))]),
             Self::Saved(event) => ("Saved", vec![Some(format!("{event:?}"))]),
             Self::DecryptionRetried {
                 room_id, result, ..
@@ -1639,6 +1706,16 @@ impl MatrixEvent {
             Self::Source { request, result } => (
                 "Source",
                 vec![Some(format!("request {request}")), ok(result.is_ok())],
+            ),
+            Self::EditHistory { request, result } => (
+                "EditHistory",
+                vec![
+                    Some(format!("request {request}")),
+                    match result {
+                        Ok(history) => Some(format!("{history:?}")),
+                        Err(_) => Some("Err".to_owned()),
+                    },
+                ],
             ),
             Self::UserProfile { request, result } => (
                 "UserProfile",
@@ -1751,6 +1828,10 @@ pub struct WorkerOptions {
     /// Fetch three months of history for search (the `search_history` setting). Only
     /// with `back_pagination`; changed at any time by [`MatrixCmd::SearchHistory`].
     pub search_history: bool,
+    /// After login, find out whether to offer setting up recovery
+    /// ([`DevicesEvent::RecoveryHint`]): a request to the server, and a wait of up to two
+    /// minutes. Only where someone can see the offer.
+    pub recovery_hint: bool,
 }
 
 impl WorkerOptions {
@@ -1761,16 +1842,19 @@ impl WorkerOptions {
             secret_store,
             back_pagination: true,
             search_history,
+            recovery_hint: true,
         }
     }
 
     /// `serve`'s, and most tests': no queue, no search history. A daemon bound to a
-    /// room or two has no use for backfills of every room, nor for a search index.
+    /// room or two has no use for backfills of every room, nor for a search index, and
+    /// has no screen to offer setting up recovery on.
     pub fn agent(secret_store: SecretStoreMode) -> Self {
         Self {
             secret_store,
             back_pagination: false,
             search_history: false,
+            recovery_hint: false,
         }
     }
 }
@@ -2162,6 +2246,7 @@ impl Worker {
                 | MatrixCmd::OpenThread { .. }
                 | MatrixCmd::InThread { .. }
                 | MatrixCmd::SendFiles { .. }
+                | MatrixCmd::BigUpload(_)
                 | MatrixCmd::FetchMembers { .. }
                 | MatrixCmd::Manage(_)
                 | MatrixCmd::SearchMessages { .. }
@@ -2175,9 +2260,12 @@ impl Worker {
                 | MatrixCmd::CancelUserSearch
                 | MatrixCmd::Devices(_)
                 | MatrixCmd::Keywords(_)
+                | MatrixCmd::Push(_)
+                | MatrixCmd::Identity(_)
                 | MatrixCmd::Saved(_)
                 | MatrixCmd::RetryDecryption { .. }
                 | MatrixCmd::FetchSource { .. }
+                | MatrixCmd::FetchEditHistory { .. }
                 | MatrixCmd::FetchUserProfile { .. }
                 | MatrixCmd::SetOwnDisplayName { .. }
                 | MatrixCmd::SetOwnAvatar { .. }
@@ -2509,6 +2597,7 @@ impl Worker {
             notification_settings.clone(),
             self.events.clone(),
         );
+        let mut pusher = push::Push::new(client.clone(), self.events.clone());
         // Room management asks for the room list to be made again (a room muted here).
         let relist = std::sync::Arc::new(tokio::sync::Notify::new());
         let mut manager = manage::Manager::new(
@@ -2521,8 +2610,11 @@ impl Worker {
             notification_settings.clone(),
             relist.clone(),
             space_service.clone(),
-        );
+        )
+        .with_bridges(bridges.clone());
         let mut devices = devices::Devices::new(client.clone(), self.events.clone());
+        let mut identities = identity::Identities::new(client.clone(), self.events.clone());
+        devices.offer_recovery_hint(&self.options);
         #[cfg(not(target_family = "wasm"))]
         let mut agent = agent::Agent::new(
             client.clone(),
@@ -2880,7 +2972,11 @@ impl Worker {
                         });
                     }
                     Some(MatrixCmd::Shutdown) | None => break SessionEnd::Shutdown,
-                    Some(MatrixCmd::Logout) => break SessionEnd::LoggedOut,
+                    Some(MatrixCmd::Logout) => {
+                        // While the session can still say so: this device's pusher goes.
+                        pusher.before_logout().await;
+                        break SessionEnd::LoggedOut;
+                    }
                     Some(MatrixCmd::NudgeSync) => {
                         let current = sync.state().get();
                         // A start that waits for its pause comes now; what failed
@@ -2918,6 +3014,8 @@ impl Worker {
                     }
                     Some(MatrixCmd::Devices(command)) => devices.handle(command),
                     Some(MatrixCmd::Keywords(command)) => keywords.handle(command),
+                    Some(MatrixCmd::Push(command)) => pusher.handle(command),
+                    Some(MatrixCmd::Identity(command)) => identities.handle(command),
                     #[cfg(not(target_family = "wasm"))]
                     Some(MatrixCmd::Agent(command)) => agent.handle(command),
                     Some(MatrixCmd::Collect(command)) => collector.handle(command),
@@ -3018,6 +3116,8 @@ impl Worker {
         manager.stop();
         devices.stop();
         keywords.stop();
+        pusher.stop();
+        identities.stop();
         #[cfg(not(target_family = "wasm"))]
         agent.stop();
         collector.stop();
@@ -3397,6 +3497,12 @@ async fn summarize(
             0
         };
         let mentions = room.num_unread_mentions() + late_mentions;
+        // What an invitation's state says of other rooms is not looked at before joining.
+        let lineage = if invited || knocked {
+            crate::replaced::Lineage::default()
+        } else {
+            lineage_of(room)
+        };
         summaries.push(RoomSummary {
             id: room.room_id().to_string(),
             name: crate::text::sanitize_line(&name),
@@ -3419,9 +3525,36 @@ async fn summarize(
                 matrix_sdk::EncryptionState::NotEncrypted
             ),
             call_participants,
+            lineage,
         });
     }
     summaries
+}
+
+/// The room it continues in and the room it continues, from what the store has of
+/// its state (the room list asks for the tombstone and the creation with every room).
+fn lineage_of(room: &matrix_sdk::Room) -> crate::replaced::Lineage {
+    let tombstone = room.tombstone_content();
+    let create = room.create_content();
+    let replacement = tombstone
+        .as_ref()
+        .and_then(|content| content.replacement_room.as_ref())
+        .map(|id| id.as_str());
+    let predecessor = create
+        .as_ref()
+        .and_then(|content| content.predecessor.as_ref())
+        .map(|previous| previous.room_id.as_str());
+    crate::replaced::Lineage::read(
+        room.room_id().as_str(),
+        tombstone
+            .as_ref()
+            .map(|content| crate::replaced::TombstoneText {
+                replacement,
+                body: content.body.as_deref(),
+            }),
+        predecessor,
+        create.as_ref().map(|content| content.creator.as_str()),
+    )
 }
 
 #[cfg(test)]
@@ -3650,6 +3783,70 @@ mod tests {
             room_id: "!room:example.org".into(),
         });
         assert_eq!(format!("{command:?}"), "Manage(Leave)");
+        // Replaced rooms: the way to the new room and the upgrade name no room, and a
+        // room list says nothing of what its rooms continue in or continue.
+        let command = MatrixCmd::Manage(ManageCmd::FollowTombstone {
+            request: 1,
+            room_id: "!room:example.org".into(),
+        });
+        assert_eq!(format!("{command:?}"), "Manage(FollowTombstone(request 1))");
+        let command = MatrixCmd::Manage(ManageCmd::Upgrade {
+            request: 2,
+            room_id: "!room:example.org".into(),
+        });
+        assert_eq!(format!("{command:?}"), "Manage(Upgrade(request 2))");
+        // Push while the browser app is closed: no key, no address, no server's words.
+        let command = MatrixCmd::Push(PushCmd::Unregister {
+            request: 3,
+            pushkey: Some("BPrivateKeyOfTheBrowser".into()),
+        });
+        assert_eq!(
+            format!("{command:?}"),
+            "Push(Unregister(request 3, key given: true))"
+        );
+        let event = MatrixEvent::Push(PushEvent::Registered {
+            request: 4,
+            result: Err("refused by example.org".into()),
+        });
+        assert_eq!(
+            format!("{event:?}"),
+            "Push(Registered(request 4, ok: false))"
+        );
+        let event = MatrixEvent::Push(PushEvent::Offer {
+            request: 5,
+            offer: crate::push::Offer::Unusable,
+        });
+        assert_eq!(format!("{event:?}"), "Push(Offer(request 5, unusable))");
+        let rooms = MatrixEvent::Rooms(vec![RoomSummary {
+            id: "!room:example.org".into(),
+            name: "Secret Garden".into(),
+            category: RoomCategory::Room,
+            notifications: 0,
+            server_notifications: 0,
+            mention: false,
+            mentions: 0,
+            unread: false,
+            marked_unread: false,
+            preview: None,
+            avatar: None,
+            alias: None,
+            direct: false,
+            muted: false,
+            encrypted: true,
+            call_participants: 0,
+            lineage: crate::replaced::Lineage {
+                tombstoned: true,
+                successor: Some("!successor:secret.example".into()),
+                reason: Some("secret reason".into()),
+                predecessor: Some("!predecessor:secret.example".into()),
+                predecessor_via: vec!["secret.example".into()],
+            },
+        }]);
+        for text in [format!("{rooms:?}"), rooms.describe()] {
+            assert!(!text.contains("secret"), "{text}");
+            assert!(!text.contains("Secret"), "{text}");
+            assert!(!text.contains("example.org"), "{text}");
+        }
         assert_eq!(format!("{:?}", MatrixCmd::NudgeSync), "NudgeSync");
         assert_eq!(MatrixCmd::NudgeSync.describe(), "NudgeSync");
         // Files: how many, and how many of them are voice messages. No path, no
@@ -3704,6 +3901,51 @@ mod tests {
             source: std::path::PathBuf::from("/home/someone/secret-face.png").into(),
         };
         assert_eq!(format!("{command:?}"), "SetOwnAvatar(Path)");
+        // A big file the page holds: its numbers and its size; no room, no name, no
+        // caption, no message replied to, and no reason it failed for.
+        let film = crate::files::PickedFile::from_bytes("secret-film.mp4", "video/mp4", vec![0; 9]);
+        let command = MatrixCmd::BigUpload(BigUploadCmd::Start {
+            upload: 4,
+            attempt: 2,
+            room_id: "!room:example.org".into(),
+            file: film.clone(),
+            caption: Some(crate::format::parse("the secret plan for example.org")),
+            reply_to: Some("$event:example.org".into()),
+        });
+        let start = "Start(upload 4, attempt 2, 9 bytes, caption: true, reply: true)";
+        assert_eq!(format!("{command:?}"), format!("BigUpload({start})"));
+        assert_eq!(
+            command.describe(),
+            format!("BigUpload(!room:example.org, {start})")
+        );
+        let command = MatrixCmd::BigUpload(BigUploadCmd::Cancel { upload: 4 });
+        assert_eq!(format!("{command:?}"), "BigUpload(Cancel(upload 4))");
+        let command = MatrixCmd::SetOwnAvatar {
+            source: crate::files::Source::Picked(film),
+        };
+        assert_eq!(format!("{command:?}"), "SetOwnAvatar(Picked(9 bytes))");
+        let event = MatrixEvent::BigUpload(BigUploadUpdate {
+            upload: 4,
+            attempt: 2,
+            state: BigUploadState::Failed("the server said: 500 private.example.org".into()),
+        });
+        let shown = format!("{event:?} {}", event.describe());
+        assert!(!shown.contains("private"), "{shown}");
+        assert!(
+            shown.contains("upload: 4, attempt: 2, state: Failed"),
+            "{shown}"
+        );
+        // The answer to a cancel: only whether the file went.
+        let event = MatrixEvent::BigUpload(BigUploadUpdate {
+            upload: 4,
+            attempt: 2,
+            state: BigUploadState::Cancelled { sent: true },
+        });
+        let shown = format!("{event:?} {}", event.describe());
+        assert!(
+            shown.contains("upload: 4, attempt: 2, state: Cancelled(sent: true)"),
+            "{shown}"
+        );
         // A sound to transcribe: its number, and no reason as anything worded it.
         let event = MatrixEvent::SpeechFetched {
             id: 3,
@@ -4106,6 +4348,132 @@ mod tests {
         assert!(!res_dbg.contains("secret_state_key"), "{res_dbg}");
         assert!(!res_dbg.contains("raw error detail"), "{res_dbg}");
         assert!(res.describe().contains("!packroom:example.org"));
+
+        // Setting up recovery: neither the recovery key, nor the password, nor where the
+        // key file goes, nor the web page, nor what went wrong; not even in `describe`.
+        const KEY: &str = "EsTx Test Key1 2345 6789 abcd efgh ijkm nopq rstu vwxy zABC";
+        let commands = [
+            MatrixCmd::Devices(DevicesCmd::SetUpRecovery {
+                request: 1,
+                password: Some(zeroize::Zeroizing::new("hunter2".to_owned())),
+            }),
+            MatrixCmd::Devices(DevicesCmd::ResetRecoveryKey { request: 2 }),
+            MatrixCmd::Devices(DevicesCmd::SaveRecoveryKey {
+                request: 3,
+                dir: "/home/someone/Downloads".into(),
+                name: "matrix-rat-recovery-key-2026-12-11.txt".into(),
+                text: zeroize::Zeroizing::new(format!("Recovery key: {KEY}")),
+            }),
+            MatrixCmd::Devices(DevicesCmd::DismissRecoveryHint),
+        ];
+        let outcomes = [
+            RecoveryOutcome::Done {
+                key: RecoveryKey::new(KEY.to_owned()),
+                old_key_left: true,
+            },
+            RecoveryOutcome::NeedsPassword { rejected: true },
+            RecoveryOutcome::Web {
+                url: Some(
+                    "https://account.example.org/?action=org.matrix.cross_signing_reset".into(),
+                ),
+            },
+            RecoveryOutcome::BackupExists,
+            RecoveryOutcome::Failed("raw error detail".into()),
+        ];
+        let events = outcomes
+            .into_iter()
+            .map(|outcome| {
+                MatrixEvent::Devices(DevicesEvent::Recovery {
+                    request: 1,
+                    outcome,
+                })
+            })
+            .chain([
+                MatrixEvent::Devices(DevicesEvent::RecoveryKeySaved {
+                    request: 3,
+                    result: Ok("/home/someone/Downloads/recovery.txt".into()),
+                }),
+                MatrixEvent::Devices(DevicesEvent::RecoveryKeySaved {
+                    request: 3,
+                    result: Err("raw error detail".into()),
+                }),
+                MatrixEvent::Devices(DevicesEvent::RecoveryHint),
+            ]);
+        let mut text = String::new();
+        for command in &commands {
+            text.push_str(&format!("{command:?} {}\n", command.describe()));
+        }
+        for event in events {
+            text.push_str(&format!("{event:?} {}\n", event.describe()));
+        }
+        for secret in [
+            "EsTx",
+            "Key1",
+            "zABC",
+            "hunter2",
+            "someone",
+            "recovery-key",
+            "recovery.txt",
+            "account.example.org",
+            "raw error detail",
+        ] {
+            assert!(!text.contains(secret), "{secret} in {text}");
+        }
+        assert!(text.contains("SetUpRecovery(1, password: true)"), "{text}");
+        assert!(
+            text.contains("Recovery(1, Done(old key left: true))"),
+            "{text}"
+        );
+        assert!(text.contains("RecoveryKeySaved(3, ok: false)"), "{text}");
+
+        // Changed identities: neither the room watched, nor the people and their names,
+        // nor what went wrong; not even in `describe`.
+        use crate::identity::{ChangedPerson, Warning};
+        let commands = [
+            MatrixCmd::Identity(IdentityCmd::Watch(Some(IdentityWatch {
+                id: 2,
+                room_id: "!hidden:example.org".into(),
+            }))),
+            MatrixCmd::Identity(IdentityCmd::Resolve {
+                request: 5,
+                user_id: "@bob:example.org".into(),
+                warning: Warning::VerifiedChanged,
+            }),
+        ];
+        let events = [
+            MatrixEvent::Identity(IdentityEvent::Changed {
+                watch: 2,
+                people: vec![ChangedPerson::new(
+                    "@bob:example.org".into(),
+                    Some("Bob Secret"),
+                    true,
+                    Warning::Changed,
+                )],
+                total: 3,
+            }),
+            MatrixEvent::Identity(IdentityEvent::Resolved {
+                request: 5,
+                result: Err("raw error detail".into()),
+            }),
+        ];
+        let mut text = String::new();
+        for command in &commands {
+            text.push_str(&format!("{command:?} {}\n", command.describe()));
+        }
+        for event in &events {
+            text.push_str(&format!("{event:?} {}\n", event.describe()));
+        }
+        for private in ["hidden", "bob", "Bob", "Secret", "raw error detail"] {
+            assert!(!text.contains(private), "{private} in {text}");
+        }
+        assert!(
+            text.contains("Identity(Resolve(request 5, VerifiedChanged))"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Identity(Changed(watch 2, 1 of 3))"),
+            "{text}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -4568,6 +4936,32 @@ mod tests {
             .unwrap_or_else(|_| "http://127.0.0.1:6167".to_owned());
         let username = std::env::var("MATRIX_RAT_TEST_USER").expect("MATRIX_RAT_TEST_USER");
         let password = std::env::var("MATRIX_RAT_TEST_PASSWORD").expect("MATRIX_RAT_TEST_PASSWORD");
+        // The sticker's picture is a real one on the server: the room it lands in is
+        // shared, and every later client that shows it fetches it (an address the
+        // server does not have fails each of them).
+        let picture = crate::upload::tests::png(64, 64);
+        let picture_size = picture.len() as u64;
+        let uploader = Client::builder()
+            .homeserver_url(&homeserver)
+            .build()
+            .await
+            .unwrap();
+        uploader
+            .matrix_auth()
+            .login_username(&username, &password)
+            .initial_device_display_name("matrix-rat sticker test")
+            .send()
+            .await
+            .unwrap();
+        let sticker_url = uploader
+            .media()
+            .upload(&mime::IMAGE_PNG, picture, None)
+            .await
+            .expect("the sticker's picture is uploaded")
+            .content_uri
+            .to_string();
+        // Its device is not needed any more; what it uploaded stays.
+        let _ = uploader.logout().await;
         let root = std::env::temp_dir().join(format!("matrix-rat-poll-{}", std::process::id()));
         let paths = Paths {
             config_dir: root.join("config"),
@@ -4612,9 +5006,9 @@ mod tests {
                             handle.send(MatrixCmd::SendSticker {
                                 room_id: room.id.clone(),
                                 name: sticker.clone(),
-                                url: format!("mxc://localhost/sticker{}", std::process::id()),
+                                url: sticker_url.clone(),
                                 dimensions: Some((64, 64)),
-                                size: Some(1234),
+                                size: Some(picture_size),
                                 mime: Some("image/png".into()),
                             });
                         }

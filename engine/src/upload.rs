@@ -56,7 +56,7 @@ use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
 
 pub use crate::files::Source;
 use crate::files::{LARGE_FILE, VideoMeta};
-use crate::images::{MAX_DECODE_ALLOC, MAX_DECODE_SIDE, human_size};
+use crate::images::{MAX_DECODE_ALLOC, MAX_DECODE_SIDE, human_size_down, human_size_up};
 use crate::movie::Movie;
 use crate::text::sanitize_line;
 
@@ -107,6 +107,11 @@ pub fn chosen(source: Source) -> Result<Chosen, String> {
             size: data.len() as u64,
             source,
         }),
+        Source::Picked(ref file) => Ok(Chosen {
+            name: bytes_name(file.name()),
+            size: file.size(),
+            source,
+        }),
     }
 }
 
@@ -149,32 +154,29 @@ fn unreadable(name: &str, err: &std::io::Error) -> String {
 
 /// Why the browser does not take a file of `size` bytes under `limit` (100 MB for
 /// archives and phone downloads; 250 MB for desktop downloads, docs/WEB-PHASE-2.md §4).
-/// What it sends has its own: [`too_large_to_send`].
+/// What it sends has its own: [`too_large_to_send`]. In these refusals the size is
+/// rounded up and the limit down, so that the one never reads as the other.
 pub fn too_large_for_limit(name: &str, size: u64, limit: u64) -> Option<String> {
     (size > limit).then(|| {
         format!(
             "{name} is too large: {}, the browser takes up to {}",
-            human_size(size),
-            human_size(limit)
+            human_size_up(size),
+            human_size_down(limit)
         )
     })
 }
 
 /// Why the browser does not send a file of `size` bytes: over what it sends of one file
-/// ([`crate::files::browser_send_limit`]), 64 MB on a phone or tablet (`phone`), 100 MB
-/// on a computer. Each says where it can be sent from instead.
-pub fn too_large_to_send(name: &str, size: u64, phone: bool) -> Option<String> {
-    let limit = crate::files::browser_send_limit(phone);
+/// ([`crate::files::BROWSER_SEND_LIMIT`], on a phone as on a computer). It says where
+/// the file can be sent from instead.
+pub fn too_large_to_send(name: &str, size: u64) -> Option<String> {
+    let limit = crate::files::BROWSER_SEND_LIMIT;
     (size > limit).then(|| {
-        let (from, instead) = if phone {
-            ("a phone or tablet", "from a computer")
-        } else {
-            ("the browser", "with the terminal app")
-        };
         format!(
-            "{name} is {}, too large to send from {from} (limit {}). Send it {instead} instead.",
-            human_size(size),
-            human_size(limit)
+            "{name} is {}, too large to send from the browser (limit {}). Send it with the \
+             terminal app instead.",
+            human_size_up(size),
+            human_size_down(limit)
         )
     })
 }
@@ -184,13 +186,13 @@ pub fn too_large(name: &str, size: u64, limit: Option<u64>) -> Option<String> {
     match limit {
         Some(limit) if size > limit => Some(format!(
             "{name} is too large: {}, the server takes up to {}",
-            human_size(size),
-            human_size(limit)
+            human_size_up(size),
+            human_size_down(limit)
         )),
         None if size > FALLBACK_LIMIT => Some(format!(
             "{name} is too large: {}, and the server's limit is not known (up to {} is tried)",
-            human_size(size),
-            human_size(FALLBACK_LIMIT)
+            human_size_up(size),
+            human_size_down(FALLBACK_LIMIT)
         )),
         _ => None,
     }
@@ -351,7 +353,20 @@ pub fn prepare_source(source: &Source, limit: Option<u64>) -> Result<Prepared, S
             data,
             video,
         } => prepare_bytes(bytes_name(name), mime, data, video.as_ref(), limit),
+        Source::Picked(file) => Err(sent_in_slices(&bytes_name(file.name()))),
     }
+}
+
+/// Why a big file is not read whole: it goes its own way (`matrix::big_upload`), never
+/// this one. Only said if something sent one here all the same.
+fn sent_in_slices(name: &str) -> String {
+    format!("{name} is too large to be read at once")
+}
+
+/// Why a big file the browser holds ([`crate::files::PickedFile`]) is no avatar: no
+/// picture is that large, and it is never read whole.
+pub fn too_large_for_a_picture(file: &crate::files::PickedFile) -> String {
+    format!("{} is too large for a picture", bytes_name(file.name()))
 }
 
 /// [`prepare_source`] for a file that is called `name` whatever it was given as.
@@ -365,6 +380,7 @@ pub fn prepare_source_as(
         Source::Bytes {
             mime, data, video, ..
         } => prepare_bytes(name, mime, data, video.as_ref(), limit),
+        Source::Picked(_) => Err(sent_in_slices(&name)),
     }
 }
 
@@ -465,33 +481,93 @@ fn prepared(
     };
     let is_video = picture.is_none() && mime.starts_with("video/");
     let movie = is_video.then(|| Movie::read(&bytes)).flatten();
-    if movie.is_some_and(|movie| movie.mp4_in_all_but_brand())
-        && crate::movie::quicktime_to_mp4(&mut bytes)
-    {
-        mime = "video/mp4".to_owned();
-        name = mp4_name(name);
+    if let Some(mp4) = as_mp4(&mut bytes, movie, &mut name) {
+        mime = mp4.to_owned();
     }
-    let video = if is_video {
-        match video.and_then(validated_video) {
-            Some(given) => Some(Video {
-                duration: given.duration.or_else(|| {
-                    movie
-                        .and_then(|movie| movie.duration)
-                        .and_then(crate::audio::bounded_duration)
-                }),
-                ..given
-            }),
-            None => movie.and_then(movie_video),
-        }
-    } else {
-        None
-    };
+    let video = is_video.then(|| video_details(video, movie)).flatten();
     Prepared {
         name,
         bytes,
         mime,
         picture,
         video,
+    }
+}
+
+/// A QuickTime video whose tracks an MP4 holds (an iPhone's .mov), as [`Movie`] read
+/// it, made an MP4: the brand in its first bytes (`head`, where its `ftyp` box is)
+/// rewritten in place, and its `name` given `.mp4`. Its new type; `None` (and nothing
+/// changed) for any other file.
+fn as_mp4(head: &mut [u8], movie: Option<Movie>, name: &mut String) -> Option<&'static str> {
+    if movie.is_some_and(|movie| movie.mp4_in_all_but_brand())
+        && crate::movie::quicktime_to_mp4(head)
+    {
+        *name = mp4_name(std::mem::take(name));
+        Some("video/mp4")
+    } else {
+        None
+    }
+}
+
+/// A video's size and length (and poster): what the browser found (`video`), else
+/// what the file says (`movie`); a length the browser could not tell is the file's.
+fn video_details(video: Option<&VideoMeta>, movie: Option<Movie>) -> Option<Video> {
+    match video.and_then(validated_video) {
+        Some(given) => Some(Video {
+            duration: given.duration.or_else(|| {
+                movie
+                    .and_then(|movie| movie.duration)
+                    .and_then(crate::audio::bounded_duration)
+            }),
+            ..given
+        }),
+        None => movie.and_then(movie_video),
+    }
+}
+
+/// What the message about a big file says, which is read in slices
+/// (`matrix::big_upload`): its name and type are those of any file that is no picture
+/// (one this large is sent as a file, never decoded), from its name, the type it was
+/// given (`hint`) and its first bytes (`head`). A video's size and length are found as
+/// for any video, from what the browser found (`video`) and its boxes (`movie`); and a
+/// QuickTime one that an MP4 holds goes as an MP4, `head` rewritten in place.
+pub struct BigFile {
+    pub name: String,
+    pub mime: String,
+    pub video: Option<Video>,
+    /// `head` was rewritten: it goes out in place of the file's first bytes.
+    pub rewritten: bool,
+}
+
+/// The type of a big file called `name` (shown as [`bytes_name`] makes it), given as
+/// `hint`, whose first bytes are `head`: what [`big_file`] starts from, and whether it
+/// is a video, whose boxes are then read.
+pub fn big_file_type(name: &str, hint: &str, head: &[u8]) -> String {
+    mime_type(name, head, Some(hint))
+}
+
+/// [`BigFile`] for a file of type `mime` (as [`big_file_type`] found).
+pub fn big_file(
+    mut name: String,
+    mut mime: String,
+    head: &mut [u8],
+    movie: Option<Movie>,
+    video: Option<&VideoMeta>,
+) -> BigFile {
+    let is_video = mime.starts_with("video/");
+    let mp4 = if is_video {
+        as_mp4(head, movie, &mut name)
+    } else {
+        None
+    };
+    if let Some(mp4) = mp4 {
+        mime = mp4.to_owned();
+    }
+    BigFile {
+        video: is_video.then(|| video_details(video, movie)).flatten(),
+        name,
+        mime,
+        rewritten: mp4.is_some(),
     }
 }
 
@@ -828,25 +904,136 @@ pub(crate) mod tests {
         }
     }
 
-    /// A phone or tablet sends up to 64 MB, a computer up to 100 MB; each refusal says
-    /// the size, the limit and where to send it from instead.
+    /// The browser sends up to 100 MiB, on a phone as on a computer; a refusal says the
+    /// size, the limit and where to send it from instead.
     #[test]
-    fn the_browser_sends_up_to_its_limit_for_the_pointer() {
-        use crate::files::PHONE_SEND_LIMIT;
-        assert_eq!(too_large_to_send("a", PHONE_SEND_LIMIT, true), None);
+    fn the_browser_sends_up_to_its_limit() {
+        use crate::files::BROWSER_SEND_LIMIT;
+        assert_eq!(BROWSER_SEND_LIMIT, 104_857_600);
+        assert_eq!(too_large_to_send("a", BROWSER_SEND_LIMIT), None);
+        assert_eq!(too_large_to_send("holiday.mp4", 80_000_000), None);
+        assert!(too_large_to_send("a", BROWSER_SEND_LIMIT + 1).is_some());
         assert_eq!(
-            too_large_to_send("holiday.mp4", 80_000_000, true).unwrap(),
-            "holiday.mp4 is 80 MB, too large to send from a phone or tablet (limit 64 MB). \
-             Send it from a computer instead."
-        );
-        assert!(too_large_to_send("a", PHONE_SEND_LIMIT + 1, true).is_some());
-        assert_eq!(too_large_to_send("holiday.mp4", 80_000_000, false), None);
-        assert_eq!(too_large_to_send("a", LARGE_FILE, false), None);
-        assert_eq!(
-            too_large_to_send("film.mkv", 150_000_000, false).unwrap(),
-            "film.mkv is 150 MB, too large to send from the browser (limit 100 MB). \
+            too_large_to_send("film.mkv", 150_000_000).unwrap(),
+            "film.mkv is 150 MB, too large to send from the browser (limit 104 MB). \
              Send it with the terminal app instead."
         );
+        // At and just over the limit: the size never reads as the limit, nor less.
+        assert_eq!(
+            too_large_to_send("a.mkv", BROWSER_SEND_LIMIT + 1).unwrap(),
+            "a.mkv is 105 MB, too large to send from the browser (limit 104 MB). \
+             Send it with the terminal app instead."
+        );
+        assert_eq!(
+            too_large_to_send("b.mkv", 105_000_000).unwrap(),
+            "b.mkv is 105 MB, too large to send from the browser (limit 104 MB). \
+             Send it with the terminal app instead."
+        );
+        // So does the browser's other limit, and the server's.
+        assert_eq!(
+            too_large_for_limit("c.mkv", 250_000_001, 250_000_000).unwrap(),
+            "c.mkv is too large: 251 MB, the browser takes up to 250 MB"
+        );
+        assert_eq!(
+            too_large("d.zip", 20_971_521, Some(20_971_520)).unwrap(),
+            "d.zip is too large: 21 MB, the server takes up to 20 MB"
+        );
+        assert_eq!(
+            too_large("e.zip", FALLBACK_LIMIT + 1, None).unwrap(),
+            "e.zip is too large: 101 MB, and the server's limit is not known \
+             (up to 100 MB is tried)"
+        );
+    }
+
+    /// A big file is taken as the browser holds it: its name made safe, its size as
+    /// given; never read whole (it goes in slices, `matrix::big_upload`).
+    #[test]
+    fn a_big_file_is_taken_without_being_read() {
+        let file = crate::files::PickedFile::from_bytes("../holiday.mov", "", vec![7; 100]);
+        let chosen = chosen(Source::Picked(file.clone())).unwrap();
+        assert_eq!(chosen.name, "holiday.mov");
+        assert_eq!(chosen.size, 100);
+        assert_eq!(chosen.source, Source::Picked(file));
+        assert_eq!(format!("{chosen:?}"), "Chosen(100 bytes)");
+        assert_eq!(format!("{:?}", chosen.source), "Picked(100 bytes)");
+        let refused = prepare_source(&chosen.source, None).err().unwrap();
+        assert_eq!(refused, "holiday.mov is too large to be read at once");
+    }
+
+    /// What a big file's message says comes from its name, the type it was given and
+    /// its first bytes; a big picture is sent as a file of its type, never decoded.
+    #[test]
+    fn a_big_file_is_named_and_typed_from_its_head() {
+        assert_eq!(
+            big_file_type("film.mkv", "", b"\x1aE\xdf\xa3"),
+            "video/x-matroska"
+        );
+        assert_eq!(big_file_type("notes", "", b"plain words\n"), "text/plain");
+        assert_eq!(
+            big_file_type("data", "application/x-thing", &[0, 1, 2]),
+            "application/x-thing"
+        );
+        assert_eq!(
+            big_file_type("data", "", &[0, 1, 2]),
+            "application/octet-stream"
+        );
+        let mut head = vec![0x89, b'P', b'N', b'G'];
+        let picture = big_file("huge.png".into(), "image/png".into(), &mut head, None, None);
+        assert_eq!(picture.mime, "image/png");
+        assert!(picture.video.is_none() && !picture.rewritten);
+    }
+
+    /// An iPhone's QuickTime video goes as an MP4 on the big files' way too: the brand
+    /// in its first bytes rewritten, its name `.mp4`; its size from its boxes, and the
+    /// browser's poster and length taking precedence where they are given.
+    #[test]
+    fn a_big_quicktime_video_becomes_an_mp4_from_its_head() {
+        let file = crate::movie::tests::iphone_mov(b"hvc1", true);
+        let movie = Movie::read(&file);
+        let mut head = file[..64].to_vec();
+        let mime = big_file_type("IMG_0042.MOV", "video/quicktime", &head);
+        assert_eq!(mime, "video/quicktime");
+        let big = big_file("IMG_0042.MOV".into(), mime, &mut head, movie, None);
+        assert_eq!(big.name, "IMG_0042.mp4");
+        assert_eq!(big.mime, "video/mp4");
+        assert!(big.rewritten);
+        assert_eq!(&head[8..12], b"mp42");
+        assert_eq!(head[20..], file[20..64]);
+        let video = big.video.unwrap();
+        assert!(video.width > 0 && video.height > 0);
+        // Given by the browser, its figures stand.
+        let given = VideoMeta {
+            width: 640,
+            height: 360,
+            duration: None,
+            thumbnail: None,
+        };
+        let mut head = file[..64].to_vec();
+        let big = big_file(
+            "clip.mov".into(),
+            "video/quicktime".into(),
+            &mut head,
+            movie,
+            Some(&given),
+        );
+        let video = big.video.unwrap();
+        assert_eq!((video.width, video.height), (640, 360));
+        assert_eq!(video.duration, movie.unwrap().duration);
+        // Without its boxes it is no movie anyone can vouch for: it stays as it is.
+        let mut head = file[..64].to_vec();
+        let big = big_file(
+            "a.mov".into(),
+            "video/quicktime".into(),
+            &mut head,
+            None,
+            None,
+        );
+        assert_eq!(
+            (big.name.as_str(), big.mime.as_str()),
+            ("a.mov", "video/quicktime")
+        );
+        assert!(!big.rewritten && big.video.is_none());
+        assert_eq!(head, file[..64]);
     }
 
     #[test]
@@ -970,7 +1157,7 @@ pub(crate) mod tests {
             prepare_bytes("big.bin".into(), "", &[0; 2000], None, Some(1999))
                 .err()
                 .unwrap(),
-            "big.bin is too large: 2.0 kB, the server takes up to 2.0 kB"
+            "big.bin is too large: 2.0 kB, the server takes up to 1.9 kB"
         );
         assert!(prepare_bytes("big.bin".into(), "", &[0; 2000], None, Some(2000)).is_ok());
 
@@ -1014,7 +1201,7 @@ pub(crate) mod tests {
             avatar_type("me.png", &picture, Some(100)).unwrap_err(),
             format!(
                 "me.png is too large: {}, the server takes up to 100 B",
-                human_size(picture.len() as u64)
+                human_size_up(picture.len() as u64)
             )
         );
         // Wider than any picture this app decodes, as for a file to send.

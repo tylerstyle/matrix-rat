@@ -12,7 +12,7 @@
 // test account it logs in.
 
 import { execFileSync } from "node:child_process";
-import { createCipheriv, createHash, randomBytes } from "node:crypto";
+import { createCipheriv, createHash, createHmac, randomBytes } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -87,6 +87,16 @@ function sanitizeNetworkPath(pathname) {
     })
     .join("/");
 }
+// The medium (`server/id`, as the path has them) a download or thumbnail request was
+// for: kept only to ask the server at the end whether it has it (a failed request of a
+// medium that is not there is expected), never printed.
+function mediaOf(pathname) {
+  const m = /^\/_matrix\/(?:client\/v1\/media|media\/v3)\/(?:download|thumbnail)\/([^/]+)\/([^/]+)/.exec(pathname);
+  return m ? `${m[1]}/${m[2]}` : null;
+}
+// The origin the live session's homeserver is reached at (the page's own, which passes
+// it on): only its media are asked about at the end.
+const sessionOrigin = sessionUrl ? new URL(sessionUrl).origin : null;
 // Self-test for `sanitizeNetworkPath`: representative Matrix paths must never print IDs.
 {
   const cases = [
@@ -181,7 +191,8 @@ ws.onmessage = (message) => {
     if (entry.source === "network") {
       // Matrix API paths carry user, room, alias, event, session, device and media IDs: redact them.
       const shown = sanitizeNetworkPath(pathname);
-      networkLines.push({ level: entry.level, text: entry.text, path: shown, offline: cut });
+      const media = sessionOrigin && pathname && new URL(url).origin === sessionOrigin ? mediaOf(pathname) : null;
+      networkLines.push({ level: entry.level, text: entry.text, path: shown, offline: cut, media });
       consoleLines.push(`${mark}[network ${entry.level}] ${entry.text} (${shown})`);
     } else {
       consoleLines.push(`${mark}[browser ${entry.level}] ${entry.text}${pathname ? ` (${pathname})` : ""}`);
@@ -256,7 +267,7 @@ const versionStates = new Map();
 const workerLog = [];
 // SMOKE_ONLY=<part>: only that part (plain, leftovers, demo, touch, keybar, viewport,
 // field, kb, doctor, framed, scheme, session, leftovers-live, avatars, decode, playback,
-// video-poster, send-memory, video, voice, links, files, worker).
+// video-poster, send-memory, big-upload, video, voice, links, files, push, worker).
 const only = process.env.SMOKE_ONLY || null;
 const part = (name) => !only || only === name;
 function send(method, params = {}, sessionId) {
@@ -886,6 +897,55 @@ function fits(g) {
 }
 const sizeNote = (g) => `${g.columns}x${g.rows} cells of ${g.cellW.toFixed(2)}x${g.cellH.toFixed(2)} px`;
 const demoUrl = new URL("?demo", pageUrl).href;
+// What a start of the app may put over everything by itself, depending on what the test
+// account's server holds (which an earlier run may have changed, and which
+// scripts/dev-homeserver-clean.sh takes away again):
+// - "Set up recovery" (1.6, "Set up" focused): a fresh login to an account with neither
+//   recovery nor a key backup, once the account's state is known shortly after the first
+//   sync. "Not now" (Esc) puts it away for that login: its stores remember it.
+// - "Unlock encrypted history": an account with recovery whose key this device does not
+//   have, at every start of the app. "Later" (Esc) puts it away for that start.
+// An Enter would answer either and typed text would go into the second one's field, so
+// keys meant for anything else wait until it is put away. A check never takes one up.
+const OFFERS = ["Set up recovery", "Unlock encrypted history"];
+// Waits up to `wait` ms for either offer and puts it away. What came (or null), and
+// whether the screen is free of it.
+async function putAwayOffers(page, wait = 20000) {
+  const offered = (t) => OFFERS.find((offer) => t.includes(offer)) ?? null;
+  const end = Date.now() + wait;
+  let text = await page.text().catch(() => "");
+  while (!offered(text) && Date.now() < end) {
+    await sleep(200);
+    text = await page.text().catch(() => "");
+  }
+  const offer = offered(text);
+  if (!offer) return { offer: null, free: true };
+  info(`[${page.name}] put away "${offer}"`);
+  let free = false;
+  for (let i = 0; i < 3 && !free; i++) {
+    await page.key("Escape", "Escape", 27);
+    free = await page.waitGone(offer, 5000);
+  }
+  return { offer, free };
+}
+// What each test account's starts offered, as last seen: "" for nothing.
+const offersSeen = new Map();
+// After a fresh login of `account`: waits for its offer, unless the account was seen to
+// offer nothing at an earlier login of this run. Whether the screen is free.
+async function afterLogin(page, account, wait = 20000) {
+  const { offer, free } = await putAwayOffers(page, offersSeen.get(account) === "" ? 0 : wait);
+  offersSeen.set(account, offer ?? "");
+  return free;
+}
+// After another start of the app with the stores of a login (a reload, "Use here", a
+// login again after a soft logout): waits only when the account was seen to ask for its
+// recovery key at every start; otherwise puts away what is there now. Whether the screen
+// is free.
+async function afterStart(page, account, wait = 20000) {
+  const everyStart = offersSeen.get(account) === OFFERS[1];
+  return (await putAwayOffers(page, everyStart ? wait : 0)).free;
+}
+
 function isSyncedScreen(t, requireRooms = true) {
   const bottom = t.split("\n").slice(-2).join("\n");
   return t.includes("Rooms")
@@ -4157,7 +4217,10 @@ if (part("doctor")) {
         await live.key("Tab", "Tab", 9);
         await live.type("bobpass");
         await live.key("Enter", "Enter", 13);
-        const syncedLive = await live.waitFor((t) => isSyncedScreen(t), "the doctor session's sync", 60000);
+        // What bob's account puts over everything by itself (OFFERS) goes away first,
+        // or it takes the room filter's keys.
+        const syncedLive = await live.waitFor((t) => isSyncedScreen(t), "the doctor session's sync", 60000) &&
+          (await afterLogin(live, "bob"));
         const doctorRec = (await live.eval(`(() => { try { return JSON.parse(localStorage.getItem('mr.session')); } catch (e) { return null; } })()`));
         if (doctorRec) {
           secret(doctorRec.store, doctorRec.tokens?.access, doctorRec.tokens?.refresh);
@@ -4434,6 +4497,14 @@ if (sessionUrl && part("session")) {
   const synced = (t) => isSyncedScreen(t);
   const loggedIn = await page.waitFor(synced, "the synced room list", 60000);
   ok("a password login shows the room list", loggedIn);
+  // What the account's state offers by itself (OFFERS) goes away before any key: "Set up
+  // recovery" for this login (its stores remember it, so the reloads, the second page
+  // and the soft logout below never meet it again), "Unlock encrypted history" for this
+  // start (afterStart puts it away at the next ones).
+  const firstOffer = await putAwayOffers(page);
+  offersSeen.set("alice", firstOffer.offer ?? "");
+  ok("what a fresh login puts over everything by itself (an offer to set up recovery, or to unlock with the recovery key) goes away with Esc",
+    firstOffer.free, firstOffer.offer ?? "nothing offered");
   // The list fills as the sync goes on: the picture a little later.
   await sleep(3000);
   await page.screenshot("9-logged-in.png");
@@ -4579,6 +4650,8 @@ if (sessionUrl && part("session")) {
       });
 
       const openRoomOn = async (targetPage, roomName) => {
+        // An offer of the account's that is on screen now goes first (OFFERS).
+        await putAwayOffers(targetPage, 0);
         // Use the room filter (Ctrl-K) with a lowercase query so the filtered room sits
         // at cursor 0 regardless of invites above joined rooms, then press Enter to open it.
         await targetPage.key("k", "KeyK", 75, 2);
@@ -4680,6 +4753,7 @@ if (sessionUrl && part("session")) {
       // NotificationPermission::Granted and active registration ready.
       await page.navigate(sessionUrl);
       await page.waitFor(synced, "synced with notifications granted", 60000);
+      await afterStart(page, "alice");
       const swReady = await page.eval("navigator.serviceWorker.controller !== null");
       await installShowSpy();
       const onAway = await openRoom("Notice Away");
@@ -4837,6 +4911,18 @@ if (sessionUrl && part("session")) {
           await send("Target.activateTarget", { targetId: target.targetId });
           await target.cmd("Page.bringToFront");
           await sleep(150);
+          // A page busy with its sync can take longer than that to hear that it lost the
+          // focus: wait (up to 3 s) until the pages say what the browser did, so that the
+          // checks' preconditions below see the focus as it is.
+          const hasFocus = (t) => t.eval("document.hasFocus()").catch(() => false);
+          for (let i = 0; i < 60; i++) {
+            let settled = (await hasFocus(target)) === true;
+            for (const t of allTabs) {
+              if (settled && t && t !== target) settled = (await hasFocus(t)) !== true;
+            }
+            if (settled) break;
+            await sleep(50);
+          }
         };
         const swWindowOrder = () =>
           evalInWorker(
@@ -4868,6 +4954,15 @@ if (sessionUrl && part("session")) {
         const swOrder1 = await swWindowOrder();
         const swElsewhere1 = swOrder1.find((c) => c.role === "elsewhere");
         const swOwner1 = swOrder1.find((c) => c.role === "owner");
+        // Diagnostics for a failed precondition: which window each tab is in, and what
+        // the page and the worker say of it.
+        const windowOf = async (t) => (await send("Browser.getWindowForTarget", { targetId: t.targetId }).catch(() => null))?.windowId ?? null;
+        const focusDiag1 = JSON.stringify({
+          win: [await windowOf(page), await windowOf(demoTab), await windowOf(elsewhereTab)],
+          vis: [await page.eval("document.visibilityState"), await demoTab.eval("document.visibilityState"),
+            await elsewhereTab.eval("document.visibilityState")],
+          sw: swOrder1,
+        });
         const nonOwnerWasFocused1 =
           elsewhereHasFocus1 === true &&
           ownerHasFocus1 === false &&
@@ -4905,7 +5000,7 @@ if (sessionUrl && part("session")) {
             elsewhereClicks1 === 0 &&
             demoClicks1 === 0 &&
             nonOwnerWasFocused1,
-          `found=${clickResult?.found}, remaining=${clickResult?.remaining}, actions(focus=${clickResult?.focusCalls},open=${clickResult?.openWindowCalls}), ownerOpened=${switchedToLounge}, clicks(owner=${ownerClicks1},elsewhere=${elsewhereClicks1},demo=${demoClicks1}), focus(elsewhere=${elsewhereHasFocus1},owner=${ownerHasFocus1},demo=${demoHasFocus1}), swFirst=${swOrder1[0]?.role}`,
+          `found=${clickResult?.found}, remaining=${clickResult?.remaining}, actions(focus=${clickResult?.focusCalls},open=${clickResult?.openWindowCalls}), ownerOpened=${switchedToLounge}, clicks(owner=${ownerClicks1},elsewhere=${elsewhereClicks1},demo=${demoClicks1}), focus(elsewhere=${elsewhereHasFocus1},owner=${ownerHasFocus1},demo=${demoHasFocus1}), swFirst=${swOrder1[0]?.role}${nonOwnerWasFocused1 ? "" : `, ${focusDiag1}`}`,
         );
         await page.cmd("Emulation.setFocusEmulationEnabled", { enabled: true });
         await page.screenshot("9b-notify-clicked.png");
@@ -4916,7 +5011,8 @@ if (sessionUrl && part("session")) {
         await installShowSpy(elsewhereTab);
         const takeoverAt = Date.now();
         await elsewhereTab.clickOverlayButton();
-        const tookOverNotify = await elsewhereTab.waitFor(synced, "elsewhereTab synced for notify", 60000);
+        const tookOverNotify = await elsewhereTab.waitFor(synced, "elsewhereTab synced for notify", 60000) &&
+          (await afterStart(elsewhereTab, "alice"));
         const takeoverSyncedAt = Date.now();
         const pageStoppedNow = !!(await page.waitOverlay((o) => o.shown, "page stopped after notify takeover"))?.shown;
         const openedAway2 = await openRoomOn(elsewhereTab, "Notice Away");
@@ -5994,6 +6090,7 @@ if (sessionUrl && part("session")) {
       await page.eval(`localStorage.setItem('mr.config', 'notification_preview = false\\n')`);
       await page.navigate(sessionUrl);
       await page.waitFor(synced, "synced with preview off", 60000);
+      await afterStart(page, "alice");
       await installShowSpy();
       await openRoom("Notice Away");
       await sleep(1500);
@@ -6069,6 +6166,7 @@ if (sessionUrl && part("session")) {
       try {
         await page.navigate(sessionUrl);
         await page.waitFor(synced, "synced with pending serviceWorker.ready", 60000);
+        await afterStart(page, "alice");
         await openRoom("Notice Away");
         await sleep(1500);
         const pendingMsg = "arrived while worker installing";
@@ -6120,6 +6218,7 @@ if (sessionUrl && part("session")) {
       try {
         await page.navigate(sessionUrl);
         await page.waitFor(synced, "synced with rejected sw.register", 60000);
+        await afterStart(page, "alice");
         await openRoom("Notice Away");
         await sleep(1500);
         const logStart = consoleLines.length;
@@ -6173,6 +6272,7 @@ if (sessionUrl && part("session")) {
       try {
         await page.navigate(sessionUrl);
         await page.waitFor(synced, "synced without serviceWorker (fallback)", 60000);
+        await afterStart(page, "alice");
         await openRoom("Notice Away");
         await sleep(1500);
         const fbMsg1 = "fallback without worker 1";
@@ -6222,6 +6322,7 @@ if (sessionUrl && part("session")) {
       try {
         await page.navigate(sessionUrl);
         await page.waitFor(synced, "synced with throwing Notification", 60000);
+        await afterStart(page, "alice");
         await openRoom("Notice Away");
         await sleep(1500);
         const logStart = consoleLines.length;
@@ -6285,6 +6386,7 @@ if (sessionUrl && part("session")) {
     // Reload cleanly with service worker restored before the rest of part 5.
     await page.navigate(sessionUrl);
     await page.waitFor(synced, "clean session reload after notification checks", 60000);
+    await afterStart(page, "alice");
   }
 
   // Task 193 live session checks: no "● synced" on bottom bar, Settings Connection shows
@@ -6469,7 +6571,8 @@ if (sessionUrl && part("session")) {
     elsewhere.button === "Use here" && !elsewhere.grid && elsewhereBarShown, elsewhere?.text ?? "no overlay");
   await second.screenshot("10-elsewhere.png");
   await second.clickOverlayButton();
-  const tookOver = await second.waitFor(synced, "the session in the second page", 60000);
+  const tookOver = await second.waitFor(synced, "the session in the second page", 60000) &&
+    (await afterStart(second, "alice"));
   const tookOverBarHidden = await second.eval("document.getElementById('bar').hidden === true");
   ok("Use here: the second page runs the session (#bar hides again)",
     tookOver && !(await second.overlay()).shown && tookOverBarHidden);
@@ -6490,7 +6593,7 @@ if (sessionUrl && part("session")) {
   await second.close();
   await page.navigate(sessionUrl);
   ok("Reload on the first page, the second gone: the session runs there again",
-    await page.waitFor(synced, "the session back in the first page", 60000));
+    (await page.waitFor(synced, "the session back in the first page", 60000)) && (await afterStart(page, "alice")));
 
   // A soft logout's mark (as mark_soft_logout writes it): the next start asks to log in
   // again, and the same device and stores are kept.
@@ -6501,7 +6604,8 @@ if (sessionUrl && part("session")) {
   await page.screenshot("9-reauth.png");
   await page.type("alicepass");
   await page.key("Enter", "Enter", 13);
-  const back = await page.waitFor(synced, "the sync after logging in again", 60000);
+  const back = await page.waitFor(synced, "the sync after logging in again", 60000) &&
+    (await afterStart(page, "alice"));
   const renewed = await page.eval(read);
   if (renewed.r?.tokens) secret(renewed.r.tokens.access, renewed.r.tokens.refresh);
   ok("logging in again keeps the device and the stores; the mark goes", back &&
@@ -6780,6 +6884,10 @@ if (sessionUrl && part("session")) {
     await page.type("alicepass");
     await page.key("Enter", "Enter", 13);
     await page.waitFor(synced, "Step 12 live synced room list", 60000);
+    // A fresh login again (the stores went with the logout): what the account offers by
+    // itself (OFFERS) comes once more, and would take the room filter's keys or, after
+    // the reloads below, the palette's "log out".
+    await afterLogin(page, "alice");
     const s12Rec = (await page.eval(read)).r;
     if (s12Rec) {
       step12AliceToken = s12Rec.tokens?.access ?? "";
@@ -7032,6 +7140,7 @@ if (sessionUrl && part("session")) {
     await sleep(200);
     await page.navigate(sessionUrl);
     await page.waitFor(synced, "synced after visibilitychange draft flush", 60000);
+    await afterStart(page, "alice");
     const visRoomReopened = await openStep12Room();
     const visDraftRestored = visRoomReopened && await page.waitText(visDraft, 10000);
     ok("visibilitychange(hidden) flushes typed draft immediately (survives reload before 3 s idle timer)",
@@ -7048,6 +7157,7 @@ if (sessionUrl && part("session")) {
     await sleep(200);
     await page.navigate(sessionUrl);
     await page.waitFor(synced, "synced after pagehide draft flush", 60000);
+    await afterStart(page, "alice");
     const phRoomReopened = await openStep12Room();
     const phDraftRestored = phRoomReopened && await page.waitText(phDraft, 10000);
     ok("pagehide flushes typed draft immediately (survives reload before 3 s idle timer)",
@@ -7285,14 +7395,14 @@ if (sessionUrl && part("session")) {
       return true;
     })()`);
     let badgeRoomId = null;
-    let badgeDiag = { badgeRoomId: null, joinOk: null, sendOk: null, title: "" };
+    let badgeDiag = { roomMade: false, joinOk: null, sendOk: null, title: "" };
     if (bobToken && step12AliceToken) {
       const createdBadge = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
         name: "Step 10 Badge Check",
         preset: "public_chat",
       });
       badgeRoomId = createdBadge.data?.room_id ?? null;
-      badgeDiag.badgeRoomId = badgeRoomId;
+      badgeDiag.roomMade = badgeRoomId !== null;
       if (badgeRoomId) {
         const encBadge = encodeURIComponent(badgeRoomId);
         const j = await cs("POST", `/_matrix/client/v3/join/${encBadge}`, step12AliceToken, {}).catch(() => ({ ok: false }));
@@ -8042,11 +8152,13 @@ if (sessionUrl && part("avatars")) {
     await avPage.type("bobpass");
     await avPage.key("Enter", "Enter", 13);
 
+    // What bob's account puts over everything by itself (OFFERS) goes away first,
+    // or it covers the chat whose pictures are checked and takes the keys.
     const syncedAv = await avPage.waitFor(
       (t) => isSyncedScreen(t, false),
       "synced session for avatars",
       60000,
-    );
+    ) && (await afterLogin(avPage, "bob"));
     const avSess = await avPage.eval(`(() => {
       let r = null; try { r = JSON.parse(localStorage.getItem('mr.session')); } catch (e) {}
       return { r, p: localStorage.getItem('mr.passphrase') };
@@ -9387,11 +9499,13 @@ if (sessionUrl && part("decode")) {
     await decPage.key("Tab", "Tab", 9);
     await decPage.type("bobpass");
     await decPage.key("Enter", "Enter", 13);
+    // What bob's account puts over everything by itself (OFFERS) goes away first,
+    // or it takes the keys meant for the room.
     const syncedDec = await decPage.waitFor(
       (t) => isSyncedScreen(t, false),
       "synced session for browser decode",
       60000,
-    );
+    ) && (await afterLogin(decPage, "bob"));
     const decSess = await decPage.eval(`(() => {
       let r = null; try { r = JSON.parse(localStorage.getItem('mr.session')); } catch (e) {}
       return { r, p: localStorage.getItem('mr.passphrase') };
@@ -9850,7 +9964,7 @@ if (sessionUrl && part("decode")) {
       (t) => isSyncedScreen(t, false),
       "reloaded session synced",
       15000,
-    );
+    ) && (await afterStart(decPage, "bob"));
     const reloadedFont = await decPage.eval(`getComputedStyle(document.documentElement).getPropertyValue("--mr-font-size").trim()`);
     const expectedPx = parseInt(pinchedFont, 10);
     ok("pinch-to-resize persists text_size in mr.config and survives reload",
@@ -10004,6 +10118,8 @@ if (sessionUrl && part("playback")) {
       t: el ? el.currentTime : -1,
       duration: el ? el.duration : -1,
       paused: el ? el.paused : true,
+      rate: el ? el.playbackRate : null,
+      preservesPitch: el ? el.preservesPitch : null,
       title: ms && ms.metadata ? ms.metadata.title : null,
       artist: ms && ms.metadata ? ms.metadata.artist : null,
       album: ms && ms.metadata ? ms.metadata.album : null,
@@ -10102,7 +10218,10 @@ if (sessionUrl && part("playback")) {
       await playPage.key("Enter", "Enter", 13);
       // The bar says nothing of a sync that is fine (web4-bars): the rooms are there and
       // no connection trouble is shown.
-      return playPage.waitFor((t) => isSyncedScreen(t), "synced session for playback", 60000);
+      // What bob's account puts over everything by itself (OFFERS) goes away first,
+      // or it takes the room filter's keys.
+      return (await playPage.waitFor((t) => isSyncedScreen(t), "synced session for playback", 60000)) &&
+        (await afterLogin(playPage, "bob"));
     };
     const openRoom = async () => {
       await playPage.key("k", "KeyK", 75, 2);
@@ -10190,6 +10309,25 @@ if (sessionUrl && part("playback")) {
       (forward?.t ?? 0) >= before + 4.5 && (back?.t ?? 99) < (forward?.t ?? 0) - 4,
       `${before.toFixed(2)} -> ${forward?.t?.toFixed(2)} -> ${back?.t?.toFixed(2)}`);
 
+    // Playback speed: X and clicking the speed pill on the bar step 1x -> 1.25x -> 1.5x
+    // live on the <audio> element (pitch kept) and persist across plays.
+    ok("playback: initial playbackRate is 1 with preservesPitch enabled and '1×' on the bar",
+      st.rate === 1 && st.preservesPitch === true && playingLine.includes("1×"),
+      `rate=${st.rate} pitch=${st.preservesPitch} bar=${playingLine.trim()}`);
+    await playPage.key("X", "KeyX", 88, 8);
+    const rate125 = await waitAudio(playPage, (s) => s.rate === 1.25, 5000);
+    const bar125 = await playPage.waitFor((t) => (t.split("\n").at(-1) ?? "").includes("1.25×"),
+      "1.25x on the bar", 5000);
+    const pill125 = await playPage.findInRow("1.25×", -1);
+    if (pill125) await playPage.click(pill125[0], pill125[1]);
+    const rate15 = await waitAudio(playPage, (s) => s.rate === 1.5, 5000);
+    const bar15 = await playPage.waitFor((t) => (t.split("\n").at(-1) ?? "").includes("1.5×"),
+      "1.5x on the bar", 5000);
+    ok("playback: X and clicking the bottom bar's speed pill change playbackRate live (1.25x -> 1.5x) keeping preservesPitch",
+      rate125?.rate === 1.25 && rate125?.preservesPitch === true && bar125
+        && !!pill125 && rate15?.rate === 1.5 && rate15?.preservesPitch === true && bar15,
+      `1.25=${rate125?.rate}/${bar125} pill=${JSON.stringify(pill125)} 1.5=${rate15?.rate}/${rate15?.preservesPitch}/${bar15}`);
+
     // To its end: the app resets, the Blob URL is revoked, the lock screen is cleared.
     await playPage.key("ArrowRight", "ArrowRight", 39);
     await playPage.key("ArrowRight", "ArrowRight", 39);
@@ -10204,11 +10342,29 @@ if (sessionUrl && part("playback")) {
     ok("playback: the lock screen is cleared once it ended", cleared.title === null && cleared.playback === "none",
       `title=${cleared.title} state=${cleared.playback}`);
 
-    // x plays it again (a second fetch and Blob); a click on the bar's playback item
-    // pauses it in the page (App::click_status_playback -> OsRequest::AudioControl);
-    // x again stops it.
+    // Reload the page to verify audio_speed persisted in mr.config across reloads, then
+    // press x (a fresh Blob on the reloaded page) — remembered speed (1.5x) still applies;
+    // X cycles 1.5x -> 2x -> 1x live; a click on the bar's playback item pauses it in the
+    // page (App::click_status_playback -> OsRequest::AudioControl); x again stops it.
+    await playPage.navigate(sessionUrl);
+    const speedReloaded = await playPage.waitFor((t) => isSyncedScreen(t), "reloaded session for playback speed", 30000) &&
+      (await afterStart(playPage, "bob"));
+    const speedReopened = speedReloaded && (await openRoom());
+    const storedCfg = await playPage.eval(`localStorage.getItem('mr.config') || ''`);
     await playPage.key("x", "KeyX", 88);
-    st = await waitAudio(playPage, (s) => s.oggMade === 2 && s.t > 0.2 && !s.paused, 15000);
+    st = await waitAudio(playPage, (s) => s.oggMade === 1 && s.t > 0.2 && !s.paused, 15000);
+    const reloadedBar = await statusLine(playPage);
+    ok("playback: audio_speed (1.5x) persists in mr.config across reload and applies on next play with preservesPitch",
+      speedReopened && storedCfg.includes('audio_speed = "1.5x"')
+        && st?.rate === 1.5 && st?.preservesPitch === true && reloadedBar.includes("1.5×"),
+      `reopened=${speedReopened} cfg=${storedCfg.includes('audio_speed = "1.5x"')} rate=${st?.rate} pitch=${st?.preservesPitch} bar=${reloadedBar.trim()}`);
+    await playPage.key("X", "KeyX", 88, 8);
+    const rate2 = await waitAudio(playPage, (s) => s.rate === 2, 5000);
+    await playPage.key("X", "KeyX", 88, 8);
+    const rate1 = await waitAudio(playPage, (s) => s.rate === 1, 5000);
+    ok("playback: X cycles 1.5x -> 2x -> 1x live",
+      rate2?.rate === 2 && rate1?.rate === 1 && rate1?.preservesPitch === true,
+      `2x=${rate2?.rate} 1x=${rate1?.rate} pitch=${rate1?.preservesPitch}`);
     await playPage.waitFor((t) => barItem(t.split("\n").at(-1) ?? "")?.icon === "▶", "the bar's playback item", 5000);
     const itemPt = await playPage.findInRow("▶ voice", -1);
     if (itemPt) await playPage.click(itemPt[0], itemPt[1]);
@@ -10223,19 +10379,20 @@ if (sessionUrl && part("playback")) {
       !!itemPt && !!clickPaused?.paused && Math.abs(clickStill.t - clickAt) < 0.05 && clickBarShown && clickRow.paused,
       `at=${JSON.stringify(itemPt)} paused=${clickPaused?.paused} t ${clickAt.toFixed(2)} -> ${clickStill.t.toFixed(2)} row=${JSON.stringify(clickRow)}`);
     await playPage.key("x", "KeyX", 88);
-    const stopped = await waitAudio(playPage, (s) => s.paused && !s.src && s.oggRevoked === 2, 5000);
+    const stopped = await waitAudio(playPage, (s) => s.paused && !s.src && s.oggRevoked === 1, 5000);
     await sleep(300);
     const stoppedLine = await statusLine(playPage);
     const stoppedRow = await voiceRow(playPage);
     ok("playback: x again plays it again, and x stops it (source let go, Blob URL revoked, the ▶ mark again, no bar item)",
-      st?.oggMade === 2 && !!stopped?.paused && !stopped?.src && stopped?.oggRevoked === 2
+      st?.oggMade === 1 && !!stopped?.paused && !stopped?.src && stopped?.oggRevoked === 1
         && stoppedRow.idle && !barItem(stoppedLine),
       `made=${st?.oggMade} revoked=${stopped?.oggRevoked} src=${stopped?.src} row=${JSON.stringify(stoppedRow)} bar=${stoppedLine.trim()}`);
 
     // A browser that cannot play Ogg/Opus (an iPhone before iOS 18.4): told so, nothing fetched.
     await playPage.cmd("Page.addScriptToEvaluateOnNewDocument", { source: NO_OGG });
     await playPage.navigate(sessionUrl);
-    const resynced = await playPage.waitFor((t) => isSyncedScreen(t), "reloaded session for playback", 30000);
+    const resynced = await playPage.waitFor((t) => isSyncedScreen(t), "reloaded session for playback", 30000) &&
+      (await afterStart(playPage, "bob"));
     const reopened = resynced && (await openRoom());
     await playPage.key("x", "KeyX", 88);
     const toast = await playPage.waitText("This browser can't play Ogg/Opus; use Download original", 5000);
@@ -10391,11 +10548,13 @@ if (sessionUrl && part("video-poster")) {
     await videoPage.key("Tab", "Tab", 9);
     await videoPage.type("bobpass");
     await videoPage.key("Enter", "Enter", 13);
+    // What bob's account puts over everything by itself (OFFERS) goes away first,
+    // or it takes the room filter's keys.
     const synced = await videoPage.waitFor(
       (t) => isSyncedScreen(t),
       "synced session for video-poster",
       60000,
-    );
+    ) && (await afterLogin(videoPage, "bob"));
     const sess = await videoPage.eval(`(() => {
       let r = null; try { r = JSON.parse(localStorage.getItem('mr.session')); } catch (e) {}
       return { r, p: localStorage.getItem('mr.passphrase') };
@@ -10573,9 +10732,9 @@ if (sessionUrl && part("video-poster")) {
 // size (1.4.3: the SDK's IndexedDB media store encodes a file it keeps as a JSON array of
 // numbers, encrypted, in base64), and an iPhone killed the page. Here two such files
 // are sent one after the other, and the growth of the wasm memory (which never shrinks)
-// is held to a bound. The dev homeserver takes 20 MiB at most: the page's own fetch
-// answers the upload itself (and the question of the limit), so the file never leaves
-// the page; everything the page does with it before the request is real. Then a file is
+// is held to a bound. The page's own fetch answers the upload itself (and the question
+// of the limit), so the file never leaves the page (the big-upload part sends one to
+// the dev homeserver); everything the page does with it before the request is real. Then a file is
 // sent and the page reloaded during its upload: it ends as a send that failed, with a
 // note, and nothing tries the upload again.
 if (sessionUrl && part("send-memory")) {
@@ -10728,8 +10887,10 @@ if (sessionUrl && part("send-memory")) {
       await page.type("bobpass");
       await page.key("Enter", "Enter", 13);
     };
-    const openRoom = async () => {
-      const synced = await page.waitFor((t) => isSyncedScreen(t), "synced session for send-memory", 60000);
+    // After the login (`fresh`) or a reload with its stores.
+    const openRoom = async (fresh = true) => {
+      const synced = await page.waitFor((t) => isSyncedScreen(t), "synced session for send-memory", 60000) &&
+        (await (fresh ? afterLogin(page, "bob") : afterStart(page, "bob")));
       await page.key("k", "KeyK", 75, 2);
       await page.type("send memory");
       await page.waitFor(
@@ -10780,6 +10941,8 @@ if (sessionUrl && part("send-memory")) {
     };
     // Picks `name` with Alt-A and sends it with Enter: whether its chip came and went.
     const pickAndSend = async (name) => {
+      // An offer that came late is put away first.
+      if (!(await putAwayOffers(page, 0)).free) return false;
       const chooserP = waitEvent("Page.fileChooserOpened", (d) => d.sessionId === page.sessionId, 15000);
       await page.key("a", "KeyA", 65, 1);
       const chooser = await chooserP.catch(() => null);
@@ -10867,7 +11030,7 @@ if (sessionUrl && part("send-memory")) {
       if (!heldSeen) await sleep(250);
     }
     await page.navigate(sessionUrl);
-    const reopened = heldSeen && (await openRoom());
+    const reopened = heldSeen && (await openRoom(false));
     // "✕ not sent: the file was lost when the page reloaded. Discard this message, then
     // attach the file again."
     const failed = reopened && (await page.waitFor(
@@ -10906,8 +11069,11 @@ if (sessionUrl && part("send-memory")) {
       `hints=${lostHints} enter=${notTried} discarded=${discarded} sent=${unblocked} uploads=${afterDiscard.uploads}`);
 
     // On a touch screen (a coarse pointer, as the video player's phone cap) the browser
-    // sends up to 64 MB of one file: a 70 MB pick is refused with a note, and not read.
+    // sends up to 100 MiB of one file as a computer does (1.5: 64 MB): a 70 MB pick is
+    // taken, and not read whole (the page holds it; it is read in slices as it is sent,
+    // the big-upload part), and a 110 MB one is refused with a note.
     writeFileSync(join(dir, "clip4.mp4"), Buffer.alloc(70_000_000));
+    writeFileSync(join(dir, "clip5.mp4"), Buffer.alloc(110_000_000));
     await page.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, configuration: "mobile", maxTouchPoints: 2 });
     const coarse = await page.eval("window.matchMedia('(pointer: coarse)').matches");
     await sleep(500);
@@ -10921,14 +11087,19 @@ if (sessionUrl && part("send-memory")) {
     if (reopened) await page.key("a", "KeyA", 65, 1);
     const touchChooser = reopened ? await touchChooserP.catch(() => null) : null;
     if (touchChooser) {
-      await page.cmd("DOM.setFileInputFiles", { backendNodeId: touchChooser.backendNodeId, files: [join(dir, "clip4.mp4")] });
+      await page.cmd("DOM.setFileInputFiles", {
+        backendNodeId: touchChooser.backendNodeId,
+        files: [join(dir, "clip4.mp4"), join(dir, "clip5.mp4")],
+      });
     }
     const touchRefused = !!touchChooser && (await page.waitText(
-      "clip4.mp4 is 70 MB, too large to send from a phone or tablet (limit 64 MB)", 15000));
+      "clip5.mp4 is 110 MB, too large to send from the browser (limit 104 MB)", 15000));
+    const touchTaken = touchRefused && (await page.waitFor(
+      (t) => t.includes("clip4.mp4") && t.includes("✕"), "clip4.mp4 attached", 15000));
     const touchReads = await page.eval("window.__reads");
-    ok("send-memory: on a touch screen a 70 MB pick is refused with a note (limit 64 MB), and not read",
-      coarse && touchRefused && touchReads === 0,
-      `coarse=${coarse} chooser=${!!touchChooser} refused=${touchRefused} reads=${touchReads}`);
+    ok("send-memory: on a touch screen a 70 MB pick is taken but not read whole, a 110 MB one refused with a note",
+      coarse && touchRefused && touchTaken && touchReads === 0,
+      `coarse=${coarse} chooser=${!!touchChooser} refused=${touchRefused} taken=${touchTaken} reads=${touchReads}`);
     await page.screenshot("send-memory-touch-limit.png").catch(() => {});
   } finally {
     await page.close().catch(() => {});
@@ -10944,6 +11115,312 @@ if (sessionUrl && part("send-memory")) {
   }
 } else if (part("send-memory")) {
   info("the send-memory check (part 5a-5b) needs a session page URL: skipped");
+}
+
+// --- 5a-5c. Sending a big file around the send queue (big-upload) -------------------
+
+// A file over 50 MB (`BIG_FILE`) is never held whole in the page (1.6): its slices are
+// read, encrypted in Rust as they come and gathered in a Blob, which the page uploads
+// with its own XMLHttpRequest; the message about it then goes through the send queue.
+// Here bob sends a 70 MB file of random bytes into an encrypted room, against the real
+// dev homeserver (which must take 100 MiB: scripts/dev-homeserver.sh sets it). Checked:
+// it went that way (one XHR upload of all of it, no upload of it by the SDK), its place
+// in the chat said how far it was, the wasm memory hardly grew, and alice's own session,
+// on another page, shows the message, downloads the file and decrypts it whole (the
+// key, the counter and the hash of the slices hold). SMOKE_BIG_MB: another size.
+if (sessionUrl && part("big-upload")) {
+  const homeserver = new URL(sessionUrl).origin;
+  const cs = async (method, path, token, body) => {
+    const headers = {};
+    if (token) headers.Authorization = `Bearer ${token}`;
+    if (body !== undefined) headers["Content-Type"] = "application/json";
+    const res = await fetch(`${homeserver}${path}`, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const json = await res.json().catch(() => null);
+    return { ok: res.ok, status: res.status, json };
+  };
+  // The wasm memories the page makes (as send-memory does), the page's uploads by
+  // XMLHttpRequest (their bodies' sizes) and by fetch (the SDK's), and the events sent.
+  const BIG_HOOK = `(() => {
+    window.__wasmMemories = [];
+    const OrigMemory = WebAssembly.Memory;
+    function TrackedMemory(desc) {
+      const mem = new OrigMemory(desc);
+      window.__wasmMemories.push(mem);
+      return mem;
+    }
+    TrackedMemory.prototype = OrigMemory.prototype;
+    WebAssembly.Memory = TrackedMemory;
+    const keep = (res) => {
+      const inst = res && res.instance ? res.instance : res;
+      const mem = inst && inst.exports && inst.exports.memory;
+      if (mem instanceof OrigMemory && !window.__wasmMemories.includes(mem)) window.__wasmMemories.push(mem);
+      return res;
+    };
+    const origInst = WebAssembly.instantiate;
+    WebAssembly.instantiate = function () { return origInst.apply(this, arguments).then(keep); };
+    const origStreaming = WebAssembly.instantiateStreaming;
+    if (origStreaming) {
+      WebAssembly.instantiateStreaming = function () { return origStreaming.apply(this, arguments).then(keep); };
+    }
+    const log = window.__mrBig = { xhr: [], xhrDone: [], fetchUploads: 0, sent: 0, wasmPeak: 0, heapPeak: 0 };
+    const wasmNow = () => window.__wasmMemories.reduce((m, mem) => Math.max(m, mem.buffer.byteLength), 0);
+    setInterval(() => {
+      log.wasmPeak = Math.max(log.wasmPeak, wasmNow());
+      if (performance.memory) log.heapPeak = Math.max(log.heapPeak, performance.memory.usedJSHeapSize);
+    }, 50);
+    const upload = /\\/_matrix\\/media\\/v3\\/upload(\\?|$)/;
+    const open = XMLHttpRequest.prototype.open;
+    XMLHttpRequest.prototype.open = function (method, url) {
+      this.__mrUpload = String(method).toUpperCase() === "POST" && upload.test(String(url));
+      return open.apply(this, arguments);
+    };
+    const xhrSend = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.send = function (body) {
+      if (this.__mrUpload) {
+        log.xhr.push(body && typeof body.size === "number" ? body.size : -1);
+        this.addEventListener("loadend", () => log.xhrDone.push(this.status));
+      }
+      return xhrSend.apply(this, arguments);
+    };
+    const realFetch = window.fetch.bind(window);
+    window.fetch = function (input, init) {
+      const url = typeof input === "string" ? input : (input && input.url) || "";
+      const method = String((init && init.method) || (input && input.method) || "GET").toUpperCase();
+      if (method === "POST" && upload.test(url)) log.fetchUploads++;
+      const answer = realFetch(input, init);
+      if (method === "PUT" && /\\/send\\/m\\.room\\.encrypted\\//.test(url)) {
+        answer.then((res) => { if (res.ok) log.sent++; }, () => {});
+      }
+      return answer;
+    };
+  })();`;
+  const SIZE = Math.round(Number(process.env.SMOKE_BIG_MB || 70) * 1e6);
+  const NAME = "big-upload.bin";
+  // The file's name is the user's: it must reach no console line.
+  secrets.push(NAME);
+  const dir = mkdtempSync(join(tmpdir(), "mr-big-upload-"));
+  const original = randomBytes(SIZE);
+  writeFileSync(join(dir, NAME), original);
+  const originalHash = createHash("sha256").update(original).digest("hex");
+  const mb = (bytes) => `${(bytes / 1e6).toFixed(1)} MB`;
+  let bobAuth = null;
+  let aliceAuth = null;
+  let roomId = null;
+  let bobPage = null;
+  let alicePage = null;
+  try {
+    // The room: encrypted, bob's, alice in it. The setup devices log out at the end.
+    const setup = async (user, password) => {
+      secret(password);
+      const auth = (await cs("POST", "/_matrix/client/v3/login", null, {
+        type: "m.login.password",
+        identifier: { type: "m.id.user", user },
+        password,
+        initial_device_display_name: "smoke big-upload setup",
+      })).json;
+      if (auth?.access_token) secret(auth.access_token);
+      if (auth?.device_id) secrets.push(auth.device_id);
+      if (auth?.user_id) secrets.push(auth.user_id);
+      return auth;
+    };
+    bobAuth = await setup("bob", "bobpass");
+    aliceAuth = await setup("alice", "alicepass");
+    roomId = (await cs("POST", "/_matrix/client/v3/createRoom", bobAuth?.access_token, {
+      name: "Big Upload Room",
+      preset: "private_chat",
+      invite: aliceAuth?.user_id ? [aliceAuth.user_id] : [],
+      initial_state: [{
+        type: "m.room.encryption",
+        state_key: "",
+        content: { algorithm: "m.megolm.v1.aes-sha2" },
+      }],
+    })).json?.room_id;
+    if (roomId) secrets.push(roomId);
+    const joined = !!roomId &&
+      (await cs("POST", `/_matrix/client/v3/join/${encodeURIComponent(roomId)}`, aliceAuth?.access_token, {})).ok;
+
+    // A session in a page: logged in, the room open.
+    const session = async (name, user, password) => {
+      const page = await Page.open(name, null, 1280, 800, "dark");
+      await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source: BIG_HOOK });
+      await page.navigate(sessionUrl);
+      await page.waitText("Log in to Matrix", 60000);
+      await page.clearField();
+      await page.type(homeserver);
+      await page.key("Tab", "Tab", 9);
+      await page.type(user);
+      await page.key("Tab", "Tab", 9);
+      await page.type(password);
+      await page.key("Enter", "Enter", 13);
+      const synced = await page.waitFor((t) => isSyncedScreen(t), `synced session for ${name}`, 60000) &&
+        (await afterLogin(page, user));
+      const kept = await page.eval(`(() => {
+        let r = null; try { r = JSON.parse(localStorage.getItem('mr.session')); } catch (e) {}
+        return { r, p: localStorage.getItem('mr.passphrase') };
+      })()`);
+      if (kept?.r) {
+        secret(kept.r.store, kept.r.tokens?.access, kept.r.tokens?.refresh);
+        secrets.push(kept.r.user, kept.r.device);
+      }
+      if (kept?.p) secret(kept.p);
+      await page.key("k", "KeyK", 75, 2);
+      await page.type("big upload");
+      await page.waitFor(
+        (t) => t.split("\n").slice(3).some((l) => l.slice(0, 24).toLowerCase().includes("big upload")),
+        `filtered big upload room for ${name}`,
+        30000,
+      );
+      await page.key("Enter", "Enter", 13);
+      const opened = synced && (await page.waitFor(
+        (t) => t.split("\n")[0].includes("#Big Upload Room"),
+        `opened big upload room for ${name}`,
+        30000,
+      ));
+      return { page, opened };
+    };
+    // Alice's session first: the room's key reaches the devices the room has when bob sends.
+    const alice = await session("big-upload-alice", "alice", "alicepass");
+    alicePage = alice.page;
+    const bob = await session("big-upload-bob", "bob", "bobpass");
+    bobPage = bob.page;
+    const big = () => bobPage.eval("JSON.parse(JSON.stringify(window.__mrBig || {}))");
+    const wasm = () => bobPage.eval("(window.__wasmMemories || []).reduce((m, mem) => Math.max(m, mem.buffer.byteLength), 0)");
+    const heap = () => bobPage.eval("performance.memory ? performance.memory.usedJSHeapSize : 0");
+    // The renderer processes' peak resident size, as send-memory reads it.
+    const processPeak = async () => {
+      const procs = (await send("SystemInfo.getProcessInfo").catch(() => null))?.processInfo ?? [];
+      let peak = 0;
+      for (const proc of procs.filter((p) => p.type === "renderer")) {
+        try {
+          const hwm = /VmHWM:\s+(\d+) kB/.exec(readFileSync(`/proc/${proc.id}/status`, "utf8"));
+          if (hwm) peak = Math.max(peak, Number(hwm[1]) * 1024);
+        } catch {
+          // Gone, or not readable: not counted.
+        }
+      }
+      return peak;
+    };
+
+    await sleep(5000);
+    const wasmBefore = await wasm();
+    const heapBefore = await heap();
+    const peakBefore = await processPeak();
+    await bobPage.cmd("DOM.enable");
+    await bobPage.cmd("Page.setInterceptFileChooserDialog", { enabled: true });
+    // An offer that came late is put away first.
+    const ready = bob.opened && alice.opened && joined &&
+      (await putAwayOffers(bobPage, 0)).free && (await putAwayOffers(alicePage, 0)).free;
+    const chooserP = waitEvent("Page.fileChooserOpened", (d) => d.sessionId === bobPage.sessionId, 15000);
+    if (ready) await bobPage.key("a", "KeyA", 65, 1);
+    const chooser = ready ? await chooserP.catch(() => null) : null;
+    if (chooser) {
+      await bobPage.cmd("DOM.setFileInputFiles", { backendNodeId: chooser.backendNodeId, files: [join(dir, NAME)] });
+    }
+    const chip = !!chooser && (await bobPage.waitFor((t) => t.includes(NAME) && t.includes("✕"), `${NAME} attached`, 60000));
+    const entered = Date.now();
+    if (chip) await bobPage.key("Enter", "Enter", 13);
+    // Its place in the chat says how far it is, until its message is in the queue.
+    const seen = new Set();
+    let gone = false;
+    const end = Date.now() + 300000;
+    while (chip && Date.now() < end) {
+      const t = await bobPage.text().catch(() => "");
+      for (const match of t.matchAll(/encrypting…|uploading \d+%/g)) seen.add(match[0]);
+      const c = await big().catch(() => ({}));
+      if ((c.xhrDone ?? []).length > 0 && (c.sent ?? 0) >= 1 && !/encrypting…|uploading \d+%/.test(t)) {
+        gone = true;
+        break;
+      }
+      await sleep(100);
+    }
+    const took = ((Date.now() - entered) / 1000).toFixed(1);
+    await sleep(3000);
+    const counted = await big().catch(() => ({}));
+    const wasmAfter = await wasm();
+    const heapAfter = await heap();
+    const peakAfter = await processPeak();
+    info(`big-upload: a ${mb(SIZE)} file went out in ${took} s; shown on its way: ${JSON.stringify([...seen].slice(0, 6))}` +
+      `${seen.size > 6 ? ` and ${seen.size - 6} more` : ""}`);
+    info(`big-upload: wasm memory ${mb(wasmBefore)} before, ${mb(wasmAfter)} after (peak ${mb(counted.wasmPeak ?? 0)}); ` +
+      `JS heap (performance.memory, ${heapBefore || heapAfter ? "rounded by the browser" : "not available"}) ` +
+      `${mb(heapBefore)} before, ${mb(heapAfter)} after (peak ${mb(counted.heapPeak ?? 0)}); ` +
+      `the renderer's peak ${mb(peakBefore)} before, ${mb(peakAfter)} after`);
+    info(`big-upload: XHR upload bodies ${JSON.stringify((counted.xhr ?? []).map(mb))}, answered ` +
+      `${JSON.stringify(counted.xhrDone ?? [])}; uploads by fetch: ${counted.fetchUploads ?? 0}; events sent: ${counted.sent ?? 0}`);
+    ok(`big-upload: a ${mb(SIZE)} file goes around the send queue, in one XHR upload of all of it`,
+      chip && (counted.xhr ?? []).length === 1 && counted.xhr[0] === SIZE &&
+        (counted.xhrDone ?? [])[0] === 200 && (counted.fetchUploads ?? -1) === 0,
+      `opened=${bob.opened}/${alice.opened} joined=${joined} ready=${ready} chooser=${!!chooser} ` +
+        `chip=${chip} xhr=${JSON.stringify(counted.xhr)} answers=${JSON.stringify(counted.xhrDone)} fetch=${counted.fetchUploads}`);
+    ok("big-upload: its place in the chat says encrypting, then how far the upload is, then goes",
+      seen.has("encrypting…") && [...seen].some((s) => s.startsWith("uploading")) && gone,
+      `seen=${JSON.stringify([...seen].slice(0, 4))} gone=${gone}`);
+    // The old way grew it by some 5 times the file (send-memory); slices of 2 MiB take
+    // a few MB. Held to a quarter of the file.
+    const growth = Math.max(wasmAfter, counted.wasmPeak ?? 0) - wasmBefore;
+    ok(`big-upload: the wasm memory grows by a quarter of the file at most (${mb(SIZE / 4)})`,
+      gone && growth <= SIZE / 4, `+${mb(growth)}`);
+    await bobPage.screenshot("big-upload-sent.png").catch(() => {});
+
+    // Alice's session: the message shows, and "Download original" gets the file
+    // decrypted, byte for byte (the decryption checks the hash over all of it).
+    const shown = gone && (await alicePage.waitText(NAME, 60000));
+    let saved = null;
+    let completed = null;
+    if (shown && downloadsDir) {
+      await send("Browser.setDownloadBehavior", {
+        behavior: "allow",
+        browserContextId: alicePage.browserContextId,
+        downloadPath: downloadsDir,
+        eventsEnabled: true,
+      });
+      const at = await alicePage.find(NAME, 26);
+      if (at) {
+        await alicePage.click(at[0], at[1]);
+        await sleep(100);
+        await alicePage.key("m", "KeyM", 77, 0, "m");
+        const menuUp = await alicePage.waitFor((t) => t.includes("Download original"), "file message menu", 5000);
+        const savePt = menuUp ? await alicePage.find("Download original", 26) : null;
+        if (savePt) {
+          const completedP = waitEvent(
+            "Browser.downloadProgress",
+            (d) => d.params.state === "completed" || d.params.state === "canceled",
+            180000,
+          );
+          await alicePage.click(savePt[0], savePt[1]);
+          completed = await completedP.catch(() => null);
+        }
+      }
+      const path = join(downloadsDir, NAME);
+      saved = existsSync(path) ? createHash("sha256").update(readFileSync(path)).digest("hex") : null;
+      rmSync(path, { force: true });
+    } else if (shown) {
+      info("big-upload: no SMOKE_DOWNLOADS folder: alice's download is not checked");
+    }
+    ok("big-upload: another session shows it, downloads it and decrypts it whole",
+      shown && completed?.state === "completed" && saved === originalHash,
+      `shown=${shown} download=${completed?.state ?? "-"} same=${saved === originalHash}`);
+    await alicePage.screenshot("big-upload-received.png").catch(() => {});
+  } finally {
+    await bobPage?.close().catch(() => {});
+    await alicePage?.close().catch(() => {});
+    for (const auth of [bobAuth, aliceAuth]) {
+      const token = auth?.access_token;
+      if (!token) continue;
+      if (roomId) {
+        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/leave`, token, {}).catch(() => {});
+        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/forget`, token, {}).catch(() => {});
+      }
+      await cs("POST", "/_matrix/client/v3/logout", token, {}).catch(() => {});
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
+} else if (part("big-upload")) {
+  info("the big-upload check (part 5a-5c) needs a session page URL: skipped");
 }
 
 // --- 5a-6. Browser video playback overlay (Task 235) ---------------------------------
@@ -11399,6 +11876,9 @@ if (sessionUrl && part("video")) {
       await page.type("bobpass");
       await page.key("Enter", "Enter", 13);
       await page.waitFor((t) => isSyncedScreen(t), "synced session for video", 60000);
+      // What bob's account puts over everything by itself (OFFERS) goes away first,
+      // or it takes the room filter's keys.
+      await afterLogin(page, "bob");
       const sess = await page.eval(`(() => {
         let r = null; try { r = JSON.parse(localStorage.getItem('mr.session')); } catch (e) {}
         return { r, p: localStorage.getItem('mr.passphrase') };
@@ -12235,7 +12715,10 @@ if (sessionUrl && part("voice")) {
     await deskPage.key("Tab", "Tab", 9);
     await deskPage.type("bobpass");
     await deskPage.key("Enter", "Enter", 13);
-    const synced = await deskPage.waitFor((t) => isSyncedScreen(t), "synced session for voice", 60000);
+    // What bob's account puts over everything by itself (OFFERS) goes away first,
+    // or it takes the room filter's keys.
+    const synced = await deskPage.waitFor((t) => isSyncedScreen(t), "synced session for voice", 60000) &&
+      (await afterLogin(deskPage, "bob"));
     const sess = await deskPage.eval(`(() => {
       let r = null; try { r = JSON.parse(localStorage.getItem('mr.session')); } catch (e) {}
       return { r, p: localStorage.getItem('mr.passphrase') };
@@ -13104,7 +13587,9 @@ if (fixturesDir && part("files")) {
     textPasted && textPastePrevented && pastedShown && filePastePrevented && !leakedText,
     `text=${textPasted}, file=${pastedShown}, leakedText=${leakedText}`);
 
-  // 6f. Too-large file (>100 MB): named in UI as too large, NEVER read (0 arrayBuffer calls).
+  // 6f. Too-large file (huge.bin, 105,000,000 bytes, just over the 100 MiB the browser
+  // sends of one file since 1.6, which a refusal writes as 104 MB): named in UI as too large,
+  // NEVER read (0 arrayBuffer calls).
   await page.eval("window.__reads = []");
   const hugeChooserP = waitEvent("Page.fileChooserOpened", (d) => d.sessionId === page.sessionId);
   await page.key("a", "KeyA", 65, 1); // Alt-A
@@ -13116,7 +13601,7 @@ if (fixturesDir && part("files")) {
     });
   }
   const hugeToast = !!hugeChooser && (await page.waitFor(
-    (t) => t.includes("huge.bin is") && t.includes("too large to send from the browser (limit 100 MB)"),
+    (t) => t.includes("huge.bin is") && t.includes("too large to send from the browser (limit 104 MB)"),
     "huge.bin refused"));
   const hugeReads = await page.eval("window.__reads.slice()");
   ok("too-large file (picker): named as too large and never read",
@@ -13175,6 +13660,205 @@ const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const origin = new URL(pageUrl).origin;
 const homeserver = new URL("_matrix/client/versions", pageUrl).href;
 const VERSIONS = `fetch(${JSON.stringify(homeserver)}, { cache: "no-store" }).then((r) => r.json()).then(() => "answered", () => "failed")`;
+
+// --- Notifications while the app is closed (Web Push) ---------------------------------
+
+// Headless Chromium reaches no push service: the pushes are made here as the worker gets
+// them (a PushEvent with the gateway's payload), and so are the taps on them.
+if (part("push")) {
+  const page = await Page.open("push", demoUrl);
+  await page.cmd("ServiceWorker.enable");
+  await page.waitText("Rooms");
+  let registration = null;
+  for (let i = 0; i < 150 && registration?.active !== "activated"; i++) {
+    await sleep(100);
+    registration = await page.eval(REGISTRATION);
+  }
+  await send("Browser.grantPermissions", {
+    permissions: ["notifications"],
+    origin,
+    browserContextId: page.browserContextId,
+  });
+  const key = randomBytes(32).toString("hex");
+  const roomId = "!pushroom-secret:example.org";
+  const roomName = "Push Secret Room";
+  const senderName = "Push Secret Sender";
+  secret(key, roomId, roomName, senderName);
+  // The page's notify::room_tag: HMAC-SHA256 over "room", the id and "", each after its
+  // length (8 bytes, little-endian); the first 16 bytes in hex.
+  const tagOf = (hexKey, room) => {
+    const mac = createHmac("sha256", Buffer.from(hexKey, "hex"));
+    for (const piece of ["room", room, ""]) {
+      const bytes = Buffer.from(piece, "utf8");
+      const length = Buffer.alloc(8);
+      length.writeBigUInt64LE(BigInt(bytes.length));
+      mac.update(length);
+      mac.update(bytes);
+    }
+    return mac.digest().subarray(0, 16).toString("hex");
+  };
+  const tag = tagOf(key, roomId);
+  const roomTag = `mr-room-${tag}`;
+  const inWorker = (expression) => evalInWorker(page.browserContextId, pageUrl, expression);
+  const postKey = (value) =>
+    page.eval(`navigator.serviceWorker.ready.then((r) => {
+      r.active.postMessage({ type: "push-key", key: ${JSON.stringify(value)} });
+      return true;
+    })`);
+  const keptKey = async (want) => {
+    let kept = null;
+    for (let i = 0; i < 50; i++) {
+      kept = await inWorker("readPushKey().then((k) => k ?? null)").catch(() => "unread");
+      if (kept === want) break;
+      await sleep(100);
+    }
+    return kept;
+  };
+  // A push as the worker gets it; what is shown afterwards (the earlier ones closed).
+  const push = (data) =>
+    inWorker(`(async () => {
+      for (const n of await self.registration.getNotifications()) n.close();
+      const ev = new PushEvent("push", ${data === undefined ? "{}" : `{ data: ${JSON.stringify(data)} }`});
+      // Script-made ExtendableEvents forbid the native waitUntil: the promise is kept.
+      const waited = [];
+      ev.waitUntil = (p) => waited.push(Promise.resolve(p));
+      self.dispatchEvent(ev);
+      await Promise.all(waited);
+      return (await self.registration.getNotifications()).map((n) => ({
+        title: n.title, body: n.body, tag: n.tag, icon: n.icon, badge: n.badge, data: n.data,
+      }));
+    })()`);
+  // A tap on the newest notification, with openWindow and focus counted, not done.
+  const tap = () =>
+    inWorker(`(async () => {
+      const all = await self.registration.getNotifications();
+      const n = all[all.length - 1];
+      if (!n) return null;
+      const ev = new NotificationEvent("notificationclick", { notification: n });
+      const waited = [];
+      ev.waitUntil = (p) => waited.push(Promise.resolve(p));
+      const opened = [];
+      let focused = 0;
+      const origOpen = self.clients.openWindow;
+      const origFocus = WindowClient.prototype.focus;
+      self.clients.openWindow = (url) => { opened.push(String(url)); return Promise.resolve(null); };
+      WindowClient.prototype.focus = function () { focused++; return Promise.resolve(this); };
+      try {
+        self.dispatchEvent(ev);
+        await Promise.all(waited);
+      } finally {
+        self.clients.openWindow = origOpen;
+        WindowClient.prototype.focus = origFocus;
+      }
+      return { opened, focused, left: (await self.registration.getNotifications()).length };
+    })()`);
+
+  await postKey(key);
+  ok("the page hands the service worker its tag key, which it keeps for its scope",
+    registration?.active === "activated" && (await keptKey(key)) === key);
+  // Only a top-level window of this origin and scope is the app's: it alone hands over
+  // the key, hears of a push, or is offered a tapped notification.
+  const windows = await inWorker(`[
+    isAppWindow({ frameType: "top-level", url: SCOPE }),
+    isAppWindow({ frameType: "top-level", url: SCOPE + "?demo" }),
+    isAppWindow({ frameType: "nested", url: SCOPE }),
+    isAppWindow({ frameType: "auxiliary", url: SCOPE }),
+    isAppWindow({ frameType: "top-level", url: "https://other.example/" }),
+    isAppWindow({ frameType: "top-level", url: "not a url" }),
+    isAppWindow(null),
+  ]`).catch(() => null);
+  ok("only a top-level window of the app's origin and scope counts as the app's",
+    JSON.stringify(windows) === JSON.stringify([true, true, false, false, false, false, false]),
+    JSON.stringify(windows));
+
+  const icon = new URL("icons/icon-192.png", pageUrl).href;
+  const badge = new URL("icons/badge-96.png", pageUrl).href;
+  const payload = { room_id: roomId, event_id: "$push1", room_name: roomName, sender_display_name: senderName, unread: 3 };
+  let shown = await push(JSON.stringify(payload));
+  let mine = shown.filter((n) => n.tag === roomTag);
+  ok("a push shows the room's name and who wrote, from our own icons, tagged as the page tags the room",
+    shown.length === 1 && mine.length === 1 && mine[0].title === roomName &&
+      mine[0].body === `New message from ${senderName}` && mine[0].icon === icon && mine[0].badge === badge &&
+      mine[0].data?.room_id === roomId && mine[0].data?.push === true && mine[0].data?.tag === tag &&
+      mine[0].data?.kind === "notice",
+    `${shown.length} shown, ${mine.length} with the room's tag`);
+  shown = await push(JSON.stringify({ room_id: roomId, sender_display_name: senderName }));
+  ok("without the room's name the sender's is the title",
+    shown.length === 1 && shown[0].tag === roomTag && shown[0].title === senderName &&
+      shown[0].body === `New message from ${senderName}`);
+  shown = await push(JSON.stringify({
+    room_id: roomId,
+    room_name: "Push\u202e Secret\u0007 Room",
+    sender_display_name: "\u200bPush Secret Sender",
+  }));
+  ok("control, invisible and direction characters are taken out of the names",
+    shown.length === 1 && shown[0].title === roomName && shown[0].body === `New message from ${senderName}`);
+  // The joiners stay, as in the page's notifications: an emoji of several (ZWJ) and a
+  // Persian word (ZWNJ).
+  const joined = "Push Secret \u{1f469}\u200d\u{1f4bb} \u0645\u06cc\u200c\u062e\u0648\u0627\u0645";
+  secret(joined);
+  shown = await push(JSON.stringify({ room_id: roomId, room_name: joined, sender_display_name: joined }));
+  ok("the joiners of emoji and scripts stay in the names (ZWJ, ZWNJ)",
+    shown.length === 1 && shown[0].title === joined && shown[0].body === `New message from ${joined}`);
+
+  // Whatever comes, a notification is shown (iOS takes a silent subscription back).
+  const bad = [
+    [undefined, "matrix-rat"],
+    ["", "matrix-rat"],
+    ["not json", "matrix-rat"],
+    ["[1, 2]", "matrix-rat"],
+    ["x".repeat(5000), "matrix-rat"],
+    [JSON.stringify({ room_id: "no sigil", room_name: roomName }), roomName],
+    [JSON.stringify({ room_id: `!${"a".repeat(300)}` }), "matrix-rat"],
+  ];
+  const badShown = [];
+  for (const [data, title] of bad) {
+    const got = await push(data);
+    badShown.push(got.length === 1 && got[0].tag === "mr-push" && got[0].title === title &&
+      got[0].body === "New message" && got[0].data?.push === true && typeof got[0].data?.room_id !== "string");
+  }
+  ok("a push that cannot be read still shows a notification: New message, untagged by room",
+    badShown.every(Boolean), badShown.map((good) => (good ? "shown" : "WRONG")).join(" "));
+
+  // A tap with no page of the session: the app opens with the room's tag in the
+  // fragment, never the room itself.
+  await push(JSON.stringify(payload));
+  const tapped = await tap();
+  ok("a tap with no page of the session opens the app with only the room's opaque tag in the address",
+    tapped?.opened.length === 1 && tapped.opened[0] === `${pageUrl}#notice=${tag}` &&
+      !tapped.opened[0].includes("pushroom") && tapped.left === 0,
+    tapped ? `${tapped.opened.length} opened, ${tapped.focused} focused` : "no notification");
+  await push(undefined);
+  const tappedPlain = await tap();
+  ok("a tap on a push without a room brings the app's window to the front, opening none",
+    tappedPlain?.opened.length === 0 && tappedPlain.focused === 1,
+    tappedPlain ? `${tappedPlain.opened.length} opened, ${tappedPlain.focused} focused` : "no notification");
+
+  // Push off (or a logout): the key goes, and a push no longer names the room's tag.
+  await postKey(null);
+  const forgot = await keptKey(null);
+  shown = await push(JSON.stringify(payload));
+  ok("without the key the worker tags no room, and still shows the push",
+    forgot === null && shown.length === 1 && shown[0].tag === "mr-push" && shown[0].data?.tag === null &&
+      shown[0].title === roomName);
+  await inWorker("self.registration.getNotifications().then((all) => { all.forEach((n) => n.close()); return true; })");
+  await page.close();
+
+  // The app opened for a tap reads the tag and takes it out of the address at once
+  // (with no session here it opens nothing: the room is matched after the login).
+  const tapUrl = `${pageUrl}#notice=${tag}`;
+  const opened = await Page.open("push-open", tapUrl);
+  const loginShown = await opened.waitText("Log in to Matrix", 60000);
+  const address = await opened.eval("({ hash: location.hash, path: location.pathname, search: location.search })");
+  ok("the app opened for a tap takes the room's tag out of the address",
+    loginShown && address.hash === "" && address.path === new URL(pageUrl).pathname && address.search === "",
+    `hash ${address.hash === "" ? "gone" : "kept"}`);
+  await opened.close();
+  const other = await Page.open("push-other", `${pageUrl}#notice=not-a-tag`);
+  await other.waitText("Log in to Matrix", 60000);
+  ok("another fragment is left alone", (await other.eval("location.hash")) === "#notice=not-a-tag");
+  await other.close();
+}
 
 if (part("worker")) {
   const dist = process.env.SMOKE_DIST;
@@ -13500,15 +14184,80 @@ ok("zero securitypolicyviolation events across the entire run",
   cspViolations.length ? cspViolations.join("; ") : "0 violations");
 const bad = consoleLines.filter((line) => !expected(line) && /exception|csp-violation|panic|\[error\]|(?:browser|worker) error/i.test(line));
 ok("no exception, CSP violation, panic or error on the console", bad.length === 0);
+// A medium the server does not have fails to load, as it should: Continuwuity answers
+// 400 (M_UNKNOWN) where Tuwunel says 404, and the app then tries the old unauthenticated
+// address, which says 404 (`matrix::media`). Such a room is the shared Test Lounge, where
+// a server test leaves a sticker without a file. So a failed download or thumbnail is
+// expected only for a medium the server, asked here with an account of its own, says it
+// does not have (a 404, or a 400 whose errcode says so: any other 400 is a bad request,
+// which stays unexpected); a failed request of one it has stays unexpected. Each request
+// of the probe is bounded (10 s); one that runs out answers nothing.
+const notThere = (line) => /status of 40[04]\b/.test(line.text);
+const mediaAsked = [...new Set(networkLines
+  .filter((line) => line.level === "error" && line.media && notThere(line))
+  .map((line) => line.media))];
+const mediaMissing = new Set();
+let mediaUnasked = 0;
+if (mediaAsked.length > 0 && sessionUrl) {
+  const hs = sessionOrigin;
+  const bounded = () => AbortSignal.timeout(10000);
+  const asked = mediaAsked.slice(0, 50);
+  mediaUnasked = mediaAsked.length - asked.length;
+  let probeToken = null;
+  try {
+    const login = await fetch(`${hs}/_matrix/client/v3/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ type: "m.login.password", identifier: { type: "m.id.user", user: "bob" },
+        password: "bobpass", initial_device_display_name: "smoke media probe" }),
+      signal: bounded(),
+    });
+    probeToken = login.ok ? (await login.json()).access_token ?? null : null;
+    if (probeToken) secret(probeToken);
+    for (const medium of probeToken ? asked : []) {
+      try {
+        const res = await fetch(`${hs}/_matrix/client/v1/media/download/${medium}`,
+          { headers: { Authorization: `Bearer ${probeToken}` }, signal: bounded() });
+        if (res.status === 400) {
+          const err = await res.json().catch(() => null);
+          if (err?.errcode === "M_UNKNOWN" || err?.errcode === "M_NOT_FOUND") mediaMissing.add(medium);
+        } else {
+          await res.arrayBuffer().catch(() => null);
+          if (res.status === 404) mediaMissing.add(medium);
+        }
+      } catch {
+        // No answer in time: not taken for missing.
+      }
+    }
+  } catch (e) {
+    info("could not ask the server about the media that failed to load");
+  } finally {
+    if (probeToken) {
+      await fetch(`${hs}/_matrix/client/v3/logout`, { method: "POST",
+        headers: { Authorization: `Bearer ${probeToken}`, "Content-Type": "application/json" }, body: "{}",
+        signal: bounded() })
+        .catch(() => {});
+    }
+  }
+}
 // The browser's lines of failed requests: only the Matrix API's answers that something
-// is not there (the SDK asks for the secret storage's key, which a new account has not).
-// (And, while the network is cut on purpose, its own failures.)
+// is not there (the SDK asks for the secret storage's key, which a new account has not;
+// a medium the server has not, as above). (And, while the network is cut on purpose, its
+// own failures.) Also the question, at each session's start, whether the account's
+// server offers push: the test account's server name has no web server behind it
+// (refused), or no such file (404).
+const pushOfferAsked = (line) =>
+  line.path === "/.well-known/matrix/client" && /ERR_CONNECTION_REFUSED|status of 404/.test(line.text);
 const unexpected = networkLines.filter((line) => line.level === "error" &&
   !(line.text.includes("status of 404") && line.path.startsWith("/_matrix/client/")) &&
+  !(line.media && notThere(line) && mediaMissing.has(line.media)) &&
+  !pushOfferAsked(line) &&
   !expectedFailures.some((f) => line.path === f.path && line.text.includes(`status of ${f.status}`)) &&
   !(line.offline && /ERR_INTERNET_DISCONNECTED|Failed to fetch/i.test(line.text)));
-ok("failed requests: only the Matrix API's 404s", unexpected.length === 0,
-  `${networkLines.length} line(s) of the browser's`);
+ok("failed requests: only the Matrix API's 404s and media the server does not have", unexpected.length === 0,
+  `${networkLines.length} line(s) of the browser's, ${unexpected.length} unexpected; ` +
+  `${mediaMissing.size} of ${mediaAsked.length} failed media not on the server` +
+  (mediaUnasked ? `, ${mediaUnasked} not asked about` : ""));
 const leaked = secrets.filter((value) => value && consoleLines.some((line) => line.includes(value)));
 ok("the console names no password, token, passphrase, store, account or device",
   leaked.length === 0, `${secrets.filter(Boolean).length} values looked for`);

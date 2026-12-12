@@ -75,6 +75,10 @@ const SHARED_ROOM_INVALIDATION_CAP: usize = 2048;
 pub enum UserVerifyStatus {
     Verified,
     Unverified,
+    /// Their identity changed since it was first seen, and the new one was not accepted
+    /// (or verified) yet.
+    Changed,
+    /// Their identity changed after it had been verified.
     Violation,
     NoKeys,
     #[default]
@@ -1725,11 +1729,17 @@ async fn lookup_verify_status(client: &Client, target: &UserId) -> UserVerifySta
             .flatten(),
         Err(_) => return UserVerifyStatus::Unknown,
     };
-    match existing {
-        Some(identity) if identity.has_verification_violation() => UserVerifyStatus::Violation,
-        Some(identity) if identity.is_verified() => UserVerifyStatus::Verified,
-        Some(_) => UserVerifyStatus::Unverified,
-        None => UserVerifyStatus::NoKeys,
+    let Some(identity) = existing else {
+        return UserVerifyStatus::NoKeys;
+    };
+    if identity.has_verification_violation() {
+        UserVerifyStatus::Violation
+    } else if identity.is_verified() {
+        UserVerifyStatus::Verified
+    } else if super::identity::changed_unaccepted(client, target).await {
+        UserVerifyStatus::Changed
+    } else {
+        UserVerifyStatus::Unverified
     }
 }
 
@@ -1767,6 +1777,7 @@ pub(super) async fn prepare_avatar_upload(
                 .map_err(|_| format!("{name} has an unsupported image type"))?;
             return Ok((mime, data.to_vec()));
         }
+        Source::Picked(file) => return Err(upload::too_large_for_a_picture(&file)),
     };
     #[cfg(not(target_family = "wasm"))]
     let prepared = tokio::task::spawn_blocking(move || upload::prepare(&owned_path, limit)).await;

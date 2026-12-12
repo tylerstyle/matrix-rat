@@ -452,8 +452,7 @@ impl App {
     }
 
     /// Tells the engine whether the browser reports a coarse primary pointer (phone/tablet):
-    /// the video player's cap and what it sends of one file ([`Self::send_limit`]) go by
-    /// it. Separate from [`Self::set_key_bar`] so forcing the key bar on desktop does not
+    /// the video player's cap and what it downloads of one file go by it. Separate from [`Self::set_key_bar`] so forcing the key bar on desktop does not
     /// add phone-only menu items such as Paste.
     pub fn set_coarse_pointer(&mut self, coarse: bool) {
         self.coarse_pointer = coarse;
@@ -754,7 +753,8 @@ impl App {
                         | SettingSubview::Addresses { .. }
                         | SettingSubview::JoinRule { .. }
                         | SettingSubview::History { .. }
-                        | SettingSubview::Permissions { .. } => None,
+                        | SettingSubview::Permissions { .. }
+                        | SettingSubview::UpgradeConfirm { .. } => None,
                     };
                 }
                 if let Some(prompt) = &info.ban_prompt {
@@ -909,6 +909,15 @@ impl App {
                         _ => line(T::Devices(slot), field, "Passphrase", "Import", Go),
                     }
                 }
+                KeysStage::SetUp(form) => {
+                    line(T::Devices(0), form.password()?, "Password", "Continue", Go)
+                }
+                KeysStage::Key(shown) => match &shown.save {
+                    Some(save) if save.request.is_none() && save.focus == 0 => {
+                        line(T::Devices(0), &save.path, "File", "Save", Go)
+                    }
+                    _ => None,
+                },
                 KeysStage::Status | KeysStage::Export(_) | KeysStage::Import(_) => None,
             },
             // No text field: a paste into them is ignored too.
@@ -916,6 +925,7 @@ impl App {
             | Modal::Keybinds(_)
             | Modal::PollVote(_)
             | Modal::Pinned(_)
+            | Modal::Identities(_)
             | Modal::Details(_)
             | Modal::Doctor(_)
             | Modal::Collect(_)
@@ -1164,6 +1174,26 @@ impl App {
                         }
                         outcome
                     }
+                    KeysStage::SetUp(form) => {
+                        let outcome = form.password_mut().map_or(Ignored, set);
+                        if outcome.changed()
+                            && let crate::recovery::SetUpStep::Password { rejected, .. } =
+                                &mut form.step
+                        {
+                            *rejected = false;
+                        }
+                        outcome
+                    }
+                    KeysStage::Key(shown) => match &mut shown.save {
+                        Some(save) if save.request.is_none() => {
+                            let outcome = set(&mut save.path);
+                            if outcome.changed() {
+                                save.error = None;
+                            }
+                            outcome
+                        }
+                        _ => Ignored,
+                    },
                     KeysStage::Status => Ignored,
                 },
                 _ => Ignored,

@@ -520,6 +520,7 @@ mod tests {
         Security {
             device: DeviceTrust::Verified,
             signing_keys: false,
+            master_key: false,
             ..unverified()
         }
     }
@@ -622,6 +623,12 @@ mod tests {
         stop_typing(&mut app);
         app.on_tick();
         assert!(matches!(app.modal, Some(Modal::Verify(_))));
+        // The ticks start the open room's watch for changed identities, and only that.
+        assert!(
+            drain(&mut commands)
+                .iter()
+                .all(|c| c.starts_with("Identity"))
+        );
         app.on_event(key(KeyCode::Enter));
         assert!(drain(&mut commands).is_empty());
     }
@@ -771,6 +778,7 @@ mod tests {
         app.on_matrix(MatrixEvent::Security(Security {
             device: DeviceTrust::Verified,
             signing_keys: true,
+            master_key: true,
             backup: crate::matrix::BackupStatus::Enabled,
             ..unverified()
         }));
@@ -1066,6 +1074,7 @@ mod tests {
         assert_eq!(popup_kind(&app), Some(PopupKind::KeysMissing));
         app.on_matrix(MatrixEvent::Security(Security {
             signing_keys: true,
+            master_key: true,
             ..without_keys()
         }));
         assert_eq!(popup_kind(&app), Some(PopupKind::Status));
@@ -1149,6 +1158,7 @@ mod tests {
         let (mut app, mut terminal, _commands) = verified_just_now();
         app.on_matrix(MatrixEvent::Security(Security {
             signing_keys: true,
+            master_key: true,
             ..without_keys()
         }));
         grace_over(&mut app);
@@ -1195,6 +1205,7 @@ mod tests {
         // This device vouches for a new one: this one confirms first.
         app.on_matrix(MatrixEvent::Security(Security {
             signing_keys: true,
+            master_key: true,
             ..without_keys()
         }));
         app.on_matrix(compare_with(false, false));

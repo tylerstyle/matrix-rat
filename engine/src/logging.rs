@@ -1,4 +1,5 @@
-//! File logging. A TUI must never write logs to stdout or stderr.
+//! File logging. A TUI must never write logs to stdout or stderr; the push gateway, a
+//! service without a screen, logs to stderr.
 
 use anyhow::Result;
 use tracing_appender::non_blocking::WorkerGuard;
@@ -30,6 +31,21 @@ pub fn init(paths: &Paths) -> Result<WorkerGuard> {
         .try_init()
         .map_err(|err| anyhow::anyhow!("could not start logging: {err}"))?;
     Ok(guard)
+}
+
+/// Starts logging to standard error, for `matrix-rat push-gateway`: a service whose
+/// standard error goes to the system's journal, which adds the time. The same filter
+/// as [`init`].
+pub fn init_stderr() -> Result<()> {
+    let filter = EnvFilter::try_from_env("MATRIX_RAT_LOG")
+        .unwrap_or_else(|_| EnvFilter::new(DEFAULT_FILTER));
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .without_time()
+        .with_env_filter(filter)
+        .try_init()
+        .map_err(|err| anyhow::anyhow!("could not start logging: {err}"))
 }
 
 #[cfg(test)]

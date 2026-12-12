@@ -94,6 +94,7 @@ fn snapshot_of(event: &MatrixEvent) -> Option<Snapshot<'_>> {
         | MatrixEvent::UploadLimit(_)
         | MatrixEvent::FilesNotSent { .. }
         | MatrixEvent::FilesSent(_)
+        | MatrixEvent::BigUpload(_)
         | MatrixEvent::RoomMembers { .. }
         | MatrixEvent::Manage(_)
         | MatrixEvent::NeedReauth { .. }
@@ -111,11 +112,14 @@ fn snapshot_of(event: &MatrixEvent) -> Option<Snapshot<'_>> {
         | MatrixEvent::ForwardResult { .. }
         | MatrixEvent::Devices(_)
         | MatrixEvent::Keywords(_)
+        | MatrixEvent::Push(_)
+        | MatrixEvent::Identity(_)
         | MatrixEvent::Saved(_)
         | MatrixEvent::DecryptionRetried { .. }
         | MatrixEvent::OwnProfile(_)
         | MatrixEvent::OwnProfileResult { .. }
         | MatrixEvent::Source { .. }
+        | MatrixEvent::EditHistory { .. }
         | MatrixEvent::UserProfile { .. }
         | MatrixEvent::DirectoryResults(_)
         | MatrixEvent::DirectoryError { .. }
@@ -281,6 +285,7 @@ mod tests {
             muted: false,
             encrypted: true,
             call_participants: 0,
+            lineage: Default::default(),
         };
         MatrixEvent::Rooms((0..count).map(summary).collect())
     }

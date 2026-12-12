@@ -116,6 +116,8 @@ impl App {
             record_voice: self.record_voice,
             record_voice_supported: self.browser_voice_supported(),
             record_refused: self.recording_refused().map(|why| why.short()),
+            push_when_closed: self.push_shown().short,
+            push_switchable: self.push_shown().enabled,
             summary_command: self.summary_setting_text(),
             no_summary: self.summary_command().err().map(|why| why.short()),
             recording: self.recording().is_some(),
@@ -130,6 +132,8 @@ impl App {
             connection: crate::ui::sync_status_label(self.sync.as_ref()).2,
             verify_status: crate::verify::setting_text(self.verify.security),
             backup_status: crate::devices::backup_setting_text(self.verify.security),
+            recovery_set_up_refused: self.recovery_set_up_refusal().map(|why| why.short()),
+            recovery_reset_refused: self.recovery_reset_refusal().map(|why| why.short()),
             ignored_users: self.ignored_users.len(),
             wanted_theme: self.wanted_theme.clone(),
             theme_dark: self.theme_dark.clone(),
@@ -160,7 +164,17 @@ impl App {
             update_offer: self.update_banner == crate::app::UpdateBanner::Offer,
             can_open_call: self.can_open_call(),
             ringing_call: self.ringing_call.is_some(),
+            identity: self
+                .room()
+                .and_then(|room| self.identities.banner(&room.id))
+                .map(crate::identity::Offer::from),
             has_last_room: self.last_room_index().is_some(),
+            has_successor: self
+                .room()
+                .is_some_and(|room| room.lineage.successor.is_some()),
+            has_predecessor: self
+                .room()
+                .is_some_and(|room| room.lineage.predecessor.is_some()),
             keymap: self.keymap.clone(),
         }
     }
@@ -283,6 +297,7 @@ impl App {
                         | Action::Setting(_)
                         | Action::PauseAudio
                         | Action::SeekAudio(_)
+                        | Action::PlaybackSpeed
                         | Action::ApplyUpdate
                         | Action::DeclineCall
                         | Action::OpenCall
@@ -352,9 +367,16 @@ impl App {
             | Setting::PhoneEnter
             | Setting::KeepNotes
             | Setting::RecordVoice
+            | Setting::PushWhenClosed
+            | Setting::PlaybackSpeed
             | Setting::Notifications => {
                 self.change_setting(setting, 0);
-                if setting != Setting::RecordVoice {
+                // These say themselves what came of it (a switch that waits for the
+                // browser, a refusal, the speed chosen).
+                if !matches!(
+                    setting,
+                    Setting::RecordVoice | Setting::PushWhenClosed | Setting::PlaybackSpeed
+                ) {
                     self.show_toast(format!(
                         "{}: {}",
                         setting.label(),

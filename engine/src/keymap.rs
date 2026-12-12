@@ -127,6 +127,7 @@ macro_rules! action_table {
                 | Action::Verify(_)
                 | Action::Manage(_)
                 | Action::Devices(_)
+                | Action::Identity(_)
                 | Action::OpenRoom(_)
                 | Action::SelectTheme(_)
                 | Action::Setting(_)
@@ -192,6 +193,9 @@ action_table! {
     Action::ArchiveRoom => ("archive_room", Context::Global, "Archive this room as Markdown…"),
     Action::CatchUp => ("catch_up", Context::Global, "Catch up: summarise what is unread"),
     Action::DeclineCall => ("decline_call", Context::Global, "Decline call"),
+    Action::IdentityChanges => ("identity_changes", Context::Global, "People whose identity changed"),
+    Action::AcceptIdentity => ("accept_identity", Context::Global, "Accept a changed identity"),
+    Action::WithdrawVerification => ("withdraw_verification", Context::Global, "Withdraw a verification"),
     Action::SidebarUp => ("sidebar_up", Context::Sidebar, "Previous room"),
     Action::SidebarDown => ("sidebar_down", Context::Sidebar, "Next room"),
     Action::SidebarTop => ("sidebar_top", Context::Sidebar, "First room"),
@@ -210,6 +214,8 @@ action_table! {
     Action::Open => ("open", Context::Timeline, "Open link, picture or file"),
     Action::OpenExternal => ("open_external", Context::Timeline, "Open in system viewer"),
     Action::OpenCall => ("open_call", Context::Timeline, "Open call in browser"),
+    Action::GoToNewRoom => ("go_to_new_room", Context::Timeline, "Go to the new room of a replaced room"),
+    Action::GoToOldRoom => ("go_to_old_room", Context::Timeline, "Go to the old room this one replaced"),
     Action::OpenThread => ("open_thread", Context::Timeline, "Open the message's thread"),
     Action::JumpToReply => ("jump_to_reply", Context::Timeline, "Go to replied message"),
     Action::PinMessage => ("pin_message", Context::Timeline, "Pin or unpin message"),
@@ -231,6 +237,7 @@ action_table! {
     Action::PauseAudio => ("pause_audio", Context::Timeline, "Pause or resume audio (mpv)"),
     Action::SeekAudio(Dir::Left) => ("audio_back", Context::Timeline, "Audio back 5 s (mpv)"),
     Action::SeekAudio(Dir::Right) => ("audio_forward", Context::Timeline, "Audio forward 5 s (mpv)"),
+    Action::PlaybackSpeed => ("audio_speed", Context::Timeline, "Audio playback speed"),
     Action::Transcribe => ("transcribe", Context::Timeline, "Transcribe voice or audio"),
     Action::TranscribeAgain => ("transcribe_again", Context::Timeline, "Transcribe again"),
     Action::TranslateAgain => ("translate_again", Context::Timeline, "Translate again"),
@@ -811,6 +818,14 @@ pub const DEFAULT: &[Binding] = &[
         Action::SeekAudio(Dir::Right),
         "→",
         "Audio forward 5 s (mpv)",
+    ),
+    bind(
+        Timeline,
+        Char('X'),
+        NONE,
+        Action::PlaybackSpeed,
+        "X",
+        "Audio playback speed",
     ),
     bind(
         Timeline,

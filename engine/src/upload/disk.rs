@@ -420,7 +420,7 @@ mod tests {
         assert!(prepare(&file, Some(2000)).is_ok());
         assert_eq!(
             prepare(&file, Some(1999)).err().unwrap(),
-            "big.bin is too large: 2.0 kB, the server takes up to 2.0 kB"
+            "big.bin is too large: 2.0 kB, the server takes up to 1.9 kB"
         );
     }
 

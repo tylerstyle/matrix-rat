@@ -15,9 +15,9 @@
 //! rules ([`audio`]), the native text field rules ([`field`]), the file rules
 //! ([`files`]), the key bar and its Ctrl/Alt latch ([`keybar`]), the keys ([`keys`]),
 //! browser notifications ([`notify`]), the page's words ([`page`]), the cell under the
-//! pointer ([`pointer`]), the storage over a map ([`storage`]), the update prompt's state
-//! ([`update`]) and the visual viewport geometry ([`viewport`]). What touches the page is
-//! wasm32's only.
+//! pointer ([`pointer`]), pushes while the app is closed ([`push`]), the storage over a
+//! map ([`storage`]), the update prompt's state ([`update`]) and the visual viewport
+//! geometry ([`viewport`]). What touches the page is wasm32's only.
 //!
 //! The page runs live sessions (or `?demo`) with keyboard, mouse, touch, paste, files,
 //! half-block pictures, voice and audio messages played in its own `<audio>` element
@@ -41,6 +41,7 @@ pub mod notify;
 pub mod page;
 pub mod pictures;
 pub mod pointer;
+pub mod push;
 pub mod storage;
 pub mod update;
 pub mod video;
@@ -68,6 +69,8 @@ mod lock;
 mod notify_dom;
 #[cfg(target_family = "wasm")]
 mod pictures_dom;
+#[cfg(target_family = "wasm")]
+mod push_dom;
 #[cfg(target_family = "wasm")]
 mod service_worker;
 #[cfg(target_family = "wasm")]

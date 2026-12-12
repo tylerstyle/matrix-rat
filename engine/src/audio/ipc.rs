@@ -65,6 +65,13 @@ pub fn command(control: Control) -> Option<Vec<u8>> {
         Control::Seek(secs) => {
             Some(format!("{{\"command\":[\"seek\",{secs},\"relative\"]}}\n").into_bytes())
         }
+        Control::SetSpeed(speed) => Some(
+            format!(
+                "{{\"command\":[\"set_property\",\"speed\",{}]}}\n",
+                speed.mpv_value()
+            )
+            .into_bytes(),
+        ),
         Control::Stop => None,
     }
 }
@@ -196,6 +203,26 @@ mod tests {
             command(Control::Seek(-5)).unwrap(),
             b"{\"command\":[\"seek\",-5,\"relative\"]}\n"
         );
+        for (speed, expected) in [
+            (
+                super::super::PlaybackSpeed::X1,
+                b"{\"command\":[\"set_property\",\"speed\",1]}\n".as_slice(),
+            ),
+            (
+                super::super::PlaybackSpeed::X1_25,
+                b"{\"command\":[\"set_property\",\"speed\",1.25]}\n".as_slice(),
+            ),
+            (
+                super::super::PlaybackSpeed::X1_5,
+                b"{\"command\":[\"set_property\",\"speed\",1.5]}\n".as_slice(),
+            ),
+            (
+                super::super::PlaybackSpeed::X2,
+                b"{\"command\":[\"set_property\",\"speed\",2]}\n".as_slice(),
+            ),
+        ] {
+            assert_eq!(command(Control::SetSpeed(speed)).unwrap(), expected);
+        }
         assert_eq!(command(Control::Stop), None);
         let observed: Vec<Value> = OBSERVE
             .split(|byte| *byte == b'\n')

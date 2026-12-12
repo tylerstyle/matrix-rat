@@ -22,7 +22,7 @@ use std::fmt;
 use super::{App, OsRequest};
 use crate::action::Action;
 use crate::files;
-use crate::images::human_size;
+use crate::images::{human_size_down, human_size_up};
 use crate::input::{KeyCode, KeyEvent, KeyModifiers};
 use crate::keymap::Context;
 use crate::matrix::MatrixCmd;
@@ -125,17 +125,19 @@ fn cannot_play_format(format: Format) -> String {
     )
 }
 
+/// The size rounded up and the limit down (`upload::too_large_for_limit`): the one never
+/// reads as the other.
 fn too_large_message(name: &str, size: Option<u64>, max_bytes: u64, phone: bool) -> String {
     let scope = if phone { " on phones" } else { "" };
     match size {
         Some(size) => format!(
             "{name} is {}, too large for the browser (limit {}{scope}). Open it in the terminal app or another Matrix client instead.",
-            human_size(size),
-            human_size(max_bytes),
+            human_size_up(size),
+            human_size_down(max_bytes),
         ),
         None => format!(
             "{name} is too large for the browser (over {}{scope}). Open it in the terminal app or another Matrix client instead.",
-            human_size(max_bytes),
+            human_size_down(max_bytes),
         ),
     }
 }
@@ -625,7 +627,7 @@ impl App {
                 reason = "lookup_popup_global only returns Action::Quit or Action::Suspend"
             )]
             match action {
-                Action::Quit => self.should_quit = true,
+                Action::Quit => self.quit_asked(),
                 Action::Suspend => {
                     self.stop_audio();
                     self.stop_recording();

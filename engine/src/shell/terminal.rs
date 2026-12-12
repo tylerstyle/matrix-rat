@@ -235,7 +235,9 @@ pub fn ask_for_doctor(images: crate::config::ImageMode) -> Result<(bool, crate::
 /// over SSH. Terminals that do not support it ignore it.
 pub fn copy_to_clipboard(text: &str) -> Result<()> {
     let mut out = io::stdout();
-    write!(out, "\x1b]52;c;{}\x1b\\", base64(text.as_bytes()))?;
+    // What is copied can be a secret (a recovery key): its encoded form is wiped too.
+    let encoded = zeroize::Zeroizing::new(base64(text.as_bytes()));
+    write!(out, "\x1b]52;c;{}\x1b\\", encoded.as_str())?;
     out.flush()?;
     Ok(())
 }
@@ -429,10 +431,13 @@ fn carry_out(requests: Vec<OsRequest>, notice_icons: &icon_cache::IconCache) {
             OsRequest::RequestNotificationPermission
             | OsRequest::PickFiles { .. }
             | OsRequest::Download { .. }
+            | OsRequest::DownloadSecret { .. }
             | OsRequest::ReadClipboard { .. }
             | OsRequest::EstimateStorage { .. } => {}
             // The browser's: the terminal's app never asks for them.
             OsRequest::Navigate(_)
+            | OsRequest::PushSubscribe { .. }
+            | OsRequest::PushUnsubscribe { .. }
             | OsRequest::Reload
             | OsRequest::ApplyUpdate
             | OsRequest::DecodeImage { .. }
@@ -708,6 +713,7 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                 clear(&mut terminal)?;
                 app.mark_dirty();
             }
+            // A recovery key goes this way too: wiped once it is written.
             if let Some(text) = app.take_pending_copy() {
                 copy_to_clipboard(&text)?;
             }
@@ -1050,6 +1056,7 @@ mod tests {
                 player: Player::for_test("/bin/true".into(), kind),
                 file: std::sync::Arc::new(file),
                 socket: None,
+                speed: crate::audio::PlaybackSpeed::X1,
                 control: receiver,
             }
         };

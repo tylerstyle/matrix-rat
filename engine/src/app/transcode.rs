@@ -260,21 +260,22 @@ impl App {
     /// meant, and is not named as if it were.
     #[cfg(any(not(target_family = "wasm"), test))]
     fn converted_too_large(&mut self, conversion: &Conversion, limit: Option<u64>) {
-        use crate::images::human_size;
+        use crate::images::human_size_down;
         let converted = transcode::converted_name(&conversion.name);
+        // The limit rounded down: "larger than" it stays true.
         let than = match (limit, self.attach.limit) {
             (Some(limit), Some(now)) if limit == now => "the server takes".to_owned(),
             (Some(limit), _) => format!(
                 "{} (the server's limit when the conversion started)",
-                human_size(limit)
+                human_size_down(limit)
             ),
             (None, None) => format!(
                 "{} (the server's limit is not known)",
-                human_size(upload::FALLBACK_LIMIT)
+                human_size_down(upload::FALLBACK_LIMIT)
             ),
             (None, Some(_)) => format!(
                 "{} (the server's limit was not known when the conversion started)",
-                human_size(upload::FALLBACK_LIMIT)
+                human_size_down(upload::FALLBACK_LIMIT)
             ),
         };
         self.show_toast(format!(

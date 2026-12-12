@@ -127,6 +127,8 @@ pub enum Act {
     Pause,
     /// To this many seconds.
     SeekTo(f64),
+    /// Change `playbackRate` (keeping pitch).
+    SetSpeed(f64),
     Stop,
 }
 
@@ -240,6 +242,7 @@ impl Out {
             AudioControl::Seek(by) => {
                 Act::SeekTo(seek_target(element.current, element.duration, by))
             }
+            AudioControl::SetSpeed(speed) => Act::SetSpeed(speed.factor()),
             AudioControl::Stop => Act::Stop,
         })
     }
@@ -509,6 +512,14 @@ mod tests {
         assert_eq!(
             out.control(1, AudioControl::Seek(5), element(8.0, 10.0, false)),
             Some(Act::SeekTo(10.0))
+        );
+        assert_eq!(
+            out.control(
+                1,
+                AudioControl::SetSpeed(matrix_rat_engine::engine::PlaybackSpeed::X1_5),
+                at
+            ),
+            Some(Act::SetSpeed(1.5))
         );
         assert_eq!(out.control(1, AudioControl::Stop, at), Some(Act::Stop));
         // A sound it no longer has.

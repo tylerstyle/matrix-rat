@@ -7,6 +7,7 @@ use nucleo_matcher::{Config, Matcher, Utf32Str};
 
 use crate::action::{Action, Pane};
 use crate::app::ComposeMode;
+use crate::identity::{Offer, Warning};
 use crate::keymap;
 use crate::lineedit::LineEdit;
 use crate::modal::Setting;
@@ -170,7 +171,7 @@ pub struct MessageCaps {
     pub undecryptable: bool,
 }
 
-/// What `x` and `Space` would do: voice and audio played in the app.
+/// What `x`, `Space` and `X` would do: voice and audio played in the app.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AudioCaps {
     /// Something plays (or loads): `x` stops it, unless another such message is selected.
@@ -182,6 +183,11 @@ pub struct AudioCaps {
     /// What plays can be paused (mpv), and whether it is.
     pub can_pause: bool,
     pub paused: bool,
+    /// Current playback speed setting (`1×`, `1.25×`, `1.5×`, `2×`).
+    pub speed: crate::audio::PlaybackSpeed,
+    /// Why playback speed cannot be changed here (e.g. `paplay`, SSH, no player); `None`
+    /// when supported (`mpv`, `ffplay`, or browser).
+    pub speed_refused: Option<&'static str>,
 }
 
 impl AudioCaps {
@@ -193,6 +199,8 @@ impl AudioCaps {
         selected: false,
         can_pause: false,
         paused: false,
+        speed: crate::audio::PlaybackSpeed::X1,
+        speed_refused: None,
     };
 }
 
@@ -460,6 +468,11 @@ pub struct PaletteContext {
     /// Why recording a voice message is not offered here, in a few words; `None`
     /// where it is.
     pub record_refused: Option<&'static str>,
+    /// The browser's "Notifications when closed": the value, or why it cannot be
+    /// switched here, in a few words.
+    pub push_when_closed: &'static str,
+    /// Whether that row can be switched now.
+    pub push_switchable: bool,
     /// What the settings show for the summary command.
     pub summary_command: String,
     /// Why catching up is not on offer (no summary command, or one that is not
@@ -482,6 +495,10 @@ pub struct PaletteContext {
     pub connection: &'static str,
     pub verify_status: &'static str,
     pub backup_status: &'static str,
+    /// Why recovery cannot be set up from here, or a new recovery key made, in a few
+    /// words; `None` where it can.
+    pub recovery_set_up_refused: Option<&'static str>,
+    pub recovery_reset_refused: Option<&'static str>,
     pub ignored_users: usize,
     pub wanted_theme: String,
     pub theme_dark: Option<String>,
@@ -506,8 +523,14 @@ pub struct PaletteContext {
     pub can_open_call: bool,
     /// Whether an incoming call is currently ringing.
     pub ringing_call: bool,
+    /// The open room's banner about people whose identity changed, if it has one.
+    pub identity: Option<crate::identity::Offer>,
     /// Whether there is a previously visited room to switch back to.
     pub has_last_room: bool,
+    /// Whether the open room was replaced by a room it names (it has a tombstone).
+    pub has_successor: bool,
+    /// Whether the open room continues an older room (it was made by an upgrade).
+    pub has_predecessor: bool,
     /// Effective keymap for displaying dynamic shortcuts.
     pub keymap: keymap::Keymap,
 }
@@ -545,6 +568,7 @@ impl std::fmt::Debug for PaletteContext {
             .field("notifications", &self.notifications)
             .field("notification_permission", &self.notification_permission)
             .field("recording", &self.recording)
+            .field("push_switchable", &self.push_switchable)
             .field("can_play_voice_note", &self.can_play_voice_note)
             .field("playing_voice_note", &self.playing_voice_note)
             .field("audio", &self.audio)
@@ -552,6 +576,8 @@ impl std::fmt::Debug for PaletteContext {
             .field("connection", &self.connection)
             .field("verify_status", &self.verify_status)
             .field("backup_status", &self.backup_status)
+            .field("recovery_set_up_refused", &self.recovery_set_up_refused)
+            .field("recovery_reset_refused", &self.recovery_reset_refused)
             .field("ignored_users", &self.ignored_users)
             .field("themes", &self.themes.len())
             .field("filter_unread", &self.filter_unread)
@@ -566,7 +592,10 @@ impl std::fmt::Debug for PaletteContext {
             .field("update_offer", &self.update_offer)
             .field("can_open_call", &self.can_open_call)
             .field("ringing_call", &self.ringing_call)
+            .field("identity", &self.identity)
             .field("has_last_room", &self.has_last_room)
+            .field("has_successor", &self.has_successor)
+            .field("has_predecessor", &self.has_predecessor)
             .finish_non_exhaustive()
     }
 }
@@ -951,6 +980,12 @@ fn collect_actions(ctx: &PaletteContext, out: &mut Vec<Entry>) {
         Action::InviteUser,
         Action::CancelCompose,
         Action::DeclineCall,
+        Action::GoToNewRoom,
+        Action::GoToOldRoom,
+        // Named after the person, and only while someone's identity changed.
+        Action::IdentityChanges,
+        Action::AcceptIdentity,
+        Action::WithdrawVerification,
     ];
     for binding in active_bindings {
         if include_keymap_action(binding.action) == ActionInclusion::Skip {
@@ -1316,12 +1351,68 @@ fn collect_actions(ctx: &PaletteContext, out: &mut Vec<Entry>) {
             0,
         );
     }
+    // A replaced room, and the room that replaced it: where it is one of them, or
+    // where the user gave the action a key.
+    for (action, there) in [
+        (Action::GoToNewRoom, ctx.has_successor),
+        (Action::GoToOldRoom, ctx.has_predecessor),
+    ] {
+        if there || ctx.keymap.label_for(action).is_some() {
+            let description = keymap::action_spec(action).map_or("", |spec| spec.description);
+            let (title, aliases) = action_meta(action, description, ctx);
+            push_entry(
+                out,
+                Target::Action(action),
+                Category::Action,
+                &*title,
+                key_of(action),
+                &*title,
+                aliases,
+                action_enabled(action, ctx),
+                0,
+            );
+        }
+    }
+    collect_identity_actions(ctx, out);
     collect_gallery_action(ctx, out);
     collect_room_text_actions(ctx, out);
 }
 
 /// The room's gallery of pictures, videos and files: listed whether a key is bound
 /// to it or not (none is by default).
+/// What to do about people whose identity changed: offered while the open room says
+/// so (or a key is bound to it), the one person named.
+fn collect_identity_actions(ctx: &PaletteContext, out: &mut Vec<Entry>) {
+    for action in [
+        Action::AcceptIdentity,
+        Action::WithdrawVerification,
+        Action::IdentityChanges,
+    ] {
+        let key = ctx.keymap.label_for(action).map(str::to_owned);
+        if ctx.identity.is_none() && key.is_none() {
+            continue;
+        }
+        let description = keymap::action_spec(action).map_or("", |spec| spec.description);
+        let (title, aliases) = action_meta(action, description, ctx);
+        let enabled = action_enabled(action, ctx);
+        // With one person, only the way that fits them is offered.
+        if !enabled && key.is_none() {
+            continue;
+        }
+        push_entry(
+            out,
+            Target::Action(action),
+            Category::Action,
+            title.clone(),
+            key,
+            title,
+            aliases,
+            enabled,
+            u8::from(!action_contextual(action, ctx)),
+        );
+    }
+}
+
 fn collect_gallery_action(ctx: &PaletteContext, out: &mut Vec<Entry>) {
     let action = Action::OpenGallery;
     let description = keymap::action_spec(action).map_or("", |spec| spec.description);
@@ -1494,6 +1585,7 @@ fn include_keymap_action(action: Action) -> ActionInclusion {
         | Action::PlayAudio
         | Action::PlayVoiceNote
         | Action::PauseAudio
+        | Action::PlaybackSpeed
         | Action::Transcribe
         | Action::Translate
         | Action::TranscribeAgain
@@ -1508,7 +1600,14 @@ fn include_keymap_action(action: Action) -> ActionInclusion {
         | Action::DeclineCall
         | Action::LastRoom
         | Action::JumpToDate
-        | Action::SendNotice => ActionInclusion::Include,
+        | Action::SendNotice
+        | Action::GoToNewRoom
+        | Action::GoToOldRoom
+        | Action::IdentityChanges
+        | Action::AcceptIdentity
+        | Action::WithdrawVerification => ActionInclusion::Include,
+        // The list's own controls, for its rows.
+        Action::Identity(_) => ActionInclusion::Skip,
     }
 }
 
@@ -1553,6 +1652,7 @@ fn action_enabled(action: Action, ctx: &PaletteContext) -> bool {
         Action::Save | Action::OpenExternal => sel.can_save || ctx.viewer_saves,
         Action::PlayAudio => ctx.audio.can_play || ctx.audio.active,
         Action::PauseAudio => ctx.audio.can_pause,
+        Action::PlaybackSpeed => ctx.audio.speed_refused.is_none(),
         Action::Transcribe => ctx.notes.transcribe.possible(),
         Action::TranscribeAgain => ctx.notes.transcribe_again,
         Action::TranslateAgain => ctx.notes.translate_again,
@@ -1592,7 +1692,25 @@ fn action_enabled(action: Action, ctx: &PaletteContext) -> bool {
         Action::ApplyUpdate => ctx.platform.is_browser() && ctx.update_offer,
         Action::OpenCall => ctx.can_open_call,
         Action::DeclineCall => ctx.ringing_call,
+        Action::IdentityChanges => ctx.identity.is_some(),
+        Action::AcceptIdentity => !matches!(
+            ctx.identity,
+            None | Some(Offer::One {
+                warning: Warning::VerifiedChanged,
+                ..
+            })
+        ),
+        Action::WithdrawVerification => !matches!(
+            ctx.identity,
+            None | Some(Offer::One {
+                warning: Warning::Changed,
+                ..
+            })
+        ),
+        Action::Identity(_) => false,
         Action::LastRoom => ctx.has_last_room,
+        Action::GoToNewRoom => ctx.has_successor,
+        Action::GoToOldRoom => ctx.has_predecessor,
         Action::JumpToDate | Action::SendNotice => {
             ctx.has_room
                 && !in_pending
@@ -1713,6 +1831,22 @@ fn action_meta<'a>(
                 "Pause audio"
             }),
             &["sound", "voice message"],
+        ),
+        Action::PlaybackSpeed => (
+            match ctx.audio.speed_refused {
+                Some(why) => Cow::Owned(format!("{description} ({why})")),
+                None => Cow::Owned(format!("{description} ({})", ctx.audio.speed.label())),
+            },
+            &[
+                "playback speed",
+                "speed",
+                "faster",
+                "slower",
+                "voice message",
+                "1.25x",
+                "1.5x",
+                "2x",
+            ],
         ),
         // Greyed with the reason where it is not set up.
         Action::Transcribe => (
@@ -1928,7 +2062,82 @@ fn action_meta<'a>(
             Cow::Borrowed(description),
             &["notice", "/notice", "m.notice", "muted", "bot"],
         ),
+        Action::GoToNewRoom => (
+            Cow::Borrowed("Go to new room"),
+            &[
+                "replaced",
+                "upgraded",
+                "tombstone",
+                "continues in",
+                "successor",
+            ],
+        ),
+        Action::GoToOldRoom => (
+            Cow::Borrowed("Go to old room"),
+            &[
+                "replaced",
+                "upgraded",
+                "predecessor",
+                "previous room",
+                "history",
+            ],
+        ),
+        Action::IdentityChanges => (Cow::Borrowed(description), IDENTITY_ALIASES),
+        Action::AcceptIdentity => (
+            match &ctx.identity {
+                Some(Offer::One {
+                    name,
+                    warning: Warning::Changed,
+                }) => Cow::Owned(format!("Accept {}'s new identity", palette_name(name))),
+                Some(
+                    Offer::One {
+                        warning: Warning::VerifiedChanged,
+                        ..
+                    }
+                    | Offer::Many(_),
+                )
+                | None => Cow::Borrowed(description),
+            },
+            IDENTITY_ALIASES,
+        ),
+        Action::WithdrawVerification => (
+            match &ctx.identity {
+                Some(Offer::One {
+                    name,
+                    warning: Warning::VerifiedChanged,
+                }) => Cow::Owned(format!(
+                    "Withdraw the verification of {}",
+                    palette_name(name)
+                )),
+                Some(
+                    Offer::One {
+                        warning: Warning::Changed,
+                        ..
+                    }
+                    | Offer::Many(_),
+                )
+                | None => Cow::Borrowed(description),
+            },
+            IDENTITY_ALIASES,
+        ),
+        Action::Identity(_) => (Cow::Borrowed(description), &[]),
     }
+}
+
+/// What the entries about changed identities are found by, besides their titles.
+const IDENTITY_ALIASES: &[&str] = &[
+    "identity",
+    "identity changed",
+    "keys changed",
+    "new keys",
+    "trust",
+    "security",
+    "verification",
+];
+
+/// A person's name in an entry's title: short enough to leave the words around it.
+fn palette_name(name: &str) -> String {
+    crate::text::truncate(name, 32)
 }
 
 /// The palette's name for transcribing or translating: what it would do now, or why it
@@ -1954,6 +2163,18 @@ fn action_contextual(action: Action, ctx: &PaletteContext) -> bool {
     if action == Action::DeclineCall {
         return ctx.ringing_call;
     }
+    if action == Action::GoToNewRoom {
+        return ctx.has_successor;
+    }
+    if action == Action::GoToOldRoom {
+        return ctx.has_predecessor;
+    }
+    if matches!(
+        action,
+        Action::IdentityChanges | Action::AcceptIdentity | Action::WithdrawVerification
+    ) {
+        return ctx.identity.is_some();
+    }
     match ctx.focus {
         Pane::Timeline => matches!(
             action,
@@ -1969,6 +2190,7 @@ fn action_contextual(action: Action, ctx: &PaletteContext) -> bool {
                 | Action::OpenExternal
                 | Action::PlayAudio
                 | Action::PauseAudio
+                | Action::PlaybackSpeed
                 | Action::Transcribe
                 | Action::Translate
                 | Action::TranscribeAgain
@@ -2296,6 +2518,19 @@ fn collect_settings(ctx: &PaletteContext, out: &mut Vec<Entry>) {
             enabled: true,
         },
         SettingItem {
+            target: Target::Action(Action::Setting(Setting::PushWhenClosed)),
+            title: Setting::PushWhenClosed.label(),
+            hint: Some(ctx.push_when_closed.to_owned()),
+            aliases: &[
+                "web push",
+                "push notifications",
+                "background notifications",
+                "closed app",
+                "setting",
+            ],
+            enabled: ctx.push_switchable,
+        },
+        SettingItem {
             target: Target::Action(Action::Setting(Setting::RoomsBar)),
             title: Setting::RoomsBar.label(),
             hint: Some(switch(ctx.rooms_bar)),
@@ -2412,6 +2647,25 @@ fn collect_settings(ctx: &PaletteContext, out: &mut Vec<Entry>) {
             enabled: true,
         },
         SettingItem {
+            target: Target::Action(Action::Setting(Setting::PlaybackSpeed)),
+            title: Setting::PlaybackSpeed.label(),
+            hint: Some(match ctx.audio.speed_refused {
+                Some(why) => format!("{} ({why})", ctx.audio.speed.label()),
+                None => ctx.audio.speed.label().to_owned(),
+            }),
+            aliases: &[
+                "audio speed",
+                "speed",
+                "voice messages",
+                "faster",
+                "1.25x",
+                "1.5x",
+                "2x",
+                "setting",
+            ],
+            enabled: ctx.audio.speed_refused.is_none(),
+        },
+        SettingItem {
             target: Target::Action(Action::Setting(Setting::AudioRecorder)),
             title: Setting::AudioRecorder.label(),
             hint: Some(ctx.audio_recorder.clone()),
@@ -2523,6 +2777,31 @@ fn collect_settings(ctx: &PaletteContext, out: &mut Vec<Entry>) {
                 "setting",
             ],
             enabled: ctx.connected,
+        },
+        SettingItem {
+            target: Target::Action(Action::Devices(crate::devices::Click::SetUpRecovery)),
+            title: "Set up key backup and recovery…",
+            hint: ctx.recovery_set_up_refused.map(str::to_owned),
+            aliases: &[
+                "recovery key",
+                "secure backup",
+                "key storage",
+                "enable backup",
+                "encryption",
+            ],
+            enabled: ctx.connected && ctx.recovery_set_up_refused.is_none(),
+        },
+        SettingItem {
+            target: Target::Action(Action::Devices(crate::devices::Click::ResetRecoveryKey)),
+            title: "Reset recovery key…",
+            hint: ctx.recovery_reset_refused.map(str::to_owned),
+            aliases: &[
+                "new recovery key",
+                "change recovery key",
+                "lost recovery key",
+                "encryption",
+            ],
+            enabled: ctx.connected && ctx.recovery_reset_refused.is_none(),
         },
         SettingItem {
             target: Target::Action(Action::Devices(crate::devices::Click::Export)),
@@ -2720,6 +2999,8 @@ mod tests {
             record_voice: false,
             record_voice_supported: false,
             record_refused: None,
+            push_when_closed: "not available",
+            push_switchable: false,
             summary_command: "not set".to_owned(),
             no_summary: Some("set summary_command first"),
             recording: false,
@@ -2734,12 +3015,17 @@ mod tests {
             connection: "demo data",
             verify_status: "unknown",
             backup_status: "unknown",
+            recovery_set_up_refused: Some("status not known yet"),
+            recovery_reset_refused: Some("status not known yet"),
             ignored_users: 0,
             target: Some(("rust".to_owned(), crate::model::RoomKind::Room)),
             update_offer: false,
             can_open_call: false,
             ringing_call: false,
+            identity: None,
             has_last_room: false,
+            has_successor: false,
+            has_predecessor: false,
             wanted_theme: "rat-dark".to_owned(),
             theme_dark: None,
             theme_light: None,

@@ -1,6 +1,7 @@
 //! Application state and input handling. The event loop is the shell's (`shell::terminal`).
 
 mod attach;
+mod big_upload;
 mod code;
 pub mod collect;
 mod commands;
@@ -14,6 +15,7 @@ mod external_editor;
 mod files;
 mod gallery;
 pub mod global_search;
+mod identity;
 #[cfg(test)]
 mod inventory;
 mod keybinds;
@@ -33,6 +35,9 @@ mod platform;
 mod playback;
 mod poll;
 mod previews;
+mod push;
+mod recovery;
+mod replaced;
 mod rooms;
 mod rooms_bar;
 mod safety;
@@ -66,6 +71,7 @@ use crate::action::{Action, Dir, Pane};
 use crate::composer::Composer;
 use crate::config::Config;
 use crate::format::Outgoing;
+use crate::identity::Warning;
 use crate::input::{
     InputEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
     MouseEventKind,
@@ -75,9 +81,7 @@ use crate::lineedit::{EditKeys, EditOutcome, LineEdit};
 use crate::matrix::{
     MatrixCmd, MatrixEvent, MatrixHandle, RecoveryStatus, RoomCategory, RoomSummary, SyncStatus,
 };
-use crate::modal::{
-    EmojiPicker, LoginForm, Modal, Pick, RecoveryForm, ReportForm, Setting, SettingsMenu,
-};
+use crate::modal::{EmojiPicker, LoginForm, Modal, Pick, ReportForm, Setting, SettingsMenu};
 use crate::model::{
     ItemRef, Message, MsgKind, OWN_NAME, Reaction, Room, RoomKind, SendState, demo_rooms,
 };
@@ -138,6 +142,17 @@ pub enum OsRequest {
     /// Ask the browser for notification permission (emitted from "Allow notifications"
     /// inside a user gesture; ignored by the terminal shell).
     RequestNotificationPermission,
+    /// The browser's: subscribe for pushes with the gateway's key (asking for
+    /// notifications first where they are not allowed yet, inside the user's gesture),
+    /// keeping a subscription made with this key, and answer
+    /// `App::on_push_subscribed`. The terminal never gets it.
+    PushSubscribe {
+        request: u64,
+        key: [u8; crate::push::KEY_LEN],
+    },
+    /// The browser's: drop the subscription for pushes, if there is one, and answer
+    /// `App::on_push_unsubscribed` with it. The terminal never gets it.
+    PushUnsubscribe { request: u64 },
     /// The browser's: the page goes to this address (a login by the browser, to the
     /// account service). The terminal never gets it.
     Navigate(String),
@@ -159,6 +174,13 @@ pub enum OsRequest {
         name: String,
         mime: String,
         bytes: Vec<u8>,
+    },
+    /// [`OsRequest::Download`] of a text that is secret (the recovery key, from the key
+    /// backup popup): a `text/plain` file under `name`. The text is wiped from memory
+    /// when the request is dropped, once handed to the browser.
+    DownloadSecret {
+        name: String,
+        text: zeroize::Zeroizing<String>,
     },
     /// Read plain text from the browser clipboard (`navigator.clipboard.readText()`)
     /// inside a user gesture (the composer menu's or key bar's "Paste" entry on mobile
@@ -208,6 +230,7 @@ pub enum OsRequest {
         bytes: Vec<u8>,
         mime: &'static str,
         voice: bool,
+        speed: crate::audio::PlaybackSpeed,
     },
     /// The browser's: play an unsent recorded voice-message preview `bytes` (`audio/ogg`)
     /// as sound `id` WITHOUT setting Media Session / lock-screen metadata. The terminal
@@ -216,6 +239,7 @@ pub enum OsRequest {
         id: u64,
         bytes: Vec<u8>,
         mime: &'static str,
+        speed: crate::audio::PlaybackSpeed,
     },
     /// The browser's: pause or go on, move, or stop sound `id`. The terminal never gets
     /// it.
@@ -275,6 +299,9 @@ pub enum UpdateBanner {
     SyncReload,
 }
 
+/// Whether a room (by its id) is the one sought: `App::set_startup_room`.
+pub type RoomTest = Box<dyn Fn(&str) -> bool>;
+
 /// Maximum number of concurrent in-flight `OsRequest::ReadClipboard` requests remembered
 /// before the oldest entry is evicted.
 pub(super) const MAX_PENDING_PASTES: usize = 4;
@@ -288,6 +315,12 @@ impl std::fmt::Debug for OsRequest {
             Self::RaiseWindow(_) => "RaiseWindow",
             Self::ClearNoticeIcons => "ClearNoticeIcons",
             Self::RequestNotificationPermission => "RequestNotificationPermission",
+            Self::PushSubscribe { request, .. } => {
+                return write!(f, "PushSubscribe(request {request})");
+            }
+            Self::PushUnsubscribe { request } => {
+                return write!(f, "PushUnsubscribe(request {request})");
+            }
             Self::Navigate(_) => "Navigate",
             Self::Reload => "Reload",
             Self::PickFiles {
@@ -303,6 +336,7 @@ impl std::fmt::Debug for OsRequest {
             Self::Download { bytes, .. } => {
                 return write!(f, "Download({} bytes)", bytes.len());
             }
+            Self::DownloadSecret { .. } => "DownloadSecret",
             Self::ReadClipboard { .. } => "ReadClipboard",
             Self::EstimateStorage { generation } => {
                 return write!(f, "EstimateStorage({generation})");
@@ -345,6 +379,7 @@ impl std::fmt::Debug for OsRequest {
                 bytes,
                 mime,
                 voice,
+                speed,
             } => {
                 return f
                     .debug_struct("PlayAudio")
@@ -352,14 +387,21 @@ impl std::fmt::Debug for OsRequest {
                     .field("bytes_len", &bytes.len())
                     .field("mime", mime)
                     .field("voice", voice)
+                    .field("speed", speed)
                     .finish();
             }
-            Self::PlayVoicePreview { id, bytes, mime } => {
+            Self::PlayVoicePreview {
+                id,
+                bytes,
+                mime,
+                speed,
+            } => {
                 return f
                     .debug_struct("PlayVoicePreview")
                     .field("id", id)
                     .field("bytes_len", &bytes.len())
                     .field("mime", mime)
+                    .field("speed", speed)
                     .finish();
             }
             Self::AudioControl { id, control } => {
@@ -582,6 +624,9 @@ pub struct App {
     pub(crate) own_profile: Option<crate::matrix::OwnProfile>,
     user_info_requests: u64,
     recovery_prompted: bool,
+    /// This device needs the recovery key, and the popup that asks for it has not opened
+    /// yet: it waits for a pause in the typing (`recovery_prompt_tick`).
+    recovery_due: bool,
     /// Counts timeline requests; see `request_timeline`.
     generation: u64,
     /// Monotonic allocator shared by live timeline opens and speculative `/context` jumps.
@@ -632,8 +677,9 @@ pub struct App {
     pub(crate) history_run: crate::matrix::HistoryRun,
     /// Whether clicks go to the app; the event loop applies changes to the terminal.
     pub(crate) mouse: bool,
-    /// Text on its way to the system clipboard; the event loop sends it.
-    pub(crate) pending_copy: Option<String>,
+    /// Text on its way to the system clipboard; the event loop sends it. It may be a
+    /// recovery key: wiped from memory once sent, replaced, or dropped.
+    pub(crate) pending_copy: Option<zeroize::Zeroizing<String>>,
     /// How notifications are shown, and the mode to return to when switched back on.
     pub(crate) notify_mode: crate::notify::NotifyMode,
     notify_mode_on: crate::notify::NotifyMode,
@@ -658,6 +704,8 @@ pub struct App {
     pub(crate) text_size: u8,
     /// Opt-in browser switch `"Record voice messages"` (off by default; terminal ignores).
     pub(crate) record_voice: bool,
+    /// The browser's "Notifications when closed" (Web Push), and what the server offers.
+    pub(crate) push: push::PushState,
     /// Which opening of the doctor the measurements asked for belong to (each opening
     /// counts up; an answer for another is dropped).
     pub(crate) doctor_generation: u64,
@@ -747,6 +795,8 @@ pub struct App {
     pub(crate) threads: thread::Threads,
     /// Files waiting in the composer to be sent.
     pub(crate) attach: attach::AttachState,
+    /// Big files of ours on their way in the browser, around the send queue.
+    pub(crate) big_uploads: big_upload::BigUploads,
     /// What of the unsent text is in the store, to have it back after a restart.
     drafts: drafts::Drafts,
     /// The "new" line of the open room, and rooms marked as unread by hand.
@@ -755,6 +805,8 @@ pub struct App {
     pub(crate) complete: complete::CompleteState,
     /// Joining, creating and leaving rooms.
     manage: rooms::ManageState,
+    /// Rooms replaced by others: left out of the list, and the way between them.
+    replaced: replaced::Replaced,
     /// Active key bindings and preset.
     pub(crate) keymap: Keymap,
     /// Monotonic counter for active/debounced global search requests.
@@ -765,6 +817,9 @@ pub struct App {
     pub(super) pending_date_jump: Option<(u64, String)>,
     /// Matrix link or address passed on the command line, opened once after login/rooms arrive.
     pub(crate) startup_target: Option<String>,
+    /// The browser's: a room named only by a test (the opaque tag of a notification that
+    /// was tapped), opened once the rooms are there, as `startup_target`.
+    pub(crate) startup_room: Option<RoomTest>,
     /// Since when the target's room has been missing from a list that counts as synced.
     startup_missing_since: Option<Instant>,
     /// How long such a room is waited for: right after a login the first lists are not
@@ -786,8 +841,13 @@ pub struct App {
     pub(crate) devices: crate::devices::DevicesState,
     /// The notification keywords popup's watch and requests (and the demo's list).
     pub(crate) keywords: crate::keywords::KeywordsState,
+    /// The people in the open room whose encryption identity changed, and the
+    /// answers on their way.
+    pub(crate) identities: crate::identity::Identities,
     /// The messages saved for later and their reminders.
     pub(crate) bookmarks: crate::saved::SavedState,
+    /// Recently used emoji kept on this device (`recent-emoji.json` / `mr.recent_emoji`).
+    pub(crate) recent_emoji: crate::emoji::RecentEmoji,
     /// Custom emoji and stickers from image packs.
     pub(crate) emotes: emotes::EmoteState,
     /// Voice and audio played in here: the player, and the sound there is.
@@ -877,17 +937,23 @@ impl std::fmt::Debug for App {
             .field("images", &self.images)
             .field("threads", &self.threads)
             .field("attach", &self.attach)
+            .field("big_uploads", &self.big_uploads)
             .field("drafts", &self.drafts)
             .field("unread", &self.unread)
             .field("complete", &self.complete)
             .field("manage", &self.manage)
+            .field("replaced", &self.replaced)
             .field("pending_jump", &self.pending_jump)
             .field("pending_date_jump", &self.pending_date_jump.is_some())
             .field("startup_target", &self.startup_target.is_some())
+            .field("startup_room", &self.startup_room.is_some())
+            .field("push", &self.push)
             .field("ignored_users", &self.ignored_users.len())
             .field("devices", &self.devices)
             .field("keywords", &self.keywords)
+            .field("identities", &self.identities)
             .field("bookmarks", &self.bookmarks)
+            .field("recent_emoji", &self.recent_emoji)
             .field("emotes", &self.emotes)
             .field("audio", &self.audio)
             .field("notes", &self.notes)
@@ -979,6 +1045,7 @@ impl App {
             app.probes.as_ref(),
             &config.audio_player,
             &config.audio_recorder,
+            config.audio_speed,
         );
         app.notes = notes::NotesState::new(config, app.probes.as_ref());
         app.collect
@@ -991,6 +1058,7 @@ impl App {
             .text_size
             .clamp(crate::config::TEXT_SIZE_MIN, crate::config::TEXT_SIZE_MAX);
         app.record_voice = config.record_voice;
+        app.push.wanted = config.push_when_closed;
         app.notify_mode = config.notifications;
         app.notify_auto = app.probes.notify_auto();
         if config.notifications != crate::notify::NotifyMode::Off {
@@ -1077,6 +1145,7 @@ impl App {
             own_profile: None,
             user_info_requests: 0,
             recovery_prompted: false,
+            recovery_due: false,
             generation: 0,
             next_gen: 0,
             auto_opened: true,
@@ -1112,6 +1181,7 @@ impl App {
             phone_enter: crate::config::PhoneEnter::Newline,
             text_size: crate::config::TEXT_SIZE_DEFAULT,
             record_voice: false,
+            push: Default::default(),
             doctor_generation: 0,
             previews: crate::previews::PreviewStore::default(),
             spaces: Vec::new(),
@@ -1158,15 +1228,18 @@ impl App {
             images: crate::images::ImageStore::new(crate::images::Graphics::halfblocks()),
             threads: Default::default(),
             attach: Default::default(),
+            big_uploads: Default::default(),
             drafts: Default::default(),
             unread: Default::default(),
             complete: Default::default(),
             manage: Default::default(),
+            replaced: Default::default(),
             keymap: Keymap::default(),
             search_gen: 0,
             pending_jump: None,
             pending_date_jump: None,
             startup_target: None,
+            startup_room: None,
             startup_missing_since: None,
             startup_room_wait: if cfg!(test) {
                 Duration::ZERO
@@ -1181,7 +1254,9 @@ impl App {
             dir_search_debounce: None,
             devices: Default::default(),
             keywords: Default::default(),
+            identities: Default::default(),
             bookmarks: Default::default(),
+            recent_emoji: Default::default(),
             emotes: Default::default(),
             audio: Default::default(),
             video: Default::default(),
@@ -1291,7 +1366,9 @@ impl App {
         let mut sent_sum = 0u128;
         let mut total_sum = 0u128;
         let mut consider = |room_idx: Option<usize>, m: &Message| {
+            // A big file's stand-in: counted below, in whichever room it goes to.
             if m.state == SendState::Sending
+                && m.local.is_none()
                 && (m.upload.is_some() || m.file.is_some() || m.image.is_some())
             {
                 first_room = first_room.or(room_idx);
@@ -1313,6 +1390,16 @@ impl App {
             let room_idx = self.open_index();
             for m in thread.room_messages() {
                 consider(room_idx, m);
+            }
+        }
+        for (room_idx, upload) in self.big_upload_progress() {
+            first_room = first_room.or(room_idx);
+            any = true;
+            if let Some((sent, total)) = upload
+                && total > 0
+            {
+                sent_sum += u128::from(sent.min(total));
+                total_sum += u128::from(total);
             }
         }
         if !any {
@@ -1445,6 +1532,12 @@ impl App {
         self.startup_target = target;
     }
 
+    /// The room for which `matches` holds, to open once the rooms are there (the
+    /// browser's: a tapped notification names its room only by an opaque tag).
+    pub fn set_startup_room(&mut self, matches: RoomTest) {
+        self.startup_room = Some(matches);
+    }
+
     /// Whether `Shift-Enter` is told from `Enter` here (in the terminal, its keyboard
     /// protocol), for the doctor's report.
     pub fn set_keyboard_enhanced(&mut self, enhanced: bool) {
@@ -1508,6 +1601,11 @@ impl App {
     /// when the sync keeps failing.
     fn apply_update(&mut self) {
         if !self.platform.is_browser() {
+            return;
+        }
+        // The page that loads again would not have the recovery key that is shown, or
+        // waits to be, or is being made: it is not shown again.
+        if self.recovery_holds_leaving(crate::recovery::Leave::Reload) {
             return;
         }
         match self.banner() {
@@ -1650,6 +1748,16 @@ impl App {
         self.should_quit = true;
     }
 
+    /// The user asked to quit (a key, the palette, a command, a menu). Quitting would
+    /// throw a recovery key away unseen: one on screen is saved first, and one being
+    /// made is left only when asked twice. (The shell ending the app, by a signal or a
+    /// closed window, is not held up: [`Self::quit`].)
+    pub(super) fn quit_asked(&mut self) {
+        if !self.recovery_holds_leaving(crate::recovery::Leave::Quit) {
+            self.should_quit = true;
+        }
+    }
+
     /// Whether something changed since the last frame, cleared by asking: the shell
     /// draws when it did.
     pub fn take_dirty(&mut self) -> bool {
@@ -1667,8 +1775,9 @@ impl App {
         std::mem::take(&mut self.repaint)
     }
 
-    /// Text for the system clipboard, for the shell to send.
-    pub fn take_pending_copy(&mut self) -> Option<String> {
+    /// Text for the system clipboard, for the shell to send. It may be a recovery key:
+    /// wiped from memory when the shell drops it.
+    pub fn take_pending_copy(&mut self) -> Option<zeroize::Zeroizing<String>> {
         self.pending_copy.take()
     }
 
@@ -1767,6 +1876,7 @@ impl App {
         {
             popup.notice = None;
         }
+        self.recovery_copy_failed();
         self.show_toast("Could not copy");
         self.dirty = true;
     }
@@ -1911,13 +2021,16 @@ impl App {
         if self.notification_permission == permission {
             return;
         }
-        self.notification_permission = permission;
+        let was = std::mem::replace(&mut self.notification_permission, permission);
         if self.platform.is_browser()
             && permission != crate::notify::NotificationPermission::Granted
         {
             self.pending_notices.clear();
             self.count_notices.clear();
             self.bookmarks.notices.clear();
+            if was == crate::notify::NotificationPermission::Granted {
+                self.on_push_permission_lost();
+            }
         }
         self.dirty = true;
     }
@@ -1990,10 +2103,13 @@ impl App {
                 OsRequest::RaiseWindow(_)
                 | OsRequest::ClearNoticeIcons
                 | OsRequest::RequestNotificationPermission
+                | OsRequest::PushSubscribe { .. }
+                | OsRequest::PushUnsubscribe { .. }
                 | OsRequest::Navigate(_)
                 | OsRequest::Reload
                 | OsRequest::PickFiles { .. }
                 | OsRequest::Download { .. }
+                | OsRequest::DownloadSecret { .. }
                 | OsRequest::ReadClipboard { .. }
                 | OsRequest::EstimateStorage { .. }
                 | OsRequest::ApplyUpdate
@@ -2323,6 +2439,10 @@ impl App {
             Setting::WindowTitle => switch(self.window_title),
             Setting::DownloadDir => crate::files::display(&self.download_dir()),
             Setting::AudioPlayer => self.audio.setting_text(),
+            Setting::PlaybackSpeed => match self.audio_speed_refused() {
+                Some(why) => format!("{} ({why})", self.audio.speed.label()),
+                None => self.audio.speed.label().to_owned(),
+            },
             Setting::AudioRecorder => self.audio.recorder_setting_text(),
             Setting::TranscribeCommand => self.notes.transcribe_text(),
             Setting::TranscribeModel => match self.notes.transcribe_model.trim() {
@@ -2355,6 +2475,7 @@ impl App {
                     "off".to_owned()
                 }
             }
+            Setting::PushWhenClosed => self.push_shown().value.to_owned(),
             Setting::Logout => self.user_id.clone().unwrap_or_default(),
         }
     }
@@ -2462,6 +2583,9 @@ impl App {
                 self.phone_enter = self.phone_enter.step(if delta < 0 { -1 } else { 1 });
                 self.save_setting("phone_enter", self.phone_enter.name());
             }
+            Setting::PlaybackSpeed => {
+                self.step_audio_speed(if delta < 0 { -1 } else { 1 });
+            }
             Setting::LinkPreviews => {
                 self.link_previews = self.link_previews.step(if delta < 0 { -1 } else { 1 });
                 self.save_setting("link_previews", self.link_previews.name());
@@ -2520,6 +2644,7 @@ impl App {
                     self.save_setting("notifications", self.notify_mode.name());
                 }
             }
+            Setting::PushWhenClosed => self.change_push(delta),
             Setting::RecordVoice => {
                 if !self.browser_voice_supported() {
                     self.record_voice = false;
@@ -2644,8 +2769,19 @@ impl App {
         {
             tracing::warn!(why = %crate::logsafe::kind_any(&err), "could not remove the saved messages");
         }
+        if self.bookmarks.stored
+            && let Err(err) = self
+                .storage
+                .remove(&Key::RecentEmoji, crate::storage::Removal::All)
+        {
+            tracing::warn!(why = %crate::logsafe::kind_any(&err), "could not remove recent emoji");
+        }
+        self.recent_emoji = Default::default();
         self.remove_all_notes();
         self.pending_pastes.clear();
+        // This device's subscription goes with the account (the worker removes its
+        // pusher before it logs out).
+        self.forget_push();
     }
 
     /// A message that deserves a notification arrived. It is shown unless the user is
@@ -2697,6 +2833,7 @@ impl App {
     /// names no room, and opens the list of saved messages.
     fn on_notice_click(&mut self, room_id: &str, event: Option<(String, Option<String>)>) {
         if self.logged_out
+            || self.recovery_key_shown()
             || matches!(
                 self.modal,
                 Some(Modal::Login(_) | Modal::Recovery(_) | Modal::Verify(_))
@@ -2896,6 +3033,7 @@ impl App {
         self.threads = Default::default();
         self.user_id = None;
         self.recovery_prompted = false;
+        self.recovery_due = false;
         self.verify = Default::default();
         self.logged_out = true;
         self.spaces.clear();
@@ -2918,6 +3056,8 @@ impl App {
         self.images.clear();
         self.previews.clear();
         self.attach.clear();
+        // The worker stops them with the session.
+        self.big_uploads.clear();
         self.drafts = Default::default();
         self.unread = Default::default();
         self.complete.reset_session();
@@ -2934,14 +3074,19 @@ impl App {
         bump_search_gen(&mut self.user_search_gen, &mut self.user_search_debounce);
         bump_search_gen(&mut self.dir_search_gen, &mut self.dir_search_debounce);
         self.devices = Default::default();
+        // A copy not sent yet may be the account's recovery key: wiped as it goes.
+        self.pending_copy = None;
         // The worker's watch ended with the session.
         self.keywords.watch = None;
+        self.push.reset_session();
+        self.identities.reset();
         // No reminder comes due over the login form, and what is saved there belongs
         // to the account that left: the list is read again when a session is up.
         self.bookmarks.store = Default::default();
         self.bookmarks.waiting.clear();
         self.bookmarks.notices.clear();
         self.bookmarks.confirm = None;
+        self.recent_emoji = Default::default();
         self.reset_emotes();
         self.ringing_call = None;
         if let Some(Modal::New(popup)) = &mut self.modal {
@@ -2969,6 +3114,7 @@ impl App {
                     | Modal::Details(_)
                     | Modal::Threads(_)
                     | Modal::Keywords(_)
+                    | Modal::Identities(_)
                     | Modal::Saved(_)
                     | Modal::Collect(_)
                     | Modal::Gallery(_)
@@ -3154,6 +3300,8 @@ impl App {
         }
         // Everything moves: the chat makes way.
         self.repaint = true;
+        // A replaced room kept in the list while it was open is left now.
+        self.hide_left_replaced();
     }
 
     fn open_room(&mut self, index: usize) {
@@ -3167,6 +3315,9 @@ impl App {
         self.timeline = TimelineState::default();
         self.row_cache = None;
         self.timeline_rev += 1;
+        // Its big uploads show at once, before its timeline comes again: their stand-ins
+        // were taken out of its messages while another room was open.
+        self.show_big_uploads();
         self.request_timeline();
         self.set_focus(Pane::Composer);
     }
@@ -3654,7 +3805,10 @@ impl App {
         }
         match crate::manage::parse_address(url) {
             Ok(crate::manage::Address::Event { room, event, .. }) => {
-                if let Some(index) = self.find_joined_room(&room) {
+                if let Some(index) = self
+                    .find_joined_room(&room)
+                    .or_else(|| self.reveal_replaced(&room))
+                {
                     let room_id = self.rooms[index].id.clone();
                     self.jump_to_event(room_id, event, None);
                 } else {
@@ -3662,7 +3816,10 @@ impl App {
                 }
             }
             Ok(crate::manage::Address::Room { target, via }) => {
-                if let Some(index) = self.find_joined_room(&target) {
+                if let Some(index) = self
+                    .find_joined_room(&target)
+                    .or_else(|| self.reveal_replaced(&target))
+                {
                     self.show_room(index);
                 } else {
                     self.open_room_preview(&target, via);
@@ -3750,22 +3907,39 @@ impl App {
         since.elapsed() >= self.startup_room_wait
     }
 
-    /// Opens `startup_target` once login/rooms/sync conditions allow it.
+    /// Opens `startup_target` (or `startup_room`) once login/rooms/sync conditions
+    /// allow it.
     pub fn maybe_open_startup_target(&mut self) {
-        let Some(raw) = self.startup_target.as_deref() else {
+        if self.startup_target.is_none() && self.startup_room.is_none() {
             return;
-        };
+        }
         if self.matrix.is_some()
             && (self.logged_out
                 || self.user_id.is_none()
                 || !self.rooms_received
-                || self.modal.is_some())
+                || self.modal.is_some()
+                || self.recovery_due)
         {
             // The wait for a missing room does not run behind a login or another
-            // popup: it starts again when the way is clear.
+            // popup (nor before the recovery key popup that waits for a pause in the
+            // typing): it starts again when the way is clear.
             self.startup_missing_since = None;
             return;
         }
+        if let Some(matches) = &self.startup_room {
+            if let Some(index) = self.rooms.iter().position(|room| matches(&room.id)) {
+                self.startup_room = None;
+                self.show_room(index);
+            } else if self.startup_room_is_missing() {
+                // Left since, or of an account that was here before: nothing to open.
+                self.startup_room = None;
+                self.show_toast("The room of that notification is not in your list");
+            }
+            return;
+        }
+        let Some(raw) = self.startup_target.as_deref() else {
+            return;
+        };
         let parsed = crate::manage::parse_address(raw);
         match parsed {
             Err(reason) => {
@@ -3773,7 +3947,10 @@ impl App {
                 self.show_toast(reason);
             }
             Ok(crate::manage::Address::Event { room, event, .. }) => {
-                if let Some(index) = self.find_joined_room(&room) {
+                if let Some(index) = self
+                    .find_joined_room(&room)
+                    .or_else(|| self.reveal_replaced(&room))
+                {
                     self.startup_target = None;
                     let room_id = self.rooms[index].id.clone();
                     self.jump_to_event(room_id, event, None);
@@ -3783,7 +3960,10 @@ impl App {
                 }
             }
             Ok(crate::manage::Address::Room { target, via }) => {
-                if let Some(index) = self.find_joined_room(&target) {
+                if let Some(index) = self
+                    .find_joined_room(&target)
+                    .or_else(|| self.reveal_replaced(&target))
+                {
                     self.startup_target = None;
                     self.show_room(index);
                 } else if self.startup_room_is_missing() {
@@ -3882,6 +4062,7 @@ impl App {
         self.maybe_load_newer();
         self.send_image_requests();
         self.send_preview_requests();
+        self.identity_watch();
     }
 
     /// Sends a read receipt, but only for what the user can actually be looking at:
@@ -4255,6 +4436,10 @@ impl App {
     }
 
     fn delete_message(&mut self, index: usize) {
+        // A big file of ours on its way: cancelled, or discarded if it failed.
+        if self.drop_big_upload_at(index) {
+            return;
+        }
         match self.messages().get(index) {
             None => return,
             // A change of ours that could not be sent is discarded, on anyone's message:
@@ -4373,7 +4558,7 @@ impl App {
             return;
         }
         match action {
-            Action::Quit => self.should_quit = true,
+            Action::Quit => self.quit_asked(),
             Action::Suspend => {
                 // Nothing could stop it while the app is away, and no microphone
                 // stays open behind a stopped app.
@@ -4537,6 +4722,12 @@ impl App {
                         .and_then(|i| self.messages().get(i))
                         .is_some_and(Message::failed_any) =>
             {
+                // A big file of ours: tried again with the file the page holds.
+                if let Some(at) = self.timeline.selected
+                    && self.retry_big_upload_at(at)
+                {
+                    return;
+                }
                 let selected = self.timeline.selected.and_then(|i| self.messages().get(i));
                 // A send whose file was lost: trying again cannot help, and is not asked
                 // for. What works is said again.
@@ -4604,8 +4795,9 @@ impl App {
                     && let Some(message) = self.messages().get(i)
                 {
                     let mut picker = EmojiPicker::for_reaction(i, message.id.clone());
-                    // Custom emoji too; the packs are loaded now if they were not yet.
+                    // Custom emoji and recently used emoji too; packs load now if needed.
                     self.want_emotes();
+                    picker.set_recent(self.recent_emoji.entries());
                     picker.set_custom(&self.emotes.catalog);
                     self.open_modal(Modal::Emoji(picker));
                 }
@@ -4629,7 +4821,7 @@ impl App {
                     .map(|message| message.body.clone())
                     .filter(|body| !body.is_empty());
                 if let Some(text) = text {
-                    self.pending_copy = Some(text);
+                    self.pending_copy = Some(text.into());
                     self.show_toast("Copied");
                 } else {
                     self.show_toast("Nothing to copy");
@@ -4705,6 +4897,7 @@ impl App {
                     self.set_focus(Pane::Composer);
                     self.want_emotes();
                     let mut picker = EmojiPicker::default();
+                    picker.set_recent(self.recent_emoji.entries());
                     picker.set_custom(&self.emotes.catalog);
                     self.open_modal(Modal::Emoji(picker));
                 }
@@ -4754,6 +4947,7 @@ impl App {
                 };
                 self.control_audio(crate::audio::Control::Seek(seconds));
             }
+            Action::PlaybackSpeed => self.step_audio_speed(1),
             Action::StartVerification => self.start_verification(),
             Action::Verify(button) => self.verify_button(button),
             Action::OpenThread => {
@@ -4814,6 +5008,10 @@ impl App {
                 (Some(Modal::Sessions(_) | Modal::Keys(_)), _) => self.devices_click(click),
                 (_, crate::devices::Click::Export) => self.open_key_export(),
                 (_, crate::devices::Click::Import) => self.open_key_import(),
+                (
+                    _,
+                    crate::devices::Click::SetUpRecovery | crate::devices::Click::ResetRecoveryKey,
+                ) => self.open_recovery_at(click),
                 _ => {}
             },
             Action::UserInfo => self.open_user_info_from_selection(),
@@ -4821,7 +5019,13 @@ impl App {
             Action::Doctor => self.open_doctor(),
             Action::ApplyUpdate => self.apply_update(),
             Action::OpenCall => self.open_call(),
+            Action::GoToNewRoom => self.go_to_new_room(),
+            Action::GoToOldRoom => self.go_to_old_room(),
             Action::DeclineCall => self.decline_call(),
+            Action::IdentityChanges => self.open_identities(),
+            Action::AcceptIdentity => self.resolve_banner_identity(Warning::Changed),
+            Action::WithdrawVerification => self.resolve_banner_identity(Warning::VerifiedChanged),
+            Action::Identity(click) => self.identity_click(click),
             Action::ArchiveRoom => self.open_archive(),
             Action::CatchUp => self.open_catch_up(),
             Action::CreatePoll => self.open_poll_create(""),
@@ -4842,7 +5046,16 @@ impl App {
 
     /// Only one popup is shown at a time; the help overlay makes way too.
     fn open_modal(&mut self, modal: Modal) {
-        if !matches!(modal, Modal::Recovery(_)) {
+        // The recovery key that is shown stays until the user says it is saved.
+        if self.recovery_key_shown() {
+            self.show_toast(recovery::SAVE_FIRST);
+            return;
+        }
+        if matches!(modal, Modal::Recovery(_)) {
+            // However it opened: the popup that waited for a pause in the typing is
+            // this one.
+            self.recovery_due = false;
+        } else {
             self.cancel_pending_jump();
         }
         self.composer.set_selection(None);
@@ -4928,7 +5141,8 @@ impl App {
         let Some(Modal::Recovery(form)) = &mut self.modal else {
             return;
         };
-        if form.busy || form.key.trim().is_empty() {
+        // Not in the first moment of a popup that opened by itself.
+        if form.busy || !form.armed() || form.key.trim().is_empty() {
             return;
         }
         form.busy = true;
@@ -4981,6 +5195,7 @@ impl App {
                 | Modal::PollVote(_)
                 | Modal::Stickers(_)
                 | Modal::Threads(_)
+                | Modal::Identities(_)
                 | Modal::Doctor(_)
                 | Modal::Toast(_),
             ) => {
@@ -5019,6 +5234,27 @@ impl App {
         let Some(Modal::Emoji(picker)) = self.modal.take() else {
             return;
         };
+        if self.recent_emoji.owner().is_none()
+            && let Some(uid) = &self.user_id
+        {
+            self.recent_emoji.set_owner(uid.as_str());
+        }
+        match (pick, custom.as_ref()) {
+            (Pick::Unicode(emoji), _) => {
+                self.recent_emoji.record_unicode(emoji.as_str());
+                if self.bookmarks.stored {
+                    self.recent_emoji.save(self.storage.as_ref());
+                }
+            }
+            (Pick::Custom(_), Some(custom)) => {
+                self.recent_emoji
+                    .record_custom(&custom.shortcode, &custom.url);
+                if self.bookmarks.stored {
+                    self.recent_emoji.save(self.storage.as_ref());
+                }
+            }
+            (Pick::Custom(_), None) => {}
+        }
         let Some((index, id)) = picker.react_to else {
             self.set_focus(Pane::Composer);
             match (pick, custom) {
@@ -5134,6 +5370,12 @@ impl App {
                         self.pick_emoji(selected);
                     }
                     KeyCode::Tab if plain => self.toggle_selected_emoji_pack_global(),
+                    KeyCode::Left if mods == KeyModifiers::ALT || mods == KeyModifiers::SHIFT => {
+                        picker.step_category(-1);
+                    }
+                    KeyCode::Right if mods == KeyModifiers::ALT || mods == KeyModifiers::SHIFT => {
+                        picker.step_category(1);
+                    }
                     KeyCode::Left if plain => picker.step(-1),
                     KeyCode::Right if plain => picker.step(1),
                     KeyCode::Up => picker.step_rows(-1),
@@ -5188,6 +5430,7 @@ impl App {
                             | Setting::Keywords
                             | Setting::KeepNotes
                             | Setting::RecordVoice
+                            | Setting::PushWhenClosed
                             | Setting::Keys
                             | Setting::Connection
                             | Setting::Encryption
@@ -5202,6 +5445,7 @@ impl App {
                             | Setting::Sessions
                             | Setting::KeyBackup
                             | Setting::WindowTitle
+                            | Setting::PlaybackSpeed
                             | Setting::Doctor => {}
                         }
                     }
@@ -5250,6 +5494,7 @@ impl App {
             Some(Modal::Details(_)) => self.on_details_key(code, mods),
             Some(Modal::Threads(_)) => self.on_threads_key(code, mods),
             Some(Modal::Keywords(_)) => self.on_keywords_key(code, mods),
+            Some(Modal::Identities(_)) => self.on_identities_key(code, mods),
             Some(Modal::Saved(_)) => self.on_saved_key(code, mods),
             Some(Modal::Doctor(_)) => self.on_doctor_key(code, mods),
             Some(Modal::Collect(_)) => self.on_collect_key(code, mods),
@@ -5272,19 +5517,32 @@ impl App {
     // ----- Matrix events -------------------------------------------------------------
 
     pub fn on_matrix(&mut self, event: MatrixEvent) {
+        self.on_matrix_event(event);
+        // A room the answer opened (a join, an upgrade, a link) may have been opened
+        // from a replaced room kept in the list only while it was open.
+        self.hide_left_replaced();
+    }
+
+    fn on_matrix_event(&mut self, event: MatrixEvent) {
         self.dirty = true;
         match event {
             MatrixEvent::NeedLogin { reason } => {
                 self.composer.set_selection(None);
                 self.reset_session();
                 self.remove_notes_file();
+                // The session ended for good: a login again is a new device.
+                self.forget_push();
                 let form = LoginForm::new(reason).browser_login(self.browser_login);
                 self.open_modal(Modal::Login(form));
             }
             MatrixEvent::NeedReauth { target, reason } => {
                 // Soft logout: keep notes.json on disk until reauth, as with saved.json.
                 self.composer.set_selection(None);
+                // The same login goes on after it (the form keeps the account): a
+                // recovery key on screen is shown again then, as it cannot be later.
+                let shown_key = self.take_shown_recovery_key();
                 self.reset_session();
+                self.devices.pending_key = shown_key;
                 let form = LoginForm::reauth(target, reason).browser_login(self.browser_login);
                 self.open_modal(Modal::Login(form));
             }
@@ -5340,6 +5598,10 @@ impl App {
                 }
                 if self.bookmarks.stored {
                     self.load_saved(&user_id);
+                    self.recent_emoji =
+                        crate::emoji::RecentEmoji::load(self.storage.as_ref(), &user_id);
+                } else {
+                    self.recent_emoji = crate::emoji::RecentEmoji::for_owner(&user_id);
                 }
                 self.load_notes(&user_id);
                 self.user_id = Some(user_id);
@@ -5347,6 +5609,7 @@ impl App {
                 self.logged_out = false;
                 self.session_started = Some(Instant::now());
                 self.unread.session_begins();
+                self.discover_push();
                 self.maybe_open_startup_target();
             }
             MatrixEvent::CaughtUp => self.unread.caught_up(),
@@ -5368,13 +5631,16 @@ impl App {
                 self.search_check_room();
                 self.maybe_open_startup_target();
             }
+            // News of a session that has ended must not ask the next one for its key.
+            MatrixEvent::Recovery(_) if self.logged_out => {}
             MatrixEvent::Recovery(status) => {
-                // Takes precedence over the emoji picker, never over the login form.
-                let free = matches!(self.modal, None | Some(Modal::Emoji(_)));
-                if status == RecoveryStatus::NeedsKey && !self.recovery_prompted && free {
-                    self.recovery_prompted = true;
-                    self.open_modal(Modal::Recovery(RecoveryForm::default()));
-                }
+                // The latest word counts: a device that got its keys meanwhile (by a
+                // verification) is not asked for the key any more. Asked once a session.
+                // A popup for it that is open already (by hand) is the one asked.
+                self.recovery_due = status == RecoveryStatus::NeedsKey
+                    && !self.recovery_prompted
+                    && !matches!(self.modal, Some(Modal::Recovery(_)));
+                self.recovery_prompt_tick();
             }
             MatrixEvent::RecoverResult(Ok(())) => {
                 if matches!(self.modal, Some(Modal::Recovery(_))) {
@@ -5383,6 +5649,7 @@ impl App {
                 // Asked and answered: not asked for again this session, also when the
                 // window was opened by hand before any prompt.
                 self.recovery_prompted = true;
+                self.recovery_due = false;
                 self.show_toast("Encrypted history unlocked");
                 self.maybe_open_startup_target();
             }
@@ -5409,6 +5676,7 @@ impl App {
                 {
                     let messages = self.place_unread_line(messages, detached.is_some());
                     let messages = self.thread_snapshot(messages, reached_start);
+                    let messages = self.with_big_uploads(messages, detached.is_some());
                     let same_timeline = self.timeline.generation == Some(generation);
                     self.apply_timeline(messages, same_timeline);
                     self.timeline.generation = Some(generation);
@@ -5551,6 +5819,7 @@ impl App {
             MatrixEvent::UploadLimit(bytes) => self.attach.limit = Some(bytes),
             MatrixEvent::FilesNotSent { send, reason } => self.on_files_not_sent(send, reason),
             MatrixEvent::FilesSent(send) => self.on_files_sent(send),
+            MatrixEvent::BigUpload(update) => self.on_big_upload(update),
             MatrixEvent::RoomMembers {
                 room_id,
                 members,
@@ -5614,12 +5883,19 @@ impl App {
                 message,
             } => self.on_directory_error(generation, message),
             MatrixEvent::Source { request, result } => self.on_event_source(request, result),
+            MatrixEvent::EditHistory { request, result } => self.on_edit_history(request, result),
             MatrixEvent::RoomPower { room_id, power } => {
                 if let Some(room) = self.rooms.iter_mut().find(|r| r.id == room_id) {
                     room.power = power;
                 }
             }
             MatrixEvent::RoomBridges { room_id, networks } => {
+                // A bridged room is not upgraded from its info.
+                if let Some(Modal::RoomInfo(info)) = &mut self.modal
+                    && info.room_id == room_id
+                {
+                    info.set_bridged(!networks.is_empty());
+                }
                 if let Some(room) = self.rooms.iter_mut().find(|r| r.id == room_id)
                     && room.bridges != networks
                 {
@@ -5642,6 +5918,8 @@ impl App {
             }
             MatrixEvent::Devices(event) => self.on_devices_event(event),
             MatrixEvent::Keywords(event) => self.on_keywords_event(event),
+            MatrixEvent::Push(event) => self.on_push_event(event),
+            MatrixEvent::Identity(event) => self.on_identity_event(event),
             MatrixEvent::Saved(event) => self.on_saved_event(event),
             // Answers for `matrix-rat serve`; the app never asks for them.
             #[cfg(not(target_family = "wasm"))]
@@ -5747,6 +6025,8 @@ impl App {
     /// Replaces the room list with the server's, keeping what belongs to the UI (drafts,
     /// loaded messages) and keeping the same room open even if its position changed.
     fn apply_rooms(&mut self, summaries: Vec<RoomSummary>) {
+        // An old room whose new room is joined is not listed (see `replaced`).
+        let summaries = self.leave_out_replaced(summaries);
         let mut open_id = self.room().map(|room| room.id.clone());
         let prev_open_id = open_id.clone();
         // With no chat open, `active` is the room that was left: followed to its new
@@ -5832,6 +6112,7 @@ impl App {
                 room.muted = summary.muted;
                 room.encrypted = summary.encrypted;
                 room.call_participants = summary.call_participants;
+                room.lineage = summary.lineage;
                 if had_call && summary.call_participants == 0 {
                     ended_calls.push(room.id.clone());
                 }
@@ -5839,15 +6120,16 @@ impl App {
             })
             .collect();
 
-        // What is left over is gone from the list, and its drafts with it, and its
-        // gallery.
+        // What is left over is gone from the list, and its drafts with it. An old room
+        // left out as replaced is not gone: it keeps its drafts. The gallery of either
+        // closes, and a recording for a room that is gone ends (see `end_work_in`).
         for room_id in old.keys() {
-            self.forget_room_drafts(room_id);
-            self.unread.forget(room_id);
-            if self.cancel_recording_in(room_id) {
-                self.show_toast("That room is gone: the recording was discarded");
+            let replaced = self.is_left_out(room_id);
+            if !replaced {
+                self.forget_room_drafts(room_id);
+                self.unread.forget(room_id);
             }
-            self.close_gallery_of(room_id);
+            self.end_work_in(room_id, replaced);
         }
         if self.ringing_call.as_ref().is_some_and(|ring| {
             ended_calls.contains(&ring.room_id) || old.contains_key(&ring.room_id)
@@ -6095,6 +6377,11 @@ impl App {
         // meanwhile, closed: the gallery shows again.
         self.gallery_back();
         self.prune_pending_pastes();
+        // A replaced room kept in the list while it was open goes once another room is
+        // open, however that came about (the list, the rooms bar, a key, the palette, a
+        // command). Here, after the input is done with, not where a room is opened: what
+        // opened it may still look rooms up by their place in the list.
+        self.hide_left_replaced();
     }
 
     /// Mirrors a non-collapsed DOM text selection (or clears it) in the focused composer
@@ -6185,9 +6472,11 @@ impl App {
                     self.keymap.lookup(context, key) == Some(Action::ContextMenu)
                         && Action::ContextMenu.available_on(self.platform)
                 }
+                Modal::Emoji(_) => {
+                    mods == KeyModifiers::ALT && matches!(code, KeyCode::Left | KeyCode::Right)
+                }
                 Modal::Login(_)
                 | Modal::Recovery(_)
-                | Modal::Emoji(_)
                 | Modal::Verify(_)
                 | Modal::New(_)
                 | Modal::UserInfo(_)
@@ -6199,6 +6488,7 @@ impl App {
                 | Modal::Keys(_)
                 | Modal::PollVote(_)
                 | Modal::Details(_)
+                | Modal::Identities(_)
                 | Modal::Doctor(_)
                 | Modal::Saved(_)
                 | Modal::Collect(_)
@@ -6647,6 +6937,7 @@ impl App {
             Some(
                 Modal::Pinned(_)
                 | Modal::Details(_)
+                | Modal::Identities(_)
                 | Modal::Doctor(_)
                 | Modal::Collect(_)
                 | Modal::Gallery(_)
@@ -6776,6 +7067,13 @@ impl App {
                     Some(HitId::InputLabel(target)) => self.click_input(target, None),
                     Some(HitId::Emoji(index)) => self.pick_emoji(index),
                     Some(HitId::EmojiPackGlobal) => self.toggle_selected_emoji_pack_global(),
+                    Some(HitId::EmojiCategory(idx)) => {
+                        if let Some(Modal::Emoji(picker)) = &mut self.modal
+                            && let Some(cat) = crate::emoji::EmojiCategory::ALL.get(idx).copied()
+                        {
+                            picker.set_category(cat);
+                        }
+                    }
                     Some(HitId::Setting(index, delta)) => {
                         if let Some(Modal::Settings(menu)) = &mut self.modal
                             && let Some(setting) = Setting::ALL.get(index).copied()
@@ -6932,7 +7230,9 @@ impl App {
                     Some(HitId::ReasonConfirmBtn(false)) => self.modal = None,
                     Some(HitId::Toast) => self.click_forward_toast(),
                     Some(HitId::ToastDetails) => {
-                        if let Some((text, _)) = &self.toast {
+                        if let Some((text, _)) = &self.toast
+                            && !self.recovery_key_shown()
+                        {
                             self.composer.set_selection(None);
                             self.modal = Some(Modal::Toast(crate::modal::ToastPopup {
                                 text: text.clone(),
@@ -6991,6 +7291,7 @@ impl App {
                     Some(HitId::ReminderDue) => self.click_due_reminder(),
                     Some(HitId::StatusMentions) => self.open_mention_room(),
                     Some(HitId::StatusPlayback) => self.click_status_playback(),
+                    Some(HitId::AudioSpeed) => self.perform(Action::PlaybackSpeed),
                     Some(HitId::StatusRecording) => self.stop_recording(),
                     Some(HitId::StatusUpload) => self.click_status_upload(),
                     Some(HitId::UpdateReload) => self.apply_update(),
@@ -7035,6 +7336,7 @@ impl App {
                             | Modal::Details(_)
                             | Modal::Threads(_)
                             | Modal::Keywords(_)
+                            | Modal::Identities(_)
                             | Modal::Saved(_)
                             | Modal::Doctor(_)
                             | Modal::Collect(_)
@@ -7068,6 +7370,7 @@ impl App {
                     Some(Modal::Details(_)) => self.scroll_details(delta),
                     Some(Modal::Threads(_)) => self.scroll_threads(delta),
                     Some(Modal::Keywords(_)) => self.scroll_keywords(delta),
+                    Some(Modal::Identities(popup)) => popup.scroll_by(delta),
                     Some(Modal::Saved(_)) => self.scroll_saved(delta),
                     Some(Modal::Doctor(_)) => self.scroll_doctor(delta),
                     Some(Modal::Collect(_)) => self.scroll_collect(delta),
@@ -7357,8 +7660,11 @@ impl App {
         self.gallery_back();
         self.end_lost_gallery_walk();
         self.maybe_open_startup_target();
+        self.recovery_prompt_tick();
+        self.recovery_tick();
         self.devices_watch();
         self.keywords_watch();
+        self.identity_watch();
         self.saved_tick(saved::TEXT_WAIT);
         self.tick_global_search();
         self.release_count_notices(COUNT_NOTICE_WAIT);
@@ -7385,6 +7691,7 @@ impl App {
         self.audio_tick();
         self.video_tick();
         self.recording_tick();
+        self.hide_left_replaced();
     }
 }
 
@@ -7494,12 +7801,14 @@ pub(super) fn validate_avatar_source(
         crate::files::Source::Bytes { name, data, .. } => {
             crate::upload::avatar_type(&crate::upload::bytes_name(name), data, limit).map(|_| ())
         }
+        crate::files::Source::Picked(file) => Err(crate::upload::too_large_for_a_picture(file)),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::modal::RecoveryForm;
     use crate::ui;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -7539,7 +7848,7 @@ mod tests {
         app.on_matrix(MatrixEvent::LoggedIn {
             user_id: "@me:example.org".into(),
         });
-        // The account's list, something set aside of it, and kept notes.
+        // The account's list, something set aside of it, recent emoji, and kept notes.
         storage.put(
             &Key::Saved,
             br#"{"version":1,"owner":"@me:example.org","items":[]}"#,
@@ -7547,10 +7856,15 @@ mod tests {
         storage
             .set_aside(&Key::Saved, "damaged", crate::storage::Aside::Copy)
             .unwrap();
+        storage.put(
+            &Key::RecentEmoji,
+            r#"{"version":1,"owner":"@me:example.org","entries":[{"kind":"unicode","emoji":"🚀"}]}"#
+                .as_bytes(),
+        );
         storage.put(&Key::Notes, b"{}");
         storage.put(&Key::Config, b"");
 
-        // A soft logout keeps both.
+        // A soft logout keeps saved, recent emoji, and notes.
         app.on_matrix(MatrixEvent::NeedReauth {
             target: crate::matrix::ReauthTarget {
                 homeserver: "https://example.org".into(),
@@ -7563,34 +7877,166 @@ mod tests {
         });
         assert_eq!(
             storage.names(),
-            ["config", "notes", "saved", "saved.damaged"]
+            ["config", "notes", "recent_emoji", "saved", "saved.damaged"]
         );
-        // A session the server ended (or a restore that failed): the notes go, the
-        // saved messages stay for the same account's next login.
+        // A session the server ended (or a restore that failed): the notes go, while
+        // saved messages and recent emoji stay for the same account's next login (and are
+        // cleared from memory).
         app.on_matrix(MatrixEvent::NeedLogin { reason: None });
-        assert_eq!(storage.names(), ["config", "saved", "saved.damaged"]);
+        assert_eq!(
+            storage.names(),
+            ["config", "recent_emoji", "saved", "saved.damaged"]
+        );
+        assert!(app.recent_emoji.entries().is_empty());
 
-        // Logging out, asked twice: both go the moment the user confirms (the app may
-        // be closed before the worker is done), and what was written meanwhile goes
-        // once the worker has removed the session.
+        // Logging out, asked twice: all account files go the moment the user confirms
+        // (the app may be closed before the worker is done), and what was written
+        // meanwhile goes once the worker has removed the session.
         app.modal = None;
         storage.put(&Key::Notes, b"{}");
         app.on_matrix(MatrixEvent::LoggedIn {
             user_id: "@me:example.org".into(),
         });
+        assert_eq!(
+            app.recent_emoji.entries(),
+            &[crate::emoji::RecentEntry::Unicode {
+                emoji: "🚀".to_owned(),
+            }]
+        );
         let _ = commands_sent(&mut commands);
         app.on_event(key(KeyCode::F(2)));
         app.change_setting(Setting::Logout, 0);
         app.change_setting(Setting::Logout, 0);
         assert_eq!(commands_sent(&mut commands), ["Logout"]);
         assert_eq!(storage.names(), ["config"]);
+        assert!(app.recent_emoji.entries().is_empty());
         storage.put(&Key::Saved, b"{}");
+        storage.put(&Key::RecentEmoji, b"{}");
         storage.put(&Key::Notes, b"{}");
         app.on_matrix(MatrixEvent::LoggedOut);
         assert_eq!(storage.names(), ["config"]);
         app.on_matrix(MatrixEvent::NeedLogin { reason: None });
         assert_eq!(storage.names(), ["config"]);
         assert_eq!(MatrixEvent::LoggedOut.describe(), "LoggedOut");
+    }
+
+    #[test]
+    fn recent_emoji_loads_at_login_drops_other_account_and_steps_categories_in_both_flows() {
+        use crate::emoji::{EmojiCategory, RecentEmoji, RecentEntry};
+        use crate::storage::MemStorage;
+
+        let storage = MemStorage::default();
+        let mut alice_saved = RecentEmoji::for_owner("@alice:example.org");
+        alice_saved.record_unicode("🐙");
+        alice_saved.save(&storage);
+
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            Box::new(storage.clone()),
+            test_probes(),
+            None,
+            ColorScheme::Dark,
+        );
+        app.bookmarks.stored = true;
+        // Before login, nothing is loaded into memory.
+        assert!(app.recent_emoji.entries().is_empty());
+
+        // Login as Alice loads Alice's stored recent emoji.
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:example.org".into(),
+        });
+        assert_eq!(
+            app.recent_emoji.entries(),
+            &[RecentEntry::Unicode {
+                emoji: "🐙".to_owned(),
+            }]
+        );
+
+        // Session ends without logging out, then Bob logs into the same profile:
+        // Alice's recent emoji are dropped, never shown to Bob.
+        app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+        assert!(app.recent_emoji.entries().is_empty());
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@bob:example.org".into(),
+        });
+        assert!(app.recent_emoji.entries().is_empty());
+
+        // Category chords (Alt-←/→ and Shift-←/→) work in both composer and reaction flows.
+        let alt_left = InputEvent::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::ALT));
+        let alt_right = InputEvent::Key(KeyEvent::new(KeyCode::Right, KeyModifiers::ALT));
+        let shift_left = InputEvent::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT));
+        let shift_right = InputEvent::Key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
+
+        // Composer flow (no custom packs -> Custom hidden, wraps Flags <-> All).
+        app.rooms = demo_rooms();
+        app.perform(Action::OpenEmoji);
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::Emoji(p)) if p.react_to.is_none() && p.category == EmojiCategory::All
+        ));
+        app.on_event(alt_right.clone());
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::Emoji(p)) if p.category == EmojiCategory::SmileysAndEmotion
+        ));
+        app.on_event(shift_right.clone());
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::Emoji(p)) if p.category == EmojiCategory::PeopleAndBody
+        ));
+        app.on_event(shift_left.clone());
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::Emoji(p)) if p.category == EmojiCategory::SmileysAndEmotion
+        ));
+        app.on_event(alt_left.clone());
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::Emoji(p)) if p.category == EmojiCategory::All
+        ));
+        app.on_event(alt_left.clone());
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::Emoji(p)) if p.category == EmojiCategory::Flags
+        ));
+        // Picking from composer saves Bob's own recent list (overwriting Alice's file).
+        app.on_event(key(KeyCode::Enter));
+        let bob_reloaded = RecentEmoji::load(&storage, "@bob:example.org");
+        assert_eq!(bob_reloaded.entries().len(), 1);
+        assert!(
+            RecentEmoji::load(&storage, "@alice:example.org")
+                .entries()
+                .is_empty()
+        );
+
+        // Reaction flow: Alt-←/→ and Shift-←/→ also cycle categories.
+        app.perform(Action::Focus(Pane::Timeline));
+        app.timeline.selected = Some(0);
+        app.perform(Action::React);
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::Emoji(p)) if p.react_to.is_some() && p.category == EmojiCategory::All
+        ));
+        app.on_event(shift_right);
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::Emoji(p)) if p.category == EmojiCategory::SmileysAndEmotion
+        ));
+        app.on_event(alt_left);
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::Emoji(p)) if p.category == EmojiCategory::All
+        ));
+        app.on_event(shift_left);
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::Emoji(p)) if p.category == EmojiCategory::Flags
+        ));
+        app.on_event(alt_right);
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::Emoji(p)) if p.category == EmojiCategory::All
+        ));
     }
 
     /// What the app keeps (settings, themes, notes, saved messages) it reads and
@@ -8253,7 +8699,10 @@ mod tests {
 
         // Copying hands the text to the event loop.
         app.on_event(key(KeyCode::Char('c')));
-        assert_eq!(app.pending_copy.as_deref(), Some("congrats!"));
+        assert_eq!(
+            app.pending_copy.as_deref().map(String::as_str),
+            Some("congrats!")
+        );
 
         // Delete own, refuse to delete or edit someone else's.
         app.on_event(key(KeyCode::Delete));
@@ -9117,13 +9566,18 @@ mod tests {
         assert_eq!(app.composer.text(), "a👍b");
         assert_eq!(app.focus, Pane::Composer);
 
-        // Arrow keys move through the grid.
+        // Arrow keys move through the grid: row 0 is now the recently used row (`👍`),
+        // so Down enters the main grid before Right/Down/Left picks row 1 col 0 of main.
         app.on_event(alt('e'));
         redraw(&mut app, &mut terminal);
         let columns = match &app.modal {
-            Some(Modal::Emoji(picker)) => picker.columns,
+            Some(Modal::Emoji(picker)) => {
+                assert_eq!(picker.recent_len(), 1);
+                picker.columns
+            }
             _ => unreachable!(),
         };
+        app.on_event(key(KeyCode::Down));
         app.on_event(key(KeyCode::Right));
         app.on_event(key(KeyCode::Down));
         app.on_event(key(KeyCode::Left));
@@ -9177,6 +9631,7 @@ mod tests {
             direct: category == RoomCategory::Person,
             muted: false,
             call_participants: 0,
+            lineage: Default::default(),
         }
     }
 
@@ -9224,7 +9679,11 @@ mod tests {
         });
         assert!(app.modal.is_none());
         app.on_matrix(MatrixEvent::Recovery(RecoveryStatus::NeedsKey));
+        // The login was typed a moment ago: asked at the pause.
+        assert!(app.modal.is_none());
+        pause_typing(&mut app);
         assert!(matches!(app.modal, Some(Modal::Recovery(_))));
+        arm_recovery(&mut app);
         type_text(&mut app, "EsTc 1234");
         app.on_event(key(KeyCode::Enter));
         app.on_matrix(MatrixEvent::RecoverResult(Err("bad key".into())));
@@ -9234,10 +9693,12 @@ mod tests {
         assert!(app.modal.is_none());
         // Asked once per session only.
         app.on_matrix(MatrixEvent::Recovery(RecoveryStatus::NeedsKey));
+        pause_typing(&mut app);
         assert!(app.modal.is_none());
 
-        // A new login starts clean and asks again; the prompt replaces the emoji picker
-        // and the help overlay, and Ctrl-Z still works behind a popup.
+        // A new login starts clean and asks again, once the emoji picker and the help
+        // are closed (it waits for them, as for the typing); Ctrl-Z still works behind a
+        // popup.
         type_text(&mut app, "left over");
         app.on_matrix(MatrixEvent::NeedLogin {
             reason: Some("expired".into()),
@@ -9251,8 +9712,26 @@ mod tests {
         app.on_event(alt('e'));
         app.help_open = true;
         app.on_matrix(MatrixEvent::Recovery(RecoveryStatus::NeedsKey));
-        assert!(matches!(app.modal, Some(Modal::Recovery(_))));
+        pause_typing(&mut app);
+        assert!(matches!(app.modal, Some(Modal::Emoji(_))));
+        assert!(app.help_open);
+        redraw(&mut app, &mut terminal);
+        assert!(!screen_text(&terminal).contains("Unlock encrypted history"));
+        // The emoji picker closes; the help is still open.
+        app.on_event(key(KeyCode::Esc));
+        assert!(app.modal.is_none());
+        assert!(app.help_open);
+        pause_typing(&mut app);
+        assert!(app.modal.is_none());
+        redraw(&mut app, &mut terminal);
+        assert!(!screen_text(&terminal).contains("Unlock encrypted history"));
+        // The help closes too: now it is asked.
+        app.on_event(key(KeyCode::Esc));
         assert!(!app.help_open);
+        pause_typing(&mut app);
+        assert!(matches!(app.modal, Some(Modal::Recovery(_))));
+        redraw(&mut app, &mut terminal);
+        find(&terminal, "Unlock encrypted history");
         type_text(&mut app, "abc");
         app.on_event(key_mod(KeyCode::Char('u'), KeyModifiers::CONTROL));
         let Some(Modal::Recovery(form)) = &app.modal else {
@@ -9281,6 +9760,182 @@ mod tests {
         assert!(app.modal.is_none());
         app.on_matrix(MatrixEvent::Recovery(RecoveryStatus::NeedsKey));
         assert!(app.modal.is_none());
+        pause_typing(&mut app);
+        assert!(app.modal.is_none());
+    }
+
+    /// The user paused typing (rather than waiting for it), and the tick saw it.
+    fn pause_typing(app: &mut App) {
+        app.verify.last_key = Instant::now().checked_sub(crate::verify::TYPING_PAUSE);
+        app.on_tick();
+    }
+
+    /// The guard time of the recovery key popup that opened by itself is over (rather
+    /// than waited for).
+    fn arm_recovery(app: &mut App) {
+        if let Some(Modal::Recovery(form)) = &mut app.modal {
+            form.armed_at = Instant::now().checked_sub(crate::verify::GUARD);
+        }
+    }
+
+    /// The recovery key popup does not open in the middle of typing (what is typed
+    /// would go into its key field, and an Enter would send it as a key): it waits for
+    /// the pause, and so does a room given on the command line.
+    #[test]
+    fn the_recovery_key_is_asked_for_at_a_pause_in_the_typing() {
+        let (mut app, mut terminal, mut commands) = connected();
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:example.org".into(),
+        });
+        app.on_matrix(MatrixEvent::Rooms(vec![
+            summary("!a:example.org", "Alpha", RoomCategory::Room, 0),
+            summary("!b:example.org", "Beta", RoomCategory::Room, 0),
+        ]));
+        drain(&mut commands);
+        assert_eq!(app.focus, Pane::Composer);
+        type_text(&mut app, "Lounge");
+        app.on_matrix(MatrixEvent::Recovery(RecoveryStatus::NeedsKey));
+        assert!(app.modal.is_none());
+        // A room given on the command line waits too: the key comes first.
+        app.startup_target = Some("!b:example.org".into());
+        type_text(&mut app, " plans");
+        app.on_tick();
+        assert!(app.modal.is_none());
+        assert_eq!(app.composer.text(), "Lounge plans");
+        assert!(app.startup_target.is_some());
+        // The Enter sends the message, not a key.
+        app.on_event(key(KeyCode::Enter));
+        assert!(app.composer.is_empty());
+        let sent = drain(&mut commands);
+        assert!(!sent.iter().any(|command| command == "Recover"), "{sent:?}");
+        app.on_tick();
+        assert!(app.modal.is_none());
+
+        // The pause: asked now, with an empty key field.
+        pause_typing(&mut app);
+        let Some(Modal::Recovery(form)) = &app.modal else {
+            panic!("not asked at the pause: {:?}", app.modal);
+        };
+        assert!(form.key.is_empty());
+        redraw(&mut app, &mut terminal);
+        find(&terminal, "Unlock");
+        assert!(app.startup_target.is_some());
+        // Later: the room given opens, and the popup is not asked again this session.
+        app.on_event(key(KeyCode::Esc));
+        assert!(app.modal.is_none());
+        assert!(app.startup_target.is_none());
+        assert_eq!(app.room_id().as_deref(), Some("!b:example.org"));
+        app.on_matrix(MatrixEvent::Recovery(RecoveryStatus::NeedsKey));
+        pause_typing(&mut app);
+        assert!(app.modal.is_none());
+        assert!(!app.recovery_due);
+
+        // Not over another popup, nor the login form: it waits for them to close.
+        let (mut app, _terminal, _commands) = connected();
+        app.on_event(key(KeyCode::F(2)));
+        app.on_matrix(MatrixEvent::Recovery(RecoveryStatus::NeedsKey));
+        pause_typing(&mut app);
+        assert!(matches!(app.modal, Some(Modal::Settings(_))));
+        app.on_event(key(KeyCode::Esc));
+        assert!(app.modal.is_none());
+        pause_typing(&mut app);
+        assert!(matches!(app.modal, Some(Modal::Recovery(_))));
+        let (mut app, _terminal, _commands) = connected();
+        app.modal = Some(Modal::Login(LoginForm::default()));
+        app.on_matrix(MatrixEvent::Recovery(RecoveryStatus::NeedsKey));
+        pause_typing(&mut app);
+        assert!(matches!(app.modal, Some(Modal::Login(_))));
+
+        // A device that got its keys before the pause (by a verification) is not
+        // asked.
+        let (mut app, _terminal, _commands) = connected();
+        type_text(&mut app, "hi");
+        app.on_matrix(MatrixEvent::Recovery(RecoveryStatus::NeedsKey));
+        app.on_matrix(MatrixEvent::Recovery(RecoveryStatus::Ready));
+        pause_typing(&mut app);
+        assert!(app.modal.is_none());
+        // Nor is the next session, for news of the one that ended.
+        type_text(&mut app, "hi");
+        app.on_matrix(MatrixEvent::Recovery(RecoveryStatus::NeedsKey));
+        app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+        app.on_matrix(MatrixEvent::Recovery(RecoveryStatus::NeedsKey));
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:example.org".into(),
+        });
+        pause_typing(&mut app);
+        assert!(app.modal.is_none());
+    }
+
+    /// An Enter (or a click on Unlock) right as the popup opened by itself was meant
+    /// for what was there before: it sends nothing. After the guard time it does.
+    #[test]
+    fn an_enter_right_as_the_recovery_prompt_opens_sends_no_key() {
+        let (mut app, mut terminal, mut commands) = connected();
+        drain(&mut commands);
+        app.on_matrix(MatrixEvent::Recovery(RecoveryStatus::NeedsKey));
+        // Nobody typing: at once.
+        assert!(matches!(app.modal, Some(Modal::Recovery(_))));
+        type_text(&mut app, "EsTc 1234");
+        app.on_event(key(KeyCode::Enter));
+        redraw(&mut app, &mut terminal);
+        let (col, row) = find(&terminal, " Unlock ");
+        app.on_event(click(col + 1, row));
+        assert_eq!(commands_sent(&mut commands), Vec::<String>::new());
+        let Some(Modal::Recovery(form)) = &app.modal else {
+            panic!("the popup closed: {:?}", app.modal);
+        };
+        assert!(!form.busy);
+        assert_eq!(form.key.as_str(), "EsTc 1234");
+        assert!(form.armed_at.is_some_and(|at| at > Instant::now()));
+        // Its guard time is the set-up offer's.
+        assert!(!RecoveryForm::prompted().armed());
+        assert!(
+            RecoveryForm::prompted()
+                .armed_at
+                .is_some_and(|at| at <= Instant::now() + crate::verify::GUARD)
+        );
+
+        arm_recovery(&mut app);
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(commands_sent(&mut commands), ["Recover"]);
+        assert!(matches!(&app.modal, Some(Modal::Recovery(form)) if form.busy));
+    }
+
+    /// Opened by hand ("Verify this device" from the palette or the status line, with
+    /// no other device to ask) the popup is there at once, typing or not, and Unlock
+    /// counts at once: the user asked for it.
+    #[test]
+    fn the_recovery_key_popup_opened_by_hand_is_there_at_once() {
+        let (mut app, _terminal, mut commands) = connected();
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:example.org".into(),
+        });
+        app.on_matrix(MatrixEvent::Security(crate::matrix::Security {
+            device: crate::matrix::DeviceTrust::Unverified,
+            identity: crate::matrix::Identity::Present,
+            other_devices: false,
+            recovery: RecoveryStatus::NeedsKey,
+            ..Default::default()
+        }));
+        type_text(&mut app, "draft");
+        assert!(app.verify.typing());
+        drain(&mut commands);
+        app.perform(Action::StartVerification);
+        let Some(Modal::Recovery(form)) = &app.modal else {
+            panic!("not opened by hand: {:?}", app.modal);
+        };
+        assert!(form.armed_at.is_none() && form.armed());
+        type_text(&mut app, "EsTc 1234");
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(commands_sent(&mut commands), ["Recover"]);
+        // A "needs the key" arriving while it is open does not open a second one
+        // later.
+        app.on_matrix(MatrixEvent::RecoverResult(Err("bad key".into())));
+        app.on_matrix(MatrixEvent::Recovery(RecoveryStatus::NeedsKey));
+        app.on_event(key(KeyCode::Esc));
+        assert!(app.modal.is_none());
+        pause_typing(&mut app);
+        assert!(app.modal.is_none(), "{:?}", app.modal);
     }
 
     #[test]
@@ -11729,6 +12384,7 @@ mod tests {
         app.on_matrix(MatrixEvent::Recovery(
             crate::matrix::RecoveryStatus::NeedsKey,
         ));
+        arm_recovery(&mut app);
         type_text(&mut app, "EsTj abcd");
         app.on_event(ctrl_key(KeyCode::Left));
         type_text(&mut app, "MID ");
@@ -13290,6 +13946,8 @@ mod tests {
             "!space-secret",
             "Space Secret",
             "Hush",
+            "secret_recent",
+            "🐙",
         ];
         let mut app = App::demo();
         let (handle, _commands) = MatrixHandle::for_test();
@@ -13328,6 +13986,10 @@ mod tests {
             Instant::now(),
         ));
         app.user_id = Some("@self-secret:example.org".into());
+        app.recent_emoji = crate::emoji::RecentEmoji::for_owner("@self-secret:example.org");
+        app.recent_emoji.record_unicode("🐙");
+        app.recent_emoji
+            .record_custom("secret_recent", "mxc://private.example/secret_recent");
         app.own_profile = Some(crate::matrix::OwnProfile {
             display_name: Some("Hush Self".into()),
             avatar: Some("mxc://private.example.org/me".into()),
@@ -13342,8 +14004,46 @@ mod tests {
             html: Some(format!("<b>{body}</b>")),
             ..Message::default()
         };
+        // An old room left out of the list as replaced, which the app keeps all the same.
+        app.on_matrix(MatrixEvent::Rooms(vec![
+            RoomSummary {
+                lineage: crate::replaced::Lineage {
+                    tombstoned: true,
+                    successor: Some("!hidden-room-new:private.example".into()),
+                    reason: Some("Hush, we moved".into()),
+                    ..Default::default()
+                },
+                ..summary(
+                    "!hidden-room-old:private.example",
+                    "Secret Garden",
+                    RoomCategory::Room,
+                    0,
+                )
+            },
+            RoomSummary {
+                lineage: crate::replaced::Lineage {
+                    predecessor: Some("!hidden-room-old:private.example".into()),
+                    predecessor_via: vec!["private.example".into()],
+                    ..Default::default()
+                },
+                ..summary(
+                    "!hidden-room-new:private.example",
+                    "Secret Garden",
+                    RoomCategory::Room,
+                    0,
+                )
+            },
+        ]));
+        assert!(app.is_left_out("!hidden-room-old:private.example"));
         let mut room = Room::new("!hidden-room:example.org", "Secret Garden", RoomKind::Room);
         room.alias = Some("#garden:example.org".into());
+        room.lineage = crate::replaced::Lineage {
+            tombstoned: true,
+            successor: Some("!hidden-room-next:private.example".into()),
+            reason: Some("Hush".into()),
+            predecessor: Some("!hidden-room-before:private.example".into()),
+            predecessor_via: vec!["private.example".into()],
+        };
         room.messages = vec![
             message(
                 "launch",
@@ -13371,7 +14071,7 @@ mod tests {
         app.link_previews = crate::config::LinkPreviews::All;
         app.download_dir = "/home/alice/Downloads".into();
         app.notification_click_command = Some("raise-alice-terminal".into());
-        app.pending_copy = Some("copied secret".into());
+        app.pending_copy = Some(zeroize::Zeroizing::new("copied secret".into()));
         app.toast = Some(("toast about Secret Garden".into(), Instant::now()));
         app.ignored_users.insert("@troll:example.org".into());
         app.timeline.marked_read = Some("$needle:example.org".into());
@@ -13395,6 +14095,30 @@ mod tests {
         redraw(&mut app, &mut terminal);
         assert!(app.row_cache.is_some());
 
+        // A big file on its way, with a caption, in answer to a message; and one that
+        // failed, for a reason the server gave.
+        let film = crate::upload::Chosen {
+            source: crate::files::Source::Picked(crate::files::PickedFile::from_bytes(
+                "/home/alice/launch codes.mov",
+                "video/quicktime",
+                vec![0; 9],
+            )),
+            name: "launch codes.mov".into(),
+            size: 9,
+        };
+        let scope = ("!hidden-room:example.org".to_owned(), None);
+        let caption = crate::format::parse("my private draft about the garden");
+        app.start_big_uploads(
+            &scope,
+            &[film.clone(), film],
+            Some(caption),
+            Some("$launch".into()),
+        );
+        app.on_big_upload(crate::matrix::BigUploadUpdate {
+            upload: 2,
+            attempt: 1,
+            state: crate::matrix::BigUploadState::Failed("private.example said no".into()),
+        });
         let mut shown = Vec::new();
         // A draft, and a mention being completed in it.
         app.on_room_members(
@@ -13440,6 +14164,26 @@ mod tests {
             }
             shown.push(format!("{app:?} {:?}", app.text_focus()));
         }
+        // Someone whose identity changed, their list, and an acceptance on its way.
+        app.modal = None;
+        let room = app.room().map(|room| room.id.clone()).unwrap_or_default();
+        let watch = app.identities.watch(room);
+        app.identities.listed(
+            watch,
+            vec![crate::identity::ChangedPerson::new(
+                "@bob:private.example".into(),
+                Some("Bob Hidden"),
+                false,
+                Warning::Changed,
+            )],
+            1,
+        );
+        app.perform(Action::IdentityChanges);
+        assert!(matches!(app.modal, Some(Modal::Identities(_))));
+        app.perform(Action::AcceptIdentity);
+        assert_eq!(app.identities.pending.len(), 1);
+        redraw(&mut app, &mut terminal);
+        shown.push(format!("{app:?} {:?}", app.text_focus()));
         app.modal = Some(Modal::Settings(SettingsMenu {
             editing: Some(LineEdit::from("/home/alice/elsewhere")),
             ..SettingsMenu::default()
@@ -13457,6 +14201,63 @@ mod tests {
         )));
         type_text(&mut app, "typed into the password");
         shown.push(format!("{app:?} {:?}", app.text_focus()));
+
+        // A recovery key on its page, being saved under a private name, another
+        // waiting to be shown, and a password typed for setting recovery up.
+        let recovery_key = || {
+            crate::recovery::ShownKey::new(
+                crate::matrix::RecoveryKey::new("Hush Hush Hush".to_owned()),
+                false,
+                false,
+            )
+        };
+        let mut shown_key = recovery_key();
+        shown_key.save = Some(crate::recovery::SaveForm {
+            path: LineEdit::from("/home/alice/key.txt"),
+            focus: 0,
+            request: None,
+            error: Some("Could not save /home/alice/key.txt".into()),
+        });
+        shown_key.note = Some("Saved to /home/alice/key.txt".into());
+        app.modal = Some(Modal::Keys(Box::new(crate::devices::KeysPopup {
+            stage: crate::devices::KeysStage::Key(shown_key),
+            focus: None,
+        })));
+        app.devices.pending_key = Some(recovery_key());
+        // Its file, on its way to the browser.
+        app.os_requests.push(OsRequest::DownloadSecret {
+            name: "matrix-rat-recovery-key-Hush.txt".into(),
+            text: zeroize::Zeroizing::new("Hush Hush Hush".into()),
+        });
+        shown.push(format!("{app:?} {:?}", app.text_focus()));
+        app.os_requests.clear();
+        let mut form = crate::recovery::SetUpForm::new(false, false);
+        form.step = crate::recovery::SetUpStep::Password {
+            field: LineEdit::secret(),
+            rejected: false,
+        };
+        app.modal = Some(Modal::Keys(Box::new(crate::devices::KeysPopup {
+            stage: crate::devices::KeysStage::SetUp(form),
+            focus: None,
+        })));
+        type_text(&mut app, "typed into the password");
+        shown.push(format!("{app:?} {:?}", app.text_focus()));
+        app.devices.pending_key = None;
+
+        // Pushes while closed: the gateway the server offers, the browser's language,
+        // a subscription on its way, and a room a tapped notification named.
+        app.push.wanted = true;
+        app.set_push_support(crate::push::Support::Supported, "x-Hush");
+        app.push.reset_session();
+        app.on_push_offer_for_test(crate::push::Offer::read(
+            br#"{"de.tergelius.matrix_rat.push": {
+                "url": "https://private.example/_matrix/push/v1/notify",
+                "vapid_public_key": "BAcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc"
+            }}"#,
+        ));
+        app.set_startup_room(Box::new(|room| room == "!hidden-room:private.example"));
+        shown.push(format!("{app:?} {:?}", app.take_os_requests()));
+        app.startup_room = None;
 
         // A waiting voice note, a draft playback, and a running recording with private
         // folders/commands: none of them leak into Debug.
@@ -14131,6 +14932,7 @@ mod tests {
                 muted: false,
                 encrypted: false,
                 call_participants: 0,
+                lineage: Default::default(),
             },
             RoomSummary {
                 id: "!inv:example.org".into(),
@@ -14149,6 +14951,7 @@ mod tests {
                 muted: false,
                 encrypted: false,
                 call_participants: 0,
+                lineage: Default::default(),
             },
         ]));
         app.on_matrix(MatrixEvent::Timeline {

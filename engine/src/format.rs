@@ -846,6 +846,18 @@ mod tests {
         };
         assert_eq!(plain, "|| secret ||");
         assert_eq!(html.as_deref(), Some("<span data-mx-spoiler>secret</span>"));
+
+        // Markdown tables render to HTML `<table>` while preserving the Markdown plain body.
+        let md_table = "| Key | Val |\n| --- | ---: |\n| a | 1 |";
+        let Outgoing::Text { plain, html, .. } = parse(md_table) else {
+            panic!("not text");
+        };
+        assert_eq!(plain, md_table);
+        let html = html.expect("table html");
+        assert!(
+            html.contains("<table>") && html.contains("<th>Key</th>"),
+            "{html}"
+        );
     }
 
     #[test]

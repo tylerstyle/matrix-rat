@@ -1,0 +1,28 @@
+---
+source: engine/src/ui/mod.rs
+expression: "render(&mut narrow_fallback, 40, 24)"
+---
+" ☰ Rooms B ² D ⁵ O ¹²                  " Hidden by multi-width symbols: [(2, " ")]
+"╭ 2 #rust ─────────────────────────────╮"
+"│                                      │"
+"│                                      │"
+"│                                      │"
+"│                                      │"
+"│                                      │"
+"│─────────────── Today ─────────────── │"
+"│● alice  12:00                        │"
+"│  Server: Tuwunel                     │"
+"│  Version: 2.1.0                      │"
+"│  Memory: 640 MB                      │"
+"│  Notes: Live homeserver with Matrix  │"
+"│    v1.19                             │"
+"│  ───                                 │"
+"│  Server: Continuwuity                │"
+"│  Version: 26.11                      │"
+"│  Memory:                             │"
+"│  Notes:                              │"
+"╰──────────────────────────────────────╯"
+"╭ 3 Message ───────────────────────────╮"
+"│ Type a message…                📎 🙂 │" Hidden by multi-width symbols: [(34, " "), (37, " ")]
+"╰──────────────────────────────────────╯"
+" ● demo data  ☰ rooms      F3 rat-dark " Hidden by multi-width symbols: [(15, " ")]

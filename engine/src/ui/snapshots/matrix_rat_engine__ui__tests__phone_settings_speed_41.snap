@@ -1,0 +1,28 @@
+---
+source: engine/src/ui/mod.rs
+expression: speed_v
+---
+" ╭ Settings ───────────────────────────╮ "
+"╭│   Room list width       ◂ 24 ▸    ▲ │╮"
+"││   Text size             ◂ 15 px ▸   ││"
+"││   Room previews         ○ off       ││"
+"││   Rooms bar             ● on        ││"
+"││   Link previews         ◂ off ▸     ││"
+"││ Behaviour                           ││"
+"││   Esc closes the chat   ● on        ││"
+"││   Enter on phones                   ││"
+"││     ◂ new line ▸                    ││"
+"││   Typing notices        ● on        ││"
+"││   Read receipts         ● on        ││"
+"││   Read markers          ● on        ││"
+"││   Notifications         ○ off Allow ││"
+"││   Notifications when closed         ││"
+"││     ○ not available                 ││"
+"││   Do not disturb        ○ off       ││"
+"││   Unread count in title ● on        ││"
+"││   Notification keywords             ││"
+"╰│ › Playback speed        ◂ 1× ▸    ▼ │╯"
+"╭│ 1×, 1.25×, 1.5× or 2× for voice and │╮"
+"││ audio messages (pitch kept).        ││"
+"╰╰────────────────────────── Esc close ╯╯"
+" @1 in 1 room                F3 rat-dark "

@@ -9,6 +9,9 @@
 # "Test Lounge". On a new server (a fresh data folder) it first registers the test users
 # the tests log in as (alice and bob, with the registration token) and makes the shared
 # "Test Lounge" (a public room of alice's that bob joins), which some tests wait for.
+# It also takes away their key backup and secret storage (recovery), as a new server has
+# neither: one run that set them up (an Enter on the app's offer to) would otherwise make
+# every later start of the app ask for a recovery key that no test has.
 # Only ever point this at the throwaway test server.
 set -euo pipefail
 hs=${MATRIX_RAT_TEST_HOMESERVER:-http://127.0.0.1:6167}
@@ -118,6 +121,31 @@ for user in ("alice", "bob"):
             call("POST", f"/_matrix/client/v3/rooms/{q(room)}/forget", token, {})
             left += 1
 
+    # Key backup and secret storage: each backup version goes (the server names the
+    # newest; a few at most). Account data cannot be deleted, so the default key of the
+    # secret storage is overwritten with an empty one, which the Matrix SDK takes for no
+    # secret storage. The cross-signing identity stays: no request takes it away.
+    backups = 0
+    for _ in range(10):
+        status, backup = call("GET", "/_matrix/client/v3/room_keys/version", token)
+        version = backup.get("version") if status == 200 else None
+        if not isinstance(version, str):
+            break
+        status, _ = call("DELETE", f"/_matrix/client/v3/room_keys/version/{q(version)}", token)
+        if status != 200:
+            print(f"{user}: could not remove a key backup ({status})")
+            break
+        backups += 1
+    default_key = f"/_matrix/client/v3/user/{q(login['user_id'])}/account_data/m.secret_storage.default_key"
+    status, current = call("GET", default_key, token)
+    storage = status == 200 and bool(current)
+    if storage:
+        status, _ = call("PUT", default_key, token, {})
+        storage = status == 200
+        if not storage:
+            print(f"{user}: could not reset the secret storage ({status})")
+
     call("POST", "/_matrix/client/v3/logout", token, {})
-    print(f"{user}: removed {removed} of {len(stale)} stale devices, left {left} rooms")
+    print(f"{user}: removed {removed} of {len(stale)} stale devices, left {left} rooms, "
+          f"removed {backups} key backup(s){', reset the secret storage' if storage else ''}")
 PY

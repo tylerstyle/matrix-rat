@@ -18,7 +18,7 @@ use tokio::sync::oneshot;
 
 use super::App;
 use crate::audio::TempAudio;
-use crate::images::human_size;
+use crate::images::human_size_up;
 use crate::matrix::MatrixCmd;
 use crate::model::{Message, MsgKind, SendState};
 use crate::notes::{
@@ -573,7 +573,8 @@ impl App {
                     self.show_toast(format!(
                         "{} is {}, too large to transcribe here",
                         file.name,
-                        human_size(size)
+                        // Rounded up: over the limit, never read as it.
+                        human_size_up(size)
                     ));
                     return;
                 }
@@ -889,6 +890,8 @@ impl App {
             | Setting::Keywords
             | Setting::KeepNotes
             | Setting::RecordVoice
+            | Setting::PushWhenClosed
+            | Setting::PlaybackSpeed
             | Setting::Keys
             | Setting::Connection
             | Setting::Encryption

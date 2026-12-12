@@ -5,6 +5,7 @@ use super::rooms::NO_ACCOUNT;
 use crate::action::Pane;
 use crate::complete::MentionMark;
 use crate::files::Source;
+use crate::identity::{ChangedPerson, Warning};
 use crate::input::{KeyCode, KeyModifiers};
 use crate::lineedit::EditKeys;
 use crate::manage::{Confirm, InfoRow};
@@ -451,7 +452,7 @@ impl App {
         let user_id = popup.user_id.clone();
         popup.error = None;
         popup.notice = Some("Copied Matrix ID".to_owned());
-        self.pending_copy = Some(user_id);
+        self.pending_copy = Some(user_id.into());
         self.show_toast("Matrix ID copied");
     }
 
@@ -643,6 +644,41 @@ impl App {
                         };
                         self.modal = None;
                         self.mention_user_in_composer(&user_id, &name);
+                    }
+                    UserAction::AcceptIdentity | UserAction::WithdrawVerification => {
+                        let warning = if action == UserAction::AcceptIdentity {
+                            Warning::Changed
+                        } else {
+                            Warning::VerifiedChanged
+                        };
+                        let person = {
+                            let Some(Modal::UserInfo(popup)) = &mut self.modal else {
+                                return;
+                            };
+                            popup.clear_subprompts();
+                            popup.error = None;
+                            popup.notice = None;
+                            ChangedPerson {
+                                user_id: popup.user_id.clone(),
+                                name: crate::text::truncate(
+                                    &sanitize_line(&popup.display_name()),
+                                    crate::identity::NAME_MAX,
+                                ),
+                                warning,
+                            }
+                        };
+                        if let Some(request) = self.resolve_identity(person)
+                            && let Some(Modal::UserInfo(popup)) = &mut self.modal
+                        {
+                            popup.wait_for(
+                                UserPending::Identity(request),
+                                if warning == Warning::Changed {
+                                    "Accepting…"
+                                } else {
+                                    "Withdrawing…"
+                                },
+                            );
+                        }
                     }
                     UserAction::Verify => {
                         if self.verify.active().is_some() {
@@ -1410,6 +1446,7 @@ mod tests {
             direct: category == RoomCategory::Person,
             muted: false,
             call_participants: 0,
+            lineage: Default::default(),
         }
     }
 
@@ -1654,9 +1691,15 @@ mod tests {
 
         // Pressing `c` or clicking `[copy]` copies user ID cleanly.
         app.on_event(key(KeyCode::Char('c')));
-        assert_eq!(app.pending_copy.take().as_deref(), Some(BOB));
+        assert_eq!(
+            app.pending_copy.take().as_deref().map(String::as_str),
+            Some(BOB)
+        );
         click_on(&mut app, &mut terminal, "[copy]");
-        assert_eq!(app.pending_copy.take().as_deref(), Some(BOB));
+        assert_eq!(
+            app.pending_copy.take().as_deref().map(String::as_str),
+            Some(BOB)
+        );
 
         // Direct chat tries existing room first, then asks before creating on NoDirectChat.
         click_on(&mut app, &mut terminal, "Direct chat");

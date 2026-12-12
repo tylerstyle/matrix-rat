@@ -455,6 +455,9 @@ impl App {
         self.row_cache = view.room_rows;
         self.timeline_rev += 1;
         self.focus = view.focus;
+        // The room's messages as they were when the thread opened: its big uploads have
+        // gone on since.
+        self.show_big_uploads();
         true
     }
 
@@ -522,7 +525,8 @@ impl App {
                 | MatrixCmd::Redact { item, .. }
                 | MatrixCmd::Retry { item, .. }
                 | MatrixCmd::Discard { item, .. }
-                | MatrixCmd::FetchSource { item, .. } => {
+                | MatrixCmd::FetchSource { item, .. }
+                | MatrixCmd::FetchEditHistory { item, .. } => {
                     matches!(item, ItemRef::Event(id) if id == root)
                 }
                 MatrixCmd::VotePoll { poll_event_id, .. }
@@ -571,6 +575,7 @@ impl App {
                 | MatrixCmd::OpenThread { .. }
                 | MatrixCmd::InThread { .. }
                 | MatrixCmd::SendFiles { .. }
+                | MatrixCmd::BigUpload(_)
                 | MatrixCmd::FetchMembers { .. }
                 | MatrixCmd::Manage(_)
                 | MatrixCmd::ReauthPassword { .. }
@@ -587,6 +592,8 @@ impl App {
                 | MatrixCmd::CancelUserSearch
                 | MatrixCmd::Devices(_)
                 | MatrixCmd::Keywords(_)
+                | MatrixCmd::Push(_)
+                | MatrixCmd::Identity(_)
                 | MatrixCmd::Saved(_)
                 | MatrixCmd::FetchUserProfile { .. }
                 | MatrixCmd::SetOwnDisplayName { .. }
@@ -623,6 +630,7 @@ impl App {
                 | MatrixCmd::Discard { .. }
                 | MatrixCmd::RetryDecryption { .. }
                 | MatrixCmd::FetchSource { .. }
+                | MatrixCmd::FetchEditHistory { .. }
                 | MatrixCmd::Paginate { .. }
                 | MatrixCmd::PaginateForwards { .. }
                 | MatrixCmd::MarkRead { .. }
@@ -1148,6 +1156,7 @@ mod tests {
             direct: false,
             muted: false,
             call_participants: 0,
+            lineage: Default::default(),
         }]));
         assert!(!app.thread_open());
         assert_eq!(app.rooms[app.active].id, "!b");

@@ -123,6 +123,8 @@ pub struct Facts {
     pub browser_video: Option<crate::video::Formats>,
     /// Browser voice-recording availability and opt-in setting state.
     pub browser_voice: BrowserVoice,
+    /// The browser's notifications when closed; `None` on the terminal.
+    pub browser_push: Option<BrowserPush>,
     /// `VISUAL` or `EDITOR` names an editor (never what it names).
     pub editor_set: bool,
     pub secret_store: SecretStoreMode,
@@ -218,6 +220,14 @@ pub enum BrowserVoice {
     On,
 }
 
+/// The browser's "Notifications when closed" for [`browser`]: the setting's value and,
+/// where it is not on, why or what to do (our own words, never the server's).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BrowserPush {
+    pub value: &'static str,
+    pub hint: Option<&'static str>,
+}
+
 impl Facts {
     /// What a browser shell (with no local terminal, desktop helpers or programs,
     /// `probes::NothingHere`) tells the doctor: `Platform::Browser`, not over SSH, and
@@ -256,6 +266,7 @@ impl Facts {
             video: None,
             browser_video: None,
             browser_voice: BrowserVoice::Unsupported,
+            browser_push: None,
             editor_set: false,
             secret_store: SecretStoreMode::File,
             own_theme: false,
@@ -599,6 +610,13 @@ fn browser(facts: &Facts) -> Section {
             }
         },
     ];
+    if let Some(push) = facts.browser_push {
+        const LABEL: &str = "Notifications when closed";
+        lines.push(match push.hint {
+            None => fine(LABEL, push.value),
+            Some(hint) => with(LABEL, push.value, Level::Note, hint),
+        });
+    }
     if facts.do_not_disturb {
         lines.push(with(
             "Do not disturb",
@@ -1308,6 +1326,7 @@ pub(crate) fn sample() -> Facts {
         video: Some(crate::transcode::Found::Ready { tone_map: true }),
         browser_video: None,
         browser_voice: BrowserVoice::Unsupported,
+        browser_push: None,
         editor_set: true,
         secret_store: SecretStoreMode::File,
         own_theme: false,
@@ -2004,6 +2023,36 @@ mod tests {
         assert_eq!(value_of(&unsup_report, "Videos"), "not available");
         assert_eq!(value_of(&unsup_report, "Voice recording"), "not available");
         assert_eq!(unsup_report.missing(), 0);
+        // Notifications when closed: a line in the browser only where the app gives
+        // one, with what to do or why not.
+        assert!(
+            unsup_report
+                .sections
+                .iter()
+                .flat_map(|section| &section.lines)
+                .all(|line| line.label != "Notifications when closed")
+        );
+        cap_facts.browser_push = Some(BrowserPush {
+            value: "not offered",
+            hint: Some("your server offers no push for this app"),
+        });
+        let push_report = Report::new(&cap_facts);
+        let push = line(&push_report, "Notifications when closed");
+        assert_eq!(push.value, "not offered");
+        assert_eq!(
+            push.hint.as_deref(),
+            Some("your server offers no push for this app")
+        );
+        assert_eq!(push_report.missing(), 0);
+        cap_facts.browser_push = Some(BrowserPush {
+            value: "on",
+            hint: None,
+        });
+        let push_report = Report::new(&cap_facts);
+        assert_eq!(
+            line(&push_report, "Notifications when closed").level,
+            Level::Fine
+        );
         // A store that does tell its size is shown, and not named as unmeasured.
         let report = with_caches(
             Platform::Browser,

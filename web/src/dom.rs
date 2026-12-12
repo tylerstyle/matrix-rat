@@ -663,6 +663,30 @@ pub(crate) fn clean_address() {
     }
 }
 
+/// The address's fragment (`location.hash`, with its `#`), empty where there is none.
+pub(crate) fn hash() -> String {
+    window()
+        .and_then(|window| window.location().hash().ok())
+        .unwrap_or_default()
+}
+
+/// Takes the fragment out of the address bar and the history, without loading the page
+/// again: the path and the query stay.
+pub(crate) fn clean_hash() {
+    let Some(window) = window() else {
+        return;
+    };
+    let location = window.location();
+    let path = location.pathname().unwrap_or_else(|_| "/".to_owned());
+    let query = location.search().unwrap_or_default();
+    let cleaned = window.history().and_then(|history| {
+        history.replace_state_with_url(&JsValue::NULL, "", Some(&format!("{path}{query}")))
+    });
+    if cleaned.is_err() {
+        log_kind("the address could not be cleaned");
+    }
+}
+
 /// Asks the browser to keep the page's storage (the session, the stores) when it runs
 /// short of space: `navigator.storage.persist()`, unless it is kept already. Browsers
 /// decide themselves (Firefox may ask the user); the answer is only logged.

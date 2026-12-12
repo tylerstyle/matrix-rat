@@ -3,8 +3,8 @@ source: engine/src/ui/mod.rs
 expression: v
 ---
 " ╭ Settings ──────────────────────╮ "
-"╭│   Unread count in title ● on ▲ │╮"
-"││   Notification keywords        ││"
+"╭│     1× (browser cannot play  ▲ │╮"
+"││     audio)                     ││"
 "││   Record voice messages        ││"
 "││     ○ not available            ││"
 "││ Help                           ││"
@@ -20,7 +20,7 @@ expression: v
 "││     up                         ││"
 "││   Sessions                     ││"
 "││   Key backup                   ││"
-"││     not in use on this device  ││"
+"││     not set up                 ││"
 "││   Ignored users         None   ││"
 "││ › Log out                      ││"
 "││     @alice:localhost           ││"

@@ -425,6 +425,33 @@ pub fn message_items(message: &Message, facts: MessageFacts, keys: &Keymap) -> V
     if matches!(message.kind, MsgKind::System | MsgKind::ReadMarker) {
         return Vec::new();
     }
+    // A big file of ours on its way (`app::big_upload`): no message yet, only what can
+    // be done with the upload.
+    if message.local.is_some() {
+        return match message.state {
+            SendState::Failed => {
+                let mut items = Vec::new();
+                if facts.connected {
+                    items.push(Item::action(
+                        keys,
+                        "Try sending again",
+                        Timeline,
+                        Action::Reply,
+                    ));
+                }
+                items.push(Item::action(keys, "Discard", Timeline, Action::Delete));
+                items
+            }
+            SendState::Sending | SendState::Sent => {
+                vec![Item::action(
+                    keys,
+                    "Cancel upload",
+                    Timeline,
+                    Action::Delete,
+                )]
+            }
+        };
+    }
     let on_server = matches!(message.item, Some(ItemRef::Event(_)));
     // The demo's messages have no address and need none.
     let addressable = on_server || !facts.connected;
@@ -516,6 +543,17 @@ pub fn message_items(message: &Message, facts: MessageFacts, keys: &Keymap) -> V
             "Play audio"
         };
         items.push(Item::action(keys, label, Timeline, Action::PlayAudio));
+        if let Some(why) = facts.audio.speed_refused {
+            items.push(Item {
+                label: format!("Playback speed ({why})"),
+                hint: String::new(),
+                run: None,
+                confirm: None,
+            });
+        } else {
+            let label = format!("Playback speed ({})", facts.audio.speed.label());
+            items.push(Item::action(keys, &label, Timeline, Action::PlaybackSpeed));
+        }
     }
     // Text under the message, for the user only: offered where it is set up and the
     // message is one for it.

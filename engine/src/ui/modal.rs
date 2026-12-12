@@ -9,14 +9,15 @@ use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
 use super::hit::{HitId, InputTarget};
 use crate::action::Action;
 use crate::app::App;
+use crate::emoji::EmojiCategory;
 use crate::images::EMOTE_CELLS;
 use crate::keymap::Context;
 use crate::lineedit::LineEdit;
 use crate::matrix::ReauthKind;
 use crate::modal::{
-    EMOJI_CELL, EmojiPicker, IgnoredUsersPopup, LoginForm, Modal, Pick, PinnedPopup,
-    ReasonConfirmKind, ReasonConfirmPopup, RecoveryForm, ReportForm, Setting, SettingsMenu,
-    ToastPopup,
+    CUSTOM_CELL, CUSTOM_CELL_TOUCH, EMOJI_CELL, EMOJI_CELL_TOUCH, EMOJI_ROW_HEIGHT_TOUCH,
+    EmojiPicker, IgnoredUsersPopup, LoginForm, Modal, Pick, PinnedPopup, ReasonConfirmKind,
+    ReasonConfirmPopup, RecoveryForm, ReportForm, Setting, SettingsMenu, ToastPopup,
 };
 use crate::notify::NotificationPermission;
 use crate::text::{sanitize, sanitize_line, truncate, width};
@@ -57,6 +58,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         Modal::Details(details) => super::details::draw(frame, app, area, details),
         Modal::Threads(list) => super::threads::draw(frame, app, area, list),
         Modal::Keywords(popup) => super::keywords::draw(frame, app, area, popup),
+        Modal::Identities(popup) => super::identity::draw(frame, app, area, popup),
         Modal::Doctor(popup) => super::doctor::draw(frame, app, area, popup),
         Modal::Saved(popup) => super::saved::draw(frame, app, area, popup),
         Modal::Collect(popup) => super::collect::draw(frame, app, area, popup),
@@ -164,6 +166,19 @@ pub(super) fn popup(
     app.hits.add(rect, HitId::Overlay);
     register_popup_escape(app, rect, &footer_text, esc_span);
     let theme = &app.theme;
+    // A wide glyph immediately to the left of the popup's left border occupies two
+    // columns; leaving it intact makes ratatui skip the border cell at `rect.x`.
+    if rect.x > area.x {
+        let left_x = rect.x - 1;
+        let buf = frame.buffer_mut();
+        for y in rect.y..rect.bottom() {
+            if let Some(cell) = buf.cell_mut(Position::new(left_x, y))
+                && crate::text::width(cell.symbol()) > 1
+            {
+                cell.set_symbol(" ");
+            }
+        }
+    }
     frame.render_widget(Clear, rect);
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
@@ -269,8 +284,14 @@ pub(super) fn draw_paste_text(frame: &mut Frame, app: &mut App, row_rect: Rect) 
 }
 
 /// What the selected row does, for the bottom of the settings. In the browser the
-/// notifications row also says what the browser answered.
+/// notifications row also says what the browser answered, and the row for
+/// notifications when closed why it cannot be used.
 fn settings_hint(app: &App, setting: Setting) -> &'static str {
+    if setting == Setting::PushWhenClosed
+        && let Some(why) = app.push_shown().why
+    {
+        return why;
+    }
     if setting != Setting::Notifications || !app.platform.is_browser() {
         return setting.hint_for(app.platform);
     }
@@ -287,6 +308,10 @@ fn settings_hint(app: &App, setting: Setting) -> &'static str {
         }
     }
 }
+
+/// The settings' label column: room for the labels that fit beside their values
+/// ("Notification keywords") and a space.
+const SETTING_LABEL: u16 = 22;
 
 #[derive(Clone, Copy)]
 struct SettingWidths {
@@ -378,6 +403,15 @@ fn toggle_dot_role(app: &App, setting: Setting, value: &str) -> (&'static str, R
         }
     } else if setting == Setting::RecordVoice && !app.browser_voice_supported() {
         ("○ ", Role::Muted)
+    } else if setting == Setting::PushWhenClosed {
+        let shown = app.push_shown();
+        if shown.on {
+            ("● ", Role::StatusOk)
+        } else if matches!(shown.value, "blocked" | "not working") {
+            ("○ ", Role::Error)
+        } else {
+            ("○ ", Role::Muted)
+        }
     } else if value != "off" {
         ("● ", Role::StatusOk)
     } else {
@@ -470,8 +504,10 @@ fn setting_status_text_role(
         | Setting::Doctor
         | Setting::DownloadDir
         | Setting::AudioPlayer
+        | Setting::PlaybackSpeed
         | Setting::AudioRecorder
         | Setting::RecordVoice
+        | Setting::PushWhenClosed
         | Setting::TranscribeCommand
         | Setting::TranscribeModel
         | Setting::TranslateCommand
@@ -490,6 +526,9 @@ fn push_setting_visuals(
     out: &mut Vec<SettingVisual>,
 ) {
     let value = app.setting_value(setting);
+    // A longer label ("Notifications when closed") would run into its value: the value
+    // goes on the next line.
+    let label_fits = width(setting.label()) < usize::from(SETTING_LABEL);
     match setting {
         Setting::Theme
         | Setting::ThemeDark
@@ -498,7 +537,31 @@ fn push_setting_visuals(
         | Setting::TextSize
         | Setting::LinkPreviews
         | Setting::PhoneEnter => {
-            if 4 + width(&value) <= widths.inline_room {
+            if label_fits && 4 + width(&value) <= widths.inline_room {
+                out.push(SettingVisual::Inline { index, setting });
+            } else {
+                out.push(SettingVisual::WrappedLabel { index, setting });
+                out.push(SettingVisual::WrappedCycle { index, value });
+            }
+        }
+        Setting::PlaybackSpeed => {
+            let refused = app.audio_speed_refused().is_some();
+            if refused {
+                if width(&value) < widths.inline_room {
+                    out.push(SettingVisual::Inline { index, setting });
+                } else {
+                    out.push(SettingVisual::WrappedLabel { index, setting });
+                    for part in crate::text::wrap_at_spaces(&value, widths.wrap_w) {
+                        out.push(SettingVisual::WrappedText {
+                            index,
+                            text: part,
+                            role: Role::Muted,
+                        });
+                    }
+                }
+            } else if 4 + width(crate::audio::PlaybackSpeed::X1_25.label()) < widths.inline_room {
+                // Leave 1 column for ▲/▼ scroll markers and size for the widest speed
+                // ("1.25×") so stepping speeds never bounces between 1-line and 2-line rows.
                 out.push(SettingVisual::Inline { index, setting });
             } else {
                 out.push(SettingVisual::WrappedLabel { index, setting });
@@ -518,11 +581,13 @@ fn push_setting_visuals(
         | Setting::RoomPreviews
         | Setting::KeepNotes
         | Setting::RecordVoice
+        | Setting::PushWhenClosed
         | Setting::Notifications => {
             let (dot, role, wants_allow) = toggle_dot_role(app, setting, &value);
             let state = format!("{dot}{value}");
             let state_w = width(&state);
-            let inline_fits = state_w <= widths.inline_room
+            let inline_fits = label_fits
+                && state_w <= widths.inline_room
                 && (!wants_allow || allow_button_fit(state_w, widths.inline_room).is_some());
             if inline_fits {
                 out.push(SettingVisual::Inline { index, setting });
@@ -697,8 +762,7 @@ fn notify_spans(
 }
 
 fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMenu) {
-    /// Room for the longest label ("Notification keywords") and a space.
-    const LABEL: u16 = 22;
+    const LABEL: u16 = SETTING_LABEL;
     /// Indentation for wrapped values on continuation lines.
     const CONT_INDENT: u16 = 4;
 
@@ -961,6 +1025,23 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
                             room,
                         ));
                     }
+                    Setting::PlaybackSpeed => {
+                        if app.audio_speed_refused().is_none() {
+                            spans.extend(cycle_spans(
+                                app,
+                                &theme,
+                                index,
+                                Position::new(value_x, rect.y),
+                                &value,
+                                room,
+                            ));
+                        } else {
+                            spans.push(Span::styled(
+                                truncate(&value, room),
+                                theme.style(Role::Muted),
+                            ));
+                        }
+                    }
                     Setting::ThemePairing
                     | Setting::Mouse
                     | Setting::EscClosesChat
@@ -974,6 +1055,7 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
                     | Setting::RoomPreviews
                     | Setting::KeepNotes
                     | Setting::RecordVoice
+                    | Setting::PushWhenClosed
                     | Setting::Notifications => {
                         let (dot, role, wants_allow) = toggle_dot_role(app, setting, &value);
                         let state = truncate(&format!("{dot}{value}"), room);
@@ -1772,14 +1854,117 @@ fn recovery(frame: &mut Frame, app: &mut App, area: Rect, form: &mut RecoveryFor
     }
 }
 
+/// Responsive outer size `(width, height)` for the emoji picker popup, or `None` when
+/// the viewport is too small to draw it meaningfully.
+pub(crate) fn emoji_popup_size(area: Rect, touch: bool) -> Option<(u16, u16)> {
+    let width = if touch {
+        area.width.saturating_sub(2).min(72)
+    } else {
+        ((u32::from(area.width) * 60) / 100)
+            .clamp(48, 84)
+            .min(u32::from(area.width.saturating_sub(2))) as u16
+    };
+    let height = if touch {
+        area.height.saturating_sub(1).min(24)
+    } else {
+        ((u32::from(area.height) * 60) / 100)
+            .clamp(15, 30)
+            .min(u32::from(area.height.saturating_sub(1))) as u16
+    };
+    (width >= 12 && height >= 3).then_some((width, height))
+}
+
+/// Computes the visible category-bar pills inside `width` columns, scrolling when needed
+/// so `active` stays in view. Returns `(left_overflow, right_overflow, pills)` where each
+/// pill is `(category, rel_x, pill_width)`.
+pub(crate) fn category_bar_layout(
+    cats: &[EmojiCategory],
+    active: EmojiCategory,
+    width: u16,
+    touch: bool,
+) -> (bool, bool, Vec<(EmojiCategory, u16, u16)>) {
+    if cats.is_empty() || width == 0 {
+        return (false, false, Vec::new());
+    }
+    let pill_w = |cat: EmojiCategory| -> u16 {
+        let icon_w = crate::text::width(cat.icon()) as u16;
+        if touch { icon_w.max(3) } else { icon_w }
+    };
+    let gap: u16 = if width >= 32 || touch { 1 } else { 0 };
+    let span_width = |start: usize, end: usize| -> u16 {
+        let mut total = 0u16;
+        for (i, &cat) in cats[start..end].iter().enumerate() {
+            if i > 0 {
+                total = total.saturating_add(gap);
+            }
+            total = total.saturating_add(pill_w(cat));
+        }
+        total
+    };
+    if span_width(0, cats.len()) <= width {
+        let mut x = 0u16;
+        let mut items = Vec::with_capacity(cats.len());
+        for &cat in cats {
+            let w = pill_w(cat);
+            items.push((cat, x, w));
+            x = x.saturating_add(w).saturating_add(gap);
+        }
+        return (false, false, items);
+    }
+
+    let active_idx = cats.iter().position(|&c| c == active).unwrap_or(0);
+    // Pick the earliest start index whose visible slice still includes `active_idx`,
+    // reserving 1 column for `‹` when `start > 0` and 1 column for `›` when `end < len`.
+    let mut chosen: Option<(usize, usize)> = None;
+    for start in 0..=active_idx {
+        let left_res = u16::from(start > 0);
+        let mut end = start;
+        while end < cats.len() {
+            let next_end = end + 1;
+            let right_res = u16::from(next_end < cats.len());
+            let avail = width.saturating_sub(left_res + right_res);
+            if span_width(start, next_end) <= avail {
+                end = next_end;
+            } else {
+                break;
+            }
+        }
+        if end > active_idx {
+            chosen = Some((start, end));
+            break;
+        }
+    }
+
+    let Some((start, end)) = chosen else {
+        // Ultra-narrow fallback: show the active tab alone if it fits without arrows.
+        let w = pill_w(cats[active_idx]);
+        if w <= width {
+            return (false, false, vec![(cats[active_idx], 0, w)]);
+        }
+        return (false, false, Vec::new());
+    };
+
+    let left_more = start > 0;
+    let right_more = end < cats.len();
+    let mut x = u16::from(left_more);
+    let mut items = Vec::with_capacity(end - start);
+    for &cat in &cats[start..end] {
+        let w = pill_w(cat);
+        items.push((cat, x, w));
+        x = x.saturating_add(w).saturating_add(gap);
+    }
+    (left_more, right_more, items)
+}
+
 fn emoji(frame: &mut Frame, app: &mut App, area: Rect, picker: &mut EmojiPicker) {
     // Sits above the composer's right end, next to the button that opens it.
+    // Grows with the screen while staying compact enough to fit 80×24 with its hint line,
+    // and fills phone viewports comfortably for larger touch cells.
+    let touch = app.coarse_pointer;
     let anchor = app.composer_view.area;
-    let width = 44.min(area.width.saturating_sub(2));
-    let height = 15.min(area.height.saturating_sub(1));
-    if width < 12 || height < 5 {
+    let Some((width, height)) = emoji_popup_size(area, touch) else {
         return;
-    }
+    };
     let right = if anchor.width > 0 {
         (anchor.right() + 5).min(area.right())
     } else {
@@ -1805,9 +1990,9 @@ fn emoji(frame: &mut Frame, app: &mut App, area: Rect, picker: &mut EmojiPicker)
         .map(|(_, _, enabled)| enabled);
     let footer = match (picker.react_to.is_some(), global_enabled.is_some()) {
         (true, true) => "Enter react · Tab all rooms · Esc close",
-        (true, false) => "↑↓←→ move · Enter react · Esc close",
+        (true, false) => "Alt-←→ group · Enter react · Esc close",
         (false, true) => "Enter insert · Tab all rooms · Esc close",
-        (false, false) => "↑↓←→ move · Enter insert · Esc close",
+        (false, false) => "Alt-←→ group · Enter insert · Esc close",
     };
     let inner = popup(
         frame,
@@ -1822,11 +2007,11 @@ fn emoji(frame: &mut Frame, app: &mut App, area: Rect, picker: &mut EmojiPicker)
         footer,
     );
     let theme = &app.theme;
-    if inner.height < 3 || inner.width < EMOJI_CELL {
+    if inner.height == 0 || inner.width < EMOJI_CELL {
         return;
     }
 
-    // Search field.
+    // Row 0: search field.
     let search = row(inner, 0);
     let max_cols = (search.width as usize).saturating_sub(3);
     let view = picker.query.view(max_cols, false);
@@ -1855,12 +2040,93 @@ fn emoji(frame: &mut Frame, app: &mut App, area: Rect, picker: &mut EmojiPicker)
         HitId::Input(InputTarget::EmojiQuery),
     );
 
-    // Grid, with the last row kept for the selected emoji's name. Custom emoji take
-    // wider cells, in rows of their own.
-    let grid = Rect::new(inner.x, inner.y + 1, inner.width, inner.height - 2);
-    picker.columns = (grid.width / EMOJI_CELL).max(1) as usize;
-    picker.custom_columns = (grid.width / crate::modal::CUSTOM_CELL).max(1) as usize;
-    let rows = grid.height as usize;
+    let cat_h: u16 = if touch { EMOJI_ROW_HEIGHT_TOUCH } else { 1 };
+    let min_grid_h: u16 = if touch { EMOJI_ROW_HEIGHT_TOUCH } else { 1 };
+    let show_info = inner.height >= 3;
+    let show_cats = inner.height >= 1 + cat_h + min_grid_h + u16::from(show_info);
+    if show_cats {
+        // Row 1 (2 rows tall on touch screens): scrollable category bar (All, Smileys …
+        // Flags, plus Custom when custom emoji exist) by click or Alt-←→ / Shift-←→.
+        let cat_bar = Rect::new(inner.x, inner.y + 1, inner.width, cat_h);
+        let cats = picker.categories();
+        let (left_more, right_more, tabs) =
+            category_bar_layout(cats, picker.category, cat_bar.width, touch);
+        if left_more {
+            frame.render_widget(
+                Line::from(Span::styled("‹", theme.style(Role::Muted))),
+                Rect::new(cat_bar.x, cat_bar.y, 1, 1),
+            );
+        }
+        let mut tabs_right = cat_bar.x;
+        for (cat, rel_x, pill_w) in tabs {
+            let tab_rect = Rect::new(cat_bar.x + rel_x, cat_bar.y, pill_w, cat_h);
+            let draw_row = Rect::new(tab_rect.x, tab_rect.y, tab_rect.width, 1);
+            let style = if cat == picker.category {
+                theme.style(Role::TitleFocused)
+            } else {
+                theme.style(Role::Muted)
+            };
+            let icon = cat.icon();
+            let icon_w = crate::text::width(icon) as u16;
+            let text = if pill_w > icon_w && icon_w == 1 {
+                format!(" {icon} ")
+            } else {
+                icon.to_owned()
+            };
+            frame.render_widget(Line::from(Span::styled(text, style)), draw_row);
+            // After drawing: rendering a wide glyph resets the style of its second column.
+            if cat == picker.category {
+                frame
+                    .buffer_mut()
+                    .set_style(tab_rect, theme.style(Role::Pill));
+            }
+            if let Some(all_idx) = EmojiCategory::ALL.iter().position(|&c| c == cat) {
+                app.hits.add(tab_rect, HitId::EmojiCategory(all_idx));
+            }
+            tabs_right = tab_rect.right();
+        }
+        if right_more {
+            frame.render_widget(
+                Line::from(Span::styled("›", theme.style(Role::Muted))),
+                Rect::new(cat_bar.right().saturating_sub(1), cat_bar.y, 1, 1),
+            );
+        } else {
+            // On wider viewports, show the active category name beside the tabs.
+            let active_label = picker.category.label();
+            let label_w = crate::text::width(active_label) as u16;
+            if tabs_right.saturating_add(2).saturating_add(label_w) <= cat_bar.right() {
+                let label_rect = Rect::new(
+                    cat_bar.right().saturating_sub(label_w),
+                    cat_bar.y,
+                    label_w,
+                    1,
+                );
+                frame.render_widget(
+                    Line::from(Span::styled(active_label, theme.style(Role::Muted))),
+                    label_rect,
+                );
+            }
+        }
+    }
+
+    // Grid, with the last row kept for the selected emoji's name when height allows.
+    // Touch screens get larger 5×2 cells (16×2 for custom emoji) for comfortable tapping.
+    let grid_top = 1 + if show_cats { cat_h } else { 0 };
+    let grid_height = inner.height.saturating_sub(grid_top + u16::from(show_info));
+    if grid_height == 0 {
+        return;
+    }
+    let grid = Rect::new(inner.x, inner.y + grid_top, inner.width, grid_height);
+    picker.emoji_cell = if touch { EMOJI_CELL_TOUCH } else { EMOJI_CELL };
+    picker.custom_cell = if touch {
+        CUSTOM_CELL_TOUCH
+    } else {
+        CUSTOM_CELL
+    };
+    picker.cell_height = if touch { EMOJI_ROW_HEIGHT_TOUCH } else { 1 };
+    picker.columns = (grid.width / picker.emoji_cell).max(1) as usize;
+    picker.custom_columns = (grid.width / picker.custom_cell).max(1) as usize;
+    let rows = (grid.height / picker.cell_height).max(1) as usize;
     picker.rows = rows;
     let total_rows = picker.grid_rows();
     if picker.reveal {
@@ -1876,8 +2142,13 @@ fn emoji(frame: &mut Frame, app: &mut App, area: Rect, picker: &mut EmojiPicker)
     picker.scroll = picker.scroll.min(total_rows.saturating_sub(rows));
 
     if picker.results.is_empty() {
+        let empty = if picker.category == EmojiCategory::Custom && picker.query.is_empty() {
+            "no custom emoji"
+        } else {
+            "no emoji found"
+        };
         frame.render_widget(
-            Line::from(Span::styled("no emoji found", theme.style(Role::Muted))),
+            Line::from(Span::styled(empty, theme.style(Role::Muted))),
             grid,
         );
     }
@@ -1887,17 +2158,26 @@ fn emoji(frame: &mut Frame, app: &mut App, area: Rect, picker: &mut EmojiPicker)
         let Some(pick) = picker.results.get(n) else {
             continue;
         };
+        let row_y = grid.y + ((at_row - picker.scroll) as u16) * picker.cell_height;
+        let cell_h = picker.cell_height.min(grid.bottom().saturating_sub(row_y));
         let cell = Rect::new(
             grid.x + x,
-            grid.y + (at_row - picker.scroll) as u16,
+            row_y,
             cell_width.min(grid.width.saturating_sub(x)),
-            1,
+            cell_h,
         );
-        if cell.width == 0 {
+        if cell.width == 0 || cell.height == 0 {
             continue;
         }
+        let draw_row = Rect::new(cell.x, cell.y, cell.width, 1);
         match pick {
-            Pick::Unicode(emoji) => frame.render_widget(Line::from(emoji.as_str()), cell),
+            Pick::Unicode(emoji) => {
+                if touch && cell.width >= 4 {
+                    frame.render_widget(Line::from(format!(" {}", emoji.as_str())), draw_row);
+                } else {
+                    frame.render_widget(Line::from(emoji.as_str()), draw_row);
+                }
+            }
             Pick::Custom(at) => {
                 let Some(custom) = picker.custom.get(*at) else {
                     continue;
@@ -1916,7 +2196,7 @@ fn emoji(frame: &mut Frame, app: &mut App, area: Rect, picker: &mut EmojiPicker)
                 };
                 frame.render_widget(
                     Line::from(Span::styled(text, theme.style(Role::Text))),
-                    cell,
+                    draw_row,
                 );
                 if picture {
                     pictures.push((
@@ -1940,8 +2220,8 @@ fn emoji(frame: &mut Frame, app: &mut App, area: Rect, picker: &mut EmojiPicker)
     // Those on screen are fetched, a few at a time (see `ImageStore::request_emotes`).
     app.images.request_emotes(wanted.iter().map(String::as_str));
 
-    if let Some(selected) = picker.selected() {
-        let name = match selected {
+    if show_info && let Some(selected) = picker.selected() {
+        let mut name = match selected {
             Pick::Unicode(emoji) => match emoji.shortcode() {
                 Some(code) => format!("{}  :{code}:", emoji.name()),
                 None => emoji.name().to_owned(),
@@ -1953,6 +2233,9 @@ fn emoji(frame: &mut Frame, app: &mut App, area: Rect, picker: &mut EmojiPicker)
                 .map(|custom| format!(":{}:  {}", custom.shortcode, custom.pack_name))
                 .unwrap_or_default(),
         };
+        if picker.is_recent(picker.selected) {
+            name.push_str(" · recent");
+        }
         let info_rect = row(inner, inner.height - 1);
         let pill = global_enabled.map(|enabled| {
             if enabled {

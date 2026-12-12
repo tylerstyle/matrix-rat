@@ -547,6 +547,7 @@ impl App {
             self.drafts.seen = None;
         }
         self.attach.forget_room(room_id);
+        self.forget_big_uploads(room_id);
         self.forget_room_marks(room_id);
         self.send_matrix(MatrixCmd::ForgetDrafts {
             room_id: room_id.to_owned(),
@@ -807,6 +808,7 @@ mod tests {
             direct: false,
             muted: false,
             call_participants: 0,
+            lineage: Default::default(),
         }
     }
 

@@ -119,6 +119,16 @@ impl AttachState {
         self.sends
     }
 
+    /// Whether files wait to be sent in a conversation of room `room_id` (a voice
+    /// message, a picture, any file), or a send from one is out (handed to the worker,
+    /// not answered: if it fails, its files come back there).
+    pub(super) fn outgoing_in(&self, room_id: &str) -> bool {
+        self.pending
+            .iter()
+            .any(|(scope, files)| scope.0 == room_id && !files.is_empty())
+            || self.handed.values().any(|handed| handed.scope.0 == room_id)
+    }
+
     /// The files waiting in `scope`.
     pub fn files(&self, scope: Option<&Scope>) -> &[Chosen] {
         scope
@@ -235,7 +245,7 @@ impl App {
     /// A send was handed to the worker and not answered yet: at the end, the shell
     /// gives the worker longer to finish.
     pub fn sends_out(&self) -> bool {
-        self.attach.sends_out()
+        self.attach.sends_out() || self.big_uploads.running()
     }
 
     /// The files waiting to be sent to the open room.
@@ -276,6 +286,7 @@ impl App {
         let mut refusal = None;
         let mut videos = Vec::new();
         for file in files {
+            let too_large = self.size_refusal(&file.name, file.size);
             let waiting = self.attach.pending.entry(scope.clone()).or_default();
             // The same file, or a video converted from it.
             let converted = &self.attach.converted;
@@ -285,8 +296,7 @@ impl App {
             };
             if waiting.iter().any(same) {
                 refusal = Some(format!("{} is already attached", file.name));
-            } else if let Some(reason) = upload::too_large(&file.name, file.size, self.attach.limit)
-            {
+            } else if let Some(reason) = too_large {
                 refusal = Some(reason);
             } else {
                 if let Some(path) = file.path() {
@@ -588,12 +598,15 @@ impl App {
         for file in &files {
             let is_voice = self.attach.voice(file).is_some();
             let problem = match &file.source {
-                // In memory, as it was: only the server's limit may have come since.
-                Source::Bytes { .. } => upload::too_large(&file.name, file.size, self.attach.limit),
+                // In memory or held by the page, as it was: only the server's limit may
+                // have come since.
+                Source::Bytes { .. } | Source::Picked(_) => {
+                    self.size_refusal(&file.name, file.size)
+                }
                 Source::Path(path) => match upload::check(path) {
                     Ok(now) => {
                         let name = if is_voice { &file.name } else { &now.name };
-                        upload::too_large(name, now.size, self.attach.limit)
+                        self.size_refusal(name, now.size)
                     }
                     Err(_) if is_voice => {
                         Some("The voice message is no longer available".to_owned())
@@ -607,26 +620,49 @@ impl App {
             }
         }
 
+        // Big files the page holds go around the send queue, each on its own
+        // (`app::big_upload`); the others through it, together. The caption and the
+        // reply go with the first file of all, whichever way it goes.
+        let (big, queued): (Vec<Chosen>, Vec<Chosen>) = files
+            .iter()
+            .cloned()
+            .partition(|file| matches!(file.source, Source::Picked(_)));
+        let big_first = files
+            .first()
+            .is_some_and(|file| matches!(file.source, Source::Picked(_)));
+        let (big_caption, big_reply, caption, reply_to) = if big_first {
+            (caption, reply_to, None, None)
+        } else {
+            (None, None, caption, reply_to)
+        };
+        let handed_text = if big_first {
+            String::new()
+        } else {
+            self.composer.text().to_owned()
+        };
         if self.matrix.is_some() {
             if let Some(open) = self.open_index() {
                 self.clear_marked_unread(open);
             }
-            self.attach.sends += 1;
-            self.send_matrix(MatrixCmd::SendFiles {
-                send: self.attach.sends,
-                room_id: room_id.clone(),
-                // A recording of ours goes as a voice message, any other file as
-                // what it is.
-                files: files
-                    .iter()
-                    .map(|file| crate::matrix::OutgoingFile {
-                        source: file.source.clone(),
-                        voice: self.attach.voice(file).map(|voice| voice.meta()),
-                    })
-                    .collect(),
-                caption,
-                reply_to,
-            });
+            if !queued.is_empty() {
+                self.attach.sends += 1;
+                self.send_matrix(MatrixCmd::SendFiles {
+                    send: self.attach.sends,
+                    room_id: room_id.clone(),
+                    // A recording of ours goes as a voice message, any other file as
+                    // what it is.
+                    files: queued
+                        .iter()
+                        .map(|file| crate::matrix::OutgoingFile {
+                            source: file.source.clone(),
+                            voice: self.attach.voice(file).map(|voice| voice.meta()),
+                        })
+                        .collect(),
+                    caption,
+                    reply_to,
+                });
+            }
+            self.start_big_uploads(&scope, &big, big_caption, big_reply);
         } else {
             // Demo mode: everything happens locally.
             let replied = match self.compose_mode {
@@ -660,11 +696,13 @@ impl App {
         }
         self.stop_draft_audio();
         self.attach.pending.remove(&scope);
-        if self.matrix.is_some() {
+        if self.matrix.is_some() && !queued.is_empty() {
+            // What comes back if none of it can be sent: the text only if it was their
+            // caption.
             let handed = Handed {
                 scope,
-                files,
-                text: self.composer.text().to_owned(),
+                files: queued,
+                text: handed_text,
             };
             self.attach.handed.insert(self.attach.sends, handed);
         }
@@ -1504,6 +1542,101 @@ mod tests {
         assert!(app.attachments().is_empty() && app.composer.is_empty());
         app.open_room(0);
         assert_eq!(app.attachments().len(), 2);
+    }
+
+    /// A send out from an old room whose new room is joined keeps that room listed until
+    /// it is answered: a failed send gives its file back to the room's waiting files,
+    /// which keep it listed too; once a send of them is done, the room leaves the list.
+    #[test]
+    fn a_send_out_from_a_replaced_room_keeps_it_listed_until_it_is_done() {
+        use crate::matrix::{RoomCategory, RoomSummary};
+        use crate::replaced::Lineage;
+
+        let summary = |id: &str, name: &str, lineage: Lineage| RoomSummary {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            category: RoomCategory::Room,
+            notifications: 0,
+            preview: None,
+            server_notifications: 0,
+            mention: false,
+            mentions: 0,
+            unread: false,
+            marked_unread: false,
+            avatar: None,
+            alias: None,
+            direct: false,
+            muted: false,
+            encrypted: false,
+            call_participants: 0,
+            lineage,
+        };
+        // Beta, joined, continues Alpha.
+        let replaced = || {
+            MatrixEvent::Rooms(vec![
+                summary(
+                    "!a",
+                    "Alpha",
+                    Lineage {
+                        tombstoned: true,
+                        successor: Some("!b".to_owned()),
+                        ..Lineage::default()
+                    },
+                ),
+                summary(
+                    "!b",
+                    "Beta",
+                    Lineage {
+                        predecessor: Some("!a".to_owned()),
+                        ..Lineage::default()
+                    },
+                ),
+            ])
+        };
+        let at = |app: &App, id: &str| app.rooms.iter().position(|room| room.id == id);
+        let alpha: Scope = ("!a".to_owned(), None);
+        let scratch = Scratch::new("app-replaced-send");
+        let photo = scratch.file("photo.png", &[0; 1500]);
+        let (mut app, mut commands) = connected();
+        app.on_event(InputEvent::Paste(photo.display().to_string()));
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(sent(&mut commands).len(), 1);
+        let send = app.attach.last_send();
+
+        // The replacement comes while it is out, and the new room is opened.
+        app.on_matrix(replaced());
+        let beta = at(&app, "!b").expect("the new room");
+        app.open_room(beta);
+        app.on_tick();
+        app.on_matrix(replaced());
+        assert!(at(&app, "!a").is_some());
+
+        // It fails: the picture is back with the old room, which stays listed.
+        app.on_matrix(MatrixEvent::FilesNotSent {
+            send,
+            reason: "no".to_owned(),
+        });
+        assert!(at(&app, "!a").is_some());
+        assert_eq!(app.attach.files(Some(&alpha)).len(), 1);
+        app.on_tick();
+        app.on_matrix(replaced());
+        assert!(at(&app, "!a").is_some());
+
+        // Sent again from there, the new room opened: listed until it is done.
+        let alpha_at = at(&app, "!a").unwrap();
+        app.open_room(alpha_at);
+        app.focus = Pane::Composer;
+        assert_eq!(paths(&app), std::slice::from_ref(&photo));
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(sent(&mut commands).len(), 1);
+        let again = app.attach.last_send();
+        let beta = at(&app, "!b").unwrap();
+        app.open_room(beta);
+        app.on_tick();
+        assert!(at(&app, "!a").is_some());
+        app.on_matrix(MatrixEvent::FilesSent(again));
+        assert!(at(&app, "!a").is_none());
+        assert!(app.is_left_out("!a"));
     }
 
     #[test]

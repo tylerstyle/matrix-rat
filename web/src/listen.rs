@@ -793,12 +793,13 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
         }
     })?;
 
-    // Leaving the page while a send is on its way loses it: the browser asks first.
+    // Leaving the page while a send is on its way loses it, and so it does a recovery
+    // key that is shown or being made: the browser asks first.
     on(&window, "beforeunload", {
         let shell = shell.clone();
         move |event| {
             if !shell.stopped()
-                && shell.sends_out()
+                && (shell.sends_out() || shell.recovery_at_stake())
                 && let Some(event) = event.dyn_ref::<BeforeUnloadEvent>()
             {
                 event.prevent_default();

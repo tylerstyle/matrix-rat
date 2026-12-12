@@ -39,6 +39,7 @@ mod files;
 mod format;
 mod gallery;
 mod highlight;
+mod identity;
 mod images;
 mod input;
 mod keybar;
@@ -62,6 +63,9 @@ mod people;
 mod platform;
 mod previews;
 mod probes;
+mod push;
+mod recovery;
+mod replaced;
 mod rich;
 mod rt;
 mod saved;
@@ -121,8 +125,8 @@ pub mod engine {
     // `OsRequest::AudioControl`), what it can play, and what it answers (`App::on_audio`).
     pub use crate::audio::{
         Control as AudioControl, End as AudioEnd, Format as AudioFormat, Formats as AudioFormats,
-        MAX_AMPLITUDE, MAX_DURATION as MAX_MEDIA_DURATION, PlayerEvent, PlayerUpdate,
-        Reported as AudioReported, SEEK_SECONDS,
+        MAX_AMPLITUDE, MAX_DURATION as MAX_MEDIA_DURATION, PlaybackSpeed, PlayerEvent,
+        PlayerUpdate, Reported as AudioReported, SEEK_SECONDS,
     };
     // Opt-in browser voice recording (MediaRecorder WebM/Opus -> Ogg/Opus remux).
     pub use crate::audio::record::{
@@ -148,9 +152,11 @@ pub mod engine {
         Phase as VideoPhase, Update as VideoUpdate, max_file as video_max_file,
     };
     // Files the shell was given (the browser's picker, a paste, a drop), for
-    // `App::on_files`; the browser reads none larger than it sends (`App::send_limit`).
+    // `App::on_files`; the browser reads none larger than it sends (`App::send_limit`),
+    // and none whole larger than `BIG_FILE` (the page holds those: `PickedFile`).
     pub use crate::files::{
-        LARGE_FILE, PHONE_SEND_LIMIT, Picked, Source, VideoMeta, VideoThumbnail,
+        BIG_FILE, BROWSER_SEND_LIMIT, LARGE_FILE, Picked, PickedFile, Source, VideoMeta,
+        VideoThumbnail,
     };
     #[cfg(feature = "bench-pictures")]
     pub use crate::images::bench as bench_pictures;
@@ -177,6 +183,11 @@ pub mod engine {
     pub use crate::paths::Paths;
     pub use crate::platform::Platform;
     pub use crate::probes::{NothingHere, Probes};
+    // What the browser's shell needs for pushes while the app is closed.
+    pub use crate::push::{
+        SubscribeFailure as PushSubscribeFailure, Subscription as PushSubscription,
+        Support as PushSupport,
+    };
     // The app's clock, and the timers its shell waits with: a tick for
     // `App::on_tick`, the debounce deadlines it gives (`App::search_debounce_deadline`),
     // and bounded waits such as service worker readiness.
@@ -188,6 +199,9 @@ pub mod engine {
     pub use crate::theme::{ColorScheme, PageColors};
     pub use crate::time::Instant;
     pub use crate::ui::draw;
+    // What the app hands over that may be secret (a recovery key it copies or
+    // downloads): wiped from memory when the shell drops it.
+    pub use zeroize::Zeroizing;
 }
 
 /// What the command line (the package `matrix-rat`'s `src/main.rs`) uses, under the paths
@@ -221,7 +235,7 @@ pub mod cli {
         pub use crate::lock::ProfileLock;
     }
     pub mod logging {
-        pub use crate::logging::init;
+        pub use crate::logging::{init, init_stderr};
     }
     pub mod logsafe {
         pub use crate::logsafe::kind_any;
@@ -231,6 +245,9 @@ pub mod cli {
     }
     pub mod paths {
         pub use crate::paths::Paths;
+    }
+    pub mod push {
+        pub use crate::push::gateway::{Config, keygen, keygen_hint, public_key, run};
     }
     pub mod runtime {
         pub use crate::runtime::build_runtime;

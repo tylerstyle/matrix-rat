@@ -23,12 +23,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use matrix_rat_engine::engine::{
-    App, AudioEnd, ColorScheme, Config, InputEvent, Instant, KeyEvent, KeyModifiers, MatrixEvent,
-    MatrixHandle, MissedTickBehavior, MouseEvent, NothingHere, NotificationFailure,
-    NotificationPermission, OsRequest, PHONE_SEND_LIMIT, PageColors, Paths, Picked, PictureKind,
-    Platform, PlayerEvent, PlayerUpdate, ReadyNotices, RecordUpdate, SecretStoreMode, Storage,
-    StorageEstimate, TextKind, UpdateBanner, VideoEvent, VideoUpdate, WorkerOptions,
-    browser_login_offered, draw, interval, sleep_until, spawn_with,
+    App, AudioEnd, BROWSER_SEND_LIMIT, ColorScheme, Config, InputEvent, Instant, KeyEvent,
+    KeyModifiers, MatrixEvent, MatrixHandle, MissedTickBehavior, MouseEvent, NothingHere,
+    NotificationFailure, NotificationPermission, OsRequest, PageColors, Paths, Picked, PictureKind,
+    Platform, PlayerEvent, PlayerUpdate, PushSubscribeFailure, PushSubscription, ReadyNotices,
+    RecordUpdate, SecretStoreMode, Storage, StorageEstimate, TextKind, UpdateBanner, VideoEvent,
+    VideoUpdate, WorkerOptions, Zeroizing, browser_login_offered, draw, interval, sleep_until,
+    spawn_with,
 };
 use ratzilla::CellSized;
 use ratzilla::DomBackend;
@@ -279,8 +280,8 @@ use crate::keys::KeyDown;
 use crate::notify::{DeliveryState, FallbackNote, NoticeClick};
 use crate::storage::{BrowserStorage, LocalStore, MemoryStore};
 use crate::{
-    audio_dom, avatars_dom, bitmaps, dom, field_dom, files_dom, listen, notify_dom, page,
-    pictures_dom, pointer, service_worker, video_dom, viewport, voice_dom,
+    audio_dom, avatars_dom, bitmaps, dom, field_dom, files_dom, listen, notify, notify_dom, page,
+    pictures_dom, pointer, push, push_dom, service_worker, video_dom, viewport, voice_dom,
 };
 
 /// The module stopped: a panic ran its hook (the module runs no more after it, but a
@@ -323,6 +324,22 @@ pub(crate) enum Work {
     },
     /// The browser answered the question about notifications.
     NotificationPermission(NotificationPermission),
+    /// The browser's answer to `OsRequest::PushSubscribe`: `App::on_push_subscribed`.
+    PushSubscribed {
+        request: u64,
+        result: Result<PushSubscription, PushSubscribeFailure>,
+    },
+    /// The browser's answer to `OsRequest::PushUnsubscribe`: `App::on_push_unsubscribed`.
+    PushUnsubscribed {
+        request: u64,
+        dropped: Option<PushSubscription>,
+    },
+    /// The service worker said that the browser changed the push subscription:
+    /// `App::on_push_changed`.
+    PushChanged,
+    /// The service worker showed a push (and set the app's badge from its count): the
+    /// page writes its own badge again.
+    PushShown,
     /// The user clicked a browser notification (via `sw.js` or the fallback `Notification`).
     NoticeClick(NoticeClick),
     /// Notifications could not be shown (after any worker wait and fallback attempt).
@@ -370,7 +387,8 @@ struct Effects {
     requests: Vec<OsRequest>,
     notices: Option<ReadyNotices>,
     open_room: Option<String>,
-    copy: Option<String>,
+    /// It may be a recovery key: wiped once the browser has it.
+    copy: Option<Zeroizing<String>>,
     title: Option<String>,
     badge: Option<u32>,
     quit: bool,
@@ -557,6 +575,8 @@ impl Shell {
         // What the browser says about notifications, asked of nobody: only a tap on
         // "Allow notifications" asks.
         app.on_notification_permission(dom::notification_permission());
+        // And what it can do for notifications while the app is closed.
+        app.set_push_support(push_dom::support(), &push_dom::language());
         // The browser reports Shift-Enter and every modifier.
         app.set_keyboard_enhanced(true);
         app.set_preview_commit(dom::meta("preview").as_deref());
@@ -574,6 +594,17 @@ impl Shell {
             // Not on a page on plain http elsewhere than this machine: the login
             // screen says so.
             app.set_browser_login_offered(browser_login_offered());
+            // A tap on a push's notification opened this page: its room opens once the
+            // rooms are there. The address names it only by its tag, keyed with this
+            // session's key; it leaves the address at once.
+            if let Some(tag) = push::notice_in_hash(&dom::hash()) {
+                dom::clean_hash();
+                if let Some(key) = notify_dom::existing_notice_key() {
+                    app.set_startup_room(Box::new(move |room_id| {
+                        notify::room_tag(&key, room_id) == tag
+                    }));
+                }
+            }
             // Step 18: notes (`keep_notes_stored`) have nothing to keep in the browser
             // until its notifications and recordings come.
         }
@@ -733,13 +764,13 @@ impl Shell {
         Ok(shell)
     }
 
-    /// The most one file the app sends ([`App::send_limit`]: 64 MB on a phone or tablet,
-    /// 100 MB on a computer): no larger file is read. While the app is busy (never
-    /// between two of its tasks), a phone's, the smaller.
+    /// The most one file the app sends ([`App::send_limit`]: 100 MiB, or the server's
+    /// limit where that is smaller): no larger file is read. While the app is busy
+    /// (never between two of its tasks), the browser's own; the app checks again.
     pub(crate) fn send_limit(&self) -> u64 {
         self.app
             .try_borrow()
-            .map_or(PHONE_SEND_LIMIT, |app| app.send_limit())
+            .map_or(BROWSER_SEND_LIMIT, |app| app.send_limit())
     }
 
     #[cfg(feature = "bench-pictures")]
@@ -777,6 +808,14 @@ impl Shell {
     /// would lose it, so the browser asks first (`beforeunload`).
     pub(crate) fn sends_out(&self) -> bool {
         self.app.try_borrow().is_ok_and(|app| app.sends_out())
+    }
+
+    /// A recovery key is shown, waits to be, or is being made: leaving the page now
+    /// would lose it, so the browser asks first (`beforeunload`), as for a send.
+    pub(crate) fn recovery_at_stake(&self) -> bool {
+        self.app
+            .try_borrow()
+            .is_ok_and(|app| app.recovery_at_stake())
     }
 
     /// Whether nothing more is to be done: the app quit, or the module stopped.
@@ -1696,6 +1735,10 @@ impl Shell {
                     | Work::Matrix(_)
                     | Work::Scheme(_)
                     | Work::StorageEstimate { .. }
+                    | Work::PushSubscribed { .. }
+                    | Work::PushUnsubscribed { .. }
+                    | Work::PushChanged
+                    | Work::PushShown
                     | Work::UpdateBanner(_)
                     | Work::StepTextSize(_)
                     | Work::BrowserImageDecoded { .. }
@@ -1748,6 +1791,15 @@ impl Shell {
                     Work::NotificationPermission(permission) => {
                         app.on_notification_permission(permission);
                     }
+                    Work::PushSubscribed { request, result } => {
+                        app.on_push_subscribed(request, result);
+                    }
+                    Work::PushUnsubscribed { request, dropped } => {
+                        app.on_push_unsubscribed(request, dropped);
+                    }
+                    Work::PushChanged => app.on_push_changed(),
+                    // The effects after it carry the page's count (`take_effects`).
+                    Work::PushShown => self.forget_badge(),
                     Work::NoticeClick(click) => {
                         app.on_matrix(MatrixEvent::NoticeClicked {
                             room_id: click.room_id,
@@ -2020,6 +2072,13 @@ impl Shell {
         effects
     }
 
+    /// Someone else set the badge: the next effects write the page's own again.
+    fn forget_badge(&self) {
+        let mut badge = self.badge.get();
+        badge.forget();
+        self.badge.set(badge);
+    }
+
     fn clear_badge(&self) {
         let mut badge = self.badge.get();
         if badge.clear() {
@@ -2076,6 +2135,12 @@ impl Shell {
                         run_from(&weak, Work::NotificationPermission(permission));
                     });
                 }
+                // "Notifications when closed": also asked inside the key or the tap that
+                // switched it on, where notifications are not allowed yet.
+                OsRequest::PushSubscribe { request, key } => {
+                    push_dom::subscribe(self, request, key);
+                }
+                OsRequest::PushUnsubscribe { request } => push_dom::unsubscribe(self, request),
                 // Hidden `<input type="file">`, opened inside this gesture (`accept="image/*"`
                 // for pictures only, `multiple`); chosen files come back via `Work::Files`.
                 OsRequest::PickFiles {
@@ -2086,6 +2151,11 @@ impl Shell {
                 // cleaned name, clicked now and its object URL revoked after a delay.
                 OsRequest::Download { name, mime, bytes } => {
                     files_dom::download(&name, &mime, &bytes);
+                }
+                // The recovery key's file: its text is wiped here once the `Blob` has it
+                // (the browser's own copy is beyond reach).
+                OsRequest::DownloadSecret { name, text } => {
+                    files_dom::download(&name, "text/plain", text.as_bytes());
                 }
                 // Composer menu "Paste" fallback on mobile: read plain text inside the
                 // user's tap gesture via `navigator.clipboard.readText()`.
@@ -2170,9 +2240,10 @@ impl Shell {
                     bytes,
                     mime,
                     voice,
+                    speed,
                 } => {
                     let update = match self.audio() {
-                        Some(out) => out.play(self, id, bytes, mime, voice, true),
+                        Some(out) => out.play(self, id, bytes, mime, voice, true, speed),
                         None => Some(PlayerUpdate {
                             id,
                             event: PlayerEvent::Ended(AudioEnd::Failed),
@@ -2182,9 +2253,14 @@ impl Shell {
                         self.run(Work::Audio(update));
                     }
                 }
-                OsRequest::PlayVoicePreview { id, bytes, mime } => {
+                OsRequest::PlayVoicePreview {
+                    id,
+                    bytes,
+                    mime,
+                    speed,
+                } => {
                     let update = match self.audio() {
-                        Some(out) => out.play(self, id, bytes, mime, true, false),
+                        Some(out) => out.play(self, id, bytes, mime, true, false, speed),
                         None => Some(PlayerUpdate {
                             id,
                             event: PlayerEvent::Ended(AudioEnd::Failed),

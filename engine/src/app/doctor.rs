@@ -76,6 +76,7 @@ impl App {
             } else {
                 crate::doctor::BrowserVoice::Off
             },
+            browser_push: self.push_doctor(),
             ..environment
         }
     }
@@ -201,7 +202,7 @@ impl App {
         };
         let text = popup.report.as_text();
         let lines = text.lines().count();
-        self.pending_copy = Some(text);
+        self.pending_copy = Some(text.into());
         self.show_toast(format!("Copied the report ({lines} lines)"));
     }
 }
@@ -322,7 +323,10 @@ mod tests {
         let text = popup(&app).report.as_text();
         assert!(text.contains("! Settings in the config: not understood: images"));
         app.on_event(key(KeyCode::Char('c')));
-        assert_eq!(app.pending_copy.take().as_deref(), Some(text.as_str()));
+        assert_eq!(
+            app.pending_copy.take().as_deref().map(String::as_str),
+            Some(text.as_str())
+        );
         let toast = app.toast.as_ref().map(|(toast, _)| toast.clone());
         assert!(
             toast
@@ -335,7 +339,10 @@ mod tests {
         screen(&mut app, &mut terminal);
         let (column, row) = find(&terminal, "Copy as text");
         app.on_event(mouse(MouseEventKind::Down(MouseButton::Left), column, row));
-        assert_eq!(app.pending_copy.take().as_deref(), Some(text.as_str()));
+        assert_eq!(
+            app.pending_copy.take().as_deref().map(String::as_str),
+            Some(text.as_str())
+        );
         // A click beside the popup closes it.
         app.on_event(mouse(MouseEventKind::Down(MouseButton::Left), 0, 0));
         assert!(app.modal.is_none());
@@ -545,7 +552,7 @@ mod tests {
         assert!(!text.contains("measuring"), "{text}");
         // Copy as text has what is there.
         app.on_event(key(KeyCode::Char('c')));
-        let copied = app.pending_copy.take().unwrap();
+        let copied = app.pending_copy.take().unwrap().as_str().to_owned();
         assert!(copied.contains("Crypto: 180 kB"), "{copied}");
         assert!(
             copied.contains("Cached media: 1.4 MB (12 items)"),

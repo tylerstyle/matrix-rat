@@ -93,11 +93,17 @@ pub struct Config {
     /// Whether voice message recording is offered in the browser (off by default, so the
     /// microphone is never requested unless wanted). The terminal app reads and ignores it.
     pub record_voice: bool,
+    /// Whether this device gets notifications through Web Push while the browser app is
+    /// closed (off by default; switched on with a tap, which asks the browser). The
+    /// terminal app reads and ignores it.
+    pub push_when_closed: bool,
     /// Where saved attachments go. Empty: the desktop's download folder.
     pub download_dir: String,
     /// What plays voice and audio messages: "auto" (the first of mpv, ffplay, pw-play,
     /// paplay and aplay on `PATH`), or a command line to which the file is added.
     pub audio_player: String,
+    /// Voice and audio playback speed: "1x", "1.25x", "1.5x" or "2x".
+    pub audio_speed: crate::audio::PlaybackSpeed,
     /// What records voice messages: "auto" (the first capture program whose sound
     /// server is there), or a command line that writes raw sound to its output.
     pub audio_recorder: String,
@@ -170,11 +176,14 @@ impl std::fmt::Debug for Config {
             .field("link_previews", &self.link_previews)
             .field("phone_enter", &self.phone_enter)
             .field("text_size", &self.text_size)
+            .field("record_voice", &self.record_voice)
+            .field("push_when_closed", &self.push_when_closed)
             .field("download_dir", &!self.download_dir.is_empty())
             .field(
                 "audio_player_auto",
                 &crate::audio::is_auto(&self.audio_player),
             )
+            .field("audio_speed", &self.audio_speed)
             .field(
                 "audio_recorder_auto",
                 &crate::audio::is_auto(&self.audio_recorder),
@@ -352,8 +361,10 @@ impl Default for Config {
             phone_enter: PhoneEnter::Newline,
             text_size: TEXT_SIZE_DEFAULT,
             record_voice: false,
+            push_when_closed: false,
             download_dir: String::new(),
             audio_player: "auto".to_owned(),
+            audio_speed: crate::audio::PlaybackSpeed::X1,
             audio_recorder: "auto".to_owned(),
             transcribe_command: "auto".to_owned(),
             transcribe_model: String::new(),
@@ -1078,6 +1089,21 @@ mod tests {
     }
 
     #[test]
+    fn push_when_closed_is_off_unless_switched_on_and_a_wrong_value_is_named() {
+        assert!(!Config::default().push_when_closed);
+        assert!(
+            Config::parse("push_when_closed = true")
+                .unwrap()
+                .push_when_closed
+        );
+        let config = Config::parse("push_when_closed = \"yes\"\nmouse = false").unwrap();
+        assert!(!config.push_when_closed);
+        assert_eq!(config.ignored, vec!["push_when_closed".to_owned()]);
+        assert!(!config.mouse);
+        assert!(format!("{:?}", Config::default()).contains("push_when_closed: false"));
+    }
+
+    #[test]
     fn text_size_defaults_validates_and_ignores_out_of_range() {
         assert_eq!(Config::default().text_size, TEXT_SIZE_DEFAULT);
         assert_eq!(TEXT_SIZE_DEFAULT, 15);
@@ -1189,5 +1215,28 @@ mod tests {
         assert_eq!(loaded.theme_for(ColorScheme::Dark), "rat-dark");
         assert_eq!(loaded.theme_for(ColorScheme::Light), "gruvbox-light");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audio_speed_parses_and_rejects_unknown_values() {
+        use crate::audio::PlaybackSpeed;
+
+        assert_eq!(Config::default().audio_speed, PlaybackSpeed::X1);
+        for (toml_text, expected) in [
+            ("audio_speed = \"1x\"", PlaybackSpeed::X1),
+            ("audio_speed = \"1.25x\"", PlaybackSpeed::X1_25),
+            ("audio_speed = \"1.5x\"", PlaybackSpeed::X1_5),
+            ("audio_speed = \"2x\"", PlaybackSpeed::X2),
+            ("audio_speed = 1.5", PlaybackSpeed::X1_5),
+            ("audio_speed = 2", PlaybackSpeed::X2),
+        ] {
+            let cfg = Config::parse(toml_text).unwrap();
+            assert!(cfg.ignored.is_empty(), "{toml_text}: {:?}", cfg.ignored);
+            assert_eq!(cfg.audio_speed, expected, "{toml_text}");
+        }
+        let bad = Config::parse("audio_speed = \"3x\"\nmouse = false\n").unwrap();
+        assert_eq!(bad.audio_speed, PlaybackSpeed::X1);
+        assert!(!bad.mouse);
+        assert_eq!(bad.ignored, ["audio_speed"]);
     }
 }

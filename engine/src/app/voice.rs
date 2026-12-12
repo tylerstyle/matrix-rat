@@ -111,6 +111,8 @@ pub(super) enum VoiceData {
 pub(crate) enum DraftKey {
     Path(std::path::PathBuf),
     Bytes(Arc<[u8]>),
+    /// A big file the browser holds (by its number): never a recording, never previewed.
+    Picked(u64),
 }
 
 impl PartialEq for DraftKey {
@@ -118,7 +120,8 @@ impl PartialEq for DraftKey {
         match (self, other) {
             (Self::Path(a), Self::Path(b)) => a == b,
             (Self::Bytes(a), Self::Bytes(b)) => Arc::ptr_eq(a, b),
-            (Self::Path(_), Self::Bytes(_)) | (Self::Bytes(_), Self::Path(_)) => false,
+            (Self::Picked(a), Self::Picked(b)) => a == b,
+            (Self::Path(_) | Self::Bytes(_) | Self::Picked(_), _) => false,
         }
     }
 }
@@ -130,6 +133,7 @@ impl DraftKey {
         match source {
             Source::Path(path) => Self::Path(path.clone()),
             Source::Bytes { data, .. } => Self::Bytes(Arc::clone(data)),
+            Source::Picked(file) => Self::Picked(file.id()),
         }
     }
 
@@ -137,7 +141,8 @@ impl DraftKey {
         match (self, source) {
             (Self::Path(path), Source::Path(other)) => path == other,
             (Self::Bytes(bytes), Source::Bytes { data, .. }) => Arc::ptr_eq(bytes, data),
-            (Self::Path(_), Source::Bytes { .. }) | (Self::Bytes(_), Source::Path(_)) => false,
+            (Self::Picked(id), Source::Picked(file)) => *id == file.id(),
+            (Self::Path(_) | Self::Bytes(_) | Self::Picked(_), _) => false,
         }
     }
 }
@@ -185,9 +190,7 @@ impl VoiceNote {
         match (&self.data, source) {
             (VoiceData::File(file), Source::Path(path)) => file.path() == path,
             (VoiceData::Bytes(bytes), Source::Bytes { data, .. }) => Arc::ptr_eq(bytes, data),
-            (VoiceData::File(_), Source::Bytes { .. }) | (VoiceData::Bytes(_), Source::Path(_)) => {
-                false
-            }
+            (VoiceData::File(_) | VoiceData::Bytes(_), _) => false,
         }
     }
 
@@ -656,16 +659,20 @@ impl App {
     /// Cancels a recording that belongs to `room_id`, wherever the user is now.
     /// True if one was cancelled.
     pub(super) fn cancel_recording_in(&mut self, room_id: &str) -> bool {
-        if self
-            .audio
-            .take
-            .as_ref()
-            .is_some_and(|take| take.scope.0 == room_id)
-        {
+        if self.recording_in(room_id) {
             self.cancel_recording()
         } else {
             false
         }
+    }
+
+    /// Whether a recording that belongs to `room_id` is under way (or being saved),
+    /// wherever the user is now.
+    pub(super) fn recording_in(&self, room_id: &str) -> bool {
+        self.audio
+            .take
+            .as_ref()
+            .is_some_and(|take| take.scope.0 == room_id)
     }
 
     /// Ends the recording and keeps nothing, at any moment of it. False if none ran.
@@ -782,7 +789,7 @@ impl App {
         let size = recording.size;
         let silent = recording.silent;
         let full = recording.full;
-        if let Some(reason) = crate::upload::too_large(VOICE_NAME, size, self.attach.limit) {
+        if let Some(reason) = self.size_refusal(VOICE_NAME, size) {
             self.show_toast(reason);
             return;
         }
@@ -1873,9 +1880,165 @@ mod tests {
             muted: false,
             encrypted: false,
             call_participants: 0,
+            lineage: Default::default(),
         }]);
         assert_eq!(told(&mut request), Some(RecordControl::Cancel));
         assert_eq!(app.mic_button(), Mic::Idle);
+        assert_eq!(
+            toast(&app),
+            "That room is gone: the recording was discarded"
+        );
+        let late = done(&mut app, &dir, 3);
+        assert!(!late.exists());
+    }
+
+    /// Demo room `index` as the worker lists it, with `lineage`.
+    fn as_listed(
+        app: &App,
+        index: usize,
+        lineage: crate::replaced::Lineage,
+    ) -> crate::matrix::RoomSummary {
+        crate::matrix::RoomSummary {
+            id: app.rooms[index].id.clone(),
+            name: app.rooms[index].name.clone(),
+            category: crate::matrix::RoomCategory::Room,
+            notifications: 0,
+            preview: None,
+            server_notifications: 0,
+            mention: false,
+            mentions: 0,
+            unread: false,
+            marked_unread: false,
+            avatar: None,
+            alias: None,
+            direct: false,
+            muted: false,
+            encrypted: false,
+            call_participants: 0,
+            lineage,
+        }
+    }
+
+    /// The list the worker sends once demo room 1, joined, continues demo room 0.
+    fn replaced_list(app: &App) -> Vec<crate::matrix::RoomSummary> {
+        use crate::replaced::Lineage;
+
+        let old = Lineage {
+            tombstoned: true,
+            successor: Some(app.rooms[1].id.clone()),
+            ..Lineage::default()
+        };
+        let new = Lineage {
+            predecessor: Some(app.rooms[0].id.clone()),
+            ..Lineage::default()
+        };
+        vec![as_listed(app, 0, old), as_listed(app, 1, new)]
+    }
+
+    /// A voice message is never lost to a room's replacement: the old room stays listed
+    /// while one is recorded for it, while it waits there and while it is being sent;
+    /// once it is sent, the old room leaves the list.
+    #[test]
+    fn a_replaced_room_stays_listed_until_its_voice_message_is_sent() {
+        use crate::matrix::{MatrixEvent, MatrixHandle};
+
+        let dir = Bin::new("replaced-sent", &[]);
+        let mut app = offered();
+        let (handle, _commands) = MatrixHandle::for_test();
+        app.matrix = Some(handle);
+        let (old_id, new_id) = (app.rooms[0].id.clone(), app.rooms[1].id.clone());
+        let origin = app.attach_scope().unwrap();
+        let list = replaced_list(&app);
+        let at = |app: &App, id: &str| app.rooms.iter().position(|room| room.id == id);
+        app.perform(Action::RecordVoice);
+        let mut request = recording(&mut app);
+        // The new room opened while it records: told to stop, and nothing discarded.
+        app.open_room(1);
+        assert_eq!(told(&mut request), Some(RecordControl::Stop));
+        app.apply_rooms(list.clone());
+        app.on_tick();
+        assert!(at(&app, &old_id).is_some());
+        assert_eq!(told(&mut request), None);
+        assert!(app.recording_in(&old_id));
+        // Saved: it waits in the old room, which stays.
+        let path = done(&mut app, &dir, 3);
+        assert!(path.exists());
+        assert_eq!(app.attach.files(Some(&origin)).len(), 1);
+        app.apply_rooms(list.clone());
+        app.on_tick();
+        let old = at(&app, &old_id).expect("listed while it waits");
+        // Sent from there, the new room opened again: listed until the worker has it.
+        app.open_room(old);
+        app.set_focus(Pane::Composer);
+        app.on_event(key(KeyCode::Enter));
+        let send = app.attach.last_send();
+        assert!(app.attach.files(Some(&origin)).is_empty());
+        let new = at(&app, &new_id).unwrap();
+        app.open_room(new);
+        app.on_tick();
+        app.apply_rooms(list);
+        assert!(at(&app, &old_id).is_some());
+        app.on_matrix(MatrixEvent::FilesSent(send));
+        assert!(at(&app, &old_id).is_none());
+        assert!(app.is_left_out(&old_id));
+    }
+
+    /// A voice message for a replaced room that ends without being sent (the recording
+    /// given up, or the message saved and then removed) lets the old room leave the list
+    /// once another room is open.
+    #[test]
+    fn a_replaced_room_leaves_the_list_once_its_voice_message_is_discarded() {
+        let dir = Bin::new("replaced-discarded", &[]);
+        let at = |app: &App, id: &str| app.rooms.iter().position(|room| room.id == id);
+
+        // The recording given up while the new room is open.
+        let mut app = offered();
+        let old_id = app.rooms[0].id.clone();
+        let list = replaced_list(&app);
+        app.perform(Action::RecordVoice);
+        let mut request = recording(&mut app);
+        app.open_room(1);
+        app.apply_rooms(list.clone());
+        assert!(at(&app, &old_id).is_some());
+        assert_eq!(told(&mut request), Some(RecordControl::Stop));
+        assert!(app.cancel_recording());
+        app.on_tick();
+        assert!(at(&app, &old_id).is_none());
+
+        // Saved, then removed from the old room before another room is opened.
+        let mut app = offered();
+        let (old_id, new_id) = (app.rooms[0].id.clone(), app.rooms[1].id.clone());
+        let list = replaced_list(&app);
+        app.perform(Action::RecordVoice);
+        let _request = recording(&mut app);
+        app.open_room(1);
+        let path = done(&mut app, &dir, 3);
+        assert!(path.exists());
+        app.apply_rooms(list);
+        let old = at(&app, &old_id).expect("listed while it waits");
+        app.open_room(old);
+        app.remove_attachment(0);
+        assert!(app.attachments().is_empty());
+        let new = at(&app, &new_id).unwrap();
+        app.open_room(new);
+        app.on_tick();
+        assert!(at(&app, &old_id).is_none());
+        assert!(!path.exists());
+    }
+
+    /// A room left out as replaced that then goes from the worker's list altogether (it
+    /// was left elsewhere) ends a recording still aimed at it.
+    #[test]
+    fn a_left_out_room_that_goes_cancels_a_recording_still_aimed_at_it() {
+        let dir = Bin::new("replaced-gone", &[]);
+        let mut app = offered();
+        let gone_id = app.rooms[0].id.clone();
+        app.perform(Action::RecordVoice);
+        let mut request = recording(&mut app);
+        app.left_out_for_test(&gone_id);
+        let list = vec![as_listed(&app, 0, Default::default())];
+        app.apply_rooms(list);
+        assert_eq!(told(&mut request), Some(RecordControl::Cancel));
         assert_eq!(
             toast(&app),
             "That room is gone: the recording was discarded"
@@ -2589,7 +2752,7 @@ mod tests {
                         assert_eq!(mime, "audio/ogg");
                         assert!(crate::audio::record::is_ogg_opus(data));
                     }
-                    Source::Path(_) => panic!("expected in-memory bytes"),
+                    Source::Path(_) | Source::Picked(_) => panic!("expected in-memory bytes"),
                 }
                 sent_voice = true;
             }
