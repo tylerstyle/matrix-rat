@@ -3567,7 +3567,9 @@ impl App {
         let outgoing = match self.format_outgoing(self.composer.text()) {
             // The draft stays, so a typo in a command is easy to fix.
             Outgoing::Rejected(reason) => return self.show_toast(reason),
-            outgoing @ (Outgoing::Text { .. } | Outgoing::Emote { .. }) => outgoing,
+            outgoing @ (Outgoing::Text { .. }
+            | Outgoing::Emote { .. }
+            | Outgoing::Notice { .. }) => outgoing,
         };
 
         if self.matrix.is_some() {
@@ -3637,6 +3639,11 @@ impl App {
                 html,
                 mentions,
             } => (plain, html, mentions, MsgKind::Emote),
+            Outgoing::Notice {
+                plain,
+                html,
+                mentions,
+            } => (plain, html, mentions, MsgKind::Notice),
             Outgoing::Text {
                 plain,
                 html,
@@ -3690,7 +3697,10 @@ impl App {
             && !text.trim().is_empty()
             // Correcting an old message is not "typing a message".
             && !matches!(self.compose_mode, ComposeMode::Edit(_))
-            && (!text.starts_with('/') || text.starts_with("//") || text.starts_with("/me "))
+            && (!text.starts_with('/')
+                || text.starts_with("//")
+                || text.starts_with("/me ")
+                || text.starts_with("/notice "))
             && self
                 .room()
                 .is_some_and(|room| !room.is_pending());
@@ -4320,11 +4330,15 @@ impl App {
             self.open_poll_edit(index);
             return;
         }
-        // An action stays an action when edited.
-        let text = if message.kind == MsgKind::Emote {
-            format!("/me {}", message.body)
-        } else {
-            message.body.clone()
+        // An action stays an action, and a notice stays a notice, when edited.
+        let text = match message.kind {
+            MsgKind::Emote => format!("/me {}", message.body),
+            MsgKind::Notice => format!("/notice {}", message.body),
+            MsgKind::Text
+            | MsgKind::System
+            | MsgKind::Redacted
+            | MsgKind::Undecryptable
+            | MsgKind::ReadMarker => message.body.clone(),
         };
         self.begin_edit(index, &text);
     }
@@ -4913,6 +4927,7 @@ impl App {
             Action::RoomActive => self.open_active_room(),
             Action::LastRoom => self.open_last_room(),
             Action::JumpToDate => self.begin_date_jump(),
+            Action::SendNotice => self.begin_notice(),
             Action::Save => {
                 if !self.save_attachment(false) {
                     self.show_toast("Nothing to save in this message");
@@ -8378,6 +8393,61 @@ mod tests {
         app.perform(Action::EditLast);
         assert_eq!(app.compose_mode, ComposeMode::Edit(0));
         assert_eq!(app.composer.text(), "/me waves");
+    }
+
+    #[test]
+    fn send_notice_action_command_and_edit_round_trip() {
+        let (mut app, _terminal) = drawn();
+        let (handle, mut commands) = MatrixHandle::for_test();
+        app.matrix = Some(handle);
+        // Existing draft is stashed while composing `/notice `.
+        type_text(&mut app, "keep draft");
+        app.perform(Action::SendNotice);
+        assert_eq!(app.composer.text(), "/notice ");
+        type_text(&mut app, "**deploy** ok");
+        app.on_event(key(KeyCode::Enter));
+        let sent_notice =
+            std::iter::from_fn(|| commands.try_recv().ok()).find_map(|cmd| match cmd {
+                MatrixCmd::Send {
+                    message: Outgoing::Notice { plain, html, .. },
+                    ..
+                } => Some((plain, html)),
+                _ => None,
+            });
+        assert_eq!(
+            sent_notice,
+            Some((
+                "**deploy** ok".to_owned(),
+                Some("<strong>deploy</strong> ok".to_owned())
+            ))
+        );
+        assert_eq!(app.composer.text(), "keep draft");
+
+        // Palette lists SendNotice even unbound, and `/not` completes `/notice`.
+        let pal = crate::palette::Palette::open(app.palette_context());
+        let notice_entry = pal
+            .entries
+            .iter()
+            .find(|e| e.target == crate::palette::Target::Action(Action::SendNotice))
+            .expect("SendNotice in palette");
+        assert!(notice_entry.enabled);
+        assert_eq!(notice_entry.title, "Send a notice");
+        assert!(
+            crate::complete::COMMANDS
+                .iter()
+                .any(|(cmd, _)| *cmd == "/notice")
+        );
+
+        // Demo mode: `/notice` appends a `MsgKind::Notice` message, and editing it keeps `/notice `.
+        let mut demo = App::demo();
+        demo.composer.set_text("/notice heads up");
+        demo.on_event(key(KeyCode::Enter));
+        let last = demo.rooms[0].messages.last().unwrap();
+        assert_eq!(last.kind, MsgKind::Notice);
+        assert_eq!(last.body, "heads up");
+        let idx = demo.rooms[0].messages.len() - 1;
+        demo.edit_message(idx);
+        assert_eq!(demo.composer.text(), "/notice heads up");
     }
 
     #[test]

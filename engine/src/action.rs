@@ -228,6 +228,8 @@ pub enum Action {
     LastRoom,
     /// Pre-fill `/goto ` in the composer (stashing any existing draft) to jump to a date.
     JumpToDate,
+    /// Pre-fill `/notice ` in the composer (stashing any existing draft) to send a notice.
+    SendNotice,
     /// Go to the room the open room continues in (it was upgraded or replaced): joins it
     /// first if need be. Only ever joined by this action, never on its own.
     GoToNewRoom,
@@ -316,6 +318,7 @@ impl Action {
             | Action::WithdrawKnock
             | Action::Search
             | Action::JumpToDate
+            | Action::SendNotice
             | Action::ToggleUnread
             | Action::OpenPinned
             | Action::GoToNewRoom

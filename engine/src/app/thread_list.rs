@@ -73,7 +73,9 @@ impl App {
                     MsgKind::System | MsgKind::ReadMarker => return None,
                     MsgKind::Redacted => "[message deleted]".to_owned(),
                     MsgKind::Undecryptable => "Encrypted message".to_owned(),
-                    MsgKind::Text | MsgKind::Emote => first_line(&message.body, TEXT),
+                    MsgKind::Text | MsgKind::Emote | MsgKind::Notice => {
+                        first_line(&message.body, TEXT)
+                    }
                 };
                 // Only the demo has the replies at hand, and with them their time.
                 let newest = thread.demo_replies.last();

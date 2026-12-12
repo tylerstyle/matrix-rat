@@ -1061,6 +1061,7 @@ fn collect_actions(ctx: &PaletteContext, out: &mut Vec<Entry>) {
         Action::SidebarTop,
         Action::SidebarBottom,
         Action::JumpToDate,
+        Action::SendNotice,
     ] {
         if seen.contains(&action) {
             continue;
@@ -1599,6 +1600,7 @@ fn include_keymap_action(action: Action) -> ActionInclusion {
         | Action::DeclineCall
         | Action::LastRoom
         | Action::JumpToDate
+        | Action::SendNotice
         | Action::GoToNewRoom
         | Action::GoToOldRoom
         | Action::IdentityChanges
@@ -1709,7 +1711,7 @@ fn action_enabled(action: Action, ctx: &PaletteContext) -> bool {
         Action::LastRoom => ctx.has_last_room,
         Action::GoToNewRoom => ctx.has_successor,
         Action::GoToOldRoom => ctx.has_predecessor,
-        Action::JumpToDate => {
+        Action::JumpToDate | Action::SendNotice => {
             ctx.has_room
                 && !in_pending
                 && !ctx.chat_closed
@@ -2055,6 +2057,10 @@ fn action_meta<'a>(
         Action::JumpToDate => (
             Cow::Borrowed(description),
             &["goto", "/goto", "date", "calendar", "history", "timestamp"],
+        ),
+        Action::SendNotice => (
+            Cow::Borrowed(description),
+            &["notice", "/notice", "m.notice", "muted", "bot"],
         ),
         Action::GoToNewRoom => (
             Cow::Borrowed("Go to new room"),

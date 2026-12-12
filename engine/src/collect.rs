@@ -143,7 +143,7 @@ pub fn entry(message: &Message) -> Option<Entry> {
         }
         MsgKind::ReadMarker => return None,
         MsgKind::Emote => Kind::Emote,
-        MsgKind::Text => {
+        MsgKind::Text | MsgKind::Notice => {
             if let Some(file) = &message.file {
                 name = Some(file.name.clone());
                 text = caption_of(&message.body);

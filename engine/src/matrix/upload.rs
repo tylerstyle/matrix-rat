@@ -298,7 +298,7 @@ pub(super) fn caption_content(
             mentions,
         } => (Some(TextMessageEventContent::html(plain, html)), mentions),
         // The UI does not offer these as captions.
-        Outgoing::Emote { .. } | Outgoing::Rejected(_) => (None, None),
+        Outgoing::Emote { .. } | Outgoing::Notice { .. } | Outgoing::Rejected(_) => (None, None),
     }
 }
 

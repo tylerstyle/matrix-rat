@@ -23,6 +23,12 @@ pub enum Outgoing {
         html: Option<String>,
         mentions: Option<Mentions>,
     },
+    /// A `/notice` message (`m.notice`).
+    Notice {
+        plain: String,
+        html: Option<String>,
+        mentions: Option<Mentions>,
+    },
     /// Nothing is sent; show this to the user (unknown command, missing argument).
     Rejected(String),
 }
@@ -41,6 +47,11 @@ impl std::fmt::Debug for Outgoing {
                 html,
                 mentions,
             } => ("Emote", plain, html, mentions),
+            Self::Notice {
+                plain,
+                html,
+                mentions,
+            } => ("Notice", plain, html, mentions),
             Self::Rejected(_) => return f.write_str("Rejected"),
         };
         write!(
@@ -78,6 +89,18 @@ impl PartialEq for Outgoing {
                     mentions: m1,
                 },
                 Self::Emote {
+                    plain: p2,
+                    html: h2,
+                    mentions: m2,
+                },
+            )
+            | (
+                Self::Notice {
+                    plain: p1,
+                    html: h1,
+                    mentions: m1,
+                },
+                Self::Notice {
                     plain: p2,
                     html: h2,
                     mentions: m2,
@@ -136,6 +159,14 @@ pub fn parse_with_mentions(
         "me" => {
             let (linked, mentions) = resolve_marks(argument, &arg_marks);
             needs_text(Outgoing::Emote {
+                plain: argument.to_owned(),
+                html: message_html(&linked, &arg_marks),
+                mentions: finish_mentions(mentions, preserve_empty_mentions),
+            })
+        }
+        "notice" => {
+            let (linked, mentions) = resolve_marks(argument, &arg_marks);
+            needs_text(Outgoing::Notice {
                 plain: argument.to_owned(),
                 html: message_html(&linked, &arg_marks),
                 mentions: finish_mentions(mentions, preserve_empty_mentions),
@@ -1195,5 +1226,50 @@ mod tests {
         assert!(html.contains("alt=\":a&quot;b&lt;c&gt;:\""), "{html}");
         assert!(!html.contains("onerror"), "{html}");
         assert!(html.ends_with(" :evil:"), "{html}");
+    }
+
+    #[test]
+    fn notice_command_supports_markdown_mentions_and_rejects_empty() {
+        assert_eq!(
+            parse("/notice plain status"),
+            Outgoing::Notice {
+                plain: "plain status".into(),
+                html: None,
+                mentions: None,
+            }
+        );
+        assert_eq!(
+            parse("/notice **deploy** `v1.6`"),
+            Outgoing::Notice {
+                plain: "**deploy** `v1.6`".into(),
+                html: Some("<strong>deploy</strong> <code>v1.6</code>".into()),
+                mentions: None,
+            }
+        );
+        assert!(matches!(parse("/notice"), Outgoing::Rejected(_)));
+        assert!(matches!(parse("/notice   "), Outgoing::Rejected(_)));
+
+        let marks = vec![MentionMark::user("Alice", "@alice:example.org")];
+        let Outgoing::Notice {
+            plain,
+            html,
+            mentions,
+        } = parse_with_mentions("/notice ping Alice", &marks, false)
+        else {
+            panic!("expected notice");
+        };
+        assert_eq!(plain, "ping Alice");
+        assert!(html.unwrap_or_default().contains("matrix.to/#/@alice"));
+        assert!(
+            mentions
+                .unwrap()
+                .user_ids
+                .iter()
+                .any(|u| u == "@alice:example.org")
+        );
+
+        let dbg = format!("{:?}", parse("/notice secret status text"));
+        assert!(!dbg.contains("secret"), "{dbg}");
+        assert!(dbg.starts_with("Notice("), "{dbg}");
     }
 }

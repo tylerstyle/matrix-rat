@@ -1822,7 +1822,14 @@ mod tests {
                     _ => crate::images::Graphics::off(),
                 });
             }
-            33 => message.kind = *dice.pick(&[MsgKind::Text, MsgKind::Emote, MsgKind::System]),
+            33 => {
+                message.kind = *dice.pick(&[
+                    MsgKind::Text,
+                    MsgKind::Emote,
+                    MsgKind::Notice,
+                    MsgKind::System,
+                ]);
+            }
             34 => {
                 message.reply_to = Some(("carol".into(), format!("quoted {made}")));
                 message.reply_event = (dice.below(2) == 0).then(|| "$c1".to_owned());

@@ -2982,7 +2982,12 @@ fn convert_agg_item(
                         c.body.clone()
                     }
                     MessageType::Notice(c) => {
+                        message.kind = MsgKind::Notice;
                         message.html = c.formatted.as_ref().map(|f| f.body.clone());
+                        c.body.clone()
+                    }
+                    MessageType::ServerNotice(c) => {
+                        message.kind = MsgKind::Notice;
                         c.body.clone()
                     }
                     MessageType::Image(c) => {
