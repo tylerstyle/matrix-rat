@@ -13739,9 +13739,14 @@ const bad = consoleLines.filter((line) => !expected(line) && /exception|csp-viol
 ok("no exception, CSP violation, panic or error on the console", bad.length === 0);
 // The browser's lines of failed requests: only the Matrix API's answers that something
 // is not there (the SDK asks for the secret storage's key, which a new account has not).
-// (And, while the network is cut on purpose, its own failures.)
+// (And, while the network is cut on purpose, its own failures.) Also the question, at
+// each session's start, whether the account's server offers push: the test account's
+// server name has no web server behind it (refused), or no such file (404).
+const pushOfferAsked = (line) =>
+  line.path === "/.well-known/matrix/client" && /ERR_CONNECTION_REFUSED|status of 404/.test(line.text);
 const unexpected = networkLines.filter((line) => line.level === "error" &&
   !(line.text.includes("status of 404") && line.path.startsWith("/_matrix/client/")) &&
+  !pushOfferAsked(line) &&
   !expectedFailures.some((f) => line.path === f.path && line.text.includes(`status of ${f.status}`)) &&
   !(line.offline && /ERR_INTERNET_DISCONNECTED|Failed to fetch/i.test(line.text)));
 ok("failed requests: only the Matrix API's 404s", unexpected.length === 0,
