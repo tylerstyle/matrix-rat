@@ -89,6 +89,19 @@ ratatui-image = { version = "12.0.0", default-features = false, features = ["cro
 notify-rust = { version = "4.19.0", default-features = false, features = ["z"] }
 # Same version & features notify-rust already pulls in, to watch XDG portal appearance.
 zbus = { version = "6.5.0", default-features = false, features = ["default-rt", "proxy"] }
+# The push gateway (`matrix-rat push-gateway`, push/gateway.rs). Its one route is served
+# by axum, which the SDK's login server already brings (this version, its default
+# features); it reaches the push services with the SDK's reqwest. Web Push's encryption
+# (RFC 8291: ECDH on P-256, HKDF-SHA-256, AES-128-GCM) and the gateway's signed token
+# (VAPID, RFC 8292: ECDSA on P-256): RustCrypto's p256 and aes-gcm are new with it;
+# hkdf, sha2, base64 and getrandom are the versions already in the tree.
+axum = "0.8.9"
+p256 = { version = "0.14.0", default-features = false, features = ["ecdh", "ecdsa", "getrandom"] }
+aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc"] }
+hkdf = "0.13.0"
+sha2 = { version = "0.11", default-features = false }
+base64 = { version = "0.23", default-features = false, features = ["alloc"] }
+getrandom = "0.4.4"
 
 # The browser (`wasm32-unknown-unknown`).
 [target.'cfg(target_family = "wasm")'.dependencies]

@@ -70,20 +70,19 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, details: &mut DetailsP
     }
 }
 
-/// The facts, each value wrapped beside its label, then the buttons.
-fn facts(theme: &Theme, details: &DetailsPopup, room: usize) -> Vec<Entry> {
+/// The facts, each value wrapped beside its label (cached per width), then the buttons.
+fn facts(theme: &Theme, details: &mut DetailsPopup, room: usize) -> Vec<Entry> {
     let value_room = room.saturating_sub(LABEL).max(8);
-    let mut out = Vec::new();
-    for fact in details.facts() {
-        let role = role(fact.tone);
-        for (n, part) in wrap(&fact.value, value_room).into_iter().enumerate() {
-            let label = if n == 0 { fact.label } else { "" };
-            out.push(Entry::Text(Line::from(vec![
+    let mut out: Vec<Entry> = details
+        .wrapped_facts(value_room)
+        .iter()
+        .map(|(label, part, tone)| {
+            Entry::Text(Line::from(vec![
                 Span::styled(format!("{label:<LABEL$}"), theme.style(Role::Muted)),
-                Span::styled(part, theme.style(role)),
-            ])));
-        }
-    }
+                Span::styled(part.clone(), theme.style(role(*tone))),
+            ]))
+        })
+        .collect();
     out.push(Entry::Text(Line::default()));
     out.push(Entry::Buttons);
     out

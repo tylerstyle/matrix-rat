@@ -162,6 +162,10 @@ impl App {
             update_offer: self.update_banner == crate::app::UpdateBanner::Offer,
             can_open_call: self.can_open_call(),
             ringing_call: self.ringing_call.is_some(),
+            identity: self
+                .room()
+                .and_then(|room| self.identities.banner(&room.id))
+                .map(crate::identity::Offer::from),
             has_last_room: self.last_room_index().is_some(),
             has_successor: self
                 .room()
@@ -291,6 +295,7 @@ impl App {
                         | Action::Setting(_)
                         | Action::PauseAudio
                         | Action::SeekAudio(_)
+                        | Action::PlaybackSpeed
                         | Action::ApplyUpdate
                         | Action::DeclineCall
                         | Action::OpenCall
@@ -360,9 +365,10 @@ impl App {
             | Setting::PhoneEnter
             | Setting::KeepNotes
             | Setting::RecordVoice
+            | Setting::PlaybackSpeed
             | Setting::Notifications => {
                 self.change_setting(setting, 0);
-                if setting != Setting::RecordVoice {
+                if setting != Setting::RecordVoice && setting != Setting::PlaybackSpeed {
                     self.show_toast(format!(
                         "{}: {}",
                         setting.label(),

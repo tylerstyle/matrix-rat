@@ -39,6 +39,7 @@ mod files;
 mod format;
 mod gallery;
 mod highlight;
+mod identity;
 mod images;
 mod input;
 mod keybar;
@@ -62,6 +63,7 @@ mod people;
 mod platform;
 mod previews;
 mod probes;
+mod push;
 mod recovery;
 mod replaced;
 mod rich;
@@ -123,8 +125,8 @@ pub mod engine {
     // `OsRequest::AudioControl`), what it can play, and what it answers (`App::on_audio`).
     pub use crate::audio::{
         Control as AudioControl, End as AudioEnd, Format as AudioFormat, Formats as AudioFormats,
-        MAX_AMPLITUDE, MAX_DURATION as MAX_MEDIA_DURATION, PlayerEvent, PlayerUpdate,
-        Reported as AudioReported, SEEK_SECONDS,
+        MAX_AMPLITUDE, MAX_DURATION as MAX_MEDIA_DURATION, PlaybackSpeed, PlayerEvent,
+        PlayerUpdate, Reported as AudioReported, SEEK_SECONDS,
     };
     // Opt-in browser voice recording (MediaRecorder WebM/Opus -> Ogg/Opus remux).
     pub use crate::audio::record::{
@@ -228,7 +230,7 @@ pub mod cli {
         pub use crate::lock::ProfileLock;
     }
     pub mod logging {
-        pub use crate::logging::init;
+        pub use crate::logging::{init, init_stderr};
     }
     pub mod logsafe {
         pub use crate::logsafe::kind_any;
@@ -238,6 +240,9 @@ pub mod cli {
     }
     pub mod paths {
         pub use crate::paths::Paths;
+    }
+    pub mod push {
+        pub use crate::push::gateway::{Config, keygen, keygen_hint, public_key, run};
     }
     pub mod runtime {
         pub use crate::runtime::build_runtime;
