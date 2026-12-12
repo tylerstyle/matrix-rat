@@ -234,8 +234,8 @@ no analytics, and nothing loaded from another origin.
 - **Files and encryption.** Attach files through the picker, paste or drag-and-drop (up to
   100 MiB a file on a phone or tablet as on a computer, or less where your server takes
   less); archiving a room downloads its archive (up to 100 MB). A file over about 50 MB is
-  never held whole in the page: it is read, encrypted and uploaded in slices on its own,
-  shown at the end of the chat as "encrypting…" and then "uploading 45%"; what you write
+  never held whole in the page: it is read and encrypted in slices, and uploaded on its
+  own, shown at the end of the chat as "encrypting…" and then "uploading 45%"; what you write
   meanwhile goes out at once, and the file lands when it is done. `Del` on it (or
   **Cancel upload** in its menu) stops it and sends nothing (if it had just finished
   uploading, it is sent all the same, and the app says so). It goes while the page stays
