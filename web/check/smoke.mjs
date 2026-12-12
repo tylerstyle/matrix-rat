@@ -886,6 +886,24 @@ function fits(g) {
 }
 const sizeNote = (g) => `${g.columns}x${g.rows} cells of ${g.cellW.toFixed(2)}x${g.cellH.toFixed(2)} px`;
 const demoUrl = new URL("?demo", pageUrl).href;
+// A fresh login to an account without a key backup is offered to set up recovery (1.6:
+// "Set up recovery", over everything, "Set up" focused): "Not now" (Esc) puts it away
+// for that login. It comes once the account's state is known, shortly after the first
+// sync, so it is waited for (up to `wait` ms) before keys meant for anything else are
+// pressed: an Enter would take it up. Whether the screen is free of it.
+async function notNowToRecovery(page, wait = 20000) {
+  const offered = (t) => t.includes("Set up recovery");
+  const end = Date.now() + wait;
+  let text = await page.text().catch(() => "");
+  while (!offered(text) && Date.now() < end) {
+    await sleep(200);
+    text = await page.text().catch(() => "");
+  }
+  if (!offered(text)) return true;
+  await page.key("Escape", "Escape", 27);
+  return page.waitGone("Set up recovery", 10000);
+}
+
 function isSyncedScreen(t, requireRooms = true) {
   const bottom = t.split("\n").slice(-2).join("\n");
   return t.includes("Rooms")
@@ -10729,7 +10747,8 @@ if (sessionUrl && part("send-memory")) {
       await page.key("Enter", "Enter", 13);
     };
     const openRoom = async () => {
-      const synced = await page.waitFor((t) => isSyncedScreen(t), "synced session for send-memory", 60000);
+      const synced = await page.waitFor((t) => isSyncedScreen(t), "synced session for send-memory", 60000) &&
+        (await notNowToRecovery(page));
       await page.key("k", "KeyK", 75, 2);
       await page.type("send memory");
       await page.waitFor(
@@ -10780,6 +10799,8 @@ if (sessionUrl && part("send-memory")) {
     };
     // Picks `name` with Alt-A and sends it with Enter: whether its chip came and went.
     const pickAndSend = async (name) => {
+      // An offer that came late is put away first.
+      if (!(await notNowToRecovery(page, 0))) return false;
       const chooserP = waitEvent("Page.fileChooserOpened", (d) => d.sessionId === page.sessionId, 15000);
       await page.key("a", "KeyA", 65, 1);
       const chooser = await chooserP.catch(() => null);
@@ -11093,7 +11114,8 @@ if (sessionUrl && part("big-upload")) {
       await page.key("Tab", "Tab", 9);
       await page.type(password);
       await page.key("Enter", "Enter", 13);
-      const synced = await page.waitFor((t) => isSyncedScreen(t), `synced session for ${name}`, 60000);
+      const synced = await page.waitFor((t) => isSyncedScreen(t), `synced session for ${name}`, 60000) &&
+        (await notNowToRecovery(page));
       const kept = await page.eval(`(() => {
         let r = null; try { r = JSON.parse(localStorage.getItem('mr.session')); } catch (e) {}
         return { r, p: localStorage.getItem('mr.passphrase') };
@@ -11147,9 +11169,12 @@ if (sessionUrl && part("big-upload")) {
     const peakBefore = await processPeak();
     await bobPage.cmd("DOM.enable");
     await bobPage.cmd("Page.setInterceptFileChooserDialog", { enabled: true });
+    // An offer that came late is put away first.
+    const ready = bob.opened && alice.opened && joined &&
+      (await notNowToRecovery(bobPage, 0)) && (await notNowToRecovery(alicePage, 0));
     const chooserP = waitEvent("Page.fileChooserOpened", (d) => d.sessionId === bobPage.sessionId, 15000);
-    if (bob.opened && alice.opened && joined) await bobPage.key("a", "KeyA", 65, 1);
-    const chooser = bob.opened && alice.opened && joined ? await chooserP.catch(() => null) : null;
+    if (ready) await bobPage.key("a", "KeyA", 65, 1);
+    const chooser = ready ? await chooserP.catch(() => null) : null;
     if (chooser) {
       await bobPage.cmd("DOM.setFileInputFiles", { backendNodeId: chooser.backendNodeId, files: [join(dir, NAME)] });
     }
@@ -11187,7 +11212,8 @@ if (sessionUrl && part("big-upload")) {
     ok(`big-upload: a ${mb(SIZE)} file goes around the send queue, in one XHR upload of all of it`,
       chip && (counted.xhr ?? []).length === 1 && counted.xhr[0] === SIZE &&
         (counted.xhrDone ?? [])[0] === 200 && (counted.fetchUploads ?? -1) === 0,
-      `chip=${chip} xhr=${JSON.stringify(counted.xhr)} answers=${JSON.stringify(counted.xhrDone)} fetch=${counted.fetchUploads}`);
+      `opened=${bob.opened}/${alice.opened} joined=${joined} ready=${ready} chooser=${!!chooser} ` +
+        `chip=${chip} xhr=${JSON.stringify(counted.xhr)} answers=${JSON.stringify(counted.xhrDone)} fetch=${counted.fetchUploads}`);
     ok("big-upload: its place in the chat says encrypting, then how far the upload is, then goes",
       seen.has("encrypting…") && [...seen].some((s) => s.startsWith("uploading")) && gone,
       `seen=${JSON.stringify([...seen].slice(0, 4))} gone=${gone}`);
