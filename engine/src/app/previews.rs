@@ -191,6 +191,7 @@ mod tests {
             muted: false,
             encrypted,
             call_participants: 0,
+            lineage: Default::default(),
         };
         app.rooms[0].messages = vec![message(0, &format!("look {A}"))];
         app.on_matrix(MatrixEvent::Rooms(vec![summary(true)]));
