@@ -3,9 +3,7 @@ source: engine/src/ui/mod.rs
 expression: speed_v
 ---
 " ╭ Settings ──────────────────────╮ "
-"╭│   Room previews         ○ off▲ │╮"
-"││   Rooms bar             ● on   ││"
-"││   Link previews                ││"
+"╭│   Link previews              ▲ │╮"
 "││     ◂ off ▸                    ││"
 "││ Behaviour                      ││"
 "││   Esc closes the chat   ● on   ││"
@@ -16,6 +14,8 @@ expression: speed_v
 "││   Read markers          ● on   ││"
 "││   Notifications                ││"
 "││     ○ off   Allow              ││"
+"││   Notifications when closed    ││"
+"││     ○ not available            ││"
 "││   Do not disturb        ○ off  ││"
 "││   Unread count in title ● on   ││"
 "││   Notification keywords        ││"
