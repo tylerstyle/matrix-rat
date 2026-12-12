@@ -35,7 +35,7 @@ use crate::audio::{
     self, Control, End, Fetched, Format, Formats, NoPlayer, PlaybackSpeed, Player, PlayerEvent,
     PlayerUpdate, Reported, SpeedSupport,
 };
-use crate::images::human_size;
+use crate::images::human_size_up;
 use crate::keymap::Context;
 use crate::matrix::MatrixCmd;
 use crate::model::{AudioMeta, MediaKind, Message, MsgKind, Room};
@@ -706,7 +706,8 @@ impl App {
             self.show_toast(format!(
                 "{} is {}, too large to play here: {save} saves it",
                 file.name,
-                human_size(size)
+                // Rounded up: over the limit, never read as it.
+                human_size_up(size)
             ));
             return;
         }
@@ -1835,7 +1836,7 @@ mod tests {
         select(&mut app, 1);
         app.perform(Action::PlayAudio);
         assert!(
-            toast(&app).starts_with("big.ogg is 100 MB, too large to play here"),
+            toast(&app).starts_with("big.ogg is 101 MB, too large to play here"),
             "{}",
             toast(&app)
         );
