@@ -997,7 +997,11 @@ There is no command that lists or removes profiles; a profile is its two folders
   `:shortcode:`, and a reaction with one as its shortcode when your packs know it, else
   `:?:`. Nothing is fetched for a message that is deleted, for a spoiler you have not
   uncovered, or for someone you ignore. The emoji picker (`Alt-E`, or `r` on a message)
-  lists your custom emoji by name: choosing one reacts with it (its shortcode goes along
+  grows with the window (larger cells on touch screens), shows a **recently used** row
+  kept on your device (after the ten quick reactions when reacting), lets you jump
+  between categories (Smileys … Flags, Custom) by clicking the bar or with `Alt-←` /
+  `Alt-→` (`Shift-←` / `Shift-→`), and lists your custom emoji by name: choosing one
+  reacts with it (its shortcode goes along
   for other clients) or puts it into your message, which, as with the `:` completions,
   sends it as a picture. Stickers show as small pictures; "Send a sticker…" in the
   command palette (or `/sticker`, with words to filter by) lists yours by name.

@@ -6254,4 +6254,127 @@ mod tests {
             "{term_view}"
         );
     }
+
+    #[test]
+    fn emoji_picker_responsive_recent_categories_and_touch_snapshots() {
+        use super::hit::HitId;
+        use crate::action::Action;
+        use crate::emoji::EmojiCategory;
+        use crate::input::{
+            InputEvent, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+        };
+        use crate::modal::Modal;
+        use crate::platform::Platform;
+        use crate::storage::{Key, MemStorage, Storage};
+
+        let storage = MemStorage::default();
+        let make_app = |platform: Platform, touch: bool| {
+            let mut app = App::new_in_scheme(
+                &crate::config::Config::default(),
+                Box::new(storage.clone()),
+                Box::new(crate::probes::NothingHere),
+                None,
+                crate::theme::ColorScheme::Dark,
+            );
+            app.set_platform(platform);
+            app.set_saved_stored(true);
+            app.coarse_pointer = touch;
+            if touch {
+                app.set_key_bar(true);
+            }
+            // Seed recent emoji via picker selection so persistence is exercised end-to-end.
+            app.recent_emoji.record_unicode("🐙");
+            app.recent_emoji.record_unicode("🥳");
+            app.recent_emoji.record_unicode("🚀");
+            app.recent_emoji.save(&storage);
+            app
+        };
+
+        // 1. Reaction flow across 80x24, 120x40, 200x60: quick reactions on row 0, recent row
+        //    right after, category bar visible, popup grows with viewport.
+        let mut react_app = make_app(Platform::Terminal, false);
+        react_app.perform(Action::Focus(Pane::Timeline));
+        react_app.timeline.selected = Some(0);
+        react_app.perform(Action::React);
+        assert!(matches!(react_app.modal, Some(Modal::Emoji(_))));
+        let s80 = render(&mut react_app, 80, 24);
+        assert!(s80.contains("Esc close"), "hint line kept at 80x24:\n{s80}");
+        insta::assert_snapshot!("emoji_picker_react_80x24", s80);
+        let s120 = render(&mut react_app, 120, 40);
+        insta::assert_snapshot!("emoji_picker_react_120x40", s120);
+        let s200 = render(&mut react_app, 200, 60);
+        insta::assert_snapshot!("emoji_picker_react_200x60", s200);
+
+        // Verify Alt-Right / click switches categories in reaction flow.
+        react_app.on_event(InputEvent::Key(KeyEvent::new(
+            KeyCode::Right,
+            KeyModifiers::ALT,
+        )));
+        assert!(matches!(
+            &react_app.modal,
+            Some(Modal::Emoji(p)) if p.category == EmojiCategory::SmileysAndEmotion
+        ));
+        let _ = render(&mut react_app, 80, 24);
+        let animals_idx = EmojiCategory::ALL
+            .iter()
+            .position(|c| *c == EmojiCategory::AnimalsAndNature)
+            .unwrap();
+        let tab = react_app
+            .hits
+            .rect_of(HitId::EmojiCategory(animals_idx))
+            .expect("Animals category tab hit rect");
+        react_app.on_event(InputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: tab.x,
+            row: tab.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(matches!(
+            &react_app.modal,
+            Some(Modal::Emoji(p)) if p.category == EmojiCategory::AnimalsAndNature
+        ));
+
+        // 2. Composer flow at 80x24 (recent row first, category bar, Enter inserts).
+        let mut comp_app = make_app(Platform::Terminal, false);
+        comp_app.perform(Action::OpenEmoji);
+        assert!(matches!(
+            &comp_app.modal,
+            Some(Modal::Emoji(p)) if p.react_to.is_none() && p.recent_len() == 3
+        ));
+        let comp80 = render(&mut comp_app, 80, 24);
+        insta::assert_snapshot!("emoji_picker_composer_80x24", comp80);
+
+        // 3. Phone touch grid (41x23): larger 5x2 touch cells for both reaction and composer flows.
+        let mut phone_react = make_app(Platform::Browser, true);
+        phone_react.perform(Action::Focus(Pane::Timeline));
+        phone_react.timeline.selected = Some(0);
+        phone_react.perform(Action::React);
+        let p_react = render(&mut phone_react, 41, 23);
+        let cell0 = phone_react
+            .hits
+            .rect_of(HitId::Emoji(0))
+            .expect("emoji cell 0 hit rect on phone");
+        assert_eq!(cell0.width, crate::modal::EMOJI_CELL_TOUCH);
+        assert_eq!(cell0.height, crate::modal::EMOJI_ROW_HEIGHT_TOUCH);
+        insta::assert_snapshot!("emoji_picker_react_phone", p_react);
+
+        let mut phone_comp = make_app(Platform::Browser, true);
+        phone_comp.perform(Action::OpenEmoji);
+        let p_comp = render(&mut phone_comp, 41, 23);
+        let c_cell0 = phone_comp
+            .hits
+            .rect_of(HitId::Emoji(0))
+            .expect("composer emoji cell 0 hit rect on phone");
+        assert_eq!(c_cell0.width, crate::modal::EMOJI_CELL_TOUCH);
+        assert_eq!(c_cell0.height, crate::modal::EMOJI_ROW_HEIGHT_TOUCH);
+        insta::assert_snapshot!("emoji_picker_composer_phone", p_comp);
+
+        // Selecting an emoji in composer flow persists it into Key::RecentEmoji.
+        phone_comp.on_event(InputEvent::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        assert!(storage.exists(&Key::RecentEmoji));
+        assert!(phone_comp.composer.text().contains('🚀'));
+    }
 }

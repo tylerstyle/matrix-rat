@@ -1,10 +1,262 @@
-//! Emoji lookup for the picker.
+//! Emoji lookup, categories, and bounded on-device recent emoji history for the picker.
 
-use emojis::Emoji;
+use std::fmt;
 
-use crate::matrix::CustomEmoji;
+use emojis::{Emoji, Group};
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
+use serde::{Deserialize, Serialize};
+
+use crate::matrix::CustomEmoji;
+use crate::storage::{Key, Storage};
+
+/// Maximum number of recent emoji kept on the device (bounded; large enough that even if
+/// every fixed quick reaction was used recently, non-quick recents remain available).
+pub const MAX_RECENT_EMOJI: usize = 24;
+/// Maximum number of recently used emoji shown in the "recently used" row.
+pub const MAX_RECENT_ROW: usize = 10;
+/// Maximum persisted file size for `Key::RecentEmoji` (16 KiB).
+pub const MAX_RECENT_FILE_BYTES: u64 = 16 * 1024;
+const MAX_SHORTCODE_BYTES: usize = 128;
+const MAX_URL_BYTES: usize = 512;
+
+/// Tabs on the emoji picker's category bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EmojiCategory {
+    #[default]
+    All,
+    SmileysAndEmotion,
+    PeopleAndBody,
+    AnimalsAndNature,
+    FoodAndDrink,
+    TravelAndPlaces,
+    Activities,
+    Objects,
+    Symbols,
+    Flags,
+    Custom,
+}
+
+impl EmojiCategory {
+    pub const ALL: [Self; 11] = [
+        Self::All,
+        Self::SmileysAndEmotion,
+        Self::PeopleAndBody,
+        Self::AnimalsAndNature,
+        Self::FoodAndDrink,
+        Self::TravelAndPlaces,
+        Self::Activities,
+        Self::Objects,
+        Self::Symbols,
+        Self::Flags,
+        Self::Custom,
+    ];
+
+    /// Compact icon/text shown on the category bar.
+    pub fn icon(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::SmileysAndEmotion => "😀",
+            Self::PeopleAndBody => "👋",
+            Self::AnimalsAndNature => "🐾",
+            Self::FoodAndDrink => "🍎",
+            Self::TravelAndPlaces => "🚗",
+            Self::Activities => "⚽",
+            Self::Objects => "💡",
+            Self::Symbols => "🔣",
+            Self::Flags => "🏁",
+            Self::Custom => "★",
+        }
+    }
+
+    /// Human-readable category name shown beside the bar when width permits.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::SmileysAndEmotion => "Smileys & Emotion",
+            Self::PeopleAndBody => "People & Body",
+            Self::AnimalsAndNature => "Animals & Nature",
+            Self::FoodAndDrink => "Food & Drink",
+            Self::TravelAndPlaces => "Travel & Places",
+            Self::Activities => "Activities",
+            Self::Objects => "Objects",
+            Self::Symbols => "Symbols",
+            Self::Flags => "Flags",
+            Self::Custom => "Custom",
+        }
+    }
+
+    /// Corresponding Unicode group, or `None` for `All` and `Custom`.
+    pub fn group(self) -> Option<Group> {
+        match self {
+            Self::SmileysAndEmotion => Some(Group::SmileysAndEmotion),
+            Self::PeopleAndBody => Some(Group::PeopleAndBody),
+            Self::AnimalsAndNature => Some(Group::AnimalsAndNature),
+            Self::FoodAndDrink => Some(Group::FoodAndDrink),
+            Self::TravelAndPlaces => Some(Group::TravelAndPlaces),
+            Self::Activities => Some(Group::Activities),
+            Self::Objects => Some(Group::Objects),
+            Self::Symbols => Some(Group::Symbols),
+            Self::Flags => Some(Group::Flags),
+            Self::All | Self::Custom => None,
+        }
+    }
+
+    /// Steps forward or backward round the category tabs.
+    pub fn step(self, delta: isize) -> Self {
+        let at = Self::ALL.iter().position(|c| *c == self).unwrap_or(0) as isize;
+        Self::ALL[(at + delta).rem_euclid(Self::ALL.len() as isize) as usize]
+    }
+}
+
+/// One persisted recently used emoji (Unicode or custom).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum RecentEntry {
+    Unicode { emoji: String },
+    Custom { shortcode: String, url: String },
+}
+
+/// Hand-written: emoji choices, custom shortcodes and `mxc://` URLs stay out of logs.
+impl fmt::Debug for RecentEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unicode { .. } => f.write_str("RecentEntry::Unicode"),
+            Self::Custom { .. } => f.write_str("RecentEntry::Custom"),
+        }
+    }
+}
+
+/// Bounded MRU list of recently used emoji, persisted on the device (`Key::RecentEmoji`).
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct RecentEmoji {
+    entries: Vec<RecentEntry>,
+}
+
+/// Hand-written: only the count appears in logs.
+impl fmt::Debug for RecentEmoji {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RecentEmoji")
+            .field("count", &self.entries.len())
+            .finish()
+    }
+}
+
+impl RecentEmoji {
+    pub fn entries(&self) -> &[RecentEntry] {
+        &self.entries
+    }
+
+    /// Loads recent emoji from `storage`; missing, oversized, or corrupt data falls back
+    /// cleanly to an empty list without disturbing startup.
+    pub fn load(storage: &dyn Storage) -> Self {
+        let Ok(Some(text)) = crate::storage::read_text(storage, &Key::RecentEmoji) else {
+            return Self::default();
+        };
+        if (text.len() as u64) > MAX_RECENT_FILE_BYTES {
+            return Self::default();
+        }
+        let Ok(raw) = serde_json::from_str::<Vec<RecentEntry>>(&text) else {
+            return Self::default();
+        };
+        let mut entries = Vec::with_capacity(raw.len().min(MAX_RECENT_EMOJI));
+        for entry in raw {
+            let valid = match entry {
+                RecentEntry::Unicode { emoji } => {
+                    emojis::get(&emoji).map(|e| RecentEntry::Unicode {
+                        emoji: e.as_str().to_owned(),
+                    })
+                }
+                RecentEntry::Custom { shortcode, url } => {
+                    let code = crate::text::sanitize_line(&shortcode).trim().to_owned();
+                    let url = crate::text::sanitize_line(&url).trim().to_owned();
+                    let ok = !code.is_empty()
+                        && code.len() <= MAX_SHORTCODE_BYTES
+                        && url.starts_with("mxc://")
+                        && url.len() <= MAX_URL_BYTES
+                        && !url.contains(char::is_whitespace);
+                    ok.then_some(RecentEntry::Custom {
+                        shortcode: code,
+                        url,
+                    })
+                }
+            };
+            if let Some(item) = valid
+                && !entries.contains(&item)
+            {
+                entries.push(item);
+                if entries.len() >= MAX_RECENT_EMOJI {
+                    break;
+                }
+            }
+        }
+        Self { entries }
+    }
+
+    /// Records a Unicode emoji as most recently used (validated against the Unicode set).
+    pub fn record_unicode(&mut self, emoji: &str) {
+        let Some(known) = emojis::get(emoji) else {
+            return;
+        };
+        self.push(RecentEntry::Unicode {
+            emoji: known.as_str().to_owned(),
+        });
+    }
+
+    /// Records a custom emoji as most recently used.
+    pub fn record_custom(&mut self, shortcode: &str, url: &str) {
+        let code = crate::text::sanitize_line(shortcode).trim().to_owned();
+        let url = crate::text::sanitize_line(url).trim().to_owned();
+        if code.is_empty()
+            || code.len() > MAX_SHORTCODE_BYTES
+            || !url.starts_with("mxc://")
+            || url.len() > MAX_URL_BYTES
+            || url.contains(char::is_whitespace)
+        {
+            return;
+        }
+        self.push(RecentEntry::Custom {
+            shortcode: code,
+            url,
+        });
+    }
+
+    fn push(&mut self, entry: RecentEntry) {
+        self.entries.retain(|existing| existing != &entry);
+        self.entries.insert(0, entry);
+        self.entries.truncate(MAX_RECENT_EMOJI);
+    }
+
+    /// Persists the bounded recent emoji list to `storage`.
+    pub fn save(&self, storage: &dyn Storage) {
+        let Ok(json) = serde_json::to_vec(&self.entries) else {
+            return;
+        };
+        if let Err(err) = storage.write(&Key::RecentEmoji, &json) {
+            tracing::debug!(
+                why = %crate::logsafe::kind_any(&err),
+                "could not save recent emoji"
+            );
+        }
+    }
+}
+
+/// All emoji in their standard order for an empty query (optionally restricted to `group`),
+/// otherwise the fuzzy matches on name and shortcodes (`:thumbsup:` style), best first.
+pub fn search_in_group(query: &str, group: Option<Group>) -> Vec<&'static Emoji> {
+    let trimmed = query.trim().trim_matches(':');
+    if trimmed.is_empty() {
+        return match group {
+            Some(group) => group.emojis().collect(),
+            None => emojis::iter().collect(),
+        };
+    }
+    let mut results = search(query);
+    if let Some(group) = group {
+        results.retain(|emoji| emoji.group() == group);
+    }
+    results
+}
 
 /// All emoji in their standard order for an empty query, otherwise the fuzzy matches on
 /// name and shortcodes (`:thumbsup:` style), best first.
@@ -153,5 +405,74 @@ mod tests {
     fn is_fuzzy_and_case_insensitive() {
         assert!(search("thmbsup").iter().take(5).any(|e| e.as_str() == "👍"));
         assert_eq!(search("RAT")[0].as_str(), "🐀");
+    }
+
+    #[test]
+    fn search_in_group_restricts_to_that_category() {
+        let animals = search_in_group("", Some(Group::AnimalsAndNature));
+        assert!(!animals.is_empty());
+        assert!(animals.iter().all(|e| e.group() == Group::AnimalsAndNature));
+        let rats = search_in_group("rat", Some(Group::AnimalsAndNature));
+        assert!(rats.iter().any(|e| e.as_str() == "🐀"));
+        assert!(rats.iter().all(|e| e.group() == Group::AnimalsAndNature));
+        assert!(search_in_group("banana", Some(Group::Flags)).is_empty());
+    }
+
+    #[test]
+    fn recent_emoji_persists_deduplicates_bounds_and_rejects_hostile_input() {
+        use crate::storage::MemStorage;
+
+        let storage = MemStorage::default();
+        let mut recent = RecentEmoji::load(&storage);
+        assert!(recent.entries().is_empty());
+
+        recent.record_unicode("🚀");
+        recent.record_unicode("🐙");
+        recent.record_custom("partyblob", "mxc://example.org/blob1");
+        // Re-using moves to front without duplicating.
+        recent.record_unicode("🚀");
+        assert_eq!(recent.entries().len(), 3);
+        assert_eq!(
+            recent.entries()[0],
+            RecentEntry::Unicode {
+                emoji: "🚀".to_owned()
+            }
+        );
+        // Debug prints no emoji, shortcode, or URL.
+        let dbg = format!("{recent:?} {:?}", recent.entries());
+        for secret in ["🚀", "partyblob", "example.org", "blob1"] {
+            assert!(!dbg.contains(secret), "{secret} leaked in {dbg}");
+        }
+
+        recent.save(&storage);
+        let loaded = RecentEmoji::load(&storage);
+        assert_eq!(loaded, recent);
+
+        // Bounded at MAX_RECENT_EMOJI even when many emoji are recorded.
+        for emoji in emojis::iter().take(MAX_RECENT_EMOJI + 20) {
+            recent.record_unicode(emoji.as_str());
+        }
+        assert_eq!(recent.entries().len(), MAX_RECENT_EMOJI);
+
+        // Hostile / invalid storage payloads are ignored or filtered safely.
+        storage.put(&Key::RecentEmoji, b"not json at all");
+        assert!(RecentEmoji::load(&storage).entries().is_empty());
+        storage.put(
+            &Key::RecentEmoji,
+            r#"[
+                {"kind":"unicode","emoji":"not-an-emoji\u001b[31m"},
+                {"kind":"custom","shortcode":"bad","url":"https://evil.example/x"},
+                {"kind":"unicode","emoji":"🚀"},
+                {"kind":"unicode","emoji":"🚀"}
+            ]"#
+            .as_bytes(),
+        );
+        let filtered = RecentEmoji::load(&storage);
+        assert_eq!(
+            filtered.entries(),
+            &[RecentEntry::Unicode {
+                emoji: "🚀".to_owned()
+            }]
+        );
     }
 }

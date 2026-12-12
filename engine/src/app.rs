@@ -788,6 +788,8 @@ pub struct App {
     pub(crate) keywords: crate::keywords::KeywordsState,
     /// The messages saved for later and their reminders.
     pub(crate) bookmarks: crate::saved::SavedState,
+    /// Recently used emoji kept on this device (`recent-emoji.json` / `mr.recent_emoji`).
+    pub(crate) recent_emoji: crate::emoji::RecentEmoji,
     /// Custom emoji and stickers from image packs.
     pub(crate) emotes: emotes::EmoteState,
     /// Voice and audio played in here: the player, and the sound there is.
@@ -888,6 +890,7 @@ impl std::fmt::Debug for App {
             .field("devices", &self.devices)
             .field("keywords", &self.keywords)
             .field("bookmarks", &self.bookmarks)
+            .field("recent_emoji", &self.recent_emoji)
             .field("emotes", &self.emotes)
             .field("audio", &self.audio)
             .field("notes", &self.notes)
@@ -1182,6 +1185,7 @@ impl App {
             devices: Default::default(),
             keywords: Default::default(),
             bookmarks: Default::default(),
+            recent_emoji: Default::default(),
             emotes: Default::default(),
             audio: Default::default(),
             video: Default::default(),
@@ -2644,6 +2648,14 @@ impl App {
         {
             tracing::warn!(why = %crate::logsafe::kind_any(&err), "could not remove the saved messages");
         }
+        if self.bookmarks.stored
+            && let Err(err) = self
+                .storage
+                .remove(&Key::RecentEmoji, crate::storage::Removal::All)
+        {
+            tracing::warn!(why = %crate::logsafe::kind_any(&err), "could not remove recent emoji");
+        }
+        self.recent_emoji = Default::default();
         self.remove_all_notes();
         self.pending_pastes.clear();
     }
@@ -2942,6 +2954,7 @@ impl App {
         self.bookmarks.waiting.clear();
         self.bookmarks.notices.clear();
         self.bookmarks.confirm = None;
+        self.recent_emoji = Default::default();
         self.reset_emotes();
         self.ringing_call = None;
         if let Some(Modal::New(popup)) = &mut self.modal {
@@ -4590,8 +4603,9 @@ impl App {
                     && let Some(message) = self.messages().get(i)
                 {
                     let mut picker = EmojiPicker::for_reaction(i, message.id.clone());
-                    // Custom emoji too; the packs are loaded now if they were not yet.
+                    // Custom emoji and recently used emoji too; packs load now if needed.
                     self.want_emotes();
+                    picker.set_recent(self.recent_emoji.entries());
                     picker.set_custom(&self.emotes.catalog);
                     self.open_modal(Modal::Emoji(picker));
                 }
@@ -4691,6 +4705,7 @@ impl App {
                     self.set_focus(Pane::Composer);
                     self.want_emotes();
                     let mut picker = EmojiPicker::default();
+                    picker.set_recent(self.recent_emoji.entries());
                     picker.set_custom(&self.emotes.catalog);
                     self.open_modal(Modal::Emoji(picker));
                 }
@@ -5004,6 +5019,22 @@ impl App {
         let Some(Modal::Emoji(picker)) = self.modal.take() else {
             return;
         };
+        match (pick, custom.as_ref()) {
+            (Pick::Unicode(emoji), _) => {
+                self.recent_emoji.record_unicode(emoji.as_str());
+                if self.bookmarks.stored {
+                    self.recent_emoji.save(self.storage.as_ref());
+                }
+            }
+            (Pick::Custom(_), Some(custom)) => {
+                self.recent_emoji
+                    .record_custom(&custom.shortcode, &custom.url);
+                if self.bookmarks.stored {
+                    self.recent_emoji.save(self.storage.as_ref());
+                }
+            }
+            (Pick::Custom(_), None) => {}
+        }
         let Some((index, id)) = picker.react_to else {
             self.set_focus(Pane::Composer);
             match (pick, custom) {
@@ -5119,6 +5150,12 @@ impl App {
                         self.pick_emoji(selected);
                     }
                     KeyCode::Tab if plain => self.toggle_selected_emoji_pack_global(),
+                    KeyCode::Left if mods == KeyModifiers::ALT || mods == KeyModifiers::SHIFT => {
+                        picker.step_category(-1);
+                    }
+                    KeyCode::Right if mods == KeyModifiers::ALT || mods == KeyModifiers::SHIFT => {
+                        picker.step_category(1);
+                    }
                     KeyCode::Left if plain => picker.step(-1),
                     KeyCode::Right if plain => picker.step(1),
                     KeyCode::Up => picker.step_rows(-1),
@@ -5325,6 +5362,7 @@ impl App {
                 }
                 if self.bookmarks.stored {
                     self.load_saved(&user_id);
+                    self.recent_emoji = crate::emoji::RecentEmoji::load(self.storage.as_ref());
                 }
                 self.load_notes(&user_id);
                 self.user_id = Some(user_id);
@@ -6170,9 +6208,11 @@ impl App {
                     self.keymap.lookup(context, key) == Some(Action::ContextMenu)
                         && Action::ContextMenu.available_on(self.platform)
                 }
+                Modal::Emoji(_) => {
+                    mods == KeyModifiers::ALT && matches!(code, KeyCode::Left | KeyCode::Right)
+                }
                 Modal::Login(_)
                 | Modal::Recovery(_)
-                | Modal::Emoji(_)
                 | Modal::Verify(_)
                 | Modal::New(_)
                 | Modal::UserInfo(_)
@@ -6761,6 +6801,13 @@ impl App {
                     Some(HitId::InputLabel(target)) => self.click_input(target, None),
                     Some(HitId::Emoji(index)) => self.pick_emoji(index),
                     Some(HitId::EmojiPackGlobal) => self.toggle_selected_emoji_pack_global(),
+                    Some(HitId::EmojiCategory(idx)) => {
+                        if let Some(Modal::Emoji(picker)) = &mut self.modal
+                            && let Some(cat) = crate::emoji::EmojiCategory::ALL.get(idx).copied()
+                        {
+                            picker.set_category(cat);
+                        }
+                    }
                     Some(HitId::Setting(index, delta)) => {
                         if let Some(Modal::Settings(menu)) = &mut self.modal
                             && let Some(setting) = Setting::ALL.get(index).copied()
@@ -9047,13 +9094,18 @@ mod tests {
         assert_eq!(app.composer.text(), "a👍b");
         assert_eq!(app.focus, Pane::Composer);
 
-        // Arrow keys move through the grid.
+        // Arrow keys move through the grid: row 0 is now the recently used row (`👍`),
+        // so Down enters the main grid before Right/Down/Left picks row 1 col 0 of main.
         app.on_event(alt('e'));
         redraw(&mut app, &mut terminal);
         let columns = match &app.modal {
-            Some(Modal::Emoji(picker)) => picker.columns,
+            Some(Modal::Emoji(picker)) => {
+                assert_eq!(picker.recent_len(), 1);
+                picker.columns
+            }
             _ => unreachable!(),
         };
+        app.on_event(key(KeyCode::Down));
         app.on_event(key(KeyCode::Right));
         app.on_event(key(KeyCode::Down));
         app.on_event(key(KeyCode::Left));
