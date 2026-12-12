@@ -2130,6 +2130,16 @@ fn status_text(info: &InfoPopup, current: Option<InfoRow>, joined: Option<bool>)
                         "Enter to view who can send, invite, kick, ban, redact, and edit."
                     }
                 }
+                RoomSetting::Upgrade => match info.upgrade_refused() {
+                    None if editable => {
+                        "Enter to move this room to a new room of the server's current version."
+                    }
+                    None => "",
+                    Some(crate::manage::NO_UPGRADE_RIGHTS) => {
+                        "Read-only: you do not have permission to upgrade this room."
+                    }
+                    Some(why) => why,
+                },
             }
         }
         Some(row @ InfoRow::KnockRequest(_)) => match info.knock_request(row) {
@@ -2430,6 +2440,7 @@ fn info_row(
                 RoomSetting::Addresses => "  Addresses",
                 RoomSetting::Direct => "  Direct chat",
                 RoomSetting::Permissions => "  Permissions",
+                RoomSetting::Upgrade => "  Upgrade room…",
             },
             label_style,
         ),
@@ -2560,6 +2571,23 @@ fn info_row(
                             ("edit…".to_owned(), Role::Text)
                         } else {
                             ("view (read-only)".to_owned(), Role::Muted)
+                        }
+                    }
+                    RoomSetting::Upgrade => {
+                        let version = details.version.as_deref().map_or_else(
+                            || "version unknown".to_owned(),
+                            |v| format!("version {v}"),
+                        );
+                        if details.tombstoned {
+                            (format!("{version} · replaced"), Role::Muted)
+                        } else if details.permissions_pending {
+                            (format!("{version} (loading…)"), Role::Muted)
+                        } else if editable {
+                            (format!("{version} · upgrade…"), Role::Text)
+                        } else if info.bridged && details.settings_power.can_upgrade {
+                            (format!("{version} (bridged)"), Role::Muted)
+                        } else {
+                            (format!("{version} (read-only)"), Role::Muted)
                         }
                     }
                 };
@@ -3142,6 +3170,22 @@ fn draw_setting_subview(frame: &mut Frame, app: &mut App, area: Rect, info: &mut
                 true,
             );
         }
+        SettingSubview::UpgradeConfirm {
+            focus,
+            error,
+            scroll,
+        } => {
+            draw_upgrade_subview(
+                frame,
+                app,
+                &theme,
+                area,
+                info,
+                *focus,
+                error.as_deref(),
+                scroll,
+            );
+        }
         SettingSubview::EncryptConfirm {
             confirm,
             focus,
@@ -3394,6 +3438,136 @@ fn draw_encrypt_subview(
         frame.set_cursor_position(at);
     }
 }
+
+/// What upgrading the room does, said before it is done (a new room, the old one
+/// closed, the members following by themselves), then its buttons and a status line.
+/// The popup is as high as its text needs, up to the window's height; lower than that
+/// (a short terminal) the text scrolls (↑↓, Page Up/Down, the wheel) and the buttons,
+/// the status line and the hint stay where they are.
+#[expect(clippy::too_many_arguments)]
+fn draw_upgrade_subview(
+    frame: &mut Frame,
+    app: &mut App,
+    theme: &Theme,
+    area: Rect,
+    info: &InfoPopup,
+    focus: usize,
+    error: Option<&str>,
+    scroll: &mut usize,
+) {
+    let version = info
+        .details
+        .as_ref()
+        .and_then(|details| details.version.as_deref())
+        .map_or_else(String::new, |version| {
+            format!(" (this one is version {version})")
+        });
+    let paragraphs = [
+        (
+            "This makes a new room and closes this one for good.".to_owned(),
+            theme.style(Role::Error).add_modifier(Modifier::BOLD),
+        ),
+        (
+            format!(
+                "The new room gets the server's current room version{version} and this \
+                 room's name, topic, settings and permissions. The messages stay here."
+            ),
+            theme.style(Role::Text),
+        ),
+        (
+            "Members have to follow by themselves: this room shows them the way. Bots and \
+             integrations have to be added to the new room again."
+                .to_owned(),
+            theme.style(Role::Text),
+        ),
+    ];
+    let lines = |room: usize| {
+        let mut out = Vec::new();
+        for (n, (text, style)) in paragraphs.iter().enumerate() {
+            if n > 0 {
+                out.push((String::new(), *style));
+            }
+            out.extend(wrap(text, room).into_iter().map(|line| (line, *style)));
+        }
+        out
+    };
+    // The border and the padding take four columns, and two rows; under the text an
+    // empty row, the buttons, an empty row and the status line take four more.
+    let width = UPGRADE_WIDTH.min(area.width.saturating_sub(2));
+    let room = usize::from(width.saturating_sub(4)).max(1);
+    let mut text = lines(room);
+    let wanted = u16::try_from(text.len())
+        .unwrap_or(u16::MAX)
+        .saturating_add(6);
+    let Some(rect) = centered(area, width, wanted) else {
+        return;
+    };
+    let shown = usize::from(rect.height.saturating_sub(6));
+    let scrolls = text.len() > shown;
+    if scrolls {
+        // A column kept free for the marks that say there is more.
+        text = lines(room.saturating_sub(1).max(1));
+    }
+    let inner = popup(
+        frame,
+        app,
+        area,
+        rect,
+        "Upgrade room",
+        if scrolls {
+            "↑↓ scroll · Tab switch · Enter confirm · Esc cancel"
+        } else {
+            "Tab switch · Enter confirm · Esc cancel"
+        },
+    );
+    if inner.width < 12 || inner.height < 6 {
+        return;
+    }
+    let busy = info.busy.is_some();
+    let buttons_at = inner.height - 3;
+    let shown = usize::from(buttons_at - 1);
+    *scroll = (*scroll).min(text.len().saturating_sub(shown));
+    for (at, (line, style)) in text.iter().skip(*scroll).take(shown).enumerate() {
+        frame.render_widget(
+            Line::from(Span::styled(fit(line, inner.width as usize), *style)),
+            row(inner, at as u16),
+        );
+    }
+    let marks = [
+        (*scroll > 0, 0, "▲"),
+        (*scroll + shown < text.len(), shown.saturating_sub(1), "▼"),
+    ];
+    for (more, at, mark) in marks {
+        if more {
+            let line = row(inner, at as u16);
+            frame.render_widget(
+                Line::from(Span::styled(mark, theme.style(Role::Muted))),
+                Rect::new(line.right().saturating_sub(1), line.y, 1, 1),
+            );
+        }
+    }
+    draw_slot_buttons(
+        frame,
+        app,
+        theme,
+        row(inner, buttons_at),
+        focus,
+        busy,
+        &[(1, "[Upgrade room]"), (2, "[Cancel]")],
+    );
+    draw_subview_status(
+        frame,
+        theme,
+        row(inner, inner.height - 1),
+        info.busy,
+        error.or(info.error.as_deref()),
+        None,
+        "The new room opens when ready.",
+    );
+}
+
+/// The widest the upgrade's confirmation gets.
+const UPGRADE_WIDTH: u16 = 66;
 
 #[expect(clippy::too_many_arguments)]
 fn draw_picture_subview(

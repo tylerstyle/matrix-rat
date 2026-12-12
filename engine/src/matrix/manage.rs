@@ -4,10 +4,13 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use matrix_sdk::config::RequestConfig;
+use matrix_sdk::deserialized_responses::RawSyncOrStrippedState;
 use matrix_sdk::notification_settings::{NotificationSettings, RoomNotificationMode};
 use matrix_sdk::ruma::api::client::membership::get_member_events;
 use matrix_sdk::ruma::api::client::room::aliases::v3::Request as AliasesRequest;
 use matrix_sdk::ruma::api::client::room::create_room::v3::{Request as CreateRequest, RoomPreset};
+use matrix_sdk::ruma::api::client::room::upgrade_room::v3::Request as UpgradeRequest;
 use matrix_sdk::ruma::api::error::{ErrorBody, ErrorKind};
 use matrix_sdk::ruma::events::InitialStateEvent;
 use matrix_sdk::ruma::events::direct::DirectUserIdentifier;
@@ -18,6 +21,7 @@ use matrix_sdk::ruma::events::room::member::{MembershipState, RoomMemberEvent};
 use matrix_sdk::ruma::events::room::power_levels::{
     RoomPowerLevels, RoomPowerLevelsEventContent, UserPowerLevel,
 };
+use matrix_sdk::ruma::events::room::tombstone::RoomTombstoneEventContent;
 use matrix_sdk::ruma::events::{MessageLikeEventType, StateEventType, TimelineEventType};
 use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{
@@ -50,6 +54,10 @@ const MEMBERS_TIMEOUT: Duration = Duration::from_secs(60);
 const SERVER_TEXT: usize = 160;
 /// Servers named in a join request; more only make it longer.
 const VIA_MAX: usize = 5;
+/// How long the server gets to make the new room of an upgrade: it copies the old
+/// room's state over, which takes a while in a big room. Asked once, never again on its
+/// own: a second request would make a second new room.
+const UPGRADE_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub enum ManageCmd {
     /// Join by `#alias:server` or `!id:server`. Answered with [`ManageEvent::Opened`].
@@ -235,6 +243,19 @@ pub enum ManageCmd {
         child_id: String,
         edit: SpaceEdit,
     },
+    /// Join the room that `room_id` continues in, as its tombstone names it, through the
+    /// server of whoever closed it. Answered with [`ManageEvent::Opened`].
+    FollowTombstone {
+        request: u64,
+        room_id: String,
+    },
+    /// Upgrade the room to the server's default room version: the server makes a new
+    /// room and closes this one with a tombstone that points there. Answered with
+    /// [`ManageEvent::Opened`], with the new room.
+    Upgrade {
+        request: u64,
+        room_id: String,
+    },
 }
 
 /// Prints what kind of command it is, never which room, names, topics or who is being
@@ -283,6 +304,8 @@ impl ManageCmd {
             Self::SetPermissions { .. } => "SetPermissions",
             Self::CreateSpace { .. } => "CreateSpace",
             Self::EditSpace { .. } => "EditSpace",
+            Self::FollowTombstone { .. } => "FollowTombstone",
+            Self::Upgrade { .. } => "Upgrade",
         }
     }
 
@@ -376,6 +399,9 @@ impl ManageCmd {
                 room(child_id),
                 Some(format!("{edit:?}")),
             ],
+            Self::FollowTombstone { request, room_id } | Self::Upgrade { request, room_id } => {
+                vec![Some(format!("request {request}")), room(room_id)]
+            }
         };
         crate::logsafe::shape(self.name(), parts)
     }
@@ -682,6 +708,8 @@ pub struct RoomSettingsPower {
     pub can_avatar: bool,
     pub can_aliases: bool,
     pub can_permissions: bool,
+    /// May close the room with a tombstone, which is what an upgrade does.
+    pub can_upgrade: bool,
 }
 
 impl RoomSettingsPower {
@@ -694,6 +722,7 @@ impl RoomSettingsPower {
             can_avatar: can(StateEventType::RoomAvatar),
             can_aliases: can(StateEventType::RoomCanonicalAlias),
             can_permissions: can(StateEventType::RoomPowerLevels),
+            can_upgrade: can(StateEventType::RoomTombstone),
         }
     }
 }
@@ -832,6 +861,14 @@ pub struct RoomDetails {
     pub image_packs: Vec<RoomImagePackInfo>,
     /// For a space: the rooms in it. `None` for every other room.
     pub space: Option<SpaceDetails>,
+    /// The room was closed with a tombstone (upgraded, or replaced otherwise).
+    pub tombstoned: bool,
+    /// The room's version (`"10"`), cleaned for the screen, if known.
+    pub version: Option<String>,
+    /// The room's permissions (its power levels, or its creation, which names its
+    /// creators) have not arrived yet, as just after joining: what may be done is not
+    /// known, and the `can_*` say no meanwhile.
+    pub permissions_pending: bool,
 }
 
 /// Counts and durations only: names, topics, and IDs do not belong in a log.
@@ -871,6 +908,8 @@ pub struct Manager {
     relist: Arc<Notify>,
     /// Tracks the session's space hierarchy for joined ancestor lookup.
     space_service: Arc<SpaceService>,
+    /// What is known of the rooms' bridges: a bridged room is not upgraded from here.
+    bridges: super::bridge::BridgeStates,
     /// The commands still running (see `handle`). They hold the session's client: given
     /// up with the session (see `stop`).
     tasks: rt::JoinSet<()>,
@@ -959,8 +998,15 @@ impl Manager {
             notify,
             relist,
             space_service,
+            bridges: super::bridge::BridgeStates::default(),
             tasks: rt::JoinSet::new(),
         }
+    }
+
+    /// With the session's knowledge of bridges (the default knows only the store's).
+    pub(super) fn with_bridges(mut self, bridges: super::bridge::BridgeStates) -> Self {
+        self.bridges = bridges;
+        self
     }
 
     pub fn refresh_signal(&self) -> Arc<Refresh> {
@@ -1015,6 +1061,25 @@ impl Manager {
                     {
                         left.clear(room_id);
                     }
+                    emit(ManageEvent::Opened { request, result });
+                });
+            }
+            ManageCmd::FollowTombstone { request, room_id } => {
+                let left = self.left.clone();
+                self.spawn_task(async move {
+                    let result = follow_tombstone(&client, &left, &room_id).await;
+                    if let Ok(room_id) = &result
+                        && let Ok(room_id) = <&RoomId>::try_from(room_id.as_str())
+                    {
+                        left.clear(room_id);
+                    }
+                    emit(ManageEvent::Opened { request, result });
+                });
+            }
+            ManageCmd::Upgrade { request, room_id } => {
+                let bridges = self.bridges.clone();
+                self.spawn_task(async move {
+                    let result = upgrade(&client, &bridges, &room_id).await;
                     emit(ManageEvent::Opened { request, result });
                 });
             }
@@ -1747,6 +1812,105 @@ async fn join(
         .await
         .map_err(|err| failed("join", &err))?;
     Ok(joined.room_id().to_string())
+}
+
+/// Joins the room that `room_id` continues in. The servers asked: that of whoever
+/// closed the old room (the specification's advice: they made the new one), the new
+/// room id's own, and the old room id's own (its people are likely there).
+async fn follow_tombstone(
+    client: &Client,
+    left: &super::left::LeftRooms,
+    room_id: &str,
+) -> Result<String, String> {
+    let room = room(client, room_id)?;
+    let target = room
+        .successor_room()
+        .and_then(|successor| crate::manage::checked_room_id(successor.room_id.as_str()))
+        .filter(|target| target != room_id)
+        .ok_or_else(|| "This room does not name a room it continues in.".to_owned())?;
+    let closer = match room
+        .get_state_event_static::<RoomTombstoneEventContent>()
+        .await
+    {
+        Ok(Some(RawSyncOrStrippedState::Sync(raw))) => {
+            raw.get_field::<OwnedUserId>("sender").ok().flatten()
+        }
+        Ok(Some(RawSyncOrStrippedState::Stripped(_)) | None) | Err(_) => None,
+    };
+    let mut via = Vec::new();
+    for server in [
+        closer.and_then(|user| crate::manage::server_of_user(user.as_str())),
+        crate::manage::server_of_room(&target),
+        crate::manage::server_of_room(room_id),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !via.contains(&server) {
+            via.push(server);
+        }
+    }
+    join(client, left, &target, &via).await
+}
+
+/// Upgrades `room_id` to the server's default room version; the id of the new room.
+/// The server makes the new room, copies what matters of the old one's state into it
+/// (name, topic, encryption, power levels…) and closes the old one with a tombstone.
+/// Checked again here what the room info checked: rights, not closed already, and no
+/// bridge (one still being looked up counts as one).
+async fn upgrade(
+    client: &Client,
+    bridges: &super::bridge::BridgeStates,
+    room_id: &str,
+) -> Result<String, String> {
+    let room = room(client, room_id)?;
+    if room.state() != RoomState::Joined {
+        return Err("Could not upgrade: you are not in this room.".to_owned());
+    }
+    if room.is_tombstoned() {
+        return Err(crate::manage::UPGRADED_ALREADY.to_owned());
+    }
+    let levels = levels_or_why(room.power_levels().await)?;
+    if !levels.user_can_send_state(room.own_user_id(), StateEventType::RoomTombstone) {
+        return Err(crate::manage::NO_UPGRADE_RIGHTS.to_owned());
+    }
+    let bridge = bridges.for_room(&room).await;
+    if bridge.pending {
+        return Err("Could not upgrade yet: still looking whether the room is bridged.".to_owned());
+    }
+    if !bridge.bots.is_empty() || !bridge.networks.is_empty() {
+        return Err(crate::manage::BRIDGED_NO_UPGRADE.to_owned());
+    }
+    let versions = client
+        .homeserver_capabilities()
+        .room_versions()
+        .await
+        .map_err(|err| failed("upgrade the room", &err))?;
+    let request = UpgradeRequest::new(room.room_id().to_owned(), versions.default);
+    let config = RequestConfig::new()
+        .disable_retry()
+        .timeout(UPGRADE_TIMEOUT);
+    let response = client
+        .send(request)
+        .with_request_config(config)
+        .await
+        .map_err(|err| failed("upgrade the room", &err.into()))?;
+    Ok(response.replacement_room.to_string())
+}
+
+/// The room's power levels as read from the store, or why they cannot be checked: in
+/// words of ours while they have not arrived yet (the SDK says `InsufficientData`
+/// until a sync brings the room's power levels and its creation), never the SDK's.
+fn levels_or_why(
+    read: Result<RoomPowerLevels, matrix_sdk_base::Error>,
+) -> Result<RoomPowerLevels, String> {
+    match read {
+        Ok(levels) => Ok(levels),
+        Err(matrix_sdk_base::Error::InsufficientData) => {
+            Err(crate::manage::PERMISSIONS_NOT_YET.to_owned())
+        }
+        Err(err) => Err(failed("read the room's permissions", &err.into())),
+    }
 }
 
 /// The first few distinct names.
@@ -2550,6 +2714,10 @@ async fn head(
         } else {
             Vec::new()
         },
+        tombstoned: room.is_tombstoned(),
+        version: room
+            .version()
+            .map(|version| truncate(&sanitize_line(version.as_str()), 32)),
         ..RoomDetails::default()
     }
 }
@@ -2831,8 +2999,15 @@ async fn watch(
             return;
         }
         let joined = state == RoomState::Joined;
+        // Not arrived yet (just joined): the defaults meanwhile, and said so.
+        let mut permissions_pending = false;
         let levels = if joined {
-            Some(room.power_levels_or_default().await)
+            let read = room.power_levels().await;
+            permissions_pending = matches!(read, Err(matrix_sdk_base::Error::InsufficientData));
+            match read.ok() {
+                Some(levels) => Some(levels),
+                None => Some(room.power_levels_or_default().await),
+            }
         } else {
             None
         };
@@ -2863,6 +3038,7 @@ async fn watch(
             &raw_knocks,
         )
         .await;
+        current.permissions_pending = permissions_pending;
         current.local_aliases = local_aliases.clone();
         current.local_aliases_error = local_aliases_error.clone();
         if joined {
@@ -3552,6 +3728,27 @@ pub(super) mod tests {
             result: Err("Could not join #secret:example.org".into()),
         };
         assert!(!format!("{event:?}").contains("secret"));
+        // Following a tombstone and upgrading: which request, never which room.
+        let command = ManageCmd::FollowTombstone {
+            request: 3,
+            room_id: "!secret:example.org".into(),
+        };
+        assert_eq!(format!("{command:?}"), "FollowTombstone(request 3)");
+        assert_eq!(
+            command.describe(),
+            "FollowTombstone(request 3, !secret:example.org)"
+        );
+        let command = ManageCmd::Upgrade {
+            request: 4,
+            room_id: "!secret:example.org".into(),
+        };
+        assert_eq!(format!("{command:?}"), "Upgrade(request 4)");
+        let details = RoomDetails {
+            tombstoned: true,
+            version: Some("secret-version".into()),
+            ..RoomDetails::default()
+        };
+        assert!(!format!("{details:?}").contains("secret"));
     }
 
     async fn next_manage(events: &mut UnboundedReceiver<MatrixEvent>) -> ManageEvent {
@@ -4446,6 +4643,38 @@ pub(super) mod tests {
         handle.send(MatrixCmd::Shutdown);
         while events.recv().await.is_some() {}
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Permissions not in the store yet (just joined) are said in words of ours, apart
+    /// from a real failure to read them; levels that are there are checked as they are.
+    #[test]
+    fn permissions_that_have_not_arrived_are_said_in_our_words() {
+        use matrix_sdk::ruma::events::room::power_levels::{
+            RoomPowerLevelsEventContent, RoomPowerLevelsSource,
+        };
+        use matrix_sdk::ruma::room_version_rules::AuthorizationRules;
+
+        assert_eq!(
+            levels_or_why(Err(matrix_sdk_base::Error::InsufficientData)).err(),
+            Some(crate::manage::PERMISSIONS_NOT_YET.to_owned())
+        );
+        let broken = serde_json::from_str::<u8>("not a number").unwrap_err();
+        let why = levels_or_why(Err(matrix_sdk_base::Error::DeserializationError(broken)))
+            .expect_err("a failure");
+        assert!(
+            why.starts_with("Could not read the room's permissions"),
+            "{why}"
+        );
+        assert_ne!(why, crate::manage::PERMISSIONS_NOT_YET);
+        assert!(!why.contains("InsufficientData"), "{why}");
+        let levels = RoomPowerLevels::new(
+            RoomPowerLevelsSource::Original(RoomPowerLevelsEventContent::new(
+                &AuthorizationRules::V11,
+            )),
+            &AuthorizationRules::V11,
+            [],
+        );
+        assert!(levels_or_why(Ok(levels)).is_ok());
     }
 
     #[test]
@@ -5462,6 +5691,196 @@ pub(super) mod tests {
         .catch_unwind()
         .await;
 
+        alice.cleanup(&cleanup_rooms).await;
+        if let Err(payload) = outcome {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    /// The answer to the request numbered `wanted` that opens a room.
+    async fn answer(
+        events: &mut UnboundedReceiver<MatrixEvent>,
+        wanted: u64,
+    ) -> Result<String, String> {
+        loop {
+            if let ManageEvent::Opened { request, result } = next_manage(events).await
+                && request == wanted
+            {
+                return result;
+            }
+        }
+    }
+
+    /// The first room list that is `ready`.
+    async fn rooms_until(
+        events: &mut UnboundedReceiver<MatrixEvent>,
+        ready: impl Fn(&[crate::matrix::RoomSummary]) -> bool,
+    ) -> Vec<crate::matrix::RoomSummary> {
+        let wait = async {
+            loop {
+                match events.recv().await.expect("worker stopped") {
+                    MatrixEvent::Rooms(rooms) if ready(&rooms) => return rooms,
+                    MatrixEvent::LoginFailed(err) | MatrixEvent::Error(err) => panic!("{err}"),
+                    _ => {}
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(60), wait)
+            .await
+            .expect("timed out waiting for the room list")
+    }
+
+    /// The rooms of `rooms` the app leaves out of its list as replaced.
+    fn left_out(rooms: &[crate::matrix::RoomSummary]) -> std::collections::HashSet<String> {
+        crate::replaced::superseded(rooms.iter().map(|room| {
+            let joined = !matches!(
+                room.category,
+                crate::matrix::RoomCategory::Invite | crate::matrix::RoomCategory::Knock
+            );
+            (room.id.as_str(), &room.lineage, joined)
+        }))
+    }
+
+    /// Replaced rooms end to end (setup as for the other end-to-end tests): Alice makes
+    /// a public room and Bob joins it; Bob may not upgrade it, Alice does. Bob's old
+    /// room then says where it continues (the banner, with its button), and stays in
+    /// his list until "Go to new room" joins him to the new room, which leads back.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver"]
+    async fn an_upgraded_room_is_followed_into_its_new_room() {
+        use std::panic::AssertUnwindSafe;
+
+        use futures::FutureExt;
+
+        let (hs, alice_user, alice_pass, bob_user, bob_pass) = test_server_and_accounts();
+        let mut alice = ServerWorker::login("upgrade-alice", &hs, &alice_user, &alice_pass).await;
+        let mut bob = ServerWorker::login("upgrade-bob", &hs, &bob_user, &bob_pass).await;
+        let mut cleanup_rooms = Vec::new();
+
+        let outcome = AssertUnwindSafe(async {
+            let tag = std::process::id();
+            alice.manage(ManageCmd::Create {
+                request: 1,
+                name: format!("matrix-rat upgrade {tag}"),
+                topic: None,
+                alias: None,
+                encrypted: false,
+            });
+            let old = opened(&mut alice.events).await.unwrap();
+            cleanup_rooms.push(old.clone());
+            alice.manage(ManageCmd::SetJoinRule {
+                room_id: old.clone(),
+                rule: RoomJoinRule::Public,
+            });
+            done(&mut alice.events, Change::JoinRule).await;
+            let server = alice
+                .user_id
+                .split_once(':')
+                .map(|(_, s)| s.to_owned())
+                .unwrap();
+            bob.manage(ManageCmd::Join {
+                request: 2,
+                target: old.clone(),
+                via: vec![server],
+            });
+            assert_eq!(opened(&mut bob.events).await.unwrap(), old);
+
+            // Bob may not close the room. Just after his join his client may not have
+            // the room's permissions yet: that is said, and asked again until they are
+            // there, so that what is checked is his rights, not the timing.
+            let mut request = 100;
+            let refused = loop {
+                bob.manage(ManageCmd::Upgrade {
+                    request,
+                    room_id: old.clone(),
+                });
+                match answer(&mut bob.events, request).await {
+                    Err(err) if err == crate::manage::PERMISSIONS_NOT_YET && request < 130 => {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        request += 1;
+                    }
+                    other => break other,
+                }
+            };
+            assert_eq!(refused, Err(crate::manage::NO_UPGRADE_RIGHTS.to_owned()));
+
+            // Alice may. (Whether a new room is bridged may still be looked up, and her
+            // client may not have the room's permissions yet either.)
+            let mut request = 10;
+            let new = loop {
+                alice.manage(ManageCmd::Upgrade {
+                    request,
+                    room_id: old.clone(),
+                });
+                match answer(&mut alice.events, request).await {
+                    Ok(new) => break new,
+                    Err(err)
+                        if (err.contains("still looking")
+                            || err == crate::manage::PERMISSIONS_NOT_YET)
+                            && request < 20 =>
+                    {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        request += 1;
+                    }
+                    Err(err) => panic!("{err}"),
+                }
+            };
+            cleanup_rooms.push(new.clone());
+            assert_ne!(new, old);
+
+            // Bob's list: the old room says where it continues, and stays while he
+            // is not in the new one.
+            let rooms = rooms_until(&mut bob.events, |rooms| {
+                rooms
+                    .iter()
+                    .any(|r| r.id == old && r.lineage.successor.as_deref() == Some(new.as_str()))
+            })
+            .await;
+            let summary = rooms.iter().find(|r| r.id == old).unwrap();
+            assert!(summary.lineage.tombstoned);
+            let (text, go) = crate::replaced::banner(&summary.lineage, None).unwrap();
+            assert!(text.contains("continues in"), "{text}");
+            assert!(go);
+            assert!(!left_out(&rooms).contains(&old));
+
+            // Closed once: not again (once Alice's client knows it is closed).
+            rooms_until(&mut alice.events, |rooms| {
+                rooms.iter().any(|r| r.id == old && r.lineage.tombstoned)
+            })
+            .await;
+            alice.manage(ManageCmd::Upgrade {
+                request: 21,
+                room_id: old.clone(),
+            });
+            assert_eq!(
+                answer(&mut alice.events, 21).await,
+                Err(crate::manage::UPGRADED_ALREADY.to_owned())
+            );
+
+            // "Go to new room": Bob joins it; then the old room leaves his list, and
+            // the new one leads back.
+            bob.manage(ManageCmd::FollowTombstone {
+                request: 30,
+                room_id: old.clone(),
+            });
+            assert_eq!(answer(&mut bob.events, 30).await, Ok(new.clone()));
+            let rooms = rooms_until(&mut bob.events, |rooms| {
+                rooms.iter().any(|r| {
+                    r.id == new
+                        && !matches!(r.category, crate::matrix::RoomCategory::Invite)
+                        && r.lineage.predecessor.as_deref() == Some(old.as_str())
+                })
+            })
+            .await;
+            assert!(left_out(&rooms).contains(&old));
+            let summary = rooms.iter().find(|r| r.id == new).unwrap();
+            assert!(!summary.lineage.tombstoned);
+            assert!(!summary.lineage.predecessor_via.is_empty());
+        })
+        .catch_unwind()
+        .await;
+
+        bob.cleanup(&cleanup_rooms).await;
         alice.cleanup(&cleanup_rooms).await;
         if let Err(payload) = outcome {
             std::panic::resume_unwind(payload);

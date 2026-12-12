@@ -131,7 +131,7 @@ impl App {
         };
         match copied {
             Ok((text, toast)) => {
-                self.pending_copy = Some(text);
+                self.pending_copy = Some(text.into());
                 self.show_toast(toast);
             }
             Err(reason) => self.show_toast(reason),
@@ -176,6 +176,7 @@ mod tests {
             direct: false,
             muted: false,
             call_participants: 0,
+            lineage: Default::default(),
         }
     }
 
@@ -290,13 +291,16 @@ mod tests {
         // `c` copies the JSON there, the event ID on the first page.
         app.on_event(key(KeyCode::Char('c')));
         assert_eq!(
-            app.pending_copy.take().as_deref(),
+            app.pending_copy.take().as_deref().map(String::as_str),
             Some("{\n  \"type\": \"m.room.message\"\n}")
         );
         app.on_event(key(KeyCode::Esc));
         assert_eq!(popup(&app).view, DetailsView::Facts);
         app.on_event(key(KeyCode::Char('c')));
-        assert_eq!(app.pending_copy.take().as_deref(), Some("$e1:example.org"));
+        assert_eq!(
+            app.pending_copy.take().as_deref().map(String::as_str),
+            Some("$e1:example.org")
+        );
         app.on_event(key(KeyCode::Esc));
         assert!(app.modal.is_none());
     }

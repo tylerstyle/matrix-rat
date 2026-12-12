@@ -28,6 +28,7 @@ mod paging;
 mod people;
 mod previews;
 mod receipts;
+mod recovery;
 mod rooms;
 mod safety;
 mod saved;
@@ -76,6 +77,7 @@ pub use directory::{DirectoryPage, PreviewMembership, PublicRoom, RoomPreview};
 #[cfg(test)]
 pub use emotes::EmotePack;
 pub use emotes::{CustomEmoji, EmoteCatalog, MAX_SHORTCODE_LEN, StickerItem, is_valid_mxc};
+pub use recovery::{RecoveryKey, RecoveryOutcome};
 // For `crate::logsafe`, which turns it into a word for the log.
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use keyring::KeyringError;
@@ -950,6 +952,8 @@ pub struct RoomSummary {
     pub encrypted: bool,
     /// Number of unique participants currently in an active room call (`m.call.member`).
     pub call_participants: usize,
+    /// The room it continues in (it was upgraded or closed), and the room it continues.
+    pub lineage: crate::replaced::Lineage,
 }
 
 /// Hand-written: which room, its name and its latest message stay out of logs.
@@ -966,6 +970,7 @@ impl std::fmt::Debug for RoomSummary {
             .field("muted", &self.muted)
             .field("encrypted", &self.encrypted)
             .field("call_participants", &self.call_participants)
+            .field("lineage", &self.lineage)
             .finish_non_exhaustive()
     }
 }
@@ -1751,6 +1756,10 @@ pub struct WorkerOptions {
     /// Fetch three months of history for search (the `search_history` setting). Only
     /// with `back_pagination`; changed at any time by [`MatrixCmd::SearchHistory`].
     pub search_history: bool,
+    /// After login, find out whether to offer setting up recovery
+    /// ([`DevicesEvent::RecoveryHint`]): a request to the server, and a wait of up to two
+    /// minutes. Only where someone can see the offer.
+    pub recovery_hint: bool,
 }
 
 impl WorkerOptions {
@@ -1761,16 +1770,19 @@ impl WorkerOptions {
             secret_store,
             back_pagination: true,
             search_history,
+            recovery_hint: true,
         }
     }
 
     /// `serve`'s, and most tests': no queue, no search history. A daemon bound to a
-    /// room or two has no use for backfills of every room, nor for a search index.
+    /// room or two has no use for backfills of every room, nor for a search index, and
+    /// has no screen to offer setting up recovery on.
     pub fn agent(secret_store: SecretStoreMode) -> Self {
         Self {
             secret_store,
             back_pagination: false,
             search_history: false,
+            recovery_hint: false,
         }
     }
 }
@@ -2521,8 +2533,10 @@ impl Worker {
             notification_settings.clone(),
             relist.clone(),
             space_service.clone(),
-        );
+        )
+        .with_bridges(bridges.clone());
         let mut devices = devices::Devices::new(client.clone(), self.events.clone());
+        devices.offer_recovery_hint(&self.options);
         #[cfg(not(target_family = "wasm"))]
         let mut agent = agent::Agent::new(
             client.clone(),
@@ -3397,6 +3411,12 @@ async fn summarize(
             0
         };
         let mentions = room.num_unread_mentions() + late_mentions;
+        // What an invitation's state says of other rooms is not looked at before joining.
+        let lineage = if invited || knocked {
+            crate::replaced::Lineage::default()
+        } else {
+            lineage_of(room)
+        };
         summaries.push(RoomSummary {
             id: room.room_id().to_string(),
             name: crate::text::sanitize_line(&name),
@@ -3419,9 +3439,36 @@ async fn summarize(
                 matrix_sdk::EncryptionState::NotEncrypted
             ),
             call_participants,
+            lineage,
         });
     }
     summaries
+}
+
+/// The room it continues in and the room it continues, from what the store has of
+/// its state (the room list asks for the tombstone and the creation with every room).
+fn lineage_of(room: &matrix_sdk::Room) -> crate::replaced::Lineage {
+    let tombstone = room.tombstone_content();
+    let create = room.create_content();
+    let replacement = tombstone
+        .as_ref()
+        .and_then(|content| content.replacement_room.as_ref())
+        .map(|id| id.as_str());
+    let predecessor = create
+        .as_ref()
+        .and_then(|content| content.predecessor.as_ref())
+        .map(|previous| previous.room_id.as_str());
+    crate::replaced::Lineage::read(
+        room.room_id().as_str(),
+        tombstone
+            .as_ref()
+            .map(|content| crate::replaced::TombstoneText {
+                replacement,
+                body: content.body.as_deref(),
+            }),
+        predecessor,
+        create.as_ref().map(|content| content.creator.as_str()),
+    )
 }
 
 #[cfg(test)]
@@ -3650,6 +3697,48 @@ mod tests {
             room_id: "!room:example.org".into(),
         });
         assert_eq!(format!("{command:?}"), "Manage(Leave)");
+        // Replaced rooms: the way to the new room and the upgrade name no room, and a
+        // room list says nothing of what its rooms continue in or continue.
+        let command = MatrixCmd::Manage(ManageCmd::FollowTombstone {
+            request: 1,
+            room_id: "!room:example.org".into(),
+        });
+        assert_eq!(format!("{command:?}"), "Manage(FollowTombstone(request 1))");
+        let command = MatrixCmd::Manage(ManageCmd::Upgrade {
+            request: 2,
+            room_id: "!room:example.org".into(),
+        });
+        assert_eq!(format!("{command:?}"), "Manage(Upgrade(request 2))");
+        let rooms = MatrixEvent::Rooms(vec![RoomSummary {
+            id: "!room:example.org".into(),
+            name: "Secret Garden".into(),
+            category: RoomCategory::Room,
+            notifications: 0,
+            server_notifications: 0,
+            mention: false,
+            mentions: 0,
+            unread: false,
+            marked_unread: false,
+            preview: None,
+            avatar: None,
+            alias: None,
+            direct: false,
+            muted: false,
+            encrypted: true,
+            call_participants: 0,
+            lineage: crate::replaced::Lineage {
+                tombstoned: true,
+                successor: Some("!successor:secret.example".into()),
+                reason: Some("secret reason".into()),
+                predecessor: Some("!predecessor:secret.example".into()),
+                predecessor_via: vec!["secret.example".into()],
+            },
+        }]);
+        for text in [format!("{rooms:?}"), rooms.describe()] {
+            assert!(!text.contains("secret"), "{text}");
+            assert!(!text.contains("Secret"), "{text}");
+            assert!(!text.contains("example.org"), "{text}");
+        }
         assert_eq!(format!("{:?}", MatrixCmd::NudgeSync), "NudgeSync");
         assert_eq!(MatrixCmd::NudgeSync.describe(), "NudgeSync");
         // Files: how many, and how many of them are voice messages. No path, no
@@ -4106,6 +4195,83 @@ mod tests {
         assert!(!res_dbg.contains("secret_state_key"), "{res_dbg}");
         assert!(!res_dbg.contains("raw error detail"), "{res_dbg}");
         assert!(res.describe().contains("!packroom:example.org"));
+
+        // Setting up recovery: neither the recovery key, nor the password, nor where the
+        // key file goes, nor the web page, nor what went wrong; not even in `describe`.
+        const KEY: &str = "EsTx Test Key1 2345 6789 abcd efgh ijkm nopq rstu vwxy zABC";
+        let commands = [
+            MatrixCmd::Devices(DevicesCmd::SetUpRecovery {
+                request: 1,
+                password: Some(zeroize::Zeroizing::new("hunter2".to_owned())),
+            }),
+            MatrixCmd::Devices(DevicesCmd::ResetRecoveryKey { request: 2 }),
+            MatrixCmd::Devices(DevicesCmd::SaveRecoveryKey {
+                request: 3,
+                dir: "/home/someone/Downloads".into(),
+                name: "matrix-rat-recovery-key-2026-12-11.txt".into(),
+                text: zeroize::Zeroizing::new(format!("Recovery key: {KEY}")),
+            }),
+            MatrixCmd::Devices(DevicesCmd::DismissRecoveryHint),
+        ];
+        let outcomes = [
+            RecoveryOutcome::Done {
+                key: RecoveryKey::new(KEY.to_owned()),
+                old_key_left: true,
+            },
+            RecoveryOutcome::NeedsPassword { rejected: true },
+            RecoveryOutcome::Web {
+                url: Some(
+                    "https://account.example.org/?action=org.matrix.cross_signing_reset".into(),
+                ),
+            },
+            RecoveryOutcome::BackupExists,
+            RecoveryOutcome::Failed("raw error detail".into()),
+        ];
+        let events = outcomes
+            .into_iter()
+            .map(|outcome| {
+                MatrixEvent::Devices(DevicesEvent::Recovery {
+                    request: 1,
+                    outcome,
+                })
+            })
+            .chain([
+                MatrixEvent::Devices(DevicesEvent::RecoveryKeySaved {
+                    request: 3,
+                    result: Ok("/home/someone/Downloads/recovery.txt".into()),
+                }),
+                MatrixEvent::Devices(DevicesEvent::RecoveryKeySaved {
+                    request: 3,
+                    result: Err("raw error detail".into()),
+                }),
+                MatrixEvent::Devices(DevicesEvent::RecoveryHint),
+            ]);
+        let mut text = String::new();
+        for command in &commands {
+            text.push_str(&format!("{command:?} {}\n", command.describe()));
+        }
+        for event in events {
+            text.push_str(&format!("{event:?} {}\n", event.describe()));
+        }
+        for secret in [
+            "EsTx",
+            "Key1",
+            "zABC",
+            "hunter2",
+            "someone",
+            "recovery-key",
+            "recovery.txt",
+            "account.example.org",
+            "raw error detail",
+        ] {
+            assert!(!text.contains(secret), "{secret} in {text}");
+        }
+        assert!(text.contains("SetUpRecovery(1, password: true)"), "{text}");
+        assert!(
+            text.contains("Recovery(1, Done(old key left: true))"),
+            "{text}"
+        );
+        assert!(text.contains("RecoveryKeySaved(3, ok: false)"), "{text}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
