@@ -1320,9 +1320,9 @@ router, from a private one; allow that one address, not a whole network.
 
 **What it takes and gives:**
 
-- A request must be `application/json` and at most 64 KiB, its body has 10 seconds to
-  arrive, and a notification names at most 8 devices; anything else is refused with a
-  Matrix error.
+- A request must be a notification in JSON of at most 64 KiB (a request that names
+  its type must name `application/json`), its body has 10 seconds to arrive, and a
+  notification names at most 8 devices; anything else is refused with a Matrix error.
 - It sends only to the four push services above, over `https` on the standard port, and
   follows no redirect; it gives a push service 5 seconds to connect and 10 for the whole
   message, and reads at most 4 KiB of its answer. It uses no proxy from the environment.
@@ -1330,7 +1330,9 @@ router, from a private one; allow that one address, not a whole network.
   those of another app, with a key, secret or address that is not one or not allowed,
   and those the push service no longer knows (404, 410). The homeserver then removes
   them. A push service that is busy or failing (429, 5xx, no answer) is counted in the
-  log, and the pusher stays.
+  log, and the pusher stays. So does one that refuses the gateway's token (401, 403):
+  that is the key's fault, not the browser's, and a wrong key file must not have the
+  homeserver delete every pusher.
 - It logs to standard error (the journal) with counts and kinds only: how many devices,
   how many delivered, gone, unusable and failed, and which push service refused with
   which status. Never an id, a name, an address, a key or an error's own text.

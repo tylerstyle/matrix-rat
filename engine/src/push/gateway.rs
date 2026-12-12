@@ -346,7 +346,7 @@ async fn notified(State(gateway): State<Arc<Gateway>>, headers: HeaderMap, body:
             "too many notifications at once",
         );
     };
-    if !is_json(&headers) {
+    if !may_be_json(&headers) {
         tracing::warn!("push gateway: refused a body that is not JSON by its type");
         return error(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -395,12 +395,18 @@ async fn notified(State(gateway): State<Arc<Gateway>>, headers: HeaderMap, body:
     }
 }
 
-/// Whether the request says its body is JSON (`application/json`, with or without
-/// parameters).
-fn is_json(headers: &HeaderMap) -> bool {
-    headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
+/// Whether the request's body may be JSON: it says so (`application/json`, with or
+/// without parameters such as `charset`), or it says nothing. A request without a type
+/// is taken (and must then parse as a notification all the same): a homeserver that
+/// leaves the header out would otherwise have every push refused, and nobody would
+/// see why. Only a type that is another one is refused.
+fn may_be_json(headers: &HeaderMap) -> bool {
+    let Some(value) = headers.get(header::CONTENT_TYPE) else {
+        return true;
+    };
+    value
+        .to_str()
+        .ok()
         .and_then(|value| value.split(';').next())
         .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("application/json"))
 }

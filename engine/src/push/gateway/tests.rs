@@ -34,7 +34,8 @@ struct Seen {
 
 /// A push service on this machine. It answers by the first part of the path: `ok`
 /// takes the message, `gone` and `missing` know the subscription no more (410, 404),
-/// `busy` asks to wait (429), `broken` fails (500), `moved` points elsewhere (307),
+/// `busy` asks to wait (429), `unauthorized` and `forbidden` refuse the gateway's
+/// token (401, 403), `broken` fails (500), `moved` points elsewhere (307),
 /// `slow` takes it after half a second, `large` answers with a megabyte.
 struct PushService {
     port: u16,
@@ -62,6 +63,8 @@ impl PushService {
                     "gone" => StatusCode::GONE.into_response(),
                     "missing" => StatusCode::NOT_FOUND.into_response(),
                     "busy" => StatusCode::TOO_MANY_REQUESTS.into_response(),
+                    "unauthorized" => StatusCode::UNAUTHORIZED.into_response(),
+                    "forbidden" => StatusCode::FORBIDDEN.into_response(),
                     "broken" => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
                     "moved" => (
                         StatusCode::TEMPORARY_REDIRECT,
@@ -291,6 +294,24 @@ async fn push_services_answers_map_to_the_rejected_pushkeys() {
     );
 }
 
+/// A push service that refuses the gateway's token (a wrong key file) costs nobody
+/// their pusher: nothing is `rejected`, whatever the number of devices.
+#[tokio::test]
+async fn a_refused_token_rejects_no_pusher() {
+    let service = PushService::start().await;
+    let gateway = Running::start(Allowlist::Local(service.port)).await;
+    let browsers: Vec<Browser> = (0..4).map(|_| Browser::new()).collect();
+    let devices = json!([
+        browsers[0].device(&service.endpoint("unauthorized/1")),
+        browsers[1].device(&service.endpoint("forbidden/1")),
+        browsers[2].device(&service.endpoint("forbidden/2")),
+        browsers[3].device(&service.endpoint("unauthorized/2")),
+    ]);
+    let (status, answer) = gateway.post(&tuwunel_notify(devices)).await;
+    assert_eq!((status, rejected(&answer)), (200, Vec::<String>::new()));
+    assert_eq!(service.seen().len(), 4);
+}
+
 /// Outside the tests the gateway sends to the push services alone: an endpoint on this
 /// machine is a pusher it can never serve, and nothing is sent there.
 #[tokio::test]
@@ -447,19 +468,32 @@ async fn the_request_is_bounded_and_must_be_a_notification() {
         .await;
     assert_eq!(service.seen().len(), 1, "a body over the limit was sent on");
 
-    // It must say it is JSON.
-    let (status, _) = gateway
-        .post_as(good.clone(), Some("application/json; charset=utf-8"))
-        .await;
-    assert_eq!(status, 200);
-    for kind in [Some("text/plain"), Some("application/jsonp"), None] {
+    // It must say it is JSON, or say nothing about its type ...
+    for kind in [
+        Some("application/json; charset=utf-8"),
+        Some("Application/JSON"),
+        None,
+    ] {
         let (status, answer) = gateway.post_as(good.clone(), kind).await;
+        assert_eq!(status, 200, "{kind:?}: {answer}");
+    }
+    // ... but not be of another type.
+    for kind in [
+        "text/plain",
+        "application/jsonp",
+        "application/x-www-form-urlencoded",
+        "",
+    ] {
+        let (status, answer) = gateway.post_as(good.clone(), Some(kind)).await;
         assert_eq!(
             (status, &answer["errcode"]),
             (415, &json!("M_NOT_JSON")),
             "{kind:?}"
         );
     }
+    // Without a type it must still be a notification.
+    let (status, answer) = gateway.post_as(b"Major Tom".to_vec(), None).await;
+    assert_eq!((status, &answer["errcode"]), (400, &json!("M_NOT_JSON")));
     // And be a notification.
     let (status, answer) = gateway
         .post_as(b"{\"notification\":".to_vec(), Some("application/json"))
@@ -487,7 +521,7 @@ async fn the_request_is_bounded_and_must_be_a_notification() {
         assert_eq!(answer["errcode"], "M_UNRECOGNIZED");
     }
     // Only the good ones reached the push service.
-    assert_eq!(service.seen().len(), 2);
+    assert_eq!(service.seen().len(), 4);
 }
 
 /// A push service that answers with a megabyte is read only so far; one that takes

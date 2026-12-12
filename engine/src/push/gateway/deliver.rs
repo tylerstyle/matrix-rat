@@ -321,6 +321,13 @@ pub async fn send(
 
 /// What an answer of a push service means for the pusher. A redirect is not followed
 /// (and counts as a failure): the endpoint is the subscription's, nowhere else.
+///
+/// Only 404 and 410 say that the subscription is gone. 401 and 403 say that the push
+/// service does not take the gateway's token, which is the gateway's fault, not the
+/// subscription's (a wrong or new key file, a clock that is off): were they `rejected`,
+/// one wrong key file would have the homeserver delete every user's pusher at once.
+/// They count as failures, and the pushers stay until the key is right again (the
+/// browser app registers its pusher anew on each start in any case).
 pub fn outcome(status: StatusCode) -> Outcome {
     if status.is_success() {
         Outcome::Delivered
@@ -578,6 +585,15 @@ mod tests {
         assert_ne!(one.topic("!other:example.org"), topic);
         assert_ne!(other.topic("!room:example.org"), topic);
         assert!(!topic.contains("room"));
+    }
+
+    /// The push service refusing the gateway's token is no reason to delete the
+    /// pusher: a wrong key file must not cost every user theirs.
+    #[test]
+    fn a_refused_token_keeps_the_pusher() {
+        for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN] {
+            assert_eq!(outcome(status), Outcome::Failed, "{status}");
+        }
     }
 
     #[test]
