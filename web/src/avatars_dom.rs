@@ -2,8 +2,10 @@
 //!
 //! Renders one `<div class="mr-avatar ..."><img class="mr-avatar-img" src="blob:..."></div>`
 //! per active [`AvatarPlacement`] backed by a bounded LRU cache of PNG `blob:` object URLs
-//! (one URL per decoded avatar id). Using native `<img>` elements avoids 2D `<canvas>`
-//! `putImageData` churn that triggers WebKit GPU-process IOSurface corruption on iOS.
+//! (one URL per decoded avatar id). On iOS, room pictures drawn on canvases showed other
+//! rooms' pictures, one torn across, after a room was entered and left quickly (suspected:
+//! WebKit reusing canvas backing stores); native `<img>` elements take `<canvas>` and
+//! `putImageData` out of the avatar path.
 //!
 //! Positions and clips tiles strictly via CSS custom properties (`--mr-av-x/y/w/h`,
 //! `--mr-av-total-h`, `--mr-av-skip` multiplied by `--mr-cell-w/h` in `style.css` — CSSOM
