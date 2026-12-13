@@ -473,7 +473,9 @@ point release takes three things (the user, 2026-12-12 and 12-13; plan: a joint 
   the TUI, browser and `serve` and, within bounded per-device (one hour) and global rate limits,
   sends an encrypted `m.dummy` over the newest session (`encrypt_and_send_raw_to_device`, using
   `matrix-sdk`'s zero-dependency `experimental-send-custom-to-device` feature) so the sender
-  resets its Olm ratchet and re-shares its active Megolm key on the next message. Two narrower
+  decrypts a PreKey message, creates a new inbound Olm session, raises its wedging index for
+  our device (`olm_wedging_index`), and therefore re-shares its active Megolm session on its
+  next message. Two narrower
   gaps stay accepted without vendoring `matrix-sdk-crypto`: a stale existing session younger
   than one hour stays inside the SDK's `UNWEDGING_INTERVAL` until it ages past an hour, and a
   failed PreKey decrypt against an existing session hits an SDK bug that passes our own user ID
