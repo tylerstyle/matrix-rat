@@ -10,7 +10,7 @@ what comes next. It is kept current. Two things that used to live here have thei
 - the log of every review: [`docs/REVIEW-LOG.md`](REVIEW-LOG.md), with the reviews in
   [`docs/reviews/`](reviews/).
 
-Last brought up to date: 2026-12-13, with 1.6.1 (§6.1); releases up to 1.6.1. The plans of 0.8 and
+Last brought up to date: 2026-12-13, with 1.6.2 (§6.1); releases up to 1.6.2. The plans of 0.8 and
 0.9 moved to [`docs/history/`](history/) on 2026-11-20, the road to 1.0 on
 2026-11-21, the plan of 1.1.0 on 2026-11-28, the plan of 1.2.0 on 2026-11-30, the plan of
 1.3.0 on 2026-12-02, the plan of 1.4.0 on 2026-12-04, the plan of 1.5.0 on 2026-12-11.
@@ -59,6 +59,7 @@ Not goals: calls, widgets, creating or deactivating accounts, a Windows build.
 | 1.5.0 | 2026-12-09 | Videos play in the browser, in its own player, and the browser records voice messages once **Settings → Record voice messages** is on; an iPhone's `.mov` goes out as an MP4 so bridges take it, and the terminal app converts an HEVC video to H.264 with ffmpeg; **Media and files** lists a room's pictures, videos and files in both apps; sending a video from an iPhone no longer runs the page out of memory, and the browser sends at most 64 MB a file from a phone or tablet (100 MB from a computer); room pictures stay while the message menu is open, a person's shared rooms fill in on a fresh login, and a message already read no longer notifies a second time. |
 | 1.6.0 | 2026-12-12 | Key backup and recovery set up in both apps (shown once, "I've saved it"; a new recovery key from a verified device; one offer after login), a room's warning when someone's encryption identity changes (Accept, Withdraw verification), replaced rooms that lead to the room they continue in and **Upgrade room…**, notices in a muted style with `/notice` to send one, tables aligned with box-drawing borders, the edit history in Message details, playback speed (1× to 2×, `X`), a larger emoji picker with recently used emoji and a category bar. In the browser: files of up to 100 MiB from phones too, a file over 50 MB read, encrypted and uploaded in slices around the send queue; notifications while the app is closed (Web Push), through `matrix-rat push-gateway` on the user's own server, never with the text. The Unlock prompt no longer takes typed text; a refusal rounds the file up and the limit down. ratatui-image 12, cargo-deny 0.22.3; the server tests run on Continuwuity and Tuwunel 2.1. |
 | 1.6.1 | 2026-12-13 | From use of 1.6.0 on the user's iPhone and iPad (where push and a 79 MB upload were tried and work): room and people pictures in the browser are `<img>` elements on PNG `blob:` URLs instead of canvases (after a room was entered and left quickly, Safari on iOS showed other rooms' pictures, one torn across); the keyboard's accessory bar no longer stays without a keyboard, and no blank band stays where the keyboard was (the caret is set only on a focused field, the screen's size is checked again after the field's blur and on the 4 Hz beat); files over 20 MB (was 50 MB) take the sliced upload around the send queue. Neither iOS fix could be tried on a phone before the release. |
+| 1.6.2 | 2026-12-13 | From use of 1.6.1 on the user's Android phone, where a bot's messages in two rooms stayed "sender not confirmed": a broken one-to-one Olm link loses the room keys sent over it for good, and matrix-sdk 0.20's own unwedging never reaches the sender (its `m.dummy` is never sent, upstream #7488; nothing at all without a session, #3427). `matrix::unwedge` sends an encrypted `m.dummy` over the newest Olm session when an Olm to-device message from a known device cannot be decrypted (60 min per device, 10 per 10 min), so the sender re-shares its active Megolm session; in the TUI, the browser and `serve`, with matrix-sdk's `experimental-send-custom-to-device` feature. Not tried on the phone before the release. |
 
 Each release is a tag, a release with notes, the Nix package in the NUR with a binary cache,
 and (from 0.7.0) archives for x86-64 and ARM64 Linux; from 1.2.0 also the browser app, on
@@ -226,7 +227,7 @@ it would ship: the user, 2026-11-20); the plans of 1.1.0 to 1.5.0 in
 [`history/1.3-plan.md`](history/1.3-plan.md), [`history/1.4-plan.md`](history/1.4-plan.md) and
 [`history/1.5-plan.md`](history/1.5-plan.md).
 
-### 6.1 1.6 (released: 1.6.0 on 2026-12-12, 1.6.1 on 2026-12-13)
+### 6.1 1.6 (released: 1.6.0 on 2026-12-12, 1.6.1 and 1.6.2 on 2026-12-13)
 
 Decided by the user on 2026-12-11 ("Sounds all very good. Do it!"), after a joint proposal by both agents (an audit
 of dependencies, the server and Matrix, then the feature-parity list of 2026-12-09) and a round of questions on every
@@ -323,6 +324,14 @@ point release takes three things (the user, 2026-12-12 and 12-13; plan: a joint 
 - **Big uploads from 20 MB** (item 10): the send queue's way takes some five times a file's size at once (273 MB of
   the app's memory for a 50 MB file in the browser check); the new way about 2 MB. Files of 20 to 50 MB lose the
   send queue's retry after a reload.
+
+**1.6.2 (2026-12-13), from use on the user's Android phone.** In two rooms a bot's messages stayed "sender not
+confirmed" on the phone only. Not a refresh bug (the label clears natively and in the browser once the sender's own
+key arrives, Tasks 270 and 271); the label is shown once per run of messages from one sender, which hid that every
+message of that key session had it (the user's check in Message details). The phone held the bot's room key only
+from key backup: a broken one-to-one Olm link loses a room key for good, and the SDK's unwedging does not reach the
+sender (Task 272; see §7, "Wedged 1-to-1 Olm sessions"). The fix, `matrix::unwedge` (Tasks 273 and 274),
+was approved by the user with the experimental SDK feature it needs. What broke the link on the phone is not known.
 
 ### 6.2 Later, after 1.0.0 or by demand
 
