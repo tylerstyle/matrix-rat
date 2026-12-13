@@ -17,15 +17,15 @@ use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{
     AddEventListenerOptions, BeforeUnloadEvent, ClipboardEvent, DragEvent, Element, Event,
     EventTarget, HtmlElement, InputEvent as DomInputEvent, KeyboardEvent, MediaQueryList,
-    PageTransitionEvent, PointerEvent, TouchEvent, WheelEvent,
+    PageTransitionEvent, PointerEvent, TouchEvent, VisualViewport, WheelEvent,
 };
 
-use crate::avatars::DprWatchState;
 use crate::dom;
 use crate::field::{BeforeInputAction, FieldKeyAction, FieldSelection, GestureFocus};
 use crate::files_dom;
 use crate::keys::{self, KeyDown, ReloadButtonKey};
 use crate::notify_dom;
+use crate::pictures::DprWatchState;
 use crate::pointer::{self, PinchStart, PinchZoom, TouchEffect, TouchGesture, WheelScroll};
 use crate::shell::{Shell, Work};
 use crate::viewport;
@@ -167,9 +167,51 @@ impl DprWatch {
     }
 }
 
+/// `window.visualViewport` and the pin last written for it (`--vv-*`), in one place for
+/// its listeners ([`install_viewport`]) and for the checks without an event: the shell's
+/// beat and the settle checks after the text field's blur (iOS standalone web apps
+/// sometimes end a keyboard's dismissal without a last `visualViewport` `resize`).
+pub(crate) struct ViewportWatch {
+    viewport: VisualViewport,
+    pins: Cell<viewport::PinTracker>,
+}
+
+impl ViewportWatch {
+    /// The pin for the visual viewport as it is now.
+    fn sample(&self) -> Option<viewport::ViewportPin> {
+        viewport::viewport_pin(dom::visual_viewport_metrics(&self.viewport))
+    }
+
+    /// Takes `next` as written and says what changed since the pin written last.
+    fn update(&self, next: Option<viewport::ViewportPin>) -> viewport::PinChange {
+        let mut pins = self.pins.get();
+        let change = pins.update(next);
+        self.pins.set(pins);
+        change
+    }
+
+    /// Reads the visual viewport and does what its `resize`/`scroll` listener does when
+    /// something changed since the pin written last (the pin, and `resize` on `window` for
+    /// a new size); while nothing changed, nothing is written.
+    pub(crate) fn recheck(&self) -> viewport::PinChange {
+        let next = self.sample();
+        let change = self.update(next);
+        match change {
+            viewport::PinChange::Unchanged => {}
+            viewport::PinChange::Moved => dom::apply_viewport_pin(next),
+            viewport::PinChange::Resized => {
+                dom::apply_viewport_pin(next);
+                dom::dispatch_resize();
+            }
+        }
+        change
+    }
+}
+
 /// Tracks `window.visualViewport` so `body` (and therefore `#term` and `#field`)
 /// follows mobile soft keyboards while keeping full layout size during pinch-zoom
-/// (docs/WEB-PHASE-2.md §3).
+/// (docs/WEB-PHASE-2.md §3). Gives the [`ViewportWatch`] its listeners share, for the
+/// checks without an event; `None` in a browser without a visual viewport.
 ///
 /// Installed BEFORE `DomBackend::new_by_id("term")` so:
 /// 1. the initial `--vv-*` CSS custom properties are in place before ratzilla's first
@@ -179,39 +221,40 @@ impl DprWatch {
 /// 3. `visualViewport` `resize`/`scroll` events that change width, height, or zoom state
 ///    without a browser `window` `resize` (iOS soft keyboard) dispatch `resize` on
 ///    `window` so ratzilla re-measures `#term`.
-pub(crate) fn install_viewport() -> Result<(), &'static str> {
+pub(crate) fn install_viewport() -> Result<Option<Rc<ViewportWatch>>, &'static str> {
     let window = dom::window().ok_or("no window")?;
     let Some(viewport) = window.visual_viewport() else {
-        return Ok(());
+        return Ok(None);
     };
     let initial = viewport::viewport_pin(dom::visual_viewport_metrics(&viewport));
     dom::apply_viewport_pin(initial);
-    let last_pin = Rc::new(Cell::new(initial));
+    let watch = Rc::new(ViewportWatch {
+        viewport: viewport.clone(),
+        pins: Cell::new(viewport::PinTracker::new(initial)),
+    });
 
     on(&window, "resize", {
-        let (viewport, last_pin) = (viewport.clone(), last_pin.clone());
+        let watch = watch.clone();
         move |_| {
-            let next = viewport::viewport_pin(dom::visual_viewport_metrics(&viewport));
+            let next = watch.sample();
             dom::apply_viewport_pin(next);
-            last_pin.set(next);
+            watch.update(next);
         }
     })?;
 
     for kind in ["resize", "scroll"] {
         on(&viewport, kind, {
-            let (viewport, last_pin) = (viewport.clone(), last_pin.clone());
+            let watch = watch.clone();
             move |_| {
-                let before = last_pin.get();
-                let next = viewport::viewport_pin(dom::visual_viewport_metrics(&viewport));
+                let next = watch.sample();
                 dom::apply_viewport_pin(next);
-                last_pin.set(next);
-                if viewport::size_changed(before, next) {
+                if watch.update(next) == viewport::PinChange::Resized {
                     dom::dispatch_resize();
                 }
             }
         })?;
     }
-    Ok(())
+    Ok(Some(watch))
 }
 
 pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
@@ -563,7 +606,7 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
             move |_| shell.update_coarse_pointer(dom::coarse_pointer())
         })?;
     }
-    // Repaint avatar canvases when `devicePixelRatio` changes without a viewport resize
+    // Repaint picture canvases when `devicePixelRatio` changes without a viewport resize
     // (window dragged to another monitor, or browser zoom).
     shell.arm_dpr_watch();
 
@@ -640,6 +683,8 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
                     shell.cancel_composition_state();
                     shell.field().set_overlay_focused(false);
                     shell.set_composer_selection(None);
+                    // The keyboard goes away now, perhaps without a last viewport event.
+                    shell.recheck_viewport_after_blur();
                 }
             }
         })?;

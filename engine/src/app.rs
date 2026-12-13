@@ -1787,13 +1787,18 @@ impl App {
         self.images.avatar_placements()
     }
 
-    /// Decoded RGBA8 pixels `(width, height, rgba_bytes)` for an active browser avatar
-    /// `id` from [`Self::avatar_placements`], or `None` if evicted or unknown.
-    pub fn avatar_rgba(&self, id: u64) -> Option<(u32, u32, &[u8])> {
-        self.images.avatar_rgba(id)
+    /// Whether a cached browser avatar `id` is still held in the store (not evicted or cleared).
+    pub fn has_avatar(&self, id: u64) -> bool {
+        self.images.has_avatar(id)
     }
 
-    /// The browser shell failed to create or paint a `<canvas>` for `id`: drop it from
+    /// PNG-encoded bytes for an active browser avatar `id` from [`Self::avatar_placements`],
+    /// or `None` if evicted or unknown.
+    pub fn avatar_png(&self, id: u64) -> Option<Vec<u8>> {
+        self.images.avatar_png(id)
+    }
+
+    /// The browser shell failed to create or load an avatar image for `id`: drop it from
     /// active placements, keep the initial tile visible with exponential backoff
     /// (1 s -> 60 s), and redraw.
     pub fn on_browser_avatar_failed(&mut self, id: u64) {
@@ -1801,7 +1806,7 @@ impl App {
         self.dirty = true;
     }
 
-    /// The browser shell successfully synced `<canvas>` placement(s) for `id`, resetting
+    /// The browser shell successfully synced avatar placement(s) for `id`, resetting
     /// any retry backoff from earlier failures.
     pub fn on_browser_avatar_succeeded(&mut self, id: u64) {
         self.images.on_browser_avatar_succeeded(id);

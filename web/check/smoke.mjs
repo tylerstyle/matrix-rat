@@ -2269,6 +2269,38 @@ if (part("viewport")) {
     vvZoomed === "" && zoomed.rows === full.rows && fits(zoomed),
     `${sizeNote(zoomed)}, --vv-height=${JSON.stringify(vvZoomed)}`);
 
+  // Task 268: iOS standalone web apps sometimes end a keyboard's dismissal without a last
+  // visualViewport resize, which left --vv-height short (a blank band the keyboard's height
+  // under the grid) until some other event. The shell's beat finds the full height on its
+  // own; while the viewport is steady it writes no --vv-* property at all.
+  await page.eval(`(() => {
+    window.__vvWrites = 0;
+    const setProperty = CSSStyleDeclaration.prototype.setProperty;
+    CSSStyleDeclaration.prototype.setProperty = function (name, ...rest) {
+      if (String(name).startsWith("--vv-")) window.__vvWrites++;
+      return setProperty.call(this, name, ...rest);
+    };
+    Object.assign(window.__vv, { width: 390, height: 440, offsetTop: 0, offsetLeft: 0, scale: 1 });
+    window.visualViewport.dispatchEvent(new Event("resize"));
+    return true;
+  })()`);
+  const kbUp = await page.waitGeometry((x) => x.rows > 0 && x.rows < full.rows - 10 && fits(x));
+  await sleep(300);
+  const writesSteady0 = await page.eval("window.__vvWrites");
+  await sleep(1200);
+  const steadyWrites = (await page.eval("window.__vvWrites")) - writesSteady0;
+  // The keyboard goes away, and no event says so.
+  await page.eval("(() => { window.__vv.height = 844; return true; })()");
+  const kbGone = await page.waitGeometry((x) => x.rows === full.rows && fits(x), 3000);
+  const kbGoneProps = await page.eval(`(() => {
+    const s = document.documentElement.style;
+    return { h: s.getPropertyValue('--vv-height'), writes: window.__vvWrites };
+  })()`);
+  ok("a visualViewport that grows back with no event (iOS keyboard gone without a last resize) is pinned again by the beat; a steady one gets no --vv-* writes",
+    kbUp.rows < full.rows - 10 && steadyWrites === 0 && kbGone.rows === full.rows && fits(kbGone) &&
+    kbGoneProps.h === "844px" && kbGoneProps.writes > writesSteady0,
+    `${sizeNote(kbUp)} -> ${sizeNote(kbGone)}, steadyWrites=${steadyWrites}, --vv-height=${JSON.stringify(kbGoneProps.h)}`);
+
   // Restore native visualViewport properties and verify real CDP device metrics shrink too.
   await page.eval(`(() => {
     for (const prop of ["width", "height", "offsetTop", "offsetLeft", "scale"]) {
@@ -3470,6 +3502,72 @@ if (part("field")) {
     hybridMouse.visible === false && hybridMouse.activeId !== "field-text",
     `coarse=${hybridCoarse}, beforeVis=${hybridBefore.visible}, touch=${hybridTouch.visible}/${hybridTouch.overlay}/${hybridTouch.activeId}, mouse=${hybridMouse.visible}/${hybridMouse.activeId}`);
   await hybrid.close();
+
+  // Task 268: iOS WebKit gives the focus to a text control whose selection is set inside a
+  // tap, which woke the keyboard's accessory bar (^ v ✓) with no keyboard under it.
+  // Headless Chromium does not, so the page does it here: a setSelectionRange on
+  // #field-text or #field-secret without the focus focuses the control first, and is
+  // counted. Taps that leave the keyboard closed (the timeline, "‹ Rooms", a room) give
+  // the field new values but set no such selection and leave no field control focused.
+  const iosBar = await Page.open("field-ios-bar", null, 390, 844);
+  try {
+    await iosBar.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, configuration: "mobile", maxTouchPoints: 2 });
+    await iosBar.size(390, 844, true);
+    await iosBar.navigate(demoUrl);
+    await iosBar.waitText("‹ Rooms");
+    const ig = await iosBar.waitGeometry((x) => x.rows > 25 && fits(x));
+    await iosBar.eval(`(() => {
+      window.__mrSel = { focused: 0, unfocused: 0 };
+      for (const proto of [HTMLTextAreaElement.prototype, HTMLInputElement.prototype]) {
+        const setSelectionRange = proto.setSelectionRange;
+        proto.setSelectionRange = function (...args) {
+          if (this.id === "field-text" || this.id === "field-secret") {
+            if (document.activeElement === this) {
+              window.__mrSel.focused++;
+            } else {
+              window.__mrSel.unfocused++;
+              this.focus();
+            }
+          }
+          return setSelectionRange.apply(this, args);
+        };
+      }
+      return true;
+    })()`);
+    const noField = (f) => f.activeId !== "field-text" && f.activeId !== "field-secret";
+    const iTitle = await iosBar.find("3 Message");
+    const iTapX = ig.term.left + ig.columns * 0.5 * ig.cellW;
+    await iosBar.tap(iTapX, iTitle ? iTitle[1] + ig.cellH : ig.term.top + (ig.rows - 2.5) * ig.cellH, 31);
+    await sleep(100);
+    const iOpen = await iosBar.fieldState();
+    await iosBar.cmd("Input.insertText", { text: "ios-bar-draft" });
+    const iTyped = await iosBar.waitText("ios-bar-draft", 5000);
+    // The timeline: the keyboard closes.
+    await iosBar.tap(iTapX, ig.term.top + ig.rows * 0.35 * ig.cellH, 32);
+    await sleep(150);
+    const iTimeline = await iosBar.fieldState();
+    // "‹ Rooms": the room filter becomes the field's target, a new (empty) value.
+    const iChevron = await iosBar.findInRow("‹ Rooms", 0);
+    if (iChevron) await iosBar.tap(iChevron[0], iChevron[1], 33);
+    const iListed = await iosBar.waitText("1 Rooms", 5000);
+    await sleep(150);
+    const iList = await iosBar.fieldState();
+    // Another room: its composer, without the draft.
+    const iDesign = await iosBar.find("design");
+    if (iDesign) await iosBar.tap(iDesign[0], iDesign[1], 34);
+    const iInDesign = await iosBar.waitFor(
+      (t) => t.split("\n").slice(0, 2).join("\n").includes("#design"), "#design opened", 5000);
+    await sleep(300);
+    const iRoom = await iosBar.fieldState();
+    const iSel = JSON.parse((await iosBar.eval("JSON.stringify(window.__mrSel)")) || "null");
+    ok("iOS accessory bar (Task 268): taps that keep the keyboard closed set no caret in an unfocused field and leave no field control focused",
+      iOpen.activeId === "field-text" && iTyped && !!iSel && iSel.focused > 0 && iSel.unfocused === 0 &&
+      noField(iTimeline) && !!iChevron && iListed && noField(iList) && iList.ta?.value === "" &&
+      !!iDesign && iInDesign && noField(iRoom),
+      `open=${iOpen.activeId || "-"}, timeline=${iTimeline.activeId || "-"}, list=${iList.activeId || "-"}/${JSON.stringify(iList.ta?.value)}, room=${iRoom.activeId || "-"}, sel=${JSON.stringify(iSel)}`);
+  } finally {
+    await iosBar.close();
+  }
 }
 
 // --- 2e. "Enter on phones" (D5) and OnePlus fixes (Task 178) ---
@@ -3691,12 +3789,20 @@ if (part("kb")) {
   await longPressBox(79);
   const o4Menu2 = await lineBreakFromMenu(80);
   const o4Middle = await fieldNow();
+  // The keyboard is closed, so the field has no focus and its own caret is left alone
+  // (1.6.1: iOS focuses a field whose caret is set inside a tap); the app keeps its caret:
+  // a second Line break from the menu goes in right after the first.
+  await longPressBox(181);
+  const o4Menu3 = await lineBreakFromMenu(182);
+  const o4Again = await fieldNow();
   ok("OnePlus O4: the menu's Line break goes in at the last caret (a word selected, the keyboard closed by a tap on a message), at the end and in the middle",
     o4Typed.start === 5 && o4Range.start === 0 && o4Range.end === 2 && o4Blurred.active !== "field-text" &&
-    o4Menu && o4End.value === "aa\nbb\n" && o4End.start === 6 &&
-    o4Menu2 && o4Middle.value === "aa\n\nbb" && o4Middle.start === 3,
-    `range=${o4Range.start}-${o4Range.end}, end=${JSON.stringify(o4End.value)}@${o4End.start}, middle=${JSON.stringify(o4Middle.value)}@${o4Middle.start}`);
-  await tapComposer(81);
+    o4Menu && o4End.value === "aa\nbb\n" &&
+    o4Menu2 && o4Middle.value === "aa\n\nbb" && o4Middle.active !== "field-text" &&
+    o4Menu3 && o4Again.value === "aa\n\n\nbb" && o4Again.active !== "field-text",
+    `range=${o4Range.start}-${o4Range.end}, end=${JSON.stringify(o4End.value)}, middle=${JSON.stringify(o4Middle.value)}/${o4Middle.active}, ` +
+      `again=${JSON.stringify(o4Again.value)}/${o4Again.active}`);
+  await tapComposer(183);
   await clearField();
 
   // O5: a tap on a field's label focuses the field (and so opens a phone's keyboard).
@@ -8049,6 +8155,35 @@ if (sessionUrl && part("avatars")) {
     deviceScaleFactor: 2,
     mobile: false,
   });
+  // Spy on PNG blob: URL creation/revocation and persist across logout reload so the
+  // logout check proves every created avatar blob: URL was explicitly revoked.
+  await avPage.eval(`(() => {
+    const key = 'mr.smoke.avBlobs';
+    const state = { created: [], revoked: [] };
+    const save = () => {
+      try { sessionStorage.setItem(key, JSON.stringify(state)); } catch (e) {}
+    };
+    save();
+    const origCreate = URL.createObjectURL.bind(URL);
+    const origRevoke = URL.revokeObjectURL.bind(URL);
+    URL.createObjectURL = (obj) => {
+      const u = origCreate(obj);
+      if (obj && obj.type === 'image/png') {
+        state.created.push(u);
+        save();
+      }
+      return u;
+    };
+    URL.revokeObjectURL = (u) => {
+      if (state.created.includes(u) && !state.revoked.includes(u)) {
+        state.revoked.push(u);
+        save();
+      }
+      return origRevoke(u);
+    };
+    window.__avBlobState = state;
+    return true;
+  })()`);
 
   try {
     aliceAuth = await csLogin("alice", "alicepass");
@@ -8254,24 +8389,41 @@ if (sessionUrl && part("avatars")) {
     const readAvatars = () => avPage.eval(`(() => {
       const box = document.getElementById('avatars');
       const grid = ${GRID};
-      if (!box || !grid) return { count: 0, items: [], rows: [] };
+      if (!box || !grid) return { count: 0, legacyCanvasCount: 0, items: [], rows: [] };
       const rows = [...grid.children].map((pre, y) => ({ y, text: pre.textContent || '' }));
-      const items = [...box.querySelectorAll('canvas.mr-avatar')].map((el) => {
+      const legacyCanvasCount = box.querySelectorAll('canvas.mr-avatar').length;
+      const probe = document.createElement('canvas');
+      probe.width = 1;
+      probe.height = 1;
+      const pctx = probe.getContext('2d', { willReadFrequently: true });
+      const sampleCenter = (img) => {
+        if (!img || !img.complete || img.naturalWidth <= 0 || img.naturalHeight <= 0 || !pctx) return null;
+        pctx.clearRect(0, 0, 1, 1);
+        pctx.drawImage(img, Math.floor(img.naturalWidth / 2), Math.floor(img.naturalHeight / 2), 1, 1, 0, 0, 1, 1);
+        const d = pctx.getImageData(0, 0, 1, 1).data;
+        return [d[0], d[1], d[2], d[3]];
+      };
+      const items = [...box.querySelectorAll('.mr-avatar')].map((el) => {
+        const img = el.querySelector('img.mr-avatar-img');
         const r = el.getBoundingClientRect();
         const cs = getComputedStyle(el);
-        let px = null;
-        if (el.tagName === 'CANVAS' && el.width > 0 && el.height > 0) {
-          const ctx = el.getContext('2d');
-          const d = ctx.getImageData(Math.floor(el.width / 2), Math.floor(el.height / 2), 1, 1).data;
-          px = [d[0], d[1], d[2], d[3]];
-        }
+        const ir = img ? img.getBoundingClientRect() : null;
+        const ics = img ? getComputedStyle(img) : null;
         return {
           tag: el.tagName,
+          imgTag: img?.tagName ?? null,
+          src: img?.getAttribute('src') ?? '',
+          complete: !!img?.complete,
+          naturalWidth: img?.naturalWidth ?? 0,
+          naturalHeight: img?.naturalHeight ?? 0,
+          draggable: img?.draggable ?? null,
+          decoding: img?.getAttribute('decoding') ?? null,
           classes: [...el.classList],
-          width: el.width,
-          height: el.height,
           rect: { left: r.left, top: r.top, right: r.right, bottom: r.bottom, w: r.width, h: r.height },
+          imgRect: ir ? { left: ir.left, top: ir.top, right: ir.right, bottom: ir.bottom, w: ir.width, h: ir.height } : null,
+          imgMarginTop: ics ? parseFloat(ics.marginTop) || 0 : 0,
           borderRadius: cs.borderRadius,
+          overflow: cs.overflow,
           corners: {
             tl: cs.borderTopLeftRadius,
             tr: cs.borderTopRightRadius,
@@ -8279,7 +8431,9 @@ if (sessionUrl && part("avatars")) {
             br: cs.borderBottomRightRadius,
           },
           pointerEvents: cs.pointerEvents,
-          px,
+          imgPointerEvents: ics?.pointerEvents ?? null,
+          imgUserSelect: ics?.userSelect ?? ics?.webkitUserSelect ?? null,
+          px: sampleCenter(img),
         };
       });
       const tileAtRow = (rowY, tileCols) => {
@@ -8312,6 +8466,7 @@ if (sessionUrl && part("avatars")) {
       };
       return {
         count: items.length,
+        legacyCanvasCount,
         items,
         roomTile: sidebarTileRectFor('Avatar Room'),
         peerTile: peopleTileRect(),
@@ -8345,81 +8500,64 @@ if (sessionUrl && part("avatars")) {
     await sleep(250);
     snap = await readAvatars();
 
-    const roomCanvas = snap?.items.find((c) => c.classes.includes("mr-avatar-room") && closeRect(c.rect, snap.roomTile));
-    const peerCanvas = snap?.items.find((c) => c.classes.includes("mr-avatar-user") && c.px && c.px[0] > 180 && closeRect(c.rect, snap.peerTile));
-    const ownCanvas = snap?.items.find((c) => c.classes.includes("mr-avatar-user") && c.px && c.px[1] > 130 && c.px[0] < 80);
-    const backingMatchesDpr = (c, dpr, maxH = 96) => {
-      if (!c) return false;
-      const expW = Math.min(96, Math.max(1, Math.round(c.rect.w * dpr)));
-      const expH = Math.min(maxH, Math.max(1, Math.round(c.rect.h * dpr)));
-      return Math.abs(c.width - expW) <= 2 && Math.abs(c.height - expH) <= 2;
-    };
-    ok("avatars: room list canvas (rounded square) aligns within 1 px and sizes to 2x device px",
-      syncedAv && bothInSidebar && !!roomCanvas && closeRect(roomCanvas.rect, snap.roomTile) &&
-        backingMatchesDpr(roomCanvas, 2) && roomCanvas.width < 96 &&
-        roomCanvas.pointerEvents === "none" && roomCanvas.borderRadius !== "0px" &&
-        roomCanvas.borderRadius !== "50%",
-      roomCanvas ? `backing=${roomCanvas.width}x${roomCanvas.height} rect=${JSON.stringify(roomCanvas.rect)} tile=${JSON.stringify(snap.roomTile)} r=${roomCanvas.borderRadius} px=${roomCanvas.px}` : `both=${bothInSidebar} count=${snap?.count ?? 0}`);
-    ok("avatars: people list canvas (circular) aligns within 1 px and sizes to 2x device px",
-      syncedAv && bothInSidebar && !!peerCanvas && closeRect(peerCanvas.rect, snap.peerTile) &&
-        backingMatchesDpr(peerCanvas, 2) && peerCanvas.width < 96 &&
-        peerCanvas.pointerEvents === "none" && peerCanvas.borderRadius === "50%",
-      peerCanvas ? `backing=${peerCanvas.width}x${peerCanvas.height} rect=${JSON.stringify(peerCanvas.rect)} tile=${JSON.stringify(snap.peerTile)} r=${peerCanvas.borderRadius} px=${peerCanvas.px}` : `both=${bothInSidebar} count=${snap?.count ?? 0}`);
-    ok("avatars: composer own-profile pill canvas (circular) renders at 2x device px",
-      !!ownCanvas && backingMatchesDpr(ownCanvas, 2) && ownCanvas.width < 50 &&
-        ownCanvas.borderRadius === "50%",
-      ownCanvas ? `backing=${ownCanvas.width}x${ownCanvas.height} r=${ownCanvas.borderRadius} px=${ownCanvas.px}` : `count=${snap?.count ?? 0}`);
+    const validBlobImg = (c) => !!c &&
+      c.tag === "DIV" && c.imgTag === "IMG" &&
+      c.src.startsWith("blob:") && c.complete &&
+      c.naturalWidth === 96 && c.naturalHeight === 96 &&
+      c.overflow === "hidden" && c.pointerEvents === "none" &&
+      c.imgPointerEvents === "none" && c.imgUserSelect === "none" &&
+      c.draggable === false;
+
+    const roomAvatar = snap?.items.find((c) => c.classes.includes("mr-avatar-room") && closeRect(c.rect, snap.roomTile));
+    const peerAvatar = snap?.items.find((c) => c.classes.includes("mr-avatar-user") && c.px && c.px[0] > 180 && closeRect(c.rect, snap.peerTile));
+    const ownAvatar = snap?.items.find((c) => c.classes.includes("mr-avatar-user") && c.px && c.px[1] > 130 && c.px[0] < 80);
+    const createdBlobs = await avPage.eval("window.__avBlobState.created.slice()");
+    ok("avatars: room list <img> on blob: URL (rounded square) aligns within 1 px with zero avatar canvases",
+      syncedAv && bothInSidebar && snap.legacyCanvasCount === 0 && validBlobImg(roomAvatar) &&
+        closeRect(roomAvatar.rect, snap.roomTile) && roomAvatar.px?.[2] > 180 &&
+        createdBlobs.includes(roomAvatar.src) &&
+        roomAvatar.borderRadius !== "0px" && roomAvatar.borderRadius !== "50%",
+      roomAvatar ? `legacy=${snap.legacyCanvasCount} nat=${roomAvatar.naturalWidth}x${roomAvatar.naturalHeight} rect=${JSON.stringify(roomAvatar.rect)} tile=${JSON.stringify(snap.roomTile)} r=${roomAvatar.borderRadius} px=${roomAvatar.px} pe=${roomAvatar.imgPointerEvents} us=${roomAvatar.imgUserSelect} drag=${roomAvatar.draggable}` : `both=${bothInSidebar} count=${snap?.count ?? 0}`);
+    ok("avatars: people list <img> on blob: URL (circular) aligns within 1 px",
+      syncedAv && bothInSidebar && snap.legacyCanvasCount === 0 && validBlobImg(peerAvatar) &&
+        closeRect(peerAvatar.rect, snap.peerTile) && peerAvatar.px?.[0] > 180 &&
+        createdBlobs.includes(peerAvatar.src) && peerAvatar.borderRadius === "50%",
+      peerAvatar ? `nat=${peerAvatar.naturalWidth}x${peerAvatar.naturalHeight} rect=${JSON.stringify(peerAvatar.rect)} tile=${JSON.stringify(snap.peerTile)} r=${peerAvatar.borderRadius} px=${peerAvatar.px}` : `both=${bothInSidebar} count=${snap?.count ?? 0}`);
+    ok("avatars: composer own-profile pill <img> on blob: URL (circular) renders with right pixels",
+      validBlobImg(ownAvatar) && ownAvatar.px?.[1] > 130 && ownAvatar.px?.[0] < 80 &&
+        createdBlobs.includes(ownAvatar.src) && ownAvatar.borderRadius === "50%",
+      ownAvatar ? `nat=${ownAvatar.naturalWidth}x${ownAvatar.naturalHeight} r=${ownAvatar.borderRadius} px=${ownAvatar.px}` : `count=${snap?.count ?? 0}`);
     await avPage.screenshot("14-avatars-sidebar.png");
 
-    // L3 + Task 136 #4: DPR-only changes (NO viewport resize) trigger `matchMedia("(resolution: ...)")`
-    // and repaint backing stores automatically (1x: 4x2 ~36px, 2x1 ~18px; 3x: 4x2 capped at 96px,
-    // 2x1 ~54px; back to 2x: 4x2 ~72px, 2x1 ~36px).
-    const setDprOnly = async (w, h, dpr, pred) => {
-      await avPage.cmd("Emulation.setDeviceMetricsOverride", { width: w, height: h, deviceScaleFactor: dpr, mobile: false });
-      let cur = null;
-      for (let i = 0; i < 40; i++) {
-        cur = await readAvatars();
-        if (pred(cur)) return cur;
-        await sleep(50);
-      }
-      return cur;
+    // DPR-only changes (1x -> 3x -> 2x, no resize): native <img> elements stay aligned
+    // within 1 px with the exact same cached blob: URLs and zero canvas churn.
+    const blobsBeforeDpr = await avPage.eval("window.__avBlobState.created.length");
+    const checkDpr = async (dpr) => {
+      await avPage.cmd("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: dpr, mobile: false });
+      await sleep(150);
+      return await readAvatars();
     };
-    const snap1x = await setDprOnly(1280, 800, 1, (s) => {
-      const r = s.items.find((c) => c.classes.includes("mr-avatar-room") && closeRect(c.rect, s.roomTile));
-      const o = s.items.find((c) => c.classes.includes("mr-avatar-user") && c.px && c.px[1] > 130 && c.px[0] < 80);
-      return !!r && !!o && backingMatchesDpr(r, 1) && backingMatchesDpr(o, 1);
-    });
+    const snap1x = await checkDpr(1);
     const room1x = snap1x.items.find((c) => c.classes.includes("mr-avatar-room") && closeRect(c.rect, snap1x.roomTile));
     const own1x = snap1x.items.find((c) => c.classes.includes("mr-avatar-user") && c.px && c.px[1] > 130 && c.px[0] < 80);
     await avPage.screenshot("14-avatars-dpr-1x.png");
-    ok("avatars: DPR-only change (no resize) to 1x shrinks backing stores to tile device px",
-      !!room1x && !!own1x && backingMatchesDpr(room1x, 1) && backingMatchesDpr(own1x, 1) &&
-        room1x.width <= 44 && own1x.width <= 24,
-      `room1x=${room1x?.width}x${room1x?.height}, own1x=${own1x?.width}x${own1x?.height}`);
-
-    const snap3x = await setDprOnly(1280, 800, 3, (s) => {
-      const r = s.items.find((c) => c.classes.includes("mr-avatar-room") && closeRect(c.rect, s.roomTile));
-      const o = s.items.find((c) => c.classes.includes("mr-avatar-user") && c.px && c.px[1] > 130 && c.px[0] < 80);
-      return !!r && !!o && r.width === 96 && backingMatchesDpr(o, 3);
-    });
+    const snap3x = await checkDpr(3);
     const room3x = snap3x.items.find((c) => c.classes.includes("mr-avatar-room") && closeRect(c.rect, snap3x.roomTile));
     const own3x = snap3x.items.find((c) => c.classes.includes("mr-avatar-user") && c.px && c.px[1] > 130 && c.px[0] < 80);
     await avPage.screenshot("14-avatars-dpr-3x.png");
-    ok("avatars: DPR-only change (no resize) to 3x caps 4x2 at 96x96 and sizes 2x1 to ~54x54",
-      !!room3x && !!own3x && room3x.width === 96 && room3x.height === 96 &&
-        backingMatchesDpr(own3x, 3) && own3x.width < 96 && own3x.width >= 45,
-      `room3x=${room3x?.width}x${room3x?.height}, own3x=${own3x?.width}x${own3x?.height}`);
-
-    const snap2xAgain = await setDprOnly(1280, 800, 2, (s) => {
-      const r = s.items.find((c) => c.classes.includes("mr-avatar-room") && closeRect(c.rect, s.roomTile));
-      const o = s.items.find((c) => c.classes.includes("mr-avatar-user") && c.px && c.px[1] > 130 && c.px[0] < 80);
-      return !!r && !!o && backingMatchesDpr(r, 2) && backingMatchesDpr(o, 2);
-    });
+    const snap2xAgain = await checkDpr(2);
     const room2xAgain = snap2xAgain.items.find((c) => c.classes.includes("mr-avatar-room") && closeRect(c.rect, snap2xAgain.roomTile));
     const own2xAgain = snap2xAgain.items.find((c) => c.classes.includes("mr-avatar-user") && c.px && c.px[1] > 130 && c.px[0] < 80);
-    ok("avatars: DPR-only change (no resize) repaints back to 2x (72x72 / 36x36)",
-      !!room2xAgain && !!own2xAgain && backingMatchesDpr(room2xAgain, 2) && backingMatchesDpr(own2xAgain, 2),
-      `room2x=${room2xAgain?.width}x${room2xAgain?.height}, own2x=${own2xAgain?.width}x${own2xAgain?.height}`);
+    const blobsAfterDpr = await avPage.eval("window.__avBlobState.created.length");
+    ok("avatars: DPR-only changes (1x -> 3x -> 2x) keep <img> alignment and reuse cached blob: URLs",
+      snap1x.legacyCanvasCount === 0 && snap3x.legacyCanvasCount === 0 && snap2xAgain.legacyCanvasCount === 0 &&
+        validBlobImg(room1x) && validBlobImg(own1x) &&
+        validBlobImg(room3x) && validBlobImg(own3x) &&
+        validBlobImg(room2xAgain) && validBlobImg(own2xAgain) &&
+        room1x.src === roomAvatar.src && room3x.src === roomAvatar.src && room2xAgain.src === roomAvatar.src &&
+        own1x.src === ownAvatar.src && own3x.src === ownAvatar.src && own2xAgain.src === ownAvatar.src &&
+        blobsAfterDpr === blobsBeforeDpr,
+      `blobs=${blobsBeforeDpr}->${blobsAfterDpr}, r1=${!!room1x}, r3=${!!room3x}, r2=${!!room2xAgain}`);
 
     // Clipped top and bottom halves in 4x2 preview mode: shrink height briefly so the
     // 12+ avatar-bearing rooms overflow well past the top pending invites, then scroll
@@ -8468,6 +8606,20 @@ if (sessionUrl && part("avatars")) {
         if (!sawClipBottom) sawClipBottom = cur.items.find((c) => c.classes.includes("mr-avatar-clip-bottom")) ?? null;
       }
     }
+    // Scrolling back up over already-seen rooms changes clipped <-> unclipped tiles purely
+    // in CSS without creating extra blob: URLs.
+    const blobsBeforeScrollBack = await avPage.eval("window.__avBlobState.created.length");
+    for (let up = 0; up < 6; up++) {
+      await avPage.cmd("Input.dispatchMouseEvent", {
+        type: "mouseWheel",
+        x: clipSidebarPt[0],
+        y: clipSidebarPt[1],
+        deltaX: 0,
+        deltaY: -120,
+      });
+      await sleep(60);
+    }
+    const blobsAfterScrollBack = await avPage.eval("window.__avBlobState.created.length");
     await avPage.screenshot("14-avatars-clipped.png");
     await avPage.cmd("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 2, mobile: false });
     await sleep(200);
@@ -8477,12 +8629,14 @@ if (sessionUrl && part("avatars")) {
     const bottomFlat = !!sawClipBottom &&
       sawClipBottom.corners.bl === "0px" && sawClipBottom.corners.br === "0px" &&
       sawClipBottom.corners.tl !== "0px" && sawClipBottom.corners.tr !== "0px";
-    ok("avatars: clipped top and bottom halves render with half height and flat clipped edge",
-      !!sawClipTop && !!sawClipBottom &&
-        backingMatchesDpr(sawClipTop, 2, 48) && backingMatchesDpr(sawClipBottom, 2, 48) &&
-        sawClipTop.height < sawClipTop.width && sawClipBottom.height < sawClipBottom.width &&
-        topFlat && bottomFlat,
-      `top=${sawClipTop ? `${sawClipTop.width}x${sawClipTop.height} corners=${JSON.stringify(sawClipTop.corners)}` : "none"}, bottom=${sawClipBottom ? `${sawClipBottom.width}x${sawClipBottom.height} corners=${JSON.stringify(sawClipBottom.corners)}` : "none"}`);
+    const clippedImgGeometryOk = (c, expectNegMargin) => !!c && validBlobImg(c) &&
+      c.rect.h < c.rect.w * 0.7 &&
+      !!c.imgRect && Math.abs(c.imgRect.h - c.rect.h * 2) <= 2.0 &&
+      (expectNegMargin ? c.imgMarginTop < -5 : Math.abs(c.imgMarginTop) <= 1.0);
+    ok("avatars: clipped top and bottom halves clip full <img> by CSS with flat edge and reused blob: URL",
+      clippedImgGeometryOk(sawClipTop, true) && clippedImgGeometryOk(sawClipBottom, false) &&
+        topFlat && bottomFlat && blobsAfterScrollBack === blobsBeforeScrollBack,
+      `top=${sawClipTop ? `box=${sawClipTop.rect.w.toFixed(1)}x${sawClipTop.rect.h.toFixed(1)} imgH=${sawClipTop.imgRect?.h?.toFixed(1)} mt=${sawClipTop.imgMarginTop} corners=${JSON.stringify(sawClipTop.corners)}` : "none"}, bottom=${sawClipBottom ? `box=${sawClipBottom.rect.w.toFixed(1)}x${sawClipBottom.rect.h.toFixed(1)} imgH=${sawClipBottom.imgRect?.h?.toFixed(1)} mt=${sawClipBottom.imgMarginTop} corners=${JSON.stringify(sawClipBottom.corners)}` : "none"}, blobs=${blobsBeforeScrollBack}->${blobsAfterScrollBack}`);
 
     // Return sidebar to top so People DM and Avatar Room are visible again.
     await scrollToTargetRooms(true);
@@ -8541,11 +8695,11 @@ if (sessionUrl && part("avatars")) {
     const room2x1 = snap2x1.items.find((c) => c.classes.includes("mr-avatar-room") && closeRect(c.rect, snap2x1.roomTile));
     const peer2x1 = snap2x1.items.find((c) => c.classes.includes("mr-avatar-user") && c.px && c.px[0] > 180 && closeRect(c.rect, snap2x1.peerTile));
     await avPage.screenshot("14-avatars-2x1.png");
-    ok("avatars: 2x1 mode (room_previews off) renders 1-row canvases aligned within 1 px",
-      !!room2x1 && !!peer2x1 && snap2x1.roomTile?.cols === 2 && snap2x1.roomTile?.rows === 1 &&
-        backingMatchesDpr(room2x1, 2) && backingMatchesDpr(peer2x1, 2) &&
-        room2x1.height <= 44 && peer2x1.height <= 44,
-      `room2x1=${room2x1?.width}x${room2x1?.height} tile=${JSON.stringify(snap2x1.roomTile)}, peer2x1=${peer2x1?.width}x${peer2x1?.height}`);
+    ok("avatars: 2x1 mode (room_previews off) renders 1-row <img> avatars aligned within 1 px",
+      snap2x1.legacyCanvasCount === 0 && validBlobImg(room2x1) && validBlobImg(peer2x1) &&
+        snap2x1.roomTile?.cols === 2 && snap2x1.roomTile?.rows === 1 &&
+        room2x1.rect.h <= 24 && peer2x1.rect.h <= 24,
+      `room2x1=${room2x1?.rect?.w?.toFixed(1)}x${room2x1?.rect?.h?.toFixed(1)} tile=${JSON.stringify(snap2x1.roomTile)}, peer2x1=${peer2x1?.rect?.w?.toFixed(1)}x${peer2x1?.rect?.h?.toFixed(1)}`);
     // Toggle room previews back on for remaining desktop checks.
     await runPalette("toggle room previews");
     await scrollToTargetRooms(true);
@@ -8555,7 +8709,7 @@ if (sessionUrl && part("avatars")) {
       const deadline = Date.now() + timeout;
       let cur = 0;
       while (Date.now() < deadline) {
-        cur = await avPage.eval("document.querySelectorAll('#avatars > canvas.mr-avatar').length");
+        cur = await avPage.eval("document.querySelectorAll('#avatars > .mr-avatar').length");
         if (pred(cur)) return { ok: true, count: cur };
         await sleep(50);
       }
@@ -8740,8 +8894,8 @@ if (sessionUrl && part("avatars")) {
       steadyMut === 0,
       `mutations=${steadyMut}`);
 
-    // Scroll the sidebar and verify a tracked avatar canvas follows its tile row within 1 px
-    // and reuses the exact same DOM <canvas> node (no recreation / re-upload).
+    // Scroll the sidebar and verify a tracked avatar element follows its tile row within 1 px
+    // and reuses the exact same DOM <div> and <img> nodes with the same blob: src.
     await scrollToTargetRooms(true);
     const tracked = await avPage.eval(`(() => {
       const box = document.getElementById('avatars');
@@ -8760,7 +8914,9 @@ if (sessionUrl && part("avatars")) {
         .filter((c) => c.rowY >= 12 && c.rowY <= grid.children.length - 6);
       const chosen = candidates[candidates.length - 1] || candidates[0];
       if (!chosen) return null;
-      window.__trackedAvatarCanvas = chosen.el;
+      window.__trackedAvatarEl = chosen.el;
+      window.__trackedAvatarImg = chosen.el.querySelector('img.mr-avatar-img');
+      window.__trackedAvatarSrc = window.__trackedAvatarImg?.getAttribute('src') ?? '';
       return { y: chosen.rowY, top: chosen.r.top, cellH };
     })()`);
     for (let s = 0; s < 2; s++) {
@@ -8777,8 +8933,9 @@ if (sessionUrl && part("avatars")) {
     const afterScroll = await avPage.eval(`(() => {
       const box = document.getElementById('avatars');
       const grid = ${GRID};
-      const c = window.__trackedAvatarCanvas;
-      if (!box || !grid || !c) return { ok: false, hasCanvas: !!c };
+      const c = window.__trackedAvatarEl;
+      const img = window.__trackedAvatarImg;
+      if (!box || !grid || !c || !img) return { ok: false, hasEl: !!c, hasImg: !!img };
       const r = c.getBoundingClientRect();
       const rowY = [...grid.children].findIndex((pre) => Math.abs(pre.getBoundingClientRect().top - r.top) <= 1.5);
       if (rowY < 0 || rowY + 1 >= grid.children.length) return { ok: false, reused: c.parentElement === box, rowY, top: r.top };
@@ -8789,7 +8946,7 @@ if (sessionUrl && part("avatars")) {
       const b = grid.children[rowY + tileRows - 1].children[2 + tileCols - 1].getBoundingClientRect();
       return {
         ok: true,
-        reused: c.parentElement === box,
+        reused: c.parentElement === box && img.parentElement === c && img.getAttribute('src') === window.__trackedAvatarSrc,
         y: rowY,
         top: r.top,
         tile: { left: a.left, top: a.top, right: b.right, bottom: b.bottom },
@@ -8798,7 +8955,7 @@ if (sessionUrl && part("avatars")) {
     })()`);
     await avPage.screenshot("14-avatars-scrolled.png");
     const moved = !!tracked && !!afterScroll.ok && Math.abs(afterScroll.top - tracked.top) >= 15;
-    ok("avatars: follow sidebar scroll within 1 px of tile cells with keyed canvas reuse",
+    ok("avatars: follow sidebar scroll within 1 px of tile cells with keyed <img> reuse",
       moved && afterScroll.reused && closeRect(afterScroll.rect, afterScroll.tile),
       `beforeY=${tracked?.y} (${tracked?.top?.toFixed(1)}px), afterY=${afterScroll.y} (${afterScroll.top?.toFixed(1)}px), reused=${afterScroll.reused}`);
 
@@ -8860,11 +9017,21 @@ if (sessionUrl && part("avatars")) {
       const rows = [...grid.children].map((pre, y) => ({ y, pre, text: pre.textContent || '' }));
       const barRow = rows.find((r) => r.text.includes('‹ Rooms') || r.text.includes('☰ Rooms'));
       const barRect = barRow ? barRow.pre.getBoundingClientRect() : null;
-      const items = [...box.querySelectorAll('canvas.mr-avatar')].map((el) => {
+      const probe = document.createElement('canvas');
+      probe.width = 1;
+      probe.height = 1;
+      const pctx = probe.getContext('2d', { willReadFrequently: true });
+      const items = [...box.querySelectorAll('.mr-avatar')].map((el) => {
+        const img = el.querySelector('img.mr-avatar-img');
         const r = el.getBoundingClientRect();
-        const ctx = el.getContext('2d');
-        const d = el.width > 0 && el.height > 0 ? ctx.getImageData(Math.floor(el.width / 2), Math.floor(el.height / 2), 1, 1).data : [0,0,0,0];
-        return { classes: [...el.classList], rect: { left: r.left, top: r.top, right: r.right, bottom: r.bottom, w: r.width, h: r.height }, px: [d[0], d[1], d[2], d[3]] };
+        let px = [0, 0, 0, 0];
+        if (img && img.complete && img.naturalWidth > 0 && img.naturalHeight > 0 && pctx) {
+          pctx.clearRect(0, 0, 1, 1);
+          pctx.drawImage(img, Math.floor(img.naturalWidth / 2), Math.floor(img.naturalHeight / 2), 1, 1, 0, 0, 1, 1);
+          const d = pctx.getImageData(0, 0, 1, 1).data;
+          px = [d[0], d[1], d[2], d[3]];
+        }
+        return { classes: [...el.classList], rect: { left: r.left, top: r.top, right: r.right, bottom: r.bottom, w: r.width, h: r.height }, px };
       });
       const barCanvas = barRect ? items.find((c) => Math.abs(c.rect.top - barRect.top) <= 1.5) : null;
       // Verify the rooms-bar canvas sits over a 2-cell tile on the rooms-bar row.
@@ -9016,11 +9183,11 @@ if (sessionUrl && part("avatars")) {
         }
         const barRow = rows.find((r) => r.text.includes('‹ Rooms') || r.text.includes('☰ Rooms'));
         const barBottom = barRow ? barRow.pre.getBoundingClientRect().bottom : 0;
-        // Count avatar canvases only (canvas.mr-avatar), not inline timeline pictures
+        // Count avatar tiles only (.mr-avatar), not inline timeline pictures
         // (canvas.mr-picture-inline also lives inside #avatars): on Tuwunel with a single
         // #g room the 3-row completion popup occludes ownPill without reaching Avatar Room's
         // photo.png above the composer.
-        const avatarEls = [...box.querySelectorAll('canvas.mr-avatar')];
+        const avatarEls = [...box.querySelectorAll('.mr-avatar')];
         const pictureCanvases = box.querySelectorAll('canvas.mr-picture').length;
         const canvasesBelowRoomsBar = avatarEls.filter((el) => el.getBoundingClientRect().top >= barBottom - 1.5).length;
         // Locate the composer top border via the LAST row naming bob's actual display name.
@@ -9105,27 +9272,42 @@ if (sessionUrl && part("avatars")) {
     await avPage.cmd("Emulation.setDeviceMetricsOverride", { width: 390, height: 700, deviceScaleFactor: 2, mobile: true });
     await sleep(250);
     const afterL4 = await readPhoneChat();
-    ok("avatars: 2-line completion popup occludes own-profile canvas and restores uncovered tile cell (L4)",
+    ok("avatars: 2-line completion popup occludes own-profile avatar and restores uncovered tile cell (L4)",
       !!l4PhoneChat?.ownPill && !!l4Check?.hasPopup && l4Check.canvasesBelowRoomsBar === 0 &&
         l4Check.coveredByPopup && !!l4Check.uncoveredCell && !!afterL4?.ownPill,
       `before=${!!l4PhoneChat?.ownPill}, during=${JSON.stringify(l4Check)}, restored=${!!afterL4?.ownPill}`);
 
-    // Switch to phone one-pane Rooms list and verify avatars align within 1 px.
+    // Switch to phone one-pane Rooms list and verify avatars align within 1 px and reuse
+    // cached blob: URLs across fast room enter/leave cycles.
     await scrollToTargetRooms(false);
     await sleep(150);
     const phoneRooms = await readAvatars();
-    const phoneRoomCanvas = phoneRooms.items.find((c) => c.classes.includes("mr-avatar-room") && closeRect(c.rect, phoneRooms.roomTile));
+    const phoneRoomAvatar = phoneRooms.items.find((c) => c.classes.includes("mr-avatar-room") && closeRect(c.rect, phoneRooms.roomTile));
+    const blobsAfterPhoneRooms = await avPage.eval("window.__avBlobState.created.length");
+    if (phoneRooms?.roomTile) {
+      await avPage.tap(phoneRooms.roomTile.right + 20, (phoneRooms.roomTile.top + phoneRooms.roomTile.bottom) / 2, 30);
+      await sleep(80);
+      await avPage.key("1", "Digit1", 49, 1);
+      await sleep(150);
+    }
+    const phoneRoomsAfterTrip = await readAvatars();
+    const phoneRoomAfterTrip = phoneRoomsAfterTrip.items.find((c) => c.classes.includes("mr-avatar-room") && closeRect(c.rect, phoneRoomsAfterTrip.roomTile));
+    const blobsAfterTrip = await avPage.eval("window.__avBlobState.created.length");
     await avPage.screenshot("14-avatars-phone-rooms.png");
-    ok("avatars: phone one-pane Rooms list renders avatars aligned within 1 px",
-      phoneRooms.count >= 2 && !!phoneRoomCanvas && closeRect(phoneRoomCanvas.rect, phoneRooms.roomTile),
-      `count=${phoneRooms.count}, room=${!!phoneRoomCanvas}`);
+    ok("avatars: phone one-pane Rooms list aligns within 1 px and reuses cached blob: URLs on fast enter/leave",
+      phoneRooms.legacyCanvasCount === 0 && phoneRoomsAfterTrip.legacyCanvasCount === 0 &&
+        phoneRooms.count >= 2 && validBlobImg(phoneRoomAvatar) && closeRect(phoneRoomAvatar.rect, phoneRooms.roomTile) &&
+        validBlobImg(phoneRoomAfterTrip) && phoneRoomAfterTrip.src === phoneRoomAvatar.src &&
+        phoneRoomAfterTrip.px?.[2] > 180 && blobsAfterTrip === blobsAfterPhoneRooms,
+      `count=${phoneRooms.count}, room=${!!phoneRoomAvatar}, sameSrc=${phoneRoomAfterTrip?.src === phoneRoomAvatar?.src}, blobs=${blobsAfterPhoneRooms}->${blobsAfterTrip}`);
 
     // Restore desktop metrics before logout check.
     await avPage.cmd("Emulation.setTouchEmulationEnabled", { enabled: false });
     await avPage.cmd("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 2, mobile: false });
     await sleep(250);
 
-    // Logout: reload returns to the login screen with ZERO avatar canvases left.
+    // Logout: reload returns to the login screen with ZERO avatar elements left AND every
+    // created avatar blob: URL explicitly revoked before reload.
     await avPage.eval("window.__beforeAvLogout = 1");
     await avPage.key("p", "KeyP", 80, 2);
     await avPage.waitText("Command palette");
@@ -9142,10 +9324,20 @@ if (sessionUrl && part("avatars")) {
       avLoggedOut = (await avPage.eval("document.readyState === 'complete' && window.__beforeAvLogout === undefined").catch(() => false)) === true;
     }
     const backToLogin = avLoggedOut && (await avPage.waitText("Log in to Matrix", 60000));
-    const canvasesAfterLogout = await avPage.eval("document.getElementById('avatars')?.children.length ?? -1");
-    ok("avatars: logout leaves zero avatar canvases behind",
-      backToLogin && canvasesAfterLogout === 0,
-      `reloaded=${avLoggedOut}, login=${backToLogin}, canvases=${canvasesAfterLogout}`);
+    const avatarsAfterLogout = await avPage.eval("document.getElementById('avatars')?.children.length ?? -1");
+    const blobAudit = await avPage.eval(`(() => {
+      try {
+        const s = JSON.parse(sessionStorage.getItem('mr.smoke.avBlobs') || 'null');
+        if (!s) return { ok: false, reason: 'missing' };
+        const unrevoked = s.created.filter((u) => !s.revoked.includes(u));
+        return { ok: true, created: s.created.length, revoked: s.revoked.length, unrevoked: unrevoked.length };
+      } catch (e) {
+        return { ok: false, reason: String(e) };
+      }
+    })()`);
+    ok("avatars: logout leaves zero avatar elements behind and revokes every cached blob: URL",
+      backToLogin && avatarsAfterLogout === 0 && blobAudit?.ok && blobAudit.created >= 3 && blobAudit.unrevoked === 0,
+      `reloaded=${avLoggedOut}, login=${backToLogin}, els=${avatarsAfterLogout}, blobs=${JSON.stringify(blobAudit)}`);
   } finally {
     const aliceToken = aliceAuth?.access_token;
     const bobToken = bobAuth?.access_token;
@@ -10757,7 +10949,8 @@ if (sessionUrl && part("video-poster")) {
 
 // A 50 MB video sent in an encrypted room grew the browser's wasm memory by 27 times its
 // size (1.4.3: the SDK's IndexedDB media store encodes a file it keeps as a JSON array of
-// numbers, encrypted, in base64), and an iPhone killed the page. Here two such files
+// numbers, encrypted, in base64), and an iPhone killed the page. Here two files of
+// 20 MB (`BIG_FILE`, the largest that still takes this way since 1.6.1; 50 MB before)
 // are sent one after the other, and the growth of the wasm memory (which never shrinks)
 // is held to a bound. The page's own fetch answers the upload itself (and the question
 // of the limit), so the file never leaves the page (the big-upload part sends one to
@@ -10871,7 +11064,7 @@ if (sessionUrl && part("send-memory")) {
   })();`;
   // SMOKE_SEND_MB: another size, for its numbers (the bounds are for large files, of
   // 20 MB and more: a send's fixed cost of some 10 to 15 MB weighs on smaller ones).
-  const SIZE = Math.round(Number(process.env.SMOKE_SEND_MB || 50) * 1e6);
+  const SIZE = Math.round(Number(process.env.SMOKE_SEND_MB || 20) * 1e6);
   const SMALL_ONE = 3_000_000;
   const dir = mkdtempSync(join(tmpdir(), "mr-send-memory-"));
   let bobAuth = null;
@@ -11146,11 +11339,12 @@ if (sessionUrl && part("send-memory")) {
 
 // --- 5a-5c. Sending a big file around the send queue (big-upload) -------------------
 
-// A file over 50 MB (`BIG_FILE`) is never held whole in the page (1.6): its slices are
-// read, encrypted in Rust as they come and gathered in a Blob, which the page uploads
-// with its own XMLHttpRequest; the message about it then goes through the send queue.
-// Here bob sends a 70 MB file of random bytes into an encrypted room, against the real
-// dev homeserver (which must take 100 MiB: scripts/dev-homeserver.sh sets it). Checked:
+// A file over 20 MB (`BIG_FILE`; 50 MB in 1.6.0) is never held whole in the page: its
+// slices are read, encrypted in Rust as they come and gathered in a Blob, which the page
+// uploads with its own XMLHttpRequest; the message about it then goes through the send
+// queue. Here bob sends a 30 MB file of random bytes (between the old cut-off and the
+// new one) into an encrypted room, against the real dev homeserver (which must take
+// 100 MiB: scripts/dev-homeserver.sh sets it). Checked:
 // it went that way (one XHR upload of all of it, no upload of it by the SDK), its place
 // in the chat said how far it was, the wasm memory hardly grew, and alice's own session,
 // on another page, shows the message, downloads the file and decrypts it whole (the
@@ -11225,7 +11419,7 @@ if (sessionUrl && part("big-upload")) {
       return answer;
     };
   })();`;
-  const SIZE = Math.round(Number(process.env.SMOKE_BIG_MB || 70) * 1e6);
+  const SIZE = Math.round(Number(process.env.SMOKE_BIG_MB || 30) * 1e6);
   const NAME = "big-upload.bin";
   // The file's name is the user's: it must reach no console line.
   secrets.push(NAME);
@@ -11616,7 +11810,9 @@ if (sessionUrl && part("video")) {
     const ms = navigator.mediaSession;
     const active = document.activeElement;
     const revokedSet = new Set(log.revoked);
-    const nonSilent = log.created.filter((c) => c.type !== "audio/wav");
+    // Not the silent WAV that unlocks playback, nor the room pictures' PNGs (1.6.1: each
+    // avatar is an <img> on a blob: URL of its own, kept while it may be shown again).
+    const nonSilent = log.created.filter((c) => c.type !== "audio/wav" && c.type !== "image/png");
     const vidUrls = log.created.filter((c) => /^video\\//i.test(c.type));
     const oRect = overlay && !overlay.hidden ? overlay.getBoundingClientRect() : null;
     const cRect = card && overlay && !overlay.hidden ? card.getBoundingClientRect() : null;

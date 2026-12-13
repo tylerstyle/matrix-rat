@@ -10,8 +10,7 @@ what comes next. It is kept current. Two things that used to live here have thei
 - the log of every review: [`docs/REVIEW-LOG.md`](REVIEW-LOG.md), with the reviews in
   [`docs/reviews/`](reviews/).
 
-Last brought up to date: 2026-12-12, with 1.6 merged on main (all eleven items of §6.1), its
-release check under way; releases up to 1.5.0. The plans of 0.8 and
+Last brought up to date: 2026-12-13, with 1.6.1 (§6.1); releases up to 1.6.1. The plans of 0.8 and
 0.9 moved to [`docs/history/`](history/) on 2026-11-20, the road to 1.0 on
 2026-11-21, the plan of 1.1.0 on 2026-11-28, the plan of 1.2.0 on 2026-11-30, the plan of
 1.3.0 on 2026-12-02, the plan of 1.4.0 on 2026-12-04, the plan of 1.5.0 on 2026-12-11.
@@ -59,6 +58,7 @@ Not goals: calls, widgets, creating or deactivating accounts, a Windows build.
 | 1.4.3 | 2026-12-08 | Three fixes from use, built on 1.4.2 (the 1.5 work stays on main): room pictures in the browser no longer swap places after scrolling (seen on the iPad; each picture is scaled by the app and put on its own canvas, nothing shared); "Join a room" and "Browse public rooms" are one entry (the user's decision): an address or a link goes to its room's preview or the person's profile, words search this server's public rooms and matrix.org's when it has none for them; a bridged room says "via Signal" in its header (read from `m.bridge`), the label "sent on the sender's behalf" is gone from its bridge's messages, and a real mismatch keeps a short ⚠ in the warning colour. |
 | 1.5.0 | 2026-12-09 | Videos play in the browser, in its own player, and the browser records voice messages once **Settings → Record voice messages** is on; an iPhone's `.mov` goes out as an MP4 so bridges take it, and the terminal app converts an HEVC video to H.264 with ffmpeg; **Media and files** lists a room's pictures, videos and files in both apps; sending a video from an iPhone no longer runs the page out of memory, and the browser sends at most 64 MB a file from a phone or tablet (100 MB from a computer); room pictures stay while the message menu is open, a person's shared rooms fill in on a fresh login, and a message already read no longer notifies a second time. |
 | 1.6.0 | 2026-12-12 | Key backup and recovery set up in both apps (shown once, "I've saved it"; a new recovery key from a verified device; one offer after login), a room's warning when someone's encryption identity changes (Accept, Withdraw verification), replaced rooms that lead to the room they continue in and **Upgrade room…**, notices in a muted style with `/notice` to send one, tables aligned with box-drawing borders, the edit history in Message details, playback speed (1× to 2×, `X`), a larger emoji picker with recently used emoji and a category bar. In the browser: files of up to 100 MiB from phones too, a file over 50 MB read, encrypted and uploaded in slices around the send queue; notifications while the app is closed (Web Push), through `matrix-rat push-gateway` on the user's own server, never with the text. The Unlock prompt no longer takes typed text; a refusal rounds the file up and the limit down. ratatui-image 12, cargo-deny 0.22.3; the server tests run on Continuwuity and Tuwunel 2.1. |
+| 1.6.1 | 2026-12-13 | From use of 1.6.0 on the user's iPhone and iPad (where push and a 79 MB upload were tried and work): room and people pictures in the browser are `<img>` elements on PNG `blob:` URLs instead of canvases (after a room was entered and left quickly, Safari on iOS showed other rooms' pictures, one torn across); the keyboard's accessory bar no longer stays without a keyboard, and no blank band stays where the keyboard was (the caret is set only on a focused field, the screen's size is checked again after the field's blur and on the 4 Hz beat); files over 20 MB (was 50 MB) take the sliced upload around the send queue. Neither iOS fix could be tried on a phone before the release. |
 
 Each release is a tag, a release with notes, the Nix package in the NUR with a binary cache,
 and (from 0.7.0) archives for x86-64 and ARM64 Linux; from 1.2.0 also the browser app, on
@@ -82,7 +82,8 @@ with 36 tests of the browser build's tools and 23 of the release workflow, and 2
 browser checks; 2253 and 84 at 1.4.1; 2265 and 84 at 1.4.2, with 37 tests of the browser build's
 tools and 294 headless browser checks; 2286 and 85 at 1.4.3; 2503 and 86 at 1.5.0, with 37 tests of the browser build's tools, 27 of the
 release workflow and 346 headless browser checks; 2761 and 92 at 1.6.0, with 37 tests of the browser build's
-tools, 28 of the release workflow and 367 headless browser checks;
+tools, 28 of the release workflow and 367 headless browser checks; 2766 and 92 at 1.6.1, with the same tool and
+release-workflow tests and 367 headless browser checks;
 besides 13 measurements that are run by hand).
 
 **Stack.** `matrix-sdk`, `matrix-sdk-ui` and `matrix-sdk-base` 0.20.0 (0.19.1 up to 1.0.3),
@@ -225,7 +226,7 @@ it would ship: the user, 2026-11-20); the plans of 1.1.0 to 1.5.0 in
 [`history/1.3-plan.md`](history/1.3-plan.md), [`history/1.4-plan.md`](history/1.4-plan.md) and
 [`history/1.5-plan.md`](history/1.5-plan.md).
 
-### 6.1 1.6 (merged on main, release check under way)
+### 6.1 1.6 (released: 1.6.0 on 2026-12-12, 1.6.1 on 2026-12-13)
 
 Decided by the user on 2026-12-11 ("Sounds all very good. Do it!"), after a joint proposal by both agents (an audit
 of dependencies, the server and Matrix, then the feature-parity list of 2026-12-09) and a round of questions on every
@@ -278,8 +279,8 @@ merged on main on 2026-12-11 and 12-12, each reviewed by the other agent (`docs/
    "Accept" for an unverified person (pinning the new identity), "Withdraw verification" for a verified one; one
    acceptance per person counts in every room (a bridge that resets its keys shows up in many rooms at once). From
    `Room::subscribe_to_identity_status_changes`.
-10. **Big uploads in the browser, and 100 MiB on the server.** Files above about 50 MB (the figure set by a
-    measurement on the iPhone) take a new path: slices of the picked file are encrypted in Rust (AES-CTR, with the
+10. **Big uploads in the browser, and 100 MiB on the server.** Files above 20 MB (50 MB in 1.6.0; lowered in 1.6.1
+    once a 79 MB upload had worked on the user's iPhone, see below) take a new path: slices of the picked file are encrypted in Rust (AES-CTR, with the
     SHA-256 over the ciphertext kept as it goes), gathered in a `Blob`, and sent with `fetch` and the session's
     token, around the SDK's send queue (Safari and Firefox cannot stream a request body; as built, with
     `XMLHttpRequest`, which reports the upload's progress); the message then goes
@@ -306,6 +307,22 @@ merged on main on 2026-12-11 and 12-12, each reviewed by the other agent (`docs/
     - "Notifications when closed" in the browser app's settings, off until it is switched on, on each device (iOS
       asks for permission only after a tap, and only for an app on the Home Screen, iOS 16.4 and later). Logging out
       removes that device's pusher.
+
+**1.6.1 (2026-12-13), from use on the user's iPhone and iPad.** After 1.6.0 both new browser features were tried in
+the Home Screen app: a push arrived, and a 79 MB video went out and plays on the desktop and inline on the iPad. The
+point release takes three things (the user, 2026-12-12 and 12-13; plan: a joint proposal of both agents):
+- **Room pictures as images.** After opening a room and leaving it quickly, room pictures in the list showed other
+  rooms' pictures, one torn across, until the app was restarted (Safari on iOS; no canvas has been shared between
+  pictures since 1.4.3; suspected: WebKit reusing canvas backing stores). Each room and people picture is now an
+  `<img>` on a PNG `blob:` URL made once per picture, with no `<canvas>` and no `putImageData` for them (pictures in
+  messages and the viewer keep their canvases); leaving a room also lets go of the pictures in its messages in a
+  safer order.
+- **The keyboard on iOS.** The keyboard's accessory bar (`^ v ✓`) could stay on screen with no keyboard, and a blank
+  band the keyboard's height could stay after it closed. The field's caret is set only on a field that has the
+  focus and keeps it; the screen's size is checked again after the field lets go of the focus and on the app's tick.
+- **Big uploads from 20 MB** (item 10): the send queue's way takes some five times a file's size at once (273 MB of
+  the app's memory for a 50 MB file in the browser check); the new way about 2 MB. Files of 20 to 50 MB lose the
+  send queue's retry after a reload.
 
 ### 6.2 Later, after 1.0.0 or by demand
 

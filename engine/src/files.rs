@@ -99,9 +99,11 @@ pub const BROWSER_SEND_LIMIT: u64 = 100 * 1024 * 1024;
 /// slice, encrypted as they come, gathered outside the app's memory and uploaded around
 /// the SDK's send queue ([`PickedFile`], `matrix::big_upload`). Smaller ones are held
 /// whole and go through the send queue, which takes some five times a file's size at
-/// once (1.4.3 lost a 50 MB video's send on an iPhone). About 50 MB: the figure for a
-/// measurement on an iPhone to settle.
-pub const BIG_FILE: u64 = 50 * 1000 * 1000;
+/// once (1.4.3 lost a 50 MB video's send on an iPhone; in the browser check a 50 MB file
+/// took the app's memory to 273 MB). 20 MB since 1.6.1, once a 79 MB file had gone out
+/// this way from an iPhone: it costs some 2 MB of memory, whatever the file's size. The
+/// price: a file over 20 MB is tried again only while the page stays open.
+pub const BIG_FILE: u64 = 20 * 1000 * 1000;
 
 /// Poster thumbnail extracted from a video frame in the browser before upload.
 #[derive(Clone, PartialEq, Eq)]

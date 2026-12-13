@@ -127,7 +127,7 @@ async fn drain_batches(weak: &Weak<Shell>) {
 /// Reads one batch of `File` handles sequentially, checking size against what the app
 /// sends of one file (`App::send_limit`: 100 MiB, or the server's limit where that is
 /// smaller) BEFORE calling `arrayBuffer()` and re-checking the returned buffer length
-/// before copying into WASM memory. A file larger than `BIG_FILE` (about 50 MB) is not
+/// before copying into WASM memory. A file larger than `BIG_FILE` (20 MB) is not
 /// read at all: the page holds it, and the app reads it in slices as it sends it.
 async fn read_batch(weak: &Weak<Shell>, batch: Vec<File>) -> Vec<Picked> {
     let mut picked = Vec::with_capacity(batch.len());

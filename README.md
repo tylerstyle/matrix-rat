@@ -102,7 +102,7 @@ Ubuntu 22.04, Debian 12, Fedora 36 and later): releases from 0.7.0 on carry a
 are on [GitHub](https://github.com/tylerstyle/matrix-rat/releases)).
 
 ```sh
-f=matrix-rat-1.6.0-x86_64-unknown-linux-gnu   # the archive you downloaded, without .tar.gz
+f=matrix-rat-1.6.1-x86_64-unknown-linux-gnu   # the archive you downloaded, without .tar.gz
 sha256sum -c $f.tar.gz.sha256                 # the file is the one that was built
 tar -xzf $f.tar.gz
 install -Dm755 $f/matrix-rat ~/.local/bin/matrix-rat
@@ -190,7 +190,7 @@ no analytics, and nothing loaded from another origin.
   second tab offers **Use here** to hand the session over cleanly.
 - **Media, voice, video & 100 MiB uploads:** Real `<canvas>` pictures, voice/audio playback
   (with `1×`–`2×` speed and lock-screen privacy), opt-in voice recording, inline video
-  playback, and streaming encrypted uploads up to **100 MiB** (files over ~50 MB are read
+  playback, and streaming encrypted uploads up to **100 MiB** (files over 20 MB are read
   and encrypted in slices so normal messages never wait).
 - **Phones:** Native soft keyboard, square `➤` Send button, touch key bar (`☰ · Esc Tab Ctrl Alt · ↵ ← ↑ ↓ → · Paste`), swipe inertia, pinch-to-resize text, and pinch-zoom in the picture viewer.
 - **Notifications & Web Push:** Open-tab notifications and app icon badges via **Settings →

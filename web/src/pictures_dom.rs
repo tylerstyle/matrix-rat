@@ -11,12 +11,11 @@ use matrix_rat_engine::engine::App;
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{CanvasRenderingContext2d, Element, HtmlCanvasElement, HtmlElement};
 
-use crate::avatars::BackingScale;
 use crate::bitmaps::BitmapStore;
 use crate::dom;
 use crate::pictures::{
-    self, PictureBandRects, PictureCanvasKey, PictureGeometry, PictureHost, PictureSlotOps,
-    PictureSlots, ViewerTransform,
+    self, BackingScale, PictureBandRects, PictureCanvasKey, PictureGeometry, PictureHost,
+    PictureSlotOps, PictureSlots, ViewerTransform,
 };
 
 struct CanvasSlot {
@@ -181,6 +180,16 @@ impl PictureLayer {
     /// visible.
     pub(crate) fn dpr_changed(&self, dpr: f64) -> bool {
         self.state.dpr_changed(dpr)
+    }
+
+    /// Destroys every picture `<canvas>` whose bitmap `id` is in `ids` immediately so
+    /// backing buffers detach before their `ImageBitmap`s are closed.
+    pub(crate) fn release_ids(&mut self, ids: &[u64]) {
+        let mut ops = DomOps {
+            container: &self.container,
+            bitmaps: None,
+        };
+        self.state.release_ids(ids, &mut ops);
     }
 
     /// Removes every picture `<canvas>` and releases all 2D backing buffers immediately.

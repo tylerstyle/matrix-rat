@@ -358,6 +358,8 @@ pub(crate) enum Work {
         id: u64,
         sampled: Option<(u32, u32, Vec<u8>)>,
     },
+    /// An active avatar `<img>` fired an `error` event: invalidate its slots/URL and back off.
+    AvatarImageFailed(u64),
     /// Flush the active room or thread draft immediately (`visibilitychange(hidden)`, `pagehide`).
     FlushDraft,
     /// The page's audio element said something of the sound it plays: `App::on_audio`.
@@ -469,7 +471,7 @@ pub(crate) struct Shell {
     last_room_id: RefCell<Option<String>>,
     /// Native HTML text field (`#field-text`, `#field-secret`) and Send button (`#field-send`).
     field: field_dom::TextField,
-    /// Browser picture avatar `<canvas>` overlay layer (`#avatars`).
+    /// Browser picture avatar `<img>` overlay layer (`#avatars`).
     avatars: RefCell<avatars_dom::AvatarLayer>,
     /// Browser real message and viewer `<canvas>` picture overlay layer (`#avatars`).
     pictures: RefCell<pictures_dom::PictureLayer>,
@@ -493,6 +495,9 @@ pub(crate) struct Shell {
     decode_queue: RefCell<bitmaps::DecodeQueue>,
     /// `matchMedia("(resolution: <dpr>dppx)")` watcher for DPR-only changes.
     dpr_watch: listen::DprWatch,
+    /// The visual viewport and the pin last written for it (`--vv-*`), shared with its
+    /// listeners; `None` in a browser without a visual viewport.
+    viewport_watch: Option<Rc<listen::ViewportWatch>>,
     /// Last Badging API count sent to `navigator.setAppBadge` / `clearAppBadge`.
     badge: Cell<page::BadgeSync>,
     /// Rate-limiter for sync nudges on return from background (`<= once per 2 s`).
@@ -623,7 +628,8 @@ impl Shell {
         // (docs/WEB-PHASE-2.md §3).
         let initial_text_size = app.text_size();
         dom::apply_text_size(initial_text_size);
-        listen::install_viewport().map_err(|kind| failed(kind, worker.as_ref()))?;
+        let viewport_watch =
+            listen::install_viewport().map_err(|kind| failed(kind, worker.as_ref()))?;
         dom::show_bar(false);
 
         let backend = DomBackend::new_by_id("term")
@@ -704,6 +710,7 @@ impl Shell {
             bitmaps: RefCell::new(bitmaps::BitmapStore::default()),
             decode_queue: RefCell::new(bitmaps::DecodeQueue::default()),
             dpr_watch: listen::DprWatch::default(),
+            viewport_watch,
             badge: Cell::new(page::BadgeSync::default()),
             sync_nudge: Cell::new(page::SyncNudgeGate::default()),
             audio,
@@ -713,6 +720,12 @@ impl Shell {
         });
         shell.sync_theme();
         shell.sync_field(GestureFocus::None, true);
+        {
+            let weak = Rc::downgrade(&shell);
+            shell.avatars.borrow_mut().set_on_error(Rc::new(move |id| {
+                run_from(&weak, Work::AvatarImageFailed(id));
+            }));
+        }
         let weak = Rc::downgrade(&shell);
         let _ = shell.on_frame.set(Closure::new(move || {
             if let Some(shell) = weak.upgrade() {
@@ -791,14 +804,14 @@ impl Shell {
 
     /// Called when the one-shot `matchMedia("(resolution: <dpr>dppx)")` listener fires:
     /// marks the listener consumed before re-arming (so an `A -> B -> A` bounce never leaves
-    /// a dead listener) and schedules one frame to repaint avatars.
+    /// a dead listener) and schedules one frame to repaint picture canvases.
     pub(crate) fn on_dpr_media_change(self: &Rc<Self>) {
         self.dpr_watch.on_fired();
         self.on_dpr_change();
     }
 
     /// Re-arms the DPR media-query watcher for the new `devicePixelRatio` and schedules
-    /// one frame so avatar canvases repaint at the new density without needing a resize.
+    /// one frame so picture canvases repaint at the new density without needing a resize.
     pub(crate) fn on_dpr_change(self: &Rc<Self>) {
         self.dpr_watch.arm(self);
         self.ask_frame();
@@ -1706,6 +1719,9 @@ impl Shell {
                 self.cancel_composition_state();
                 self.clear_badge();
                 notify_dom::clear_notice_key_cache();
+                if let Ok(mut avatars) = self.avatars.try_borrow_mut() {
+                    avatars.clear();
+                }
                 if let Ok(mut pictures) = self.pictures.try_borrow_mut() {
                     pictures.clear();
                 }
@@ -1743,6 +1759,7 @@ impl Shell {
                     | Work::StepTextSize(_)
                     | Work::BrowserImageDecoded { .. }
                     | Work::BrowserImageRgba { .. }
+                    | Work::AvatarImageFailed(_)
                     | Work::FlushDraft
                     | Work::NudgeSync
                     | Work::Audio(_)
@@ -1753,6 +1770,13 @@ impl Shell {
                     | Work::StopRecording
                     | Work::CancelRecording
             );
+            let avatar_failed = if let Work::AvatarImageFailed(id) = work {
+                self.avatars
+                    .try_borrow_mut()
+                    .is_ok_and(|mut avatars| avatars.invalidate_id(id))
+            } else {
+                false
+            };
             let (effects, room_changed) = {
                 let mut app = self.app.borrow_mut();
                 match work {
@@ -1820,6 +1844,11 @@ impl Shell {
                         Some((w, h, rgba)) => app.on_browser_image_rgba(id, w, h, rgba),
                         None => app.on_browser_image_rgba(id, 0, 0, Vec::new()),
                     },
+                    Work::AvatarImageFailed(id) => {
+                        if avatar_failed {
+                            app.on_browser_avatar_failed(id);
+                        }
+                    }
                     Work::FlushDraft => app.flush_draft(),
                     Work::NudgeSync => app.nudge_sync(),
                     Work::Audio(update) => app.on_audio(update),
@@ -1850,14 +1879,10 @@ impl Shell {
                 wasm_bindgen_futures::spawn_local(dom::keep_storage());
             }
             if is_tick
-                && (self
-                    .avatars
+                && self
+                    .pictures
                     .try_borrow()
-                    .is_ok_and(|avatars| avatars.dpr_changed(dom::device_pixel_ratio()))
-                    || self
-                        .pictures
-                        .try_borrow()
-                        .is_ok_and(|pictures| pictures.dpr_changed(dom::device_pixel_ratio())))
+                    .is_ok_and(|pictures| pictures.dpr_changed(dom::device_pixel_ratio()))
             {
                 // Fallback for environments (such as Chromium CDP's DPR-only metric override)
                 // where `devicePixelRatio` changes without dispatching `MediaQueryList.change`.
@@ -2001,7 +2026,7 @@ impl Shell {
             &mut self.cursor_el.borrow_mut(),
             terminal.backend().visible_cursor(),
         );
-        self.avatars.borrow_mut().sync(&mut app, cell_size, dpr);
+        self.avatars.borrow_mut().sync(&mut app);
         let viewer_open = app.viewer_open();
         let viewer_interactive = app.viewer_interactive();
         let active_viewer_id = if viewer_open {
@@ -2211,6 +2236,9 @@ impl Shell {
                 OsRequest::ReleaseImages(ids) => {
                     if let Ok(mut queue) = self.decode_queue.try_borrow_mut() {
                         queue.cancel(&ids);
+                    }
+                    if let Ok(mut pictures) = self.pictures.try_borrow_mut() {
+                        pictures.release_ids(&ids);
                     }
                     if let Ok(mut store) = self.bitmaps.try_borrow_mut() {
                         store.release(&ids);
@@ -2550,7 +2578,9 @@ impl Shell {
         })
     }
 
-    /// The 250 ms beat (`App::on_tick`), missed beats dropped, as the terminal's.
+    /// The 250 ms beat (`App::on_tick`), missed beats dropped, as the terminal's. Each
+    /// beat also checks the visual viewport against the pin written last, for a change no
+    /// event told of ([`Self::recheck_viewport`]).
     fn beat(self: &Rc<Self>) {
         let weak = Rc::downgrade(self);
         wasm_bindgen_futures::spawn_local(async move {
@@ -2561,8 +2591,49 @@ impl Shell {
                 if !run_from(&weak, Work::Tick) {
                     return;
                 }
+                if let Some(shell) = weak.upgrade() {
+                    shell.recheck_viewport();
+                }
             }
         });
+    }
+
+    /// Checks the visual viewport against the pin written last and, if it changed with no
+    /// event to say so (iOS standalone web apps sometimes end a keyboard's dismissal without
+    /// a last `visualViewport` `resize`, which left a blank band the keyboard's height),
+    /// does what its listeners do: the pin, `resize` on `window` for a new size, the text
+    /// field's overlay for a pan. Reads only while nothing changed. Outside any draw:
+    /// `resize` takes ratzilla's grid out until the next frame.
+    pub(crate) fn recheck_viewport(&self) {
+        if self.stopped() {
+            return;
+        }
+        let Some(watch) = &self.viewport_watch else {
+            return;
+        };
+        if watch.recheck() == viewport::PinChange::Moved {
+            self.sync_overlay_rect();
+        }
+    }
+
+    /// After `#field-text` or `#field-secret` lost the focus: the keyboard goes away, and
+    /// the pin is checked again once it has settled ([`viewport::SETTLE_AFTER_BLUR_MS`])
+    /// rather than at the next beat only. Each timer holds the shell weakly, runs once and
+    /// does nothing after the shell stopped.
+    pub(crate) fn recheck_viewport_after_blur(self: &Rc<Self>) {
+        if self.stopped() || self.viewport_watch.is_none() {
+            return;
+        }
+        for delay in viewport::SETTLE_AFTER_BLUR_MS {
+            let weak = Rc::downgrade(self);
+            let deadline = Instant::now() + Duration::from_millis(delay);
+            wasm_bindgen_futures::spawn_local(async move {
+                sleep_until(deadline).await;
+                if let Some(shell) = weak.upgrade() {
+                    shell.recheck_viewport();
+                }
+            });
+        }
     }
 
     /// A timer for a search's debounce deadline, unless one waits for it or an earlier

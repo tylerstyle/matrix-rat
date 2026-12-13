@@ -430,8 +430,8 @@ mod tests {
     }
 
     /// A phone or tablet sends as much of one file as a computer: 100 MiB, read or not
-    /// (one over 50 MB is not read whole: the page holds it, and it is read in slices as
-    /// it goes); a server that takes less says so itself, and the shell reads no more.
+    /// (one over 20 MB, `BIG_FILE`, is not read whole: the page holds it, and it is read in
+    /// slices as it goes); a server that takes less says so itself, and the shell reads no more.
     #[test]
     fn a_phone_and_a_computer_send_up_to_100_mib_unless_the_server_takes_less() {
         let scratch = Scratch::new("send-limit");
