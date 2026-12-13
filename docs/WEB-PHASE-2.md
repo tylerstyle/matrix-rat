@@ -624,7 +624,11 @@ change of the visual viewport the page's height and top follow it (`--vv-height`
 each change of `--vv-height` dispatches a window `resize`. ratzilla then measures again
 (`dom.rs:165-180`); with #191 a measurement that keeps the rows and columns keeps the grid,
 and the frame that every resize asks for (§2) puts it back. Only a change of rows or columns
-reaches `App`, as `Resize` before the draw (§2).
+reaches `App`, as `Resize` before the draw (§2). Since 1.6.1 the pin written last is also
+checked without an event, as iOS standalone web apps sometimes end a keyboard's dismissal
+without a last `resize` of the visual viewport (a blank band the keyboard's height stayed):
+on every beat (250 ms) and 150 and 400 ms after `#field-text` or `#field-secret` loses the
+focus. A changed viewport gets what its listener does; a steady one, no write at all.
 
 **The scroll position is fitted again on every height change** (engine). Today a `Resize`
 only forgets the pictures (`app.rs:4544-4548`), and the draw keeps `TimelineState.scroll`

@@ -2269,6 +2269,38 @@ if (part("viewport")) {
     vvZoomed === "" && zoomed.rows === full.rows && fits(zoomed),
     `${sizeNote(zoomed)}, --vv-height=${JSON.stringify(vvZoomed)}`);
 
+  // Task 268: iOS standalone web apps sometimes end a keyboard's dismissal without a last
+  // visualViewport resize, which left --vv-height short (a blank band the keyboard's height
+  // under the grid) until some other event. The shell's beat finds the full height on its
+  // own; while the viewport is steady it writes no --vv-* property at all.
+  await page.eval(`(() => {
+    window.__vvWrites = 0;
+    const setProperty = CSSStyleDeclaration.prototype.setProperty;
+    CSSStyleDeclaration.prototype.setProperty = function (name, ...rest) {
+      if (String(name).startsWith("--vv-")) window.__vvWrites++;
+      return setProperty.call(this, name, ...rest);
+    };
+    Object.assign(window.__vv, { width: 390, height: 440, offsetTop: 0, offsetLeft: 0, scale: 1 });
+    window.visualViewport.dispatchEvent(new Event("resize"));
+    return true;
+  })()`);
+  const kbUp = await page.waitGeometry((x) => x.rows > 0 && x.rows < full.rows - 10 && fits(x));
+  await sleep(300);
+  const writesSteady0 = await page.eval("window.__vvWrites");
+  await sleep(1200);
+  const steadyWrites = (await page.eval("window.__vvWrites")) - writesSteady0;
+  // The keyboard goes away, and no event says so.
+  await page.eval("(() => { window.__vv.height = 844; return true; })()");
+  const kbGone = await page.waitGeometry((x) => x.rows === full.rows && fits(x), 3000);
+  const kbGoneProps = await page.eval(`(() => {
+    const s = document.documentElement.style;
+    return { h: s.getPropertyValue('--vv-height'), writes: window.__vvWrites };
+  })()`);
+  ok("a visualViewport that grows back with no event (iOS keyboard gone without a last resize) is pinned again by the beat; a steady one gets no --vv-* writes",
+    kbUp.rows < full.rows - 10 && steadyWrites === 0 && kbGone.rows === full.rows && fits(kbGone) &&
+    kbGoneProps.h === "844px" && kbGoneProps.writes > writesSteady0,
+    `${sizeNote(kbUp)} -> ${sizeNote(kbGone)}, steadyWrites=${steadyWrites}, --vv-height=${JSON.stringify(kbGoneProps.h)}`);
+
   // Restore native visualViewport properties and verify real CDP device metrics shrink too.
   await page.eval(`(() => {
     for (const prop of ["width", "height", "offsetTop", "offsetLeft", "scale"]) {
