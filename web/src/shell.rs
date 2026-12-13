@@ -358,6 +358,8 @@ pub(crate) enum Work {
         id: u64,
         sampled: Option<(u32, u32, Vec<u8>)>,
     },
+    /// An active avatar `<img>` fired an `error` event: invalidate its slots/URL and back off.
+    AvatarImageFailed(u64),
     /// Flush the active room or thread draft immediately (`visibilitychange(hidden)`, `pagehide`).
     FlushDraft,
     /// The page's audio element said something of the sound it plays: `App::on_audio`.
@@ -469,7 +471,7 @@ pub(crate) struct Shell {
     last_room_id: RefCell<Option<String>>,
     /// Native HTML text field (`#field-text`, `#field-secret`) and Send button (`#field-send`).
     field: field_dom::TextField,
-    /// Browser picture avatar `<canvas>` overlay layer (`#avatars`).
+    /// Browser picture avatar `<img>` overlay layer (`#avatars`).
     avatars: RefCell<avatars_dom::AvatarLayer>,
     /// Browser real message and viewer `<canvas>` picture overlay layer (`#avatars`).
     pictures: RefCell<pictures_dom::PictureLayer>,
@@ -713,6 +715,12 @@ impl Shell {
         });
         shell.sync_theme();
         shell.sync_field(GestureFocus::None, true);
+        {
+            let weak = Rc::downgrade(&shell);
+            shell.avatars.borrow_mut().set_on_error(Rc::new(move |id| {
+                run_from(&weak, Work::AvatarImageFailed(id));
+            }));
+        }
         let weak = Rc::downgrade(&shell);
         let _ = shell.on_frame.set(Closure::new(move || {
             if let Some(shell) = weak.upgrade() {
@@ -791,14 +799,14 @@ impl Shell {
 
     /// Called when the one-shot `matchMedia("(resolution: <dpr>dppx)")` listener fires:
     /// marks the listener consumed before re-arming (so an `A -> B -> A` bounce never leaves
-    /// a dead listener) and schedules one frame to repaint avatars.
+    /// a dead listener) and schedules one frame to repaint picture canvases.
     pub(crate) fn on_dpr_media_change(self: &Rc<Self>) {
         self.dpr_watch.on_fired();
         self.on_dpr_change();
     }
 
     /// Re-arms the DPR media-query watcher for the new `devicePixelRatio` and schedules
-    /// one frame so avatar canvases repaint at the new density without needing a resize.
+    /// one frame so picture canvases repaint at the new density without needing a resize.
     pub(crate) fn on_dpr_change(self: &Rc<Self>) {
         self.dpr_watch.arm(self);
         self.ask_frame();
@@ -1706,6 +1714,9 @@ impl Shell {
                 self.cancel_composition_state();
                 self.clear_badge();
                 notify_dom::clear_notice_key_cache();
+                if let Ok(mut avatars) = self.avatars.try_borrow_mut() {
+                    avatars.clear();
+                }
                 if let Ok(mut pictures) = self.pictures.try_borrow_mut() {
                     pictures.clear();
                 }
@@ -1743,6 +1754,7 @@ impl Shell {
                     | Work::StepTextSize(_)
                     | Work::BrowserImageDecoded { .. }
                     | Work::BrowserImageRgba { .. }
+                    | Work::AvatarImageFailed(_)
                     | Work::FlushDraft
                     | Work::NudgeSync
                     | Work::Audio(_)
@@ -1753,6 +1765,13 @@ impl Shell {
                     | Work::StopRecording
                     | Work::CancelRecording
             );
+            let avatar_failed = if let Work::AvatarImageFailed(id) = work {
+                self.avatars
+                    .try_borrow_mut()
+                    .is_ok_and(|mut avatars| avatars.invalidate_id(id))
+            } else {
+                false
+            };
             let (effects, room_changed) = {
                 let mut app = self.app.borrow_mut();
                 match work {
@@ -1820,6 +1839,11 @@ impl Shell {
                         Some((w, h, rgba)) => app.on_browser_image_rgba(id, w, h, rgba),
                         None => app.on_browser_image_rgba(id, 0, 0, Vec::new()),
                     },
+                    Work::AvatarImageFailed(id) => {
+                        if avatar_failed {
+                            app.on_browser_avatar_failed(id);
+                        }
+                    }
                     Work::FlushDraft => app.flush_draft(),
                     Work::NudgeSync => app.nudge_sync(),
                     Work::Audio(update) => app.on_audio(update),
@@ -1850,14 +1874,10 @@ impl Shell {
                 wasm_bindgen_futures::spawn_local(dom::keep_storage());
             }
             if is_tick
-                && (self
-                    .avatars
+                && self
+                    .pictures
                     .try_borrow()
-                    .is_ok_and(|avatars| avatars.dpr_changed(dom::device_pixel_ratio()))
-                    || self
-                        .pictures
-                        .try_borrow()
-                        .is_ok_and(|pictures| pictures.dpr_changed(dom::device_pixel_ratio())))
+                    .is_ok_and(|pictures| pictures.dpr_changed(dom::device_pixel_ratio()))
             {
                 // Fallback for environments (such as Chromium CDP's DPR-only metric override)
                 // where `devicePixelRatio` changes without dispatching `MediaQueryList.change`.
@@ -2001,7 +2021,7 @@ impl Shell {
             &mut self.cursor_el.borrow_mut(),
             terminal.backend().visible_cursor(),
         );
-        self.avatars.borrow_mut().sync(&mut app, cell_size, dpr);
+        self.avatars.borrow_mut().sync(&mut app);
         let viewer_open = app.viewer_open();
         let viewer_interactive = app.viewer_interactive();
         let active_viewer_id = if viewer_open {
@@ -2211,6 +2231,9 @@ impl Shell {
                 OsRequest::ReleaseImages(ids) => {
                     if let Ok(mut queue) = self.decode_queue.try_borrow_mut() {
                         queue.cancel(&ids);
+                    }
+                    if let Ok(mut pictures) = self.pictures.try_borrow_mut() {
+                        pictures.release_ids(&ids);
                     }
                     if let Ok(mut store) = self.bitmaps.try_borrow_mut() {
                         store.release(&ids);

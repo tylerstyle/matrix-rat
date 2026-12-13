@@ -161,9 +161,9 @@ body {
     line-height: 26px;
   }
 }
-/* Wrapper pairing ratzilla's grid (#term) with the browser avatar canvas layer (#avatars)
-   so ratzilla owns #term exclusively while #avatars stays pixel-aligned over it through
-   resizes, key-bar/field toggles, and visual-viewport changes. */
+/* Wrapper pairing ratzilla's grid (#term) with the browser picture/avatar overlay layer
+   (#avatars) so ratzilla owns #term exclusively while #avatars stays pixel-aligned over
+   it through resizes, key-bar/field toggles, and visual-viewport changes. */
 #term-wrap {
   flex: 1;
   min-height: 0;
@@ -184,8 +184,9 @@ body {
 #term.mr-page-zoomed {
   touch-action: pinch-zoom;
 }
-/* Browser picture avatars and real pictures over ratzilla's grid tiles (one <canvas> per
-   active placement). Pointer events pass straight through to #term; sits above wide
+/* Browser picture avatars (one <div class="mr-avatar"><img class="mr-avatar-img"></div>
+   per active placement) and real pictures (one <canvas class="mr-picture">) over
+   ratzilla's grid tiles. Pointer events pass straight through to #term; sits above wide
    cells (z-index: 1) and below #overlay (z-index: 10). */
 #avatars {
   position: absolute;
@@ -194,7 +195,7 @@ body {
   pointer-events: none;
   overflow: hidden;
 }
-#avatars canvas.mr-avatar,
+#avatars .mr-avatar,
 #avatars canvas.mr-picture {
   position: absolute;
   left: 0;
@@ -209,31 +210,46 @@ body {
   pointer-events: none;
   -webkit-user-select: none;
   user-select: none;
+  -webkit-touch-callout: none;
 }
-#avatars canvas.mr-avatar {
+#avatars .mr-avatar {
+  overflow: hidden;
+}
+#avatars .mr-avatar-img {
+  display: block;
+  width: 100%;
+  height: calc(var(--mr-cell-h, 1.2em) * var(--mr-av-total-h, var(--mr-av-h, 1)));
+  margin: 0;
+  margin-top: calc(var(--mr-cell-h, 1.2em) * var(--mr-av-skip, 0) * -1);
+  padding: 0;
+  border: 0;
   object-fit: cover;
+  pointer-events: none;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
 }
-#avatars canvas.mr-avatar-user {
+#avatars .mr-avatar-user {
   border-radius: 50%;
 }
-#avatars canvas.mr-avatar-room {
+#avatars .mr-avatar-room {
   border-radius: 22%;
 }
 /* Vertically clipped 2-line room preview avatars: keep the visible outer corners rounded
    and cut the scrolled-out edge flat. */
-#avatars canvas.mr-avatar-user.mr-avatar-clip-bottom {
+#avatars .mr-avatar-user.mr-avatar-clip-bottom {
   border-radius: 50% 50% 0 0 / 100% 100% 0 0;
 }
-#avatars canvas.mr-avatar-room.mr-avatar-clip-bottom {
+#avatars .mr-avatar-room.mr-avatar-clip-bottom {
   border-radius: 22% 22% 0 0 / 44% 44% 0 0;
 }
-#avatars canvas.mr-avatar-user.mr-avatar-clip-top {
+#avatars .mr-avatar-user.mr-avatar-clip-top {
   border-radius: 0 0 50% 50% / 0 0 100% 100%;
 }
-#avatars canvas.mr-avatar-room.mr-avatar-clip-top {
+#avatars .mr-avatar-room.mr-avatar-clip-top {
   border-radius: 0 0 22% 22% / 0 0 44% 44%;
 }
-#avatars canvas.mr-avatar.mr-avatar-clip-both {
+#avatars .mr-avatar.mr-avatar-clip-both {
   border-radius: 0;
 }
 #term pre {

@@ -308,9 +308,8 @@ mod dom_impl {
             )
             .ok()
         })();
-        // Close the oversized source bitmap immediately regardless of draw outcome.
-        source.close();
         if drew.is_none() {
+            source.close();
             canvas.set_width(0);
             canvas.set_height(0);
             return Err("could not be loaded".to_owned());
@@ -320,7 +319,9 @@ mod dom_impl {
             Ok(promise) => JsFuture::from(promise).await,
             Err(err) => Err(err),
         };
-        // Zero the temporary canvas immediately after copying to ImageBitmap.
+        // Close the oversized source bitmap and zero the temporary canvas only after
+        // `createImageBitmap(&canvas)` finishes reading it.
+        source.close();
         canvas.set_width(0);
         canvas.set_height(0);
         let val = val_res.map_err(|_| "could not be loaded".to_owned())?;
