@@ -3789,12 +3789,20 @@ if (part("kb")) {
   await longPressBox(79);
   const o4Menu2 = await lineBreakFromMenu(80);
   const o4Middle = await fieldNow();
+  // The keyboard is closed, so the field has no focus and its own caret is left alone
+  // (1.6.1: iOS focuses a field whose caret is set inside a tap); the app keeps its caret:
+  // a second Line break from the menu goes in right after the first.
+  await longPressBox(181);
+  const o4Menu3 = await lineBreakFromMenu(182);
+  const o4Again = await fieldNow();
   ok("OnePlus O4: the menu's Line break goes in at the last caret (a word selected, the keyboard closed by a tap on a message), at the end and in the middle",
     o4Typed.start === 5 && o4Range.start === 0 && o4Range.end === 2 && o4Blurred.active !== "field-text" &&
-    o4Menu && o4End.value === "aa\nbb\n" && o4End.start === 6 &&
-    o4Menu2 && o4Middle.value === "aa\n\nbb" && o4Middle.start === 3,
-    `range=${o4Range.start}-${o4Range.end}, end=${JSON.stringify(o4End.value)}@${o4End.start}, middle=${JSON.stringify(o4Middle.value)}@${o4Middle.start}`);
-  await tapComposer(81);
+    o4Menu && o4End.value === "aa\nbb\n" &&
+    o4Menu2 && o4Middle.value === "aa\n\nbb" && o4Middle.active !== "field-text" &&
+    o4Menu3 && o4Again.value === "aa\n\n\nbb" && o4Again.active !== "field-text",
+    `range=${o4Range.start}-${o4Range.end}, end=${JSON.stringify(o4End.value)}, middle=${JSON.stringify(o4Middle.value)}/${o4Middle.active}, ` +
+      `again=${JSON.stringify(o4Again.value)}/${o4Again.active}`);
+  await tapComposer(183);
   await clearField();
 
   // O5: a tap on a field's label focuses the field (and so opens a phone's keyboard).
@@ -11802,7 +11810,9 @@ if (sessionUrl && part("video")) {
     const ms = navigator.mediaSession;
     const active = document.activeElement;
     const revokedSet = new Set(log.revoked);
-    const nonSilent = log.created.filter((c) => c.type !== "audio/wav");
+    // Not the silent WAV that unlocks playback, nor the room pictures' PNGs (1.6.1: each
+    // avatar is an <img> on a blob: URL of its own, kept while it may be shown again).
+    const nonSilent = log.created.filter((c) => c.type !== "audio/wav" && c.type !== "image/png");
     const vidUrls = log.created.filter((c) => /^video\\//i.test(c.type));
     const oRect = overlay && !overlay.hidden ? overlay.getBoundingClientRect() : null;
     const cRect = card && overlay && !overlay.hidden ? card.getBoundingClientRect() : null;
