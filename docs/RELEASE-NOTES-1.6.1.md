@@ -38,10 +38,10 @@ in the app added to the iPhone's Home Screen, against a server that runs
 - **Room pictures no longer show other rooms' pictures.** In Safari on iOS, opening a room
   and going straight back could leave pictures in the room list belonging to other rooms,
   one of them torn across, until the app was closed and opened again. Each picture was
-  drawn onto a canvas of its own, and the browser mixed up canvases that were made again
+  drawn onto a canvas of its own, and Safari seems to mix up canvases that are made again
   in quick succession. Room and people pictures are now ordinary images, made once per
   picture and kept, so nothing is redrawn when you come back to the list. Leaving a room
-  also lets go of its pictures in a safer order.
+  also lets go of the pictures in its messages in a safer order.
 - **The keyboard's bar goes with the keyboard.** On iOS the bar above the keyboard
   (`^ v ✓`) could stay on screen with no keyboard, and after the keyboard closed, an empty
   band of its height could stay at the bottom until the next change of screen. The app no
