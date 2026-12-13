@@ -460,6 +460,25 @@ point release takes three things (the user, 2026-12-12 and 12-13; plan: a joint 
   caught the shape (in 11 of 49 collections): the event cache held each message once and in
   order, and the timeline had the newest few again after them. Since 1.0.3 what is collected
   keeps each event at its first copy's place, as the room view does.
+- **Wedged 1-to-1 Olm sessions leave messages stuck on "sender not confirmed"**: when a client
+  loses or rolls back its Olm session with a peer and misses an `m.room_key` to-device event,
+  key backup can still decrypt the message (`InsecureSource`), leaving the timeline stuck on
+  "sender not confirmed" until the receiver happens to message that peer. `matrix-sdk-crypto
+  0.20.0` leaves two gaps in its own unwedging: when no Olm session exists for the sender
+  device (`matrix-rust-sdk` #3427), `mark_device_as_wedged` does nothing; and when an existing
+  session is older than the one-hour `UNWEDGING_INTERVAL`, it claims a fresh one-time key and
+  saves the new session, but encrypts its `m.dummy` over the old session before saving the new
+  one and places that request in a queue `OlmMachine::outgoing_requests` never drains
+  (`matrix-rust-sdk` #7488). `matrix::unwedge` watches undecryptable Olm to-device events across
+  the TUI, browser and `serve` and, within bounded per-device (one hour) and global rate limits,
+  sends an encrypted `m.dummy` over the newest session (`encrypt_and_send_raw_to_device`, using
+  `matrix-sdk`'s zero-dependency `experimental-send-custom-to-device` feature) so the sender
+  resets its Olm ratchet and re-shares its active Megolm key on the next message. Two narrower
+  gaps stay accepted without vendoring `matrix-sdk-crypto`: a stale existing session younger
+  than one hour stays inside the SDK's `UNWEDGING_INTERVAL` until it ages past an hour, and a
+  failed PreKey decrypt against an existing session hits an SDK bug that passes our own user ID
+  instead of the sender's to `mark_device_as_wedged` (the public SDK cannot drop an existing
+  Olm session or force a key claim when one is already stored).
 
 ### The agent channel (as of 1.0.0)
 
