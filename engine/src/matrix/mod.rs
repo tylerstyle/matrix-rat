@@ -51,6 +51,7 @@ mod spaces;
 mod stores;
 mod sync_retry;
 mod threads;
+mod unwedge;
 mod upload;
 mod verify;
 use stores::measure_stores;
@@ -2482,6 +2483,9 @@ impl Worker {
         // not missed; they wait in the channel until `people::follow_members` reads them.
         let room_updates = client.subscribe_to_all_room_updates();
         let bridge_updates = client.subscribe_to_all_room_updates();
+        // Before `sync.start()` so to-device decryption failures in the very first sync
+        // response are observed and can repair a wedged 1-to-1 Olm session.
+        let unwedge = unwedge::Unwedge::start(client.clone()).await;
         sync.start().await;
         let mut last_sync_response = crate::time::Instant::now();
 
@@ -3112,6 +3116,7 @@ impl Worker {
             client.remove_event_handler(handler);
         }
         verifier.stop().await;
+        unwedge.stop();
         people_mgr.stop();
         manager.stop();
         devices.stop();
