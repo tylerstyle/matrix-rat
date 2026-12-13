@@ -493,6 +493,9 @@ pub(crate) struct Shell {
     decode_queue: RefCell<bitmaps::DecodeQueue>,
     /// `matchMedia("(resolution: <dpr>dppx)")` watcher for DPR-only changes.
     dpr_watch: listen::DprWatch,
+    /// The visual viewport and the pin last written for it (`--vv-*`), shared with its
+    /// listeners; `None` in a browser without a visual viewport.
+    viewport_watch: Option<Rc<listen::ViewportWatch>>,
     /// Last Badging API count sent to `navigator.setAppBadge` / `clearAppBadge`.
     badge: Cell<page::BadgeSync>,
     /// Rate-limiter for sync nudges on return from background (`<= once per 2 s`).
@@ -623,7 +626,8 @@ impl Shell {
         // (docs/WEB-PHASE-2.md §3).
         let initial_text_size = app.text_size();
         dom::apply_text_size(initial_text_size);
-        listen::install_viewport().map_err(|kind| failed(kind, worker.as_ref()))?;
+        let viewport_watch =
+            listen::install_viewport().map_err(|kind| failed(kind, worker.as_ref()))?;
         dom::show_bar(false);
 
         let backend = DomBackend::new_by_id("term")
@@ -704,6 +708,7 @@ impl Shell {
             bitmaps: RefCell::new(bitmaps::BitmapStore::default()),
             decode_queue: RefCell::new(bitmaps::DecodeQueue::default()),
             dpr_watch: listen::DprWatch::default(),
+            viewport_watch,
             badge: Cell::new(page::BadgeSync::default()),
             sync_nudge: Cell::new(page::SyncNudgeGate::default()),
             audio,
@@ -2550,7 +2555,9 @@ impl Shell {
         })
     }
 
-    /// The 250 ms beat (`App::on_tick`), missed beats dropped, as the terminal's.
+    /// The 250 ms beat (`App::on_tick`), missed beats dropped, as the terminal's. Each
+    /// beat also checks the visual viewport against the pin written last, for a change no
+    /// event told of ([`Self::recheck_viewport`]).
     fn beat(self: &Rc<Self>) {
         let weak = Rc::downgrade(self);
         wasm_bindgen_futures::spawn_local(async move {
@@ -2561,8 +2568,49 @@ impl Shell {
                 if !run_from(&weak, Work::Tick) {
                     return;
                 }
+                if let Some(shell) = weak.upgrade() {
+                    shell.recheck_viewport();
+                }
             }
         });
+    }
+
+    /// Checks the visual viewport against the pin written last and, if it changed with no
+    /// event to say so (iOS standalone web apps sometimes end a keyboard's dismissal without
+    /// a last `visualViewport` `resize`, which left a blank band the keyboard's height),
+    /// does what its listeners do: the pin, `resize` on `window` for a new size, the text
+    /// field's overlay for a pan. Reads only while nothing changed. Outside any draw:
+    /// `resize` takes ratzilla's grid out until the next frame.
+    pub(crate) fn recheck_viewport(&self) {
+        if self.stopped() {
+            return;
+        }
+        let Some(watch) = &self.viewport_watch else {
+            return;
+        };
+        if watch.recheck() == viewport::PinChange::Moved {
+            self.sync_overlay_rect();
+        }
+    }
+
+    /// After `#field-text` or `#field-secret` lost the focus: the keyboard goes away, and
+    /// the pin is checked again once it has settled ([`viewport::SETTLE_AFTER_BLUR_MS`])
+    /// rather than at the next beat only. Each timer holds the shell weakly, runs once and
+    /// does nothing after the shell stopped.
+    pub(crate) fn recheck_viewport_after_blur(self: &Rc<Self>) {
+        if self.stopped() || self.viewport_watch.is_none() {
+            return;
+        }
+        for delay in viewport::SETTLE_AFTER_BLUR_MS {
+            let weak = Rc::downgrade(self);
+            let deadline = Instant::now() + Duration::from_millis(delay);
+            wasm_bindgen_futures::spawn_local(async move {
+                sleep_until(deadline).await;
+                if let Some(shell) = weak.upgrade() {
+                    shell.recheck_viewport();
+                }
+            });
+        }
     }
 
     /// A timer for a search's debounce deadline, unless one waits for it or an earlier

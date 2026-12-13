@@ -92,6 +92,57 @@ pub fn size_changed(before: Option<ViewportPin>, after: Option<ViewportPin>) -> 
     }
 }
 
+/// How long after `#field-text` or `#field-secret` loses the focus the pin is checked again
+/// (milliseconds): the keyboard's way down takes a moment, and iOS standalone web apps
+/// sometimes end it without a last `visualViewport` `resize`. Twice, as that moment's
+/// length varies; the shell's beat (250 ms) catches whatever comes later.
+pub const SETTLE_AFTER_BLUR_MS: [u64; 2] = [150, 400];
+
+/// What a sample of the visual viewport asks of the page, against the pin written last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinChange {
+    /// The pin written last still holds: nothing is written.
+    Unchanged,
+    /// Write the new pin; the grid keeps its size (an offset-only pan).
+    Moved,
+    /// Write the new pin and dispatch `resize` on `window`, so ratzilla measures `#term`
+    /// again ([`size_changed`]).
+    Resized,
+}
+
+/// The pin last written to `:root` (`--vv-*`), kept in one place for the visual
+/// viewport's listeners and for the checks that ask again without an event (the shell's
+/// beat, the settle checks after the text field's blur).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct PinTracker {
+    last: Option<ViewportPin>,
+}
+
+impl PinTracker {
+    /// A tracker for `initial`, the pin written when the page started.
+    pub fn new(initial: Option<ViewportPin>) -> Self {
+        Self { last: initial }
+    }
+
+    /// The pin written last.
+    pub fn last(self) -> Option<ViewportPin> {
+        self.last
+    }
+
+    /// Takes `next` as the pin now (to be) written and says what changed since the last.
+    /// [`viewport_pin`] gives no NaN, so a steady viewport compares equal every time.
+    pub fn update(&mut self, next: Option<ViewportPin>) -> PinChange {
+        let before = std::mem::replace(&mut self.last, next);
+        if before == next {
+            PinChange::Unchanged
+        } else if size_changed(before, next) {
+            PinChange::Resized
+        } else {
+            PinChange::Moved
+        }
+    }
+}
+
 /// Computes the terminal grid dimensions `(columns, rows)` that fit inside a visual
 /// viewport of `(viewport_width, viewport_height)` after subtracting `chrome`, given a
 /// single cell's `(cell_width, cell_height)` in CSS pixels.
@@ -373,6 +424,76 @@ mod tests {
         assert!(size_changed(full, None));
         assert!(!size_changed(None, None));
         assert!(size_changed(None, full));
+    }
+
+    #[test]
+    fn a_keyboard_gone_without_a_last_resize_event_is_found_by_the_next_check() {
+        let full = viewport_pin(vv(390.0, 844.0, 0.0, 0.0, 1.0));
+        let keyboard = viewport_pin(vv(390.0, 440.0, 12.0, 0.0, 1.0));
+        // The keyboard opened: its `visualViewport` `resize` wrote the short pin.
+        let mut pins = PinTracker::new(full);
+        assert_eq!(pins.update(keyboard), PinChange::Resized);
+        assert_eq!(pins.last(), keyboard);
+        // It went away, and no event said so: until 1.6.1 nothing asked again, and the
+        // short pin stayed (a blank band the keyboard's height under the grid). The next
+        // check finds the full height and asks for the pin and a `resize`.
+        assert_eq!(pins.update(full), PinChange::Resized);
+        assert_eq!(pins.last(), full);
+    }
+
+    #[test]
+    fn a_steady_viewport_asks_for_no_writes_at_all() {
+        let metrics = vv(390.0, 844.0, 0.0, 0.0, 1.0);
+        let mut pins = PinTracker::new(viewport_pin(metrics));
+        for _ in 0..8 {
+            assert_eq!(pins.update(viewport_pin(metrics)), PinChange::Unchanged);
+        }
+        // Pinch-zoomed (no pin): also steady, however it pans.
+        let mut zoomed = PinTracker::new(viewport_pin(vv(195.0, 422.0, 0.0, 0.0, 2.0)));
+        assert_eq!(zoomed.last(), None);
+        assert_eq!(
+            zoomed.update(viewport_pin(vv(195.0, 422.0, 300.0, 90.0, 2.0))),
+            PinChange::Unchanged
+        );
+        // Sub-percent scale jitter keeps the same pin.
+        let mut jitter = PinTracker::new(viewport_pin(metrics));
+        assert_eq!(
+            jitter.update(viewport_pin(vv(390.0, 844.0, 0.0, 0.0, 1.004))),
+            PinChange::Unchanged
+        );
+        // NaN metrics give no pin, and a second NaN sample is no change either.
+        let mut broken = PinTracker::new(viewport_pin(metrics));
+        let nan = viewport_pin(vv(f64::NAN, 844.0, 0.0, 0.0, 1.0));
+        assert_eq!(broken.update(nan), PinChange::Resized);
+        assert_eq!(broken.update(nan), PinChange::Unchanged);
+    }
+
+    #[test]
+    fn an_offset_only_pan_moves_the_pin_without_a_resize_and_zoom_resizes() {
+        let mut pins = PinTracker::new(viewport_pin(vv(390.0, 440.0, 0.0, 0.0, 1.0)));
+        assert_eq!(
+            pins.update(viewport_pin(vv(390.0, 440.0, 48.0, 0.0, 1.0))),
+            PinChange::Moved
+        );
+        assert_eq!(
+            pins.update(viewport_pin(vv(390.0, 440.0, 48.0, 0.0, 1.0))),
+            PinChange::Unchanged
+        );
+        // Entering and leaving pinch-zoom: the pin goes and comes back, with a `resize`.
+        assert_eq!(
+            pins.update(viewport_pin(vv(195.0, 220.0, 0.0, 0.0, 2.0))),
+            PinChange::Resized
+        );
+        assert_eq!(
+            pins.update(viewport_pin(vv(390.0, 440.0, 0.0, 0.0, 1.0))),
+            PinChange::Resized
+        );
+        // A tracker that starts without a pin (no visual viewport yet) takes the first.
+        let mut fresh = PinTracker::default();
+        assert_eq!(
+            fresh.update(viewport_pin(vv(390.0, 844.0, 0.0, 0.0, 1.0))),
+            PinChange::Resized
+        );
     }
 
     #[test]

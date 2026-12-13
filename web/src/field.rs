@@ -1036,6 +1036,91 @@ pub fn should_blur_after_gesture(
     }
 }
 
+/// What one sync of the native field does with the DOM focus, decided from the targets,
+/// the gesture and the focus before any value is written, so that the value sync knows
+/// whether it may move a control's caret ([`FieldFocusPlan::may_set_caret`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldFocusPlan {
+    /// The target's control gets the focus inside this gesture (`.focus()`), then its caret.
+    Focus,
+    /// The control that has the focus keeps it.
+    Keep,
+    /// No control has the focus and none gets it: the keyboard stays closed.
+    StayClosed,
+    /// A control that has the focus loses it: the app's target is not focused, or the
+    /// gesture closes the keyboard ([`should_blur_after_gesture`]).
+    Release,
+}
+
+/// The [`FieldFocusPlan`] for one sync from `before` to `after` after `gesture`, with
+/// `was_dom_focused` telling whether `#field-text` or `#field-secret` had the DOM focus
+/// when the sync began.
+pub fn field_focus_plan(
+    before: Option<FieldTarget>,
+    after: Option<FieldTarget>,
+    gesture: GestureFocus,
+    was_dom_focused: bool,
+) -> FieldFocusPlan {
+    if !after.is_some_and(|target| target.focused)
+        || should_blur_after_gesture(before, after, gesture, was_dom_focused)
+    {
+        FieldFocusPlan::Release
+    } else if should_focus_after_gesture(before, after, gesture, was_dom_focused) {
+        FieldFocusPlan::Focus
+    } else if was_dom_focused {
+        FieldFocusPlan::Keep
+    } else {
+        FieldFocusPlan::StayClosed
+    }
+}
+
+impl FieldFocusPlan {
+    /// Whether the value sync may set the caret (`setSelectionRange`) of a control, given
+    /// whether that control has the DOM focus. Only of one that has it and keeps it: iOS
+    /// WebKit gives the focus to a control whose selection is set inside a tap, and that
+    /// wakes the keyboard's accessory bar (^ v ✓) with no keyboard under it when the
+    /// control was not meant to be focused, or is blurred right after. A control this sync
+    /// focuses gets its caret after `.focus()`.
+    pub fn may_set_caret(self, control_focused: bool) -> bool {
+        control_focused && matches!(self, Self::Focus | Self::Keep)
+    }
+
+    /// Whether a field control may have the DOM focus when the sync ends. When not, the
+    /// sync blurs the control that has it then, read again after the value was written
+    /// rather than taken from the start of the sync.
+    pub fn ends_focused(self) -> bool {
+        matches!(self, Self::Focus | Self::Keep)
+    }
+}
+
+/// The caret (UTF-16) the value sync puts into a control with `setSelectionRange`, or
+/// `None` to leave its selection alone. `current` is the control's value before the sync
+/// and `selection` its selection then (`(None, None)` when not read); `text` and
+/// `cursor` are the app's. The app's caret goes after a new value, and over a collapsed
+/// caret elsewhere in the same text (a click into the drawn composer), never over a
+/// range the user selected, and never unless `may_set_caret`
+/// ([`FieldFocusPlan::may_set_caret`]).
+pub fn caret_for_value_sync(
+    may_set_caret: bool,
+    current: &str,
+    selection: (Option<u32>, Option<u32>),
+    text: &str,
+    cursor: usize,
+) -> Option<u32> {
+    if !may_set_caret {
+        return None;
+    }
+    if current != text {
+        return Some(byte_to_utf16(text, cursor));
+    }
+    match selection {
+        (Some(start), Some(end)) if start == end && utf16_to_byte(current, start) != cursor => {
+            Some(byte_to_utf16(text, cursor))
+        }
+        _ => None,
+    }
+}
+
 /// Whether the shell gives up a composition's state ([`CompositionGuard`],
 /// [`PendingCompositionRead`]) before the app gets `event`: what sends or submits, Enter
 /// (also the key bar's `↵` alone, [`ShellCommand::Enter`], a line break or a send), Esc,
@@ -2774,5 +2859,195 @@ mod tests {
                 false,
             ));
         }
+    }
+
+    const COMPOSER: FieldTarget = FieldTarget {
+        kind: TextKind::Composer,
+        label: "Message",
+        focused: true,
+        auto_focus: false,
+    };
+    const ROOM_FILTER: FieldTarget = FieldTarget {
+        kind: TextKind::Line,
+        label: "Filter rooms",
+        focused: true,
+        auto_focus: false,
+    };
+    const TAP_TEXT: GestureFocus = GestureFocus::GridTap {
+        tapped_text_hit: true,
+    };
+    const TAP_OTHER: GestureFocus = GestureFocus::GridTap {
+        tapped_text_hit: false,
+    };
+
+    #[test]
+    fn a_field_without_the_focus_gets_the_new_value_but_never_a_caret() {
+        // The keyboard is closed and stays closed: a tap on a room (the composer gets
+        // the other room's draft), a tap on "‹ Rooms" (the room filter), a key on the grid,
+        // the Send block, a tick or a Matrix event. Until 1.6.1 the value sync set the
+        // caret all the same, and on iOS that focused the control inside the tap and woke
+        // the keyboard's accessory bar with no keyboard under it.
+        for (before, after) in [(COMPOSER, COMPOSER), (COMPOSER, ROOM_FILTER)] {
+            for gesture in [
+                GestureFocus::None,
+                TAP_OTHER,
+                GestureFocus::KeyOrBar,
+                GestureFocus::Preserve,
+            ] {
+                let plan = field_focus_plan(Some(before), Some(after), gesture, false);
+                assert_eq!(plan, FieldFocusPlan::StayClosed, "{gesture:?}");
+                assert!(!plan.may_set_caret(false), "{gesture:?}");
+                assert!(!plan.ends_focused(), "{gesture:?}");
+                // A new value: the caret is left alone.
+                assert_eq!(
+                    caret_for_value_sync(
+                        plan.may_set_caret(false),
+                        "draft in #rust",
+                        (None, None),
+                        "",
+                        0
+                    ),
+                    None,
+                    "{gesture:?}"
+                );
+                // The same text with the caret elsewhere: also left alone.
+                assert_eq!(
+                    caret_for_value_sync(
+                        plan.may_set_caret(false),
+                        "hello",
+                        (Some(5), Some(5)),
+                        "hello",
+                        0
+                    ),
+                    None,
+                    "{gesture:?}"
+                );
+            }
+        }
+        // With the focus, the same new value would have its caret set.
+        assert_eq!(
+            caret_for_value_sync(true, "draft in #rust", (None, None), "", 0),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn a_field_about_to_be_blurred_gets_no_caret_first() {
+        let palette = FieldTarget {
+            kind: TextKind::Line,
+            label: "Find a command",
+            focused: true,
+            auto_focus: true,
+        };
+        let info_filter = FieldTarget {
+            kind: TextKind::Line,
+            label: "Filter",
+            focused: true,
+            auto_focus: false,
+        };
+        let composer_off = FieldTarget {
+            focused: false,
+            ..COMPOSER
+        };
+        for (before, after, gesture) in [
+            // Room info from the palette: the palette's keyboard is closed.
+            (Some(palette), Some(info_filter), GestureFocus::KeyOrBar),
+            (Some(palette), Some(info_filter), TAP_OTHER),
+            // A tap on the timeline: the composer is not focused any more.
+            (Some(COMPOSER), Some(composer_off), TAP_OTHER),
+            (Some(COMPOSER), Some(composer_off), GestureFocus::None),
+        ] {
+            let plan = field_focus_plan(before, after, gesture, true);
+            assert_eq!(plan, FieldFocusPlan::Release, "{gesture:?}");
+            assert!(!plan.may_set_caret(true), "{gesture:?}");
+            assert!(!plan.ends_focused(), "{gesture:?}");
+            assert_eq!(
+                caret_for_value_sync(plan.may_set_caret(true), "room", (None, None), "", 0),
+                None,
+                "{gesture:?}"
+            );
+        }
+        // No target at all: released too.
+        assert_eq!(
+            field_focus_plan(Some(COMPOSER), None, TAP_OTHER, true),
+            FieldFocusPlan::Release
+        );
+    }
+
+    #[test]
+    fn a_field_the_gesture_focuses_gets_its_caret_only_after_the_focus() {
+        // A tap on the drawn composer with the keyboard closed: `.focus()` comes first,
+        // then the caret; the value sync before it sets none.
+        let plan = field_focus_plan(Some(COMPOSER), Some(COMPOSER), TAP_TEXT, false);
+        assert_eq!(plan, FieldFocusPlan::Focus);
+        assert!(plan.ends_focused());
+        assert!(!plan.may_set_caret(false));
+        assert_eq!(
+            caret_for_value_sync(plan.may_set_caret(false), "", (None, None), "draft", 5),
+            None
+        );
+        // Login: Username -> Password with the keyboard open moves the focus to the
+        // password input; the input gets no caret before it has the focus.
+        let user = FieldTarget {
+            kind: TextKind::Line,
+            label: "Username",
+            focused: true,
+            auto_focus: false,
+        };
+        let pass = FieldTarget {
+            kind: TextKind::Secret { masked: true },
+            label: "Password",
+            focused: true,
+            auto_focus: false,
+        };
+        let swap = field_focus_plan(Some(user), Some(pass), GestureFocus::Preserve, true);
+        assert_eq!(swap, FieldFocusPlan::Focus);
+        assert!(!swap.may_set_caret(false));
+        // A tap on the composer while its control has the focus already: as before.
+        let again = field_focus_plan(Some(COMPOSER), Some(COMPOSER), TAP_TEXT, true);
+        assert_eq!(again, FieldFocusPlan::Focus);
+        assert!(again.may_set_caret(true));
+        assert_eq!(
+            caret_for_value_sync(again.may_set_caret(true), "", (None, None), "draft", 5),
+            Some(5)
+        );
+    }
+
+    #[test]
+    fn a_focused_field_that_keeps_the_focus_follows_the_apps_caret_as_before() {
+        let plan = field_focus_plan(Some(COMPOSER), Some(COMPOSER), GestureFocus::None, true);
+        assert_eq!(plan, FieldFocusPlan::Keep);
+        assert!(plan.ends_focused());
+        assert!(plan.may_set_caret(true));
+        // The other control (the hidden password input) has no focus: no caret.
+        assert!(!plan.may_set_caret(false));
+
+        // A new value: the app's caret, in UTF-16 units.
+        assert_eq!(
+            caret_for_value_sync(true, "hel", (Some(3), Some(3)), "hello", 5),
+            Some(5)
+        );
+        assert_eq!(
+            caret_for_value_sync(true, "", (None, None), "a😀b", 5),
+            Some(3)
+        );
+        // The same text, a collapsed caret elsewhere (a click into the drawn composer).
+        assert_eq!(
+            caret_for_value_sync(true, "hello", (Some(0), Some(0)), "hello", 5),
+            Some(5)
+        );
+        // The same text and caret, a range the user selected, or no selection read.
+        assert_eq!(
+            caret_for_value_sync(true, "hello", (Some(5), Some(5)), "hello", 5),
+            None
+        );
+        assert_eq!(
+            caret_for_value_sync(true, "hello", (Some(0), Some(5)), "hello", 2),
+            None
+        );
+        assert_eq!(
+            caret_for_value_sync(true, "hello", (None, None), "hello", 2),
+            None
+        );
     }
 }
