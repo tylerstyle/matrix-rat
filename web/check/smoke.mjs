@@ -3470,6 +3470,72 @@ if (part("field")) {
     hybridMouse.visible === false && hybridMouse.activeId !== "field-text",
     `coarse=${hybridCoarse}, beforeVis=${hybridBefore.visible}, touch=${hybridTouch.visible}/${hybridTouch.overlay}/${hybridTouch.activeId}, mouse=${hybridMouse.visible}/${hybridMouse.activeId}`);
   await hybrid.close();
+
+  // Task 268: iOS WebKit gives the focus to a text control whose selection is set inside a
+  // tap, which woke the keyboard's accessory bar (^ v ✓) with no keyboard under it.
+  // Headless Chromium does not, so the page does it here: a setSelectionRange on
+  // #field-text or #field-secret without the focus focuses the control first, and is
+  // counted. Taps that leave the keyboard closed (the timeline, "‹ Rooms", a room) give
+  // the field new values but set no such selection and leave no field control focused.
+  const iosBar = await Page.open("field-ios-bar", null, 390, 844);
+  try {
+    await iosBar.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, configuration: "mobile", maxTouchPoints: 2 });
+    await iosBar.size(390, 844, true);
+    await iosBar.navigate(demoUrl);
+    await iosBar.waitText("‹ Rooms");
+    const ig = await iosBar.waitGeometry((x) => x.rows > 25 && fits(x));
+    await iosBar.eval(`(() => {
+      window.__mrSel = { focused: 0, unfocused: 0 };
+      for (const proto of [HTMLTextAreaElement.prototype, HTMLInputElement.prototype]) {
+        const setSelectionRange = proto.setSelectionRange;
+        proto.setSelectionRange = function (...args) {
+          if (this.id === "field-text" || this.id === "field-secret") {
+            if (document.activeElement === this) {
+              window.__mrSel.focused++;
+            } else {
+              window.__mrSel.unfocused++;
+              this.focus();
+            }
+          }
+          return setSelectionRange.apply(this, args);
+        };
+      }
+      return true;
+    })()`);
+    const noField = (f) => f.activeId !== "field-text" && f.activeId !== "field-secret";
+    const iTitle = await iosBar.find("3 Message");
+    const iTapX = ig.term.left + ig.columns * 0.5 * ig.cellW;
+    await iosBar.tap(iTapX, iTitle ? iTitle[1] + ig.cellH : ig.term.top + (ig.rows - 2.5) * ig.cellH, 31);
+    await sleep(100);
+    const iOpen = await iosBar.fieldState();
+    await iosBar.cmd("Input.insertText", { text: "ios-bar-draft" });
+    const iTyped = await iosBar.waitText("ios-bar-draft", 5000);
+    // The timeline: the keyboard closes.
+    await iosBar.tap(iTapX, ig.term.top + ig.rows * 0.35 * ig.cellH, 32);
+    await sleep(150);
+    const iTimeline = await iosBar.fieldState();
+    // "‹ Rooms": the room filter becomes the field's target, a new (empty) value.
+    const iChevron = await iosBar.findInRow("‹ Rooms", 0);
+    if (iChevron) await iosBar.tap(iChevron[0], iChevron[1], 33);
+    const iListed = await iosBar.waitText("1 Rooms", 5000);
+    await sleep(150);
+    const iList = await iosBar.fieldState();
+    // Another room: its composer, without the draft.
+    const iDesign = await iosBar.find("design");
+    if (iDesign) await iosBar.tap(iDesign[0], iDesign[1], 34);
+    const iInDesign = await iosBar.waitFor(
+      (t) => t.split("\n").slice(0, 2).join("\n").includes("#design"), "#design opened", 5000);
+    await sleep(300);
+    const iRoom = await iosBar.fieldState();
+    const iSel = JSON.parse((await iosBar.eval("JSON.stringify(window.__mrSel)")) || "null");
+    ok("iOS accessory bar (Task 268): taps that keep the keyboard closed set no caret in an unfocused field and leave no field control focused",
+      iOpen.activeId === "field-text" && iTyped && !!iSel && iSel.focused > 0 && iSel.unfocused === 0 &&
+      noField(iTimeline) && !!iChevron && iListed && noField(iList) && iList.ta?.value === "" &&
+      !!iDesign && iInDesign && noField(iRoom),
+      `open=${iOpen.activeId || "-"}, timeline=${iTimeline.activeId || "-"}, list=${iList.activeId || "-"}/${JSON.stringify(iList.ta?.value)}, room=${iRoom.activeId || "-"}, sel=${JSON.stringify(iSel)}`);
+  } finally {
+    await iosBar.close();
+  }
 }
 
 // --- 2e. "Enter on phones" (D5) and OnePlus fixes (Task 178) ---

@@ -693,7 +693,11 @@ keyboard is open).
   the field is not composing, the shell writes the value and the caret. It never writes back
   its own `Edit`: iOS autocorrect breaks when the value changes under it. When a target gets
   the focus by a tap in the grid, `field.focus()` runs in that same gesture, so the keyboard
-  opens.
+  opens. The caret is written only into a control that has the focus and keeps it (since
+  1.6.1): iOS gives the focus to a control whose selection is set inside a tap, which woke
+  the keyboard's accessory bar with no keyboard under it; a control that the sync focuses gets
+  its caret after `focus()`, and a sync that leaves no control focused blurs one that has the
+  focus at its end.
 - With the messages in focus, the field shows the draft but is not focused, so a letter
   typed on a phone never reaches the messages' one-key actions. A tap on the field sends
   `FocusText` first (the focus goes to the composer), then the field takes the focus, in the

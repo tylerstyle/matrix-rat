@@ -16,8 +16,8 @@ use web_sys::{
 
 use crate::dom;
 use crate::field::{
-    self, CompositionGuard, FieldElement, FieldMode, FieldPresentation, FieldSelection,
-    FieldTarget, GestureFocus, PendingCompositionRead, PointerModality,
+    self, CompositionGuard, FieldElement, FieldFocusPlan, FieldMode, FieldPresentation,
+    FieldSelection, FieldTarget, GestureFocus, PendingCompositionRead, PointerModality,
 };
 
 /// Live DOM handles and state for the native text field (`Overlay` on phones by default,
@@ -222,9 +222,7 @@ impl TextField {
 
     /// Whether `#field-text` or `#field-secret` currently has DOM focus.
     pub(crate) fn is_dom_focused(&self) -> bool {
-        dom::document()
-            .and_then(|doc| doc.active_element())
-            .is_some_and(|el| el.id() == "field-text" || el.id() == "field-secret")
+        focused_control().is_some()
     }
 
     /// Reads the current value and UTF-8 grapheme-boundary caret offset from whichever
@@ -292,6 +290,10 @@ impl TextField {
     /// composer while Gboard still holds an open word composition). Calls `.focus()`
     /// synchronously when `gesture` warrants it so iOS Safari, iOS Firefox, and Android
     /// Chrome open the soft keyboard inside the user's tap gesture.
+    ///
+    /// What happens to the focus is decided first ([`field::field_focus_plan`]): the value
+    /// sync moves the caret only of a control that has the focus and keeps it, and a sync
+    /// after which no control is meant to have the focus blurs the one that has it then.
     pub(crate) fn sync(
         &self,
         focus: Option<&TextFocus>,
@@ -316,7 +318,10 @@ impl TextField {
             return;
         }
 
-        let was_dom_focused = self.is_dom_focused();
+        // Which control has the focus as the sync begins (nothing before the value sync
+        // below gives a control the focus); read again at the end where none is to keep it.
+        let control_focused = focused_control();
+        let was_dom_focused = control_focused.is_some();
         let classes = self.container.class_list();
         let Some(focus) = focus else {
             self.cancel_composition_state();
@@ -331,9 +336,8 @@ impl TextField {
             let _ = self.secret.set_attribute("hidden", "");
             let _ = self.textarea.remove_attribute("hidden");
             let _ = classes.remove_1("mr-field-line");
-            if was_dom_focused {
-                self.blur_active();
-            }
+            // Read again, not taken from `was_dom_focused`: no control keeps the focus.
+            self.blur_active();
             self.set_overlay_focused(false);
             return;
         };
@@ -359,6 +363,9 @@ impl TextField {
             self.cancel_composition_state();
         }
 
+        // Known before any value is written: whether a control may get its caret now.
+        let plan = field::field_focus_plan(before, after, gesture, was_dom_focused);
+
         match attrs.element {
             FieldElement::SecretInput => {
                 if !self.textarea.value().is_empty() {
@@ -382,7 +389,9 @@ impl TextField {
                 }
                 if !self.composing.get() || target_changed || text_diverged {
                     self.composing.set(false);
-                    sync_input_value(&self.secret, focus.text(), focus.cursor());
+                    let may_set_caret =
+                        plan.may_set_caret(control_focused == Some(FieldElement::SecretInput));
+                    sync_input_value(&self.secret, focus.text(), focus.cursor(), may_set_caret);
                 }
             }
             FieldElement::TextArea => {
@@ -405,29 +414,21 @@ impl TextField {
                 }
                 if !self.composing.get() || target_changed || text_diverged {
                     self.composing.set(false);
-                    sync_textarea_value(&self.textarea, focus.text(), focus.cursor());
+                    let may_set_caret =
+                        plan.may_set_caret(control_focused == Some(FieldElement::TextArea));
+                    sync_textarea_value(
+                        &self.textarea,
+                        focus.text(),
+                        focus.cursor(),
+                        may_set_caret,
+                    );
                 }
             }
         }
 
-        if !focus.focused() {
-            self.cancel_composition_state();
-            if was_dom_focused {
-                self.blur_active();
-            }
-            self.set_overlay_focused(false);
-            return;
-        }
-
-        if field::should_blur_after_gesture(before, after, gesture, was_dom_focused) {
-            self.cancel_composition_state();
-            self.blur_active();
-            self.set_overlay_focused(false);
-            return;
-        }
-
-        if field::should_focus_after_gesture(before, after, gesture, was_dom_focused) {
-            match attrs.element {
+        match plan {
+            FieldFocusPlan::Release => self.cancel_composition_state(),
+            FieldFocusPlan::Focus => match attrs.element {
                 FieldElement::SecretInput => {
                     let _ = self.secret.focus();
                     let pos = field::byte_to_utf16(focus.text(), focus.cursor());
@@ -438,9 +439,18 @@ impl TextField {
                     let pos = field::byte_to_utf16(focus.text(), focus.cursor());
                     let _ = self.textarea.set_selection_range(pos, pos);
                 }
-            }
+            },
+            FieldFocusPlan::Keep | FieldFocusPlan::StayClosed => {}
         }
-        self.set_overlay_focused(self.is_dom_focused());
+        if plan.ends_focused() {
+            self.set_overlay_focused(self.is_dom_focused());
+        } else {
+            // Read again after the value sync, not taken from `was_dom_focused`: a control
+            // that has the focus now (one a browser focused as its value or selection
+            // changed) would hold the keyboard, or its accessory bar, open unasked.
+            self.blur_active();
+            self.set_overlay_focused(false);
+        }
     }
 
     /// Wipes any secret value, disables controls, and blurs on `Shell::stop`.
@@ -479,38 +489,57 @@ fn set_attr_if_changed(el: &Element, name: &str, value: &str) {
     }
 }
 
-fn sync_textarea_value(el: &HtmlTextAreaElement, text: &str, cursor: usize) {
-    let current = el.value();
-    if current != text {
-        el.set_value(text);
-        let pos = field::byte_to_utf16(text, cursor);
-        let _ = el.set_selection_range(pos, pos);
-        return;
+/// Which of the field's controls has the DOM focus, if one has.
+fn focused_control() -> Option<FieldElement> {
+    let active = dom::document().and_then(|doc| doc.active_element())?;
+    match active.id().as_str() {
+        "field-text" => Some(FieldElement::TextArea),
+        "field-secret" => Some(FieldElement::SecretInput),
+        _ => None,
     }
-    // Same text: only move the caret if there is no active selection range and the
-    // engine's caret disagrees with the DOM's (e.g. clicking inside the TUI composer).
-    if let (Ok(Some(start)), Ok(Some(end))) = (el.selection_start(), el.selection_end())
-        && start == end
-        && field::utf16_to_byte(&current, start) != cursor
+}
+
+/// Writes `text` into the `<textarea>` if it differs, and the caret only as
+/// [`field::caret_for_value_sync`] allows (`may_set_caret`: the control has the focus and
+/// keeps it).
+fn sync_textarea_value(el: &HtmlTextAreaElement, text: &str, cursor: usize, may_set_caret: bool) {
+    let current = el.value();
+    let same = current == text;
+    if !same {
+        el.set_value(text);
+    }
+    // The selection of the same text is read only where the caret may move.
+    let selection = if same && may_set_caret {
+        (
+            el.selection_start().ok().flatten(),
+            el.selection_end().ok().flatten(),
+        )
+    } else {
+        (None, None)
+    };
+    if let Some(pos) = field::caret_for_value_sync(may_set_caret, &current, selection, text, cursor)
     {
-        let pos = field::byte_to_utf16(text, cursor);
         let _ = el.set_selection_range(pos, pos);
     }
 }
 
-fn sync_input_value(el: &HtmlInputElement, text: &str, cursor: usize) {
+/// As [`sync_textarea_value`], for the secret `<input>`.
+fn sync_input_value(el: &HtmlInputElement, text: &str, cursor: usize, may_set_caret: bool) {
     let current = el.value();
-    if current != text {
+    let same = current == text;
+    if !same {
         el.set_value(text);
-        let pos = field::byte_to_utf16(text, cursor);
-        let _ = el.set_selection_range(pos, pos);
-        return;
     }
-    if let (Ok(Some(start)), Ok(Some(end))) = (el.selection_start(), el.selection_end())
-        && start == end
-        && field::utf16_to_byte(&current, start) != cursor
+    let selection = if same && may_set_caret {
+        (
+            el.selection_start().ok().flatten(),
+            el.selection_end().ok().flatten(),
+        )
+    } else {
+        (None, None)
+    };
+    if let Some(pos) = field::caret_for_value_sync(may_set_caret, &current, selection, text, cursor)
     {
-        let pos = field::byte_to_utf16(text, cursor);
         let _ = el.set_selection_range(pos, pos);
     }
 }
