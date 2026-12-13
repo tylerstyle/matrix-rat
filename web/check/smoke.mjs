@@ -10757,7 +10757,8 @@ if (sessionUrl && part("video-poster")) {
 
 // A 50 MB video sent in an encrypted room grew the browser's wasm memory by 27 times its
 // size (1.4.3: the SDK's IndexedDB media store encodes a file it keeps as a JSON array of
-// numbers, encrypted, in base64), and an iPhone killed the page. Here two such files
+// numbers, encrypted, in base64), and an iPhone killed the page. Here two files of
+// 20 MB (`BIG_FILE`, the largest that still takes this way since 1.6.1; 50 MB before)
 // are sent one after the other, and the growth of the wasm memory (which never shrinks)
 // is held to a bound. The page's own fetch answers the upload itself (and the question
 // of the limit), so the file never leaves the page (the big-upload part sends one to
@@ -10871,7 +10872,7 @@ if (sessionUrl && part("send-memory")) {
   })();`;
   // SMOKE_SEND_MB: another size, for its numbers (the bounds are for large files, of
   // 20 MB and more: a send's fixed cost of some 10 to 15 MB weighs on smaller ones).
-  const SIZE = Math.round(Number(process.env.SMOKE_SEND_MB || 50) * 1e6);
+  const SIZE = Math.round(Number(process.env.SMOKE_SEND_MB || 20) * 1e6);
   const SMALL_ONE = 3_000_000;
   const dir = mkdtempSync(join(tmpdir(), "mr-send-memory-"));
   let bobAuth = null;
@@ -11146,11 +11147,12 @@ if (sessionUrl && part("send-memory")) {
 
 // --- 5a-5c. Sending a big file around the send queue (big-upload) -------------------
 
-// A file over 50 MB (`BIG_FILE`) is never held whole in the page (1.6): its slices are
-// read, encrypted in Rust as they come and gathered in a Blob, which the page uploads
-// with its own XMLHttpRequest; the message about it then goes through the send queue.
-// Here bob sends a 70 MB file of random bytes into an encrypted room, against the real
-// dev homeserver (which must take 100 MiB: scripts/dev-homeserver.sh sets it). Checked:
+// A file over 20 MB (`BIG_FILE`; 50 MB in 1.6.0) is never held whole in the page: its
+// slices are read, encrypted in Rust as they come and gathered in a Blob, which the page
+// uploads with its own XMLHttpRequest; the message about it then goes through the send
+// queue. Here bob sends a 30 MB file of random bytes (between the old cut-off and the
+// new one) into an encrypted room, against the real dev homeserver (which must take
+// 100 MiB: scripts/dev-homeserver.sh sets it). Checked:
 // it went that way (one XHR upload of all of it, no upload of it by the SDK), its place
 // in the chat said how far it was, the wasm memory hardly grew, and alice's own session,
 // on another page, shows the message, downloads the file and decrypts it whole (the
@@ -11225,7 +11227,7 @@ if (sessionUrl && part("big-upload")) {
       return answer;
     };
   })();`;
-  const SIZE = Math.round(Number(process.env.SMOKE_BIG_MB || 70) * 1e6);
+  const SIZE = Math.round(Number(process.env.SMOKE_BIG_MB || 30) * 1e6);
   const NAME = "big-upload.bin";
   // The file's name is the user's: it must reach no console line.
   secrets.push(NAME);

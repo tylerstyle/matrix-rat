@@ -64,7 +64,7 @@ pub fn check_size(size: f64, limit: u64) -> SizeDecision {
 }
 
 /// Whether a file of `size` bytes (within what the app sends) is read into memory whole:
-/// up to `BIG_FILE` (about 50 MB). A larger one is not read here at all: the page holds
+/// up to `BIG_FILE` (20 MB). A larger one is not read here at all: the page holds
 /// it (`PickedFile`), and the app reads it in slices as it sends it.
 pub fn read_whole(size: u64) -> bool {
     size <= matrix_rat_engine::engine::BIG_FILE
@@ -237,14 +237,17 @@ mod tests {
         assert!(exceeds_limit(BROWSER_SEND_LIMIT + 1, BROWSER_SEND_LIMIT));
     }
 
-    /// Up to about 50 MB a file is read whole (and goes through the send queue); a larger
-    /// one is held by the page and read in slices as it is sent.
+    /// Up to 20 MB a file is read whole (and goes through the send queue); a larger one is
+    /// held by the page and read in slices as it is sent (1.6.1: 50 MB before, the user's
+    /// decision after a 79 MB upload from an iPhone).
     #[test]
     fn only_files_up_to_big_file_are_read_whole() {
-        assert_eq!(BIG_FILE, 50_000_000);
+        assert_eq!(BIG_FILE, 20_000_000);
         assert!(read_whole(0));
         assert!(read_whole(BIG_FILE));
         assert!(!read_whole(BIG_FILE + 1));
+        assert!(!read_whole(30_000_000));
+        assert!(!read_whole(50_000_000));
         assert!(!read_whole(70_000_000));
     }
 
