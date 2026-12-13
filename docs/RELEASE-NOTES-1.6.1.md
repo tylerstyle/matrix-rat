@@ -48,3 +48,7 @@ in the app added to the iPhone's Home Screen, against a server that runs
   longer moves the cursor in the text field while the field is not in use, which could
   bring the bar back, and it checks the screen's size again after the field lets go and
   a few times a second, so a missed change is caught.
+
+Neither could be made to happen on demand, and neither happens outside Safari on iOS. Both
+fixes were checked in a desktop browser made to behave as iOS does at that point; they
+were not tried on an iPhone or iPad before this release.
