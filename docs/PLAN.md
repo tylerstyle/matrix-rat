@@ -225,7 +225,7 @@ it would ship: the user, 2026-11-20); the plans of 1.1.0 to 1.5.0 in
 [`history/1.3-plan.md`](history/1.3-plan.md), [`history/1.4-plan.md`](history/1.4-plan.md) and
 [`history/1.5-plan.md`](history/1.5-plan.md).
 
-### 6.1 1.6 (merged on main, release check under way)
+### 6.1 1.6 (released: 1.6.0 on 2026-12-12, 1.6.1 on 2026-12-13)
 
 Decided by the user on 2026-12-11 ("Sounds all very good. Do it!"), after a joint proposal by both agents (an audit
 of dependencies, the server and Matrix, then the feature-parity list of 2026-12-09) and a round of questions on every
@@ -278,8 +278,8 @@ merged on main on 2026-12-11 and 12-12, each reviewed by the other agent (`docs/
    "Accept" for an unverified person (pinning the new identity), "Withdraw verification" for a verified one; one
    acceptance per person counts in every room (a bridge that resets its keys shows up in many rooms at once). From
    `Room::subscribe_to_identity_status_changes`.
-10. **Big uploads in the browser, and 100 MiB on the server.** Files above about 50 MB (the figure set by a
-    measurement on the iPhone) take a new path: slices of the picked file are encrypted in Rust (AES-CTR, with the
+10. **Big uploads in the browser, and 100 MiB on the server.** Files above 20 MB (50 MB in 1.6.0; lowered in 1.6.1
+    once a 79 MB upload had worked on the user's iPhone, see below) take a new path: slices of the picked file are encrypted in Rust (AES-CTR, with the
     SHA-256 over the ciphertext kept as it goes), gathered in a `Blob`, and sent with `fetch` and the session's
     token, around the SDK's send queue (Safari and Firefox cannot stream a request body; as built, with
     `XMLHttpRequest`, which reports the upload's progress); the message then goes
@@ -306,6 +306,20 @@ merged on main on 2026-12-11 and 12-12, each reviewed by the other agent (`docs/
     - "Notifications when closed" in the browser app's settings, off until it is switched on, on each device (iOS
       asks for permission only after a tap, and only for an app on the Home Screen, iOS 16.4 and later). Logging out
       removes that device's pusher.
+
+**1.6.1 (2026-12-13), from use on the user's iPhone and iPad.** After 1.6.0 both new browser features were tried in
+the Home Screen app: a push arrived, and a 79 MB video went out and plays on the desktop and inline on the iPad. The
+point release takes three things (the user, 2026-12-12 and 12-13; plan: a joint proposal of both agents):
+- **Room pictures as images.** After opening a room and leaving it quickly, room pictures in the list showed other
+  rooms' pictures, one torn across, until the app was restarted (Safari on iOS; no canvas has been shared between
+  pictures since 1.4.3). Each picture is now an `<img>` on a PNG `blob:` URL made once per picture, with no
+  `<canvas>` and no `putImageData` for pictures; leaving a room also lets go of its pictures in a safer order.
+- **The keyboard on iOS.** The keyboard's accessory bar (`^ v ✓`) could stay on screen with no keyboard, and a blank
+  band the keyboard's height could stay after it closed. The field's caret is set only on a field that has the
+  focus and keeps it; the screen's size is checked again after the field lets go of the focus and on the app's tick.
+- **Big uploads from 20 MB** (item 10): the send queue's way takes some five times a file's size at once (273 MB of
+  the app's memory for a 50 MB file in the browser check); the new way about 2 MB. Files of 20 to 50 MB lose the
+  send queue's retry after a reload.
 
 ### 6.2 Later, after 1.0.0 or by demand
 
