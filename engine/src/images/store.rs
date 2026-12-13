@@ -10,7 +10,7 @@ use std::time::Duration;
 
 #[cfg(not(target_family = "wasm"))]
 use image::imageops::FilterType;
-use image::{DynamicImage, RgbaImage};
+use image::{DynamicImage, ImageEncoder, RgbaImage};
 use ratatui::buffer::Cell;
 use ratatui::layout::Rect;
 #[cfg(not(target_family = "wasm"))]
@@ -1142,14 +1142,13 @@ impl ImageStore {
         self.emote_rev += 1;
     }
 
-    /// Releases cached inline browser bitmaps when leaving a room, keeping learned
-    /// dimensions, avatars, emotes, and any open viewer bitmap intact.
+    /// Releases cached inline browser bitmaps and drops in-flight inline fetches when
+    /// leaving a room, keeping learned dimensions, avatars, emotes, and any open viewer
+    /// bitmap intact.
     pub fn release_inline_bitmaps(&mut self) {
-        let mut dropped_pending_keys = std::collections::HashSet::new();
         let mut dropped_ids = std::collections::HashSet::new();
         self.pending_decodes.retain(|&id, pending| {
             if !pending.full {
-                dropped_pending_keys.insert(pending.key.clone());
                 dropped_ids.insert(id);
                 self.released_bitmaps.push(id);
                 self.picture_retries.remove(&id);
@@ -1167,22 +1166,24 @@ impl ImageStore {
                 )
             });
         }
-        self.entries.retain(|key, entry| {
-            if let State::Ready {
+        self.requests.retain(|req| req.full);
+        self.entries.retain(|_, entry| match &mut entry.state {
+            State::Ready {
                 bitmap_id: Some(id),
                 encoded,
                 ..
-            } = &mut entry.state
-            {
+            } => {
                 let id = *id;
                 Self::discard(&mut self.garbage, encoded.take());
                 self.released_bitmaps.push(id);
                 self.picture_retries.remove(&id);
                 false
-            } else {
-                !(matches!(entry.state, State::Loading { .. })
-                    && dropped_pending_keys.contains(key))
             }
+            State::Loading { .. } => false,
+            State::Ready {
+                bitmap_id: None, ..
+            }
+            | State::Failed(_) => true,
         });
     }
 
@@ -1725,11 +1726,31 @@ impl ImageStore {
         &self.avatar_placements
     }
 
-    /// Decoded RGBA8 pixels `(width, height, rgba_bytes)` for an active browser avatar
-    /// `id`, or `None` if evicted or unknown.
-    pub fn avatar_rgba(&self, id: u64) -> Option<(u32, u32, &[u8])> {
+    /// Whether a cached browser avatar `id` is still held in the store (not evicted or cleared).
+    pub fn has_avatar(&self, id: u64) -> bool {
+        self.avatar_by_id.contains_key(&id)
+    }
+
+    /// PNG-encoded bytes for an active browser avatar `id`, or `None` if evicted or unknown.
+    pub fn avatar_png(&self, id: u64) -> Option<Vec<u8>> {
         let img = self.avatar_by_id.get(&id)?.as_rgba8()?;
-        Some((img.width(), img.height(), img.as_raw()))
+        if img.width() == 0 || img.height() == 0 {
+            return None;
+        }
+        let mut out = Vec::new();
+        image::codecs::png::PngEncoder::new_with_quality(
+            &mut out,
+            image::codecs::png::CompressionType::Fast,
+            image::codecs::png::FilterType::Sub,
+        )
+        .write_image(
+            img.as_raw(),
+            img.width(),
+            img.height(),
+            image::ExtendedColorType::Rgba8,
+        )
+        .ok()?;
+        Some(out)
     }
 
     /// The addresses asked for since the last call, for the worker.
@@ -1750,7 +1771,7 @@ impl ImageStore {
             Ok(decoded) => {
                 avatar.failures = 0;
                 if self.platform.is_browser() {
-                    // Keep one RGBA8 pixel format on the browser so `avatar_rgba()` is zero-copy.
+                    // Keep one RGBA8 pixel format on the browser so `avatar_png()` encodes directly.
                     let pixels = if decoded.pixels.as_rgba8().is_some() {
                         decoded.pixels
                     } else {
@@ -3916,10 +3937,14 @@ mod tests {
         assert_eq!(p_user.kind, AvatarKind::User);
         assert_ne!(p_room.id, p_user.id);
 
-        let (rw, rh, rbytes) = store.avatar_rgba(p_room.id).unwrap();
-        assert_eq!((rw, rh, rbytes.len()), (96, 96, 96 * 96 * 4));
-        let (uw, uh, ubytes) = store.avatar_rgba(p_user.id).unwrap();
-        assert_eq!((uw, uh, ubytes.len()), (64, 64, 64 * 64 * 4));
+        assert!(store.has_avatar(p_room.id));
+        assert!(store.has_avatar(p_user.id));
+        let room_png = store.avatar_png(p_room.id).unwrap();
+        let room_dec = image::load_from_memory(&room_png).unwrap().to_rgba8();
+        assert_eq!((room_dec.width(), room_dec.height()), (96, 96));
+        let user_png = store.avatar_png(p_user.id).unwrap();
+        let user_dec = image::load_from_memory(&user_png).unwrap().to_rgba8();
+        assert_eq!((user_dec.width(), user_dec.height()), (64, 64));
 
         // Privacy: Debug of both store and placements never reveals mxc:// URLs.
         let debug_text = format!("{store:?} {:?}", store.avatar_placements());
@@ -3937,7 +3962,8 @@ mod tests {
             true,
         ));
         assert!(store.avatar_placements().is_empty());
-        assert!(store.avatar_rgba(p_room.id).is_some());
+        assert!(store.has_avatar(p_room.id));
+        assert!(store.avatar_png(p_room.id).is_some());
 
         // Occluding a rectangle drops only intersecting placements.
         store.begin_frame();
@@ -3975,7 +4001,8 @@ mod tests {
             );
             store.on_avatar(&filler, Ok(decoded(16, 16)));
         }
-        assert!(store.avatar_rgba(evicted_id).is_none());
+        assert!(!store.has_avatar(evicted_id));
+        assert!(store.avatar_png(evicted_id).is_none());
         assert!(store.avatar_by_id.len() <= AVATAR_ENTRIES);
 
         // Re-fetching the evicted URL allocates a strictly newer id.
@@ -4000,7 +4027,8 @@ mod tests {
         ));
         let new_id = store.avatar_placements()[0].id;
         assert!(new_id > evicted_id);
-        assert!(store.avatar_rgba(new_id).is_some());
+        assert!(store.has_avatar(new_id));
+        assert!(store.avatar_png(new_id).is_some());
 
         // Disabling browser avatars clears active placements immediately.
         store.set_browser_avatars(false);
@@ -4012,7 +4040,8 @@ mod tests {
         // `clear()` (logout) wipes placements and cached pixel handles.
         store.clear();
         assert!(store.avatar_placements().is_empty());
-        assert!(store.avatar_rgba(new_id).is_none());
+        assert!(!store.has_avatar(new_id));
+        assert!(store.avatar_png(new_id).is_none());
     }
 
     #[test]
@@ -4052,8 +4081,11 @@ mod tests {
         let id = web_store.avatar_placements()[0].id;
         assert_ne!(id, 0);
         assert_eq!(web_store.avatar_by_id.len(), 1);
-        let (w, h, rgba) = web_store.avatar_rgba(id).expect("browser RGBA8 lookup");
-        assert_eq!((w, h, rgba.len()), (32, 32, 32 * 32 * 4));
+        assert!(web_store.has_avatar(id));
+        let png = web_store.avatar_png(id).expect("browser PNG lookup");
+        let dec = image::load_from_memory(&png).unwrap().to_rgba8();
+        assert_eq!((dec.width(), dec.height()), (32, 32));
+        assert_eq!(dec.get_pixel(0, 0).0, [12, 34, 56, 255]);
     }
 
     #[test]
@@ -4723,5 +4755,65 @@ mod tests {
         ));
         assert!(store.avatars.contains_key("mxc://example.org/av"));
         assert!(store.emotes.contains_key("mxc://example.org/em"));
+    }
+
+    #[test]
+    fn release_inline_bitmaps_drops_in_flight_loading_so_late_image_bytes_are_ignored() {
+        let mut store = ImageStore::new(Graphics::halfblocks());
+        store.set_platform(Platform::Browser);
+        store.set_browser_metrics(9.0, 18.0, 2.0, (800.0, 600.0));
+
+        // 1. Inline image requested (in-flight FetchImage at worker; NOT yet in pending_decodes).
+        let fetching = remote_image("mxc://example.org/in-flight-fetch", Some((400, 300)));
+        store.begin_frame();
+        store.request(&fetching);
+        let _ = store.take_requests();
+        assert!(store.is_loading(&fetching.key));
+
+        // 2. Queued inline request not yet drained + open viewer request (full = true).
+        let queued = remote_image("mxc://example.org/queued-fetch", Some((200, 200)));
+        store.request(&queued);
+        let viewer = remote_image("mxc://example.org/viewer-loading", Some((800, 600)));
+        store.open_viewer(&viewer);
+
+        // Leave the room before worker replies.
+        store.release_inline_bitmaps();
+
+        // Queued inline FetchImage was dropped; viewer's full=true FetchImage stayed.
+        let reqs = store.take_requests();
+        assert_eq!(reqs.len(), 1);
+        assert!(reqs[0].full);
+        assert_eq!(reqs[0].key, viewer.key);
+
+        // Both inline State::Loading entries are gone.
+        assert!(!store.entries.contains_key(&fetching.key));
+        assert!(!store.entries.contains_key(&queued.key));
+
+        // Late MatrixEvent::ImageBytes for the left room is ignored (no DecodeImage emitted).
+        store.on_image_bytes(
+            &fetching.key,
+            false,
+            vec![1, 2, 3],
+            "image/png",
+            (400, 300),
+            (320, 240),
+        );
+        assert!(store.take_os_requests().is_empty());
+        assert!(store.pending_decodes.is_empty());
+        assert!(!store.entries.contains_key(&fetching.key));
+
+        // Late ImageBytes for the still-open viewer still decodes normally.
+        store.on_image_bytes(
+            &viewer.key,
+            true,
+            vec![4, 5, 6],
+            "image/png",
+            (800, 600),
+            (800, 600),
+        );
+        assert!(matches!(
+            store.take_os_requests().as_slice(),
+            [OsRequest::DecodeImage { .. }]
+        ));
     }
 }

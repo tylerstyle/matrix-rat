@@ -74,6 +74,7 @@ web-sys = { version = "0.3.107", features = [
   "HtmlCanvasElement",
   "HtmlCollection",
   "HtmlElement",
+  "HtmlImageElement",
   "HtmlInputElement",
   "HtmlMediaElement",
   "HtmlTextAreaElement",

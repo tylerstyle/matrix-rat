@@ -6,7 +6,88 @@ use std::collections::{HashMap, HashSet};
 
 use matrix_rat_engine::engine::{App, PictureKind, PicturePlacement};
 
-use crate::avatars::BackingScale;
+/// Quantized cell-metric and DPR snapshot used to skip steady-frame DOM work when
+/// neither placements nor backing pixel density changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackingScale {
+    cell_w_bits: u32,
+    cell_h_bits: u32,
+    dpr_bits: u64,
+}
+
+impl BackingScale {
+    pub fn new(cell_w: f32, cell_h: f32, dpr: f64) -> Self {
+        let cw = if cell_w.is_finite() && cell_w > 0.0 {
+            cell_w
+        } else {
+            0.0
+        };
+        let ch = if cell_h.is_finite() && cell_h > 0.0 {
+            cell_h
+        } else {
+            0.0
+        };
+        let dpr = if dpr.is_finite() && dpr > 0.0 {
+            dpr
+        } else {
+            1.0
+        };
+        Self {
+            cell_w_bits: cw.to_bits(),
+            cell_h_bits: ch.to_bits(),
+            dpr_bits: dpr.to_bits(),
+        }
+    }
+
+    pub fn cell_w(self) -> f32 {
+        f32::from_bits(self.cell_w_bits)
+    }
+
+    pub fn cell_h(self) -> f32 {
+        f32::from_bits(self.cell_h_bits)
+    }
+
+    pub fn dpr(self) -> f64 {
+        f64::from_bits(self.dpr_bits)
+    }
+}
+
+/// Pure state for `listen::DprWatch`: tracks which `devicePixelRatio` the active one-shot
+/// `matchMedia("(resolution: <dpr>dppx)")` listener is armed for and whether its `change`
+/// event has already consumed it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DprWatchState {
+    armed_dpr_bits: Option<u64>,
+    consumed: bool,
+}
+
+impl DprWatchState {
+    /// Marks the active one-shot listener as consumed when its `change` event fires.
+    pub fn on_fired(&mut self) {
+        self.consumed = true;
+    }
+
+    /// Clears the watched state (on shell stop or before removing the listener).
+    pub fn clear(&mut self) {
+        self.armed_dpr_bits = None;
+        self.consumed = false;
+    }
+
+    /// Returns `true` if a fresh `matchMedia` listener must be armed for `dpr`: whenever
+    /// none is armed, `dpr` changed, or the previous one-shot listener was consumed (even
+    /// if DPR moved `A -> B -> A` before the handler ran).
+    pub fn needs_arm(&self, dpr: f64) -> bool {
+        let dpr = BackingScale::new(1.0, 1.0, dpr).dpr();
+        self.consumed || self.armed_dpr_bits != Some(dpr.to_bits())
+    }
+
+    /// Records that a fresh one-shot listener is now armed for `dpr`.
+    pub fn mark_armed(&mut self, dpr: f64) {
+        let dpr = BackingScale::new(1.0, 1.0, dpr).dpr();
+        self.armed_dpr_bits = Some(dpr.to_bits());
+        self.consumed = false;
+    }
+}
 
 /// Stable key for reusing a `<canvas class="mr-picture">` across frames (such as scrolling
 /// a room timeline). Moving a whole picture across grid cells updates only CSS custom
@@ -129,7 +210,7 @@ pub fn play_badge(
 /// for a picture of `src_w × src_h` pixels placed in `w × total_rows` grid cells, showing
 /// only the visible band `[skip .. skip + h)` at `scale`.
 ///
-/// Unlike avatars (`cover_crop`), pictures are NEVER cropped to fill: the full unclipped
+/// Unlike avatars (CSS `object-fit: cover`), pictures are NEVER cropped to fill: the full unclipped
 /// image is `contain`-fitted proportionally inside `(w * cell_w * dpr, total_rows * cell_h * dpr)`,
 /// centered within the full box, and intersected with the visible row band `[skip, skip + h)`.
 /// Canvas backing dimensions `(canvas_w, canvas_h)` keep the visible CSS box's aspect ratio
@@ -608,6 +689,16 @@ impl<S> PictureSlots<S> {
         self.last_viewer_transform = ViewerTransform::default();
     }
 
+    /// Immediately destroys every active picture `<canvas>` whose bitmap `id` is being
+    /// released (e.g. fast room leave) before closing its backing `ImageBitmap`.
+    pub fn release_ids<O: PictureSlotOps<S>>(&mut self, ids: &[u64], ops: &mut O) {
+        if ids.is_empty() {
+            return;
+        }
+        self.destroy_slots_for_ids(ids, ops);
+        self.last_placements.retain(|p| !ids.contains(&p.id));
+    }
+
     /// Whether `dpr` differs from the backing scale last synced while at least one picture
     /// slot is active.
     pub fn dpr_changed(&self, dpr: f64) -> bool {
@@ -628,15 +719,15 @@ impl<S> PictureSlots<S> {
         self.slots.keys().any(|k| k.id == id)
     }
 
-    fn destroy_failed_slots<O: PictureSlotOps<S>>(&mut self, failed: &[u64], ops: &mut O) {
-        if failed.is_empty() {
+    fn destroy_slots_for_ids<O: PictureSlotOps<S>>(&mut self, ids: &[u64], ops: &mut O) {
+        if ids.is_empty() {
             return;
         }
         let doomed: Vec<PictureCanvasKey> = self
             .slots
             .keys()
             .copied()
-            .filter(|k| failed.contains(&k.id))
+            .filter(|k| ids.contains(&k.id))
             .collect();
         for key in doomed {
             if let Some(slot) = self.slots.remove(&key) {
@@ -729,7 +820,7 @@ impl<S> PictureSlots<S> {
                     record_failed(&mut failed, key.id);
                 }
             }
-            self.destroy_failed_slots(&failed, ops);
+            self.destroy_slots_for_ids(&failed, ops);
             self.last_scale = Some(scale);
             self.last_theme_rev = Some(theme_rev);
             self.last_viewer_transform = viewer_transform;
@@ -797,7 +888,7 @@ impl<S> PictureSlots<S> {
             }
         }
 
-        self.destroy_failed_slots(&failed, ops);
+        self.destroy_slots_for_ids(&failed, ops);
         self.last_scale = Some(scale);
         self.last_theme_rev = Some(theme_rev);
         self.last_viewer_transform = viewer_transform;
@@ -1258,5 +1349,62 @@ mod tests {
             &mut ops,
         );
         assert_eq!((ops.creates, ops.repaints), (2, 1));
+    }
+
+    #[test]
+    fn release_ids_destroys_only_matching_slots_and_resyncs_cleanly() {
+        let mut slots = PictureSlots::default();
+        let mut ops = FakeOps::default();
+        let mut host = FakeHost {
+            placements: vec![
+                inline(10, 26, 2, 20, 6, 0, 6),
+                inline(20, 26, 10, 20, 6, 0, 6),
+            ],
+            sizes: HashMap::from([(10, (400, 300)), (20, (400, 300))]),
+            failed: Vec::new(),
+            succeeded: Vec::new(),
+        };
+        let ident = ViewerTransform::default();
+        slots.sync_with_host(&mut host, (9.0, 18.0), 2.0, 1, ident, &mut ops);
+        assert_eq!(slots.len(), 2);
+        assert_eq!(ops.destroys, 0);
+
+        // Fast room leave releases inline picture 10 before the next animation frame draws.
+        slots.release_ids(&[10], &mut ops);
+        assert_eq!(slots.len(), 1);
+        assert!(!slots.contains_id(10));
+        assert!(slots.contains_id(20));
+        assert_eq!(ops.destroys, 1);
+
+        // Next frame only carries remaining picture 20: steady, zero extra DOM churn.
+        host.placements = vec![inline(20, 26, 10, 20, 6, 0, 6)];
+        slots.sync_with_host(&mut host, (9.0, 18.0), 2.0, 1, ident, &mut ops);
+        assert_eq!((ops.creates, ops.destroys), (2, 1));
+
+        // Re-entering a room that places 10 again creates it cleanly.
+        host.placements = vec![
+            inline(10, 26, 2, 20, 6, 0, 6),
+            inline(20, 26, 10, 20, 6, 0, 6),
+        ];
+        slots.sync_with_host(&mut host, (9.0, 18.0), 2.0, 1, ident, &mut ops);
+        assert_eq!(slots.len(), 2);
+        assert_eq!(ops.creates, 3);
+    }
+
+    #[test]
+    fn dpr_watch_state_rearms_after_consumed_even_on_a_b_a_transition() {
+        let mut watch = DprWatchState::default();
+        assert!(watch.needs_arm(2.0));
+        watch.mark_armed(2.0);
+        assert!(!watch.needs_arm(2.0));
+        assert!(watch.needs_arm(1.0));
+
+        watch.on_fired();
+        assert!(watch.needs_arm(2.0));
+        watch.mark_armed(2.0);
+        assert!(!watch.needs_arm(2.0));
+
+        watch.clear();
+        assert!(watch.needs_arm(2.0));
     }
 }

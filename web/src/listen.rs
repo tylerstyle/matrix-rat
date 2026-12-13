@@ -20,12 +20,12 @@ use web_sys::{
     PageTransitionEvent, PointerEvent, TouchEvent, VisualViewport, WheelEvent,
 };
 
-use crate::avatars::DprWatchState;
 use crate::dom;
 use crate::field::{BeforeInputAction, FieldKeyAction, FieldSelection, GestureFocus};
 use crate::files_dom;
 use crate::keys::{self, KeyDown, ReloadButtonKey};
 use crate::notify_dom;
+use crate::pictures::DprWatchState;
 use crate::pointer::{self, PinchStart, PinchZoom, TouchEffect, TouchGesture, WheelScroll};
 use crate::shell::{Shell, Work};
 use crate::viewport;
@@ -606,7 +606,7 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
             move |_| shell.update_coarse_pointer(dom::coarse_pointer())
         })?;
     }
-    // Repaint avatar canvases when `devicePixelRatio` changes without a viewport resize
+    // Repaint picture canvases when `devicePixelRatio` changes without a viewport resize
     // (window dragged to another monitor, or browser zoom).
     shell.arm_dpr_watch();
 
