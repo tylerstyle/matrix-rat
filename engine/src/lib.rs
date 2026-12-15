@@ -143,6 +143,7 @@ pub mod engine {
     pub use crate::composer::floor_grapheme;
     pub use crate::config::Config;
     pub use crate::doctor::StorageEstimate;
+    pub use crate::highlight::{MAX_SYNTAX_PACK_BYTES, SyntaxPackError, install_syntaxes};
     // The browser's page plays videos in an overlay of its own: what it is asked
     // (`OsRequest::UnlockVideo`, `OsRequest::PlayVideo`, `OsRequest::CloseVideo`,
     // `OsRequest::ReleaseVideo`), what it can play, and what it answers (`App::on_video`).
@@ -170,7 +171,7 @@ pub mod engine {
     };
     pub use crate::keybar::{BarKey, LatchState, ModifierLatch};
     pub use crate::matrix::{
-        MatrixEvent, MatrixHandle, Notice, SecretStoreMode, WorkerOptions, spawn_with,
+        MatrixEvent, MatrixHandle, Notice, SecretStoreMode, SyncStatus, WorkerOptions, spawn_with,
     };
     pub use crate::shell::held_events::HeldEvents;
     pub use crate::upload::{

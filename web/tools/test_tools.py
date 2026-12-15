@@ -33,10 +33,12 @@ import precompress
 
 VALID_PNG = post_build.PNG_MAGIC + b"\x00\x00\x00\rIHDR" + b"\x00" * 16
 VALID_WASM = check_dist.WASM_MAGIC + b"\x01\x00\x00\x00" + b"\x00" * (120 * 1024)
+FAKE_SYNTAXES = b"fake-syntect-default-newlines-packdump" * 64
 SW_TEMPLATE = (
     '"use strict";\n'
     'const BUILD = /* build */ "";\n'
     "const FILES = /* files */ [];\n"
+    "const ON_DEMAND = /* on_demand */ [];\n"
 )
 
 
@@ -72,6 +74,17 @@ def make_fake_repo(
         encoding="utf-8",
     )
     (root / "web" / "sw.js").write_text(SW_TEMPLATE, encoding="utf-8")
+    (root / "fake-syntaxes.packdump").write_bytes(FAKE_SYNTAXES)
+
+
+def fake_build_env(root: Path, extra: dict[str, str] | None = None) -> dict[str, str]:
+    return {
+        "TRUNK_PUBLIC_URL": "/matrix-rat/",
+        "MATRIX_RAT_BUILD_COMMIT": "1a2b3c4",
+        "MATRIX_RAT_BUILD_TIME": "2026-11-28T20:00Z",
+        "MATRIX_RAT_SYNTAXES_PACKDUMP": str(root / "fake-syntaxes.packdump"),
+        **(extra or {}),
+    }
 
 
 def make_staged_site(stage: Path, public_url: str = "/matrix-rat/") -> None:
@@ -103,6 +116,7 @@ def make_staged_site(stage: Path, public_url: str = "/matrix-rat/") -> None:
     <meta name="build" content="" />
     <meta name="build-time" content="" />
     <meta name="preview" content="" />
+    <meta name="syntaxes" content="" />
     <title>matrix-rat</title>
     <link rel="manifest" href="manifest.webmanifest" />
     <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png" />
@@ -277,12 +291,7 @@ class PostBuildAndCheckDistTests(unittest.TestCase):
         stage = td / "dist"
         make_fake_repo(root)
         make_staged_site(stage, public_url=public_url)
-        env = {
-            "TRUNK_PUBLIC_URL": public_url,
-            "MATRIX_RAT_BUILD_COMMIT": "1a2b3c4",
-            "MATRIX_RAT_BUILD_TIME": "2026-11-28T20:00Z",
-            **(env_extra or {}),
-        }
+        env = fake_build_env(root, {"TRUNK_PUBLIC_URL": public_url, **(env_extra or {})})
         post_build.run_post_build(stage, root, env)
         check_dist.write_sums(stage)
         return stage
@@ -346,13 +355,13 @@ class PostBuildAndCheckDistTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td) / "repo"
             make_fake_repo(root)
-            base_env = {
-                "TRUNK_PUBLIC_URL": "/matrix-rat/",
-                "MATRIX_RAT_BUILD_COMMIT": "1a2b3c4",
-                "MATRIX_RAT_BUILD_TIME": "2026-11-28T20:00Z",
-                # nix-shell sets SOURCE_DATE_EPOCH=315532800 (1980); post_build must ignore it.
-                "SOURCE_DATE_EPOCH": "315532800",
-            }
+            base_env = fake_build_env(
+                root,
+                {
+                    # nix-shell sets SOURCE_DATE_EPOCH=315532800 (1980); post_build must ignore it.
+                    "SOURCE_DATE_EPOCH": "315532800",
+                },
+            )
             rel_stage = Path(td) / "rel"
             prev_stage = Path(td) / "prev"
             make_staged_site(rel_stage)
@@ -396,11 +405,7 @@ class PostBuildAndCheckDistTests(unittest.TestCase):
             make_staged_site(stage)
             (stage / "icons" / "apple-touch-icon.png").unlink()
             with self.assertRaises(post_build.PostBuildError) as ctx:
-                post_build.run_post_build(
-                    stage,
-                    root,
-                    {"TRUNK_PUBLIC_URL": "/matrix-rat/", "MATRIX_RAT_BUILD_COMMIT": "1a2b3c4"},
-                )
+                post_build.run_post_build(stage, root, fake_build_env(root))
             self.assertIn("apple-touch-icon.png", str(ctx.exception))
 
     def test_post_build_rejects_missing_notification_badge(self) -> None:
@@ -411,11 +416,7 @@ class PostBuildAndCheckDistTests(unittest.TestCase):
             make_staged_site(stage)
             (stage / "icons" / "badge-96.png").unlink()
             with self.assertRaises(post_build.PostBuildError) as ctx:
-                post_build.run_post_build(
-                    stage,
-                    root,
-                    {"TRUNK_PUBLIC_URL": "/matrix-rat/", "MATRIX_RAT_BUILD_COMMIT": "1a2b3c4"},
-                )
+                post_build.run_post_build(stage, root, fake_build_env(root))
             self.assertIn("badge-96.png", str(ctx.exception))
 
     def test_post_build_manifest_uses_root_and_subpath_public_url(self) -> None:
@@ -428,7 +429,7 @@ class PostBuildAndCheckDistTests(unittest.TestCase):
                 post_build.run_post_build(
                     stage,
                     root,
-                    {"TRUNK_PUBLIC_URL": public_url, "MATRIX_RAT_BUILD_COMMIT": "1a2b3c4"},
+                    fake_build_env(root, {"TRUNK_PUBLIC_URL": public_url}),
                 )
                 manifest = json.loads((stage / "manifest.webmanifest").read_text(encoding="utf-8"))
                 self.assertEqual(manifest["id"], public_url)
@@ -667,11 +668,7 @@ class PostBuildAndCheckDistTests(unittest.TestCase):
                 html_file.read_text(encoding="utf-8").replace(old_sri, new_sri),
                 encoding="utf-8",
             )
-            post_build.run_post_build(
-                stage,
-                root,
-                {"TRUNK_PUBLIC_URL": "/matrix-rat/", "MATRIX_RAT_BUILD_COMMIT": "1a2b3c4"},
-            )
+            post_build.run_post_build(stage, root, fake_build_env(root))
             check_dist.write_sums(stage)
             ok, errors, _ = check_dist.check_dist(stage, require_sums=True)
             self.assertFalse(ok)
@@ -706,11 +703,7 @@ class PostBuildAndCheckDistTests(unittest.TestCase):
                     ),
                     encoding="utf-8",
                 )
-                post_build.run_post_build(
-                    stage,
-                    root,
-                    {"TRUNK_PUBLIC_URL": "/matrix-rat/", "MATRIX_RAT_BUILD_COMMIT": "1a2b3c4"},
-                )
+                post_build.run_post_build(stage, root, fake_build_env(root))
                 check_dist.write_sums(stage)
                 with mock.patch.dict(os.environ, {"HOME": "/root"}):
                     ok, errors, _ = check_dist.check_dist(
@@ -729,11 +722,7 @@ class PostBuildAndCheckDistTests(unittest.TestCase):
             html = html_file.read_text(encoding="utf-8")
             html = html.replace('<div id="bar"></div>', '<div id="bar" onclick="alert(1)"></div>')
             html_file.write_text(html, encoding="utf-8")
-            post_build.run_post_build(
-                stage,
-                root,
-                {"TRUNK_PUBLIC_URL": "/matrix-rat/", "MATRIX_RAT_BUILD_COMMIT": "1a2b3c4"},
-            )
+            post_build.run_post_build(stage, root, fake_build_env(root))
             check_dist.write_sums(stage)
             ok, errors, _ = check_dist.check_dist(stage, require_sums=True)
             self.assertFalse(ok)
@@ -751,6 +740,7 @@ class PostBuildAndCheckDistTests(unittest.TestCase):
                 {
                     "TRUNK_PUBLIC_URL": "/matrix-rat/",
                     "MATRIX_RAT_BUILD_COMMIT": "1a2b3c4",
+                    "MATRIX_RAT_SYNTAXES_PACKDUMP": str(root / "fake-syntaxes.packdump"),
                     "SOURCE_DATE_EPOCH": "315532800",
                 },
             )
@@ -812,11 +802,7 @@ class PostBuildAndCheckDistTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            post_build.run_post_build(
-                stage,
-                root,
-                {"TRUNK_PUBLIC_URL": "/matrix-rat/", "MATRIX_RAT_BUILD_COMMIT": "1a2b3c4"},
-            )
+            post_build.run_post_build(stage, root, fake_build_env(root))
             check_dist.write_sums(stage)
 
             ok, errors, _ = check_dist.check_dist(stage, require_sums=True)
@@ -1211,11 +1197,13 @@ class PrecompressTests(unittest.TestCase):
             post_build.run_post_build(
                 stage,
                 root,
-                {
-                    "TRUNK_PUBLIC_URL": "/matrix-rat/",
-                    "MATRIX_RAT_BUILD_COMMIT": "1234567",
-                    "MATRIX_RAT_BUILD_TIME": "2026-12-15T10:00Z",
-                },
+                fake_build_env(
+                    root,
+                    {
+                        "MATRIX_RAT_BUILD_COMMIT": "1234567",
+                        "MATRIX_RAT_BUILD_TIME": "2026-12-15T10:00Z",
+                    },
+                ),
             )
 
             # Without sidecars, --require-precompressed must fail.
@@ -1323,6 +1311,40 @@ class PrecompressTests(unittest.TestCase):
             self.assertFalse(ok)
             self.assertTrue(any("unexpected precompressed sidecar" in e for e in errors))
             bad_png_br.unlink()
+
+    def test_lazy_syntaxes_excluded_from_sw_files_and_verified_on_demand(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo"
+            stage = Path(td) / "dist"
+            make_fake_repo(root)
+            make_staged_site(stage)
+            post_build.run_post_build(stage, root, fake_build_env(root))
+            check_dist.write_sums(stage)
+            packs = list(stage.glob("syntaxes-*.packdump"))
+            self.assertEqual(len(packs), 1)
+            pack_name = packs[0].name
+
+            # Must be excluded from sw.js install FILES and present in ON_DEMAND with exact SRI.
+            sw_text = (stage / "sw.js").read_text(encoding="utf-8")
+            files_list = json.loads(check_dist.SW_FILES_RE.search(sw_text).group(1))
+            on_demand_list = json.loads(check_dist.SW_ON_DEMAND_RE.search(sw_text).group(1))
+            self.assertNotIn(f"./{pack_name}", [p for p, _ in files_list])
+            self.assertEqual(on_demand_list, [[f"./{pack_name}", post_build.sri(FAKE_SYNTAXES)]])
+
+            # Tampering with the packdump breaks both index.html meta SRI and sw.js ON_DEMAND SRI.
+            packs[0].write_bytes(FAKE_SYNTAXES + b"x")
+            check_dist.write_sums(stage)
+            ok, errors, _ = check_dist.check_dist(stage, require_sums=True)
+            self.assertFalse(ok)
+            joined = "\n".join(errors)
+            self.assertIn("syntaxes meta SRI mismatch", joined)
+            self.assertIn("sw.js ON_DEMAND SRI mismatch", joined)
+
+    def test_resolve_syntaxes_packdump_finds_real_locked_syntect_asset(self) -> None:
+        if shutil.which("cargo") is None:
+            self.skipTest("cargo not in PATH")
+        data = post_build.resolve_syntaxes_packdump(REPO_ROOT, {})
+        self.assertGreater(len(data), 200_000)
 
 
 if __name__ == "__main__":

@@ -55,7 +55,10 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 gif = { version = "0.14", default-features = false, features = ["std"] }
 imagesize = { version = "0.15", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "heif"] }
 jpeg-decoder = { version = "0.3.2", default-features = false }
-syntect = { version = "5.3.0", default-features = false, features = ["default-syntaxes", "parsing", "regex-fancy"] }
+# Grammar parsing & dump-load on both targets; built-in default syntaxes only natively
+# (the browser fetches `syntaxes-<hash>.packdump` lazily on the first code block to save
+# ~334 KiB on initial wasm load).
+syntect = { version = "5.3.0", default-features = false, features = ["parsing", "dump-load", "regex-fancy"] }
 
 # Native only: the terminal, the OS, the command line, `serve` and its clients. Every
 # crate here has the same version and features as before the browser build existed.
@@ -67,6 +70,8 @@ matrix-sdk-ui = { workspace = true, default-features = true }
 # TUI: ratatui with its default features, crossterm among them.
 ratatui = { workspace = true, default-features = true }
 crossterm = { version = "0.29", features = ["event-stream"] }
+# Built-in syntax definitions for native terminal highlighting (browser fetches lazily).
+syntect = { version = "5.3.0", default-features = false, features = ["default-syntaxes"] }
 
 # Runtime
 # `process`, `net` and `io-util`: the audio player and mpv's control socket (src/audio),

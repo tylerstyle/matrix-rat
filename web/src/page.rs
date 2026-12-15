@@ -240,6 +240,31 @@ pub fn apply_matrix_batch(
     applied
 }
 
+/// Parses `<meta name="syntaxes" content="syntaxes-<16hex>.packdump sha384-..." />`
+/// into `(relative_path, sri_integrity)`, rejecting anything outside the expected shape.
+pub fn parse_syntaxes_meta(raw: &str) -> Option<(&str, &str)> {
+    let mut parts = raw.split_ascii_whitespace();
+    let path = parts.next()?;
+    let integrity = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let hex = path.strip_prefix("syntaxes-")?.strip_suffix(".packdump")?;
+    if hex.len() != 16 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    let digest = integrity.strip_prefix("sha384-")?;
+    if digest.is_empty()
+        || digest.len() > 128
+        || !digest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+    {
+        return None;
+    }
+    Some((path, integrity))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -285,6 +310,26 @@ mod tests {
         assert!(!wants_demo("?"));
         assert!(!wants_demo("?demonstration"));
         assert!(!wants_demo("?code=demo"));
+    }
+
+    #[test]
+    fn parse_syntaxes_meta_accepts_only_hashed_packdump_with_sha384_sri() {
+        assert_eq!(
+            parse_syntaxes_meta("syntaxes-0123456789abcdef.packdump sha384-abcDEF012+/=="),
+            Some(("syntaxes-0123456789abcdef.packdump", "sha384-abcDEF012+/=="))
+        );
+        for bad in [
+            "",
+            "syntaxes-0123456789abcdef.packdump",
+            "../syntaxes-0123456789abcdef.packdump sha384-abc",
+            "https://evil.example/syntaxes-0123456789abcdef.packdump sha384-abc",
+            "syntaxes-short.packdump sha384-abc",
+            "syntaxes-0123456789ABCDEF.packdump sha384-abc",
+            "syntaxes-0123456789abcdef.packdump sha256-abc",
+            "syntaxes-0123456789abcdef.packdump sha384-abc extra",
+        ] {
+            assert_eq!(parse_syntaxes_meta(bad), None, "{bad:?}");
+        }
     }
 
     #[test]

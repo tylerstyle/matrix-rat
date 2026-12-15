@@ -24,12 +24,12 @@ use std::time::Duration;
 
 use matrix_rat_engine::engine::{
     App, AudioEnd, BROWSER_SEND_LIMIT, ColorScheme, Config, HeldEvents, InputEvent, Instant,
-    KeyEvent, KeyModifiers, MatrixEvent, MatrixHandle, MissedTickBehavior, MouseEvent, NothingHere,
-    NotificationFailure, NotificationPermission, OsRequest, PageColors, Paths, Picked, PictureKind,
-    Platform, PlayerEvent, PlayerUpdate, PushSubscribeFailure, PushSubscription, ReadyNotices,
-    RecordUpdate, SecretStoreMode, Storage, StorageEstimate, TextKind, UpdateBanner, VideoEvent,
-    VideoUpdate, WorkerOptions, Zeroizing, browser_login_offered, draw, interval, sleep_until,
-    spawn_with, yield_turn,
+    KeyEvent, KeyModifiers, MAX_SYNTAX_PACK_BYTES, MatrixEvent, MatrixHandle, MissedTickBehavior,
+    MouseEvent, NothingHere, NotificationFailure, NotificationPermission, OsRequest, PageColors,
+    Paths, Picked, PictureKind, Platform, PlayerEvent, PlayerUpdate, PushSubscribeFailure,
+    PushSubscription, ReadyNotices, RecordUpdate, SecretStoreMode, Storage, StorageEstimate,
+    SyncStatus, TextKind, UpdateBanner, VideoEvent, VideoUpdate, WorkerOptions, Zeroizing,
+    browser_login_offered, draw, install_syntaxes, interval, sleep_until, spawn_with, yield_turn,
 };
 use ratzilla::CellSized;
 use ratzilla::DomBackend;
@@ -390,6 +390,16 @@ pub(crate) enum Work {
     CancelRecording,
     /// Wake or restart the Matrix worker's sync after returning from background / offline.
     NudgeSync,
+    /// The lazy-fetched `syntaxes-*.packdump` was installed into `highlight`.
+    SyntaxesLoaded,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SyntaxFetchState {
+    Idle,
+    Loading,
+    FailedOffline,
+    Loaded,
 }
 
 /// What the app asked for during a piece of work, carried out once it is no longer
@@ -403,6 +413,7 @@ struct Effects {
     copy: Option<Zeroizing<String>>,
     title: Option<String>,
     badge: Option<u32>,
+    want_syntaxes: bool,
     quit: bool,
 }
 
@@ -417,6 +428,7 @@ impl Effects {
             copy: app.take_pending_copy(),
             title: None,
             badge: None,
+            want_syntaxes: app.take_want_syntaxes(),
             quit: app.should_quit(),
         }
     }
@@ -527,6 +539,8 @@ pub(crate) struct Shell {
     video_interactive: Cell<bool>,
     /// Opt-in browser voice message recorder (requests mic only when the user records).
     voice: voice_dom::VoiceRecorder,
+    /// Lazy-loaded `syntect` syntax pack fetch state (`syntaxes-<hash>.packdump`).
+    syntaxes_state: Cell<SyntaxFetchState>,
 }
 
 /// A start that failed: its kind (for the console), and the handle of the worker it had
@@ -734,6 +748,7 @@ impl Shell {
             video,
             video_interactive: Cell::new(false),
             voice: voice_dom::VoiceRecorder::default(),
+            syntaxes_state: Cell::new(SyntaxFetchState::Idle),
         });
         shell.sync_theme();
         shell.sync_field(GestureFocus::None, true);
@@ -1807,6 +1822,7 @@ impl Shell {
             self.on_session_ended();
         }
         let mut logged_in = false;
+        let mut reconnected = false;
         let mut room_changed = false;
         let effects = {
             let mut app = self.app.borrow_mut();
@@ -1817,6 +1833,9 @@ impl Shell {
                 |event| {
                     if matches!(event, MatrixEvent::LoggedIn { .. }) {
                         logged_in = true;
+                    }
+                    if matches!(event, MatrixEvent::Sync(SyncStatus::Synced)) {
+                        reconnected = true;
                     }
                     app.on_matrix(event);
                     if self.note_room_changed(&app) {
@@ -1831,6 +1850,10 @@ impl Shell {
             self.cancel_composition_state();
         }
         self.carry_out(effects);
+        if reconnected && self.syntaxes_state.get() == SyntaxFetchState::FailedOffline {
+            self.syntaxes_state.set(SyntaxFetchState::Idle);
+            self.maybe_fetch_syntaxes();
+        }
         if logged_in && !self.storage_kept.replace(true) {
             // A session is kept from here on: the browser is asked to keep it.
             wasm_bindgen_futures::spawn_local(dom::keep_storage());
@@ -1972,6 +1995,7 @@ impl Shell {
                     }
                     Work::FlushDraft => app.flush_draft(),
                     Work::NudgeSync => app.nudge_sync(),
+                    Work::SyntaxesLoaded => app.on_syntaxes_loaded(),
                     Work::Audio(update) => app.on_audio(update),
                     Work::Video(update) => app.on_video(update),
                     Work::VideoDownload => app.save_video_original(),
@@ -2266,6 +2290,9 @@ impl Shell {
     /// Does what the app asked: links, the page's address, the clipboard, the title,
     /// the badge, the end.
     fn carry_out(self: &Rc<Self>, effects: Effects) {
+        if effects.want_syntaxes {
+            self.maybe_fetch_syntaxes();
+        }
         // Apply badge updates before `OsRequest::Reload` so logout clears any app badge
         // prior to page navigation.
         if let Some(count) = effects.badge {
@@ -2775,6 +2802,44 @@ impl Shell {
         }
     }
 
+    /// Lazily fetches and installs `syntaxes-<hash>.packdump` once on the first
+    /// highlightable code block (verified by SHA-384 SRI, cached offline by `sw.js`
+    /// afterwards). Leaves code blocks cleanly plain if the browser is offline.
+    fn maybe_fetch_syntaxes(self: &Rc<Self>) {
+        if self.stopped() || self.syntaxes_state.get() != SyntaxFetchState::Idle {
+            return;
+        }
+        let Some(meta) = dom::meta("syntaxes") else {
+            return;
+        };
+        let Some((path, integrity)) = page::parse_syntaxes_meta(&meta) else {
+            return;
+        };
+        let path = path.to_owned();
+        let integrity = integrity.to_owned();
+        self.syntaxes_state.set(SyntaxFetchState::Loading);
+        let weak = Rc::downgrade(self);
+        wasm_bindgen_futures::spawn_local(async move {
+            let loaded = fetch_syntaxes_bytes(&path, &integrity)
+                .await
+                .is_some_and(|bytes| install_syntaxes(&bytes).is_ok());
+            let Some(shell) = weak.upgrade() else {
+                return;
+            };
+            if shell.stopped() {
+                return;
+            }
+            if loaded {
+                shell.syntaxes_state.set(SyntaxFetchState::Loaded);
+                shell.run(Work::SyntaxesLoaded);
+            } else {
+                // Offline before first code block: leave code plain and retry automatically
+                // once sync reports `SyncStatus::Synced`.
+                shell.syntaxes_state.set(SyntaxFetchState::FailedOffline);
+            }
+        });
+    }
+
     /// A timer for a search's debounce deadline, unless one waits for it or an earlier
     /// one already (as the terminal's `wait_deadline`). Each search checks its own
     /// deadline when it fires, so a timer that came too early does nothing.
@@ -2810,6 +2875,32 @@ fn default_cell_colors(colors: PageColors, scheme: ColorScheme) -> DefaultCellCo
     let fg = colors.fg.map_or(fallback_fg, |[r, g, b]| (r, g, b));
     let bg = colors.bg.map_or(fallback_bg, |[r, g, b]| (r, g, b));
     (fg, bg)
+}
+
+async fn fetch_syntaxes_bytes(path: &str, integrity: &str) -> Option<Vec<u8>> {
+    use wasm_bindgen_futures::JsFuture;
+    use web_sys::{Request, RequestInit, RequestMode, RequestRedirect, Response};
+
+    let window = dom::window()?;
+    let init = RequestInit::new();
+    init.set_method("GET");
+    init.set_integrity(integrity);
+    init.set_mode(RequestMode::SameOrigin);
+    init.set_redirect(RequestRedirect::Error);
+    let request = Request::new_with_str_and_init(path, &init).ok()?;
+    let value = JsFuture::from(window.fetch_with_request(&request))
+        .await
+        .ok()?;
+    let response: Response = value.dyn_into().ok()?;
+    if !response.ok() || response.redirected() {
+        return None;
+    }
+    let buf = JsFuture::from(response.array_buffer().ok()?).await.ok()?;
+    let bytes = js_sys::Uint8Array::new(&buf);
+    if bytes.length() == 0 || (bytes.length() as usize) > MAX_SYNTAX_PACK_BYTES {
+        return None;
+    }
+    Some(bytes.to_vec())
 }
 
 /// Runs `work` on the shell, if it is still there and going; whether it is.

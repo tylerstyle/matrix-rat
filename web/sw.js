@@ -18,9 +18,12 @@
 
 // This build: its version and a digest of its files and of this worker (post_build.py).
 const BUILD = /* build */ "";
-// Every file of the build but this one: its path relative to the worker, and the
-// subresource integrity of its content (post_build.py).
+// Every file of the build precached during install: its path relative to the worker, and
+// the subresource integrity of its content (post_build.py).
 const FILES = /* files */ [];
+// Optional build assets fetched only on demand (never during install) and cached in this
+// build's CACHE on first fetch so they work offline afterwards (e.g. syntax grammars).
+const ON_DEMAND = /* on_demand */ [];
 
 // The worker serves its scope wherever that is: / under `trunk serve`, /matrix-rat/ on
 // GitHub Pages. Its caches are named for that scope, so two copies of the app on one
@@ -38,6 +41,12 @@ for (const [path] of FILES) {
 }
 const PAGE = new URL("./index.html", SCOPE).href;
 KEYS.set(new URL("./", SCOPE).pathname, PAGE);
+
+const ON_DEMAND_MAP = new Map();
+for (const [path, integrity] of ON_DEMAND) {
+  const url = new URL(path, SCOPE);
+  ON_DEMAND_MAP.set(url.pathname, { key: url.href, path, integrity });
+}
 
 // Unhashed entry files whose name stays the same from build to build: always revalidate
 // during install (GitHub Pages keeps files for 10 minutes). Every other file in FILES is
@@ -145,25 +154,50 @@ self.addEventListener("message", (event) => {
   }
 });
 
-// The build's own files, from the cache; nothing else.
+// The build's own files, from the cache; on-demand assets cached on first fetch; nothing else.
 self.addEventListener("fetch", (event) => {
   const request = event.request;
   if (request.method !== "GET") return;
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
   const key = KEYS.get(url.pathname);
-  if (key === undefined) return;
+  if (key !== undefined) {
+    event.respondWith(
+      (async () => {
+        try {
+          const cached = await (await caches.open(CACHE)).match(key);
+          if (cached) return cached;
+        } catch {
+          // No cache storage here: as without the worker.
+        }
+        // Not kept (the browser may drop a cache when the disk is full): from the network,
+        // and not stored.
+        return fetch(request);
+      })(),
+    );
+    return;
+  }
+  const onDemand = ON_DEMAND_MAP.get(url.pathname);
+  if (onDemand === undefined) return;
   event.respondWith(
     (async () => {
+      let cache = null;
       try {
-        const cached = await (await caches.open(CACHE)).match(key);
+        cache = await caches.open(CACHE);
+        const cached = await cache.match(onDemand.key);
         if (cached) return cached;
       } catch {
-        // No cache storage here: as without the worker.
+        cache = null;
       }
-      // Not kept (the browser may drop a cache when the disk is full): from the network,
-      // and not stored.
-      return fetch(request);
+      const response = await fetchForInstall(onDemand.key, onDemand.path, onDemand.integrity);
+      if (cache) {
+        try {
+          await cache.put(onDemand.key, response.clone());
+        } catch {
+          // Best-effort offline cache; still return the verified response.
+        }
+      }
+      return response;
     })(),
   );
 });

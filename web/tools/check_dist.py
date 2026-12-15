@@ -89,7 +89,7 @@ SW_EXCLUDED = frozenset({"sw.js", ".nojekyll", "SHA256SUMS"})
 # (`file_server { precompressed br zstd gzip }`). Excluded from sw.js FILES (browsers
 # decode Content-Encoding transparently) and included in SHA256SUMS.
 PRECOMPRESS_SUFFIXES = (".br", ".zst")
-COMPRESSIBLE_SUFFIXES = frozenset({".wasm", ".js", ".css", ".html", ".webmanifest"})
+COMPRESSIBLE_SUFFIXES = frozenset({".wasm", ".js", ".css", ".html", ".webmanifest", ".packdump"})
 COMPRESSIBLE_EXACT = frozenset({"fonts/LICENSE"})
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 # RFC 9659 / Chrome reject Zstandard HTTP responses with window size > 8 MiB.
@@ -100,6 +100,7 @@ HASHED_PATTERNS = {
     "css": re.compile(r"^style-[0-9a-f]+\.css$"),
     "js": re.compile(r"^matrix-rat-web-[0-9a-f]+\.js$"),
     "wasm": re.compile(r"^matrix-rat-web-[0-9a-f]+_bg\.wasm$"),
+    "syntaxes": re.compile(r"^syntaxes-[0-9a-f]{16}\.packdump$"),
 }
 
 FORBIDDEN_DEBUG_SYMBOLS = (
@@ -127,6 +128,7 @@ BUILD_TIME_RE = re.compile(r"^20\d{2}-\d{2}-\d{2}T\d{2}:\d{2}Z$")
 SHA256_LINE_RE = re.compile(r"^([0-9a-f]{64})  ([^\x00\r\n]+)$")
 SW_BUILD_RE = re.compile(r"^const BUILD = (\".*?\");$", re.M)
 SW_FILES_RE = re.compile(r"^const FILES = (\[[\s\S]*?\]);$", re.M)
+SW_ON_DEMAND_RE = re.compile(r"^const ON_DEMAND = (\[[\s\S]*?\]);$", re.M)
 SW_BUILD_VALUE_RE = re.compile(r"^[0-9A-Za-z.+-]+-[0-9a-f]{16}$")
 
 
@@ -390,7 +392,7 @@ def check_service_worker(
         return ["sw.js missing"]
 
     text = sw_path.read_text(encoding="utf-8")
-    if '/* build */ ""' in text or "/* files */ []" in text:
+    if '/* build */ ""' in text or "/* files */ []" in text or "/* on_demand */ []" in text:
         errors.append("sw.js still contains unfilled post_build placeholders")
         return errors
 
@@ -448,10 +450,17 @@ def check_service_worker(
             continue
         listed[rel] = digest
 
+    on_demand_files = {
+        f
+        for f in files
+        if HASHED_PATTERNS["syntaxes"].fullmatch(f)
+    }
     expected_runtime = {
         f
         for f in files
-        if f not in SW_EXCLUDED and not f.endswith(PRECOMPRESS_SUFFIXES)
+        if f not in SW_EXCLUDED
+        and f not in on_demand_files
+        and not f.endswith(PRECOMPRESS_SUFFIXES)
     }
     for rel in sorted(expected_runtime - set(listed)):
         errors.append(f"runtime file missing from sw.js FILES: {rel}")
@@ -463,6 +472,51 @@ def check_service_worker(
             actual_sri = sri_sha384(target.read_bytes())
             if actual_sri != expected_sri:
                 errors.append(f"sw.js SRI mismatch for {rel}")
+
+    on_demand_match = SW_ON_DEMAND_RE.search(text)
+    if not on_demand_match:
+        errors.append("sw.js is missing const ON_DEMAND")
+    else:
+        try:
+            od_entries = json.loads(on_demand_match.group(1))
+        except json.JSONDecodeError:
+            errors.append("sw.js ON_DEMAND is not valid JSON")
+        else:
+            if not isinstance(od_entries, list):
+                errors.append("sw.js ON_DEMAND must be a list")
+            else:
+                od_listed: dict[str, str] = {}
+                for entry in od_entries:
+                    if (
+                        not isinstance(entry, list)
+                        or len(entry) != 2
+                        or not isinstance(entry[0], str)
+                        or not isinstance(entry[1], str)
+                    ):
+                        errors.append("sw.js ON_DEMAND contains a malformed entry")
+                        continue
+                    raw_path, digest = entry
+                    if not raw_path.startswith("./"):
+                        errors.append(f"sw.js ON_DEMAND path must be relative (./...): {raw_path}")
+                        continue
+                    rel = safe_rel_path(raw_path[2:])
+                    if rel is None:
+                        errors.append(f"sw.js ON_DEMAND path is unsafe: {raw_path}")
+                        continue
+                    if rel in od_listed:
+                        errors.append(f"sw.js ON_DEMAND lists duplicate path: {rel}")
+                        continue
+                    od_listed[rel] = digest
+                for rel in sorted(on_demand_files - set(od_listed)):
+                    errors.append(f"on-demand file missing from sw.js ON_DEMAND: {rel}")
+                for rel in sorted(set(od_listed) - on_demand_files):
+                    errors.append(f"sw.js ON_DEMAND names unexpected file: {rel}")
+                for rel, expected_sri in sorted(od_listed.items()):
+                    target = resolve_inside_dist(dist_dir, rel)
+                    if target is not None and target.is_file():
+                        actual_sri = sri_sha384(target.read_bytes())
+                        if actual_sri != expected_sri:
+                            errors.append(f"sw.js ON_DEMAND SRI mismatch for {rel}")
     return errors
 
 
@@ -665,6 +719,28 @@ def check_dist(
                 )
             if no_preview and preview_val != "":
                 errors.append(f'release build must have empty preview meta, found "{preview_val}"')
+
+        syntaxes_vals = meta_by_name.get("syntaxes", [])
+        if len(syntaxes_vals) != 1:
+            errors.append('expected single <meta name="syntaxes"> tag')
+        else:
+            parts = syntaxes_vals[0].split()
+            if len(parts) != 2:
+                errors.append('malformed <meta name="syntaxes"> (expected "<file> sha384-...")')
+            else:
+                syn_rel, syn_sri = parts
+                if not HASHED_PATTERNS["syntaxes"].fullmatch(syn_rel):
+                    errors.append(f'unexpected syntaxes meta file name: "{syn_rel}"')
+                elif matched_hashed["syntaxes"] != [syn_rel]:
+                    errors.append(f'syntaxes meta "{syn_rel}" does not match dist packdump')
+                elif not syn_sri.startswith("sha384-"):
+                    errors.append('syntaxes meta missing sha384 integrity')
+                else:
+                    target = resolve_inside_dist(dist_dir, syn_rel)
+                    if not target or not target.is_file():
+                        errors.append(f'syntaxes meta target missing in dist: "{syn_rel}"')
+                    elif sri_sha384(target.read_bytes()) != syn_sri:
+                        errors.append(f'syntaxes meta SRI mismatch for "{syn_rel}"')
 
         # CSP / zero inline checks.
         if inspector.style_tags > 0:

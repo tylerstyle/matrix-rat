@@ -48,6 +48,7 @@ TYPES = {
     ".woff2": "font/woff2",
     ".webmanifest": "application/manifest+json",
     ".png": "image/png",
+    ".packdump": "application/octet-stream",
 }
 
 state = {
