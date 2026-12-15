@@ -55,7 +55,7 @@ def _compress_one(
     br_tmp = dist_dir / f"{rel}.br.tmp.{os.getpid()}"
     try:
         res = subprocess.run(
-            [brotli_bin, f"-q", str(brotli_quality), "-f", "-o", str(br_tmp), str(src)],
+            [brotli_bin, "-q", str(brotli_quality), "-f", "-o", str(br_tmp), str(src)],
             capture_output=True,
             check=False,
         )

@@ -257,6 +257,8 @@ jobs:
         run: |
           set -euo pipefail
           apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends brotli zstd >/dev/null
+          brotli --version
+          zstd --version
           tools=$(mktemp -d)
           fetch() {
             curl -fsSL --proto '=https' --tlsv1.2 -o "$3" "$1"
