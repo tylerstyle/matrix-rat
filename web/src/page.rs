@@ -193,18 +193,6 @@ pub const MATRIX_BATCH_MAX: usize = 32;
 /// Time budget (ms) for a synchronous browser [`MatrixEvent`] batch before yielding to rAF.
 pub const MATRIX_BATCH_BUDGET_MS: f64 = 5.0;
 
-/// Whether `event` begins or ends a session and must run in its own isolated turn so
-/// pre-logout effects flush before teardown and post-login effects start cleanly.
-pub fn is_session_boundary(event: &MatrixEvent) -> bool {
-    matches!(
-        event,
-        MatrixEvent::LoggedIn { .. }
-            | MatrixEvent::LoggedOut
-            | MatrixEvent::NeedLogin { .. }
-            | MatrixEvent::NeedReauth { .. }
-    )
-}
-
 /// Whether `event` ends the active session and requires tearing down session-owned DOM
 /// state (audio, video, recording, avatars, pictures, bitmaps, badge) before applying.
 pub fn is_session_ended(event: &MatrixEvent) -> bool {
@@ -226,7 +214,7 @@ pub fn apply_matrix_batch(
     let Some(first) = held.pop() else {
         return 0;
     };
-    let isolated = is_session_boundary(&first);
+    let isolated = HeldEvents::is_session_boundary(&first);
     let started = now_ms();
     let stop = apply(first);
     let mut applied = 1;
@@ -237,7 +225,7 @@ pub fn apply_matrix_batch(
         if now_ms() - started >= budget_ms {
             break;
         }
-        if held.peek().is_none_or(is_session_boundary) {
+        if held.peek().is_none_or(HeldEvents::is_session_boundary) {
             break;
         }
         let Some(event) = held.pop() else {

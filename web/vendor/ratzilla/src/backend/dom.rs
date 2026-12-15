@@ -765,4 +765,111 @@ mod tests {
             &first_dom
         );
     }
+
+    #[wasm_bindgen_test]
+    fn detached_populate_attaches_complete_grid_on_first_draw() {
+        let parent = sized_parent("detached_populate_complete", 300, 200);
+        let mut terminal =
+            Terminal::new(DomBackend::new_by_id("detached_populate_complete").unwrap()).unwrap();
+        // Before the first draw, the grid is not attached to its parent yet.
+        assert_eq!(parent.child_element_count(), 0);
+
+        draw(&mut terminal);
+
+        let size = terminal.size().unwrap();
+        assert_eq!(parent.child_element_count(), 1);
+        let grid = parent.first_element_child().unwrap();
+        assert_eq!(grid.child_element_count(), u32::from(size.height));
+        let mut row_opt = grid.first_element_child();
+        for y in 0..size.height {
+            let row = row_opt.expect("row element missing");
+            assert_eq!(row.child_element_count(), u32::from(size.width));
+            let mut cell_opt = row.first_element_child();
+            for x in 0..size.width {
+                let dom_cell = cell_opt.expect("cell element missing");
+                assert_eq!(
+                    terminal.backend().cell_element(x, y).unwrap().as_ref() as &Element,
+                    &dom_cell
+                );
+                cell_opt = dom_cell.next_element_sibling();
+            }
+            assert!(cell_opt.is_none());
+            row_opt = row.next_element_sibling();
+        }
+        assert!(row_opt.is_none());
+    }
+
+    #[wasm_bindgen_test]
+    fn style_and_symbol_caches_stay_in_sync_across_updates_and_wide_glyphs() {
+        use ratatui::{
+            style::{Color, Style},
+            text::{Line, Span},
+            widgets::Paragraph,
+        };
+
+        let _parent = sized_parent("cache_sync_updates", 300, 120);
+        let mut terminal =
+            Terminal::new(DomBackend::new_by_id("cache_sync_updates").unwrap()).unwrap();
+
+        let render_row0 = |terminal: &mut Terminal<DomBackend>, text: &str, fg: Color| {
+            terminal
+                .draw(|frame| {
+                    let area = frame.area();
+                    let line = Line::from(Span::styled(text.to_owned(), Style::default().fg(fg)));
+                    frame.render_widget(Paragraph::new(line), area);
+                })
+                .unwrap();
+        };
+        let cell_text = |terminal: &Terminal<DomBackend>, x: u16| -> String {
+            terminal
+                .backend()
+                .cell_element(x, 0)
+                .unwrap()
+                .text_content()
+                .unwrap_or_default()
+        };
+        let cell_color = |terminal: &Terminal<DomBackend>, x: u16| -> String {
+            terminal
+                .backend()
+                .cell_element(x, 0)
+                .unwrap()
+                .style()
+                .get_property_value("color")
+                .unwrap_or_default()
+        };
+
+        // 1. Initial draw: symbol "A" + colour rgb(10, 20, 30).
+        render_row0(&mut terminal, "A", Color::Rgb(10, 20, 30));
+        assert_eq!(cell_text(&terminal, 0), "A");
+        assert_eq!(cell_color(&terminal, 0), "rgb(10, 20, 30)");
+        assert_eq!(terminal.backend().last_symbols[0], "A");
+
+        // 2. Style-only change (symbol stays "A"): colour updates, symbol stays accurate.
+        render_row0(&mut terminal, "A", Color::Rgb(40, 50, 60));
+        assert_eq!(cell_text(&terminal, 0), "A");
+        assert_eq!(cell_color(&terminal, 0), "rgb(40, 50, 60)");
+        assert_eq!(terminal.backend().last_symbols[0], "A");
+
+        // 3. Symbol-only change (colour stays rgb(40, 50, 60)): text updates, style stays intact.
+        render_row0(&mut terminal, "B", Color::Rgb(40, 50, 60));
+        assert_eq!(cell_text(&terminal, 0), "B");
+        assert_eq!(cell_color(&terminal, 0), "rgb(40, 50, 60)");
+        assert_eq!(terminal.backend().last_symbols[0], "B");
+
+        // 4. Full-width glyph "你" at col 0 blanks follower col 1 in both DOM and symbol cache.
+        render_row0(&mut terminal, "你", Color::Rgb(70, 80, 90));
+        assert_eq!(cell_text(&terminal, 0), "你");
+        assert_eq!(cell_color(&terminal, 0), "rgb(70, 80, 90)");
+        assert_eq!(cell_text(&terminal, 1), "");
+        assert_eq!(terminal.backend().last_symbols[0], "你");
+        assert_eq!(terminal.backend().last_symbols[1], "");
+
+        // 5. Narrow text "XY" over cols 0..2 restores follower col 1 cleanly.
+        render_row0(&mut terminal, "XY", Color::Rgb(70, 80, 90));
+        assert_eq!(cell_text(&terminal, 0), "X");
+        assert_eq!(cell_text(&terminal, 1), "Y");
+        assert_eq!(cell_color(&terminal, 1), "rgb(70, 80, 90)");
+        assert_eq!(terminal.backend().last_symbols[0], "X");
+        assert_eq!(terminal.backend().last_symbols[1], "Y");
+    }
 }

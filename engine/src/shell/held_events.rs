@@ -133,17 +133,6 @@ fn snapshot_of(event: &MatrixEvent) -> Option<Snapshot<'_>> {
     }
 }
 
-/// The app forgets a session's rooms and timelines on these, and starts again.
-fn begins_or_ends_a_session(event: &MatrixEvent) -> bool {
-    matches!(
-        event,
-        MatrixEvent::NeedLogin { .. }
-            | MatrixEvent::NeedReauth { .. }
-            | MatrixEvent::LoggedIn { .. }
-            | MatrixEvent::LoggedOut
-    )
-}
-
 /// The worker says so when the SDK cleared the room (a sync that missed messages, an
 /// ignore-list change): the app forgets that the start was reached, where a timeline
 /// only adds to what it knows. So it takes no earlier timeline's place (it would come
@@ -155,8 +144,21 @@ fn resets_a_timeline(event: &MatrixEvent) -> bool {
 }
 
 impl HeldEvents {
+    /// Whether `event` begins or ends a Matrix session (used both as a snapshot coalescing
+    /// barrier inside [`HeldEvents`] and to isolate session boundaries into single-event
+    /// batches in the browser shell).
+    pub fn is_session_boundary(event: &MatrixEvent) -> bool {
+        matches!(
+            event,
+            MatrixEvent::NeedLogin { .. }
+                | MatrixEvent::NeedReauth { .. }
+                | MatrixEvent::LoggedIn { .. }
+                | MatrixEvent::LoggedOut
+        )
+    }
+
     pub fn push(&mut self, event: MatrixEvent) {
-        if begins_or_ends_a_session(&event) {
+        if Self::is_session_boundary(&event) {
             self.events.push_back(event);
             self.session_start = self.events.len();
             return;

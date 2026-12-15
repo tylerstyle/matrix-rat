@@ -1142,7 +1142,7 @@ pub fn cancels_composition(event: &InputEvent) -> bool {
 
 /// Non-secret snapshot of the last synchronized native text field state, used to skip
 /// redundant DOM writes on idle ticks and unchanged events without retaining message text.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct SyncedFieldSnapshot {
     pub target: FieldTarget,
     pub cursor: usize,
@@ -1153,6 +1153,22 @@ pub struct SyncedFieldSnapshot {
     pub phone_enter_sends: bool,
     pub control_focused: Option<FieldElement>,
     pub composing: bool,
+}
+
+impl std::fmt::Debug for SyncedFieldSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyncedFieldSnapshot")
+            .field("target", &self.target)
+            .field("cursor", &self.cursor)
+            .field("text_digest", &"<text digest>")
+            .field("submit_label", &self.submit_label)
+            .field("submit_enabled", &self.submit_enabled)
+            .field("enter_hint", &self.enter_hint)
+            .field("phone_enter_sends", &self.phone_enter_sends)
+            .field("control_focused", &self.control_focused)
+            .field("composing", &self.composing)
+            .finish()
+    }
 }
 
 impl SyncedFieldSnapshot {
@@ -3173,5 +3189,33 @@ mod tests {
         );
         assert!(s.is_none());
         assert!(!can_skip_field_sync(s, s, GestureFocus::None, false));
+    }
+
+    #[test]
+    fn synced_field_snapshot_debug_redacts_text_digest() {
+        let snap = SyncedFieldSnapshot::from_non_secret(
+            COMPOSER,
+            "yes",
+            3,
+            "Send",
+            true,
+            EnterHint::Send,
+            true,
+            Some(FieldElement::TextArea),
+            false,
+        )
+        .expect("composer produces a non-secret snapshot");
+        let rendered = format!("{snap:?}");
+        let hex: String = snap
+            .text_digest
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let bytes_repr = format!("{:?}", snap.text_digest);
+        assert!(rendered.contains("<text digest>"), "{rendered}");
+        assert!(!rendered.contains("yes"), "{rendered}");
+        assert!(!rendered.contains(&hex), "{rendered}");
+        assert!(!rendered.contains(&hex[..8]), "{rendered}");
+        assert!(!rendered.contains(&bytes_repr), "{rendered}");
     }
 }

@@ -48,7 +48,7 @@ When updating `ratzilla`, walk every entry below, drop any whose upstream condit
 - **Drop when:** Upstream passes `cargo clippy --all-targets -- -D warnings` with no `unwrap_used` or doc/style warnings.
 
 ## 6. Detached `populate()`, symbol/style FFI skip, and O(1) `cell_element()`
-- **Files:** `src/backend/dom.rs` (lines 85–87, 170–178, 212, 290, 298–322, 398–450, 742–766), `src/backend/utils.rs` (lines 323–326)
+- **Files:** `src/backend/dom.rs` (lines 85–87, 170–178, 212, 290, 298–322, 398–450, 742–875), `src/backend/utils.rs` (lines 323–326)
 - **What:**
   - Built all `<pre>` rows and `<span>` cells via `populate()` before calling `grid_parent.append_child(&self.grid)` so initial mount and grid resizes trigger one DOM insertion instead of `W × H` live-DOM mutations.
   - Guarded `apply_cell_style_diff(&elem.style(), ...)` in `create_span` and `DomBackend::draw` on `*prev_style != next_style` so `elem.style()` (`CssStyleDeclaration` wrapper) is never allocated when a cell's style did not change.
