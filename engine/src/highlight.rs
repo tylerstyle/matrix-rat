@@ -377,6 +377,7 @@ fn apply(segments: Vec<Segment>, marks: &[(usize, Syntax)]) -> Vec<Segment> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rich::from_html;
 
     /// Full, the memory lets go of the block least lately used, and of that one only.
     #[test]
@@ -398,7 +399,6 @@ mod tests {
         assert_eq!(memory.found.len(), REMEMBERED);
         assert!(matches!(memory.get(3), Some(None)));
     }
-    use crate::rich::from_html;
 
     fn coloured(html: &str) -> Rich {
         let mut rich = from_html(html);

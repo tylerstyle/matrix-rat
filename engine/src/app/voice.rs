@@ -844,7 +844,10 @@ impl App {
     /// For tests: the recorder is looked for on the machine `env` describes.
     #[cfg(test)]
     pub(crate) fn set_recorder_env(&mut self, env: recorder::Env) {
-        self.probes = Box::new(crate::probes::TestProbes { recorder_env: env });
+        self.probes = Box::new(crate::probes::TestProbes {
+            recorder_env: env,
+            ..Default::default()
+        });
     }
 
     /// For tests: recording is offered, with two programs that are never started

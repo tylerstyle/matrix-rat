@@ -1093,6 +1093,11 @@ impl App {
         match failed {
             None => app.adopt_theme(&initial),
             Some(err) => {
+                // The default theme kept is brought down as a loaded one is (see
+                // `adopt_theme`).
+                if !app.truecolor {
+                    app.theme.downgrade_to_256();
+                }
                 if app.no_color {
                     app.theme.strip_colors();
                 }
@@ -8140,6 +8145,39 @@ mod tests {
             storage.names(),
             ["config", "saved.other-account", "theme/mine"]
         );
+    }
+
+    /// A theme that cannot be read at start leaves the default one, which is brought down
+    /// to the 256-colour palette where the terminal shows no more, as a loaded one is.
+    #[test]
+    fn the_default_theme_kept_at_start_is_brought_down_to_256_colours() {
+        use crate::theme::Role;
+        use ratatui::style::Color;
+        let rgb = |theme: &Theme| {
+            Role::ALL.iter().any(|&role| {
+                let style = theme.style(role);
+                matches!(style.fg, Some(Color::Rgb(..))) || matches!(style.bg, Some(Color::Rgb(..)))
+            })
+        };
+        assert!(rgb(&Theme::builtin(DEFAULT_THEME).unwrap()));
+        let config = Config {
+            theme: "not-there".into(),
+            ..Config::default()
+        };
+        let app = App::new_in_scheme(
+            &config,
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes {
+                truecolor: Some(false),
+                no_color: Some(false),
+                ..Default::default()
+            }),
+            None,
+            ColorScheme::Dark,
+        );
+        assert_eq!(app.theme.name, DEFAULT_THEME);
+        assert!(app.toast.as_ref().unwrap().0.contains("not-there"));
+        assert!(!rgb(&app.theme));
     }
 
     /// The machine is asked what it has at start, and again for the one thing a

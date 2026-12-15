@@ -3174,7 +3174,8 @@ impl Worker {
 struct RoomsDue {
     /// When it is due, if a change waits for it.
     at: Option<crate::time::Instant>,
-    /// Whether a summary was made since the start.
+    /// Whether rooms came since the start: the summary of the first ones goes at once.
+    /// A summary made before them (of no rooms yet) does not count.
     listed: bool,
 }
 
@@ -3191,14 +3192,15 @@ impl RoomsDue {
     fn rooms_came(&mut self, now: crate::time::Instant) -> bool {
         if self.listed {
             self.soon(now);
+            return false;
         }
-        !self.listed
+        self.listed = true;
+        true
     }
 
     /// The summary is made now: nothing waits for it.
     fn made(&mut self) {
         self.at = None;
-        self.listed = true;
     }
 }
 
@@ -4613,11 +4615,15 @@ mod tests {
         let ms = std::time::Duration::from_millis;
         let start = crate::time::Instant::now();
         let mut due = RoomsDue::default();
-        // Before the first rooms, a change waits as any does.
+        // Before the first rooms, a change waits as any does; its summary, of no rooms
+        // yet, is not the first list.
         due.soon(start);
         assert_eq!(due.at, Some(start + ROOMS_SETTLE));
-        // The first rooms: at once, and nothing waits after it.
-        assert!(due.rooms_came(start + ms(5)));
+        due.made();
+        assert_eq!(due.at, None);
+        due.soon(start + ms(40));
+        // The first rooms: at once, also with a change waiting, and nothing waits after it.
+        assert!(due.rooms_came(start + ms(45)));
         due.made();
         assert_eq!(due.at, None);
         // Then rooms, a count, someone ignored: one summary for them all.
