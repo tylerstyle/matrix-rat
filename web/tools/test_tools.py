@@ -1376,6 +1376,7 @@ class PrecompressTests(unittest.TestCase):
         self.assertIn("(async () => {", wrapped)
         self.assertIn("try {", wrapped)
         self.assertIn("} catch (err) {", wrapped)
+        self.assertIn("if (overlay && !overlay.hidden) return;", wrapped)
         self.assertIn("WebAssembly.CompileError", wrapped)
         self.assertIn('document.getElementById("overlay")', wrapped)
         self.assertIn('document.getElementById("overlay-text")', wrapped)

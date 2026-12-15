@@ -253,8 +253,9 @@ def wrap_loader(raw_code: str) -> str:
         "  try {\n"
         f"{indented}\n"
         "  } catch (err) {\n"
-        '    const bar = document.getElementById("bar");\n'
         '    const overlay = document.getElementById("overlay");\n'
+        "    if (overlay && !overlay.hidden) return;\n"
+        '    const bar = document.getElementById("bar");\n'
         '    const text = document.getElementById("overlay-text");\n'
         "    if (bar) bar.hidden = false;\n"
         "    if (text) {\n"
