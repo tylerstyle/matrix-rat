@@ -11,9 +11,7 @@
 
 use std::time::Duration;
 
-use matrix_rat_engine::engine::{
-    BrowserThumbnail, MAX_VIDEO_THUMBNAIL_BYTES, SmallVersionBox, UPLOAD_THUMBNAIL,
-};
+use matrix_rat_engine::engine::{BrowserThumbnail, MAX_VIDEO_THUMBNAIL_BYTES, SmallVersionBox};
 
 /// How long the browser may take for one picture's small version: past it, the picture
 /// goes without one.
@@ -33,31 +31,27 @@ pub fn small_mime(wanted: SmallVersionBox) -> &'static str {
 }
 
 /// The small version as handed to the engine, from what the canvas encoded
-/// (`width`×`height`, `bytes` as `mime`): `None` when it is empty, outside the box,
-/// larger than [`MAX_VIDEO_THUMBNAIL_BYTES`], or no smaller than the picture itself
-/// (`original_len` bytes): then it is not worth sending along.
+/// (`width`×`height`, `bytes` as `mime`): `None` when it is not
+/// [within the engine's bounds](BrowserThumbnail::within_bounds) (empty, outside the box,
+/// larger than [`MAX_VIDEO_THUMBNAIL_BYTES`], or not what its type says, as when a
+/// browser encodes another type than the one asked for), or no smaller than the picture
+/// itself (`original_len` bytes): then it is not worth sending along.
 pub fn build_small(
     (width, height): (u32, u32),
     mime: &'static str,
     bytes: Vec<u8>,
     original_len: usize,
 ) -> Option<BrowserThumbnail> {
-    if width == 0
-        || height == 0
-        || width > UPLOAD_THUMBNAIL.0
-        || height > UPLOAD_THUMBNAIL.1
-        || bytes.is_empty()
-        || bytes.len() > MAX_VIDEO_THUMBNAIL_BYTES
-        || bytes.len() >= original_len
-    {
+    if bytes.len() > MAX_VIDEO_THUMBNAIL_BYTES || bytes.len() >= original_len {
         return None;
     }
-    Some(BrowserThumbnail {
+    let small = BrowserThumbnail {
         width,
         height,
         mime,
         bytes: bytes.into(),
-    })
+    };
+    small.within_bounds().then_some(small)
 }
 
 #[cfg(test)]
@@ -101,5 +95,14 @@ mod tests {
             .is_none()
         );
         assert!(build_small((800, 600), "image/jpeg", jpeg(5_000), 5_000).is_none());
+        // Not what its type says (a canvas may encode a PNG where a JPEG was asked for),
+        // or of a type not sent along.
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.resize(5_000, 0);
+        assert!(build_small((800, 600), "image/jpeg", png.clone(), 1_000_000).is_none());
+        assert!(build_small((800, 600), "image/png", jpeg(5_000), 1_000_000).is_none());
+        assert!(build_small((800, 600), "image/webp", jpeg(5_000), 1_000_000).is_none());
+        let small = build_small((800, 600), "image/png", png, 1_000_000).unwrap();
+        assert_eq!(small.mime, "image/png");
     }
 }

@@ -483,25 +483,30 @@ fn validated_video(meta: &VideoMeta) -> Option<Video> {
     })
 }
 
-/// A small version the browser made (a video's poster, a picture's), within the engine's
-/// bounds: in the box, at most [`MAX_VIDEO_THUMBNAIL_BYTES`], a JPEG or PNG by its first
-/// bytes. `None` (and no small version, the file still sent) for anything else.
-fn validated_thumbnail(small: &BrowserThumbnail) -> Option<Thumbnail> {
-    if small.width == 0
-        || small.height == 0
-        || small.width > THUMBNAIL.0
-        || small.height > THUMBNAIL.1
-        || small.bytes.is_empty()
-        || small.bytes.len() > MAX_VIDEO_THUMBNAIL_BYTES
-    {
-        return None;
+impl BrowserThumbnail {
+    /// Whether it is within the engine's bounds for a small version: in the box, at most
+    /// [`MAX_VIDEO_THUMBNAIL_BYTES`], and a JPEG or PNG by its first bytes, as its type
+    /// says. The browser checks what it made with this as well.
+    pub fn within_bounds(&self) -> bool {
+        let magic_matches = match self.mime {
+            "image/jpeg" => self.bytes.starts_with(&[0xff, 0xd8, 0xff]),
+            "image/png" => self.bytes.starts_with(&[0x89, b'P', b'N', b'G']),
+            _ => false,
+        };
+        self.width != 0
+            && self.height != 0
+            && self.width <= THUMBNAIL.0
+            && self.height <= THUMBNAIL.1
+            && self.bytes.len() <= MAX_VIDEO_THUMBNAIL_BYTES
+            && magic_matches
     }
-    let valid_magic = match small.mime {
-        "image/jpeg" => small.bytes.starts_with(&[0xff, 0xd8, 0xff]),
-        "image/png" => small.bytes.starts_with(&[0x89, b'P', b'N', b'G']),
-        _ => false,
-    };
-    valid_magic.then(|| Thumbnail {
+}
+
+/// A small version the browser made (a video's poster, a picture's), when it is
+/// [within bounds](BrowserThumbnail::within_bounds). `None` (and no small version, the
+/// file still sent) for anything else.
+fn validated_thumbnail(small: &BrowserThumbnail) -> Option<Thumbnail> {
+    small.within_bounds().then(|| Thumbnail {
         bytes: small.bytes.to_vec(),
         mime: small.mime,
         width: small.width,
@@ -656,6 +661,17 @@ pub fn avatar_type(name: &str, data: &[u8], limit: Option<u64>) -> Result<&'stat
 /// `None` for anything this app cannot read as a picture; it is then sent as a file
 /// of its type like any other. `small`: with a small version, when one is worth it.
 fn picture(bytes: &[u8], format: image::ImageFormat, small: bool) -> Option<Picture> {
+    if !small {
+        let Size {
+            shown: (width, height),
+            ..
+        } = size(bytes, format)?;
+        return Some(Picture {
+            width,
+            height,
+            thumbnail: None,
+        });
+    }
     let Header {
         decoder,
         stored: (width, height),
@@ -668,7 +684,7 @@ fn picture(bytes: &[u8], format: image::ImageFormat, small: bool) -> Option<Pict
         thumbnail: None,
     };
     // A picture that is small already is its own small version.
-    if !small || fits_the_box(shown_width, shown_height) {
+    if fits_the_box(shown_width, shown_height) {
         return Some(picture);
     }
     // Whatever the file's own format, turning and scaling may need four bytes a pixel.
@@ -754,6 +770,41 @@ fn header(bytes: &[u8], format: image::ImageFormat) -> Option<Header<impl ImageD
     })
 }
 
+/// A picture's size and kind, from its header alone.
+struct Size {
+    /// As it is meant to be seen (turned upright).
+    shown: (u32, u32),
+    /// Whether it has an alpha channel.
+    alpha: bool,
+}
+
+/// [`Size`] of `bytes` in `format`, within the bounds [`header`] keeps; `None` where it
+/// gives none. A JPEG's is read in place, without its decoder: that one takes the whole
+/// file in first, and in the browser a copy of a large photo stays as wasm memory for
+/// good, though only the header was wanted.
+fn size(bytes: &[u8], format: image::ImageFormat) -> Option<Size> {
+    if format != image::ImageFormat::Jpeg {
+        let header = header(bytes, format)?;
+        return Some(Size {
+            shown: header.shown,
+            alpha: header.decoder.color_type().has_alpha(),
+        });
+    }
+    let jpeg = crate::images::jpeg_header(bytes).ok()?;
+    let (width, height) = jpeg.stored?;
+    if width == 0 || height == 0 || width > MAX_DECODE_SIDE || height > MAX_DECODE_SIDE {
+        return None;
+    }
+    Some(Size {
+        shown: if jpeg.swaps {
+            (height, width)
+        } else {
+            (width, height)
+        },
+        alpha: false,
+    })
+}
+
 /// Whether a picture of this size (as it is meant to be seen) fits the box of a small
 /// version ([`THUMBNAIL`]): it is then its own small version.
 fn fits_the_box(width: u32, height: u32) -> bool {
@@ -771,29 +822,25 @@ pub struct SmallVersionBox {
 }
 
 /// What the browser makes a small version at for `bytes` ([`DECODE_HERE`]): only for a
-/// file sent as a picture (its header read as [`prepare_bytes`] reads it), larger than
-/// the box, and within what the browser decodes outside wasm memory
-/// ([`DecodeLimits::BROWSER_BITMAP`](crate::images::DecodeLimits::BROWSER_BITMAP), as for
-/// a picture received). `None` otherwise: the file goes without one. Reads the header
-/// only.
+/// file sent as a picture (its [`size`] read as [`prepare_bytes`] reads it), larger than
+/// the box, and one the browser may decode outside wasm memory as it may a picture
+/// received ([`check_browser_bitmap_header`](crate::images::check_browser_bitmap_header):
+/// its kind, and its size within
+/// [`DecodeLimits::BROWSER_BITMAP`](crate::images::DecodeLimits::BROWSER_BITMAP), a GIF's
+/// as far as its first frame reaches). `None` otherwise: the file goes without one.
+/// Reads the header only, and copies nothing.
 pub fn small_version_box(bytes: &[u8]) -> Option<SmallVersionBox> {
     let format = image::guess_format(bytes).ok()?;
-    let Header {
-        decoder,
-        stored: (width, height),
-        shown,
-        ..
-    } = header(bytes, format)?;
-    if fits_the_box(shown.0, shown.1)
-        || crate::images::DecodeLimits::BROWSER_BITMAP.exceeds_dimensions(width, height)
-    {
+    let Size { shown, alpha } = size(bytes, format)?;
+    if fits_the_box(shown.0, shown.1) {
         return None;
     }
+    crate::images::check_browser_bitmap_header(bytes).ok()?;
     let (width, height) = crate::images::fit_within(shown, THUMBNAIL);
     Some(SmallVersionBox {
         width,
         height,
-        alpha: decoder.color_type().has_alpha(),
+        alpha,
     })
 }
 
@@ -1944,5 +1991,83 @@ pub(crate) mod tests {
         );
         // Beyond what the browser decodes outside wasm memory (50 MP): none.
         assert_eq!(small_version_box(&png_header_only(8192, 6400)), None);
+
+        // A photo taken with the camera on its side: the box as it is meant to be seen.
+        assert_eq!(
+            small_version_box(&turned(&jpeg_of(1200, 700))),
+            Some(SmallVersionBox {
+                width: 350,
+                height: 600,
+                alpha: false,
+            })
+        );
+
+        // A GIF is decoded as far as its first frame reaches, past its screen if so: a
+        // small screen with a frame beyond 50 MP has none.
+        use crate::images::testing::gif_with_frame;
+        assert_eq!(
+            small_version_box(&gif_with_frame((1000, 1000), (0, 0), (1000, 1000))),
+            Some(SmallVersionBox {
+                width: 600,
+                height: 600,
+                alpha: true,
+            })
+        );
+        assert_eq!(
+            small_version_box(&gif_with_frame((1000, 1000), (0, 0), (16_000, 16_000))),
+            None
+        );
+    }
+
+    /// A JPEG of `width`×`height`, as a camera might store it.
+    fn jpeg_of(width: u32, height: u32) -> Vec<u8> {
+        let mut jpeg = Vec::new();
+        crate::images::demo_picture(width, height)
+            .to_rgb8()
+            .write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(
+                &mut jpeg, 80,
+            ))
+            .unwrap();
+        jpeg
+    }
+
+    /// `jpeg` with an EXIF note that it is to be turned by 90 degrees to be seen.
+    fn turned(jpeg: &[u8]) -> Vec<u8> {
+        let mut turned = jpeg[..2].to_vec();
+        turned.extend(b"\xff\xe1\x00\x22Exif\0\0II*\0\x08\0\0\0\x01\0");
+        turned.extend(b"\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0");
+        turned.extend(&jpeg[2..]);
+        turned
+    }
+
+    /// A JPEG's size is read in place, without the decoder (which copies the whole file
+    /// first), and comes out as the decoder's: turned as it is meant to be seen, and
+    /// none beyond the bounds or without a frame.
+    #[test]
+    fn a_jpegs_size_is_read_in_place_as_its_decoder_reads_it() {
+        use image::ImageFormat::Jpeg;
+        let shown = |bytes: &[u8]| size(bytes, Jpeg).map(|size| (size.shown, size.alpha));
+        let decoder = |bytes: &[u8]| header(bytes, Jpeg).map(|header| (header.shown, false));
+        for jpeg in [
+            jpeg_of(40, 20),
+            turned(&jpeg_of(40, 20)),
+            jpeg_of(1200, 700),
+        ] {
+            assert!(shown(&jpeg).is_some());
+            assert_eq!(shown(&jpeg), decoder(&jpeg));
+        }
+        assert_eq!(shown(&turned(&jpeg_of(40, 20))), Some(((20, 40), false)));
+        // A frame wider than any picture shown, by its header.
+        let mut wide = jpeg_of(40, 20);
+        let frame = wide
+            .windows(2)
+            .position(|marker| marker == [0xff, 0xc0])
+            .unwrap();
+        wide[frame + 7..frame + 9].copy_from_slice(&(MAX_DECODE_SIDE as u16 + 1).to_be_bytes());
+        assert_eq!(shown(&wide), None);
+        assert_eq!(decoder(&wide), None);
+        // Cut before its frame, or not a JPEG: nothing.
+        assert_eq!(shown(&jpeg_of(40, 20)[..frame]), None);
+        assert_eq!(shown(b"\xff\xd8 not much"), None);
     }
 }
