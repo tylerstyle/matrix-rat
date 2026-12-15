@@ -237,8 +237,9 @@ pub(crate) fn install_viewport() -> Result<Option<Rc<ViewportWatch>>, &'static s
         let watch = watch.clone();
         move |_| {
             let next = watch.sample();
-            dom::apply_viewport_pin(next);
-            watch.update(next);
+            if watch.update(next) != viewport::PinChange::Unchanged {
+                dom::apply_viewport_pin(next);
+            }
         }
     })?;
 
@@ -246,11 +247,7 @@ pub(crate) fn install_viewport() -> Result<Option<Rc<ViewportWatch>>, &'static s
         on(&viewport, kind, {
             let watch = watch.clone();
             move |_| {
-                let next = watch.sample();
-                dom::apply_viewport_pin(next);
-                if watch.update(next) == viewport::PinChange::Resized {
-                    dom::dispatch_resize();
-                }
+                let _ = watch.recheck();
             }
         })?;
     }
@@ -959,6 +956,7 @@ fn field_input(shell: &Rc<Shell>) {
     if shell.stopped() {
         return;
     }
+    shell.field().note_dom_changed();
     let Some((text, cursor)) = shell.field().read_value_and_cursor() else {
         return;
     };
@@ -984,7 +982,9 @@ fn field_selection(shell: &Rc<Shell>) {
     match selection {
         FieldSelection::Caret(cursor) => {
             shell.set_composer_selection(None);
-            shell.run(Work::Input(InputEvent::Edit { text, cursor }));
+            if !shell.active_text_and_cursor_matches(&text, cursor) {
+                shell.run(Work::Input(InputEvent::Edit { text, cursor }));
+            }
         }
         FieldSelection::Range(start, end) => {
             if kind == TextKind::Composer {

@@ -321,7 +321,9 @@ pub(crate) fn create_span(
     span.set_text_content(Some(cell.symbol()));
 
     let style = DomCellStyle::from_cell(cell, default_fg, default_bg);
-    apply_cell_style_diff(&span.style(), &DomCellStyle::default(), &style)?;
+    if style != DomCellStyle::default() {
+        apply_cell_style_diff(&span.style(), &DomCellStyle::default(), &style)?;
+    }
     Ok(span)
 }
 

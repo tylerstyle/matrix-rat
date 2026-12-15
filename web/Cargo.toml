@@ -30,6 +30,9 @@ sha2 = { version = "0.11", default-features = false }
 
 # The page: its grid and the JS glue. Not built natively.
 [target.'cfg(target_family = "wasm")'.dependencies]
+# Browser builds log kinds directly via `web_sys::console` (`dom::log_kind`), never via a
+# `tracing` subscriber; compile out all `tracing` callsites in release wasm builds.
+tracing = { workspace = true, features = ["release_max_level_off"] }
 # The grid in the DOM (vendored and locally patched in web/vendor/ratzilla/, see PATCHES.md).
 ratzilla = { path = "vendor/ratzilla" }
 # Exactly the wasm-bindgen CLI of web/shell.nix and web/Trunk.toml (and Cargo.lock's): a

@@ -23,13 +23,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use matrix_rat_engine::engine::{
-    App, AudioEnd, BROWSER_SEND_LIMIT, ColorScheme, Config, InputEvent, Instant, KeyEvent,
-    KeyModifiers, MatrixEvent, MatrixHandle, MissedTickBehavior, MouseEvent, NothingHere,
+    App, AudioEnd, BROWSER_SEND_LIMIT, ColorScheme, Config, HeldEvents, InputEvent, Instant,
+    KeyEvent, KeyModifiers, MatrixEvent, MatrixHandle, MissedTickBehavior, MouseEvent, NothingHere,
     NotificationFailure, NotificationPermission, OsRequest, PageColors, Paths, Picked, PictureKind,
     Platform, PlayerEvent, PlayerUpdate, PushSubscribeFailure, PushSubscription, ReadyNotices,
     RecordUpdate, SecretStoreMode, Storage, StorageEstimate, TextKind, UpdateBanner, VideoEvent,
     VideoUpdate, WorkerOptions, Zeroizing, browser_login_offered, draw, interval, sleep_until,
-    spawn_with,
+    spawn_with, yield_turn,
 };
 use ratzilla::CellSized;
 use ratzilla::DomBackend;
@@ -39,7 +39,7 @@ use ratzilla::ratatui::buffer::Cell as BufferCell;
 use ratzilla::ratatui::layout::{Position, Size};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
-use web_sys::Element;
+use web_sys::{Element, HtmlElement};
 
 /// Wide-span tracking state for one cell of ratzilla's DOM grid.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -94,6 +94,11 @@ impl GridBackend {
             .map(|pos| (pos.x, pos.y))
     }
 
+    fn visible_cursor_element(&self) -> Option<&HtmlElement> {
+        let (x, y) = self.visible_cursor()?;
+        self.inner.cell_element(x, y)
+    }
+
     fn cell_size_css_px(&self) -> (f32, f32) {
         self.inner.cell_size_css_px()
     }
@@ -102,8 +107,8 @@ impl GridBackend {
         self.inner.set_default_colors(fg, bg);
     }
 
-    fn set_wide_classes(grid: &Element, x: u16, y: u16, width: u16, marked: bool) {
-        if let Some(span) = dom::grid_cell(grid, x, y) {
+    fn set_wide_classes(inner: &DomBackend, x: u16, y: u16, width: u16, marked: bool) {
+        if let Some(span) = inner.cell_element(x, y) {
             let classes = span.class_list();
             if marked {
                 let _ = classes.add_1("mr-wide");
@@ -112,7 +117,7 @@ impl GridBackend {
             }
         }
         if x + 1 < width
-            && let Some(tail) = dom::grid_cell(grid, x + 1, y)
+            && let Some(tail) = inner.cell_element(x + 1, y)
         {
             let classes = tail.class_list();
             if marked {
@@ -150,9 +155,6 @@ impl GridBackend {
         if !needs_dom {
             return;
         }
-        let Some(grid) = dom::element("term_ratzilla_grid") else {
-            return;
-        };
         for &(x, y, kind, is_space) in &self.pending_wide {
             let idx = usize::from(y) * width + usize::from(x);
             if idx >= self.wide.len() {
@@ -170,7 +172,9 @@ impl GridBackend {
                 }
                 viewport::CellSpanKind::WideOverSpace => {
                     if x + 1 < size.width
-                        && dom::grid_cell(&grid, x + 1, y)
+                        && self
+                            .inner
+                            .cell_element(x + 1, y)
                             .and_then(|el| el.text_content())
                             .as_deref()
                             == Some(" ")
@@ -182,7 +186,7 @@ impl GridBackend {
                 }
             };
             if next.is_marked() != prev.is_marked() {
-                Self::set_wide_classes(&grid, x, y, size.width, next.is_marked());
+                Self::set_wide_classes(&self.inner, x, y, size.width, next.is_marked());
             }
             self.wide[idx] = next;
 
@@ -200,7 +204,13 @@ impl GridBackend {
                         WideState::PictographSingle
                     };
                     if left_next.is_marked() != left_prev.is_marked() {
-                        Self::set_wide_classes(&grid, x - 1, y, size.width, left_next.is_marked());
+                        Self::set_wide_classes(
+                            &self.inner,
+                            x - 1,
+                            y,
+                            size.width,
+                            left_next.is_marked(),
+                        );
                         self.wide[idx - 1] = left_next;
                     }
                 }
@@ -428,6 +438,11 @@ pub(crate) struct Shell {
     busy: Cell<bool>,
     /// An animation frame is asked for.
     frame_asked: Cell<bool>,
+    /// The next animation frame must run a full grid draw (`Shell::draw`).
+    grid_draw_needed: Cell<bool>,
+    /// The next animation frame must repaint the zoomed/panned viewer canvas (coalesced to
+    /// one repaint per vsync without triggering a full grid draw when nothing else changed).
+    viewer_repaint_pending: Cell<bool>,
     /// The animation frame's callback, made once.
     on_frame: OnceCell<Closure<dyn FnMut()>>,
     /// The size the app was last told (`Resize`).
@@ -677,6 +692,8 @@ impl Shell {
             queue: RefCell::new(VecDeque::new()),
             busy: Cell::new(false),
             frame_asked: Cell::new(false),
+            grid_draw_needed: Cell::new(false),
+            viewer_repaint_pending: Cell::new(false),
             on_frame: OnceCell::new(),
             told: Cell::new(None),
             title_on: Cell::new(false),
@@ -749,12 +766,37 @@ impl Shell {
             shell.install_media_session();
         }
         if let Some(mut events) = events {
-            // What the worker says, each handled as it comes.
+            // Drain worker bursts through snapshot coalescing (`HeldEvents`) under a tight
+            // per-turn event/time budget, yielding between slices without holding `busy`
+            // across `.await` so rAF and user taps never starve.
             let weak = Rc::downgrade(&shell);
             wasm_bindgen_futures::spawn_local(async move {
-                while let Some(event) = events.recv().await {
-                    if !run_from(&weak, Work::Matrix(event)) {
+                let mut held = HeldEvents::default();
+                loop {
+                    if held.is_empty() {
+                        let Some(first) = events.recv().await else {
+                            return;
+                        };
+                        held.push(first);
+                    }
+                    let mut pulled = 0;
+                    while pulled < page::MATRIX_DRAIN_MAX {
+                        match events.try_recv() {
+                            Ok(event) => {
+                                held.push(event);
+                                pulled += 1;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let Some(shell) = weak.upgrade() else {
                         return;
+                    };
+                    if !shell.run_matrix_batch(&mut held) {
+                        return;
+                    }
+                    if !held.is_empty() {
+                        yield_turn().await;
                     }
                 }
             });
@@ -1037,6 +1079,14 @@ impl Shell {
             .is_ok_and(|app| app.active_text_matches(text))
     }
 
+    /// Whether the text target in focus holds exactly `text` with its caret at `cursor`
+    /// (nothing is copied).
+    pub(crate) fn active_text_and_cursor_matches(&self, text: &str, cursor: usize) -> bool {
+        self.app
+            .try_borrow()
+            .is_ok_and(|app| app.active_text_and_cursor_matches(text, cursor))
+    }
+
     /// Returns the grid key-bar button at `(col, row)`, if any.
     pub(crate) fn key_bar_hit(&self, col: u16, row: u16) -> Option<BarKey> {
         self.app
@@ -1127,8 +1177,8 @@ impl Shell {
             })
     }
 
-    /// Feeds a touch `pointermove` into [`Self::viewer_zoom`], repainting the viewer canvas
-    /// immediately on transform change. Returns `(started_pan, blocks_single_touch)`.
+    /// Feeds a touch `pointermove` into [`Self::viewer_zoom`], scheduling one coalesced rAF
+    /// viewer repaint per vsync on transform change. Returns `(started_pan, blocks_single_touch)`.
     pub(crate) fn viewer_pointer_move(&self, pointer: i32, x: f64, y: f64) -> (bool, bool) {
         let vbox = self.viewer_box();
         let (mv, blocked) = match self.viewer_zoom.try_borrow_mut() {
@@ -1136,7 +1186,7 @@ impl Shell {
             Err(_) => return (false, false),
         };
         if mv.changed {
-            self.repaint_viewer_only();
+            self.ask_viewer_repaint();
         }
         (mv.started_pan, blocked)
     }
@@ -1160,7 +1210,7 @@ impl Shell {
             .try_borrow_mut()
             .is_ok_and(|mut vz| vz.feed_scale(scale, client_x, client_y, vbox));
         if changed {
-            self.repaint_viewer_only();
+            self.ask_viewer_repaint();
         }
     }
 
@@ -1183,7 +1233,7 @@ impl Shell {
             self.pictures.try_borrow_mut(),
             self.viewer_zoom.try_borrow(),
         ) else {
-            self.ask_frame();
+            self.ask_viewer_repaint();
             return;
         };
         let theme_rev = app.theme_rev();
@@ -1541,6 +1591,9 @@ impl Shell {
     /// Mirrors `App::text_focus()` into `#field` without holding the `App` borrow while
     /// touching the DOM (since `.focus()` may fire synchronous DOM listeners).
     fn sync_field(&self, gesture: GestureFocus, force_sync: bool) {
+        if !self.field.active() && !self.field.has_secret_dirty() {
+            return;
+        }
         let (focus, phone_enter_sends) = self.app.try_borrow().map_or((None, false), |app| {
             (app.text_focus(), app.phone_enter_sends())
         });
@@ -1690,6 +1743,105 @@ impl Shell {
         self.settle();
     }
 
+    /// Tears down session-owned DOM and media resources when a session ends.
+    fn on_session_ended(self: &Rc<Self>) {
+        // Sound, video, and any active recording belonged to the session.
+        self.stop_audio(false);
+        self.close_video(false);
+        self.cancel_recording();
+        self.cancel_composition_state();
+        self.clear_badge();
+        notify_dom::clear_notice_key_cache();
+        if let Ok(mut avatars) = self.avatars.try_borrow_mut() {
+            avatars.clear();
+        }
+        if let Ok(mut pictures) = self.pictures.try_borrow_mut() {
+            pictures.clear();
+        }
+        if self.viewer_open.replace(false) {
+            dom::set_viewer_open(false);
+        }
+        self.last_viewer_id.set(None);
+        if let Ok(mut vz) = self.viewer_zoom.try_borrow_mut() {
+            vz.reset();
+        }
+        if let Ok(mut queue) = self.decode_queue.try_borrow_mut() {
+            queue.clear();
+        }
+        if let Ok(mut bitmaps) = self.bitmaps.try_borrow_mut() {
+            bitmaps.clear();
+        }
+    }
+
+    fn note_room_changed(&self, app: &App) -> bool {
+        self.last_room_id.try_borrow_mut().is_ok_and(|mut prev| {
+            let next_room = app.open_room_id();
+            if prev.as_deref() != next_room {
+                *prev = next_room.map(str::to_owned);
+                true
+            } else {
+                false
+            }
+        })
+    }
+
+    /// Runs one bounded synchronous batch of coalesced [`MatrixEvent`]s from `held`,
+    /// running `carry_out`, `sync_field`, and `settle` once for the batch without ever
+    /// holding `busy` across `.await`. Returns `false` once the shell has stopped.
+    fn run_matrix_batch(self: &Rc<Self>, held: &mut HeldEvents) -> bool {
+        if self.stopped() {
+            return false;
+        }
+        if held.is_empty() {
+            return true;
+        }
+        if self.busy.replace(true) {
+            if let Some(event) = held.pop() {
+                self.queue
+                    .borrow_mut()
+                    .push_back((Work::Matrix(event), GestureFocus::None));
+            }
+            return !self.stopped();
+        }
+        if held.peek().is_some_and(page::is_session_ended) {
+            self.on_session_ended();
+        }
+        let mut logged_in = false;
+        let mut room_changed = false;
+        let effects = {
+            let mut app = self.app.borrow_mut();
+            let _ = page::apply_matrix_batch(
+                held,
+                dom::now_ms,
+                page::MATRIX_BATCH_BUDGET_MS,
+                |event| {
+                    if matches!(event, MatrixEvent::LoggedIn { .. }) {
+                        logged_in = true;
+                    }
+                    app.on_matrix(event);
+                    if self.note_room_changed(&app) {
+                        room_changed = true;
+                    }
+                    app.should_quit()
+                },
+            );
+            self.take_effects(&mut app)
+        };
+        if room_changed {
+            self.cancel_composition_state();
+        }
+        self.carry_out(effects);
+        if logged_in && !self.storage_kept.replace(true) {
+            // A session is kept from here on: the browser is asked to keep it.
+            wasm_bindgen_futures::spawn_local(dom::keep_storage());
+        }
+        self.sync_field(GestureFocus::None, false);
+        self.drain();
+        self.busy.set(false);
+        self.settle();
+        !self.stopped()
+    }
+
     /// Does the work in the queue, each with its effects.
     fn drain(self: &Rc<Self>) {
         loop {
@@ -1703,41 +1855,10 @@ impl Shell {
             };
             let is_tick = matches!(work, Work::Tick);
             let logged_in = matches!(work, Work::Matrix(MatrixEvent::LoggedIn { .. }));
-            let session_ended = matches!(
-                work,
-                Work::Matrix(
-                    MatrixEvent::LoggedOut
-                        | MatrixEvent::NeedLogin { .. }
-                        | MatrixEvent::NeedReauth { .. }
-                )
-            );
+            let session_ended =
+                matches!(&work, Work::Matrix(event) if page::is_session_ended(event));
             if session_ended {
-                // Sound, video, and any active recording belonged to the session.
-                self.stop_audio(false);
-                self.close_video(false);
-                self.cancel_recording();
-                self.cancel_composition_state();
-                self.clear_badge();
-                notify_dom::clear_notice_key_cache();
-                if let Ok(mut avatars) = self.avatars.try_borrow_mut() {
-                    avatars.clear();
-                }
-                if let Ok(mut pictures) = self.pictures.try_borrow_mut() {
-                    pictures.clear();
-                }
-                if self.viewer_open.replace(false) {
-                    dom::set_viewer_open(false);
-                }
-                self.last_viewer_id.set(None);
-                if let Ok(mut vz) = self.viewer_zoom.try_borrow_mut() {
-                    vz.reset();
-                }
-                if let Ok(mut queue) = self.decode_queue.try_borrow_mut() {
-                    queue.clear();
-                }
-                if let Ok(mut bitmaps) = self.bitmaps.try_borrow_mut() {
-                    bitmaps.clear();
-                }
+                self.on_session_ended();
             }
             if matches!(&work, Work::Input(event) if field::cancels_composition(event)) {
                 self.cancel_composition_state();
@@ -1859,15 +1980,7 @@ impl Shell {
                     Work::StopRecording => app.stop_browser_recording(),
                     Work::CancelRecording => app.cancel_browser_recording(),
                 }
-                let room_changed = self.last_room_id.try_borrow_mut().is_ok_and(|mut prev| {
-                    let next_room = app.open_room_id();
-                    if prev.as_deref() != next_room {
-                        *prev = next_room.map(str::to_owned);
-                        true
-                    } else {
-                        false
-                    }
-                });
+                let room_changed = self.note_room_changed(&app);
                 (self.take_effects(&mut app), room_changed)
             };
             if room_changed {
@@ -1948,10 +2061,8 @@ impl Shell {
         }
     }
 
-    /// Asks for one animation frame, if none is asked for yet. Every window resize asks
-    /// for one, dirty or not: ratzilla takes its grid out of the page on a resize and
-    /// puts it back only in its next draw.
-    pub(crate) fn ask_frame(&self) {
+    /// Schedules the shared animation frame callback if none is pending.
+    fn schedule_frame(&self) {
         if self.stopped() || self.frame_asked.replace(true) {
             return;
         }
@@ -1967,20 +2078,48 @@ impl Shell {
         }
     }
 
-    /// The animation frame: the size first, then the draw, then the work that came
-    /// meanwhile.
+    /// Asks for one full animation frame, if none is asked for yet. Every window resize
+    /// asks for one, dirty or not: ratzilla takes its grid out of the page on a resize and
+    /// puts it back only in its next draw.
+    pub(crate) fn ask_frame(&self) {
+        if self.stopped() {
+            return;
+        }
+        self.grid_draw_needed.set(true);
+        self.schedule_frame();
+    }
+
+    /// Asks for one coalesced viewer-canvas repaint on the next animation frame.
+    fn ask_viewer_repaint(&self) {
+        if self.stopped() {
+            return;
+        }
+        self.viewer_repaint_pending.set(true);
+        self.schedule_frame();
+    }
+
+    /// The animation frame: the size first, then the draw (or viewer-only repaint), then
+    /// the work that came meanwhile.
     fn frame(self: &Rc<Self>) {
         self.frame_asked.set(false);
         if self.stopped() {
+            self.grid_draw_needed.set(false);
+            self.viewer_repaint_pending.set(false);
             return;
         }
         if self.busy.replace(true) {
             // Never: a frame does not run inside a listener. Drawn in the next one.
-            self.ask_frame();
+            self.schedule_frame();
             return;
         }
-        let effects = self.draw();
-        self.carry_out(effects);
+        let draw_grid = self.grid_draw_needed.replace(false);
+        let repaint_viewer = self.viewer_repaint_pending.replace(false);
+        if draw_grid {
+            let effects = self.draw();
+            self.carry_out(effects);
+        } else if repaint_viewer {
+            self.repaint_viewer_only();
+        }
         self.drain();
         self.busy.set(false);
         self.settle();
@@ -2024,7 +2163,7 @@ impl Shell {
         }
         dom::sync_grid_cursor(
             &mut self.cursor_el.borrow_mut(),
-            terminal.backend().visible_cursor(),
+            terminal.backend().visible_cursor_element(),
         );
         self.avatars.borrow_mut().sync(&mut app);
         let viewer_open = app.viewer_open();

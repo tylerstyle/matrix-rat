@@ -746,6 +746,9 @@ impl VideoOut {
     pub(crate) fn sync(&self, overlay: Option<&VideoOverlay>, interactive: bool, bottom_px: f64) {
         let Some(state) = overlay else {
             let was_open = self.shown_id.replace(None).is_some() || !self.overlay.hidden();
+            if !was_open {
+                return;
+            }
             self.backdrop_down.set(false);
             self.last_shift_tab.set(false);
             self.focus_stage.set(None);
@@ -761,10 +764,8 @@ impl VideoOut {
             let _ = self.overlay.set_attribute("aria-modal", "true");
             let _ = self.overlay.remove_attribute("aria-hidden");
             let _ = self.overlay.remove_attribute("inert");
-            if was_open {
-                self.restore_prev_focus();
-                reset_scroll_only();
-            }
+            self.restore_prev_focus();
+            reset_scroll_only();
             return;
         };
 

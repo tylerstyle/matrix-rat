@@ -3,5 +3,6 @@
 //! `take_*` requests, the `Probes`, its `Storage`); the shell owns the screen, the
 //! keyboard, the programs, the signals and the desktop. The terminal's is [`terminal`].
 
+pub mod held_events;
 #[cfg(not(target_family = "wasm"))]
 pub mod terminal;

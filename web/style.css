@@ -274,12 +274,18 @@ body {
 /* Lock every cell in ratzilla's DOM grid to exact pixel column/row geometry so fallback
    glyphs (Apple Color Emoji on iOS, Noto on Android, Braille spinners missing from our
    DejaVu subset, and width-1 pictographs like 🖼 U+1F5BC) never shift columns or rows. */
+#term_ratzilla_grid {
+  width: 100%;
+  height: 100%;
+  contain: strict;
+}
 #term_ratzilla_grid pre {
+  width: 100%;
   white-space: nowrap;
   height: var(--mr-cell-h) !important;
   line-height: var(--mr-cell-h, normal);
   overflow: clip;
-  contain: layout paint style;
+  contain: strict;
 }
 #term_ratzilla_grid pre > span {
   display: inline-block !important;

@@ -172,6 +172,7 @@ pub mod engine {
     pub use crate::matrix::{
         MatrixEvent, MatrixHandle, Notice, SecretStoreMode, WorkerOptions, spawn_with,
     };
+    pub use crate::shell::held_events::HeldEvents;
     pub use crate::upload::{
         MAX_VIDEO_THUMBNAIL_BYTES, SmallVersionBox, THUMBNAIL as UPLOAD_THUMBNAIL,
         small_version_box,
