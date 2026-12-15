@@ -528,8 +528,9 @@ pub(super) fn mentions_empty(mentions: &Option<Mentions>) -> bool {
         .is_none_or(|m| m.user_ids.is_empty() && !m.room)
 }
 
-/// What completion gathered on this thread: one for each pass over who spoke lately, a
-/// hundred for each list of rooms. Tests count them.
+// What completion gathered on this thread: one for each pass over who spoke lately, a
+// hundred for each list of rooms. Tests count them. (A plain comment: rustdoc does not
+// document what a macro makes.)
 #[cfg(test)]
 thread_local! {
     static GATHERED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
