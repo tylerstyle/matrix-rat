@@ -31,8 +31,46 @@ import check_versions
 import post_build
 import precompress
 
+def _uleb128(n: int) -> bytes:
+    out = bytearray()
+    while True:
+        byte = n & 0x7F
+        n >>= 7
+        if n:
+            out.append(byte | 0x80)
+        else:
+            out.append(byte)
+            return bytes(out)
+
+
+def _wasm_custom_section(name: bytes, payload: bytes) -> bytes:
+    body = _uleb128(len(name)) + name + payload
+    return b"\x00" + _uleb128(len(body)) + body
+
+
+def make_wasm(
+    *,
+    features: tuple[tuple[str, str], ...] = (("+", "simd128"),),
+    payload: bytes = b"\x00" * (120 * 1024),
+) -> bytes:
+    """Builds a minimal valid Wasm module with a `data` custom section and optional
+    `target_features` custom section."""
+    out = bytearray(check_dist.WASM_MAGIC + b"\x01\x00\x00\x00")
+    if payload:
+        out += _wasm_custom_section(b"pad", payload)
+    if features:
+        tf = bytearray(_uleb128(len(features)))
+        for prefix, name in features:
+            encoded = name.encode("utf-8")
+            tf.append(ord(prefix))
+            tf += _uleb128(len(encoded))
+            tf += encoded
+        out += _wasm_custom_section(b"target_features", bytes(tf))
+    return bytes(out)
+
+
 VALID_PNG = post_build.PNG_MAGIC + b"\x00\x00\x00\rIHDR" + b"\x00" * 16
-VALID_WASM = check_dist.WASM_MAGIC + b"\x01\x00\x00\x00" + b"\x00" * (120 * 1024)
+VALID_WASM = make_wasm()
 SW_TEMPLATE = (
     '"use strict";\n'
     'const BUILD = /* build */ "";\n'
@@ -659,7 +697,9 @@ class PostBuildAndCheckDistTests(unittest.TestCase):
             # Inject forbidden debug export and leaked /home/ path into wasm BEFORE post_build
             # so sw.js and HTML SRIs stay clean and isolate the debug/path errors.
             wasm_file = stage / "matrix-rat-web-12345678_bg.wasm"
-            wasm_file.write_bytes(VALID_WASM + b"smoke_download\x00/home/alice/src/lib.rs\x00")
+            wasm_file.write_bytes(
+                make_wasm(payload=b"\x00" * (120 * 1024) + b"smoke_download\x00/home/alice/src/lib.rs\x00")
+            )
             html_file = stage / "index.html"
             old_sri = post_build.sri(VALID_WASM)
             new_sri = post_build.sri(wasm_file.read_bytes())
@@ -698,7 +738,7 @@ class PostBuildAndCheckDistTests(unittest.TestCase):
                 make_fake_repo(root)
                 make_staged_site(stage)
                 wasm_file = stage / "matrix-rat-web-12345678_bg.wasm"
-                wasm_file.write_bytes(VALID_WASM + extra)
+                wasm_file.write_bytes(make_wasm(payload=b"\x00" * (120 * 1024) + extra))
                 html_file = stage / "index.html"
                 html_file.write_text(
                     html_file.read_text(encoding="utf-8").replace(
@@ -801,7 +841,7 @@ class PostBuildAndCheckDistTests(unittest.TestCase):
             make_fake_repo(root)
             make_staged_site(stage)
             # Grow wasm just past the 20.0 MiB default limit and re-sync HTML/SW/sums.
-            oversize_wasm = check_dist.WASM_MAGIC + b"\x01\x00\x00\x00" + b"\x00" * (20 * 1024 * 1024)
+            oversize_wasm = make_wasm(payload=b"\x00" * (20 * 1024 * 1024))
             wasm_file = stage / "matrix-rat-web-12345678_bg.wasm"
             wasm_file.write_bytes(oversize_wasm)
             html_file = stage / "index.html"
@@ -1196,9 +1236,7 @@ class PrecompressTests(unittest.TestCase):
             stage = root / "dist"
             make_staged_site(stage)
             # Use a >256 KiB wasm payload so zstd -19 exercises its exact 8 MiB window header.
-            big_wasm = check_dist.WASM_MAGIC + b"\x01\x00\x00\x00" + (
-                bytes(range(251)) * 1200
-            )
+            big_wasm = make_wasm(payload=bytes(range(251)) * 1200)
             (stage / "matrix-rat-web-12345678_bg.wasm").write_bytes(big_wasm)
             # Update wasm SRI in index.html to match big_wasm.
             index_path = stage / "index.html"
@@ -1323,6 +1361,68 @@ class PrecompressTests(unittest.TestCase):
             self.assertFalse(ok)
             self.assertTrue(any("unexpected precompressed sidecar" in e for e in errors))
             bad_png_br.unlink()
+
+    def test_post_build_wraps_loader_with_overlay_catch_and_text_content_only(self) -> None:
+        raw_trunk_loader = (
+            "import init, * as bindings from '/matrix-rat/matrix-rat-web-12345678.js';\n"
+            "const wasm = await init({ module_or_path: '/matrix-rat/matrix-rat-web-12345678_bg.wasm' });\n"
+            "window.wasmBindings = bindings;\n"
+            'dispatchEvent(new CustomEvent("TrunkApplicationStarted", {detail: {wasm}}));\n'
+        )
+        wrapped = post_build.wrap_loader(raw_trunk_loader)
+        lines = [line for line in wrapped.splitlines() if line.strip()]
+        # Static import stays at module top level before the async IIFE.
+        self.assertTrue(lines[0].startswith("import init, * as bindings from "))
+        self.assertIn("(async () => {", wrapped)
+        self.assertIn("try {", wrapped)
+        self.assertIn("} catch (err) {", wrapped)
+        self.assertIn("if (overlay && !overlay.hidden) return;", wrapped)
+        self.assertIn("WebAssembly.CompileError", wrapped)
+        self.assertIn('document.getElementById("overlay")', wrapped)
+        self.assertIn('document.getElementById("overlay-text")', wrapped)
+        self.assertIn("text.textContent =", wrapped)
+        self.assertIn("Safari 16.4", wrapped)
+        self.assertIn("Chrome 91", wrapped)
+        self.assertIn("Firefox 89", wrapped)
+        # Never inject HTML or raw error text into the DOM.
+        for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML", "err.message", "String(err)"):
+            self.assertNotIn(forbidden, wrapped)
+
+    def test_check_dist_requires_simd128_in_wasm_target_features(self) -> None:
+        cases = [
+            ("missing_section", make_wasm(features=()), False),
+            ("only_mutable_globals", make_wasm(features=(("+", "mutable-globals"),)), False),
+            ("disallowed_simd128", make_wasm(features=(("-", "simd128"),)), False),
+            ("enabled_simd128", make_wasm(features=(("+", "mutable-globals"), ("+", "simd128"))), True),
+        ]
+        for label, wasm_bytes, expect_ok in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as td:
+                root = Path(td) / "repo"
+                stage = Path(td) / "dist"
+                make_fake_repo(root)
+                make_staged_site(stage)
+                wasm_file = stage / "matrix-rat-web-12345678_bg.wasm"
+                wasm_file.write_bytes(wasm_bytes)
+                html_file = stage / "index.html"
+                html_file.write_text(
+                    html_file.read_text(encoding="utf-8").replace(
+                        post_build.sri(VALID_WASM), post_build.sri(wasm_bytes)
+                    ),
+                    encoding="utf-8",
+                )
+                post_build.run_post_build(
+                    stage,
+                    root,
+                    {"TRUNK_PUBLIC_URL": "/matrix-rat/", "MATRIX_RAT_BUILD_COMMIT": "1a2b3c4"},
+                )
+                check_dist.write_sums(stage)
+                ok, errors, _ = check_dist.check_dist(stage, require_sums=True)
+                self.assertEqual(ok, expect_ok, msg="\n".join(errors))
+                if not expect_ok:
+                    self.assertTrue(
+                        any("missing simd128" in e for e in errors),
+                        msg="\n".join(errors),
+                    )
 
 
 if __name__ == "__main__":

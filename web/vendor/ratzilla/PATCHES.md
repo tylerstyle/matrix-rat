@@ -57,3 +57,13 @@ When updating `ratzilla`, walk every entry below, drop any whose upstream condit
 - **Why:** Eliminates live-DOM mutation churn on mount/keyboard resize and cuts per-cell wasm-bindgen FFI calls during scrolling and cursor/wide-cell sync.
 - **Upstream issue:** None tracked.
 - **Drop when:** Upstream populates `self.grid` while detached, skips unchanged text/style FFI calls, and exposes direct cell element access.
+
+## 7. Cached child `Text` node reuse (`set_node_value`) and `translate="no"` on the grid
+- **Files:** `src/backend/dom.rs` (lines 13, 83–87, 214, 290–332, 424–457, 876–966)
+- **What:**
+  - Cached each cell `<span>`'s child `web_sys::Node` (`Text`) in `text_nodes: Vec<Option<Node>>` (cleared and rebuilt alongside `cells` in `reset_grid()` / `populate()`).
+  - Updated changed cell symbols and fullwidth follower blanking via `Node::set_node_value(Some(...))` instead of `Element::set_text_content(Some(...))`.
+  - Marked the grid `<div>` with `translate="no"` in `reset_grid()` so browser auto-translate (e.g. Chrome translate) cannot wrap cell `Text` nodes in `<font>` elements and detach the cached references.
+- **Why:** Calling `set_text_content` on ~1,000 cells per scroll frame destroys and allocates ~1,000 DOM `Text` nodes per frame (spiking live DOM nodes to 14k–48k until GC); mutating the existing `Text` node in place keeps DOM node count constant and cuts text-scroll `rustDraw` time by ~27%.
+- **Upstream issue:** None tracked.
+- **Drop when:** Upstream updates existing child `Text` nodes via `nodeValue` / `CharacterData::set_data` and marks the grid `translate="no"`.

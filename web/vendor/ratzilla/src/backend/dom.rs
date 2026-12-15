@@ -10,7 +10,7 @@ use ratatui::{
     layout::{Position, Size},
     prelude::{backend::ClearType, Backend},
 };
-use web_sys::{wasm_bindgen::JsCast, window, Document, Element, HtmlElement};
+use web_sys::{wasm_bindgen::JsCast, window, Document, Element, HtmlElement, Node};
 
 use unicode_width::UnicodeWidthStr;
 
@@ -80,6 +80,10 @@ pub struct DomBackend {
     pending_resize: Rc<StdCell<Option<GridMeasurement>>>,
     /// Cells.
     cells: Vec<HtmlElement>,
+    /// Cached child `Text` node per cell, indexed in parallel with `cells`. Updating
+    /// `Node::set_node_value` reuses the existing DOM `Text` node instead of destroying
+    /// and re-allocating a new node on every symbol change.
+    text_nodes: Vec<Option<Node>>,
     /// Last applied CSSOM styles per cell, indexed in parallel with `cells`.
     last_styles: Vec<DomCellStyle>,
     /// Last written text symbol per cell, indexed in parallel with `cells`.
@@ -208,6 +212,7 @@ impl DomBackend {
             initialized: false,
             pending_resize,
             cells: vec![],
+            text_nodes: vec![],
             last_styles: vec![],
             last_symbols: vec![],
             default_fg: (255, 255, 255),
@@ -285,7 +290,11 @@ impl DomBackend {
     fn reset_grid(&mut self) -> Result<(), Error> {
         self.grid = self.document.create_element("div")?;
         self.grid.set_attribute("id", &self.options.grid_id())?;
+        // Prevent browser auto-translate (e.g. Chrome translate) from wrapping cell
+        // Text nodes in <font> elements, which would detach cached `text_nodes`.
+        self.grid.set_attribute("translate", "no")?;
         self.cells.clear();
+        self.text_nodes.clear();
         self.last_styles.clear();
         self.last_symbols.clear();
         Ok(())
@@ -299,6 +308,8 @@ impl DomBackend {
         let total = usize::from(self.size.width).saturating_mul(usize::from(self.size.height));
         self.cells.clear();
         self.cells.reserve(total);
+        self.text_nodes.clear();
+        self.text_nodes.reserve(total);
         self.last_styles.clear();
         self.last_styles.reserve(total);
         self.last_symbols.clear();
@@ -315,6 +326,7 @@ impl DomBackend {
                     self.default_fg,
                     self.default_bg,
                 )?;
+                self.text_nodes.push(span.first_child());
                 self.cells.push(span.clone());
                 self.last_styles.push(DomCellStyle::default());
                 self.last_symbols.push(default_symbol.to_owned());
@@ -415,7 +427,11 @@ impl Backend for DomBackend {
                 self.last_symbols.get_mut(cell_position),
             ) {
                 if prev_symbol.as_str() != symbol {
-                    elem.set_text_content(Some(symbol));
+                    if let Some(Some(text_node)) = self.text_nodes.get(cell_position) {
+                        text_node.set_node_value(Some(symbol));
+                    } else {
+                        elem.set_text_content(Some(symbol));
+                    }
                     prev_symbol.clear();
                     prev_symbol.push_str(symbol);
                 }
@@ -434,7 +450,11 @@ impl Backend for DomBackend {
                     self.last_symbols.get_mut(cell_position + 1),
                 ) {
                     if !next_sym.is_empty() {
-                        next_elem.set_text_content(Some(""));
+                        if let Some(Some(text_node)) = self.text_nodes.get(cell_position + 1) {
+                            text_node.set_node_value(Some(""));
+                        } else {
+                            next_elem.set_text_content(Some(""));
+                        }
                         next_sym.clear();
                     }
                     let blank_style = DomCellStyle::from_cell(&blank_cell, default_fg, default_bg);
@@ -871,5 +891,151 @@ mod tests {
         assert_eq!(cell_color(&terminal, 1), "rgb(70, 80, 90)");
         assert_eq!(terminal.backend().last_symbols[0], "X");
         assert_eq!(terminal.backend().last_symbols[1], "Y");
+    }
+
+    #[wasm_bindgen_test]
+    fn text_nodes_are_reused_and_grid_marks_translate_no_across_updates_and_resize() {
+        use ratatui::{
+            style::{Color, Style},
+            text::{Line, Span},
+            widgets::Paragraph,
+        };
+
+        let parent = sized_parent("text_node_reuse", 300, 120);
+        let mut terminal =
+            Terminal::new(DomBackend::new_by_id("text_node_reuse").unwrap()).unwrap();
+
+        let render_row0 = |terminal: &mut Terminal<DomBackend>, text: &str| {
+            terminal
+                .draw(|frame| {
+                    let area = frame.area();
+                    let line = Line::from(Span::styled(
+                        text.to_owned(),
+                        Style::default().fg(Color::Rgb(10, 20, 30)),
+                    ));
+                    frame.render_widget(Paragraph::new(line), area);
+                })
+                .unwrap();
+        };
+
+        render_row0(&mut terminal, "A");
+        let grid = parent.first_element_child().unwrap();
+        assert_eq!(grid.get_attribute("translate").as_deref(), Some("no"));
+
+        let tn0 = terminal
+            .backend()
+            .cell_element(0, 0)
+            .unwrap()
+            .first_child()
+            .expect("col 0 text node");
+        let tn1 = terminal
+            .backend()
+            .cell_element(1, 0)
+            .unwrap()
+            .first_child()
+            .expect("col 1 text node");
+
+        // Symbol update reuses the exact same Text node object.
+        render_row0(&mut terminal, "B");
+        assert!(tn0.is_same_node(
+            terminal
+                .backend()
+                .cell_element(0, 0)
+                .unwrap()
+                .first_child()
+                .as_ref()
+        ));
+
+        // Fullwidth glyph blanks follower col 1 in place without detaching its Text node.
+        render_row0(&mut terminal, "你");
+        assert_eq!(
+            terminal
+                .backend()
+                .cell_element(1, 0)
+                .unwrap()
+                .text_content()
+                .as_deref(),
+            Some("")
+        );
+        assert!(tn0.is_same_node(
+            terminal
+                .backend()
+                .cell_element(0, 0)
+                .unwrap()
+                .first_child()
+                .as_ref()
+        ));
+        assert!(tn1.is_same_node(
+            terminal
+                .backend()
+                .cell_element(1, 0)
+                .unwrap()
+                .first_child()
+                .as_ref()
+        ));
+
+        // Overwriting with narrow text still reuses the exact same Text nodes.
+        render_row0(&mut terminal, "XY");
+        assert_eq!(
+            terminal
+                .backend()
+                .cell_element(1, 0)
+                .unwrap()
+                .text_content()
+                .as_deref(),
+            Some("Y")
+        );
+        assert!(tn0.is_same_node(
+            terminal
+                .backend()
+                .cell_element(0, 0)
+                .unwrap()
+                .first_child()
+                .as_ref()
+        ));
+        assert!(tn1.is_same_node(
+            terminal
+                .backend()
+                .cell_element(1, 0)
+                .unwrap()
+                .first_child()
+                .as_ref()
+        ));
+
+        // Size-changing resize rebuilds the grid with translate="no" and fresh reusable Text nodes.
+        set_parent_size(&parent, 200, 100);
+        fire_resize();
+        render_row0(&mut terminal, "P");
+        let rebuilt_grid = parent.first_element_child().unwrap();
+        assert_eq!(
+            rebuilt_grid.get_attribute("translate").as_deref(),
+            Some("no")
+        );
+        let resized_tn0 = terminal
+            .backend()
+            .cell_element(0, 0)
+            .unwrap()
+            .first_child()
+            .expect("rebuilt col 0 text node");
+        assert!(!tn0.is_same_node(Some(&resized_tn0)));
+
+        render_row0(&mut terminal, "Q");
+        assert!(resized_tn0.is_same_node(
+            terminal
+                .backend()
+                .cell_element(0, 0)
+                .unwrap()
+                .first_child()
+                .as_ref()
+        ));
+        assert_eq!(
+            terminal
+                .backend()
+                .cell_element(0, 0)
+                .unwrap()
+                .text_content()
+                .as_deref(),
+            Some("Q")
+        );
     }
 }

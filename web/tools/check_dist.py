@@ -157,6 +157,63 @@ def strip_precompressed_suffix(rel: str) -> tuple[str, str] | None:
     return None
 
 
+def _read_uleb128(data: bytes, pos: int, end: int) -> tuple[int, int]:
+    """Reads an unsigned LEB128 integer within `data[pos:end]`."""
+    val = 0
+    shift = 0
+    while True:
+        if pos >= end or shift > 35:
+            raise ValueError("truncated or oversized LEB128")
+        b = data[pos]
+        pos += 1
+        val |= (b & 0x7F) << shift
+        if (b & 0x80) == 0:
+            return val, pos
+        shift += 7
+
+
+def wasm_target_features(wasm_bytes: bytes) -> set[str]:
+    """Parses the Wasm `target_features` custom section and returns enabled (`+` or `=`)
+    feature names. Raises `ValueError` on malformed header/section framing."""
+    if len(wasm_bytes) < 8 or not wasm_bytes.startswith(WASM_MAGIC):
+        raise ValueError("invalid wasm header")
+    pos = 8
+    total = len(wasm_bytes)
+    enabled: set[str] = set()
+    while pos < total:
+        sec_id = wasm_bytes[pos]
+        pos += 1
+        sec_len, pos = _read_uleb128(wasm_bytes, pos, total)
+        sec_end = pos + sec_len
+        if sec_end > total:
+            raise ValueError("truncated wasm section")
+        if sec_id == 0:
+            name_len, name_start = _read_uleb128(wasm_bytes, pos, sec_end)
+            name_end = name_start + name_len
+            if name_end > sec_end:
+                raise ValueError("truncated custom section name")
+            if wasm_bytes[name_start:name_end] == b"target_features":
+                count, fpos = _read_uleb128(wasm_bytes, name_end, sec_end)
+                for _ in range(count):
+                    if fpos >= sec_end:
+                        raise ValueError("truncated target_features entry")
+                    prefix = wasm_bytes[fpos]
+                    fpos += 1
+                    flen, fpos = _read_uleb128(wasm_bytes, fpos, sec_end)
+                    if fpos + flen > sec_end:
+                        raise ValueError("truncated target_features name")
+                    fname = wasm_bytes[fpos : fpos + flen].decode("utf-8", errors="strict")
+                    fpos += flen
+                    if prefix in (ord("+"), ord("=")):
+                        enabled.add(fname)
+                    elif prefix == ord("-"):
+                        enabled.discard(fname)
+                    else:
+                        raise ValueError("unknown target_features prefix")
+        pos = sec_end
+    return enabled
+
+
 def zstd_window_bytes(data: bytes) -> int:
     """Returns the declared Zstandard window size in bytes from a frame header (RFC 8878).
 
@@ -577,12 +634,22 @@ def check_dist(
         if p.is_file() and not p.read_bytes().startswith(PNG_MAGIC):
             errors.append(f"icon does not have PNG header: {rel}")
 
-    # Wasm magic + size bounds.
+    # Wasm magic, target_features (simd128), and size bounds.
     wasm_rel = matched_hashed["wasm"][0] if len(matched_hashed["wasm"]) == 1 else None
     if wasm_rel is not None:
         wasm_bytes = (dist_dir / wasm_rel).read_bytes()
         if not wasm_bytes.startswith(WASM_MAGIC):
             errors.append(f"wasm file does not start with \\0asm header: {wasm_rel}")
+        else:
+            try:
+                features = wasm_target_features(wasm_bytes)
+            except ValueError as exc:
+                errors.append(f"wasm section framing invalid ({exc}): {wasm_rel}")
+            else:
+                if "simd128" not in features:
+                    errors.append(
+                        f"wasm target_features section is missing simd128: {wasm_rel}"
+                    )
         wasm_mib = len(wasm_bytes) / (1024 * 1024)
         if len(wasm_bytes) < int(min_wasm_kib * 1024):
             errors.append(f"wasm is suspiciously small ({len(wasm_bytes)} bytes): {wasm_rel}")

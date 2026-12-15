@@ -219,6 +219,56 @@ def fill_worker(template: str, build: str, files: list[tuple[str, str]]) -> str:
     return filled
 
 
+LOADER_OLD_BROWSER_MSG = (
+    "This browser is too old for matrix-rat "
+    "(Safari 16.4, Chrome 91, or Firefox 89 or later)."
+)
+LOADER_GENERIC_ERROR_MSG = "matrix-rat could not start. Reload the page to try again."
+
+
+def wrap_loader(raw_code: str) -> str:
+    """Wraps trunk's module loader body in an async try/catch so browsers that lack
+    WebAssembly SIMD (or fail to load the module) show #overlay via textContent instead
+    of leaving a blank page with an unhandled rejection. Static `import` statements stay
+    at module top level as required by ES modules."""
+    imports: list[str] = []
+    body: list[str] = []
+    in_imports = True
+    for line in raw_code.strip().splitlines():
+        stripped = line.strip()
+        if in_imports and (stripped.startswith("import ") or stripped == ""):
+            if stripped:
+                imports.append(line)
+        else:
+            in_imports = False
+            body.append(line)
+    if not body:
+        raise PostBuildError("trunk's loader script has no body")
+    indented = "\n".join(f"    {line}" if line.strip() else "" for line in body)
+    parts: list[str] = []
+    if imports:
+        parts.append("\n".join(imports))
+    parts.append(
+        "(async () => {\n"
+        "  try {\n"
+        f"{indented}\n"
+        "  } catch (err) {\n"
+        '    const overlay = document.getElementById("overlay");\n'
+        "    if (overlay && !overlay.hidden) return;\n"
+        '    const bar = document.getElementById("bar");\n'
+        '    const text = document.getElementById("overlay-text");\n'
+        "    if (bar) bar.hidden = false;\n"
+        "    if (text) {\n"
+        '      const oldBrowser = typeof WebAssembly === "undefined" || err instanceof WebAssembly.CompileError;\n'
+        f"      text.textContent = oldBrowser ? {json.dumps(LOADER_OLD_BROWSER_MSG)} : {json.dumps(LOADER_GENERIC_ERROR_MSG)};\n"
+        "    }\n"
+        "    if (overlay) overlay.hidden = false;\n"
+        "  }\n"
+        "})();\n"
+    )
+    return "\n".join(parts)
+
+
 def run_post_build(stage: Path, repo_root: Path, env: dict[str, str]) -> None:
     public_url = normalize_public_url(env.get("TRUNK_PUBLIC_URL"))
     html_file = stage / "index.html"
@@ -227,11 +277,12 @@ def run_post_build(stage: Path, repo_root: Path, env: dict[str, str]) -> None:
     except OSError as exc:
         raise PostBuildError("staged index.html could not be read") from exc
 
-    # 1. Move trunk's inline module loader into a file of its own with SRI.
+    # 1. Move trunk's inline module loader into a file of its own with SRI, wrapped in a
+    #    try/catch that shows #overlay via textContent on unsupported browsers / load failure.
     match = re.search(r'<script type="module">(.*?)</script>', html, re.S)
     if not match or "TrunkApplicationStarted" not in match.group(1):
         raise PostBuildError("trunk's loader script not found")
-    code = match.group(1).strip() + "\n"
+    code = wrap_loader(match.group(1))
     code_bytes = code.encode("utf-8")
     loader = f"loader-{hashlib.sha256(code_bytes).hexdigest()[:16]}.js"
     (stage / loader).write_bytes(code_bytes)

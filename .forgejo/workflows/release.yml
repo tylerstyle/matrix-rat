@@ -303,7 +303,8 @@ jobs:
           built=$(TZ=UTC git log -1 --format=%cd --date=format-local:%Y-%m-%dT%H:%MZ)
           sh .forgejo/as-builder.sh mkdir -p /home/builder/trunk-cache
           sh .forgejo/as-builder.sh XDG_CACHE_HOME=/home/builder/trunk-cache TRUNK_OFFLINE=true \
-            TRUNK_SKIP_VERSION_CHECK=true RUSTFLAGS="$REMAP" MATRIX_RAT_BUILD_COMMIT="$COMMIT" \
+            TRUNK_SKIP_VERSION_CHECK=true RUSTFLAGS="$REMAP -C target-feature=+simd128" \
+            MATRIX_RAT_BUILD_COMMIT="$COMMIT" \
             MATRIX_RAT_BUILD_TIME="$built" \
             sh -c 'cd web && trunk build --offline=true --skip-version-check --release --cargo-profile web --locked --public-url "$1" --dist dist' \
             sh "$PUBLIC_URL"
