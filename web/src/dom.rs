@@ -593,21 +593,28 @@ pub(crate) fn dispatch_resize() {
 /// The bundled font, as style.css names it, in the size the grid is drawn in.
 const FONTS: [&str; 2] = ["15px MatrixRatMono", "bold 15px MatrixRatMono"];
 
-/// Waits until the bundled font (regular and bold) is loaded, so that ratzilla measures
-/// a cell of it, not of a fallback font (the grid would be off). Done also when a face
-/// fails to load: the grid is then measured in the fallback, as it is drawn.
-pub(crate) async fn fonts_loaded() {
-    let Some(document) = document() else {
-        return;
-    };
+/// Starts loading the bundled font (regular and bold) eagerly so downloads and decoding
+/// overlap with Web Lock acquisition before ratzilla measures the cell grid.
+pub(crate) fn start_font_loads() -> Option<Promise> {
+    let document = document()?;
     // Every browser that runs the module has `document.fonts`; still, a missing one
     // must not stop the start.
     if !Reflect::has(&document, &JsValue::from_str("fonts")).unwrap_or(false) {
-        return;
+        return None;
     }
     let fonts = document.fonts();
     let loads: Array = FONTS.iter().map(|font| fonts.load(font)).collect();
-    let _ = JsFuture::from(Promise::all(&loads)).await;
+    Some(Promise::all(&loads))
+}
+
+/// Waits until the bundled font loads started by [`start_font_loads`] settle, so that
+/// ratzilla measures a cell of the bundled font, not of a fallback font (the grid would
+/// be off). Done also when a face fails to load: the grid is then measured in the
+/// fallback, as it is drawn.
+pub(crate) async fn wait_font_loads(pending: Option<Promise>) {
+    if let Some(all) = pending {
+        let _ = JsFuture::from(all).await;
+    }
 }
 
 /// Opens a link in a new tab, inside the user's gesture (the click or key that asked):

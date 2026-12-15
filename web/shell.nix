@@ -17,7 +17,9 @@ pkgs.mkShell {
     trunk
     wasm-bindgen-cli_0_2_130
     binaryen
-    # tools/post_build.py, trunk's post_build hook.
+    # tools/post_build.py, tools/precompress.py, tools/check_dist.py.
     python3
+    brotli
+    zstd
   ] ++ pkgs.lib.optionals browser [ chromium nodejs ffmpeg ];
 }

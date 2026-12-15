@@ -84,6 +84,9 @@ jobs:
         if: github.event_name != 'schedule'
         run: |
           set -eu
+          apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends brotli zstd >/dev/null
+          brotli --version
+          zstd --version
           sh .forgejo/as-builder.sh python3 -I -B web/tools/test_tools.py
           sh .forgejo/as-builder.sh python3 -I -B .forgejo/test_release.py
 

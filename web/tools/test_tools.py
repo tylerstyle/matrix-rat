@@ -29,6 +29,7 @@ if str(TOOLS_DIR) not in sys.path:
 import check_dist
 import check_versions
 import post_build
+import precompress
 
 VALID_PNG = post_build.PNG_MAGIC + b"\x00\x00\x00\rIHDR" + b"\x00" * 16
 VALID_WASM = check_dist.WASM_MAGIC + b"\x01\x00\x00\x00" + b"\x00" * (120 * 1024)
@@ -107,6 +108,7 @@ def make_staged_site(stage: Path, public_url: str = "/matrix-rat/") -> None:
     <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png" />
     <link rel="apple-touch-icon" sizes="180x180" href="icons/apple-touch-icon.png" />
     <link rel="preload" href="fonts/DejaVuSansMono.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="preload" href="fonts/DejaVuSansMono-Bold.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="stylesheet" href="{public_url}style-abcdef01.css" integrity="{css_sri}" />
     <link rel="modulepreload" href="{public_url}matrix-rat-web-12345678.js" integrity="{js_sri}" crossorigin="anonymous" />
     <link rel="preload" href="{public_url}matrix-rat-web-12345678_bg.wasm" integrity="{wasm_sri}" crossorigin="anonymous" as="fetch" type="application/wasm" />
@@ -1148,6 +1150,179 @@ class TrunkWatchTests(unittest.TestCase):
             post_hooks[0].get("command_arguments"),
             ["-I", "-B", "tools/post_build.py"],
         )
+
+
+class PrecompressTests(unittest.TestCase):
+    def test_real_index_html_preloads_both_bundled_fonts_before_manifest(self) -> None:
+        html = (REPO_ROOT / "web" / "index.html").read_text(encoding="utf-8")
+        reg = html.find('href="fonts/DejaVuSansMono.woff2"')
+        bold = html.find('href="fonts/DejaVuSansMono-Bold.woff2"')
+        manifest = html.find('href="manifest.webmanifest"')
+        self.assertGreater(reg, 0, "regular font preload missing in web/index.html")
+        self.assertGreater(bold, 0, "bold font preload missing in web/index.html")
+        self.assertGreater(manifest, 0, "manifest link missing in web/index.html")
+        self.assertLess(reg, manifest)
+        self.assertLess(bold, manifest)
+
+    def test_zstd_window_parser(self) -> None:
+        # Non-single-segment frame with exponent=13, mantissa=0 -> 2^(10+13) = 8 MiB exact.
+        exact_8m = check_dist.ZSTD_MAGIC + bytes([0x00, 13 << 3]) + b"\x00\x00"
+        self.assertEqual(check_dist.zstd_window_bytes(exact_8m), 8 * 1024 * 1024)
+
+        # Non-single-segment frame with exponent=14, mantissa=0 -> 16 MiB (> 8 MiB limit).
+        over_16m = check_dist.ZSTD_MAGIC + bytes([0x00, 14 << 3]) + b"\x00\x00"
+        self.assertEqual(check_dist.zstd_window_bytes(over_16m), 16 * 1024 * 1024)
+
+        # Single-segment frame with fcs_flag=1 (2 bytes + 256): 0x0100 + 256 = 512.
+        single = check_dist.ZSTD_MAGIC + bytes([(1 << 6) | (1 << 5), 0x00, 0x01])
+        self.assertEqual(check_dist.zstd_window_bytes(single), 512)
+
+        with self.assertRaises(ValueError):
+            check_dist.zstd_window_bytes(b"not-zstd")
+        with self.assertRaises(ValueError):
+            # Reserved bit 3 set.
+            check_dist.zstd_window_bytes(check_dist.ZSTD_MAGIC + bytes([0x08, 0x00]))
+        with self.assertRaises(ValueError):
+            # Truncated single-segment 4-byte FCS.
+            check_dist.zstd_window_bytes(check_dist.ZSTD_MAGIC + bytes([(2 << 6) | (1 << 5), 0x01]))
+
+    def test_precompress_and_check_dist_roundtrip_and_failure_modes(self) -> None:
+        if shutil.which("brotli") is None or shutil.which("zstd") is None:
+            self.fail("brotli and zstd must be installed in PATH for PrecompressTests")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            make_fake_repo(root)
+            stage = root / "dist"
+            make_staged_site(stage)
+            # Use a >256 KiB wasm payload so zstd -19 exercises its exact 8 MiB window header.
+            big_wasm = check_dist.WASM_MAGIC + b"\x01\x00\x00\x00" + (
+                bytes(range(251)) * 1200
+            )
+            (stage / "matrix-rat-web-12345678_bg.wasm").write_bytes(big_wasm)
+            # Update wasm SRI in index.html to match big_wasm.
+            index_path = stage / "index.html"
+            index_path.write_text(
+                index_path.read_text(encoding="utf-8").replace(
+                    post_build.sri(VALID_WASM), post_build.sri(big_wasm)
+                ),
+                encoding="utf-8",
+            )
+            post_build.run_post_build(
+                stage,
+                root,
+                {
+                    "TRUNK_PUBLIC_URL": "/matrix-rat/",
+                    "MATRIX_RAT_BUILD_COMMIT": "1234567",
+                    "MATRIX_RAT_BUILD_TIME": "2026-12-15T10:00Z",
+                },
+            )
+
+            # Without sidecars, --require-precompressed must fail.
+            ok, errors, _ = check_dist.check_dist(
+                stage,
+                public_url="/matrix-rat/",
+                expect_version="1.2.0",
+                expect_commit="1234567",
+                no_preview=True,
+                require_precompressed=True,
+            )
+            self.assertFalse(ok)
+            self.assertTrue(any("missing required precompressed sidecar" in e for e in errors))
+
+            # Generate sidecars and write SHA256SUMS.
+            report = precompress.precompress_dist(stage, brotli_quality=5, zstd_level=19)
+            self.assertTrue(report)
+            check_dist.write_sums(stage)
+
+            # Verify sidecars exist for compressible files and not for png/woff2.
+            self.assertTrue((stage / "matrix-rat-web-12345678_bg.wasm.br").is_file())
+            self.assertTrue((stage / "matrix-rat-web-12345678_bg.wasm.zst").is_file())
+            self.assertTrue((stage / "index.html.br").is_file())
+            self.assertTrue((stage / "sw.js.zst").is_file())
+            self.assertFalse((stage / "icons/icon-192.png.br").exists())
+            self.assertFalse((stage / "fonts/DejaVuSansMono.woff2.zst").exists())
+
+            # worker_files must never list .br/.zst sidecars even if already in staging.
+            wf_paths = [p for p, _ in post_build.worker_files(stage)]
+            self.assertFalse(any(p.endswith((".br", ".zst")) for p in wf_paths))
+
+            # Full check_dist passes with --require-sums and --require-precompressed.
+            ok, errors, _ = check_dist.check_dist(
+                stage,
+                public_url="/matrix-rat/",
+                expect_version="1.2.0",
+                expect_commit="1234567",
+                no_preview=True,
+                require_sums=True,
+                require_precompressed=True,
+            )
+            self.assertTrue(ok, msg="\n".join(errors))
+
+            # 1. Corrupted .br sidecar content mismatch is rejected.
+            br_path = stage / "index.html.br"
+            orig_br = br_path.read_bytes()
+            subprocess.run(
+                ["brotli", "-q", "1", "-f", "-o", str(br_path)],
+                input=b"tampered html",
+                check=True,
+            )
+            ok, errors, _ = check_dist.check_dist(
+                stage,
+                public_url="/matrix-rat/",
+                expect_version="1.2.0",
+                expect_commit="1234567",
+                no_preview=True,
+                require_precompressed=True,
+            )
+            self.assertFalse(ok)
+            self.assertTrue(any("does not match base file: index.html.br" in e for e in errors))
+            br_path.write_bytes(orig_br)
+
+            # 2. Oversized (>8 MiB) zstd window is rejected (pipe via stdin so zstd does
+            # not clamp windowLog down to the small synthetic input size).
+            zst_path = stage / "matrix-rat-web-12345678_bg.wasm.zst"
+            orig_zst = zst_path.read_bytes()
+            subprocess.run(
+                [
+                    "zstd",
+                    "-1",
+                    "--long=27",
+                    "--no-check",
+                    "-q",
+                    "-f",
+                    "-o",
+                    str(zst_path),
+                ],
+                input=big_wasm,
+                check=True,
+            )
+            ok, errors, _ = check_dist.check_dist(
+                stage,
+                public_url="/matrix-rat/",
+                expect_version="1.2.0",
+                expect_commit="1234567",
+                no_preview=True,
+                require_precompressed=True,
+            )
+            self.assertFalse(ok)
+            self.assertTrue(any("exceeds 8 MiB browser limit" in e for e in errors))
+            zst_path.write_bytes(orig_zst)
+
+            # 3. Unexpected sidecar for non-compressible asset (.png.br) is rejected.
+            bad_png_br = stage / "icons" / "icon-192.png.br"
+            bad_png_br.write_bytes(orig_br)
+            ok, errors, _ = check_dist.check_dist(
+                stage,
+                public_url="/matrix-rat/",
+                expect_version="1.2.0",
+                expect_commit="1234567",
+                no_preview=True,
+                require_precompressed=True,
+            )
+            self.assertFalse(ok)
+            self.assertTrue(any("unexpected precompressed sidecar" in e for e in errors))
+            bad_png_br.unlink()
 
 
 if __name__ == "__main__":

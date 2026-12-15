@@ -820,6 +820,9 @@ class Preflight(unittest.TestCase):
         self.assertIn("inputs.retry", draft_step)
         self.assertIn("github.event.inputs.retry", draft_step)
         self.assertRegex(draft_step, r'(?s)release\.py preflight\b.*--retry "\$RETRY"')
+        # Web job precompresses dist assets and enforces --require-precompressed on every check_dist.
+        self.assertIn("web/tools/precompress.py", workflow)
+        self.assertEqual(workflow.count("--require-precompressed"), 3)
 
 
 if __name__ == "__main__":

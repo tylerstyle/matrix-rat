@@ -50,7 +50,17 @@ TYPES = {
     ".png": "image/png",
 }
 
-state = {"root": Path(root), "requests": []}
+state = {
+    "root": Path(root),
+    "requests": [],
+    # False: GitHub Pages style (max-age=600 + ETag).
+    # True: live Caddy style (no ETag; immutable 1y on hashed/font/icon assets, no-cache on entry files).
+    "live_headers": False,
+    # Paths whose very next GET returns corrupted bytes with max-age=600 (no ETag) to test
+    # sw.js's one-shot cache:"reload" retry on SRI failure.
+    "corrupt_once": set(),
+}
+MUTABLE_PATHS = {"/", "/index.html", "/manifest.webmanifest", "/sw.js"}
 lock = threading.Lock()
 # Open while the build's .wasm is answered; /__hold_wasm closes it, so a worker that
 # installs the build waits for the file (the network of a real visitor), and
@@ -67,7 +77,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def log_request(self, code="-", size="-"):
         path = self.path.split("?", 1)[0]
-        if path not in ("/__requests", "/__swap", "/__hold_wasm", "/__release_wasm"):
+        if path not in (
+            "/__requests",
+            "/__swap",
+            "/__hold_wasm",
+            "/__release_wasm",
+            "/__live_headers",
+            "/__default_headers",
+        ) and not path.startswith("/__corrupt_once/"):
             with lock:
                 state["requests"].append(f"{path} {getattr(code, 'value', code)}")
 
@@ -82,9 +99,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def file(self, path, base=None):
-        if base is None:
-            with lock:
+        with lock:
+            if base is None:
                 base = state["root"]
+            live_headers = state["live_headers"]
+            corrupt = path in state["corrupt_once"]
+            if corrupt:
+                state["corrupt_once"].discard(path)
+        req_path = path
         if path.endswith("/"):
             path += "index.html"
         file = (base / path.lstrip("/")).resolve()
@@ -92,12 +114,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.answer(b"not found", "text/plain", status=404)
         if file.suffix == ".wasm":
             wasm_open.wait(WASM_WAIT)
+        kind = TYPES.get(file.suffix) or mimetypes.guess_type(file.name)[0] or "application/octet-stream"
+        if corrupt:
+            return self.answer(b"corrupted-cache-entry", kind, "max-age=600", 200, None)
         body = file.read_bytes()
+        if live_headers:
+            cache = (
+                "no-cache"
+                if req_path in MUTABLE_PATHS or path in MUTABLE_PATHS
+                else "public, max-age=31536000, immutable"
+            )
+            return self.answer(body, kind, cache, 200, None)
         etag = f'"{hashlib.sha256(body).hexdigest()[:20]}"'
         if self.headers.get("If-None-Match") == etag:
             return self.answer(b"", TYPES.get(file.suffix, "application/octet-stream"),
                                "max-age=600", 304, etag)
-        kind = TYPES.get(file.suffix) or mimetypes.guess_type(file.name)[0] or "application/octet-stream"
         return self.answer(body, kind, "max-age=600", 200, etag)
 
     def do_GET(self):
@@ -115,6 +146,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.answer(b"{}", "application/json")
         if path == "/__release_wasm":
             wasm_open.set()
+            return self.answer(b"{}", "application/json")
+        if path == "/__live_headers":
+            with lock:
+                state["live_headers"] = True
+            return self.answer(b"{}", "application/json")
+        if path == "/__default_headers":
+            with lock:
+                state["live_headers"] = False
+                state["corrupt_once"].clear()
+            return self.answer(b"{}", "application/json")
+        if path.startswith("/__corrupt_once/"):
+            target = "/" + path[len("/__corrupt_once/"):].lstrip("/")
+            with lock:
+                state["corrupt_once"].add(target)
             return self.answer(b"{}", "application/json")
         if path == "/frame-check":
             return self.answer(FRAME, "text/html; charset=utf-8")

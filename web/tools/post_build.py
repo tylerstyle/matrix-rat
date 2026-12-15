@@ -181,14 +181,14 @@ def build_manifest(public_url: str) -> dict[str, object]:
 
 
 def worker_files(stage: Path) -> list[tuple[str, str]]:
-    """Every file of the build but the worker: (its path relative to the worker, its
-    integrity), sorted by path."""
+    """Every runtime file of the build except the worker and precompressed sidecars:
+    (its path relative to the worker, its integrity), sorted by path."""
     files: list[tuple[str, str]] = []
     for file in stage.rglob("*"):
         if not file.is_file():
             continue
         path = file.relative_to(stage).as_posix()
-        if path == WORKER:
+        if path == WORKER or path.endswith((".br", ".zst")):
             continue
         files.append((f"./{path}", sri(file.read_bytes())))
     files.sort()
