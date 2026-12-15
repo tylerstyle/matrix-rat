@@ -215,13 +215,16 @@ impl Here {
 }
 
 /// The page's start, for a session: the shell runs if this is the one page that does.
-pub(crate) async fn run_here() {
+/// `fonts` holds the eagerly started bundled-font load promise, awaited only once locks
+/// are held and immediately before [`start_shell`] builds the ratzilla grid.
+pub(crate) async fn run_here(fonts: Option<Promise>) {
     match take_soon(PAGE).await {
-        Taken::Held(page) => go(page).await,
-        Taken::Elsewhere => offer(),
+        Taken::Held(page) => go(page, fonts).await,
+        Taken::Elsewhere => offer(fonts),
         Taken::Unsupported => {
             dom::log_kind("no Web Locks here: other pages of matrix-rat are not noticed");
             dom::set_text("bar-note", page::ONE_TAB);
+            dom::wait_font_loads(fonts).await;
             if let Ok(shell) = start_shell(false) {
                 shell.set_page_note_if_none(page::ONE_TAB);
             }
@@ -235,15 +238,15 @@ pub(crate) async fn run_here() {
 }
 
 /// Another page runs the session: this one says so, and offers to take it over.
-fn offer() {
+fn offer(fonts: Option<Promise>) {
     notify_dom::set_ownership_pending(false);
     dom::log_kind("matrix-rat is open in another tab or window");
-    dom::show_choice(page::OPEN_ELSEWHERE, page::USE_HERE, || {
-        wasm_bindgen_futures::spawn_local(async {
+    dom::show_choice(page::OPEN_ELSEWHERE, page::USE_HERE, move || {
+        wasm_bindgen_futures::spawn_local(async move {
             notify_dom::set_ownership_pending(true);
             dom::show_overlay(page::TAKING_OVER, None);
             match take(PAGE, Mode::Steal).await {
-                Taken::Held(page) => go(page).await,
+                Taken::Held(page) => go(page, fonts).await,
                 Taken::Elsewhere | Taken::Unsupported | Taken::Failed => {
                     notify_dom::set_ownership_pending(false);
                     dom::show_stopped(page::NOT_TAKEN_OVER);
@@ -257,7 +260,7 @@ fn offer() {
 /// This page holds [`PAGE`]: once the worker of a page it was taken from has stopped, the
 /// shell starts. Taken away again meanwhile, the page says nothing more here: its watch
 /// shows that it stopped, with Reload.
-async fn go(page: Held) {
+async fn go(page: Held, fonts: Option<Promise>) {
     let here = Rc::new(Here::default());
     *here.page.borrow_mut() = Some(page.release.clone());
     wasm_bindgen_futures::spawn_local(watch(page, here.clone()));
@@ -301,6 +304,13 @@ async fn go(page: Held) {
         here.let_go_of_page();
         return;
     };
+    dom::wait_font_loads(fonts).await;
+    // Re-check after awaiting fonts in case another tab took `PAGE` while waiting.
+    if here.lost.get() {
+        notify_dom::set_ownership_pending(false);
+        worker.release();
+        return;
+    }
     dom::hide_overlay();
     match start_shell(false) {
         Ok(shell) => {

@@ -22,5 +22,7 @@ pkgs.mkShell {
     util-linux
     procps
     woff2
+    brotli
+    zstd
   ];
 }

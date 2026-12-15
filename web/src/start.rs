@@ -51,14 +51,16 @@ pub fn start() {
     // From here the worker may be registered, even if the start panics (the hook does).
     service_worker::allow_register();
     wasm_bindgen_futures::spawn_local(async move {
-        // ratzilla measures a cell when the grid is made: in the bundled font.
-        dom::fonts_loaded().await;
+        // Kick off both bundled font loads eagerly so they overlap with Web Lock
+        // acquisition; ratzilla still awaits them before measuring the cell grid.
+        let fonts = dom::start_font_loads();
         // The page's listeners hold the shell from here on, for the page's whole life.
         // The demo keeps nothing, and runs in any number of pages; the session in one.
         if demo {
+            dom::wait_font_loads(fonts).await;
             let _ = lock::start_shell(true);
         } else {
-            lock::run_here().await;
+            lock::run_here(fonts).await;
         }
         // After the start, never before it: the worker keeps the build's files for a
         // start without the network, and offers a new build in the bar. Also after a

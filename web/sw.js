@@ -39,11 +39,41 @@ for (const [path] of FILES) {
 const PAGE = new URL("./index.html", SCOPE).href;
 KEYS.set(new URL("./", SCOPE).pathname, PAGE);
 
-// Installing: every file, checked against the build's integrity. "no-cache": the HTTP
-// cache's copy is used only after the server confirms it (GitHub Pages keeps files for 10
-// minutes, and index.html's name stays the same from build to build). One file that does
-// not come, or not as built, fails the install; the browser tries again at its next
-// check, and the build that runs goes on running.
+// Unhashed entry files whose name stays the same from build to build: always revalidate
+// during install (GitHub Pages keeps files for 10 minutes). Every other file in FILES is
+// either content-hashed or pinned by SHA-384 integrity, so install can reuse the browser's
+// HTTP cache ("default") instead of downloading the ~7 MiB wasm a second time on first
+// visit when the host sends `immutable` without ETag/Last-Modified. If a cached copy fails
+// SRI (corrupted cache or an updated unhashed font/icon), retry once with "reload".
+const REVALIDATE_ON_INSTALL = new Set(["./index.html", "./manifest.webmanifest"]);
+
+async function fetchForInstall(url, path, integrity) {
+  if (REVALIDATE_ON_INSTALL.has(path)) {
+    const response = await fetch(url, { cache: "no-cache", redirect: "error", integrity });
+    if (!response.ok || response.redirected) {
+      throw new Error("a file of the build did not come");
+    }
+    return response;
+  }
+  try {
+    const response = await fetch(url, { cache: "default", redirect: "error", integrity });
+    if (response.ok && !response.redirected) {
+      return response;
+    }
+  } catch {
+    // Fall through to one cache-bypassing retry (e.g. stale or corrupted HTTP cache entry
+    // failed SRI).
+  }
+  const retry = await fetch(url, { cache: "reload", redirect: "error", integrity });
+  if (!retry.ok || retry.redirected) {
+    throw new Error("a file of the build did not come");
+  }
+  return retry;
+}
+
+// Installing: every file, checked against the build's integrity. One file that does not
+// come, or not as built, fails the install; the browser tries again at its next check,
+// and the build that runs goes on running.
 self.addEventListener("install", (event) => {
   event.waitUntil(
     (async () => {
@@ -53,10 +83,7 @@ self.addEventListener("install", (event) => {
       const fetched = await Promise.all(
         FILES.map(async ([path, integrity]) => {
           const url = new URL(path, SCOPE).href;
-          const response = await fetch(url, { cache: "no-cache", redirect: "error", integrity });
-          if (!response.ok || response.redirected) {
-            throw new Error("a file of the build did not come");
-          }
+          const response = await fetchForInstall(url, path, integrity);
           return [url, response];
         }),
       );

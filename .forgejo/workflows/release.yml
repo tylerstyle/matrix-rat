@@ -256,6 +256,7 @@ jobs:
       - name: Web build tools
         run: |
           set -euo pipefail
+          apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends brotli zstd >/dev/null
           tools=$(mktemp -d)
           fetch() {
             curl -fsSL --proto '=https' --tlsv1.2 -o "$3" "$1"
@@ -310,11 +311,17 @@ jobs:
             exit 1
           fi
 
+      # Precompress compressible assets (.br at q11, .zst at -19 with window <= 8 MiB)
+      # for static HTTP servers (`precompressed br zstd gzip`), before SHA256SUMS.
+      - name: Precompress static assets
+        run: >-
+          sh .forgejo/as-builder.sh python3 -I "$PWD/web/tools/precompress.py" web/dist
+
       # The checker from root's checkout (the build could have changed builder's copy).
       - name: Check the app and write SHA256SUMS
         run: >-
           sh .forgejo/as-builder.sh python3 -I "$PWD/web/tools/check_dist.py" web/dist --public-url "$PUBLIC_URL"
-          --expect-version "$VERSION" --expect-commit "$COMMIT" --no-preview
+          --expect-version "$VERSION" --expect-commit "$COMMIT" --no-preview --require-precompressed
           --forbid-path "$PWD" --forbid-path /run/act --forbid-path /var/run/act --write-sums
 
       # Root takes the app out of builder's home (release.py take: plain files and folders,
@@ -330,6 +337,7 @@ jobs:
           python3 -I .forgejo/release.py take --user builder /home/builder/src/web/dist "pack/$name"
           python3 -I web/tools/check_dist.py "pack/$name" --public-url "$PUBLIC_URL" \
             --expect-version "$VERSION" --expect-commit "$COMMIT" --no-preview --require-sums \
+            --require-precompressed \
             --forbid-path "$PWD" --forbid-path /run/act --forbid-path /var/run/act
           LC_ALL=C tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$epoch" --format=gnu \
             -C pack -cf - "$name" | gzip -n -9 > "out/$name.tar.gz"
@@ -351,6 +359,7 @@ jobs:
         run: >-
           python3 -I web/tools/check_dist.py "$WEB_DIST" --public-url "$PUBLIC_URL"
           --expect-version "$VERSION" --expect-commit "$COMMIT" --no-preview --require-sums
+          --require-precompressed
           --forbid-path "$PWD" --forbid-path /run/act --forbid-path /var/run/act
 
       - name: Upload into the draft

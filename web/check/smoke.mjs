@@ -14099,6 +14099,68 @@ if (part("worker")) {
   const own = new Set([new URL(pageUrl).pathname, ...built.files.map(([path]) => new URL(path, pageUrl).pathname)]);
   const barText = (b) => `matrix-rat ${b.version}`;
 
+  // Cold first visit under live host headers (immutable 1y, no ETag/Last-Modified on
+  // wasm/fonts/icons; no-cache on entry files): the page and the service worker's install
+  // must share the HTTP cache so the ~7 MiB wasm and preloaded bold font are each fetched
+  // only once, not twice.
+  const wasmRel = listed.find((p) => p.endsWith("_bg.wasm"));
+  const wasmPath = new URL(wasmRel, pageUrl).pathname;
+  const boldFontPath = new URL("./fonts/DejaVuSansMono-Bold.woff2", pageUrl).pathname;
+  await server("__live_headers");
+  try {
+    await server("__requests");
+    const cold = await Page.open("worker-cold-live-headers", demoUrl);
+    await cold.cmd("ServiceWorker.enable");
+    await cold.waitText("Rooms");
+    let coldReg = null;
+    for (let i = 0; i < 150 && coldReg?.active !== "activated"; i++) {
+      await sleep(100);
+      coldReg = await cold.eval(REGISTRATION);
+    }
+    const coldAsked = await requests();
+    const wasmCount = coldAsked.filter((p) => p === wasmPath).length;
+    const boldCount = coldAsked.filter((p) => p === boldFontPath).length;
+    ok("cold first visit under immutable/no-ETag headers downloads wasm and bold font only once",
+      coldReg?.active === "activated" && wasmCount === 1 && boldCount === 1,
+      `active=${coldReg?.active}, wasm=${wasmCount} (${wasmPath}), bold=${boldCount}`);
+    await cold.close();
+  } finally {
+    await server("__default_headers");
+  }
+
+  // Corrupted HTTP cache entry for an SRI-pinned file: sw.js tries cache:"default" first,
+  // catches the integrity failure, retries once with cache:"reload", and installs cleanly.
+  const badgePath = new URL("./icons/badge-96.png", pageUrl).pathname;
+  try {
+    const poison = await Page.open("worker-sri-retry", new URL("passthrough-check", pageUrl).href);
+    await server("__corrupt_once/icons/badge-96.png");
+    const poisoned = await poison.eval(`fetch(${JSON.stringify(badgePath)}).then((r) => r.text())`);
+    await server("__requests");
+    await poison.cmd("ServiceWorker.enable");
+    await poison.navigate(demoUrl);
+    await poison.waitText("Rooms");
+    let retryReg = null;
+    for (let i = 0; i < 150 && retryReg?.active !== "activated"; i++) {
+      await sleep(100);
+      retryReg = await poison.eval(REGISTRATION);
+    }
+    const retryAsked = await requests();
+    const cachedMagic = await poison.eval(`(async () => {
+      const c = await caches.open(${JSON.stringify(prefix + built.build)});
+      const r = await c.match(${JSON.stringify(new URL("./icons/badge-96.png", pageUrl).href)});
+      if (!r) return null;
+      const b = new Uint8Array(await r.arrayBuffer());
+      return Array.from(b.slice(0, 4));
+    })()`);
+    ok("a corrupted HTTP cache copy fails SRI on install and recovers via one cache-reload retry",
+      poisoned === "corrupted-cache-entry" && retryReg?.active === "activated" &&
+        retryAsked.includes(badgePath) && same(cachedMagic, [0x89, 0x50, 0x4e, 0x47]),
+      `poisoned=${poisoned}, active=${retryReg?.active}, refetched=${retryAsked.includes(badgePath)}, magic=${JSON.stringify(cachedMagic)}`);
+    await poison.close();
+  } finally {
+    await server("__default_headers");
+  }
+
   const page = await Page.open("worker", demoUrl);
   await page.cmd("ServiceWorker.enable");
   await page.waitText("Rooms");

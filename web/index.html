@@ -29,6 +29,11 @@
     <meta name="build-time" content="" />
     <meta name="preview" content="" />
     <title>matrix-rat</title>
+    <!-- The bundled fonts (assets/fonts, DejaVu Sans Mono regular and bold): loaded at
+         once, since startup awaits both faces before ratzilla measures the cell grid. -->
+    <link rel="preload" href="fonts/DejaVuSansMono.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="preload" href="fonts/DejaVuSansMono-Bold.woff2" as="font" type="font/woff2" crossorigin />
+    <link data-trunk rel="css" href="style.css" />
     <!-- Home screen and tab icons (rendered once from assets/icon.svg and
          assets/avatar.svg into web/assets/icons/) and the web app manifest written by
          tools/post_build.py. -->
@@ -39,10 +44,6 @@
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black" />
     <meta name="apple-mobile-web-app-title" content="matrix-rat" />
-    <!-- The bundled font (assets/fonts, DejaVu Sans Mono): loaded at once, since the grid
-         waits for it. -->
-    <link rel="preload" href="fonts/DejaVuSansMono.woff2" as="font" type="font/woff2" crossorigin />
-    <link data-trunk rel="css" href="style.css" />
     <link data-trunk rel="copy-dir" href="assets/fonts" />
     <link data-trunk rel="copy-dir" href="assets/icons" />
     <link data-trunk rel="rust" data-wasm-opt="z" />
