@@ -1,0 +1,7 @@
+# Enable Wasm SIMD128 for the browser target (Safari 16.4+, Chrome 91+, Firefox 89+).
+# Measured -29% on 200k-round PBKDF2-HMAC-SHA256 and -89 KiB raw / neutral .br wasm size
+# when combined with per-package crypto opt-level = 3. `.forgejo/workflows/release.yml`
+# sets RUSTFLAGS for path remapping (which overrides target rustflags here), so the web
+# release job also passes `-C target-feature=+simd128` and `check_dist.py` enforces it.
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "target-feature=+simd128"]

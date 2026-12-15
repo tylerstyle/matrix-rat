@@ -2,6 +2,8 @@
 
 matrix-rat compiles to WebAssembly and runs directly in desktop and mobile browsers at **[https://tergelius.de/matrix-rat/app/](https://tergelius.de/matrix-rat/app/)** (try it without an account at [`?demo`](https://tergelius.de/matrix-rat/app/?demo)). Everything runs locally in your browser and talks directly to your homeserver — there is no backend of ours, no analytics, and nothing loaded from another origin.
 
+**Supported browsers:** **Safari 16.4+** (iOS/iPadOS 16.4+), **Chrome/Edge 91+**, or **Firefox 89+** (WebAssembly SIMD is required; older devices stuck below iOS/iPadOS 16.4 cannot run the browser app).
+
 *(Up to 1.3 the browser app lived at `tylerstyle.github.io/matrix-rat/`, which now redirects here. Because a new domain is a new browser origin, log in once at the new address and re-add it to your home screen.)*
 
 ---

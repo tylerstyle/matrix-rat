@@ -75,3 +75,33 @@ strip = true
 inherits = "release"
 opt-level = "z"
 strip = "debuginfo"
+
+# Hot crypto crates keep opt-level = 3 in the browser build (preserved across fat LTO):
+# combined with wasm32 +simd128, cuts 200k-round PBKDF2-HMAC-SHA256 store open by ~29%
+# while staying slightly smaller than baseline (.br neutral, raw -89 KiB).
+[profile.web.package.sha2]
+opt-level = 3
+[profile.web.package.hmac]
+opt-level = 3
+[profile.web.package.pbkdf2]
+opt-level = 3
+[profile.web.package.chacha20]
+opt-level = 3
+[profile.web.package.chacha20poly1305]
+opt-level = 3
+[profile.web.package.poly1305]
+opt-level = 3
+[profile.web.package.blake3]
+opt-level = 3
+[profile.web.package.aes]
+opt-level = 3
+[profile.web.package.ctr]
+opt-level = 3
+[profile.web.package.curve25519-dalek]
+opt-level = 3
+[profile.web.package.ed25519-dalek]
+opt-level = 3
+[profile.web.package.vodozemac]
+opt-level = 3
+[profile.web.package.matrix-sdk-store-encryption]
+opt-level = 3
