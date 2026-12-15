@@ -29,6 +29,9 @@ const consoleLines = [];
 const responses = [];
 // Set while the network is cut on purpose: what fails then is marked as expected.
 let cut = false;
+// Set while the worker check poisons one HTTP cache entry on purpose to verify
+// sw.js's one-shot cache:"reload" retry on an SRI mismatch.
+let expectSriRetry = false;
 // The browser's own lines of the page's failed requests (a 404 of the Matrix API), and
 // the addresses of all its requests, to look for secrets in.
 const networkLines = [];
@@ -211,7 +214,8 @@ ws.onmessage = (message) => {
   } else if (data.method === "ServiceWorker.workerErrorReported") {
     // The worker's own errors: its message and line only (the worker logs nothing).
     const error = data.params.errorMessage;
-    consoleLines.push(`${mark}[worker error] ${error.errorMessage} (line ${error.lineNumber})`);
+    const sriMark = expectSriRetry ? "[sri-retry] " : "";
+    consoleLines.push(`${mark}${sriMark}[worker error] ${error.errorMessage} (line ${error.lineNumber})`);
   } else if (data.method === "ServiceWorker.workerVersionUpdated") {
     for (const version of data.params.versions) {
       const state = `${version.status}/${version.runningStatus}`;
@@ -301,11 +305,19 @@ class Page {
   // A tab in a browser context of its own (its own storage, Web Locks and service
   // workers), or in the given one's.
   static async open(name, url, width = 1280, height = 800, scheme = "dark", context = null, newWindow = true) {
-    const browserContextId = context ?? (await send("Target.createBrowserContext")).browserContextId;
+    // Pass context = "default" to use the temporary profile's disk-backed HTTP cache
+    // (Chromium's incognito createBrowserContext uses an in-memory cache whose max
+    // single-entry size rejects the uncompressed ~19 MiB wasm during local smoke runs).
+    const useDefaultContext = context === "default";
+    const browserContextId = useDefaultContext
+      ? null
+      : (context ?? (await send("Target.createBrowserContext")).browserContextId);
     // A window of its own by default: a tab behind another one is hidden, and a hidden page
     // draws no frames (and gives no screenshot). Pass newWindow=false when testing real
     // single-window tab focus ordering.
-    const { targetId } = await send("Target.createTarget", { url: "about:blank", browserContextId, newWindow });
+    const createParams = { url: "about:blank", newWindow };
+    if (browserContextId) createParams.browserContextId = browserContextId;
+    const { targetId } = await send("Target.createTarget", createParams);
     const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
     const page = new Page(name, sessionId, browserContextId);
     page.context = browserContextId;
@@ -14101,15 +14113,18 @@ if (part("worker")) {
 
   // Cold first visit under live host headers (immutable 1y, no ETag/Last-Modified on
   // wasm/fonts/icons; no-cache on entry files): the page and the service worker's install
-  // must share the HTTP cache so the ~7 MiB wasm and preloaded bold font are each fetched
-  // only once, not twice.
+  // must share the disk HTTP cache so the wasm and preloaded fonts are each fetched only
+  // once, not twice. Uses the fresh temporary profile's default context ("default")
+  // because Chromium's incognito context uses an in-memory HTTP cache whose per-entry
+  // cap rejects an uncompressed ~19 MiB wasm file.
   const wasmRel = listed.find((p) => p.endsWith("_bg.wasm"));
   const wasmPath = new URL(wasmRel, pageUrl).pathname;
   const boldFontPath = new URL("./fonts/DejaVuSansMono-Bold.woff2", pageUrl).pathname;
   await server("__live_headers");
+  let cold = null;
   try {
     await server("__requests");
-    const cold = await Page.open("worker-cold-live-headers", demoUrl);
+    cold = await Page.open("worker-cold-live-headers", demoUrl, 1280, 800, "dark", "default");
     await cold.cmd("ServiceWorker.enable");
     await cold.waitText("Rooms");
     let coldReg = null;
@@ -14123,14 +14138,21 @@ if (part("worker")) {
     ok("cold first visit under immutable/no-ETag headers downloads wasm and bold font only once",
       coldReg?.active === "activated" && wasmCount === 1 && boldCount === 1,
       `active=${coldReg?.active}, wasm=${wasmCount} (${wasmPath}), bold=${boldCount}`);
-    await cold.close();
   } finally {
+    if (cold) {
+      await cold.eval(`(async () => {
+        for (const r of await navigator.serviceWorker.getRegistrations()) await r.unregister();
+        for (const name of await caches.keys()) await caches.delete(name);
+      })()`).catch(() => {});
+      await cold.close().catch(() => {});
+    }
     await server("__default_headers");
   }
 
   // Corrupted HTTP cache entry for an SRI-pinned file: sw.js tries cache:"default" first,
   // catches the integrity failure, retries once with cache:"reload", and installs cleanly.
   const badgePath = new URL("./icons/badge-96.png", pageUrl).pathname;
+  expectSriRetry = true;
   try {
     const poison = await Page.open("worker-sri-retry", new URL("passthrough-check", pageUrl).href);
     await server("__corrupt_once/icons/badge-96.png");
@@ -14158,6 +14180,7 @@ if (part("worker")) {
       `poisoned=${poisoned}, active=${retryReg?.active}, refetched=${retryAsked.includes(badgePath)}, magic=${JSON.stringify(cachedMagic)}`);
     await poison.close();
   } finally {
+    expectSriRetry = false;
     await server("__default_headers");
   }
 
@@ -14895,7 +14918,13 @@ if (sessionUrl && part("olm-unwedge")) {
 // --- The console -----------------------------------------------------------------
 
 // The network cut on purpose (section 5): the homeserver's request fails, as it should.
-const expected = (line) => line.startsWith("[offline] ") && /ERR_INTERNET_DISCONNECTED|Failed to fetch/i.test(line);
+// And the worker SRI-retry check poisons badge-96.png once on purpose so the first install
+// fetch rejects on SRI and recovers via one cache:"reload" retry.
+const expected = (line) =>
+  (line.startsWith("[offline] ") && /ERR_INTERNET_DISCONNECTED|Failed to fetch/i.test(line)) ||
+  (line.startsWith("[sri-retry] [worker error] ") &&
+    line.includes("/icons/badge-96.png") &&
+    /integrity|SRI/i.test(line));
 const cspViolations = consoleLines.filter((line) => line.includes("csp-violation"));
 ok("zero securitypolicyviolation events across the entire run",
   cspViolations.length === 0,
