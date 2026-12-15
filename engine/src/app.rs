@@ -1013,18 +1013,34 @@ impl App {
         color_scheme: ColorScheme,
     ) -> Self {
         let truecolor = probes.truecolor();
-        let default_theme = Theme::builtin(DEFAULT_THEME).expect("default theme");
-        let mut app = Self::with_theme(default_theme, probes, storage);
+        // The theme to start in, read once; the default one only when it cannot be.
+        let (dark, light) = config.paired_themes();
+        let initial = desired_theme_for(
+            color_scheme,
+            dark.as_deref(),
+            light.as_deref(),
+            &config.theme,
+        );
+        let (theme, failed) = match Theme::load(&initial, storage.as_ref()) {
+            Ok(theme) => (theme, None),
+            Err(err) => (
+                Theme::builtin(DEFAULT_THEME).expect("default theme"),
+                Some(err),
+            ),
+        };
+        // The demo's rooms only for the demo: a session's come from the worker.
+        let rooms = if matrix.is_some() {
+            Vec::new()
+        } else {
+            demo_rooms()
+        };
+        let mut app = Self::with_theme(theme, rooms, probes, storage);
         if matrix.is_some() {
-            app.rooms.clear();
             app.sync = Some(SyncStatus::Connecting);
         }
         app.matrix = matrix;
         app.truecolor = truecolor;
         app.no_color = app.probes.no_color();
-        if app.no_color {
-            app.theme.strip_colors();
-        }
         app.theme_names = Theme::available(app.storage.as_ref());
         app.sidebar.width = config.sidebar_width;
         app.sidebar.hidden = config.sidebar_hidden;
@@ -1067,14 +1083,22 @@ impl App {
         app.notification_preview = config.notification_preview;
         app.color_scheme = color_scheme;
         app.base_theme = config.theme.clone();
-        let (dark, light) = config.paired_themes();
         app.theme_dark = dark.clone();
         app.theme_light = light.clone();
         app.config_theme = config.theme.clone();
         app.config_theme_dark = dark;
         app.config_theme_light = light;
-        let initial = app.desired_theme();
-        app.set_theme(&initial);
+        debug_assert_eq!(initial, app.desired_theme());
+        app.wanted_theme.clone_from(&initial);
+        match failed {
+            None => app.adopt_theme(&initial),
+            Some(err) => {
+                if app.no_color {
+                    app.theme.strip_colors();
+                }
+                app.theme_failed(&initial, &err);
+            }
+        }
         // Our own setting names, nothing of the user's: fit for the log and the screen.
         let ignored = config.ignored_notice();
         if ignored.is_some() {
@@ -1101,6 +1125,7 @@ impl App {
     pub(crate) fn demo() -> Self {
         let mut app = Self::with_theme(
             Theme::builtin(DEFAULT_THEME).expect("default theme"),
+            demo_rooms(),
             Box::new(crate::probes::TestProbes::default()),
             Box::new(crate::storage::FsStorage::default()),
         );
@@ -1109,7 +1134,12 @@ impl App {
         app
     }
 
-    fn with_theme(theme: Theme, probes: Box<dyn Probes>, storage: Box<dyn Storage>) -> Self {
+    fn with_theme(
+        theme: Theme,
+        rooms: Vec<Room>,
+        probes: Box<dyn Probes>,
+        storage: Box<dyn Storage>,
+    ) -> Self {
         Self {
             platform: crate::platform::Platform::Terminal,
             browser_login: true,
@@ -1121,7 +1151,7 @@ impl App {
             page_note: None,
             pending_pastes: std::collections::VecDeque::new(),
             next_paste_id: 1,
-            rooms: demo_rooms(),
+            rooms,
             active: 0,
             focus: Pane::Composer,
             sidebar: SidebarState {
@@ -2203,22 +2233,12 @@ impl App {
     }
 
     fn desired_theme(&self) -> String {
-        let paired = match self.color_scheme {
-            ColorScheme::Dark => self.theme_dark.as_deref(),
-            ColorScheme::Light => self.theme_light.as_deref(),
-        };
-        paired
-            .or_else(|| self.default_light_partner())
-            .unwrap_or(self.base_theme.as_str())
-            .to_owned()
-    }
-
-    /// `rat-dark` turns into `rat-light` in light mode, unless `theme_light` names a theme.
-    fn default_light_partner(&self) -> Option<&'static str> {
-        (self.color_scheme == ColorScheme::Light
-            && self.theme_light.is_none()
-            && self.base_theme == DEFAULT_THEME)
-            .then_some(DEFAULT_LIGHT_THEME)
+        desired_theme_for(
+            self.color_scheme,
+            self.theme_dark.as_deref(),
+            self.theme_light.as_deref(),
+            &self.base_theme,
+        )
     }
 
     /// Monotonic revision of the active theme: increments whenever the theme changes.
@@ -2247,30 +2267,37 @@ impl App {
     fn set_theme(&mut self, name: &str) {
         self.wanted_theme = name.to_owned();
         match Theme::load(name, self.storage.as_ref()) {
-            Ok(mut theme) => {
-                for warning in &theme.warnings {
-                    tracing::warn!(theme = name, "{warning}");
-                }
-                if !theme.warnings.is_empty() {
-                    self.show_toast(format!(
-                        "Theme {name}: {} problem(s), see the log",
-                        theme.warnings.len()
-                    ));
-                }
-                if !self.truecolor {
-                    theme.downgrade_to_256();
-                }
-                if self.no_color {
-                    theme.strip_colors();
-                }
+            Ok(theme) => {
                 self.theme = theme;
-                self.theme_rev += 1;
+                self.adopt_theme(name);
             }
-            Err(err) => {
-                tracing::warn!(theme = name, why = %crate::logsafe::kind_any(&err), "could not load theme");
-                self.show_toast(format!("Could not load theme {name}: {err:#}"));
-            }
+            Err(err) => self.theme_failed(name, &err),
         }
+    }
+
+    /// Takes the theme `name` just put in place as it was read: its problems told, its
+    /// colours made fit for the terminal.
+    fn adopt_theme(&mut self, name: &str) {
+        for warning in &self.theme.warnings {
+            tracing::warn!(theme = name, "{warning}");
+        }
+        let problems = self.theme.warnings.len();
+        if problems > 0 {
+            self.show_toast(format!("Theme {name}: {problems} problem(s), see the log"));
+        }
+        if !self.truecolor {
+            self.theme.downgrade_to_256();
+        }
+        if self.no_color {
+            self.theme.strip_colors();
+        }
+        self.theme_rev += 1;
+    }
+
+    /// The theme `name` could not be read: the one in use stays.
+    fn theme_failed(&mut self, name: &str, err: &anyhow::Error) {
+        tracing::warn!(theme = name, why = %crate::logsafe::kind_any(err), "could not load theme");
+        self.show_toast(format!("Could not load theme {name}: {err:#}"));
     }
 
     /// Moves to the next or previous theme and remembers the choice.
@@ -6755,6 +6782,10 @@ impl App {
         let width = self.composer_view.width;
         let ctrl = mods.contains(KeyModifiers::CONTROL);
         let alt = mods.contains(KeyModifiers::ALT);
+        // Each key below inserts at the cursor or deletes, never both: the text changed
+        // just when its length did. (No copy of it a key; tests compare the text too.)
+        let before_len = self.composer.text().len();
+        #[cfg(debug_assertions)]
         let before = self.composer.text().to_owned();
         let before_cursor = self.composer.cursor();
         let mut handled = true;
@@ -6784,8 +6815,11 @@ impl App {
         if handled {
             self.cancel_pending_jump();
         }
-        if self.composer.text() != before {
-            self.adjust_marks_for_cursor_edit(before_cursor, before.len());
+        let changed = self.composer.text().len() != before_len;
+        #[cfg(debug_assertions)]
+        debug_assert_eq!(changed, self.composer.text() != before);
+        if changed {
+            self.adjust_marks_for_cursor_edit(before_cursor, before_len);
             self.allow_text_edit_reopen_completion();
         } else {
             self.sync_completion();
@@ -7808,6 +7842,24 @@ pub(super) fn validate_avatar_source(
         }
         crate::files::Source::Picked(file) => Err(crate::upload::too_large_for_a_picture(file)),
     }
+}
+
+/// The theme to use in `scheme`: the one paired with it if configured, else `base`, but
+/// `rat-dark` turns into `rat-light` in light mode unless a light theme is named.
+fn desired_theme_for(
+    scheme: ColorScheme,
+    dark: Option<&str>,
+    light: Option<&str>,
+    base: &str,
+) -> String {
+    let paired = match scheme {
+        ColorScheme::Dark => dark,
+        ColorScheme::Light => light,
+    };
+    let default_light_partner =
+        (scheme == ColorScheme::Light && light.is_none() && base == DEFAULT_THEME)
+            .then_some(DEFAULT_LIGHT_THEME);
+    paired.or(default_light_partner).unwrap_or(base).to_owned()
 }
 
 #[cfg(test)]

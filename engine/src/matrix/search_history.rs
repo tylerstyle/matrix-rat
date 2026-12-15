@@ -60,6 +60,10 @@ const MAX_BATCHES: usize = 130;
 /// After a room our walk fetched for, before the next: as the SDK's `Foreground` sweep
 /// waits between rooms. A room read back from the store alone asked the server nothing.
 const ROOM_PACING: Duration = Duration::from_secs(1);
+/// After a room read back from the store alone, before the next: every start after the
+/// first run reads each room back so, and room after room at once that kept the store
+/// (and in the browser the page) busy for long stretches.
+const STORED_PACING: Duration = Duration::from_millis(25);
 
 /// After a run that fetched, how long the search index is given to take it all in before
 /// [`Marks`] counts it as in. On the dev server it took 7 s after a run of 9 000 events.
@@ -640,6 +644,7 @@ async fn deepen(client: &Client, cache: &EventCache, marks: &mut Marks) -> Deepe
     rooms.retain(|room| !room.is_space());
     rooms.sort_by_key(|room| std::cmp::Reverse(room.recency_stamp()));
     let mut asked = false;
+    let mut walked = false;
     let mut short = false;
     for room in &rooms {
         // Left during the run (as the SDK's queue checks too).
@@ -648,7 +653,10 @@ async fn deepen(client: &Client, cache: &EventCache, marks: &mut Marks) -> Deepe
         }
         if asked {
             rt::sleep(ROOM_PACING).await;
+        } else if walked {
+            rt::sleep(STORED_PACING).await;
         }
+        walked = true;
         match walk(cache, room.room_id(), oldest, marks).await {
             Walked::Panicked => return Deepened::Panicked,
             Walked::Fetched => asked = true,

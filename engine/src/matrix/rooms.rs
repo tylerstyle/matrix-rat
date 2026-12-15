@@ -3252,14 +3252,17 @@ async fn forward(
     // Which threads have unread replies; nothing to look up inside a thread. (The
     // ignored set is taken out of the channel first, as in `prepare_messages`.)
     let unread = async |items: &Vector<Arc<TimelineItem>>,
-                        ignored: &watch::Receiver<IgnoredSet>| {
+                        ignored: &watch::Receiver<IgnoredSet>,
+                        known: &mut threads::ReadThreads| {
         if in_thread {
             HashSet::new()
         } else {
             let ignored = IgnoredSet::clone(&ignored.borrow());
-            threads::unread(&room, items, &read_marks, &ignored).await
+            threads::unread(&room, items, &read_marks, &ignored, known).await
         }
     };
+    // The threads found read by the last look, so the next one loads no receipts for them.
+    let mut read_threads = threads::ReadThreads::default();
     // Replies to messages that are not loaded only say "an earlier message" until the
     // original is fetched. Ask once per reply. The requests end with this forwarder,
     // when the room is closed or the session ends.
@@ -3295,7 +3298,7 @@ async fn forward(
     let _ = own_refresh.borrow_and_update();
     let mut seen_lag = bridges.lag_epoch();
     let mut bridge = bridges.for_room(&room).await;
-    let marks = unread(&items, &ignored).await;
+    let marks = unread(&items, &ignored, &mut read_threads).await;
     let messages = prepare_messages(
         &room,
         &items,
@@ -3434,7 +3437,7 @@ async fn forward(
                     bridge = next;
                 }
                 fetch_replies(&items);
-                let marks = unread(&items, &ignored).await;
+                let marks = unread(&items, &ignored, &mut read_threads).await;
                 let messages = prepare_messages(
                     &room,
                     &items,
@@ -3456,7 +3459,7 @@ async fn forward(
                 if changed.is_err() {
                     return;
                 }
-                let marks = unread(&items, &ignored).await;
+                let marks = unread(&items, &ignored, &mut read_threads).await;
                 let messages = prepare_messages(
                     &room,
                     &items,
@@ -3508,7 +3511,7 @@ async fn forward(
                     return;
                 }
                 bridge = next;
-                let marks = unread(&items, &ignored).await;
+                let marks = unread(&items, &ignored, &mut read_threads).await;
                 let messages = prepare_messages(
                     &room,
                     &items,
@@ -6259,25 +6262,34 @@ mod tests {
         drop(server);
     }
 
-    /// Which threads have unread replies is looked at on every change of the room's
-    /// timeline. The user's receipts for the whole room (as clients without threads send
-    /// them) are the same for every thread: loaded once per look, besides each thread's.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn the_room_wide_receipts_are_loaded_once_for_all_threads() {
+    /// A stand-in server's room `room_id` with a thread at each of `roots`, each with
+    /// one reply by bob (`$reply<n>`), and `receipts` (an `m.receipt` content) if any;
+    /// and the room's timeline once each thread's newest reply is known.
+    async fn with_threads(
+        room_id: &str,
+        roots: &[&str],
+        receipts: Option<serde_json::Value>,
+    ) -> (
+        crate::matrix::spaces::fake::Server,
+        matrix_sdk::Room,
+        matrix_sdk_ui::eyeball_im::Vector<std::sync::Arc<matrix_sdk_ui::timeline::TimelineItem>>,
+    ) {
         use crate::matrix::spaces::fake;
         use matrix_sdk_ui::timeline::TimelineDetails;
 
-        let room_id = "!counted:localhost";
         let bob = "@bob:localhost";
-        let roots = ["$t1:localhost", "$t2:localhost", "$t3:localhost"];
         let mut events = Vec::new();
-        for (n, root) in roots.into_iter().enumerate() {
+        for (n, root) in roots.iter().enumerate() {
             events.push(said(room_id, root, bob, "a thread", None));
             let reply = format!("$reply{n}:localhost");
             events.push(said(room_id, &reply, bob, "an answer", Some(root)));
         }
         let mut joined = fake::joined(false, vec![]);
         joined["timeline"]["events"] = serde_json::Value::Array(events);
+        if let Some(content) = receipts {
+            joined["ephemeral"] =
+                serde_json::json!({ "events": [{ "type": "m.receipt", "content": content }] });
+        }
         let (server, client, _timelines, _events, _watches) =
             opened_with(serde_json::json!({ room_id: joined })).await;
         let room = client
@@ -6301,20 +6313,84 @@ mod tests {
         })
         .await
         .expect("the threads' newest replies are known");
-        let loads = || {
-            super::threads::RECEIPT_LOADS
-                .lock()
-                .unwrap()
-                .get(room_id)
-                .copied()
-                .unwrap_or(0)
-        };
-        let before = loads();
-        let unread =
-            super::threads::unread(&room, &items, &Default::default(), &Default::default()).await;
+        (server, room, items)
+    }
+
+    /// The receipts of the user's loaded from the store in the room `room_id` so far.
+    fn receipt_loads(room_id: &str) -> usize {
+        super::threads::RECEIPT_LOADS
+            .lock()
+            .unwrap()
+            .get(room_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Which threads have unread replies is looked at on every change of the room's
+    /// timeline. The user's receipts for the whole room (as clients without threads send
+    /// them) are the same for every thread: loaded once per look, besides each thread's.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_room_wide_receipts_are_loaded_once_for_all_threads() {
+        let room_id = "!counted:localhost";
+        let roots = ["$t1:localhost", "$t2:localhost", "$t3:localhost"];
+        let (server, room, items) = with_threads(room_id, &roots, None).await;
+        let before = receipt_loads(room_id);
+        let unread = super::threads::unread(
+            &room,
+            &items,
+            &Default::default(),
+            &Default::default(),
+            &mut Default::default(),
+        )
+        .await;
         assert_eq!(unread.len(), roots.len(), "no thread was read");
         // Read and private receipts: of each thread, and once of the whole room.
-        assert_eq!(loads() - before, 2 * roots.len() + 2);
+        assert_eq!(receipt_loads(room_id) - before, 2 * roots.len() + 2);
+        drop(server);
+    }
+
+    /// A thread found read stays read until a newer reply comes: the next look at the
+    /// timeline (as on its next change) loads no receipt for it. One not read is looked
+    /// at again, since it may be read elsewhere meanwhile.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_thread_found_read_is_not_looked_up_again() {
+        use crate::matrix::spaces::fake::ME;
+
+        let room_id = "!remembered:localhost";
+        let roots = ["$t1:localhost", "$t2:localhost", "$t3:localhost"];
+        // The first two threads read up to their reply, in each thread; not the third.
+        let receipts = serde_json::json!({
+            "$reply0:localhost": { "m.read": { ME: { "ts": 2_000, "thread_id": roots[0] } } },
+            "$reply1:localhost": { "m.read": { ME: { "ts": 2_000, "thread_id": roots[1] } } },
+        });
+        let (server, room, items) = with_threads(room_id, &roots, Some(receipts)).await;
+        let mut known = super::threads::ReadThreads::default();
+        let look = async |known: &mut super::threads::ReadThreads| {
+            let before = receipt_loads(room_id);
+            let unread = super::threads::unread(
+                &room,
+                &items,
+                &Default::default(),
+                &Default::default(),
+                known,
+            )
+            .await;
+            assert_eq!(
+                unread,
+                std::collections::HashSet::from([roots[2].to_owned()])
+            );
+            receipt_loads(room_id) - before
+        };
+        // The read ones: their thread's read receipt each. The third: both of its
+        // thread's and both of the whole room's.
+        assert_eq!(look(&mut known).await, 2 + 2 + 2);
+        // Again: only the third.
+        assert_eq!(look(&mut known).await, 2 + 2);
+        // Without what the last look found, all of it again.
+        assert_eq!(
+            look(&mut super::threads::ReadThreads::default()).await,
+            2 + 2 + 2
+        );
         drop(server);
     }
 

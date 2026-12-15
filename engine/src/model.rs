@@ -1077,26 +1077,29 @@ fn told_apart<'a>(shown: &'a str, user_id: &str) -> Option<&'a str> {
 /// Only adds what is missing: what was told apart stays as it is, and the pass may
 /// be made again on what it made. Costs a lookup per name given, and nothing more
 /// where nobody is to be told apart.
-pub fn mark_namesakes(messages: &mut [Message]) {
-    mark_namesakes_among(messages, None);
+pub fn mark_namesakes(messages: &mut [Message]) -> bool {
+    mark_namesakes_among(messages, None)
 }
 
 /// Says whether someone other than an ID (the second) goes by a name (the first)
 /// beyond the messages: among the room's members, as far as they are known.
 pub type Elsewhere<'a> = &'a dyn Fn(&str, &str) -> bool;
 
-/// [`mark_namesakes`], where `elsewhere` also says who else goes by a name.
-pub fn mark_namesakes_among(messages: &mut [Message], elsewhere: Option<Elsewhere<'_>>) {
+/// [`mark_namesakes`], where `elsewhere` also says who else goes by a name. Whether any
+/// message changed (marks are only ever added).
+pub fn mark_namesakes_among(messages: &mut [Message], elsewhere: Option<Elsewhere<'_>>) -> bool {
     let mut namesakes = Namesakes::default();
     for message in messages.iter() {
         namesakes.learn(message);
     }
     if elsewhere.is_none() && namesakes.nobody() {
-        return;
+        return false;
     }
+    let mut changed = false;
     for message in messages.iter_mut() {
-        namesakes.mark_among(message, elsewhere);
+        changed |= namesakes.mark_among(message, elsewhere);
     }
+    changed
 }
 
 /// Who shares a name with someone else among the messages it was shown, for
@@ -1179,35 +1182,44 @@ impl Namesakes {
         self.mark_among(message, None);
     }
 
-    /// [`Namesakes::mark`], with `elsewhere` as for [`mark_namesakes_among`].
-    pub fn mark_among(&self, message: &mut Message, elsewhere: Option<Elsewhere<'_>>) {
+    /// [`Namesakes::mark`], with `elsewhere` as for [`mark_namesakes_among`]. Whether
+    /// `message` changed.
+    pub fn mark_among(&self, message: &mut Message, elsewhere: Option<Elsewhere<'_>>) -> bool {
         let shared = |name: &str| self.shared(name);
         let elsewhere = |name: &str, id: &str| elsewhere.is_some_and(|other| other(name, id));
         let apart =
             |name: &str, id: &str| shared(name) || self.flagged.contains(id) || elsewhere(name, id);
+        // Whether `shown` was told apart just now.
         let tell = |shown: &mut String, id: &str| {
-            if told_apart(shown.as_str(), id).is_none() && apart(shown.as_str(), id) {
+            let now = told_apart(shown.as_str(), id).is_none() && apart(shown.as_str(), id);
+            if now {
                 *shown = disambiguated(shown.as_str(), id);
             }
+            now
         };
+        let mut changed = false;
         if let Some(id) = &message.sender_id
+            && !message.sender_ambiguous
             && (shared(&message.sender) || elsewhere(&message.sender, id))
         {
             message.sender_ambiguous = true;
+            changed = true;
         }
         if let (Some((name, _)), Some(id)) = (&mut message.reply_to, &message.reply_sender) {
-            tell(name, id);
+            changed |= tell(name, id);
         }
         if let Some(thread) = &mut message.thread
             && let (Some((name, _)), Some(id)) = (&mut thread.latest, &thread.latest_sender)
         {
-            tell(name, id);
+            changed |= tell(name, id);
         }
         for reader in &mut message.read_by.readers {
             if let Some(id) = &reader.id
+                && !reader.ambiguous
                 && apart(&reader.name, id)
             {
                 reader.ambiguous = true;
+                changed = true;
             }
         }
         // Whoever deleted it, unless the name shown is the user ID itself.
@@ -1217,7 +1229,7 @@ impl Namesakes {
         }) = &mut message.deleted
             && name != user_id
         {
-            tell(name, user_id);
+            changed |= tell(name, user_id);
         }
         // A line that begins with whom it is about ("bob joined").
         if let Some((name, id)) = &message.subject
@@ -1229,6 +1241,7 @@ impl Namesakes {
                 && let Some(rest) = rest.strip_prefix(' ')
             {
                 message.body = format!("{whole} {rest}");
+                changed = true;
             }
         }
         // And one that ends with who did it ("bob was banned by carol").
@@ -1243,7 +1256,9 @@ impl Namesakes {
             && rest.ends_with(" by ")
         {
             message.body = format!("{rest}{}", disambiguated(&message.sender, id));
+            changed = true;
         }
+        changed
     }
 }
 
@@ -1814,7 +1829,7 @@ mod tests {
             dave,
             other_carol,
         ];
-        mark_namesakes(&mut messages);
+        assert!(mark_namesakes(&mut messages));
         let names: Vec<String> = messages.iter().map(|m| m.sender_name().into()).collect();
         assert_eq!(
             names,
@@ -1847,7 +1862,8 @@ mod tests {
             "carol (@carol:example.org)"
         );
         let once = messages.clone();
-        mark_namesakes(&mut messages);
+        // Marked once, nothing changes: as it says.
+        assert!(!mark_namesakes(&mut messages));
         for (again, before) in messages.iter().zip(&once) {
             assert_eq!(again.body, before.body);
             assert_eq!(again.reply_to, before.reply_to);
@@ -1859,7 +1875,7 @@ mod tests {
             said("a", "bob", "@bob:example.org"),
             said("e", "eve", "@eve:x.org"),
         ];
-        mark_namesakes(&mut alone);
+        assert!(!mark_namesakes(&mut alone));
         assert!(alone.iter().all(|m| !m.sender_ambiguous));
     }
 

@@ -147,6 +147,11 @@ use crate::rt;
 const ROOM_PAGE: usize = 10_000;
 /// Rooms (from the top of the list) that get a latest-message preview.
 const LATEST_ROOMS: usize = 500;
+/// How long after a change of the room list (its rooms, their counts, members, who is
+/// ignored) its summary is made: once for all the changes in that time. A sync brings
+/// several at once, and each summary reads every room: made per change, a phone's page
+/// had them back to back. The first list after a start goes at once.
+const ROOMS_SETTLE: std::time::Duration = std::time::Duration::from_millis(30);
 /// Only restart a `Running` sync on `NudgeSync` if no sync response landed for this long.
 const SYNC_NUDGE_STALE: Duration = Duration::from_secs(10);
 
@@ -2752,11 +2757,20 @@ impl Worker {
         // comes while another branch is at work (and the first answer after a start comes
         // with the room list's changes it brought), which `sync_retry` waits for.
         let mut beat = std::pin::pin!(client.wait_for_sync());
+        // When the room list's summary is due.
+        let mut rooms_due = RoomsDue::default();
         let end = loop {
             // A room's timeline left unused for long goes (see `rooms::IDLE_TIMELINE`).
             let timelines_idle = timelines.idle_due();
             let retry_due = until(retry.next_due());
+            let rooms_now = until(rooms_due.at);
             tokio::select! {
+                () = rooms_now => {
+                    rooms_due.made();
+                    self.emit(MatrixEvent::Rooms(
+                        summarize(&rooms, &mut previews, &ignored, left, &notification_settings, &mut own_members).await,
+                    ));
+                }
                 () = timelines_idle => timelines.drop_idle(crate::time::Instant::now()),
                 Some(diffs) = space_changes.next() => {
                     for diff in diffs {
@@ -2776,9 +2790,7 @@ impl Worker {
                 change = notify_changes.recv(), if notify_open => {
                     match change {
                         Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            self.emit(MatrixEvent::Rooms(
-                                summarize(&rooms, &mut previews, &ignored, left, &notification_settings, &mut own_members).await,
-                            ));
+                            rooms_due.soon(crate::time::Instant::now());
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                             notify_open = false;
@@ -2792,18 +2804,12 @@ impl Worker {
                 () = left.due() => {
                     // One that is back has its latest message followed from now on.
                     previews.listen(client, &rooms, left);
-                    self.emit(MatrixEvent::Rooms(
-                        summarize(&rooms, &mut previews, &ignored, left, &notification_settings, &mut own_members).await,
-                    ));
+                    rooms_due.soon(crate::time::Instant::now());
                     self.emit(MatrixEvent::Spaces(
                         spaces::summarize(client, &space_filters, left).await,
                     ));
                 }
-                () = relist.notified() => {
-                    self.emit(MatrixEvent::Rooms(
-                        summarize(&rooms, &mut previews, &ignored, left, &notification_settings, &mut own_members).await,
-                    ));
-                }
+                () = relist.notified() => rooms_due.soon(crate::time::Instant::now()),
                 incoming = verifier.next_incoming() => verifier.on_incoming(incoming).await,
                 // Keys came in from a file: what is on screen may be readable now.
                 () = devices.next_imported() => timelines.retry_decryption().await,
@@ -2811,14 +2817,24 @@ impl Worker {
                     for diff in diffs {
                         diff.apply(&mut rooms);
                     }
+                    // Batches that came meanwhile are taken in with it: the members and
+                    // the previews are seen to once for them all.
+                    while let Some(Some(diffs)) = futures::FutureExt::now_or_never(entries.next()) {
+                        for diff in diffs {
+                            diff.apply(&mut rooms);
+                        }
+                    }
                     own_members.ensure(&rooms, left).await;
                     // The SDK works out a room's latest message only for rooms it was
                     // asked to; ask once for each (from the event cache).
                     previews.listen(client, &rooms, left);
                     _notices.arm();
-                    self.emit(MatrixEvent::Rooms(
-                        summarize(&rooms, &mut previews, &ignored, left, &notification_settings, &mut own_members).await,
-                    ));
+                    if rooms_due.rooms_came(crate::time::Instant::now()) {
+                        rooms_due.made();
+                        self.emit(MatrixEvent::Rooms(
+                            summarize(&rooms, &mut previews, &ignored, left, &notification_settings, &mut own_members).await,
+                        ));
+                    }
                 }
                 // The timelines stay: the SDK clears every room's event cache in place
                 // when the list changes (each timeline, shown or kept, starts over from
@@ -2826,18 +2842,14 @@ impl Worker {
                 // opened later, leave out who is ignored now.
                 Ok(()) = ignored.changed() => {
                     previews.lines.clear();
-                    self.emit(MatrixEvent::Rooms(
-                        summarize(&rooms, &mut previews, &ignored, left, &notification_settings, &mut own_members).await,
-                    ));
+                    rooms_due.soon(crate::time::Instant::now());
                 }
                 recount = own_members.finished() => {
                     let more = own_members.ensure(&rooms, left).await;
                     // Our membership in a room with unread messages came: what came
                     // before it is counted now (see `OwnMembers::late_counts`).
                     if recount || more {
-                        self.emit(MatrixEvent::Rooms(
-                            summarize(&rooms, &mut previews, &ignored, left, &notification_settings, &mut own_members).await,
-                        ));
+                        rooms_due.soon(crate::time::Instant::now());
                     }
                 }
                 Some(opened) = timelines.next_opened() => timelines.on_opened(opened).await,
@@ -3004,9 +3016,7 @@ impl Worker {
                         if previews.enabled != wanted {
                             previews.enabled = wanted;
                             previews.listen(client, &rooms, left);
-                            self.emit(MatrixEvent::Rooms(
-                                summarize(&rooms, &mut previews, &ignored, left, &notification_settings, &mut own_members).await,
-                            ));
+                            rooms_due.soon(crate::time::Instant::now());
                         }
                     }
                     Some(MatrixCmd::Verification(command)) => verifier.handle(command).await,
@@ -3155,6 +3165,40 @@ impl Worker {
             tracing::error!(why = %crate::logsafe::kind_any(&err), "could not save the session");
         }
         Ok(end)
+    }
+}
+
+/// When the room list's summary is next made: once for the changes that come within
+/// [`ROOMS_SETTLE`] of each other, the first list after a start at once.
+#[derive(Default)]
+struct RoomsDue {
+    /// When it is due, if a change waits for it.
+    at: Option<crate::time::Instant>,
+    /// Whether a summary was made since the start.
+    listed: bool,
+}
+
+impl RoomsDue {
+    /// The list changed at `now`: its summary is due [`ROOMS_SETTLE`] later, unless it
+    /// is due already. Changes that come meanwhile wait for the same one; none puts it
+    /// off.
+    fn soon(&mut self, now: crate::time::Instant) {
+        self.at.get_or_insert(now + ROOMS_SETTLE);
+    }
+
+    /// Rooms came at `now`: whether the summary is to be made at once, as the first after
+    /// a start is (then [`Self::made`]); else as [`Self::soon`].
+    fn rooms_came(&mut self, now: crate::time::Instant) -> bool {
+        if self.listed {
+            self.soon(now);
+        }
+        !self.listed
+    }
+
+    /// The summary is made now: nothing waits for it.
+    fn made(&mut self) {
+        self.at = None;
+        self.listed = true;
     }
 }
 
@@ -4559,6 +4603,33 @@ mod tests {
             text.contains("Identity(Changed(watch 2, 1 of 3))"),
             "{text}"
         );
+    }
+
+    /// A sync brings several changes of the room list at once: they are summarized once
+    /// together, [`ROOMS_SETTLE`] after the first, which later ones do not put off. The
+    /// first rooms after a start are listed at once.
+    #[test]
+    fn changes_of_the_room_list_close_together_are_summarized_once() {
+        let ms = std::time::Duration::from_millis;
+        let start = crate::time::Instant::now();
+        let mut due = RoomsDue::default();
+        // Before the first rooms, a change waits as any does.
+        due.soon(start);
+        assert_eq!(due.at, Some(start + ROOMS_SETTLE));
+        // The first rooms: at once, and nothing waits after it.
+        assert!(due.rooms_came(start + ms(5)));
+        due.made();
+        assert_eq!(due.at, None);
+        // Then rooms, a count, someone ignored: one summary for them all.
+        assert!(!due.rooms_came(start + ms(100)));
+        due.soon(start + ms(110));
+        assert!(!due.rooms_came(start + ms(125)));
+        assert_eq!(due.at, Some(start + ms(100) + ROOMS_SETTLE));
+        due.made();
+        assert_eq!(due.at, None);
+        // The next change waits anew.
+        due.soon(start + ms(200));
+        assert_eq!(due.at, Some(start + ms(200) + ROOMS_SETTLE));
     }
 
     #[tokio::test(flavor = "multi_thread")]
