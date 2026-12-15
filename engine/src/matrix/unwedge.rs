@@ -18,22 +18,29 @@
 //! This module listens for undecrypted to-device `m.room.encrypted` events (which the SDK
 //! dispatches as raw `ToDeviceEvent<ToDeviceRoomEncryptedEventContent>` only when
 //! decryption failed), waits briefly for the sync's outgoing key-claim step, resolves the
-//! sender device from the local crypto store, and sends an encrypted `m.dummy` over the
-//! newest Olm session via `Encryption::encrypt_and_send_raw_to_device`. That establishes
-//! (or uses the freshly claimed) Olm session with a PreKey message so the sender bumps
+//! sender device from the local crypto store (falling back to one rate-limited
+//! `/keys/query` only for senders locally known to share a joined encrypted room, or
+//! briefly waiting on `devices_stream` for startup sync to populate the store without
+//! ever querying unknown senders), and sends an encrypted `m.dummy` over the newest Olm
+//! session via `Encryption::encrypt_and_send_raw_to_device`. That establishes (or uses
+//! the freshly claimed) Olm session with a PreKey message so the sender bumps
 //! `olm_wedging_index` and re-shares its active outbound Megolm session on the next
 //! message.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::pin::Pin;
 use std::time::Duration;
 
+use futures::{Stream, StreamExt};
 use matrix_sdk::Client;
+use matrix_sdk::encryption::identities::{Device, DeviceUpdates};
 use matrix_sdk::event_handler::EventHandlerHandle;
 use matrix_sdk::ruma::events::dummy::ToDeviceDummyEventContent;
 use matrix_sdk::ruma::events::room::encrypted::{
     EncryptedEventScheme, ToDeviceRoomEncryptedEventContent,
 };
+use matrix_sdk::ruma::events::room::member::MembershipState;
 use matrix_sdk::ruma::events::{AnyToDeviceEventContent, ToDeviceEvent};
 use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{DeviceId, OwnedDeviceId, OwnedUserId, UserId};
@@ -64,6 +71,17 @@ const GLOBAL_WINDOW_MAX: usize = 10;
 const SETTLE_DELAY: Duration = Duration::from_millis(250);
 /// Time budget for one `/keys/claim` + `/sendToDevice` repair attempt.
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
+/// Time budget for one fallback `/keys/query` for a known shared-room peer whose device
+/// keys have not yet reached the local crypto store.
+const KEYS_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum unresolved candidates held while waiting for the SDK's device sync to populate
+/// the local crypto store.
+const MAX_PENDING_DEVICES: usize = QUEUE_CAP;
+/// How long an unresolved candidate waits for device keys before expiring.
+const PENDING_DEVICE_TTL: Duration = Duration::from_secs(15);
+/// Fallback local/room re-check cadence while pending candidates exist (never fires when
+/// the pending queue is empty).
+const PENDING_RECHECK_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Active to-device UTD listener and background repair task for one logged-in client.
 pub(crate) struct Unwedge {
@@ -278,6 +296,116 @@ impl Limiter {
     }
 }
 
+struct PendingEntry {
+    candidate: Candidate,
+    added_at: Instant,
+}
+
+/// Bounded, TTL-expiring set of unwedge candidates whose sender device keys are not yet
+/// in the local crypto store (e.g. a wedged to-device event arrived in the first sync
+/// response before startup `/keys/query` or room-member sync committed).
+struct PendingDevices {
+    max_entries: usize,
+    ttl: Duration,
+    entries: VecDeque<PendingEntry>,
+}
+
+impl fmt::Debug for PendingDevices {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingDevices")
+            .field("len", &self.entries.len())
+            .finish()
+    }
+}
+
+impl Default for PendingDevices {
+    fn default() -> Self {
+        Self::new(MAX_PENDING_DEVICES, PENDING_DEVICE_TTL)
+    }
+}
+
+impl PendingDevices {
+    fn new(max_entries: usize, ttl: Duration) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            ttl,
+            entries: VecDeque::new(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn prune(&mut self, now: Instant) {
+        self.entries
+            .retain(|entry| now.saturating_duration_since(entry.added_at) < self.ttl);
+    }
+
+    /// Inserts `candidate` if not already waiting, evicting the oldest entry at capacity.
+    /// Does not refresh an existing entry's expiry so spam cannot pin entries alive.
+    fn push(&mut self, candidate: Candidate, now: Instant) {
+        self.prune(now);
+        if self
+            .entries
+            .iter()
+            .any(|entry| entry.candidate == candidate)
+        {
+            return;
+        }
+        if self.entries.len() >= self.max_entries {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(PendingEntry {
+            candidate,
+            added_at: now,
+        });
+    }
+
+    /// Prunes expired entries and extracts every waiting candidate matching `pred`.
+    fn take_matching<F>(&mut self, now: Instant, mut pred: F) -> Vec<Candidate>
+    where
+        F: FnMut(&Candidate) -> bool,
+    {
+        self.prune(now);
+        let mut matched = Vec::new();
+        let mut remaining = VecDeque::with_capacity(self.entries.len());
+        while let Some(entry) = self.entries.pop_front() {
+            if pred(&entry.candidate) {
+                matched.push(entry.candidate);
+            } else {
+                remaining.push_back(entry);
+            }
+        }
+        self.entries = remaining;
+        matched
+    }
+
+    /// Prunes expired entries and returns a snapshot of waiting candidates.
+    fn candidates_snapshot(&mut self, now: Instant) -> Vec<Candidate> {
+        self.prune(now);
+        self.entries
+            .iter()
+            .map(|entry| entry.candidate.clone())
+            .collect()
+    }
+
+    /// Removes a resolved candidate from the waiting set.
+    fn remove(&mut self, candidate: &Candidate) {
+        self.entries.retain(|entry| &entry.candidate != candidate);
+    }
+}
+
+async fn next_device_updates<S>(stream: &mut Option<Pin<Box<S>>>) -> Option<DeviceUpdates>
+where
+    S: Stream<Item = DeviceUpdates> + ?Sized,
+{
+    match stream.as_mut() {
+        Some(stream) => stream.next().await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn run_worker(
     client: Client,
     mut rx: mpsc::Receiver<Candidate>,
@@ -287,21 +415,102 @@ async fn run_worker(
     settle_delay: Duration,
 ) {
     let mut limiter = Limiter::default();
+    let mut query_limiter = Limiter::new(
+        PER_DEVICE_COOLDOWN,
+        Duration::ZERO,
+        GLOBAL_WINDOW,
+        GLOBAL_WINDOW_MAX,
+        MAX_COOLDOWN_ENTRIES,
+    );
+    let mut pending = PendingDevices::default();
     let mut cached_curve_key = own_curve_key;
-    while let Some(candidate) = rx.recv().await {
-        Box::pin(handle_candidate(
-            &client,
-            candidate,
-            &mut cached_curve_key,
-            own_user.as_deref(),
-            own_device.as_deref(),
-            settle_delay,
-            &mut limiter,
-        ))
-        .await;
+    // Subscribe before processing candidates so concurrent `/keys/query` writes cannot
+    // race between an empty local lookup and waiting for the device stream.
+    let mut devices_stream = client
+        .encryption()
+        .devices_stream()
+        .await
+        .ok()
+        .map(Box::pin);
+
+    loop {
+        let recheck = async {
+            if pending.is_empty() {
+                std::future::pending::<()>().await;
+            } else {
+                rt::sleep(PENDING_RECHECK_INTERVAL).await;
+            }
+        };
+        tokio::select! {
+            maybe_candidate = rx.recv() => {
+                let Some(candidate) = maybe_candidate else {
+                    break;
+                };
+                Box::pin(handle_candidate(
+                    &client,
+                    candidate,
+                    &mut cached_curve_key,
+                    own_user.as_deref(),
+                    own_device.as_deref(),
+                    settle_delay,
+                    &mut limiter,
+                    &mut query_limiter,
+                    &mut pending,
+                ))
+                .await;
+            }
+            updates = next_device_updates(&mut devices_stream) => {
+                let Some(updates) = updates else {
+                    devices_stream = None;
+                    continue;
+                };
+                // Keep draining even when `pending` is empty so the underlying broadcast
+                // stream does not fall behind during initial sync.
+                if pending.is_empty() {
+                    continue;
+                }
+                let matched = resolve_from_updates(&mut pending, &updates, Instant::now());
+                for device in matched {
+                    Box::pin(send_repair(
+                        &client,
+                        device,
+                        own_user.as_deref(),
+                        own_device.as_deref(),
+                        &mut limiter,
+                    ))
+                    .await;
+                }
+            }
+            () = recheck => {
+                let snapshot = pending.candidates_snapshot(Instant::now());
+                for candidate in snapshot {
+                    if let Some(device) = Box::pin(try_resolve_or_query(
+                        &client,
+                        &candidate,
+                        &mut query_limiter,
+                    ))
+                    .await
+                    {
+                        pending.remove(&candidate);
+                        Box::pin(send_repair(
+                            &client,
+                            device,
+                            own_user.as_deref(),
+                            own_device.as_deref(),
+                            &mut limiter,
+                        ))
+                        .await;
+                    }
+                }
+            }
+        }
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal worker helper passing explicit state handles"
+)]
 async fn handle_candidate(
     client: &Client,
     candidate: Candidate,
@@ -310,6 +519,8 @@ async fn handle_candidate(
     own_device: Option<&DeviceId>,
     settle_delay: Duration,
     limiter: &mut Limiter,
+    query_limiter: &mut Limiter,
+    pending: &mut PendingDevices,
 ) {
     if !settle_delay.is_zero() {
         rt::sleep(settle_delay).await;
@@ -328,7 +539,20 @@ async fn handle_candidate(
         return;
     }
 
-    // Resolve the device strictly from the local crypto store (never queries unknown users).
+    let Some(device) = Box::pin(try_resolve_or_query(client, &candidate, query_limiter)).await
+    else {
+        // Never query unknown senders: park the candidate briefly so an in-flight sync
+        // or upcoming room open can populate the local crypto store without blocking
+        // subsequent candidates.
+        pending.push(candidate, Instant::now());
+        return;
+    };
+
+    Box::pin(send_repair(client, device, own_user, own_device, limiter)).await;
+}
+
+/// Looks up `candidate` strictly in the local crypto store.
+async fn resolve_local_device(client: &Client, candidate: &Candidate) -> Option<Device> {
     let devices = match client
         .encryption()
         .get_user_devices(&candidate.sender)
@@ -340,18 +564,118 @@ async fn handle_candidate(
                 why = %logsafe::kind(&err),
                 "could not read local devices for unwedge"
             );
-            return;
+            return None;
         }
     };
-
-    let Some(device) = devices.devices().find(|d| {
+    devices.devices().find(|d| {
         !d.is_deleted()
             && d.curve25519_key()
                 .is_some_and(|k| k.to_base64() == candidate.sender_key)
-    }) else {
-        return;
-    };
+    })
+}
 
+/// Returns whether `sender` is locally known to be a joined member of at least one joined
+/// encrypted room (zero network requests).
+async fn shares_encrypted_room(client: &Client, sender: &UserId) -> bool {
+    for room in client.joined_rooms() {
+        if !room.encryption_state().is_encrypted() {
+            continue;
+        }
+        if matches!(
+            room.get_member_no_sync(sender).await,
+            Ok(Some(member)) if *member.membership() == MembershipState::Join
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolves `candidate` from the local crypto store; if absent and `candidate.sender` is
+/// locally known to share a joined encrypted room, triggers at most one rate-limited
+/// `/keys/query` for that peer (never queries unknown senders).
+async fn try_resolve_or_query(
+    client: &Client,
+    candidate: &Candidate,
+    query_limiter: &mut Limiter,
+) -> Option<Device> {
+    if let Some(device) = resolve_local_device(client, candidate).await {
+        return Some(device);
+    }
+    if !shares_encrypted_room(client, &candidate.sender).await {
+        return None;
+    }
+    let query_key = PeerDevice {
+        user: candidate.sender.clone(),
+        device: OwnedDeviceId::from(""),
+    };
+    if query_limiter.check_and_reserve(query_key, Instant::now()) != Decision::SendNow {
+        return None;
+    }
+    match rt::timeout(
+        KEYS_QUERY_TIMEOUT,
+        client.encryption().request_user_identity(&candidate.sender),
+    )
+    .await
+    {
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => {
+            tracing::warn!(
+                why = %logsafe::kind(&err),
+                "could not query room peer devices for unwedge"
+            );
+            return None;
+        }
+        Err(_) => {
+            tracing::warn!(
+                why = %logsafe::TIMED_OUT,
+                "could not query room peer devices for unwedge"
+            );
+            return None;
+        }
+    }
+    resolve_local_device(client, candidate).await
+}
+
+/// Matches any waiting candidates against newly discovered or updated devices.
+fn resolve_from_updates(
+    pending: &mut PendingDevices,
+    updates: &DeviceUpdates,
+    now: Instant,
+) -> Vec<Device> {
+    let find_in = |candidate: &Candidate| -> Option<Device> {
+        updates
+            .new
+            .get(&candidate.sender)
+            .into_iter()
+            .chain(updates.changed.get(&candidate.sender))
+            .flat_map(|devices| devices.values())
+            .find(|d| {
+                !d.is_deleted()
+                    && d.curve25519_key()
+                        .is_some_and(|k| k.to_base64() == candidate.sender_key)
+            })
+            .cloned()
+    };
+    let mut resolved = Vec::new();
+    let _ = pending.take_matching(now, |candidate| {
+        if let Some(device) = find_in(candidate) {
+            resolved.push(device);
+            true
+        } else {
+            false
+        }
+    });
+    resolved
+}
+
+async fn send_repair(
+    client: &Client,
+    device: Device,
+    own_user: Option<&UserId>,
+    own_device: Option<&DeviceId>,
+    limiter: &mut Limiter,
+) {
     if own_user == Some(device.user_id()) && own_device == Some(device.device_id()) {
         return;
     }
@@ -601,6 +925,72 @@ mod tests {
     }
 
     #[test]
+    fn pending_devices_deduplicates_evicts_oldest_and_expires_after_ttl() {
+        let t0 = Instant::now();
+        let mut pending = PendingDevices::new(2, Duration::from_secs(15));
+        let cand = |n: usize| Candidate {
+            sender: user_id!("@alice:example.org").to_owned(),
+            sender_key: format!("curveKey{n}"),
+        };
+
+        assert!(pending.is_empty());
+        pending.push(cand(1), t0);
+        // Duplicate push later must NOT refresh cand(1)'s expiry.
+        pending.push(cand(1), t0 + Duration::from_secs(10));
+        pending.push(cand(2), t0 + Duration::from_secs(5));
+        assert_eq!(
+            pending
+                .candidates_snapshot(t0 + Duration::from_secs(5))
+                .len(),
+            2
+        );
+
+        // At capacity 2, pushing cand(3) evicts oldest (cand(1)) and keeps cand(2) + cand(3).
+        pending.push(cand(3), t0 + Duration::from_secs(6));
+        let snap = pending.candidates_snapshot(t0 + Duration::from_secs(6));
+        assert_eq!(snap, vec![cand(2), cand(3)]);
+
+        // After cand(2) expires (t0 + 20 s >= added_at t0 + 5 s + 15 s), only cand(3) remains.
+        let snap = pending.candidates_snapshot(t0 + Duration::from_secs(20));
+        assert_eq!(snap, vec![cand(3)]);
+
+        // Re-test non-refreshed expiry directly.
+        let mut p2 = PendingDevices::new(4, Duration::from_secs(15));
+        p2.push(cand(1), t0);
+        p2.push(cand(1), t0 + Duration::from_secs(14));
+        assert!(
+            p2.candidates_snapshot(t0 + Duration::from_secs(15))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn pending_devices_take_matching_extracts_only_resolved_candidates() {
+        let t0 = Instant::now();
+        let mut pending = PendingDevices::new(4, Duration::from_secs(15));
+        let a = Candidate {
+            sender: user_id!("@alice:example.org").to_owned(),
+            sender_key: "keyA".to_owned(),
+        };
+        let b = Candidate {
+            sender: user_id!("@bob:example.org").to_owned(),
+            sender_key: "keyB".to_owned(),
+        };
+        pending.push(a.clone(), t0);
+        pending.push(b.clone(), t0 + Duration::from_secs(1));
+
+        let taken = pending.take_matching(t0 + Duration::from_secs(2), |c| c == &a);
+        assert_eq!(taken, vec![a]);
+        assert_eq!(
+            pending.candidates_snapshot(t0 + Duration::from_secs(2)),
+            vec![b.clone()]
+        );
+
+        pending.remove(&b);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
     fn debug_and_logs_never_leak_ids_keys_or_server_words() {
         let cand = Candidate {
             sender: user_id!("@secret_alice:example.org").to_owned(),
@@ -610,7 +1000,9 @@ mod tests {
             user: user_id!("@secret_alice:example.org").to_owned(),
             device: device_id!("SECRETDEV99").to_owned(),
         };
-        let dbg = format!("{cand:?} {peer:?}");
+        let mut pending = PendingDevices::default();
+        pending.push(cand.clone(), Instant::now());
+        let dbg = format!("{cand:?} {peer:?} {pending:?}");
         for private in [
             "secret_alice",
             "example.org",
