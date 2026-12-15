@@ -56,6 +56,7 @@ const CACHE_ENTRIES: usize = 256;
 pub const BROWSER_ENCODE_PER_FRAME: usize = 2;
 /// Maximum newly-encoded inline pictures per draw frame in the interactive terminal, so
 /// scrolling or opening a media-heavy room stays responsive instead of blocking one frame.
+#[cfg(not(target_family = "wasm"))]
 pub const NATIVE_ENCODE_PER_FRAME: usize = 4;
 /// Room pictures kept; at 96x96 each that is some 20 MB at the very most. On top of
 /// that each keeps, for each size it is drawn at, what the terminal is sent: kitty's

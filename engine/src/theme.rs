@@ -489,6 +489,7 @@ impl Theme {
 
     /// Whether RGB colours pass through unchanged (neither `NO_COLOR` nor 256-colour
     /// downgrade is active).
+    #[cfg(any(not(target_family = "wasm"), test))]
     pub fn is_truecolor(&self) -> bool {
         !self.no_color && !self.low_color
     }

@@ -228,16 +228,6 @@ pub fn set_window_title(on: bool) -> Result<()> {
     Ok(())
 }
 
-/// Sets the window title, where the `window_title` setting allows it and the title
-/// that was there has been saved; else nothing is written.
-pub fn write_window_title(title: &str) -> Result<()> {
-    if !TITLE.load(Ordering::SeqCst) || !TITLE_PUSHED.load(Ordering::SeqCst) {
-        return Ok(());
-    }
-    execute!(io::stdout(), SetTitle(title))?;
-    Ok(())
-}
-
 /// For `matrix-rat doctor`: asks the terminal what the app asks it at start, with the
 /// same code and time limits, in one round-trip on the alternate screen (where a terminal
 /// that prints a question instead of answering does no harm). The terminal is handed back
@@ -1380,19 +1370,19 @@ mod tests {
             Event::Resize(80, 24),
             Event::Resize(90, 24),
             Event::Resize(100, 30),
-            scroll,
-            scroll,
+            scroll.clone(),
+            scroll.clone(),
             drag(20),
             drag(25),
             drag(30),
-            key,
+            key.clone(),
             Event::Resize(120, 40),
         ]);
         assert_eq!(
             coalesced,
             vec![
                 Event::Resize(100, 30),
-                scroll,
+                scroll.clone(),
                 scroll,
                 drag(30),
                 key,
