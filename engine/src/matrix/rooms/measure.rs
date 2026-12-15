@@ -423,6 +423,7 @@ struct Forward {
     ignored: tokio::sync::watch::Receiver<super::IgnoredSet>,
     _ignored_tx: tokio::sync::watch::Sender<super::IgnoredSet>,
     read_marks: super::super::threads::ReadMarks,
+    read_threads: super::super::threads::ReadThreads,
 }
 
 impl Forward {
@@ -436,6 +437,7 @@ impl Forward {
             ignored,
             _ignored_tx,
             read_marks: Default::default(),
+            read_threads: Default::default(),
         }
     }
 
@@ -480,7 +482,14 @@ impl Forward {
             .count();
         std::hint::black_box(unavailable);
         let ignored = super::IgnoredSet::clone(&self.ignored.borrow());
-        let unread = super::super::threads::unread(room, items, &self.read_marks, &ignored).await;
+        let unread = super::super::threads::unread(
+            room,
+            items,
+            &self.read_marks,
+            &ignored,
+            &mut self.read_threads,
+        )
+        .await;
         let mut messages = self.prepare(room, items).await;
         super::super::threads::annotate(&mut messages, false, &unread);
         let start = items.iter().any(|item| item.is_timeline_start());

@@ -49,7 +49,7 @@ const BUDGET: Duration = Duration::from_secs(30);
 /// After this many blocks ran out of time, new blocks stay plain until the program ends:
 /// somebody is sending code that is made to be slow.
 const MAX_OVERRUNS: usize = 3;
-/// Remembered outcomes; when full, all are forgotten.
+/// Remembered outcomes; when full, the least lately used goes.
 const REMEMBERED: usize = 256;
 
 /// One line's pieces: byte length and mark, in order, covering the line.
@@ -126,7 +126,47 @@ fn spent(started: Instant) -> bool {
 /// The block's time ran out before it was looked at.
 struct Late;
 
-static MEMORY: LazyLock<Mutex<HashMap<u64, Option<Arc<Marks>>>>> = LazyLock::new(Mutex::default);
+static MEMORY: LazyLock<Mutex<Memory>> = LazyLock::new(Mutex::default);
+
+/// What was found for blocks, by a hash of their language and lines. When it is full the
+/// one least lately used goes, not the lot: a room with more code blocks than it holds
+/// had every block looked at again (a grammar's work each) whenever one more came.
+#[derive(Default)]
+struct Memory {
+    /// Each block's marks (`None`: it stays plain), and when it was last used.
+    found: HashMap<u64, (Option<Arc<Marks>>, u64)>,
+    /// Uses so far: the higher, the later.
+    uses: u64,
+}
+
+impl Memory {
+    /// What was found for the block `key`, if it is remembered.
+    fn get(&mut self, key: u64) -> Option<Option<Arc<Marks>>> {
+        self.uses += 1;
+        let now = self.uses;
+        self.found.get_mut(&key).map(|(marks, used)| {
+            *used = now;
+            marks.clone()
+        })
+    }
+
+    /// Remembers what was found for the block `key`, in place of the least lately used
+    /// block when [`REMEMBERED`] are remembered already.
+    fn insert(&mut self, key: u64, marks: Option<Arc<Marks>>) {
+        if self.found.len() >= REMEMBERED
+            && !self.found.contains_key(&key)
+            && let Some(oldest) = self
+                .found
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(oldest, _)| *oldest)
+        {
+            self.found.remove(&oldest);
+        }
+        self.uses += 1;
+        self.found.insert(key, (marks, self.uses));
+    }
+}
 
 /// Marks the code blocks of `rich` that have a known language. Whether a block was left
 /// plain because the message's time was spent before it was looked at: laid out again,
@@ -214,8 +254,8 @@ fn remembered(lang: &str, lines: &[String], started: Instant) -> Result<Option<A
     let Ok(mut memory) = MEMORY.lock() else {
         return Ok(None);
     };
-    if let Some(known) = memory.get(&key) {
-        return Ok(known.clone());
+    if let Some(known) = memory.get(key) {
+        return Ok(known);
     }
     // Switched off (for good) or out of time (this time): the block was not looked
     // at, so nothing is remembered about it.
@@ -226,9 +266,6 @@ fn remembered(lang: &str, lines: &[String], started: Instant) -> Result<Option<A
         return Err(Late);
     }
     let marks = marks(lang, lines, started).map(Arc::new);
-    if memory.len() >= REMEMBERED {
-        memory.clear();
-    }
     memory.insert(key, marks.clone());
     Ok(marks)
 }
@@ -341,6 +378,27 @@ fn apply(segments: Vec<Segment>, marks: &[(usize, Syntax)]) -> Vec<Segment> {
 mod tests {
     use super::*;
     use crate::rich::from_html;
+
+    /// Full, the memory lets go of the block least lately used, and of that one only.
+    #[test]
+    fn the_memory_forgets_the_least_lately_used_block() {
+        let mut memory = Memory::default();
+        for key in 0..REMEMBERED as u64 {
+            memory.insert(key, None);
+        }
+        // Block 0 is used again: block 1 is now the least lately used.
+        assert!(matches!(memory.get(0), Some(None)));
+        memory.insert(1000, None);
+        assert_eq!(memory.found.len(), REMEMBERED);
+        assert!(memory.get(1).is_none());
+        assert!(matches!(memory.get(0), Some(None)));
+        assert!(matches!(memory.get(2), Some(None)));
+        assert!(matches!(memory.get(1000), Some(None)));
+        // One remembered already takes no other's place.
+        memory.insert(2, None);
+        assert_eq!(memory.found.len(), REMEMBERED);
+        assert!(matches!(memory.get(3), Some(None)));
+    }
 
     fn coloured(html: &str) -> Rich {
         let mut rich = from_html(html);

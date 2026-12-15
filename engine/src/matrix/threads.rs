@@ -183,16 +183,31 @@ pub async fn newest_reply(timeline: &Timeline) -> Vec<String> {
     ids
 }
 
+/// The most threads [`ReadThreads`] remembers: more than a timeline holds as a rule.
+const MAX_READ_THREADS: usize = 512;
+
+/// The threads of one open timeline found read, by root and newest reply. A thread
+/// read stays read until a newer reply comes, which makes it another thread here:
+/// the user's receipts and this session's marks only move on. So the next look at the
+/// timeline (on each of its changes) loads no receipts for it. A thread not read is
+/// looked at each time, since the user may read it elsewhere without a change to this
+/// timeline. Only the threads of the last look are kept.
+#[derive(Default)]
+pub struct ReadThreads(HashSet<(OwnedEventId, OwnedEventId)>);
+
 /// Event ids of the messages in `items` whose threads have a newest reply the user
 /// has not read (see [`reply_unread`]). A reply by someone `ignored` is not one to
-/// read. Only looks at what is stored; nothing is loaded or kept per thread.
+/// read. Only looks at what is stored and at the threads `known` to be read by the
+/// last look, which it updates.
 pub async fn unread(
     room: &Room,
     items: &Vector<Arc<TimelineItem>>,
     read: &ReadMarks,
     ignored: &HashSet<OwnedUserId>,
+    known: &mut ReadThreads,
 ) -> HashSet<String> {
     let mut unread = HashSet::new();
+    let mut read_now = HashSet::new();
     let mut room_wide = RoomWideReceipts::default();
     for event in items.iter().filter_map(|item| item.as_event()) {
         let Some(root) = event.event_id() else {
@@ -211,20 +226,25 @@ pub async fn unread(
         if ignored.contains(&newest.sender) {
             continue;
         }
-        if reply_unread(
-            room,
-            root,
-            newest_id,
-            &newest.sender,
-            newest.timestamp,
-            read,
-            &mut room_wide,
-        )
-        .await
-        {
+        let thread = (root.to_owned(), newest_id.clone());
+        let was_read = known.0.contains(&thread)
+            || !reply_unread(
+                room,
+                root,
+                newest_id,
+                &newest.sender,
+                newest.timestamp,
+                read,
+                &mut room_wide,
+            )
+            .await;
+        if !was_read {
             unread.insert(root.to_string());
+        } else if read_now.len() < MAX_READ_THREADS {
+            read_now.insert(thread);
         }
     }
+    known.0 = read_now;
     unread
 }
 

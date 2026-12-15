@@ -118,16 +118,19 @@ impl Probes for NativeProbes {
 #[derive(Debug, Default)]
 pub struct TestProbes {
     pub recorder_env: recorder::Env,
+    /// What `truecolor` and `no_color` answer; the machine's own answers where unset.
+    pub truecolor: Option<bool>,
+    pub no_color: Option<bool>,
 }
 
 #[cfg(test)]
 impl Probes for TestProbes {
     fn truecolor(&self) -> bool {
-        NativeProbes.truecolor()
+        self.truecolor.unwrap_or_else(|| NativeProbes.truecolor())
     }
 
     fn no_color(&self) -> bool {
-        NativeProbes.no_color()
+        self.no_color.unwrap_or_else(|| NativeProbes.no_color())
     }
 
     fn ssh(&self) -> bool {

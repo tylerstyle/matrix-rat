@@ -113,7 +113,7 @@ impl CompleteState {
     /// members the app holds of it (for `@` completion) count too: someone a line is
     /// about who wrote nothing loaded (banned, say) and goes by a member's name is
     /// named with the ID as well. Without them, only the messages count.
-    pub(super) fn mark_namesakes(&self, room_id: &str, messages: &mut [Message]) {
+    pub(super) fn mark_namesakes(&self, room_id: &str, messages: &mut [Message]) -> bool {
         match self.room_members.get(room_id) {
             Some(loaded) => crate::model::mark_namesakes_among(
                 messages,
@@ -166,13 +166,14 @@ impl App {
         self.complete
             .room_members
             .insert(room_id.clone(), RoomMembers::new(members, can_mention_room));
-        // Who goes by whose name is known better now.
+        // Who goes by whose name is known better now. Only what that changed is laid out
+        // again (the row cache keeps every message as it was): the list comes on each
+        // switch to another room, mostly changing nothing.
         if let Some(open) = self.open_index()
             && let Some(room) = self.rooms.get_mut(open)
             && room.id == room_id
+            && self.complete.mark_namesakes(&room_id, &mut room.messages)
         {
-            self.complete.mark_namesakes(&room_id, &mut room.messages);
-            self.row_cache = None;
             self.timeline_rev += 1;
             self.repaint = true;
         }
@@ -279,15 +280,29 @@ impl App {
             self.complete.active = None;
             return;
         }
+        // Nothing being completed, as after most keys: nothing to gather for it (who
+        // spoke lately takes a pass over every message of the room).
+        let Some(kind) = complete::trigger(self.composer.text(), self.composer.cursor()) else {
+            self.complete.dismissed_start = None;
+            self.complete.active = None;
+            return;
+        };
         // An emoji shortcode being typed is the first use of the image packs.
-        if complete::trigger(self.composer.text(), self.composer.cursor())
-            == Some(complete::Kind::Emoji)
-        {
+        if kind == complete::Kind::Emoji {
             self.want_emotes();
         }
 
-        let recent = self.recent_speakers();
-        let room_targets = self.room_targets();
+        // Only what the kind being typed completes from is gathered.
+        let recent = if kind == complete::Kind::Mention {
+            self.recent_speakers()
+        } else {
+            Vec::new()
+        };
+        let room_targets = if kind == complete::Kind::Room {
+            self.room_targets()
+        } else {
+            Vec::new()
+        };
         let demo_fallback;
         let (members, can_mention_room): (&[Member], bool) = match self
             .room_id()
@@ -449,6 +464,8 @@ impl App {
     }
 
     fn recent_speakers(&self) -> Vec<String> {
+        #[cfg(test)]
+        GATHERED.with(|gathered| gathered.set(gathered.get() + 1));
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         for msg in self.messages().iter().rev() {
@@ -489,6 +506,8 @@ impl App {
     }
 
     fn room_targets(&self) -> Vec<RoomTarget> {
+        #[cfg(test)]
+        GATHERED.with(|gathered| gathered.set(gathered.get() + 100));
         self.rooms
             .iter()
             .filter(|r| !r.is_pending() && (r.kind != RoomKind::Person || r.alias.is_some()))
@@ -507,6 +526,14 @@ pub(super) fn mentions_empty(mentions: &Option<Mentions>) -> bool {
     mentions
         .as_ref()
         .is_none_or(|m| m.user_ids.is_empty() && !m.room)
+}
+
+// What completion gathered on this thread: one for each pass over who spoke lately, a
+// hundred for each list of rooms. Tests count them. (A plain comment: rustdoc does not
+// document what a macro makes.)
+#[cfg(test)]
+thread_local! {
+    static GATHERED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -836,6 +863,103 @@ mod tests {
         app.on_matrix(members());
         app.on_matrix(timeline());
         assert_eq!(app.messages()[0].body, told);
+    }
+
+    /// Most keys complete nothing: nothing is gathered for them. A mention gathers who
+    /// spoke lately, a room the rooms; each only what it completes from.
+    #[test]
+    fn only_what_is_being_completed_is_gathered() {
+        let (mut app, _terminal, _commands) = connected();
+        app.on_matrix(MatrixEvent::Timeline {
+            room_id: "!a".into(),
+            generation: 1,
+            messages: vec![remote("1", "carol", "hello"), remote("2", "dave", "hi")],
+            reached_start: true,
+            detached: None,
+        });
+        app.perform(Action::Focus(Pane::Composer));
+        let gathered = || GATHERED.with(std::cell::Cell::get);
+        let before = gathered();
+        type_text(&mut app, "hello there");
+        app.on_event(key(KeyCode::Left));
+        app.on_event(key(KeyCode::Backspace));
+        assert_eq!(gathered(), before);
+        assert!(app.complete.active.is_none());
+
+        // Who spoke lately, once a key while a mention is typed; no rooms.
+        type_text(&mut app, " @c");
+        let mention = gathered() - before;
+        assert!(mention > 0 && mention < 100, "{mention}");
+        // The rooms while a room is typed; not who spoke.
+        let mid = gathered();
+        type_text(&mut app, " #a");
+        let room = gathered() - mid;
+        assert!(room >= 100 && room % 100 == 0, "{room}");
+    }
+
+    /// The open room's members come on each switch to it. Where they tell nobody apart,
+    /// the room is neither laid out again (its rows stay) nor drawn anew; where they
+    /// do, the messages they changed are.
+    #[test]
+    fn members_that_tell_nobody_apart_keep_the_rows() {
+        let (mut app, mut terminal, _commands) = connected();
+        let from = |id: &str, sender: &str, user_id: &str| {
+            let mut message = remote(id, sender, "hello");
+            message.sender_id = Some(user_id.into());
+            message
+        };
+        app.on_matrix(MatrixEvent::Timeline {
+            room_id: "!a".into(),
+            generation: 1,
+            messages: vec![
+                from("1", "carol", "@carol:hs"),
+                from("2", "dave", "@dave:hs"),
+            ],
+            reached_start: true,
+            detached: None,
+        });
+        redraw(&mut app, &mut terminal);
+        assert!(app.row_cache.is_some());
+        let rev = app.timeline_rev;
+        app.repaint = false;
+        let member = |user_id: &str, display_name: &str| Member {
+            user_id: user_id.into(),
+            display_name: display_name.into(),
+        };
+        let members = |members| MatrixEvent::RoomMembers {
+            room_id: "!a".into(),
+            members,
+            can_mention_room: false,
+        };
+
+        // Nobody among them goes by a sender's name but the sender.
+        app.on_matrix(members(vec![
+            member("@carol:hs", "carol"),
+            member("@dave:hs", "dave"),
+        ]));
+        assert!(app.row_cache.is_some());
+        assert_eq!(app.timeline_rev, rev);
+        assert!(!app.repaint);
+        assert!(!app.messages()[0].sender_ambiguous);
+
+        // A second carol: her message is told apart, and laid out again.
+        app.on_matrix(members(vec![
+            member("@carol:hs", "carol"),
+            member("@carol:elsewhere", "carol"),
+        ]));
+        assert!(app.messages()[0].sender_ambiguous);
+        assert!(!app.messages()[1].sender_ambiguous);
+        assert_eq!(app.timeline_rev, rev + 1);
+        assert!(app.repaint);
+        assert!(app.row_cache.is_some());
+        // The same list again changes nothing more.
+        app.repaint = false;
+        app.on_matrix(members(vec![
+            member("@carol:hs", "carol"),
+            member("@carol:elsewhere", "carol"),
+        ]));
+        assert_eq!(app.timeline_rev, rev + 1);
+        assert!(!app.repaint);
     }
 
     #[test]

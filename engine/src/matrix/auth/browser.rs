@@ -637,10 +637,10 @@ async fn restore_here(options: &WorkerOptions) -> RestoreOutcome {
     let databases = page::database_names().await;
     // Clean up any leftovers of the phase 1 test build (`mrw.*` and `mrw-*`), before any
     // client opens a database and regardless of `mr.session`'s state.
-    clean_leftovers(&local, session_storage.as_ref(), databases.as_deref()).await;
+    let mut changed = clean_leftovers(&local, session_storage.as_ref(), databases.as_deref()).await;
     // Before any client opens a database.
     if let Some(keep) = record::read(&local).stores_in_use() {
-        delete_unused(keep, databases.as_deref()).await;
+        changed |= delete_unused(keep, databases.as_deref()).await;
     }
 
     let returned = match session_storage.as_ref() {
@@ -671,6 +671,8 @@ async fn restore_here(options: &WorkerOptions) -> RestoreOutcome {
         }
         Return::Answered { pending, search } => {
             let (reauth, typed) = (pending.reauth, pending.typed_homeserver.clone());
+            // A login that got far may have made its stores before it failed.
+            changed = true;
             match finish_redirect(&local, pending, &search, options).await {
                 Ok((session, notice)) => return RestoreOutcome::Running { session, notice },
                 Err(note) => {
@@ -679,6 +681,13 @@ async fn restore_here(options: &WorkerOptions) -> RestoreOutcome {
                 }
             }
         }
+    };
+    // The list from the start, if nothing since may have deleted or made a database
+    // (as on most starts): it is a round trip to the browser's storage.
+    let databases = if changed {
+        page::database_names().await
+    } else {
+        databases
     };
 
     match record::read(&local) {
@@ -691,14 +700,16 @@ async fn restore_here(options: &WorkerOptions) -> RestoreOutcome {
             page::log_kind("the saved session could not be read: kept");
             RestoreOutcome::Blocked(join(note, DAMAGED))
         }
-        Saved::Record(saved) => restore_record(&local, saved, note, options).await,
+        Saved::Record(saved) => restore_record(&local, saved, note, databases, options).await,
     }
 }
 
+/// `databases`: the page's databases as they are now, `None` if they could not be listed.
 async fn restore_record(
     local: &PageStorage,
     saved: Record,
     note: Option<String>,
+    databases: Option<Vec<String>>,
     options: &WorkerOptions,
 ) -> RestoreOutcome {
     let Some(passphrase) = local.get(record::PASSPHRASE) else {
@@ -707,7 +718,7 @@ async fn restore_record(
     };
     // Opening stores that are gone would make them anew: an empty crypto store, new
     // keys for an old device. (A login again would do the same.)
-    match page::database_names().await {
+    match databases {
         Some(names) if !record::stores_exist(&names, &saved.store) => {
             page::log_kind("the saved session's stores are gone");
             return RestoreOutcome::Blocked(join(note, STORES_GONE));
@@ -761,14 +772,15 @@ async fn restore_record(
 
 /// Best-effort logout of the phase 1 test build's device, then unconditional deletion of
 /// `mrw.session`, `mrw.passphrase`, `mrw.oauth` and every `mrw-*` IndexedDB database.
+/// Whether it went to delete a database.
 async fn clean_leftovers(
     local: &PageStorage,
     session: Option<&PageStorage>,
     databases: Option<&[String]>,
-) {
+) -> bool {
     let session_kv = session.map(|storage| storage as &dyn Kv);
     let Some(found) = leftovers::inspect(local, session_kv, databases) else {
-        return;
+        return false;
     };
     match found.logout {
         LogoutDecision::None => {}
@@ -789,6 +801,7 @@ async fn clean_leftovers(
         page::delete_database(name).await;
     }
     page::log_kind("removed the test build's leftovers");
+    !found.databases.is_empty()
 }
 
 async fn logout_leftover(plan: LogoutPlan) -> bool {
@@ -885,19 +898,21 @@ async fn discover_revocation_endpoint(
 }
 
 /// Deletes our databases that the saved session's stores (`keep`) are not.
-async fn delete_unused(keep: Option<&str>, databases: Option<&[String]>) {
+/// Whether it went to delete a database.
+async fn delete_unused(keep: Option<&str>, databases: Option<&[String]>) -> bool {
     let Some(names) = databases else {
         page::log_kind("the databases could not be listed: none deleted");
-        return;
+        return false;
     };
     let unused = record::unused_databases(names, keep);
     if unused.is_empty() {
-        return;
+        return false;
     }
     for name in &unused {
         page::delete_database(name).await;
     }
     page::log_kind("deleted the stores of an earlier login");
+    true
 }
 
 /// The account service did not come back with `pending`'s client id (a page start found
