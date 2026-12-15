@@ -19,6 +19,7 @@ pub mod external_editor;
 pub mod icon_cache;
 pub mod termquery;
 
+use std::collections::VecDeque;
 use std::io::{self, BufWriter, Stdout, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -338,6 +339,7 @@ pub fn restore() {
         }
         let _ = execute!(
             out,
+            EndSynchronizedUpdate,
             DisableFocusChange,
             DisableBracketedPaste,
             DisableMouseCapture,
@@ -519,7 +521,9 @@ async fn drain_or_abort(tasks: &mut rt::JoinSet<()>, grace: Duration) -> bool {
 }
 
 /// Appends Kitty image cleanup, optional window title update, and DEC Mode 2026
-/// `EndSynchronizedUpdate` to the frame's buffered output, then flushes once.
+/// `EndSynchronizedUpdate` to the frame's buffered output and flushes. Ratatui's
+/// `Terminal::draw` flushes the cell diff itself; visual atomicity across cells,
+/// cleanup, and title comes from bracketing the whole frame with Mode 2026.
 fn write_frame_tail<W: Write>(
     out: &mut W,
     cleanup: &str,
@@ -557,12 +561,44 @@ fn coalesce_terminal_events(events: Vec<CrosstermEvent>) -> Vec<CrosstermEvent> 
     out
 }
 
+/// Applies coalesced terminal input events from `batch` to `app`, stopping early
+/// whenever `app` needs a shell-loop turn before more input.
+///
+/// - On quit or an external editor request (`Action::ComposeInEditor`), remaining
+///   events in the batch are dropped so keys typed ahead for `$EDITOR` never land in
+///   the composer or send a draft prematurely.
+/// - On other single-slot shell hand-offs (suspend, paste, playback, recording,
+///   catch-up summary, clipboard copy), remaining events stay in `pending` so the next
+///   loop turn serves the hand-off first and then applies them in order.
+fn apply_input_batch(
+    batch: Vec<CrosstermEvent>,
+    pending: &mut VecDeque<CrosstermEvent>,
+    app: &mut App,
+) {
+    pending.extend(coalesce_terminal_events(batch));
+    apply_input_queue(pending, app);
+}
+
+fn apply_input_queue(pending: &mut VecDeque<CrosstermEvent>, app: &mut App) {
+    while let Some(event) = pending.pop_front() {
+        app.on_event(event.into());
+        if app.should_quit() || app.editor_requested() {
+            pending.clear();
+            break;
+        }
+        if app.wants_shell_turn() {
+            break;
+        }
+    }
+}
+
 /// Drains additional already-ready input events (up to [`DRAIN_MAX_INPUT`]) alongside
 /// `first`, coalescing resize/drag bursts before applying them to `app`. Returns `Err` on
 /// stream error or `Ok(false)` on stream EOF.
 fn drain_input_events(
     first: CrosstermEvent,
     events: &mut EventStream,
+    pending: &mut VecDeque<CrosstermEvent>,
     app: &mut App,
 ) -> Result<bool> {
     let mut batch = vec![first];
@@ -571,9 +607,7 @@ fn drain_input_events(
         match events.next().now_or_never() {
             Some(Some(Ok(event))) => batch.push(event),
             Some(Some(Err(err))) => {
-                for pending in coalesce_terminal_events(batch) {
-                    app.on_event(pending.into());
-                }
+                apply_input_batch(batch, pending, app);
                 return Err(err.into());
             }
             Some(None) => {
@@ -583,12 +617,7 @@ fn drain_input_events(
             None => break,
         }
     }
-    for event in coalesce_terminal_events(batch) {
-        app.on_event(event.into());
-        if app.should_quit() || app.suspend_requested {
-            break;
-        }
-    }
+    apply_input_batch(batch, pending, app);
     Ok(!eof)
 }
 
@@ -601,7 +630,19 @@ fn drain_matrix_events(
     events: Option<&mut tokio::sync::mpsc::UnboundedReceiver<MatrixEvent>>,
     app: &mut App,
 ) {
+    drain_matrix_events_with(first, held, events, app, DRAIN_MAX_MATRIX, DRAIN_BUDGET);
+}
+
+fn drain_matrix_events_with(
+    first: MatrixEvent,
+    held: &mut external_editor::HeldEvents,
+    events: Option<&mut tokio::sync::mpsc::UnboundedReceiver<MatrixEvent>>,
+    app: &mut App,
+    max_events: usize,
+    budget: Duration,
+) {
     let started = Instant::now();
+    let mut applied = 0usize;
     if held.is_empty() {
         // `first` came straight from `events`: push it so any newer snapshot already
         // queued in `events` replaces it before `app.on_matrix` runs.
@@ -610,23 +651,25 @@ fn drain_matrix_events(
         // `first` was popped from the front of older `$EDITOR`-held events: apply it in
         // order before draining newer channel events behind the remaining held queue.
         app.on_matrix(first);
+        applied = 1;
     }
     if let Some(rx) = events {
-        for _ in 0..DRAIN_MAX_MATRIX {
+        for _ in 0..max_events {
             match rx.try_recv() {
                 Ok(event) => held.push(event),
                 Err(_) => break,
             }
         }
     }
-    for _ in 0..DRAIN_MAX_MATRIX {
-        if app.should_quit() || started.elapsed() >= DRAIN_BUDGET {
+    while applied < max_events {
+        if app.should_quit() || started.elapsed() >= budget {
             break;
         }
         let Some(event) = held.pop() else {
             break;
         };
         app.on_matrix(event);
+        applied += 1;
     }
 }
 
@@ -725,7 +768,9 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     }
     app.set_startup_target(target);
     // Copies of sounds and mpv's sockets, and converted videos; what an earlier run left
-    // there goes now.
+    // there goes now. Kept synchronous before the loop rather than deferred to a
+    // background task: a deferred sweep could delete fresh temp sounds, mpv sockets, or
+    // converted videos created by this run.
     crate::audio::remove_leftovers(&paths.audio_dir());
     crate::transcode::remove_leftovers(&paths.video_dir());
     app.set_audio_dir(paths.audio_dir());
@@ -773,6 +818,8 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     let mut conversions = rt::JoinSet::new();
     // What the worker said while the external editor had the terminal.
     let mut held_events = external_editor::HeldEvents::default();
+    // Coalesced input events paused mid-batch while a single-slot shell hand-off runs.
+    let mut pending_input: VecDeque<CrosstermEvent> = VecDeque::new();
 
     // An error ends the loop, not the function: what runs after it (players stopped,
     // the worker shut down cleanly) runs for an error too, and the error is returned
@@ -814,6 +861,7 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                 flush_images(&mut app, true);
                 // Its reader thread would take the keys meant for the editor: the stream
                 // is dropped, and a new one is read from once we are back.
+                pending_input.clear();
                 drop(std::mem::replace(&mut events, EventStream::new()));
                 rt::sleep(Duration::from_millis(50)).await;
                 absorb_reader_wake();
@@ -943,10 +991,14 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                     title_active,
                 )?;
             }
+            if !pending_input.is_empty() {
+                apply_input_queue(&mut pending_input, &mut app);
+                continue;
+            }
             tokio::select! {
                 event = events.next() => match event {
                     Some(Ok(event)) => {
-                        if !drain_input_events(event, &mut events, &mut app)? {
+                        if !drain_input_events(event, &mut events, &mut pending_input, &mut app)? {
                             break;
                         }
                     }
@@ -1347,5 +1399,222 @@ mod tests {
                 Event::Resize(120, 40),
             ]
         );
+    }
+
+    #[test]
+    fn input_batch_stops_for_editor_and_queues_remainder_for_single_slot_handoffs() {
+        use std::collections::VecDeque;
+
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+        use crate::action::{Action, Pane};
+        use crate::app::App;
+        use crate::config::Config;
+        use crate::matrix::MatrixHandle;
+        use crate::model::{Room, RoomKind};
+        use crate::probes::{Probes, TestProbes};
+        use crate::theme::ColorScheme;
+
+        struct FakeEditorProbes(TestProbes);
+
+        impl Probes for FakeEditorProbes {
+            fn truecolor(&self) -> bool {
+                self.0.truecolor()
+            }
+            fn no_color(&self) -> bool {
+                self.0.no_color()
+            }
+            fn ssh(&self) -> bool {
+                self.0.ssh()
+            }
+            fn notify_auto(&self) -> crate::notify::NotifyMode {
+                self.0.notify_auto()
+            }
+            fn player(&self, s: &str) -> Result<crate::audio::Player, crate::audio::NoPlayer> {
+                self.0.player(s)
+            }
+            fn recorder(
+                &self,
+                s: &str,
+                ssh: bool,
+            ) -> Result<crate::audio::recorder::Recorder, crate::audio::recorder::NoRecorder>
+            {
+                self.0.recorder(s, ssh)
+            }
+            fn transcriber(
+                &self,
+                c: &str,
+                m: &str,
+            ) -> Result<crate::notes::Transcriber, crate::notes::NoTranscriber> {
+                self.0.transcriber(c, m)
+            }
+            fn translator(
+                &self,
+                c: &str,
+            ) -> Result<crate::notes::Translator, crate::notes::NoTranslator> {
+                self.0.translator(c)
+            }
+            fn summary(
+                &self,
+                s: &str,
+            ) -> Result<crate::catchup::Command, crate::catchup::NoCommand> {
+                self.0.summary(s)
+            }
+            fn editor(&self) -> Result<Vec<String>, crate::editor::Failure> {
+                Ok(vec!["fake-editor".to_owned()])
+            }
+            fn clipboard_tools(&self) -> Vec<crate::clipboard::Tool> {
+                self.0.clipboard_tools()
+            }
+            fn environment(&self) -> crate::doctor::Facts {
+                self.0.environment()
+            }
+        }
+
+        let (handle, mut commands) = MatrixHandle::for_test();
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::FsStorage::default()),
+            Box::new(FakeEditorProbes(TestProbes::default())),
+            Some(handle),
+            ColorScheme::Dark,
+        );
+        app.rooms = vec![Room::new("!a", "Alpha", RoomKind::Room)];
+        app.active = 0;
+        app.perform(Action::Focus(Pane::Composer));
+        app.composer.insert("draft");
+        while commands.try_recv().is_ok() {}
+
+        let key = |code, mods| Event::Key(KeyEvent::new(code, mods));
+        let mut pending = VecDeque::new();
+        // Alt-V requests `$EDITOR`; trailing keys meant for the editor must be dropped,
+        // leaving the draft untouched and sending nothing to the room.
+        super::apply_input_batch(
+            vec![
+                key(KeyCode::Char('v'), KeyModifiers::ALT),
+                key(KeyCode::Char('x'), KeyModifiers::NONE),
+                key(KeyCode::Enter, KeyModifiers::NONE),
+            ],
+            &mut pending,
+            &mut app,
+        );
+        assert!(app.editor_requested());
+        assert!(pending.is_empty());
+        assert_eq!(app.composer.text(), "draft");
+        while let Ok(command) = commands.try_recv() {
+            assert!(!format!("{command:?}").starts_with("Send"), "{command:?}");
+        }
+        assert!(app.take_editor_request().is_some());
+
+        // Single-slot shell hand-offs (such as Ctrl-Z suspend) pause the batch so the
+        // shell loop serves the hand-off first, preserving trailing keys for next turn.
+        super::apply_input_batch(
+            vec![
+                key(KeyCode::Char('z'), KeyModifiers::CONTROL),
+                key(KeyCode::Char('a'), KeyModifiers::NONE),
+                key(KeyCode::Char('b'), KeyModifiers::NONE),
+            ],
+            &mut pending,
+            &mut app,
+        );
+        assert!(app.suspend_requested);
+        assert_eq!(app.composer.text(), "draft");
+        assert_eq!(pending.len(), 2);
+
+        app.suspend_requested = false;
+        super::apply_input_queue(&mut pending, &mut app);
+        assert!(pending.is_empty());
+        assert_eq!(app.composer.text(), "draftab");
+    }
+
+    #[test]
+    fn drain_matrix_events_coalesces_snapshots_respects_held_order_and_caps_budget() {
+        use std::time::Duration;
+
+        use crate::app::App;
+        use crate::matrix::{MatrixEvent, SyncStatus};
+        use crate::model::{ItemRef, Message};
+
+        let mut app = App::demo();
+        let room_id = app.rooms[0].id.clone();
+        let msg = |id: &str, body: &str| Message {
+            id: id.to_owned(),
+            item: Some(ItemRef::Event(format!("${id}"))),
+            sender: "ann".to_owned(),
+            body: body.to_owned(),
+            ..Message::default()
+        };
+        let timeline = |id: &str, body: &str| MatrixEvent::Timeline {
+            room_id: room_id.clone(),
+            generation: 0,
+            messages: vec![msg(id, body)],
+            reached_start: true,
+            detached: None,
+        };
+
+        // 1. With no older held events, `first` is coalesced with a newer snapshot of the
+        //    same generation already waiting in the channel before `on_matrix` runs.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut held = super::external_editor::HeldEvents::default();
+        let rev_before = app.timeline_rev;
+        tx.send(timeline("2", "fresh")).unwrap();
+        tx.send(MatrixEvent::Typing {
+            generation: 0,
+            names: vec!["ann".into()],
+        })
+        .unwrap();
+        super::drain_matrix_events_with(
+            timeline("1", "stale"),
+            &mut held,
+            Some(&mut rx),
+            &mut app,
+            8,
+            Duration::from_secs(1),
+        );
+        assert_eq!(app.rooms[0].messages.len(), 1);
+        assert_eq!(app.rooms[0].messages[0].body, "fresh");
+        assert_eq!(app.timeline_rev, rev_before + 1);
+        assert_eq!(app.rooms[0].typing.as_deref(), Some("ann"));
+        assert!(held.is_empty());
+
+        // 2. With older held events present, held events apply first, a newer channel
+        //    snapshot replaces the queued held one, and a 1-event cap leaves the rest
+        //    safely held for the next turn without losing any.
+        held.push(MatrixEvent::Sync(SyncStatus::Offline));
+        held.push(timeline("3", "old-held"));
+        held.push(MatrixEvent::Typing {
+            generation: 0,
+            names: vec!["bob".into()],
+        });
+        tx.send(timeline("4", "newer-chan")).unwrap();
+
+        let rev_mid = app.timeline_rev;
+        let first = held.pop().unwrap();
+        super::drain_matrix_events_with(
+            first,
+            &mut held,
+            Some(&mut rx),
+            &mut app,
+            1,
+            Duration::from_secs(1),
+        );
+        assert_eq!(app.sync, Some(SyncStatus::Offline));
+        assert_eq!(app.rooms[0].messages[0].body, "fresh");
+        assert_eq!(app.timeline_rev, rev_mid);
+        assert!(!held.is_empty());
+
+        let second = held.pop().unwrap();
+        super::drain_matrix_events_with(
+            second,
+            &mut held,
+            Some(&mut rx),
+            &mut app,
+            8,
+            Duration::from_secs(1),
+        );
+        assert_eq!(app.rooms[0].messages[0].body, "newer-chan");
+        assert_eq!(app.timeline_rev, rev_mid + 1);
+        assert_eq!(app.rooms[0].typing.as_deref(), Some("bob"));
+        assert!(held.is_empty());
     }
 }

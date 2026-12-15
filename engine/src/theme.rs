@@ -477,12 +477,6 @@ impl Theme {
     /// Replaces 24-bit colours with the nearest of the 256-colour palette, for terminals
     /// without truecolor support.
     /// A colour that comes from a message rather than from the theme.
-    /// Whether RGB colours pass through unchanged (neither `NO_COLOR` nor 256-colour
-    /// downgrade is active).
-    pub fn is_truecolor(&self) -> bool {
-        !self.no_color && !self.low_color
-    }
-
     pub fn color(&self, r: u8, g: u8, b: u8) -> Color {
         if self.no_color {
             Color::Reset
@@ -491,6 +485,12 @@ impl Theme {
         } else {
             Color::Rgb(r, g, b)
         }
+    }
+
+    /// Whether RGB colours pass through unchanged (neither `NO_COLOR` nor 256-colour
+    /// downgrade is active).
+    pub fn is_truecolor(&self) -> bool {
+        !self.no_color && !self.low_color
     }
 
     /// For `NO_COLOR`: every colour goes, and what a background said (this is selected,

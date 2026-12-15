@@ -43,7 +43,7 @@ pub struct CollectState {
     /// is asked for, not on every draw: it means looking through `PATH`.
     pub(super) command: Result<catchup::Command, NoCommand>,
     /// A summary command to start, for the event loop to take.
-    start: Option<catchup::Request>,
+    pub(super) start: Option<catchup::Request>,
     /// The way to stop the summary command that runs, and its number.
     running: Option<(u64, oneshot::Sender<()>)>,
     /// The archive the worker is at, by its request: also when its popup is gone.
