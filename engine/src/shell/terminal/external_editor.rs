@@ -185,6 +185,11 @@ impl HeldEvents {
         }
     }
 
+    /// Whether no events are currently queued.
+    pub fn is_empty(&self) -> bool {
+        self.events.is_empty()
+    }
+
     /// The event that came first.
     pub fn pop(&mut self) -> Option<MatrixEvent> {
         let event = self.events.pop_front()?;

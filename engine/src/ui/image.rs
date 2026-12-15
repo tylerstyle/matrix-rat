@@ -435,7 +435,7 @@ fn render(frame: &mut Frame, theme: &Theme, encoded: &Encoded, area: Rect, skip:
         y: -(skip.min(i16::MAX as u16) as i16),
     };
     frame.render_widget(SlicedImage::new(&encoded.protocol, position), area);
-    if matches!(encoded.protocol, SlicedProtocol::Halfblocks(_)) {
+    if matches!(encoded.protocol, SlicedProtocol::Halfblocks(_)) && !theme.is_truecolor() {
         // Half blocks are 24-bit colours; bring them down where the terminal has fewer.
         let buffer = frame.buffer_mut();
         let downgrade = |color: Color| {

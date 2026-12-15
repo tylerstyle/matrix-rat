@@ -38,8 +38,8 @@ pub use store::EncodeDone;
 #[cfg(target_family = "wasm")]
 pub use store::SlicedProtocol;
 pub use store::{
-    AvatarKind, AvatarPlacement, BROWSER_ENCODE_PER_FRAME, Encoded, ImageStore, PictureKind,
-    PicturePlacement, ViewerContent,
+    AvatarKind, AvatarPlacement, BROWSER_ENCODE_PER_FRAME, Encoded, ImageStore,
+    NATIVE_ENCODE_PER_FRAME, PictureKind, PicturePlacement, ViewerContent,
 };
 pub(crate) use store::{BrowserAvatarGuard, SavedAvatarCell};
 

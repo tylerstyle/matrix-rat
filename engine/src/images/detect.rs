@@ -48,7 +48,7 @@ impl Graphics {
                 }
                 reply
             } else {
-                None
+                termquery::ask_keyboard(QUERY_TIMEOUT)
             };
             return (graphics, reply);
         }

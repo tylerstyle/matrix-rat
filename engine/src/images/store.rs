@@ -54,6 +54,9 @@ const CACHE_ENTRIES: usize = 256;
 /// Already-cached encodings do not count against this budget; remaining pictures stay as
 /// placeholders for one frame and fill in on the next animation frame.
 pub const BROWSER_ENCODE_PER_FRAME: usize = 2;
+/// Maximum newly-encoded inline pictures per draw frame in the interactive terminal, so
+/// scrolling or opening a media-heavy room stays responsive instead of blocking one frame.
+pub const NATIVE_ENCODE_PER_FRAME: usize = 4;
 /// Room pictures kept; at 96x96 each that is some 20 MB at the very most. On top of
 /// that each keeps, for each size it is drawn at, what the terminal is sent: kitty's
 /// base64 of the pixels of those cells, which is a third more than their four bytes
@@ -80,9 +83,11 @@ const RETRY_MAX: Duration = Duration::from_secs(30 * 60);
 /// success so persistent failures never blink the tile every second.
 const BROWSER_AVATAR_RETRY_FIRST: Duration = Duration::from_secs(1);
 const BROWSER_AVATAR_RETRY_MAX: Duration = Duration::from_secs(60);
-/// Above this many pixels a kitty transmission is compressed, if the terminal can.
+/// Above this many pixels a kitty transmission is compressed (`o=z`), if the terminal
+/// supports it. Covers inline photos (typically ~50k-100k px) over SSH while leaving tiny
+/// 1-2 cell avatars/emotes uncompressed where zlib overhead is not worth it.
 #[cfg(any(not(target_family = "wasm"), test))]
-const COMPRESS_ABOVE: u32 = 512 * 512;
+const COMPRESS_ABOVE: u32 = 16 * 1024;
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 

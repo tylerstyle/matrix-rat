@@ -46,6 +46,11 @@ rustPlatform.buildRustPackage {
   # The test suite runs in scripts/check.sh; skipping it here halves the build time.
   doCheck = false;
 
+  # nixpkgs' cargo-build-hook disables Cargo's `strip = true`, and stdenv's default
+  # stripDebugList only removes debug sections, leaving ~15 MiB of .symtab/.strtab in
+  # the installed binary. Strip bin/ fully to match [profile.release] `strip = true`.
+  stripAllList = [ "bin" ];
+
   # A launcher entry (it also makes matrix-rat a choice for `matrix:` links) and the icon:
   # in colour, and as a line drawing for places that want a symbolic one.
   postInstall = ''
