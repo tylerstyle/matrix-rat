@@ -222,11 +222,19 @@ mod dom_impl {
         mime: &'static str,
         target: (u32, u32),
     ) -> Result<ImageBitmap, String> {
-        let window = dom::window().ok_or_else(|| "could not be loaded".to_owned())?;
         let blob = make_blob(&bytes, mime)?;
         drop(bytes);
+        decode_blob_bitmap(&blob, target).await
+    }
 
-        let bitmap = decode_blob_with_options(&window, &blob, target).await?;
+    /// [`decode_bitmap`] for a `Blob` the page holds already (a picked `File`): nothing of
+    /// it passes through wasm memory, and the browser reads it where it keeps it.
+    pub(crate) async fn decode_blob_bitmap(
+        blob: &Blob,
+        target: (u32, u32),
+    ) -> Result<ImageBitmap, String> {
+        let window = dom::window().ok_or_else(|| "could not be loaded".to_owned())?;
+        let bitmap = decode_blob_with_options(&window, blob, target).await?;
         let (bw, bh) = (bitmap.width(), bitmap.height());
         if bw == 0 || bh == 0 {
             bitmap.close();
@@ -337,7 +345,7 @@ mod dom_impl {
 }
 
 #[cfg(target_family = "wasm")]
-pub(crate) use dom_impl::{BitmapStore, decode_bitmap};
+pub(crate) use dom_impl::{BitmapStore, decode_bitmap, decode_blob_bitmap};
 
 #[cfg(test)]
 mod tests {

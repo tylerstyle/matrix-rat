@@ -155,8 +155,8 @@ pub mod engine {
     // `App::on_files`; the browser reads none larger than it sends (`App::send_limit`),
     // and none whole larger than `BIG_FILE` (the page holds those: `PickedFile`).
     pub use crate::files::{
-        BIG_FILE, BROWSER_SEND_LIMIT, LARGE_FILE, Picked, PickedFile, Source, VideoMeta,
-        VideoThumbnail,
+        BIG_FILE, BROWSER_SEND_LIMIT, BrowserThumbnail, LARGE_FILE, Picked, PickedFile, Source,
+        VideoMeta,
     };
     #[cfg(feature = "bench-pictures")]
     pub use crate::images::bench as bench_pictures;
@@ -172,7 +172,10 @@ pub mod engine {
     pub use crate::matrix::{
         MatrixEvent, MatrixHandle, Notice, SecretStoreMode, WorkerOptions, spawn_with,
     };
-    pub use crate::upload::{MAX_VIDEO_THUMBNAIL_BYTES, THUMBNAIL as UPLOAD_THUMBNAIL};
+    pub use crate::upload::{
+        MAX_VIDEO_THUMBNAIL_BYTES, SmallVersionBox, THUMBNAIL as UPLOAD_THUMBNAIL,
+        small_version_box,
+    };
     // The browser's session: the account service's answer, at the page's start.
     #[cfg(target_family = "wasm")]
     pub use crate::matrix::{browser_login_offered, hand_over_oauth_answer, is_oauth_answer};

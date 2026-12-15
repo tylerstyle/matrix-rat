@@ -1141,10 +1141,10 @@ mod tests {
     /// message; its length comes from its boxes when the browser found none.
     #[test]
     fn what_the_browser_found_of_a_big_video_goes_with_it() {
-        use crate::files::{VideoMeta, VideoThumbnail};
+        use crate::files::{BrowserThumbnail, VideoMeta};
 
         let file = big_mov(SLICE);
-        let poster = VideoThumbnail {
+        let poster = BrowserThumbnail {
             width: 320,
             height: 568,
             mime: "image/jpeg",

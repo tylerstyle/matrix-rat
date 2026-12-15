@@ -11,7 +11,9 @@ use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 use js_sys::Uint8Array;
-use matrix_rat_engine::engine::{Instant, Picked, PickedFile, Source, sleep_until};
+use matrix_rat_engine::engine::{
+    Instant, Picked, PickedFile, Source, sleep_until, small_version_box,
+};
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
@@ -23,7 +25,7 @@ use crate::audio_dom::blob_from_bytes;
 use crate::dom;
 use crate::files::{self, SizeDecision};
 use crate::shell::{Shell, Work};
-use crate::{video_poster, video_poster_dom};
+use crate::{picture_small_dom, video_poster, video_poster_dom};
 
 /// Owns the hidden `<input id="file-picker">` and serializes async file-reading batches so
 /// overlapping drops/pastes read one `File` at a time and never hold `RefCell` borrows
@@ -164,44 +166,63 @@ async fn read_batch(weak: &Weak<Shell>, batch: Vec<File>) -> Vec<Picked> {
                 let held = PickedFile::new(file, name, mime, size, video);
                 picked.push(Picked::Read(Source::Picked(held)));
             }
-            SizeDecision::Read(_) => match JsFuture::from(file.array_buffer()).await {
-                Ok(buffer) => {
-                    if weak.upgrade().is_none_or(|shell| shell.stopped()) {
-                        return Vec::new();
-                    }
-                    let array = Uint8Array::new(&buffer);
-                    let actual_len = u64::from(array.byte_length());
-                    if files::exceeds_limit(actual_len, limit) {
-                        picked.push(Picked::TooLarge {
-                            name,
-                            size: actual_len,
-                        });
-                    } else {
-                        let data = to_shared(&array);
-                        // The JS copy is not kept while a video's poster is read.
-                        drop(array);
-                        drop(buffer);
-                        let video = if video_poster::is_video_candidate(&mime, &name) {
-                            video_poster_dom::extract(&file).await
-                        } else {
-                            None
-                        };
+            SizeDecision::Read(_) => {
+                // A video's poster first: while a `<video>` and its canvases decode it,
+                // the file is not held in wasm memory as well.
+                let is_video = video_poster::is_video_candidate(&mime, &name);
+                let video = if is_video {
+                    video_poster_dom::extract(&file).await
+                } else {
+                    None
+                };
+                if weak.upgrade().is_none_or(|shell| shell.stopped()) {
+                    return Vec::new();
+                }
+                match JsFuture::from(file.array_buffer()).await {
+                    Ok(buffer) => {
                         if weak.upgrade().is_none_or(|shell| shell.stopped()) {
                             return Vec::new();
                         }
-                        picked.push(Picked::Read(Source::Bytes {
-                            name,
-                            mime,
-                            data,
-                            video,
-                        }));
+                        let array = Uint8Array::new(&buffer);
+                        let actual_len = u64::from(array.byte_length());
+                        if files::exceeds_limit(actual_len, limit) {
+                            picked.push(Picked::TooLarge {
+                                name,
+                                size: actual_len,
+                            });
+                        } else {
+                            let data = to_shared(&array);
+                            // The JS copy is not kept while a picture's small version is
+                            // made.
+                            drop(array);
+                            drop(buffer);
+                            // A large picture's small version, made by the browser from
+                            // the file: no picture is decoded in wasm memory to send it.
+                            let wanted = (!is_video).then(|| small_version_box(&data)).flatten();
+                            let small = match wanted {
+                                Some(wanted) => {
+                                    picture_small_dom::extract(&file, wanted, data.len()).await
+                                }
+                                None => None,
+                            };
+                            if weak.upgrade().is_none_or(|shell| shell.stopped()) {
+                                return Vec::new();
+                            }
+                            picked.push(Picked::Read(Source::Bytes {
+                                name,
+                                mime,
+                                data,
+                                video,
+                                small,
+                            }));
+                        }
+                    }
+                    Err(_) => {
+                        dom::log_kind("a chosen file could not be read");
+                        picked.push(Picked::TooLarge { name, size: 0 });
                     }
                 }
-                Err(_) => {
-                    dom::log_kind("a chosen file could not be read");
-                    picked.push(Picked::TooLarge { name, size: 0 });
-                }
-            },
+            }
         }
     }
     picked

@@ -3109,6 +3109,7 @@ mod tests {
                         mime: "image/png".to_owned(),
                         data: png.clone().into(),
                         video: None,
+                        small: None,
                     }
                     .into(),
                 ],

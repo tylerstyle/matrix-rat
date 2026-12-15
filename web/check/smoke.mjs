@@ -10657,7 +10657,37 @@ if (sessionUrl && part("video-poster")) {
     return { ok: res.ok, status: res.status, json };
   };
   const VIDEO_WATCH = `(() => {
-    const log = window.__mrVideo = { created: [], revoked: [], videos: [] };
+    const log = window.__mrVideo = { created: [], revoked: [], videos: [], fileBitmaps: 0 };
+    // The wasm memories the page makes (as the send-memory part), to see what a send
+    // grows them by.
+    window.__wasmMemories = [];
+    const OrigMemory = WebAssembly.Memory;
+    function TrackedMemory(desc) {
+      const mem = new OrigMemory(desc);
+      window.__wasmMemories.push(mem);
+      return mem;
+    }
+    TrackedMemory.prototype = OrigMemory.prototype;
+    WebAssembly.Memory = TrackedMemory;
+    const keep = (res) => {
+      const inst = res && res.instance ? res.instance : res;
+      const mem = inst && inst.exports && inst.exports.memory;
+      if (mem instanceof OrigMemory && !window.__wasmMemories.includes(mem)) window.__wasmMemories.push(mem);
+      return res;
+    };
+    const origInst = WebAssembly.instantiate;
+    WebAssembly.instantiate = function () { return origInst.apply(this, arguments).then(keep); };
+    const origStreaming = WebAssembly.instantiateStreaming;
+    if (origStreaming) {
+      WebAssembly.instantiateStreaming = function () { return origStreaming.apply(this, arguments).then(keep); };
+    }
+    // A picture decoded by the browser from the picked file itself (a picture's small
+    // version), not from bytes the app holds.
+    const origBitmap = window.createImageBitmap;
+    window.createImageBitmap = function (source, ...rest) {
+      if (source instanceof File) log.fileBitmaps++;
+      return origBitmap.call(window, source, ...rest);
+    };
     const create = URL.createObjectURL;
     URL.createObjectURL = function (object) {
       const url = create.call(URL, object);
@@ -10736,6 +10766,45 @@ if (sessionUrl && part("video-poster")) {
     const corruptBytes = Buffer.from("not a valid mp4 container at all");
     const corruptPath = join(posterDir, "corrupt.mp4");
     writeFileSync(corruptPath, corruptBytes);
+    // A 12 MP picture (4000x3000, RGB, no alpha): 48 MB of pixels, a small file.
+    const PHOTO = [4000, 3000];
+    const photoBytes = (() => {
+      const table = Array.from({ length: 256 }, (_, n) => {
+        let c = n;
+        for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+        return c >>> 0;
+      });
+      const crc32 = (buf) => {
+        let c = 0xffffffff;
+        for (const b of buf) c = table[(c ^ b) & 0xff] ^ (c >>> 8);
+        return (c ^ 0xffffffff) >>> 0;
+      };
+      const chunk = (type, data) => {
+        const len = Buffer.alloc(4);
+        len.writeUInt32BE(data.length, 0);
+        const body = Buffer.concat([Buffer.from(type, "ascii"), data]);
+        const crc = Buffer.alloc(4);
+        crc.writeUInt32BE(crc32(body), 0);
+        return Buffer.concat([len, body, crc]);
+      };
+      const [w, h] = PHOTO;
+      const raw = Buffer.alloc((w * 3 + 1) * h);
+      for (let y = 0; y < h; y++) {
+        const row = y * (w * 3 + 1);
+        for (let x = 0; x < w; x++) {
+          const p = row + 1 + x * 3;
+          raw[p] = (x >> 4) & 255; raw[p + 1] = (y >> 4) & 255; raw[p + 2] = 160;
+        }
+      }
+      const ihdr = Buffer.alloc(13);
+      ihdr.writeUInt32BE(w, 0);
+      ihdr.writeUInt32BE(h, 4);
+      ihdr[8] = 8; ihdr[9] = 2;
+      return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk("IHDR", ihdr),
+        chunk("IDAT", deflateSync(raw)), chunk("IEND", Buffer.alloc(0))]);
+    })();
+    const photoPath = join(posterDir, "photo.png");
+    writeFileSync(photoPath, photoBytes);
     ok("video-poster: synthetic 960x540 WebM fixture created in Chromium",
       webmBytes.length > 256 && webmBytes[0] === 0x1a && webmBytes[1] === 0x45,
       `${webmBytes.length} B`);
@@ -10929,6 +10998,65 @@ if (sessionUrl && part("video-poster")) {
         cInfo.w === undefined && cInfo.h === undefined &&
         !cInfo.thumbnail_url && !cInfo.thumbnail_file && !cInfo.thumbnail_info,
       `msgtype=${corruptEv?.content?.msgtype} size=${cInfo.size} w=${cInfo.w} thumb=${!!cInfo.thumbnail_url}`);
+
+    // 3. A 12 MP picture: its small version is made by the browser from the picked file
+    //    (createImageBitmap of the File), never by decoding it in wasm memory, which never
+    //    shrinks (a phone's 48 MP photo would take some 150 MB there, and an iPhone reloads the
+    //    page). The m.image carries the size from its header and an 800x600 JPEG.
+    const wasmMem = () => videoPage.eval(
+      "(window.__wasmMemories || []).reduce((m, mem) => Math.max(m, mem.buffer.byteLength), 0)");
+    const fileBitmaps = () => videoPage.eval("window.__mrVideo ? window.__mrVideo.fileBitmaps : -1");
+    const bitmapsBefore = await fileBitmaps();
+    const memBefore = await wasmMem();
+    const chooser3P = waitEvent("Page.fileChooserOpened", (d) => d.sessionId === videoPage.sessionId);
+    await videoPage.key("a", "KeyA", 65, 1); // Alt-A
+    const chooser3 = await chooser3P.catch(() => null);
+    if (chooser3) {
+      await videoPage.cmd("DOM.setFileInputFiles", {
+        backendNodeId: chooser3.backendNodeId,
+        files: [photoPath],
+      });
+    }
+    const photoChip = opened && !!chooser3 && (await videoPage.waitFor(
+      (t) => t.includes("photo.png") && t.includes("✕"),
+      "photo.png attached",
+      20000,
+    ));
+    await videoPage.key("Enter", "Enter", 13);
+    await videoPage.waitGone("✕", 20000);
+    const photoEv = roomId ? await waitEventInRoom("photo.png", 30000) : null;
+    const memAfter = await wasmMem();
+    const bitmapsAfter = await fileBitmaps();
+    const phInfo = photoEv?.content?.info || {};
+    const phThumb = phInfo.thumbnail_info || {};
+    const phThumbUrl = phInfo.thumbnail_url || "";
+    let phThumbIsJpeg = false;
+    if (phThumbUrl.startsWith("mxc://") && bobToken) {
+      const mxcParts = phThumbUrl.slice("mxc://".length).split("/");
+      if (mxcParts.length === 2) {
+        secrets.push(mxcParts[1]);
+        const dl = await fetch(
+          `${homeserver}/_matrix/client/v1/media/download/${encodeURIComponent(mxcParts[0])}/${encodeURIComponent(mxcParts[1])}`,
+          { headers: { Authorization: `Bearer ${bobToken}` } },
+        );
+        if (dl.ok) {
+          const bytes = Buffer.from(await dl.arrayBuffer());
+          phThumbIsJpeg = bytes.length > 32 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff &&
+            bytes.length === Number(phThumb.size);
+        }
+      }
+    }
+    ok("video-poster: a 12 MP picture goes with its header's size and an 800x600 JPEG the browser made from the file",
+      photoChip && photoEv?.content?.msgtype === "m.image" &&
+        phInfo.w === PHOTO[0] && phInfo.h === PHOTO[1] && phInfo.size === photoBytes.length &&
+        phThumb.mimetype === "image/jpeg" && phThumb.w === 800 && phThumb.h === 600 && phThumbIsJpeg &&
+        bitmapsAfter - bitmapsBefore === 1,
+      `chip=${photoChip} msgtype=${photoEv?.content?.msgtype} dims=${phInfo.w}x${phInfo.h} ` +
+        `thumb=${phThumb.w}x${phThumb.h} ${phThumb.mimetype} (${phThumb.size} B, jpeg=${phThumbIsJpeg}) ` +
+        `file bitmaps=${bitmapsAfter - bitmapsBefore}`);
+    ok("video-poster: sending a 12 MP picture grows the wasm memory by less than half of its 48 MB of pixels",
+      memBefore > 0 && memAfter - memBefore < (PHOTO[0] * PHOTO[1] * 4) / 2,
+      `${(memBefore / 1e6).toFixed(1)} MB -> ${(memAfter / 1e6).toFixed(1)} MB`);
   } finally {
     await genPage.close().catch(() => {});
     await videoPage.close().catch(() => {});

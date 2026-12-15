@@ -4943,6 +4943,7 @@ pub(super) mod tests {
                     mime: "image/png".into(),
                     data: b"secret bytes".to_vec().into(),
                     video: None,
+                    small: None,
                 },
             },
             ManageCmd::RemoveRoomAvatar {
@@ -5315,6 +5316,7 @@ pub(super) mod tests {
             mime: "image/png".to_owned(),
             data: data.into(),
             video: None,
+            small: None,
         };
 
         let outcome = AssertUnwindSafe(async {

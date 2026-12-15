@@ -3534,6 +3534,7 @@ mod tests {
                     mime: "image/png".into(),
                     data: b"SECRET_BYTES".to_vec().into(),
                     video: None,
+                    small: None,
                 }),
             },
             SettingSubview::Addresses {
