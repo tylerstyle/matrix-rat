@@ -316,6 +316,19 @@ impl App {
         }
     }
 
+    /// Whether the text target in focus holds exactly `text` with its caret at byte offset
+    /// `cursor`, without copying any field's text (a secret's included). A shell uses it to
+    /// skip redundant `selectionchange` round-trips when the caret did not move.
+    pub fn active_text_and_cursor_matches(&self, text: &str, cursor: usize) -> bool {
+        match self.focused_text() {
+            Some(Focused::Composer { .. }) => {
+                self.composer.text() == text && self.composer.cursor() == cursor
+            }
+            Some(Focused::Line { field, .. }) => field.as_str() == text && field.cursor() == cursor,
+            None => false,
+        }
+    }
+
     /// Whether the composer itself has something to send right now (draft text or waiting
     /// files when not editing, in an open room, and not blocked by an active or saving
     /// recording).
@@ -3979,5 +3992,26 @@ mod tests {
                 focus
             );
         }
+    }
+
+    #[test]
+    fn active_text_and_cursor_matches_checks_text_and_caret_without_copying() {
+        let (mut app, _commands) = demo();
+        app.on_event(InputEvent::Edit {
+            text: "hello world".to_owned(),
+            cursor: 5,
+        });
+        assert!(app.active_text_and_cursor_matches("hello world", 5));
+        assert!(!app.active_text_and_cursor_matches("hello world", 11));
+        assert!(!app.active_text_and_cursor_matches("hello", 5));
+
+        app.perform(Action::Search);
+        app.on_event(InputEvent::Edit {
+            text: "rust".to_owned(),
+            cursor: 2,
+        });
+        assert!(app.active_text_and_cursor_matches("rust", 2));
+        assert!(!app.active_text_and_cursor_matches("rust", 4));
+        assert!(!app.active_text_and_cursor_matches("other", 2));
     }
 }

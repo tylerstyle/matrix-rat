@@ -295,15 +295,14 @@ pub(crate) fn is_desktop_safari() -> bool {
 }
 
 /// Positions the invisible phone text-field overlay (`#field.mr-field-overlay`) over the
-/// focused text's grid cells using CSSOM custom properties on `:root`.
+/// focused text's grid cells using CSSOM custom properties scoped to `#field` (avoiding
+/// inherited custom-property invalidation across `#term_ratzilla_grid`).
 pub(crate) fn apply_field_rect(left: f64, top: f64, width: f64, height: f64) {
-    let Some(root) = document()
-        .and_then(|document| document.document_element())
-        .and_then(|element| element.dyn_into::<HtmlElement>().ok())
+    let Some(field) = element("field").and_then(|element| element.dyn_into::<HtmlElement>().ok())
     else {
         return;
     };
-    let style = root.style();
+    let style = field.style();
     let _ = style.set_property("--mr-field-left", &format!("{left:.2}px"));
     let _ = style.set_property("--mr-field-top", &format!("{top:.2}px"));
     let _ = style.set_property("--mr-field-width", &format!("{width:.2}px"));
@@ -403,14 +402,6 @@ pub(crate) fn apply_page_colors(colors: PageColors) {
             let _ = meta.set_attribute("content", &value);
         }
     }
-}
-
-/// Returns the `<span>` at `(x, y)` in ratzilla's `#term_ratzilla_grid`, if present.
-pub(crate) fn grid_cell(grid: &Element, x: u16, y: u16) -> Option<Element> {
-    grid.children()
-        .item(u32::from(y))?
-        .children()
-        .item(u32::from(x))
 }
 
 /// Measures fallback emoji glyphs (`😀` and `🖼`) once against two terminal cells
@@ -563,20 +554,17 @@ fn measure_wide_scale(cell_w: f32, cell_h: f32) -> f32 {
 /// Marks the active cursor cell in ratzilla's DOM grid with the `mr-cursor` CSS class
 /// (and removes it from the previous cell). Uses a class rather than inline styles so it
 /// stays CSP-clean and follows the active theme (`--mr-fg` / `--mr-bg`).
-pub(crate) fn sync_grid_cursor(prev: &mut Option<Element>, pos: Option<(u16, u16)>) {
-    let next = pos.and_then(|(x, y)| {
-        let grid = element("term_ratzilla_grid")?;
-        grid_cell(&grid, x, y)
-    });
-    if prev.as_ref() == next.as_ref() {
+pub(crate) fn sync_grid_cursor(prev: &mut Option<Element>, next: Option<&HtmlElement>) {
+    let next_el: Option<&Element> = next.map(AsRef::as_ref);
+    if prev.as_ref() == next_el {
         return;
     }
     if let Some(old) = prev.take() {
         let _ = old.class_list().remove_1("mr-cursor");
     }
-    if let Some(el) = next {
+    if let Some(el) = next_el {
         let _ = el.class_list().add_1("mr-cursor");
-        *prev = Some(el);
+        *prev = Some(el.clone());
     }
 }
 

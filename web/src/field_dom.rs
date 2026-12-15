@@ -18,6 +18,7 @@ use crate::dom;
 use crate::field::{
     self, CompositionGuard, FieldElement, FieldFocusPlan, FieldMode, FieldPresentation,
     FieldSelection, FieldTarget, GestureFocus, PendingCompositionRead, PointerModality,
+    SyncedFieldSnapshot,
 };
 
 /// Live DOM handles and state for the native text field (`Overlay` on phones by default,
@@ -35,6 +36,9 @@ pub(crate) struct TextField {
     last_target: Cell<Option<FieldTarget>>,
     active_kind: Cell<Option<TextKind>>,
     last_overlay_rect: Cell<Option<(f64, f64, f64, f64)>>,
+    secret_dirty: Cell<bool>,
+    cleared_when_none: Cell<bool>,
+    last_synced: Cell<Option<SyncedFieldSnapshot>>,
 }
 
 impl TextField {
@@ -66,6 +70,9 @@ impl TextField {
             last_target: Cell::new(None),
             active_kind: Cell::new(None),
             last_overlay_rect: Cell::new(None),
+            secret_dirty: Cell::new(false),
+            cleared_when_none: Cell::new(false),
+            last_synced: Cell::new(None),
         })
     }
 
@@ -85,6 +92,17 @@ impl TextField {
         self.presentation.get().is_active()
     }
 
+    pub(crate) fn has_secret_dirty(&self) -> bool {
+        self.secret_dirty.get()
+    }
+
+    /// Invalidates cached sync snapshots after external DOM mutations (user typing/pasting
+    /// into the control, visibility changes, or composition boundaries).
+    pub(crate) fn note_dom_changed(&self) {
+        self.last_synced.set(None);
+        self.cleared_when_none.set(false);
+    }
+
     pub(crate) fn is_overlay(&self) -> bool {
         self.presentation.get() == FieldPresentation::Overlay
     }
@@ -99,6 +117,7 @@ impl TextField {
 
     pub(crate) fn on_composition_start(&self) {
         self.composing.set(true);
+        self.note_dom_changed();
         let mut guard = self.composition_guard.get();
         guard.on_composition_start();
         self.composition_guard.set(guard);
@@ -109,6 +128,7 @@ impl TextField {
 
     pub(crate) fn on_composition_end(&self, now_ms: f64) -> u64 {
         self.composing.set(false);
+        self.note_dom_changed();
         let mut guard = self.composition_guard.get();
         guard.on_composition_end(now_ms);
         self.composition_guard.set(guard);
@@ -151,9 +171,12 @@ impl TextField {
             .mode
             .presentation_for_modality(modality, keybar_suppressed);
         self.presentation.set(next);
+        self.note_dom_changed();
         let classes = self.container.class_list();
         match next {
             FieldPresentation::Hidden => {
+                self.last_target.set(None);
+                self.active_kind.set(None);
                 self.cancel_composition_state();
                 self.wipe_secret();
                 self.blur_active();
@@ -324,6 +347,14 @@ impl TextField {
         let was_dom_focused = control_focused.is_some();
         let classes = self.container.class_list();
         let Some(focus) = focus else {
+            self.last_synced.set(None);
+            if self.cleared_when_none.get()
+                && !was_dom_focused
+                && !self.composing.get()
+                && !self.secret_dirty.get()
+            {
+                return;
+            }
             self.cancel_composition_state();
             self.wipe_secret();
             if !self.textarea.value().is_empty() {
@@ -339,8 +370,27 @@ impl TextField {
             // Read again, not taken from `was_dom_focused`: no control keeps the focus.
             self.blur_active();
             self.set_overlay_focused(false);
+            self.cleared_when_none.set(true);
             return;
         };
+        self.cleared_when_none.set(false);
+
+        let next_snapshot = after.and_then(|target| {
+            SyncedFieldSnapshot::from_non_secret(
+                target,
+                focus.text(),
+                focus.cursor(),
+                focus.submit_label(),
+                focus.submit_enabled(),
+                focus.enter_hint(),
+                phone_enter_sends,
+                control_focused,
+                self.composing.get(),
+            )
+        });
+        if field::can_skip_field_sync(self.last_synced.get(), next_snapshot, gesture, force_sync) {
+            return;
+        }
 
         if focus.kind() == TextKind::Line {
             let _ = classes.add_1("mr-field-line");
@@ -368,6 +418,7 @@ impl TextField {
 
         match attrs.element {
             FieldElement::SecretInput => {
+                self.secret_dirty.set(true);
                 if !self.textarea.value().is_empty() {
                     self.textarea.set_value("");
                 }
@@ -442,22 +493,34 @@ impl TextField {
             },
             FieldFocusPlan::Keep | FieldFocusPlan::StayClosed => {}
         }
-        if plan.ends_focused() {
-            self.set_overlay_focused(self.is_dom_focused());
+        let ended_focused = if plan.ends_focused() {
+            let focused = focused_control();
+            self.set_overlay_focused(focused.is_some());
+            focused
         } else {
             // Read again after the value sync, not taken from `was_dom_focused`: a control
             // that has the focus now (one a browser focused as its value or selection
             // changed) would hold the keyboard, or its accessory bar, open unasked.
             self.blur_active();
             self.set_overlay_focused(false);
-        }
+            None
+        };
+        self.last_synced.set(next_snapshot.map(|mut snap| {
+            snap.control_focused = ended_focused;
+            snap.composing = self.composing.get();
+            snap
+        }));
     }
 
     /// Wipes any secret value, disables controls, and blurs on `Shell::stop`.
     pub(crate) fn clear_on_stop(&self) {
         self.composing.set(false);
+        self.note_dom_changed();
         self.cancel_composition_state();
-        self.wipe_secret();
+        if !self.secret.value().is_empty() {
+            self.secret.set_value("");
+        }
+        self.secret_dirty.set(false);
         self.textarea.set_disabled(true);
         self.secret.set_disabled(true);
         self.send.set_disabled(true);
@@ -467,9 +530,13 @@ impl TextField {
     }
 
     pub(crate) fn wipe_secret(&self) {
+        if !self.secret_dirty.get() {
+            return;
+        }
         if !self.secret.value().is_empty() {
             self.secret.set_value("");
         }
+        self.secret_dirty.set(false);
     }
 
     fn blur_active(&self) {

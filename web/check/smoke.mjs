@@ -14980,6 +14980,7 @@ if (sessionUrl && part("olm-unwedge")) {
 
     // 4. Reopen R2 (never writes a chat message!). R2 fails Olm decrypt on m1's room key,
     //    decrypts m1 via backup ("sender not confirmed"), and Unwedge sends PreKey m.dummy.
+    const beforeReopenUrls = networkUrls.length;
     r2Page = await Page.open("unw-R2-reopen", null, 1280, 800, "dark", r2Ctx, true);
     await r2Page.navigate(sessionUrl);
     await r2Page.waitFor((t) => isSyncedScreen(t), "R2 reopened synced", 60000);
@@ -14988,7 +14989,21 @@ if (sessionUrl && part("olm-unwedge")) {
     await sleep(2500);
     const m1Initial = shieldStateFor(await r2Page.text(), "unw-lost-m1");
 
-    // 5. Give Unwedge's PreKey m.dummy time to reach S, then S sends m2 in the SAME session.
+    // 5. Wait for R2's Unwedge PreKey m.dummy (/sendToDevice/m.room.encrypted/) to go out,
+    //    give it time to reach S, then S sends m2 in the SAME session.
+    let unwedgeSent = false;
+    const dummyWaitEnd = Date.now() + 15000;
+    while (Date.now() < dummyWaitEnd) {
+      if (networkUrls.slice(beforeReopenUrls).some((u) => u.includes("/sendToDevice/m.room.encrypted/"))) {
+        unwedgeSent = true;
+        break;
+      }
+      await sleep(200);
+    }
+    const r2Paths = networkUrls.slice(beforeReopenUrls).map((u) => {
+      try { return new URL(u).pathname; } catch { return ""; }
+    });
+    const unwStats = `sync=${r2Paths.filter((p) => p.includes("/sync")).length}/claim=${r2Paths.filter((p) => p.includes("/keys/claim")).length}/kr=${r2Paths.filter((p) => p.includes("/sendToDevice/m.room_key_request/")).length}`;
     await sleep(3000);
     await sendMessageOn(sPage, "unw-lost-m2");
     const sawM2 = await r2Page.waitText("unw-lost-m2", 25000);
@@ -15027,11 +15042,11 @@ if (sessionUrl && part("olm-unwedge")) {
     ok(
       "olm-unwedge: lost Olm session heals automatically on sender's next message (no receiver reply)",
       cleared.ok && cleared.before > 0 && cleared.after === 0 && backed &&
-      sawM1 && m1Initial.unconfirmed && sawM2 && sameSession &&
+      sawM1 && m1Initial.unconfirmed && unwedgeSent && sawM2 && sameSession &&
       !m1Live.unconfirmed && m1DetailsLive.opened && !m1DetailsLive.unconfirmed &&
       m2DetailsLive.opened && !m2DetailsLive.unconfirmed &&
       sawAfterReload && !m1Reload.unconfirmed && m2DetailsReload.opened && !m2DetailsReload.unconfirmed,
-      `cleared=${cleared.before}->${cleared.after}, backed=${backed}, sameSess=${sameSession}, ` +
+      `cleared=${cleared.before}->${cleared.after}, backed=${backed}, unwSent=${unwedgeSent} (${unwStats}), sameSess=${sameSession}, ` +
       `m1InitUnconf=${m1Initial.unconfirmed}, m1LiveUnconf=${m1Live.unconfirmed}, ` +
       `m1Det=${m1DetailsLive.opened}/${m1DetailsLive.unconfirmed}, m2Det=${m2DetailsLive.opened}/${m2DetailsLive.unconfirmed}, ` +
       `relUnconf=${m1Reload.unconfirmed}, relM2Det=${m2DetailsReload.opened}/${m2DetailsReload.unconfirmed}`,

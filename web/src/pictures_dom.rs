@@ -222,8 +222,12 @@ fn paint_canvas(
         pictures::picture_band_rects(bw, bh, geom.w, geom.h, key.skip, key.total_rows, scale)?
     };
 
-    canvas.set_width(rects.canvas_w);
-    canvas.set_height(rects.canvas_h);
+    if canvas.width() != rects.canvas_w {
+        canvas.set_width(rects.canvas_w);
+    }
+    if canvas.height() != rects.canvas_h {
+        canvas.set_height(rects.canvas_h);
+    }
     let ctx: CanvasRenderingContext2d = canvas.get_context("2d").ok()??.dyn_into().ok()?;
     ctx.clear_rect(
         0.0,

@@ -18,22 +18,29 @@
 //! This module listens for undecrypted to-device `m.room.encrypted` events (which the SDK
 //! dispatches as raw `ToDeviceEvent<ToDeviceRoomEncryptedEventContent>` only when
 //! decryption failed), waits briefly for the sync's outgoing key-claim step, resolves the
-//! sender device from the local crypto store, and sends an encrypted `m.dummy` over the
-//! newest Olm session via `Encryption::encrypt_and_send_raw_to_device`. That establishes
-//! (or uses the freshly claimed) Olm session with a PreKey message so the sender bumps
+//! sender device from the local crypto store (falling back to one rate-limited
+//! `/keys/query` only for senders locally known to share a joined encrypted room, or
+//! briefly waiting on `devices_stream` for startup sync to populate the store without
+//! ever querying unknown senders), and sends an encrypted `m.dummy` over the newest Olm
+//! session via `Encryption::encrypt_and_send_raw_to_device`. That establishes (or uses
+//! the freshly claimed) Olm session with a PreKey message so the sender bumps
 //! `olm_wedging_index` and re-shares its active outbound Megolm session on the next
 //! message.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::pin::Pin;
 use std::time::Duration;
 
+use futures::{Stream, StreamExt};
 use matrix_sdk::Client;
+use matrix_sdk::encryption::identities::{Device, DeviceUpdates};
 use matrix_sdk::event_handler::EventHandlerHandle;
 use matrix_sdk::ruma::events::dummy::ToDeviceDummyEventContent;
 use matrix_sdk::ruma::events::room::encrypted::{
     EncryptedEventScheme, ToDeviceRoomEncryptedEventContent,
 };
+use matrix_sdk::ruma::events::room::member::MembershipState;
 use matrix_sdk::ruma::events::{AnyToDeviceEventContent, ToDeviceEvent};
 use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{DeviceId, OwnedDeviceId, OwnedUserId, UserId};
@@ -64,6 +71,20 @@ const GLOBAL_WINDOW_MAX: usize = 10;
 const SETTLE_DELAY: Duration = Duration::from_millis(250);
 /// Time budget for one `/keys/claim` + `/sendToDevice` repair attempt.
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
+/// Time budget for one fallback `/keys/query` for a known shared-room peer whose device
+/// keys have not yet reached the local crypto store.
+const KEYS_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum unresolved candidates held while waiting for the SDK's device sync to populate
+/// the local crypto store.
+const MAX_PENDING_DEVICES: usize = QUEUE_CAP;
+/// How long an unresolved candidate waits for device keys before expiring.
+const PENDING_DEVICE_TTL: Duration = Duration::from_secs(15);
+/// Per-sender cooldown on the local joined-room scan so hostile to-device spam cannot
+/// amplify local store reads.
+const ROOM_SCAN_COOLDOWN: Duration = Duration::from_secs(15);
+/// Fallback local/room re-check cadence while pending candidates exist (never fires when
+/// the pending queue is empty).
+const PENDING_RECHECK_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Active to-device UTD listener and background repair task for one logged-in client.
 pub(crate) struct Unwedge {
@@ -234,6 +255,29 @@ impl Limiter {
         }
     }
 
+    /// Read-only check matching [`Self::check_and_reserve`] without consuming budget.
+    fn would_allow(&self, peer: &PeerDevice, now: Instant) -> bool {
+        if let Some(&last) = self.cooldowns.get(peer)
+            && now.saturating_duration_since(last) < self.per_device_cooldown
+        {
+            return false;
+        }
+        let active_recent = self
+            .recent
+            .iter()
+            .filter(|&&at| now.saturating_duration_since(at) < self.global_window)
+            .count();
+        if active_recent >= self.global_window_max {
+            return false;
+        }
+        if let Some(last) = self.last_send
+            && now.saturating_duration_since(last) < self.global_spacing
+        {
+            return false;
+        }
+        true
+    }
+
     fn check_and_reserve(&mut self, peer: PeerDevice, now: Instant) -> Decision {
         while let Some(&oldest) = self.recent.front() {
             if now.saturating_duration_since(oldest) >= self.global_window {
@@ -278,6 +322,222 @@ impl Limiter {
     }
 }
 
+struct PendingEntry {
+    candidate: Candidate,
+    added_at: Instant,
+}
+
+/// Bounded, TTL-expiring set of unwedge candidates whose sender device keys are not yet
+/// in the local crypto store (e.g. a wedged to-device event arrived in the first sync
+/// response before startup `/keys/query` or room-member sync committed).
+struct PendingDevices {
+    max_entries: usize,
+    ttl: Duration,
+    entries: VecDeque<PendingEntry>,
+}
+
+impl fmt::Debug for PendingDevices {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingDevices")
+            .field("len", &self.entries.len())
+            .finish()
+    }
+}
+
+impl Default for PendingDevices {
+    fn default() -> Self {
+        Self::new(MAX_PENDING_DEVICES, PENDING_DEVICE_TTL)
+    }
+}
+
+impl PendingDevices {
+    fn new(max_entries: usize, ttl: Duration) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            ttl,
+            entries: VecDeque::new(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn prune(&mut self, now: Instant) {
+        self.entries
+            .retain(|entry| now.saturating_duration_since(entry.added_at) < self.ttl);
+    }
+
+    /// Inserts `candidate` if not already waiting, evicting the oldest entry at capacity.
+    /// Does not refresh an existing entry's expiry so spam cannot pin entries alive.
+    fn push(&mut self, candidate: Candidate, now: Instant) {
+        self.prune(now);
+        if self
+            .entries
+            .iter()
+            .any(|entry| entry.candidate == candidate)
+        {
+            return;
+        }
+        if self.entries.len() >= self.max_entries {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(PendingEntry {
+            candidate,
+            added_at: now,
+        });
+    }
+
+    /// Prunes expired entries and extracts every waiting candidate matching `pred`.
+    fn take_matching<F>(&mut self, now: Instant, mut pred: F) -> Vec<Candidate>
+    where
+        F: FnMut(&Candidate) -> bool,
+    {
+        self.prune(now);
+        let mut matched = Vec::new();
+        let mut remaining = VecDeque::with_capacity(self.entries.len());
+        while let Some(entry) = self.entries.pop_front() {
+            if pred(&entry.candidate) {
+                matched.push(entry.candidate);
+            } else {
+                remaining.push_back(entry);
+            }
+        }
+        self.entries = remaining;
+        matched
+    }
+
+    /// Prunes expired entries and returns waiting candidates for local re-check.
+    fn candidates(&mut self, now: Instant) -> Vec<Candidate> {
+        self.prune(now);
+        self.entries
+            .iter()
+            .map(|entry| entry.candidate.clone())
+            .collect()
+    }
+
+    /// Removes a resolved candidate from the waiting set.
+    fn remove(&mut self, candidate: &Candidate) {
+        self.entries.retain(|entry| &entry.candidate != candidate);
+    }
+}
+
+/// Abstract local/peer device resolution used by [`resolve_initial`] and
+/// [`recheck_pending`] so room-scan bounds and query-limiter ordering are unit-tested
+/// directly without a live homeserver.
+trait PeerLookup {
+    type Device;
+
+    async fn local_device(&self, candidate: &Candidate) -> Option<Self::Device>;
+    async fn shares_encrypted_room(&self, sender: &UserId) -> bool;
+    async fn query_user(&self, sender: &UserId) -> bool;
+}
+
+struct ClientPeerLookup<'a>(&'a Client);
+
+impl PeerLookup for ClientPeerLookup<'_> {
+    type Device = Device;
+
+    async fn local_device(&self, candidate: &Candidate) -> Option<Self::Device> {
+        resolve_local_device(self.0, candidate).await
+    }
+
+    async fn shares_encrypted_room(&self, sender: &UserId) -> bool {
+        shares_encrypted_room(self.0, sender).await
+    }
+
+    async fn query_user(&self, sender: &UserId) -> bool {
+        match rt::timeout(
+            KEYS_QUERY_TIMEOUT,
+            self.0.encryption().request_user_identity(sender),
+        )
+        .await
+        {
+            Ok(Ok(_)) => true,
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    why = %logsafe::kind(&err),
+                    "could not query room peer devices for unwedge"
+                );
+                false
+            }
+            Err(_) => {
+                tracing::warn!(
+                    why = %logsafe::TIMED_OUT,
+                    "could not query room peer devices for unwedge"
+                );
+                false
+            }
+        }
+    }
+}
+
+fn query_key(sender: &UserId) -> PeerDevice {
+    PeerDevice {
+        user: sender.to_owned(),
+        device: OwnedDeviceId::from(""),
+    }
+}
+
+/// Resolves an arriving `candidate`: checks the local crypto store first; only if missing
+/// AND both `query_limiter` and `scan_limiter` allow it does it run the one-time local
+/// joined-encrypted-room check and at most one rate-limited `/keys/query`. Unresolved
+/// candidates park in `pending` where periodic re-checks only read the local crypto store.
+async fn resolve_initial<L: PeerLookup>(
+    lookup: &L,
+    candidate: Candidate,
+    now: Instant,
+    query_limiter: &mut Limiter,
+    scan_limiter: &mut Limiter,
+    pending: &mut PendingDevices,
+) -> Option<L::Device> {
+    if let Some(device) = lookup.local_device(&candidate).await {
+        return Some(device);
+    }
+
+    let key = query_key(&candidate.sender);
+    if query_limiter.would_allow(&key, now)
+        && scan_limiter.check_and_reserve(key.clone(), now) == Decision::SendNow
+        && lookup.shares_encrypted_room(&candidate.sender).await
+        && query_limiter.check_and_reserve(key, now) == Decision::SendNow
+        && lookup.query_user(&candidate.sender).await
+        && let Some(device) = lookup.local_device(&candidate).await
+    {
+        return Some(device);
+    }
+
+    pending.push(candidate, now);
+    None
+}
+
+/// Re-checks waiting candidates using only local crypto-store lookups (never re-scanning
+/// joined rooms or issuing network queries).
+async fn recheck_pending<L: PeerLookup>(
+    lookup: &L,
+    now: Instant,
+    pending: &mut PendingDevices,
+) -> Vec<L::Device> {
+    let snapshot = pending.candidates(now);
+    let mut resolved = Vec::new();
+    for candidate in snapshot {
+        if let Some(device) = lookup.local_device(&candidate).await {
+            pending.remove(&candidate);
+            resolved.push(device);
+        }
+    }
+    resolved
+}
+
+async fn next_device_updates<S>(stream: &mut Option<Pin<Box<S>>>) -> Option<DeviceUpdates>
+where
+    S: Stream<Item = DeviceUpdates> + ?Sized,
+{
+    match stream.as_mut() {
+        Some(stream) => stream.next().await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn run_worker(
     client: Client,
     mut rx: mpsc::Receiver<Candidate>,
@@ -287,21 +547,118 @@ async fn run_worker(
     settle_delay: Duration,
 ) {
     let mut limiter = Limiter::default();
+    let mut query_limiter = Limiter::new(
+        PER_DEVICE_COOLDOWN,
+        Duration::ZERO,
+        GLOBAL_WINDOW,
+        GLOBAL_WINDOW_MAX,
+        MAX_COOLDOWN_ENTRIES,
+    );
+    let mut scan_limiter = Limiter::new(
+        ROOM_SCAN_COOLDOWN,
+        Duration::ZERO,
+        GLOBAL_WINDOW,
+        GLOBAL_WINDOW_MAX,
+        MAX_COOLDOWN_ENTRIES,
+    );
+    let mut pending = PendingDevices::default();
+    let mut next_recheck: Option<Instant> = None;
     let mut cached_curve_key = own_curve_key;
-    while let Some(candidate) = rx.recv().await {
-        Box::pin(handle_candidate(
-            &client,
-            candidate,
-            &mut cached_curve_key,
-            own_user.as_deref(),
-            own_device.as_deref(),
-            settle_delay,
-            &mut limiter,
-        ))
-        .await;
+    // Subscribe before processing candidates so concurrent `/keys/query` writes cannot
+    // race between an empty local lookup and waiting for the device stream.
+    let mut devices_stream = client
+        .encryption()
+        .devices_stream()
+        .await
+        .ok()
+        .map(Box::pin);
+
+    loop {
+        if pending.is_empty() {
+            next_recheck = None;
+        } else if next_recheck.is_none() {
+            next_recheck = Some(Instant::now() + PENDING_RECHECK_INTERVAL);
+        }
+        let recheck = async {
+            match next_recheck {
+                None => std::future::pending::<()>().await,
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if !remaining.is_zero() {
+                        rt::sleep(remaining).await;
+                    }
+                }
+            }
+        };
+        tokio::select! {
+            maybe_candidate = rx.recv() => {
+                let Some(candidate) = maybe_candidate else {
+                    break;
+                };
+                Box::pin(handle_candidate(
+                    &client,
+                    candidate,
+                    &mut cached_curve_key,
+                    own_user.as_deref(),
+                    own_device.as_deref(),
+                    settle_delay,
+                    &mut limiter,
+                    &mut query_limiter,
+                    &mut scan_limiter,
+                    &mut pending,
+                ))
+                .await;
+            }
+            updates = next_device_updates(&mut devices_stream) => {
+                let Some(updates) = updates else {
+                    devices_stream = None;
+                    continue;
+                };
+                // Keep draining even when `pending` is empty so the underlying broadcast
+                // stream does not fall behind during initial sync.
+                if pending.is_empty() {
+                    continue;
+                }
+                let matched = resolve_from_updates(&mut pending, &updates, Instant::now());
+                for device in matched {
+                    Box::pin(send_repair(
+                        &client,
+                        device,
+                        own_user.as_deref(),
+                        own_device.as_deref(),
+                        &mut limiter,
+                    ))
+                    .await;
+                }
+            }
+            () = recheck => {
+                next_recheck = None;
+                let lookup = ClientPeerLookup(&client);
+                let resolved = Box::pin(recheck_pending(
+                    &lookup,
+                    Instant::now(),
+                    &mut pending,
+                ))
+                .await;
+                for device in resolved {
+                    Box::pin(send_repair(
+                        &client,
+                        device,
+                        own_user.as_deref(),
+                        own_device.as_deref(),
+                        &mut limiter,
+                    ))
+                    .await;
+                }
+            }
+        }
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal worker helper passing explicit state handles"
+)]
 async fn handle_candidate(
     client: &Client,
     candidate: Candidate,
@@ -310,6 +667,9 @@ async fn handle_candidate(
     own_device: Option<&DeviceId>,
     settle_delay: Duration,
     limiter: &mut Limiter,
+    query_limiter: &mut Limiter,
+    scan_limiter: &mut Limiter,
+    pending: &mut PendingDevices,
 ) {
     if !settle_delay.is_zero() {
         rt::sleep(settle_delay).await;
@@ -328,7 +688,25 @@ async fn handle_candidate(
         return;
     }
 
-    // Resolve the device strictly from the local crypto store (never queries unknown users).
+    let lookup = ClientPeerLookup(client);
+    let Some(device) = Box::pin(resolve_initial(
+        &lookup,
+        candidate,
+        Instant::now(),
+        query_limiter,
+        scan_limiter,
+        pending,
+    ))
+    .await
+    else {
+        return;
+    };
+
+    Box::pin(send_repair(client, device, own_user, own_device, limiter)).await;
+}
+
+/// Looks up `candidate` strictly in the local crypto store.
+async fn resolve_local_device(client: &Client, candidate: &Candidate) -> Option<Device> {
     let devices = match client
         .encryption()
         .get_user_devices(&candidate.sender)
@@ -340,18 +718,72 @@ async fn handle_candidate(
                 why = %logsafe::kind(&err),
                 "could not read local devices for unwedge"
             );
-            return;
+            return None;
         }
     };
-
-    let Some(device) = devices.devices().find(|d| {
+    devices.devices().find(|d| {
         !d.is_deleted()
             && d.curve25519_key()
                 .is_some_and(|k| k.to_base64() == candidate.sender_key)
-    }) else {
-        return;
-    };
+    })
+}
 
+/// Returns whether `sender` is locally known to be a joined member of at least one joined
+/// encrypted room (zero network requests).
+async fn shares_encrypted_room(client: &Client, sender: &UserId) -> bool {
+    for room in client.joined_rooms() {
+        if !room.encryption_state().is_encrypted() {
+            continue;
+        }
+        if matches!(
+            room.get_member_no_sync(sender).await,
+            Ok(Some(member)) if *member.membership() == MembershipState::Join
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Matches any waiting candidates against newly discovered or updated devices.
+fn resolve_from_updates(
+    pending: &mut PendingDevices,
+    updates: &DeviceUpdates,
+    now: Instant,
+) -> Vec<Device> {
+    let find_in = |candidate: &Candidate| -> Option<Device> {
+        updates
+            .new
+            .get(&candidate.sender)
+            .into_iter()
+            .chain(updates.changed.get(&candidate.sender))
+            .flat_map(|devices| devices.values())
+            .find(|d| {
+                !d.is_deleted()
+                    && d.curve25519_key()
+                        .is_some_and(|k| k.to_base64() == candidate.sender_key)
+            })
+            .cloned()
+    };
+    let mut resolved = Vec::new();
+    let _ = pending.take_matching(now, |candidate| {
+        if let Some(device) = find_in(candidate) {
+            resolved.push(device);
+            true
+        } else {
+            false
+        }
+    });
+    resolved
+}
+
+async fn send_repair(
+    client: &Client,
+    device: Device,
+    own_user: Option<&UserId>,
+    own_device: Option<&DeviceId>,
+    limiter: &mut Limiter,
+) {
     if own_user == Some(device.user_id()) && own_device == Some(device.device_id()) {
         return;
     }
@@ -601,6 +1033,257 @@ mod tests {
     }
 
     #[test]
+    fn pending_devices_deduplicates_evicts_oldest_and_expires_after_ttl() {
+        let t0 = Instant::now();
+        let mut pending = PendingDevices::new(2, Duration::from_secs(15));
+        let cand = |n: usize| Candidate {
+            sender: user_id!("@alice:example.org").to_owned(),
+            sender_key: format!("curveKey{n}"),
+        };
+
+        assert!(pending.is_empty());
+        pending.push(cand(1), t0);
+        // Duplicate push later must NOT refresh cand(1)'s expiry.
+        pending.push(cand(1), t0 + Duration::from_secs(10));
+        pending.push(cand(2), t0 + Duration::from_secs(5));
+        assert_eq!(pending.candidates(t0 + Duration::from_secs(5)).len(), 2);
+
+        // At capacity 2, pushing cand(3) evicts oldest (cand(1)) and keeps cand(2) + cand(3).
+        pending.push(cand(3), t0 + Duration::from_secs(6));
+        assert_eq!(
+            pending.candidates(t0 + Duration::from_secs(6)),
+            vec![cand(2), cand(3)]
+        );
+
+        // After cand(2) expires (t0 + 20 s >= added_at t0 + 5 s + 15 s), only cand(3) remains.
+        assert_eq!(
+            pending.candidates(t0 + Duration::from_secs(20)),
+            vec![cand(3)]
+        );
+
+        // Re-test non-refreshed expiry directly.
+        let mut p2 = PendingDevices::new(4, Duration::from_secs(15));
+        p2.push(cand(1), t0);
+        p2.push(cand(1), t0 + Duration::from_secs(14));
+        assert!(p2.candidates(t0 + Duration::from_secs(15)).is_empty());
+    }
+
+    #[test]
+    fn pending_devices_take_matching_extracts_only_resolved_candidates() {
+        let t0 = Instant::now();
+        let mut pending = PendingDevices::new(4, Duration::from_secs(15));
+        let a = Candidate {
+            sender: user_id!("@alice:example.org").to_owned(),
+            sender_key: "keyA".to_owned(),
+        };
+        let b = Candidate {
+            sender: user_id!("@bob:example.org").to_owned(),
+            sender_key: "keyB".to_owned(),
+        };
+        pending.push(a.clone(), t0);
+        pending.push(b.clone(), t0 + Duration::from_secs(1));
+
+        let taken = pending.take_matching(t0 + Duration::from_secs(2), |c| c == &a);
+        assert_eq!(taken, vec![a]);
+        assert_eq!(
+            pending.candidates(t0 + Duration::from_secs(2)),
+            vec![b.clone()]
+        );
+
+        pending.remove(&b);
+        assert!(pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn recheck_does_not_rescan_rooms_or_requery_spent_sender() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct FakeLookup {
+            sharing_users: Vec<OwnedUserId>,
+            known_keys: Mutex<Vec<String>>,
+            local_reads: AtomicUsize,
+            room_scans: AtomicUsize,
+            queries: AtomicUsize,
+        }
+
+        impl PeerLookup for FakeLookup {
+            type Device = String;
+
+            async fn local_device(&self, candidate: &Candidate) -> Option<Self::Device> {
+                self.local_reads.fetch_add(1, Ordering::Relaxed);
+                let keys = self.known_keys.lock().unwrap();
+                keys.iter()
+                    .find(|k| k.as_str() == candidate.sender_key)
+                    .cloned()
+            }
+
+            async fn shares_encrypted_room(&self, sender: &UserId) -> bool {
+                self.room_scans.fetch_add(1, Ordering::Relaxed);
+                self.sharing_users.iter().any(|u| u == sender)
+            }
+
+            async fn query_user(&self, _sender: &UserId) -> bool {
+                self.queries.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+        }
+
+        let peer = user_id!("@peer:example.org").to_owned();
+        let stranger = user_id!("@stranger:example.org").to_owned();
+        let lookup = FakeLookup {
+            sharing_users: vec![peer.clone()],
+            known_keys: Mutex::new(Vec::new()),
+            local_reads: AtomicUsize::new(0),
+            room_scans: AtomicUsize::new(0),
+            queries: AtomicUsize::new(0),
+        };
+        let mut query_limiter = Limiter::new(
+            PER_DEVICE_COOLDOWN,
+            Duration::ZERO,
+            GLOBAL_WINDOW,
+            GLOBAL_WINDOW_MAX,
+            MAX_COOLDOWN_ENTRIES,
+        );
+        let mut scan_limiter = Limiter::new(
+            ROOM_SCAN_COOLDOWN,
+            Duration::ZERO,
+            GLOBAL_WINDOW,
+            GLOBAL_WINDOW_MAX,
+            MAX_COOLDOWN_ENTRIES,
+        );
+        let mut pending = PendingDevices::default();
+        let t0 = Instant::now();
+
+        // 1. Unknown stranger: scans rooms once, sends 0 queries, parks in pending.
+        let stranger_1 = Candidate {
+            sender: stranger.clone(),
+            sender_key: "fakeKey1".to_owned(),
+        };
+        assert!(
+            resolve_initial(
+                &lookup,
+                stranger_1.clone(),
+                t0,
+                &mut query_limiter,
+                &mut scan_limiter,
+                &mut pending,
+            )
+            .await
+            .is_none()
+        );
+        assert_eq!(lookup.room_scans.load(Ordering::Relaxed), 1);
+        assert_eq!(lookup.queries.load(Ordering::Relaxed), 0);
+
+        // 2. Repeated 2 s re-checks must NEVER re-scan joined rooms or send queries.
+        for step in 1..=5 {
+            let resolved =
+                recheck_pending(&lookup, t0 + Duration::from_secs(step * 2), &mut pending).await;
+            assert!(resolved.is_empty());
+        }
+        assert_eq!(lookup.room_scans.load(Ordering::Relaxed), 1);
+        assert_eq!(lookup.queries.load(Ordering::Relaxed), 0);
+
+        // 3. A second fake key from the same stranger within ROOM_SCAN_COOLDOWN skips the scan.
+        let stranger_2 = Candidate {
+            sender: stranger,
+            sender_key: "fakeKey2".to_owned(),
+        };
+        assert!(
+            resolve_initial(
+                &lookup,
+                stranger_2,
+                t0 + Duration::from_secs(3),
+                &mut query_limiter,
+                &mut scan_limiter,
+                &mut pending,
+            )
+            .await
+            .is_none()
+        );
+        assert_eq!(lookup.room_scans.load(Ordering::Relaxed), 1);
+        assert_eq!(lookup.queries.load(Ordering::Relaxed), 0);
+
+        // 4. Shared-room peer whose key is still missing after one query: 1 scan + 1 query.
+        let peer_1 = Candidate {
+            sender: peer.clone(),
+            sender_key: "peerKey1".to_owned(),
+        };
+        assert!(
+            resolve_initial(
+                &lookup,
+                peer_1.clone(),
+                t0 + Duration::from_secs(4),
+                &mut query_limiter,
+                &mut scan_limiter,
+                &mut pending,
+            )
+            .await
+            .is_none()
+        );
+        assert_eq!(lookup.room_scans.load(Ordering::Relaxed), 2);
+        assert_eq!(lookup.queries.load(Ordering::Relaxed), 1);
+
+        // 5. Once that peer's query cooldown is spent, a second candidate skips scanning rooms
+        //    before touching the store even after ROOM_SCAN_COOLDOWN has elapsed.
+        let peer_2 = Candidate {
+            sender: peer,
+            sender_key: "peerKey2".to_owned(),
+        };
+        assert!(
+            resolve_initial(
+                &lookup,
+                peer_2,
+                t0 + Duration::from_secs(60),
+                &mut query_limiter,
+                &mut scan_limiter,
+                &mut pending,
+            )
+            .await
+            .is_none()
+        );
+        assert_eq!(lookup.room_scans.load(Ordering::Relaxed), 2);
+        assert_eq!(lookup.queries.load(Ordering::Relaxed), 1);
+
+        // 6. When background sync later populates a parked candidate's key locally, re-check
+        //    resolves it with zero additional room scans or queries.
+        lookup
+            .known_keys
+            .lock()
+            .unwrap()
+            .push("peerKey2".to_owned());
+        let resolved = recheck_pending(&lookup, t0 + Duration::from_secs(62), &mut pending).await;
+        assert_eq!(resolved, vec!["peerKey2".to_owned()]);
+        assert_eq!(lookup.room_scans.load(Ordering::Relaxed), 2);
+        assert_eq!(lookup.queries.load(Ordering::Relaxed), 1);
+
+        // 7. Distinct-sender to-device storm is globally capped at GLOBAL_WINDOW_MAX scans.
+        for i in 0..(GLOBAL_WINDOW_MAX + 5) {
+            let attacker = Candidate {
+                sender: format!("@spammer{i}:example.org").try_into().unwrap(),
+                sender_key: format!("spamKey{i}"),
+            };
+            assert!(
+                resolve_initial(
+                    &lookup,
+                    attacker,
+                    t0 + Duration::from_secs(63),
+                    &mut query_limiter,
+                    &mut scan_limiter,
+                    &mut pending,
+                )
+                .await
+                .is_none()
+            );
+        }
+        assert_eq!(
+            lookup.room_scans.load(Ordering::Relaxed),
+            GLOBAL_WINDOW_MAX,
+            "global scan budget must cap distinct-sender storms"
+        );
+        assert_eq!(lookup.queries.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
     fn debug_and_logs_never_leak_ids_keys_or_server_words() {
         let cand = Candidate {
             sender: user_id!("@secret_alice:example.org").to_owned(),
@@ -610,7 +1293,9 @@ mod tests {
             user: user_id!("@secret_alice:example.org").to_owned(),
             device: device_id!("SECRETDEV99").to_owned(),
         };
-        let dbg = format!("{cand:?} {peer:?}");
+        let mut pending = PendingDevices::default();
+        pending.push(cand.clone(), Instant::now());
+        let dbg = format!("{cand:?} {peer:?} {pending:?}");
         for private in [
             "secret_alice",
             "example.org",
@@ -1195,6 +1880,249 @@ mod tests {
         assert_eq!(
             m2_final, want,
             "m2 should decrypt with the re-shared direct key (UnverifiedIdentity)"
+        );
+    }
+
+    /// Regression test for the startup device-sync race: `R2`'s local crypto store provably
+    /// has 0 devices for `S` when `handle_candidate` runs (and `R2`'s sync is not running to
+    /// race ahead and populate `S`'s devices), while `S` is locally known as a joined member
+    /// of a shared encrypted room. Without the shared-room query fallback (e.g. `86596f2`),
+    /// `handle_candidate` drops the candidate and `S` never receives `m.dummy`.
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    #[ignore = "needs a local homeserver"]
+    async fn olm_unwedge_repairs_when_sender_devices_missing_from_local_store() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        use matrix_sdk::SqliteCryptoStore;
+        use matrix_sdk::config::SyncSettings;
+        use matrix_sdk::ruma::api::client::room::create_room::v3::Request as CreateRoom;
+        use matrix_sdk::ruma::events::InitialStateEvent;
+        use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
+        use matrix_sdk_base::crypto::store::{
+            CryptoStore as _,
+            types::{Changes, DeviceChanges},
+        };
+        use matrix_sdk_ui::sync_service::SyncService;
+
+        let homeserver = std::env::var("MATRIX_RAT_TEST_HOMESERVER")
+            .unwrap_or_else(|_| "http://127.0.0.1:6167".to_owned());
+        let reg_token =
+            std::env::var("MATRIX_RAT_REG_TOKEN").unwrap_or_else(|_| "devtoken".to_owned());
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let s_user = format!("unw_miss_s_{stamp}");
+        let r_user = format!("unw_miss_r_{stamp}");
+        let pass = format!("unw-miss-pw-{stamp}");
+        register_disposable(&homeserver, &s_user, &pass, &reg_token).await;
+        register_disposable(&homeserver, &r_user, &pass, &reg_token).await;
+
+        let root = std::env::temp_dir().join(format!("matrix-rat-unwedge-miss-{stamp}"));
+        let _ = std::fs::remove_dir_all(&root);
+        let r2_dir = root.join("r2");
+        std::fs::create_dir_all(&r2_dir).unwrap();
+
+        // 1. S logs in, syncs once to upload device keys/OTKs, and listens for m.dummy.
+        let s = Client::builder()
+            .homeserver_url(&homeserver)
+            .build()
+            .await
+            .expect("client S");
+        s.matrix_auth()
+            .login_username(&s_user, &pass)
+            .send()
+            .await
+            .expect("login S");
+        s.sync_once(SyncSettings::default())
+            .await
+            .expect("S initial sync");
+        let s_uid = s.user_id().expect("S user id").to_owned();
+        let s_curve_key = s
+            .encryption()
+            .curve25519_key()
+            .await
+            .expect("S curve key")
+            .to_base64();
+
+        // 2. R logs in with a persistent SQLite store and joins an encrypted room with S.
+        let r2 = Client::builder()
+            .homeserver_url(&homeserver)
+            .sqlite_store(&r2_dir, None)
+            .build()
+            .await
+            .expect("client R2");
+        r2.matrix_auth()
+            .login_username(&r_user, &pass)
+            .send()
+            .await
+            .expect("login R2");
+        let r_uid = r2.user_id().expect("R user id").to_owned();
+        let r2_session = r2.matrix_auth().session().expect("R2 session");
+
+        let got_dummy = Arc::new(AtomicBool::new(false));
+        let got_dummy_cb = got_dummy.clone();
+        let r_uid_cb = r_uid.clone();
+        s.add_event_handler(move |ev: ToDeviceEvent<ToDeviceDummyEventContent>| {
+            if ev.sender == r_uid_cb {
+                got_dummy_cb.store(true, Ordering::SeqCst);
+            }
+            std::future::ready(())
+        });
+        let s_sync = SyncService::builder(s.clone())
+            .build()
+            .await
+            .expect("S sync");
+        s_sync.start().await;
+
+        let mut req = CreateRoom::new();
+        req.name = Some("UnwMissingDev".to_owned());
+        req.invite = vec![r_uid.clone()];
+        req.initial_state = vec![
+            InitialStateEvent::with_empty_state_key(
+                RoomEncryptionEventContent::with_recommended_defaults(),
+            )
+            .to_raw_any(),
+        ];
+        let room_id = s
+            .create_room(req)
+            .await
+            .expect("create encrypted room")
+            .room_id()
+            .to_owned();
+        r2.join_room_by_id(&room_id)
+            .await
+            .expect("R2 join encrypted room");
+        r2.sync_once(SyncSettings::default())
+            .await
+            .expect("R2 initial sync");
+        let r2_room = r2.get_room(&room_id).expect("R2 joined room");
+        r2_room.sync_members().await.expect("R2 sync room members");
+        drop(r2_room);
+        drop(r2);
+
+        // 3. Guarantee R2's SQLite crypto store has 0 devices for S (deleting any that
+        //    sync_once may have cached) before reopening R2 without sync running.
+        {
+            let store = SqliteCryptoStore::open(&r2_dir, None)
+                .await
+                .expect("open R2 sqlite crypto store");
+            store.load_account().await.expect("load R2 account");
+            let existing: Vec<_> = store
+                .get_user_devices(&s_uid)
+                .await
+                .expect("load S devices from R2 store")
+                .into_values()
+                .collect();
+            if !existing.is_empty() {
+                store
+                    .save_changes(Changes {
+                        devices: DeviceChanges {
+                            deleted: existing,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    })
+                    .await
+                    .expect("delete S devices from R2 store");
+            }
+        }
+
+        // 4. Reopen R2 without starting sync, assert 0 local devices for S and local room
+        //    membership, then run handle_candidate directly.
+        let r2 = Client::builder()
+            .homeserver_url(&homeserver)
+            .sqlite_store(&r2_dir, None)
+            .build()
+            .await
+            .expect("reopen R2");
+        r2.restore_session(r2_session)
+            .await
+            .expect("restore R2 session");
+        assert_eq!(
+            r2.encryption()
+                .get_user_devices(&s_uid)
+                .await
+                .expect("R2 local devices for S")
+                .devices()
+                .count(),
+            0,
+            "precondition: R2 local crypto store must have 0 devices for S before Unwedge runs"
+        );
+        assert!(
+            shares_encrypted_room(&r2, &s_uid).await,
+            "precondition: R2 must locally know S as a joined member of an encrypted room"
+        );
+        assert!(!got_dummy.load(Ordering::SeqCst));
+
+        let mut cached_curve_key = r2
+            .encryption()
+            .curve25519_key()
+            .await
+            .map(|k| k.to_base64());
+        let own_user = r2.user_id().map(ToOwned::to_owned);
+        let own_device = r2.device_id().map(ToOwned::to_owned);
+        let mut limiter = Limiter::default();
+        let mut query_limiter = Limiter::new(
+            PER_DEVICE_COOLDOWN,
+            Duration::ZERO,
+            GLOBAL_WINDOW,
+            GLOBAL_WINDOW_MAX,
+            MAX_COOLDOWN_ENTRIES,
+        );
+        let mut scan_limiter = Limiter::new(
+            ROOM_SCAN_COOLDOWN,
+            Duration::ZERO,
+            GLOBAL_WINDOW,
+            GLOBAL_WINDOW_MAX,
+            MAX_COOLDOWN_ENTRIES,
+        );
+        let mut pending = PendingDevices::default();
+        handle_candidate(
+            &r2,
+            Candidate {
+                sender: s_uid.clone(),
+                sender_key: s_curve_key,
+            },
+            &mut cached_curve_key,
+            own_user.as_deref(),
+            own_device.as_deref(),
+            Duration::ZERO,
+            &mut limiter,
+            &mut query_limiter,
+            &mut scan_limiter,
+            &mut pending,
+        )
+        .await;
+
+        for _ in 0..50 {
+            if got_dummy.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let received = got_dummy.load(Ordering::SeqCst);
+        let resolved_count = r2
+            .encryption()
+            .get_user_devices(&s_uid)
+            .await
+            .expect("R2 local devices after Unwedge")
+            .devices()
+            .count();
+
+        s_sync.stop().await;
+        drop(r2);
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(
+            received,
+            "S must receive Unwedge's encrypted PreKey m.dummy even when R2 started with 0 local devices for S"
+        );
+        assert!(
+            resolved_count >= 1,
+            "Unwedge must have populated S's device into R2's local store"
         );
     }
 }

@@ -15,6 +15,7 @@
 use matrix_rat_engine::engine::{
     EnterHint, InputEvent, KeyCode, KeyEvent, KeyModifiers, ShellCommand, TextKind, floor_grapheme,
 };
+use sha2::{Digest, Sha256};
 
 use crate::keybar::{self, ModifierLatch};
 use crate::keys::{self, KeyDown};
@@ -1137,6 +1138,84 @@ pub fn cancels_composition(event: &InputEvent) -> bool {
             | InputEvent::Paste(_)
             | InputEvent::FocusLost
     )
+}
+
+/// Non-secret snapshot of the last synchronized native text field state, used to skip
+/// redundant DOM writes on idle ticks and unchanged events without retaining message text.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SyncedFieldSnapshot {
+    pub target: FieldTarget,
+    pub cursor: usize,
+    pub text_digest: [u8; 32],
+    pub submit_label: &'static str,
+    pub submit_enabled: bool,
+    pub enter_hint: EnterHint,
+    pub phone_enter_sends: bool,
+    pub control_focused: Option<FieldElement>,
+    pub composing: bool,
+}
+
+impl std::fmt::Debug for SyncedFieldSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyncedFieldSnapshot")
+            .field("target", &self.target)
+            .field("cursor", &self.cursor)
+            .field("text_digest", &"<text digest>")
+            .field("submit_label", &self.submit_label)
+            .field("submit_enabled", &self.submit_enabled)
+            .field("enter_hint", &self.enter_hint)
+            .field("phone_enter_sends", &self.phone_enter_sends)
+            .field("control_focused", &self.control_focused)
+            .field("composing", &self.composing)
+            .finish()
+    }
+}
+
+impl SyncedFieldSnapshot {
+    /// Builds a snapshot for a non-secret text focus (`None` for secrets so password or
+    /// recovery-key inputs never bypass synchronization or cache digests).
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_non_secret(
+        target: FieldTarget,
+        text: &str,
+        cursor: usize,
+        submit_label: &'static str,
+        submit_enabled: bool,
+        enter_hint: EnterHint,
+        phone_enter_sends: bool,
+        control_focused: Option<FieldElement>,
+        composing: bool,
+    ) -> Option<Self> {
+        if matches!(target.kind, TextKind::Secret { .. }) {
+            return None;
+        }
+        let digest = Sha256::digest(text.as_bytes());
+        let mut text_digest = [0u8; 32];
+        text_digest.copy_from_slice(&digest);
+        Some(Self {
+            target,
+            cursor,
+            text_digest,
+            submit_label,
+            submit_enabled,
+            enter_hint,
+            phone_enter_sends,
+            control_focused,
+            composing,
+        })
+    }
+}
+
+/// Whether `TextField::sync` may skip all DOM writes because the non-secret target, text,
+/// caret, submit button, composition flag, and DOM focus state are unchanged and no gesture
+/// or forced resync was requested.
+pub fn can_skip_field_sync(
+    last: Option<SyncedFieldSnapshot>,
+    next: Option<SyncedFieldSnapshot>,
+    gesture: GestureFocus,
+    force_sync: bool,
+) -> bool {
+    !force_sync && matches!(gesture, GestureFocus::None) && last.is_some() && last == next
 }
 
 #[cfg(test)]
@@ -3049,5 +3128,94 @@ mod tests {
             caret_for_value_sync(true, "hello", (None, None), "hello", 2),
             None
         );
+    }
+
+    #[test]
+    fn field_sync_skips_only_identical_non_secret_idle_snapshots() {
+        let snap = |text: &str, cursor: usize, focused: Option<FieldElement>| {
+            SyncedFieldSnapshot::from_non_secret(
+                COMPOSER,
+                text,
+                cursor,
+                "Send",
+                !text.is_empty(),
+                EnterHint::Send,
+                true,
+                focused,
+                false,
+            )
+        };
+        let a = snap("hello", 5, Some(FieldElement::TextArea));
+        assert!(can_skip_field_sync(a, a, GestureFocus::None, false));
+        // Forced resync or user gesture always runs DOM sync.
+        assert!(!can_skip_field_sync(a, a, GestureFocus::None, true));
+        assert!(!can_skip_field_sync(a, a, TAP_TEXT, false));
+        // Any change in text, cursor, or DOM focus invalidates the skip.
+        assert!(!can_skip_field_sync(
+            a,
+            snap("hello!", 6, Some(FieldElement::TextArea)),
+            GestureFocus::None,
+            false
+        ));
+        assert!(!can_skip_field_sync(
+            a,
+            snap("hello", 2, Some(FieldElement::TextArea)),
+            GestureFocus::None,
+            false
+        ));
+        assert!(!can_skip_field_sync(
+            a,
+            snap("hello", 5, None),
+            GestureFocus::None,
+            false
+        ));
+        // Secrets never produce a cacheable snapshot.
+        let secret = FieldTarget {
+            kind: TextKind::Secret { masked: true },
+            label: "Password",
+            focused: true,
+            auto_focus: false,
+        };
+        let s = SyncedFieldSnapshot::from_non_secret(
+            secret,
+            "pass",
+            4,
+            "Log in",
+            true,
+            EnterHint::Go,
+            true,
+            Some(FieldElement::SecretInput),
+            false,
+        );
+        assert!(s.is_none());
+        assert!(!can_skip_field_sync(s, s, GestureFocus::None, false));
+    }
+
+    #[test]
+    fn synced_field_snapshot_debug_redacts_text_digest() {
+        let snap = SyncedFieldSnapshot::from_non_secret(
+            COMPOSER,
+            "yes",
+            3,
+            "Send",
+            true,
+            EnterHint::Send,
+            true,
+            Some(FieldElement::TextArea),
+            false,
+        )
+        .expect("composer produces a non-secret snapshot");
+        let rendered = format!("{snap:?}");
+        let hex: String = snap
+            .text_digest
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let bytes_repr = format!("{:?}", snap.text_digest);
+        assert!(rendered.contains("<text digest>"), "{rendered}");
+        assert!(!rendered.contains("yes"), "{rendered}");
+        assert!(!rendered.contains(&hex), "{rendered}");
+        assert!(!rendered.contains(&hex[..8]), "{rendered}");
+        assert!(!rendered.contains(&bytes_repr), "{rendered}");
     }
 }

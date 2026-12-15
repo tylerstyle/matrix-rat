@@ -82,6 +82,8 @@ pub struct DomBackend {
     cells: Vec<HtmlElement>,
     /// Last applied CSSOM styles per cell, indexed in parallel with `cells`.
     last_styles: Vec<DomCellStyle>,
+    /// Last written text symbol per cell, indexed in parallel with `cells`.
+    last_symbols: Vec<String>,
     /// Default foreground color used when resolving `Color::Reset` in `REVERSED`/`DIM`.
     default_fg: (u8, u8, u8),
     /// Default background color used when resolving `Color::Reset` in `REVERSED`/`DIM`.
@@ -165,6 +167,16 @@ impl DomBackend {
         self.default_bg = bg;
     }
 
+    /// Returns the cached `<span>` element at grid coordinates `(x, y)` in O(1) without
+    /// walking the live DOM tree.
+    pub fn cell_element(&self, x: u16, y: u16) -> Option<&HtmlElement> {
+        if x >= self.size.width || y >= self.size.height {
+            return None;
+        }
+        let idx = usize::from(y) * usize::from(self.size.width) + usize::from(x);
+        self.cells.get(idx)
+    }
+
     /// Constructs a new [`DomBackend`] with the given options.
     pub fn new_with_options(options: DomBackendOptions) -> Result<Self, Error> {
         let window = window().ok_or(Error::UnableToRetrieveWindow)?;
@@ -197,6 +209,7 @@ impl DomBackend {
             pending_resize,
             cells: vec![],
             last_styles: vec![],
+            last_symbols: vec![],
             default_fg: (255, 255, 255),
             default_bg: (0, 0, 0),
             grid: document.create_element("div")?,
@@ -274,6 +287,7 @@ impl DomBackend {
         self.grid.set_attribute("id", &self.options.grid_id())?;
         self.cells.clear();
         self.last_styles.clear();
+        self.last_symbols.clear();
         Ok(())
     }
 
@@ -282,9 +296,15 @@ impl DomBackend {
     /// This function is called from [`draw`] once (or after a resize)
     /// to render the right number of cells to the screen.
     fn populate(&mut self) -> Result<(), Error> {
+        let total = usize::from(self.size.width).saturating_mul(usize::from(self.size.height));
         self.cells.clear();
+        self.cells.reserve(total);
         self.last_styles.clear();
+        self.last_styles.reserve(total);
+        self.last_symbols.clear();
+        self.last_symbols.reserve(total);
         let default_cell = Cell::default();
+        let default_symbol = default_cell.symbol();
         let line_height = format!("{}px", self.cell_size.1);
         for _y in 0..self.size.height {
             let mut line_cells: Vec<HtmlElement> = Vec::with_capacity(usize::from(self.size.width));
@@ -297,6 +317,7 @@ impl DomBackend {
                 )?;
                 self.cells.push(span.clone());
                 self.last_styles.push(DomCellStyle::default());
+                self.last_symbols.push(default_symbol.to_owned());
                 line_cells.push(span);
             }
 
@@ -374,38 +395,53 @@ impl Backend for DomBackend {
             self.cursor_position = None;
             self.last_cursor_position = None;
 
+            // Populate all rows and spans while detached so the browser sees one DOM insert.
+            self.populate()?;
             self.grid_parent
                 .append_child(&self.grid)
                 .map_err(Error::from)?;
-            self.populate()?;
         }
 
         let width = usize::from(self.size.width);
         let default_fg = self.default_fg;
         let default_bg = self.default_bg;
+        let blank_cell = Cell::new("");
         for (x, y, cell) in content {
             let cell_position = usize::from(y) * width + usize::from(x);
-            if let (Some(elem), Some(prev_style)) = (
+            let symbol = cell.symbol();
+            if let (Some(elem), Some(prev_style), Some(prev_symbol)) = (
                 self.cells.get(cell_position),
                 self.last_styles.get_mut(cell_position),
+                self.last_symbols.get_mut(cell_position),
             ) {
-                elem.set_text_content(Some(cell.symbol()));
+                if prev_symbol.as_str() != symbol {
+                    elem.set_text_content(Some(symbol));
+                    prev_symbol.clear();
+                    prev_symbol.push_str(symbol);
+                }
                 let next_style = DomCellStyle::from_cell(cell, default_fg, default_bg);
-                apply_cell_style_diff(&elem.style(), prev_style, &next_style)?;
-                *prev_style = next_style;
+                if *prev_style != next_style {
+                    apply_cell_style_diff(&elem.style(), prev_style, &next_style)?;
+                    *prev_style = next_style;
+                }
             }
 
             // don't display the next cell if a fullwidth glyph preceeds it
-            if cell.symbol().len() > 1 && cell.symbol().width() == 2 && x + 1 < self.size.width {
-                if let (Some(next_elem), Some(next_prev)) = (
+            if symbol.len() > 1 && symbol.width() == 2 && x + 1 < self.size.width {
+                if let (Some(next_elem), Some(next_prev), Some(next_sym)) = (
                     self.cells.get(cell_position + 1),
                     self.last_styles.get_mut(cell_position + 1),
+                    self.last_symbols.get_mut(cell_position + 1),
                 ) {
-                    next_elem.set_text_content(Some(""));
-                    let blank_style =
-                        DomCellStyle::from_cell(&Cell::new(""), default_fg, default_bg);
-                    apply_cell_style_diff(&next_elem.style(), next_prev, &blank_style)?;
-                    *next_prev = blank_style;
+                    if !next_sym.is_empty() {
+                        next_elem.set_text_content(Some(""));
+                        next_sym.clear();
+                    }
+                    let blank_style = DomCellStyle::from_cell(&blank_cell, default_fg, default_bg);
+                    if *next_prev != blank_style {
+                        apply_cell_style_diff(&next_elem.style(), next_prev, &blank_style)?;
+                        *next_prev = blank_style;
+                    }
                 }
             }
         }
@@ -701,5 +737,139 @@ mod tests {
         assert_eq!(terminal.size().unwrap(), size);
         assert_ne!(row_height(), before);
         assert_eq!(row_height(), terminal.backend().cell_size_css_px().1);
+    }
+
+    #[wasm_bindgen_test]
+    fn cell_element_indexes_cells_directly_and_bounds_checks() {
+        let parent = sized_parent("cell_element_direct", 300, 200);
+        let mut terminal =
+            Terminal::new(DomBackend::new_by_id("cell_element_direct").unwrap()).unwrap();
+        draw(&mut terminal);
+        let size = terminal.size().unwrap();
+        assert!(terminal.backend().cell_element(0, 0).is_some());
+        assert!(terminal
+            .backend()
+            .cell_element(size.width - 1, size.height - 1)
+            .is_some());
+        assert!(terminal.backend().cell_element(size.width, 0).is_none());
+        assert!(terminal.backend().cell_element(0, size.height).is_none());
+        let first_dom = parent
+            .first_element_child()
+            .unwrap()
+            .first_element_child()
+            .unwrap()
+            .first_element_child()
+            .unwrap();
+        assert_eq!(
+            terminal.backend().cell_element(0, 0).unwrap().as_ref() as &Element,
+            &first_dom
+        );
+    }
+
+    #[wasm_bindgen_test]
+    fn detached_populate_attaches_complete_grid_on_first_draw() {
+        let parent = sized_parent("detached_populate_complete", 300, 200);
+        let mut terminal =
+            Terminal::new(DomBackend::new_by_id("detached_populate_complete").unwrap()).unwrap();
+        // Before the first draw, the grid is not attached to its parent yet.
+        assert_eq!(parent.child_element_count(), 0);
+
+        draw(&mut terminal);
+
+        let size = terminal.size().unwrap();
+        assert_eq!(parent.child_element_count(), 1);
+        let grid = parent.first_element_child().unwrap();
+        assert_eq!(grid.child_element_count(), u32::from(size.height));
+        let mut row_opt = grid.first_element_child();
+        for y in 0..size.height {
+            let row = row_opt.expect("row element missing");
+            assert_eq!(row.child_element_count(), u32::from(size.width));
+            let mut cell_opt = row.first_element_child();
+            for x in 0..size.width {
+                let dom_cell = cell_opt.expect("cell element missing");
+                assert_eq!(
+                    terminal.backend().cell_element(x, y).unwrap().as_ref() as &Element,
+                    &dom_cell
+                );
+                cell_opt = dom_cell.next_element_sibling();
+            }
+            assert!(cell_opt.is_none());
+            row_opt = row.next_element_sibling();
+        }
+        assert!(row_opt.is_none());
+    }
+
+    #[wasm_bindgen_test]
+    fn style_and_symbol_caches_stay_in_sync_across_updates_and_wide_glyphs() {
+        use ratatui::{
+            style::{Color, Style},
+            text::{Line, Span},
+            widgets::Paragraph,
+        };
+
+        let _parent = sized_parent("cache_sync_updates", 300, 120);
+        let mut terminal =
+            Terminal::new(DomBackend::new_by_id("cache_sync_updates").unwrap()).unwrap();
+
+        let render_row0 = |terminal: &mut Terminal<DomBackend>, text: &str, fg: Color| {
+            terminal
+                .draw(|frame| {
+                    let area = frame.area();
+                    let line = Line::from(Span::styled(text.to_owned(), Style::default().fg(fg)));
+                    frame.render_widget(Paragraph::new(line), area);
+                })
+                .unwrap();
+        };
+        let cell_text = |terminal: &Terminal<DomBackend>, x: u16| -> String {
+            terminal
+                .backend()
+                .cell_element(x, 0)
+                .unwrap()
+                .text_content()
+                .unwrap_or_default()
+        };
+        let cell_color = |terminal: &Terminal<DomBackend>, x: u16| -> String {
+            terminal
+                .backend()
+                .cell_element(x, 0)
+                .unwrap()
+                .style()
+                .get_property_value("color")
+                .unwrap_or_default()
+        };
+
+        // 1. Initial draw: symbol "A" + colour rgb(10, 20, 30).
+        render_row0(&mut terminal, "A", Color::Rgb(10, 20, 30));
+        assert_eq!(cell_text(&terminal, 0), "A");
+        assert_eq!(cell_color(&terminal, 0), "rgb(10, 20, 30)");
+        assert_eq!(terminal.backend().last_symbols[0], "A");
+
+        // 2. Style-only change (symbol stays "A"): colour updates, symbol stays accurate.
+        render_row0(&mut terminal, "A", Color::Rgb(40, 50, 60));
+        assert_eq!(cell_text(&terminal, 0), "A");
+        assert_eq!(cell_color(&terminal, 0), "rgb(40, 50, 60)");
+        assert_eq!(terminal.backend().last_symbols[0], "A");
+
+        // 3. Symbol-only change (colour stays rgb(40, 50, 60)): text updates, style stays intact.
+        render_row0(&mut terminal, "B", Color::Rgb(40, 50, 60));
+        assert_eq!(cell_text(&terminal, 0), "B");
+        assert_eq!(cell_color(&terminal, 0), "rgb(40, 50, 60)");
+        assert_eq!(terminal.backend().last_symbols[0], "B");
+
+        // 4. Full-width glyph "你" at col 0 blanks follower col 1 in both DOM and symbol cache.
+        render_row0(&mut terminal, "你", Color::Rgb(70, 80, 90));
+        assert_eq!(cell_text(&terminal, 0), "你");
+        assert_eq!(cell_color(&terminal, 0), "rgb(70, 80, 90)");
+        assert_eq!(cell_text(&terminal, 1), "");
+        assert_eq!(terminal.backend().last_symbols[0], "你");
+        assert_eq!(terminal.backend().last_symbols[1], "");
+
+        // 5. Narrow text "XY" over cols 0..2 restores follower col 1 cleanly.
+        render_row0(&mut terminal, "XY", Color::Rgb(70, 80, 90));
+        assert_eq!(cell_text(&terminal, 0), "X");
+        assert_eq!(cell_text(&terminal, 1), "Y");
+        assert_eq!(cell_color(&terminal, 1), "rgb(70, 80, 90)");
+        assert_eq!(terminal.backend().last_symbols[0], "X");
+        assert_eq!(terminal.backend().last_symbols[1], "Y");
     }
 }
