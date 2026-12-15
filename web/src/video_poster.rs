@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use matrix_rat_engine::engine::{
-    MAX_DECODE_SIDE, MAX_MEDIA_DURATION, MAX_VIDEO_THUMBNAIL_BYTES, UPLOAD_THUMBNAIL, VideoMeta,
-    VideoThumbnail, fit_within,
+    BrowserThumbnail, MAX_DECODE_SIDE, MAX_MEDIA_DURATION, MAX_VIDEO_THUMBNAIL_BYTES,
+    UPLOAD_THUMBNAIL, VideoMeta, fit_within,
 };
 
 /// Strict total time budget for decoding metadata, seeking a frame, and encoding the
@@ -26,6 +26,14 @@ pub const POSTER_MIME: &str = "image/jpeg";
 /// Time kept at the end of [`POSTER_TIMEOUT`] for the JPEG encode: frames are drawn and
 /// checked only until then.
 pub const ENCODE_RESERVE: Duration = Duration::from_millis(400);
+
+/// The size a frame is checked at for a picture ([`is_blank_frame`]): drawn this small,
+/// its pixels read back are 4 KiB a frame, not the poster's 1.4 MiB. Scaling averages
+/// pixels, and by the rule an averaged pixel is never brighter than its pixels were on
+/// average (the brightest channel of a mean is at most the mean of the brightest
+/// channels): a frame taken here is one the poster's size would have taken too; a dim
+/// one may be waited past.
+pub const PROBE: (u32, u32) = (32, 32);
 
 /// Longest single wait for the next frame while looking for one that is not blank; also
 /// the polling step where the browser has no `requestVideoFrameCallback`.
@@ -145,7 +153,7 @@ pub fn build_video_meta(
     let duration = video_duration(duration_secs);
     let thumbnail = thumb_bytes
         .filter(|bytes| check_thumbnail_bytes(bytes))
-        .map(|bytes| VideoThumbnail {
+        .map(|bytes| BrowserThumbnail {
             width: thumb_w,
             height: thumb_h,
             mime: POSTER_MIME,

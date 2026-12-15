@@ -556,6 +556,7 @@ mod tests {
             mime: String::new(),
             data: b"notes".as_slice().into(),
             video: None,
+            small: None,
         })
     }
 

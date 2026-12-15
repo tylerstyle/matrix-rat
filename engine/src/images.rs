@@ -241,11 +241,28 @@ fn gif_first_frame_extent(bytes: &[u8]) -> Result<(u32, u32), String> {
 /// marker loops) and extracts whether an EXIF Orientation tag (`0x0112`) swaps width and
 /// height (values `5..=8`), without decoding any pixels.
 fn jpeg_header_exif_swaps(bytes: &[u8]) -> Result<bool, String> {
+    jpeg_header(bytes).map(|header| header.swaps)
+}
+
+/// What a JPEG's header says, read in place: nothing is copied (an image crate decoder
+/// takes the whole file in first) and no pixel decoded.
+pub(crate) struct JpegHeader {
+    /// Whether an EXIF Orientation tag (`0x0112`) swaps width and height (`5..=8`).
+    pub(crate) swaps: bool,
+    /// The (width, height) of the first frame (`SOFn`) before the scan, as stored; `None`
+    /// without one.
+    pub(crate) stored: Option<(u32, u32)>,
+}
+
+/// [`JpegHeader`] of `bytes`, its segment framing checked up to `SOS` (see
+/// [`jpeg_header_exif_swaps`]).
+pub(crate) fn jpeg_header(bytes: &[u8]) -> Result<JpegHeader, String> {
     if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
         return Err("the file is damaged".to_owned());
     }
     let mut pos = 2usize;
     let mut swaps = false;
+    let mut stored = None;
     while pos < bytes.len() {
         while pos < bytes.len() && bytes[pos] != 0xFF {
             pos += 1;
@@ -279,9 +296,20 @@ fn jpeg_header_exif_swaps(bytes: &[u8]) -> Result<bool, String> {
                 swaps = matches!(orientation, 5..=8);
             }
         }
+        // A frame header (`SOF0`..`SOF15`; `C4`, `C8` and `CC` are other segments):
+        // length, precision, then height and width.
+        if (0xC0..=0xCF).contains(&marker)
+            && !matches!(marker, 0xC4 | 0xC8 | 0xCC)
+            && stored.is_none()
+            && seg_len >= 7
+        {
+            let height = u16::from_be_bytes([bytes[pos + 3], bytes[pos + 4]]);
+            let width = u16::from_be_bytes([bytes[pos + 5], bytes[pos + 6]]);
+            stored = Some((u32::from(width), u32::from(height)));
+        }
         pos += seg_len;
     }
-    Ok(swaps)
+    Ok(JpegHeader { swaps, stored })
 }
 
 /// Parses EXIF `APP1` payload (`Exif\0\0` + TIFF header + IFD0) for tag `0x0112`
@@ -884,11 +912,29 @@ pub mod testing {
             font: (10, 20),
         }
     }
+
+    /// A GIF of a `screen` whose one frame is `frame` (width, height) at `at` (left, top);
+    /// its image data is empty, which the header check never reads.
+    pub fn gif_with_frame(screen: (u16, u16), at: (u16, u16), frame: (u16, u16)) -> Vec<u8> {
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend_from_slice(&screen.0.to_le_bytes());
+        gif.extend_from_slice(&screen.1.to_le_bytes());
+        // A global colour table of two entries, background 0, no aspect ratio.
+        gif.extend_from_slice(&[0x80, 0, 0, 0, 0, 0, 255, 255, 255]);
+        gif.push(0x2c);
+        for value in [at.0, at.1, frame.0, frame.1] {
+            gif.extend_from_slice(&value.to_le_bytes());
+        }
+        // No local colour table; LZW minimum code size 2; no data; the trailer.
+        gif.extend_from_slice(&[0, 2, 0, 0x3b]);
+        gif
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use testing::gif_with_frame;
 
     #[test]
     fn pictures_fit_their_box_and_keep_their_shape() {
@@ -1662,23 +1708,6 @@ mod tests {
         let meta = iso_box(b"meta", &meta_payload);
 
         [ftyp, meta].concat()
-    }
-
-    /// A GIF of a `screen` whose one frame is `frame` (width, height) at `at` (left, top);
-    /// its image data is empty, which the header check never reads.
-    fn gif_with_frame(screen: (u16, u16), at: (u16, u16), frame: (u16, u16)) -> Vec<u8> {
-        let mut gif = b"GIF89a".to_vec();
-        gif.extend_from_slice(&screen.0.to_le_bytes());
-        gif.extend_from_slice(&screen.1.to_le_bytes());
-        // A global colour table of two entries, background 0, no aspect ratio.
-        gif.extend_from_slice(&[0x80, 0, 0, 0, 0, 0, 255, 255, 255]);
-        gif.push(0x2c);
-        for value in [at.0, at.1, frame.0, frame.1] {
-            gif.extend_from_slice(&value.to_le_bytes());
-        }
-        // No local colour table; LZW minimum code size 2; no data; the trailer.
-        gif.extend_from_slice(&[0, 2, 0, 0x3b]);
-        gif
     }
 
     #[test]

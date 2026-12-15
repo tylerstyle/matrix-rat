@@ -3305,6 +3305,7 @@ mod tests {
             mime: "image/png".to_owned(),
             data: data.into(),
             video: None,
+            small: None,
         };
 
         let homeserver = std::env::var("MATRIX_RAT_TEST_HOMESERVER")

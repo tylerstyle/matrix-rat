@@ -55,7 +55,7 @@ use std::time::Duration;
 use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
 
 pub use crate::files::Source;
-use crate::files::{LARGE_FILE, VideoMeta};
+use crate::files::{BrowserThumbnail, LARGE_FILE, VideoMeta};
 use crate::images::{MAX_DECODE_ALLOC, MAX_DECODE_SIDE, human_size_down, human_size_up};
 use crate::movie::Movie;
 use crate::text::sanitize_line;
@@ -327,19 +327,51 @@ pub struct Thumbnail {
 
 /// [`prepare`] for a file given as its bytes, called `name` (as shown: see
 /// [`bytes_name`]); `hint` is the type it was given with, if any. Within `limit`, as
-/// a file read from disk. Slow for a large picture (decoding, a small version): not for
-/// the worker's loop natively.
+/// a file read from disk. A picture's small version is `small` when the browser made
+/// one; natively one is made here, slow for a large picture (decoding): not for the
+/// worker's loop natively. In the browser no picture is decoded here ([`DECODE_HERE`]).
 pub fn prepare_bytes(
     name: String,
     hint: &str,
     data: &[u8],
     video: Option<&VideoMeta>,
+    small: Option<&BrowserThumbnail>,
     limit: Option<u64>,
 ) -> Result<Prepared, String> {
     if let Some(reason) = too_large(&name, data.len() as u64, limit) {
         return Err(reason);
     }
-    Ok(prepared(name, data.to_vec(), Some(hint), video))
+    let small = Small::for_bytes(small, DECODE_HERE);
+    Ok(prepared(name, data.to_vec(), Some(hint), video, small))
+}
+
+/// Whether a picture given as its bytes is decoded here for its small version. Natively
+/// yes, on a blocking thread. In the browser never: a phone's 48 MP photo would take
+/// some 150 MB of wasm memory to decode and as much again to turn upright, in a memory
+/// that never shrinks (an iPhone reloads the page). The browser makes the small version
+/// itself, outside that memory ([`small_version_box`]); without one, the picture goes
+/// with its size only.
+const DECODE_HERE: bool = !cfg!(target_family = "wasm");
+
+/// Where a picture's small version comes from.
+#[derive(Clone, Copy, Debug)]
+enum Small<'a> {
+    /// Made here, by decoding the picture.
+    Decode,
+    /// What the browser made, if anything: checked, never decoded.
+    Given(Option<&'a BrowserThumbnail>),
+}
+
+impl<'a> Small<'a> {
+    /// For a file given as its bytes, with what the browser made (`given`), where
+    /// pictures are decoded for their small version (`decode_here`) or not.
+    fn for_bytes(given: Option<&'a BrowserThumbnail>, decode_here: bool) -> Self {
+        match given {
+            Some(given) => Self::Given(Some(given)),
+            None if decode_here => Self::Decode,
+            None => Self::Given(None),
+        }
+    }
 }
 
 /// [`prepare`] or [`prepare_bytes`], whichever `source` needs: under the name the file
@@ -352,7 +384,15 @@ pub fn prepare_source(source: &Source, limit: Option<u64>) -> Result<Prepared, S
             mime,
             data,
             video,
-        } => prepare_bytes(bytes_name(name), mime, data, video.as_ref(), limit),
+            small,
+        } => prepare_bytes(
+            bytes_name(name),
+            mime,
+            data,
+            video.as_ref(),
+            small.as_ref(),
+            limit,
+        ),
         Source::Picked(file) => Err(sent_in_slices(&bytes_name(file.name()))),
     }
 }
@@ -378,8 +418,12 @@ pub fn prepare_source_as(
     match source {
         Source::Path(path) => prepare_as(path, name, limit),
         Source::Bytes {
-            mime, data, video, ..
-        } => prepare_bytes(name, mime, data, video.as_ref(), limit),
+            mime,
+            data,
+            video,
+            small,
+            ..
+        } => prepare_bytes(name, mime, data, video.as_ref(), small.as_ref(), limit),
         Source::Picked(_) => Err(sent_in_slices(&name)),
     }
 }
@@ -430,28 +474,7 @@ fn validated_video(meta: &VideoMeta) -> Option<Video> {
         .duration
         .filter(|d| !d.is_zero())
         .and_then(crate::audio::bounded_duration);
-    let thumbnail = meta.thumbnail.as_ref().and_then(|small| {
-        if small.width == 0
-            || small.height == 0
-            || small.width > THUMBNAIL.0
-            || small.height > THUMBNAIL.1
-            || small.bytes.is_empty()
-            || small.bytes.len() > MAX_VIDEO_THUMBNAIL_BYTES
-        {
-            return None;
-        }
-        let valid_magic = match small.mime {
-            "image/jpeg" => small.bytes.starts_with(&[0xff, 0xd8, 0xff]),
-            "image/png" => small.bytes.starts_with(&[0x89, b'P', b'N', b'G']),
-            _ => false,
-        };
-        valid_magic.then(|| Thumbnail {
-            bytes: small.bytes.to_vec(),
-            mime: small.mime,
-            width: small.width,
-            height: small.height,
-        })
-    });
+    let thumbnail = meta.thumbnail.as_ref().and_then(validated_thumbnail);
     Some(Video {
         width: meta.width,
         height: meta.height,
@@ -460,9 +483,41 @@ fn validated_video(meta: &VideoMeta) -> Option<Video> {
     })
 }
 
+impl BrowserThumbnail {
+    /// Whether it is within the engine's bounds for a small version: in the box, at most
+    /// [`MAX_VIDEO_THUMBNAIL_BYTES`], and a JPEG or PNG by its first bytes, as its type
+    /// says. The browser checks what it made with this as well.
+    pub fn within_bounds(&self) -> bool {
+        let magic_matches = match self.mime {
+            "image/jpeg" => self.bytes.starts_with(&[0xff, 0xd8, 0xff]),
+            "image/png" => self.bytes.starts_with(&[0x89, b'P', b'N', b'G']),
+            _ => false,
+        };
+        self.width != 0
+            && self.height != 0
+            && self.width <= THUMBNAIL.0
+            && self.height <= THUMBNAIL.1
+            && self.bytes.len() <= MAX_VIDEO_THUMBNAIL_BYTES
+            && magic_matches
+    }
+}
+
+/// A small version the browser made (a video's poster, a picture's), when it is
+/// [within bounds](BrowserThumbnail::within_bounds). `None` (and no small version, the
+/// file still sent) for anything else.
+fn validated_thumbnail(small: &BrowserThumbnail) -> Option<Thumbnail> {
+    small.within_bounds().then(|| Thumbnail {
+        bytes: small.bytes.to_vec(),
+        mime: small.mime,
+        width: small.width,
+        height: small.height,
+    })
+}
+
 /// A file's bytes, read, with what the message about it will say: its type (for a
 /// picture this app can read, by its content; else by its name, then by `hint`, then
-/// by whether it looks like text), and for a picture its size and a small version.
+/// by whether it looks like text), and for a picture its size and a small version
+/// (made here or given: `small`).
 /// A QuickTime video whose tracks an MP4 holds (an iPhone's .mov) goes as an MP4, its
 /// brand rewritten in place ([`crate::movie`]): the mautrix bridges refuse QuickTime.
 /// A video's size and length are the browser's (`video`), else read from the file; a
@@ -472,9 +527,22 @@ fn prepared(
     mut bytes: Vec<u8>,
     hint: Option<&str>,
     video: Option<&VideoMeta>,
+    small: Small<'_>,
 ) -> Prepared {
     let format = image::guess_format(&bytes).ok();
-    let picture = format.and_then(|format| picture(&bytes, format, true));
+    let picture = format.and_then(|format| match small {
+        Small::Decode => picture(&bytes, format, true),
+        Small::Given(given) => picture(&bytes, format, false).map(|mut picture| {
+            // A picture that is small already is its own small version; else only one
+            // that saves anything goes along.
+            if !fits_the_box(picture.width, picture.height) {
+                picture.thumbnail = given
+                    .and_then(validated_thumbnail)
+                    .filter(|small| small.bytes.len() < bytes.len());
+            }
+            picture
+        }),
+    });
     let mut mime = match (&picture, format) {
         (Some(_), Some(format)) => format.to_mime_type().to_owned(),
         _ => mime_type(&name, &bytes, hint),
@@ -593,39 +661,30 @@ pub fn avatar_type(name: &str, data: &[u8], limit: Option<u64>) -> Result<&'stat
 /// `None` for anything this app cannot read as a picture; it is then sent as a file
 /// of its type like any other. `small`: with a small version, when one is worth it.
 fn picture(bytes: &[u8], format: image::ImageFormat, small: bool) -> Option<Picture> {
-    use image::metadata::Orientation::{Rotate90, Rotate90FlipH, Rotate270, Rotate270FlipH};
-    // The same bounds as for pictures that are shown: beyond them a picture is sent
-    // as the file it is, without a size in pixels or a small version.
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_DECODE_SIDE);
-    limits.max_image_height = Some(MAX_DECODE_SIDE);
-    limits.max_alloc = Some(MAX_DECODE_ALLOC);
-    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
-    reader.limits(limits);
-    let mut decoder = reader.into_decoder().ok()?;
-    let (width, height) = decoder.dimensions();
-    if width == 0 || height == 0 {
-        return None;
+    if !small {
+        let Size {
+            shown: (width, height),
+            ..
+        } = size(bytes, format)?;
+        return Some(Picture {
+            width,
+            height,
+            thumbnail: None,
+        });
     }
-    let orientation = decoder
-        .orientation()
-        .unwrap_or(image::metadata::Orientation::NoTransforms);
-    let sideways = matches!(
+    let Header {
+        decoder,
+        stored: (width, height),
         orientation,
-        Rotate90 | Rotate270 | Rotate90FlipH | Rotate270FlipH
-    );
-    let (shown_width, shown_height) = if sideways {
-        (height, width)
-    } else {
-        (width, height)
-    };
+        shown: (shown_width, shown_height),
+    } = header(bytes, format)?;
     let mut picture = Picture {
         width: shown_width,
         height: shown_height,
         thumbnail: None,
     };
     // A picture that is small already is its own small version.
-    if !small || (shown_width <= THUMBNAIL.0 && shown_height <= THUMBNAIL.1) {
+    if fits_the_box(shown_width, shown_height) {
         return Some(picture);
     }
     // Whatever the file's own format, turning and scaling may need four bytes a pixel.
@@ -661,6 +720,128 @@ fn picture(bytes: &[u8], format: image::ImageFormat, small: bool) -> Option<Pict
         });
     }
     Some(picture)
+}
+
+/// A picture's header, read: nothing of its pixels is decoded.
+struct Header<D> {
+    /// Within the bounds for pictures that are shown.
+    decoder: D,
+    /// Its size as stored.
+    stored: (u32, u32),
+    /// How a camera says it is to be turned.
+    orientation: image::metadata::Orientation,
+    /// Its size as it is meant to be seen (turned upright).
+    shown: (u32, u32),
+}
+
+/// [`Header`] of `bytes` in `format`; `None` for anything this app cannot read as a
+/// picture, or beyond the bounds for pictures that are shown: such a picture is sent as
+/// the file it is, without a size in pixels or a small version.
+fn header(bytes: &[u8], format: image::ImageFormat) -> Option<Header<impl ImageDecoder + '_>> {
+    use image::metadata::Orientation::{Rotate90, Rotate90FlipH, Rotate270, Rotate270FlipH};
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_SIDE);
+    limits.max_image_height = Some(MAX_DECODE_SIDE);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC);
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+    reader.limits(limits);
+    let mut decoder = reader.into_decoder().ok()?;
+    let (width, height) = decoder.dimensions();
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let sideways = matches!(
+        orientation,
+        Rotate90 | Rotate270 | Rotate90FlipH | Rotate270FlipH
+    );
+    let shown = if sideways {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    Some(Header {
+        decoder,
+        stored: (width, height),
+        orientation,
+        shown,
+    })
+}
+
+/// A picture's size and kind, from its header alone.
+struct Size {
+    /// As it is meant to be seen (turned upright).
+    shown: (u32, u32),
+    /// Whether it has an alpha channel.
+    alpha: bool,
+}
+
+/// [`Size`] of `bytes` in `format`, within the bounds [`header`] keeps; `None` where it
+/// gives none. A JPEG's is read in place, without its decoder: that one takes the whole
+/// file in first, and in the browser a copy of a large photo stays as wasm memory for
+/// good, though only the header was wanted.
+fn size(bytes: &[u8], format: image::ImageFormat) -> Option<Size> {
+    if format != image::ImageFormat::Jpeg {
+        let header = header(bytes, format)?;
+        return Some(Size {
+            shown: header.shown,
+            alpha: header.decoder.color_type().has_alpha(),
+        });
+    }
+    let jpeg = crate::images::jpeg_header(bytes).ok()?;
+    let (width, height) = jpeg.stored?;
+    if width == 0 || height == 0 || width > MAX_DECODE_SIDE || height > MAX_DECODE_SIDE {
+        return None;
+    }
+    Some(Size {
+        shown: if jpeg.swaps {
+            (height, width)
+        } else {
+            (width, height)
+        },
+        alpha: false,
+    })
+}
+
+/// Whether a picture of this size (as it is meant to be seen) fits the box of a small
+/// version ([`THUMBNAIL`]): it is then its own small version.
+fn fits_the_box(width: u32, height: u32) -> bool {
+    width <= THUMBNAIL.0 && height <= THUMBNAIL.1
+}
+
+/// The small version the browser makes of a picture given as its bytes, before it is
+/// sent: its size, and whether it keeps an alpha channel (a PNG; else a JPEG).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SmallVersionBox {
+    /// The picture as it is meant to be seen, fitted into [`THUMBNAIL`].
+    pub width: u32,
+    pub height: u32,
+    pub alpha: bool,
+}
+
+/// What the browser makes a small version at for `bytes` ([`DECODE_HERE`]): only for a
+/// file sent as a picture (its [`size`] read as [`prepare_bytes`] reads it), larger than
+/// the box, and one the browser may decode outside wasm memory as it may a picture
+/// received ([`check_browser_bitmap_header`](crate::images::check_browser_bitmap_header):
+/// its kind, and its size within
+/// [`DecodeLimits::BROWSER_BITMAP`](crate::images::DecodeLimits::BROWSER_BITMAP), a GIF's
+/// as far as its first frame reaches). `None` otherwise: the file goes without one.
+/// Reads the header only, and copies nothing.
+pub fn small_version_box(bytes: &[u8]) -> Option<SmallVersionBox> {
+    let format = image::guess_format(bytes).ok()?;
+    let Size { shown, alpha } = size(bytes, format)?;
+    if fits_the_box(shown.0, shown.1) {
+        return None;
+    }
+    crate::images::check_browser_bitmap_header(bytes).ok()?;
+    let (width, height) = crate::images::fit_within(shown, THUMBNAIL);
+    Some(SmallVersionBox {
+        width,
+        height,
+        alpha,
+    })
 }
 
 /// Types by the end of the file name, in alphabetical order (it is searched by halving).
@@ -901,6 +1082,7 @@ pub(crate) mod tests {
             mime: mime.to_owned(),
             data: data.into(),
             video: None,
+            small: None,
         }
     }
 
@@ -1085,7 +1267,7 @@ pub(crate) mod tests {
         let scratch = Scratch::new("bytes");
         // A picture: its type and size by its content, and a small version.
         let picture = png(1600, 900);
-        let prepared = prepare_bytes("large.dat".into(), "", &picture, None, None).unwrap();
+        let prepared = prepare_bytes("large.dat".into(), "", &picture, None, None, None).unwrap();
         assert_eq!(prepared.mime, "image/png");
         assert_eq!(prepared.bytes, picture);
         let size = prepared.picture.as_ref().unwrap();
@@ -1101,7 +1283,7 @@ pub(crate) mod tests {
         );
 
         let mime = |name: &str, hint: &str, content: &[u8]| {
-            let prepared = prepare_bytes(name.into(), hint, content, None, None).unwrap();
+            let prepared = prepare_bytes(name.into(), hint, content, None, None, None).unwrap();
             assert!(prepared.picture.is_none());
             prepared.mime
         };
@@ -1154,12 +1336,12 @@ pub(crate) mod tests {
 
         // The server's limit, as for a file on disk.
         assert_eq!(
-            prepare_bytes("big.bin".into(), "", &[0; 2000], None, Some(1999))
+            prepare_bytes("big.bin".into(), "", &[0; 2000], None, None, Some(1999))
                 .err()
                 .unwrap(),
             "big.bin is too large: 2.0 kB, the server takes up to 1.9 kB"
         );
-        assert!(prepare_bytes("big.bin".into(), "", &[0; 2000], None, Some(2000)).is_ok());
+        assert!(prepare_bytes("big.bin".into(), "", &[0; 2000], None, None, Some(2000)).is_ok());
 
         // Either source, under the name it is shown with; or another.
         let source = bytes("dir/song.ogg", "audio/ogg", b"OggS....");
@@ -1274,14 +1456,14 @@ pub(crate) mod tests {
     fn video_meta_validation_enforces_bounds_and_fails_open() {
         use std::sync::Arc;
 
-        use crate::files::{VideoMeta, VideoThumbnail};
+        use crate::files::{BrowserThumbnail, VideoMeta};
 
         let jpeg: Arc<[u8]> = vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10].into();
         let valid = VideoMeta {
             width: 1920,
             height: 1080,
             duration: Some(Duration::from_millis(5_400)),
-            thumbnail: Some(VideoThumbnail {
+            thumbnail: Some(BrowserThumbnail {
                 width: 800,
                 height: 450,
                 mime: "image/jpeg",
@@ -1293,6 +1475,7 @@ pub(crate) mod tests {
             mime: "video/mp4".to_owned(),
             data: b"\x00\x00\x00\x18ftypmp42".as_slice().into(),
             video: Some(valid.clone()),
+            small: None,
         };
         // Privacy: Debug prints no raw bytes or filenames.
         assert_eq!(format!("{src:?}"), "Bytes(12 bytes)");
@@ -1322,6 +1505,7 @@ pub(crate) mod tests {
                     duration: Some(Duration::from_secs(2)),
                     thumbnail: valid.thumbnail.clone(),
                 }),
+                small: None,
             };
             assert!(prepare_source(&bad, None).unwrap().video.is_none());
         }
@@ -1336,13 +1520,14 @@ pub(crate) mod tests {
                 width: 1280,
                 height: 720,
                 duration: Some(Duration::from_secs(400_000)),
-                thumbnail: Some(VideoThumbnail {
+                thumbnail: Some(BrowserThumbnail {
                     width: THUMBNAIL.0 + 1,
                     height: 450,
                     mime: "image/jpeg",
                     bytes: jpeg.clone(),
                 }),
             }),
+            small: None,
         };
         let prep = prepare_source(&bad_thumb, None).unwrap();
         let vid = prep.video.expect("video dims still kept");
@@ -1357,13 +1542,14 @@ pub(crate) mod tests {
                 width: 640,
                 height: 360,
                 duration: Some(Duration::ZERO),
-                thumbnail: Some(VideoThumbnail {
+                thumbnail: Some(BrowserThumbnail {
                     width: 640,
                     height: 360,
                     mime: "image/jpeg",
                     bytes: b"<html>not jpeg</html>".as_slice().into(),
                 }),
             }),
+            small: None,
         };
         let prep = prepare_source(&bad_magic, None).unwrap();
         let vid = prep.video.expect("video dims still kept");
@@ -1376,6 +1562,7 @@ pub(crate) mod tests {
             mime: "video/mp4".to_owned(),
             data: png(16, 16).into(),
             video: Some(valid),
+            small: None,
         };
         let prep = prepare_source(&spoofed, None).unwrap();
         assert_eq!(prep.mime, "image/png");
@@ -1396,6 +1583,7 @@ pub(crate) mod tests {
             mime: "video/quicktime".to_owned(),
             data: original.clone().into(),
             video: None,
+            small: None,
         };
         let prep = prepare_source(&picked, None).unwrap();
         assert_eq!(prep.mime, "video/mp4");
@@ -1420,6 +1608,7 @@ pub(crate) mod tests {
                 duration: Some(Duration::from_secs(9)),
                 thumbnail: None,
             }),
+            small: None,
         };
         let prep = prepare_source(&with_meta, None).unwrap();
         assert_eq!(prep.name, "clip.mp4");
@@ -1435,6 +1624,7 @@ pub(crate) mod tests {
             mime: "video/quicktime".to_owned(),
             data: iphone_mov(b"apcn", false).into(),
             video: None,
+            small: None,
         };
         let prep = prepare_source(&prores, None).unwrap();
         assert_eq!(
@@ -1450,6 +1640,7 @@ pub(crate) mod tests {
             mime: "video/quicktime".to_owned(),
             data: pcm.clone().into(),
             video: None,
+            small: None,
         };
         let prep = prepare_source(&camera, None).unwrap();
         assert_eq!(
@@ -1465,6 +1656,7 @@ pub(crate) mod tests {
             mime: String::new(),
             data: b"not a movie at all".as_slice().into(),
             video: None,
+            small: None,
         };
         let prep = prepare_source(&fake, None).unwrap();
         assert_eq!(
@@ -1538,6 +1730,7 @@ pub(crate) mod tests {
             mime: String::new(),
             data: iphone_mov(b"avc1", false).into(),
             video: None,
+            small: None,
         };
         let prep = prepare_source(&picked, None).unwrap();
         assert_eq!(prep.mime, "video/mp4");
@@ -1548,7 +1741,7 @@ pub(crate) mod tests {
     fn a_length_the_browser_could_not_tell_is_the_files() {
         use std::sync::Arc;
 
-        use crate::files::{VideoMeta, VideoThumbnail};
+        use crate::files::{BrowserThumbnail, VideoMeta};
         use crate::movie::tests::iphone_mov;
 
         let jpeg: Arc<[u8]> = vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10].into();
@@ -1556,7 +1749,7 @@ pub(crate) mod tests {
             width: 720,
             height: 1280,
             duration,
-            thumbnail: Some(VideoThumbnail {
+            thumbnail: Some(BrowserThumbnail {
                 width: 338,
                 height: 600,
                 mime: "image/jpeg",
@@ -1568,6 +1761,7 @@ pub(crate) mod tests {
             mime: "video/quicktime".to_owned(),
             data: data.into(),
             video: Some(meta(duration)),
+            small: None,
         };
         // The browser's size and small picture, the file's length (7.5 s).
         let prep = prepare_source(&picked(iphone_mov(b"hvc1", true), None), None).unwrap();
@@ -1588,5 +1782,292 @@ pub(crate) mod tests {
         let prep = prepare_source(&picked(b"not a movie".to_vec(), None), None).unwrap();
         let video = prep.video.unwrap();
         assert_eq!((video.width, video.duration), (720, None));
+    }
+
+    /// A PNG whose header says `width`×`height` (RGB), with no pixels after it: what a
+    /// header read takes for a picture of that size, without a picture's memory.
+    fn png_header_only(width: u32, height: u32) -> Vec<u8> {
+        fn crc(bytes: &[u8]) -> u32 {
+            let mut crc = !0_u32;
+            for &byte in bytes {
+                crc ^= u32::from(byte);
+                for _ in 0..8 {
+                    crc = if crc & 1 == 1 {
+                        (crc >> 1) ^ 0xedb8_8320
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            !crc
+        }
+        fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            let start = out.len();
+            out.extend_from_slice(kind);
+            out.extend_from_slice(data);
+            let sum = crc(&out[start..]);
+            out.extend_from_slice(&sum.to_be_bytes());
+        }
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        // 8 bits, RGB, deflate, no filter method beyond the standard, not interlaced.
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+        chunk(&mut out, b"IHDR", &ihdr);
+        chunk(
+            &mut out,
+            b"IDAT",
+            &[0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01],
+        );
+        chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
+    /// A small version as the browser hands one over: JPEG by its first bytes.
+    fn browser_jpeg(width: u32, height: u32, len: usize) -> BrowserThumbnail {
+        let mut bytes = vec![0xff, 0xd8, 0xff, 0xe0];
+        bytes.resize(len.max(4), 0);
+        BrowserThumbnail {
+            width,
+            height,
+            mime: "image/jpeg",
+            bytes: bytes.into(),
+        }
+    }
+
+    /// In the browser a picture is never decoded for its small version: a phone's
+    /// photo would take its whole pixel size in wasm memory, which never shrinks. It
+    /// goes with its size, and with the browser's small version where there is one.
+    #[test]
+    fn the_browser_never_decodes_a_picture_to_send() {
+        assert!(matches!(Small::for_bytes(None, false), Small::Given(None)));
+        assert!(matches!(Small::for_bytes(None, true), Small::Decode));
+        let given = browser_jpeg(800, 466, 2_000);
+        assert!(matches!(
+            Small::for_bytes(Some(&given), true),
+            Small::Given(Some(_))
+        ));
+
+        let large = png(1200, 700);
+        // Natively: decoded here, a small version made.
+        let made = prepared("a.png".to_owned(), large.clone(), None, None, Small::Decode);
+        let picture = made.picture.unwrap();
+        assert_eq!((picture.width, picture.height), (1200, 700));
+        assert!(picture.thumbnail.is_some());
+        // Not decoded: the size from the header, no small version.
+        let header_only = prepared(
+            "a.png".to_owned(),
+            large.clone(),
+            None,
+            None,
+            Small::Given(None),
+        );
+        assert_eq!(header_only.mime, "image/png");
+        let picture = header_only.picture.unwrap();
+        assert_eq!((picture.width, picture.height), (1200, 700));
+        assert!(picture.thumbnail.is_none());
+        // The browser's small version goes along as it was made.
+        let with_small = prepared(
+            "a.png".to_owned(),
+            large,
+            None,
+            None,
+            Small::Given(Some(&given)),
+        );
+        let small = with_small.picture.unwrap().thumbnail.unwrap();
+        assert_eq!(
+            (small.width, small.height, small.mime, small.bytes.len()),
+            (800, 466, "image/jpeg", 2_000)
+        );
+    }
+
+    /// The browser's small version of a picture is checked as a video's poster is, and
+    /// goes only if it saves anything; a picture small enough is its own.
+    #[test]
+    fn a_small_version_from_the_browser_is_checked() {
+        let large = png(1200, 700);
+        let kept = |small: &BrowserThumbnail| {
+            prepared(
+                "a.png".to_owned(),
+                large.clone(),
+                None,
+                None,
+                Small::Given(Some(small)),
+            )
+            .picture
+            .unwrap()
+            .thumbnail
+            .is_some()
+        };
+        assert!(kept(&browser_jpeg(800, 466, 2_000)));
+        // Outside the box, empty, too large, or not the type it says.
+        assert!(!kept(&browser_jpeg(THUMBNAIL.0 + 1, 466, 2_000)));
+        assert!(!kept(&browser_jpeg(0, 466, 2_000)));
+        assert!(!kept(&BrowserThumbnail {
+            bytes: Vec::new().into(),
+            ..browser_jpeg(800, 466, 2_000)
+        }));
+        assert!(!kept(&browser_jpeg(
+            800,
+            466,
+            MAX_VIDEO_THUMBNAIL_BYTES + 1
+        )));
+        assert!(!kept(&BrowserThumbnail {
+            mime: "image/png",
+            ..browser_jpeg(800, 466, 2_000)
+        }));
+        assert!(!kept(&BrowserThumbnail {
+            mime: "image/webp",
+            ..browser_jpeg(800, 466, 2_000)
+        }));
+        // No smaller than the picture itself: not worth sending along.
+        assert!(!kept(&browser_jpeg(800, 466, large.len())));
+        // A picture that fits the box is its own small version.
+        let fits = prepared(
+            "b.png".to_owned(),
+            png(400, 300),
+            None,
+            None,
+            Small::Given(Some(&browser_jpeg(400, 300, 100))),
+        );
+        assert!(fits.picture.unwrap().thumbnail.is_none());
+        // Through the source the browser hands over.
+        let source = Source::Bytes {
+            name: "c.png".to_owned(),
+            mime: "image/png".to_owned(),
+            data: png(1200, 700).into(),
+            video: None,
+            small: Some(browser_jpeg(800, 466, 2_000)),
+        };
+        let small = prepare_source(&source, None)
+            .unwrap()
+            .picture
+            .unwrap()
+            .thumbnail
+            .unwrap();
+        assert_eq!((small.width, small.height), (800, 466));
+    }
+
+    /// What the browser makes a small version at: read from the header alone, only for
+    /// a picture sent as one, larger than the box and within what the browser decodes.
+    #[test]
+    fn the_small_version_box_comes_from_the_header() {
+        assert_eq!(
+            small_version_box(&png(1200, 700)),
+            Some(SmallVersionBox {
+                width: 800,
+                height: 466,
+                alpha: true,
+            })
+        );
+        let mut jpeg = Vec::new();
+        crate::images::demo_picture(600, 1200)
+            .to_rgb8()
+            .write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(
+                &mut jpeg, 80,
+            ))
+            .unwrap();
+        assert_eq!(
+            small_version_box(&jpeg),
+            Some(SmallVersionBox {
+                width: 300,
+                height: 600,
+                alpha: false,
+            })
+        );
+        // Its own small version, or no picture at all.
+        assert_eq!(small_version_box(&png(800, 600)), None);
+        assert_eq!(small_version_box(b"just some text"), None);
+        // A 48 MP photo (8064×6048): its header alone, the box as for any.
+        assert_eq!(
+            small_version_box(&png_header_only(8064, 6048)),
+            Some(SmallVersionBox {
+                width: 800,
+                height: 600,
+                alpha: false,
+            })
+        );
+        // Beyond what the browser decodes outside wasm memory (50 MP): none.
+        assert_eq!(small_version_box(&png_header_only(8192, 6400)), None);
+
+        // A photo taken with the camera on its side: the box as it is meant to be seen.
+        assert_eq!(
+            small_version_box(&turned(&jpeg_of(1200, 700))),
+            Some(SmallVersionBox {
+                width: 350,
+                height: 600,
+                alpha: false,
+            })
+        );
+
+        // A GIF is decoded as far as its first frame reaches, past its screen if so: a
+        // small screen with a frame beyond 50 MP has none.
+        use crate::images::testing::gif_with_frame;
+        assert_eq!(
+            small_version_box(&gif_with_frame((1000, 1000), (0, 0), (1000, 1000))),
+            Some(SmallVersionBox {
+                width: 600,
+                height: 600,
+                alpha: true,
+            })
+        );
+        assert_eq!(
+            small_version_box(&gif_with_frame((1000, 1000), (0, 0), (16_000, 16_000))),
+            None
+        );
+    }
+
+    /// A JPEG of `width`×`height`, as a camera might store it.
+    fn jpeg_of(width: u32, height: u32) -> Vec<u8> {
+        let mut jpeg = Vec::new();
+        crate::images::demo_picture(width, height)
+            .to_rgb8()
+            .write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(
+                &mut jpeg, 80,
+            ))
+            .unwrap();
+        jpeg
+    }
+
+    /// `jpeg` with an EXIF note that it is to be turned by 90 degrees to be seen.
+    fn turned(jpeg: &[u8]) -> Vec<u8> {
+        let mut turned = jpeg[..2].to_vec();
+        turned.extend(b"\xff\xe1\x00\x22Exif\0\0II*\0\x08\0\0\0\x01\0");
+        turned.extend(b"\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0");
+        turned.extend(&jpeg[2..]);
+        turned
+    }
+
+    /// A JPEG's size is read in place, without the decoder (which copies the whole file
+    /// first), and comes out as the decoder's: turned as it is meant to be seen, and
+    /// none beyond the bounds or without a frame.
+    #[test]
+    fn a_jpegs_size_is_read_in_place_as_its_decoder_reads_it() {
+        use image::ImageFormat::Jpeg;
+        let shown = |bytes: &[u8]| size(bytes, Jpeg).map(|size| (size.shown, size.alpha));
+        let decoder = |bytes: &[u8]| header(bytes, Jpeg).map(|header| (header.shown, false));
+        for jpeg in [
+            jpeg_of(40, 20),
+            turned(&jpeg_of(40, 20)),
+            jpeg_of(1200, 700),
+        ] {
+            assert!(shown(&jpeg).is_some());
+            assert_eq!(shown(&jpeg), decoder(&jpeg));
+        }
+        assert_eq!(shown(&turned(&jpeg_of(40, 20))), Some(((20, 40), false)));
+        // A frame wider than any picture shown, by its header.
+        let mut wide = jpeg_of(40, 20);
+        let frame = wide
+            .windows(2)
+            .position(|marker| marker == [0xff, 0xc0])
+            .unwrap();
+        wide[frame + 7..frame + 9].copy_from_slice(&(MAX_DECODE_SIDE as u16 + 1).to_be_bytes());
+        assert_eq!(shown(&wide), None);
+        assert_eq!(decoder(&wide), None);
+        // Cut before its frame, or not a JPEG: nothing.
+        assert_eq!(shown(&jpeg_of(40, 20)[..frame]), None);
+        assert_eq!(shown(b"\xff\xd8 not much"), None);
     }
 }

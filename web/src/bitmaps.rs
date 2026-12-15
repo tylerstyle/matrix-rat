@@ -222,11 +222,19 @@ mod dom_impl {
         mime: &'static str,
         target: (u32, u32),
     ) -> Result<ImageBitmap, String> {
-        let window = dom::window().ok_or_else(|| "could not be loaded".to_owned())?;
         let blob = make_blob(&bytes, mime)?;
         drop(bytes);
+        decode_blob_bitmap(&blob, target).await
+    }
 
-        let bitmap = decode_blob_with_options(&window, &blob, target).await?;
+    /// [`decode_bitmap`] for a `Blob` the page holds already (a picked `File`): nothing of
+    /// it passes through wasm memory, and the browser reads it where it keeps it.
+    pub(crate) async fn decode_blob_bitmap(
+        blob: &Blob,
+        target: (u32, u32),
+    ) -> Result<ImageBitmap, String> {
+        let window = dom::window().ok_or_else(|| "could not be loaded".to_owned())?;
+        let bitmap = decode_blob_with_options(&window, blob, target).await?;
         let (bw, bh) = (bitmap.width(), bitmap.height());
         if bw == 0 || bh == 0 {
             bitmap.close();
@@ -272,23 +280,38 @@ mod dom_impl {
             .map_err(|_| "could not be loaded".to_owned())
     }
 
+    /// The oversized bitmap and the canvas it is drawn smaller on: closed and emptied on
+    /// every way out, a dropped future's too (an upload's small version is made under a
+    /// timeout).
+    struct Scratch {
+        source: ImageBitmap,
+        canvas: Option<HtmlCanvasElement>,
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            self.source.close();
+            if let Some(canvas) = &self.canvas {
+                canvas.set_width(0);
+                canvas.set_height(0);
+            }
+        }
+    }
+
     async fn rescale_bitmap_via_canvas(
         window: &Window,
         source: ImageBitmap,
         (rw, rh): (u32, u32),
     ) -> Result<ImageBitmap, String> {
-        let Some(doc) = dom::document() else {
-            source.close();
-            return Err("could not be loaded".to_owned());
+        let mut scratch = Scratch {
+            source,
+            canvas: None,
         };
-        let Ok(el) = doc.create_element("canvas") else {
-            source.close();
-            return Err("could not be loaded".to_owned());
-        };
-        let Ok(canvas) = el.dyn_into::<HtmlCanvasElement>() else {
-            source.close();
-            return Err("could not be loaded".to_owned());
-        };
+        let canvas = dom::document()
+            .and_then(|doc| doc.create_element("canvas").ok())
+            .and_then(|el| el.dyn_into::<HtmlCanvasElement>().ok())
+            .ok_or_else(|| "could not be loaded".to_owned())?;
+        scratch.canvas = Some(canvas.clone());
         canvas.set_width(rw);
         canvas.set_height(rh);
         let drew = (|| -> Option<()> {
@@ -300,7 +323,7 @@ mod dom_impl {
                 &JsValue::from_str("high"),
             );
             ctx.draw_image_with_image_bitmap_and_dw_and_dh(
-                &source,
+                &scratch.source,
                 0.0,
                 0.0,
                 f64::from(rw),
@@ -309,21 +332,15 @@ mod dom_impl {
             .ok()
         })();
         if drew.is_none() {
-            source.close();
-            canvas.set_width(0);
-            canvas.set_height(0);
             return Err("could not be loaded".to_owned());
         }
-        let promise_res = window.create_image_bitmap_with_html_canvas_element(&canvas);
-        let val_res = match promise_res {
+        let val_res = match window.create_image_bitmap_with_html_canvas_element(&canvas) {
             Ok(promise) => JsFuture::from(promise).await,
             Err(err) => Err(err),
         };
         // Close the oversized source bitmap and zero the temporary canvas only after
         // `createImageBitmap(&canvas)` finishes reading it.
-        source.close();
-        canvas.set_width(0);
-        canvas.set_height(0);
+        drop(scratch);
         let val = val_res.map_err(|_| "could not be loaded".to_owned())?;
         let bitmap = val
             .dyn_into::<ImageBitmap>()
@@ -337,7 +354,7 @@ mod dom_impl {
 }
 
 #[cfg(target_family = "wasm")]
-pub(crate) use dom_impl::{BitmapStore, decode_bitmap};
+pub(crate) use dom_impl::{BitmapStore, decode_bitmap, decode_blob_bitmap};
 
 #[cfg(test)]
 mod tests {

@@ -16,7 +16,9 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use js_sys::{Function, Object, Promise, Reflect, Uint8Array};
-use matrix_rat_engine::engine::{Instant, VideoMeta, sleep_until, timeout};
+use matrix_rat_engine::engine::{
+    Instant, MAX_VIDEO_THUMBNAIL_BYTES, VideoMeta, sleep_until, timeout,
+};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
@@ -27,7 +29,7 @@ use web_sys::{
 
 use crate::dom;
 use crate::video_poster::{
-    self, ENCODE_RESERVE, FRAME_WAIT, JPEG_QUALITY, POSTER_MIME, POSTER_TIMEOUT,
+    self, ENCODE_RESERVE, FRAME_WAIT, JPEG_QUALITY, POSTER_MIME, POSTER_TIMEOUT, PROBE,
 };
 
 /// `HTMLMediaElement.HAVE_METADATA` (`readyState >= 1`).
@@ -41,6 +43,7 @@ struct VideoCleanup {
     url: Option<String>,
     video: Option<HtmlVideoElement>,
     canvas: Option<HtmlCanvasElement>,
+    probe: Option<HtmlCanvasElement>,
 }
 
 impl Drop for VideoCleanup {
@@ -52,7 +55,10 @@ impl Drop for VideoCleanup {
                 video.load();
             }
         }
-        if let Some(canvas) = self.canvas.take() {
+        for canvas in [self.canvas.take(), self.probe.take()]
+            .into_iter()
+            .flatten()
+        {
             canvas.set_width(0);
             canvas.set_height(0);
         }
@@ -140,10 +146,23 @@ async fn wait_video_event(
     matches!(result, Ok(Ok(val)) if val.as_bool() == Some(true))
 }
 
-/// Encodes `canvas` as JPEG within `deadline`. Uses `Closure::once_into_js` so that even
-/// if `timeout` fires before `toBlob`'s browser callback runs, the eventual invocation is
-/// a safe no-op that frees itself without panicking.
+/// Encodes `canvas` as JPEG within `deadline`: [`canvas_to_bytes`].
 async fn canvas_to_jpeg(canvas: &HtmlCanvasElement, deadline: Instant) -> Option<Vec<u8>> {
+    canvas_to_bytes(canvas, POSTER_MIME, JPEG_QUALITY, deadline).await
+}
+
+/// Encodes `canvas` as `mime` (`quality` for a JPEG) within `deadline`; `None` past it,
+/// and for an encoding larger than a small version may be
+/// ([`MAX_VIDEO_THUMBNAIL_BYTES`]), which is then never copied into wasm memory. Uses
+/// `Closure::once_into_js` so that even if `timeout` fires before `toBlob`'s browser
+/// callback runs, the eventual invocation is a safe no-op that frees itself without
+/// panicking.
+pub(crate) async fn canvas_to_bytes(
+    canvas: &HtmlCanvasElement,
+    mime: &str,
+    quality: f64,
+    deadline: Instant,
+) -> Option<Vec<u8>> {
     let now = Instant::now();
     if now >= deadline {
         return None;
@@ -160,8 +179,8 @@ async fn canvas_to_jpeg(canvas: &HtmlCanvasElement, deadline: Instant) -> Option
     canvas
         .to_blob_with_type_and_encoder_options(
             callback.unchecked_ref(),
-            POSTER_MIME,
-            &JsValue::from_f64(JPEG_QUALITY),
+            mime,
+            &JsValue::from_f64(quality),
         )
         .ok()?;
     let blob_val = timeout(remaining, JsFuture::from(promise))
@@ -169,6 +188,9 @@ async fn canvas_to_jpeg(canvas: &HtmlCanvasElement, deadline: Instant) -> Option
         .ok()?
         .ok()?;
     let blob: Blob = blob_val.dyn_into().ok()?;
+    if blob.size() > MAX_VIDEO_THUMBNAIL_BYTES as f64 {
+        return None;
+    }
     let now = Instant::now();
     if now >= deadline {
         return None;
@@ -193,6 +215,7 @@ pub(crate) async fn extract(file: &File) -> Option<VideoMeta> {
         url: Some(url.clone()),
         video: Some(video.clone()),
         canvas: None,
+        probe: None,
     };
 
     // Detached muted inline video: required by iOS Safari to decode frames off-screen
@@ -333,6 +356,21 @@ fn draw_picture(ctx: &CanvasRenderingContext2d, video: &HtmlVideoElement, w: f64
         .is_ok_and(|img| !video_poster::is_blank_frame(&img.data()))
 }
 
+/// Whether the current frame of `video` shows a picture, checked small on `probe`
+/// ([`PROBE`]); if it does, it is drawn on `poster` at `w`×`h` at once: the same frame,
+/// as nothing else runs in between.
+fn take_frame(
+    probe: &CanvasRenderingContext2d,
+    poster: &CanvasRenderingContext2d,
+    video: &HtmlVideoElement,
+    (w, h): (f64, f64),
+) -> bool {
+    draw_picture(probe, video, f64::from(PROBE.0), f64::from(PROBE.1))
+        && poster
+            .draw_image_with_html_video_element_and_dw_and_dh(video, 0.0, 0.0, w, h)
+            .is_ok()
+}
+
 /// Seeks a frame of the loaded `video`, draws it at `size` on an off-screen `<canvas>`
 /// (handed to `cleanup`) and encodes it as JPEG, all before `deadline`; `None` on any
 /// failure, and when no frame with a picture came in time (a black poster is worse than
@@ -374,30 +412,42 @@ async fn poster_frame(
         let _ = wait_video_event(video, &["loadeddata", "canplay"], short(500), || {}).await;
     }
 
-    let canvas: HtmlCanvasElement = document.create_element("canvas").ok()?.dyn_into().ok()?;
-    cleanup.canvas = Some(canvas.clone());
-    canvas.set_width(thumb_w);
-    canvas.set_height(thumb_h);
-    // Each check reads the pixels back: a canvas kept in memory does that fastest.
+    // Each check reads a frame's pixels back: on a small canvas kept in memory, which
+    // does that fastest. A frame with a picture is then drawn once at the poster's size.
+    let probe: HtmlCanvasElement = document.create_element("canvas").ok()?.dyn_into().ok()?;
+    cleanup.probe = Some(probe.clone());
+    probe.set_width(PROBE.0);
+    probe.set_height(PROBE.1);
     let options = Object::new();
     let _ = Reflect::set(
         &options,
         &JsValue::from_str("willReadFrequently"),
         &JsValue::TRUE,
     );
-    let ctx: CanvasRenderingContext2d = canvas
+    let probe_ctx: CanvasRenderingContext2d = probe
         .get_context_with_context_options("2d", &options)
         .ok()??
         .dyn_into()
         .ok()?;
-    let (w, h) = (f64::from(thumb_w), f64::from(thumb_h));
+    // Scaled down this far, the frame's pixels are averaged, not picked.
+    let _ = Reflect::set(
+        probe_ctx.as_ref(),
+        &JsValue::from_str("imageSmoothingQuality"),
+        &JsValue::from_str("high"),
+    );
+    let canvas: HtmlCanvasElement = document.create_element("canvas").ok()?.dyn_into().ok()?;
+    cleanup.canvas = Some(canvas.clone());
+    canvas.set_width(thumb_w);
+    canvas.set_height(thumb_h);
+    let ctx: CanvasRenderingContext2d = canvas.get_context("2d").ok()??.dyn_into().ok()?;
+    let size = (f64::from(thumb_w), f64::from(thumb_h));
 
     // First the seeked frame, once the browser says it is presented (or a short wait);
     // without data there is nothing to draw, so straight on to playing.
     let mut found = false;
     if video.ready_state() >= HAVE_CURRENT_DATA {
         wait_frame(video, (Instant::now() + FRAME_WAIT).min(frames_until)).await;
-        found = draw_picture(&ctx, video, w, h);
+        found = take_frame(&probe_ctx, &ctx, video, size);
     }
 
     if !found && video.error().is_none() && Instant::now() < frames_until {
@@ -419,7 +469,7 @@ async fn poster_frame(
                 && Instant::now() < frames_until
             {
                 wait_frame(video, (Instant::now() + FRAME_WAIT).min(frames_until)).await;
-                found = draw_picture(&ctx, video, w, h);
+                found = take_frame(&probe_ctx, &ctx, video, size);
             }
             let _ = video.pause();
         }

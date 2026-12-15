@@ -567,7 +567,7 @@ mod tests {
 
     #[test]
     fn video_source_populates_base_video_info_and_thumbnail_and_fails_open() {
-        use crate::files::{VideoMeta, VideoThumbnail};
+        use crate::files::{BrowserThumbnail, VideoMeta};
 
         let poster_bytes: Arc<[u8]> = vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46].into();
         let with_poster: OutgoingFile = Source::Bytes {
@@ -578,13 +578,14 @@ mod tests {
                 width: 1280,
                 height: 720,
                 duration: Some(Duration::from_millis(3_500)),
-                thumbnail: Some(VideoThumbnail {
+                thumbnail: Some(BrowserThumbnail {
                     width: 800,
                     height: 450,
                     mime: "image/jpeg",
                     bytes: poster_bytes.clone(),
                 }),
             }),
+            small: None,
         }
         .into();
         let (told, source, mime, config) = ready(with_poster, None).unwrap();
@@ -616,6 +617,7 @@ mod tests {
             mime: "video/mp4".to_owned(),
             data: b"not-a-valid-mp4".as_slice().into(),
             video: None,
+            small: None,
         }
         .into();
         let (told, _, mime, config) = ready(fail_open, None).unwrap();
@@ -841,6 +843,7 @@ mod tests {
                 mime: mime.to_owned(),
                 data: data.into(),
                 video: None,
+                small: None,
             }
             .into()
         };
@@ -1160,6 +1163,7 @@ mod tests {
                 mime: mime.to_owned(),
                 data: data.into(),
                 video: None,
+                small: None,
             }
             .into()
         };

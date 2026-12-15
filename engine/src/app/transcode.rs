@@ -787,6 +787,7 @@ mod tests {
                 mime: "video/quicktime".to_owned(),
                 data: b"movie".as_slice().into(),
                 video: None,
+                small: None,
             },
             name: "IMG_0042.MOV".to_owned(),
             size: 5,

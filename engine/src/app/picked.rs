@@ -267,6 +267,7 @@ mod tests {
             mime: String::new(),
             data: data.into(),
             video: None,
+            small: None,
         })
     }
 

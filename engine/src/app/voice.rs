@@ -202,6 +202,7 @@ impl VoiceNote {
                 mime: "audio/ogg".to_owned(),
                 data: Arc::clone(bytes),
                 video: None,
+                small: None,
             },
         }
     }

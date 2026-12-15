@@ -105,9 +105,11 @@ pub const BROWSER_SEND_LIMIT: u64 = 100 * 1024 * 1024;
 /// price: a file over 20 MB is tried again only while the page stays open.
 pub const BIG_FILE: u64 = 20 * 1000 * 1000;
 
-/// Poster thumbnail extracted from a video frame in the browser before upload.
+/// A small version the browser made before upload, outside wasm memory: a video's poster
+/// (a frame of it), or a large picture's thumbnail (`crate::upload::small_version_box`).
+/// Checked against the engine's bounds before it is sent.
 #[derive(Clone, PartialEq, Eq)]
-pub struct VideoThumbnail {
+pub struct BrowserThumbnail {
     pub width: u32,
     pub height: u32,
     pub mime: &'static str,
@@ -115,9 +117,9 @@ pub struct VideoThumbnail {
 }
 
 /// Hand-written: thumbnail bytes are message content; print dimensions and length only.
-impl std::fmt::Debug for VideoThumbnail {
+impl std::fmt::Debug for BrowserThumbnail {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("VideoThumbnail")
+        f.debug_struct("BrowserThumbnail")
             .field("width", &self.width)
             .field("height", &self.height)
             .field("mime", &self.mime)
@@ -133,7 +135,7 @@ pub struct VideoMeta {
     pub width: u32,
     pub height: u32,
     pub duration: Option<Duration>,
-    pub thumbnail: Option<VideoThumbnail>,
+    pub thumbnail: Option<BrowserThumbnail>,
 }
 
 /// Hand-written: print only bounds/shape, never thumbnail bytes.
@@ -171,6 +173,10 @@ pub enum Source {
         /// Optional video dimensions, duration and poster frame extracted in the browser
         /// when the picked file is a video (fail-open: `None` on any decode/codec failure).
         video: Option<VideoMeta>,
+        /// A large picture's small version, made by the browser (`None` natively, for a
+        /// picture small enough to be its own, and whenever the browser could not):
+        /// in the browser no picture is decoded in wasm for one.
+        small: Option<BrowserThumbnail>,
     },
     /// A file larger than [`BIG_FILE`] that the browser picked: it holds the file, read
     /// in slices only as it is sent.

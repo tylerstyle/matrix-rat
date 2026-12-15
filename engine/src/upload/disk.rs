@@ -7,8 +7,8 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use super::{
-    Chosen, Completion, FALLBACK_LIMIT, Prepared, Source, display_name, prepared, shell_words,
-    too_large, unreadable,
+    Chosen, Completion, FALLBACK_LIMIT, Prepared, Small, Source, display_name, prepared,
+    shell_words, too_large, unreadable,
 };
 
 /// A paste longer than this is text, whatever it looks like.
@@ -235,7 +235,7 @@ pub fn prepare_as(path: &Path, name: String, limit: Option<u64>) -> Result<Prepa
     if let Some(reason) = too_large(&name, bytes.len() as u64, limit) {
         return Err(reason);
     }
-    Ok(prepared(name, bytes, None, None))
+    Ok(prepared(name, bytes, None, None, Small::Decode))
 }
 
 #[cfg(test)]
