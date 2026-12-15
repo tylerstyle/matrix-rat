@@ -1143,41 +1143,92 @@ fn cacheable(len: usize) -> bool {
     len <= super::media_store::SMALL
 }
 
+/// Native `SqliteMediaStore`'s default retention policy drops files above 20 MiB; skip
+/// cloning larger downloads before `add_media_content` so large videos/files are not
+/// duplicated in RAM only to be rejected by the store.
 #[cfg(not(target_family = "wasm"))]
-fn cacheable(_len: usize) -> bool {
-    true
+const NATIVE_CACHE_MAX_BYTES: usize = 20 * 1024 * 1024;
+
+#[cfg(not(target_family = "wasm"))]
+fn cacheable(len: usize) -> bool {
+    len <= NATIVE_CACHE_MAX_BYTES
 }
 
-/// Decrypts an AES-256-CTR Matrix attachment in [`DECRYPT_CHUNK`] slices, verifying its
-/// SHA-256 digest at EOF. On `wasm32` this yields to the browser event loop between
-/// slices so Close/Esc and `CancelVideo` stay responsive and can abort mid-file.
-async fn decrypt_media(ciphertext: Vec<u8>, info: MediaEncryptionInfo) -> Result<Vec<u8>, Refused> {
-    let cipher_len = ciphertext.len();
-    let mut input = std::io::Cursor::new(ciphertext);
-    let mut reader = match AttachmentDecryptor::new(&mut input, info) {
-        Ok(reader) => reader,
-        Err(_) => {
-            tracing::debug!("could not decrypt media");
+/// Chunked AES-256-CTR attachment decryptor shared across native (`spawn_blocking`) and
+/// `wasm32` (yielding between slices) so verification and EOF probing live in one place.
+struct DecryptState<'a> {
+    reader: AttachmentDecryptor<'a, std::io::Cursor<Vec<u8>>>,
+    plain: Vec<u8>,
+    cipher_len: usize,
+    written: usize,
+}
+
+impl<'a> DecryptState<'a> {
+    fn new(
+        input: &'a mut std::io::Cursor<Vec<u8>>,
+        info: MediaEncryptionInfo,
+    ) -> Result<Self, Refused> {
+        let cipher_len = input.get_ref().len();
+        let reader = match AttachmentDecryptor::new(input, info) {
+            Ok(reader) => reader,
+            Err(_) => {
+                tracing::debug!("could not decrypt media");
+                return Err(Refused::Failed);
+            }
+        };
+        let mut plain = Vec::new();
+        if plain.try_reserve_exact(cipher_len).is_err() {
+            tracing::debug!("could not allocate buffer to decrypt media");
             return Err(Refused::Failed);
         }
-    };
-    let mut plain = Vec::new();
-    if plain.try_reserve_exact(cipher_len).is_err() {
-        tracing::debug!("could not allocate buffer to decrypt media");
-        return Err(Refused::Failed);
+        Ok(Self {
+            reader,
+            plain,
+            cipher_len,
+            written: 0,
+        })
     }
-    let mut written = 0usize;
-    while written < cipher_len {
-        let end = written.saturating_add(DECRYPT_CHUNK).min(cipher_len);
-        plain.resize(end, 0);
-        let mut chunk_done = written;
-        while chunk_done < end {
-            match reader.read(&mut plain[chunk_done..end]) {
-                Ok(0) => {
-                    plain.truncate(chunk_done);
-                    return Ok(plain);
+
+    /// Decrypts the next [`DECRYPT_CHUNK`] slice; returns `Ok(true)` if more chunks remain,
+    /// or `Ok(false)` once EOF has been reached and SHA-256 verified.
+    fn step(&mut self) -> Result<bool, Refused> {
+        if self.written < self.cipher_len {
+            let end = self
+                .written
+                .saturating_add(DECRYPT_CHUNK)
+                .min(self.cipher_len);
+            self.plain.resize(end, 0);
+            let mut chunk_done = self.written;
+            while chunk_done < end {
+                match self.reader.read(&mut self.plain[chunk_done..end]) {
+                    Ok(0) => {
+                        self.plain.truncate(chunk_done);
+                        self.written = chunk_done;
+                        return Ok(false);
+                    }
+                    Ok(n) => chunk_done += n,
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        tracing::debug!("could not decrypt media");
+                        return Err(Refused::Failed);
+                    }
                 }
-                Ok(n) => chunk_done += n,
+            }
+            self.written = chunk_done;
+            if self.written < self.cipher_len {
+                return Ok(true);
+            }
+        }
+        // Probe EOF without growing `plain` so `AttachmentDecryptor` runs its final SHA-256
+        // verification (plaintext length equals ciphertext length under AES-256-CTR).
+        let mut probe = [0u8; 64];
+        loop {
+            match self.reader.read(&mut probe) {
+                Ok(0) => return Ok(false),
+                Ok(_) => {
+                    tracing::debug!("decrypted media exceeded ciphertext length");
+                    return Err(Refused::Failed);
+                }
                 Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => {
                     tracing::debug!("could not decrypt media");
@@ -1185,32 +1236,38 @@ async fn decrypt_media(ciphertext: Vec<u8>, info: MediaEncryptionInfo) -> Result
                 }
             }
         }
-        written = chunk_done;
-        #[cfg(target_family = "wasm")]
-        if written < cipher_len {
-            rt::yield_turn().await;
-        }
     }
-    // Probe EOF without growing `plain` so `AttachmentDecryptor` runs its final SHA-256
-    // verification (plaintext length equals ciphertext length under AES-256-CTR).
-    let mut probe = [0u8; 64];
-    loop {
-        match reader.read(&mut probe) {
-            Ok(0) => break,
-            Ok(_) => {
-                tracing::debug!("decrypted media exceeded ciphertext length");
-                return Err(Refused::Failed);
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => {
-                tracing::debug!("could not decrypt media");
-                return Err(Refused::Failed);
-            }
-        }
+
+    fn finish(self) -> Vec<u8> {
+        self.plain
     }
-    drop(reader);
-    drop(input);
-    Ok(plain)
+}
+
+/// Decrypts an AES-256-CTR Matrix attachment on a blocking pool thread on native targets
+/// so large attachments never pin a Tokio async worker thread.
+#[cfg(not(target_family = "wasm"))]
+async fn decrypt_media(ciphertext: Vec<u8>, info: MediaEncryptionInfo) -> Result<Vec<u8>, Refused> {
+    tokio::task::spawn_blocking(move || {
+        let mut input = std::io::Cursor::new(ciphertext);
+        let mut state = DecryptState::new(&mut input, info)?;
+        while state.step()? {}
+        Ok(state.finish())
+    })
+    .await
+    .unwrap_or(Err(Refused::Failed))
+}
+
+/// Decrypts an AES-256-CTR Matrix attachment in [`DECRYPT_CHUNK`] slices, verifying its
+/// SHA-256 digest at EOF. On `wasm32` this yields to the browser event loop between
+/// slices so Close/Esc and `CancelVideo` stay responsive and can abort mid-file.
+#[cfg(target_family = "wasm")]
+async fn decrypt_media(ciphertext: Vec<u8>, info: MediaEncryptionInfo) -> Result<Vec<u8>, Refused> {
+    let mut input = std::io::Cursor::new(ciphertext);
+    let mut state = DecryptState::new(&mut input, info)?;
+    while state.step()? {
+        rt::yield_turn().await;
+    }
+    Ok(state.finish())
 }
 
 /// A small version if there is one (unless the whole file is wanted), else the file.
@@ -1584,6 +1641,18 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn native_cacheable_caps_at_media_store_limit() {
+        let sdk_default = matrix_sdk_base::media::store::MediaRetentionPolicy::default()
+            .max_file_size
+            .expect("SDK default media retention policy caps single files");
+        assert_eq!(NATIVE_CACHE_MAX_BYTES as u64, sdk_default);
+        assert!(cacheable(0));
+        assert!(cacheable(NATIVE_CACHE_MAX_BYTES));
+        assert!(!cacheable(NATIVE_CACHE_MAX_BYTES + 1));
     }
 
     #[tokio::test(flavor = "multi_thread")]

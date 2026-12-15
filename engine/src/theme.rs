@@ -487,6 +487,13 @@ impl Theme {
         }
     }
 
+    /// Whether RGB colours pass through unchanged (neither `NO_COLOR` nor 256-colour
+    /// downgrade is active).
+    #[cfg(any(not(target_family = "wasm"), test))]
+    pub fn is_truecolor(&self) -> bool {
+        !self.no_color && !self.low_color
+    }
+
     /// For `NO_COLOR`: every colour goes, and what a background said (this is selected,
     /// this is a badge) is said by reversing or underlining instead. Bold, italic and
     /// the like stay.

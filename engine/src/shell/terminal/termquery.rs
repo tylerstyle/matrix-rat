@@ -12,31 +12,34 @@ use std::time::Duration;
 use crate::theme::ColorScheme;
 use crate::time::Instant;
 
-/// Five questions in one write:
+/// Six questions in one write:
 /// - the kitty graphics protocol, by asking it to check a one-pixel picture (`i=31`);
 /// - the same with a compressed pixel (`i=32`), for compressed transmissions;
+/// - the kitty keyboard protocol (`CSI ? u`);
 /// - the size of a cell in pixels (`CSI 16 t`);
-/// - the desktop colour-scheme report (`CSI ? 996 n`);
 /// - the terminal's background colour (`OSC 11`).
 ///
 /// The device attributes request (`CSI c`) comes last because every terminal answers
 /// it: its reply means the others have been answered or ignored.
 const QUERY: &[u8] = b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\
 \x1b_Gi=32,s=1,v=1,a=q,t=d,f=24,o=z;eJxjYGAAAAADAAE=\x1b\\\
-\x1b[16t\x1b]11;?\x1b\\\x1b[c";
+\x1b[?u\x1b[16t\x1b]11;?\x1b\\\x1b[c";
 
-/// Same graphics + cell probe without appearance queries, when the desktop portal
-/// already supplied an initial dark/light preference.
+/// Same graphics + keyboard + cell probe without appearance queries, when the desktop
+/// portal already supplied an initial dark/light preference.
 const GRAPHICS_QUERY: &[u8] = b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\
 \x1b_Gi=32,s=1,v=1,a=q,t=d,f=24,o=z;eJxjYGAAAAADAAE=\x1b\\\
-\x1b[16t\x1b[c";
+\x1b[?u\x1b[16t\x1b[c";
 
-/// Appearance-only probe when graphics detection is skipped (disabled, half blocks, or
-/// inside a multiplexer where kitty APC probes are not used).
+/// Keyboard + appearance probe when graphics detection is skipped (disabled, half
+/// blocks, or inside a multiplexer where kitty APC probes are not used).
 // No `CSI ?996n` (the colour-scheme report): an answer that came after the deadline
 // would reach crossterm's input parser, which does not know the report and stops
 // delivering keys for good. A late answer to OSC 11 only types a few stray characters.
-const APPEARANCE_QUERY: &[u8] = b"\x1b]11;?\x1b\\\x1b[c";
+const APPEARANCE_QUERY: &[u8] = b"\x1b[?u\x1b]11;?\x1b\\\x1b[c";
+
+/// Keyboard-only probe when both graphics and appearance probes are skipped.
+const KEYBOARD_QUERY: &[u8] = b"\x1b[?u\x1b[c";
 
 /// More than any terminal sends in reply; reading stops there.
 const MAX_REPLY: usize = 4096;
@@ -47,6 +50,8 @@ pub struct Reply {
     pub kitty: bool,
     /// It also accepts compressed transmissions.
     pub compression: bool,
+    /// The terminal answered `CSI ? <flags> u` (kitty keyboard protocol).
+    pub keyboard_enhanced: bool,
     /// Width and height of a cell in pixels.
     pub cell: Option<(u16, u16)>,
     /// Colour scheme reported by `CSI ? 997 ; 1 n` (dark) or `2 n` (light).
@@ -201,6 +206,15 @@ pub fn parse(bytes: &[u8]) -> Reply {
                     reply.reported_scheme = Some(scheme);
                 }
             }
+            // Kitty keyboard protocol flags: CSI ? <digits> u (require at least one digit
+            // so an echoed `\x1b[?u` query from a dumb terminal is never mistaken for support).
+            Some('u')
+                if parameters.strip_prefix('?').is_some_and(|flags| {
+                    !flags.is_empty() && flags.bytes().all(|b| b.is_ascii_digit())
+                }) =>
+            {
+                reply.keyboard_enhanced = true;
+            }
             // Device attributes: CSI ? ... c
             Some('c') if parameters.starts_with('?') => reply.complete = true,
             _ => {}
@@ -234,9 +248,14 @@ pub fn ask_graphics(timeout: Duration) -> Option<Reply> {
     ask_bytes(GRAPHICS_QUERY, timeout)
 }
 
-/// Asks only for colour scheme / background (`CSI ? 996 n` + `OSC 11`). `None` if not a tty.
+/// Asks only for keyboard + colour scheme / background (`CSI ? u` + `OSC 11`). `None` if not a tty.
 pub fn ask_appearance(timeout: Duration) -> Option<Reply> {
     ask_bytes(APPEARANCE_QUERY, timeout)
+}
+
+/// Asks only for the kitty keyboard protocol (`CSI ? u`). `None` if not a tty.
+pub fn ask_keyboard(timeout: Duration) -> Option<Reply> {
+    ask_bytes(KEYBOARD_QUERY, timeout)
 }
 
 fn ask_bytes(request: &[u8], timeout: Duration) -> Option<Reply> {
@@ -361,9 +380,25 @@ mod tests {
         // An error reply is not support; half an answer is not complete.
         let reply = parse(b"\x1b_Gi=31;ENOTSUPPORTED\x1b\\\x1b[6;20");
         assert_eq!(reply, Reply::default());
-        // Other reports are not mistaken for ours.
+        // Kitty keyboard protocol replies (`CSI ? <digits> u`) set `keyboard_enhanced`,
+        // while an echoed query (`\x1b[?u`) or other reports stay false.
         assert_eq!(
-            parse(b"\x1b[?1u\x1b[4;600;800t\x1b[6;0;0t\x1b[I"),
+            parse(b"\x1b[?1u"),
+            Reply {
+                keyboard_enhanced: true,
+                ..Reply::default()
+            }
+        );
+        assert_eq!(
+            parse(b"\x1b[?0u"),
+            Reply {
+                keyboard_enhanced: true,
+                ..Reply::default()
+            }
+        );
+        // Other reports (including an echoed `\x1b[?u`) are not mistaken for ours.
+        assert_eq!(
+            parse(b"\x1b[?u\x1b[4;600;800t\x1b[6;0;0t\x1b[I"),
             Reply::default()
         );
     }
@@ -459,6 +494,7 @@ mod tests {
             Reply {
                 kitty: true,
                 compression: false,
+                keyboard_enhanced: false,
                 cell: Some((17, 34)),
                 reported_scheme: None,
                 background_scheme: None,

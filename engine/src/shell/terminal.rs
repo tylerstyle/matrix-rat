@@ -19,7 +19,8 @@ pub mod external_editor;
 pub mod icon_cache;
 pub mod termquery;
 
-use std::io::{self, Stdout, Write};
+use std::collections::VecDeque;
+use std::io::{self, BufWriter, Stdout, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -27,15 +28,16 @@ use std::time::Duration;
 use anyhow::Result;
 use crossterm::event::{
     DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
-    EnableFocusChange, EventStream, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    EnableFocusChange, Event as CrosstermEvent, EventStream, KeyboardEnhancementFlags,
+    MouseEventKind as CrosstermMouseEventKind, PopKeyboardEnhancementFlags,
     PushKeyboardEnhancementFlags,
 };
 use crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, SetTitle, disable_raw_mode, enable_raw_mode,
-    supports_keyboard_enhancement,
+    BeginSynchronizedUpdate, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
+    SetTitle, disable_raw_mode, enable_raw_mode,
 };
 use crossterm::{execute, queue};
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use ratatui::Terminal;
 use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::layout::Rect;
@@ -49,7 +51,20 @@ use crate::rt::{self, MissedTickBehavior};
 use crate::time::Instant;
 use crate::ui;
 
-pub type Tui = Terminal<CrosstermBackend<Stdout>>;
+pub type Tui = Terminal<CrosstermBackend<BufWriter<Stdout>>>;
+
+/// Output buffer size for terminal frames (replaces Rust's 1 KiB `LineWriter` on `Stdout`
+/// so a frame and Kitty payloads go out in far fewer `write(2)` syscalls / SSH packets).
+const STDOUT_BUF_BYTES: usize = 64 * 1024;
+/// Maximum queued input events drained per loop turn before drawing.
+const DRAIN_MAX_INPUT: usize = 64;
+/// Maximum queued `MatrixEvent`s drained per loop turn before drawing.
+const DRAIN_MAX_MATRIX: usize = 64;
+/// Time cap on one non-blocking event-drain pass so continuous bursts still paint frames.
+const DRAIN_BUDGET: Duration = Duration::from_millis(4);
+/// Short yield before drawing the next progressive image-encode batch (native
+/// `NATIVE_ENCODE_PER_FRAME` budget), keeping input responsive without waiting 250 ms.
+const PROGRESSIVE_DRAW_WAIT: Duration = Duration::from_millis(8);
 
 static RAW: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -77,23 +92,29 @@ pub struct TerminalGuard {
 }
 
 impl TerminalGuard {
-    /// Step 1: raw mode only. Run stdin-reading terminal queries after this.
+    /// Step 1: raw mode only. Run stdin-reading terminal queries after this (which also
+    /// learn kitty keyboard protocol support in the same single round-trip via
+    /// [`TerminalGuard::set_keyboard_enhanced`]).
     /// `title`: the `window_title` setting (see the module's documentation).
     pub fn enter(mouse: bool, title: bool) -> Result<Self> {
         install_panic_hook();
         MOUSE.store(mouse, Ordering::SeqCst);
         TITLE.store(title, Ordering::SeqCst);
+        KEYBOARD_ENHANCED.store(false, Ordering::SeqCst);
         enable_raw_mode()?;
         RAW.store(true, Ordering::SeqCst);
-        // Queried here because it also reads a reply from stdin.
-        let enhanced = supports_keyboard_enhancement().unwrap_or(false);
-        KEYBOARD_ENHANCED.store(enhanced, Ordering::SeqCst);
         Ok(Self { _private: () })
     }
 
-    /// Whether the terminal speaks the kitty keyboard protocol, as it answered in
-    /// [`TerminalGuard::enter`]: the app keeps this rather than asking again (once the
-    /// event stream exists, nothing else may read the terminal's input).
+    /// Records whether the terminal answered `CSI ? <flags> u` during startup probing,
+    /// before [`TerminalGuard::activate`] pushes keyboard enhancement flags.
+    pub fn set_keyboard_enhanced(&self, enhanced: bool) {
+        KEYBOARD_ENHANCED.store(enhanced, Ordering::SeqCst);
+    }
+
+    /// Whether the terminal speaks the kitty keyboard protocol, as answered during
+    /// startup probing: the app keeps this rather than asking again (once the event
+    /// stream exists, nothing else may read the terminal's input).
     pub fn keyboard_enhanced(&self) -> bool {
         KEYBOARD_ENHANCED.load(Ordering::SeqCst)
     }
@@ -111,7 +132,8 @@ impl TerminalGuard {
     /// kitty keyboard protocol so Shift-Enter can be told apart from Enter.
     pub fn activate(&self) -> Result<Tui> {
         write_activation()?;
-        let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+        let out = BufWriter::with_capacity(STDOUT_BUF_BYTES, io::stdout());
+        let mut terminal = Terminal::new(CrosstermBackend::new(out))?;
         clear(&mut terminal)?;
         Ok(terminal)
     }
@@ -206,26 +228,17 @@ pub fn set_window_title(on: bool) -> Result<()> {
     Ok(())
 }
 
-/// Sets the window title, where the `window_title` setting allows it and the title
-/// that was there has been saved; else nothing is written.
-pub fn write_window_title(title: &str) -> Result<()> {
-    if !TITLE.load(Ordering::SeqCst) || !TITLE_PUSHED.load(Ordering::SeqCst) {
-        return Ok(());
-    }
-    execute!(io::stdout(), SetTitle(title))?;
-    Ok(())
-}
-
 /// For `matrix-rat doctor`: asks the terminal what the app asks it at start, with the
-/// same code and time limits: the keyboard protocol in raw mode, then the pictures on
-/// the alternate screen (where a terminal that prints a question instead of answering
-/// does no harm). The terminal is handed back as it was, also if a question fails.
+/// same code and time limits, in one round-trip on the alternate screen (where a terminal
+/// that prints a question instead of answering does no harm). The terminal is handed back
+/// as it was, also if a question fails.
 /// Returns whether the keyboard protocol is there, and how pictures would be shown.
 pub fn ask_for_doctor(images: crate::config::ImageMode) -> Result<(bool, crate::images::Graphics)> {
     // No mouse and no title: nothing is activated, only asked.
     let guard = TerminalGuard::enter(false, false)?;
     guard.alternate_screen()?;
-    let (graphics, _) = crate::images::Graphics::detect_with_term(images, false);
+    let (graphics, reply) = crate::images::Graphics::detect_with_term(images, false);
+    guard.set_keyboard_enhanced(reply.is_some_and(|r| r.keyboard_enhanced));
     let keyboard = guard.keyboard_enhanced();
     drop(guard);
     Ok((keyboard, graphics))
@@ -316,6 +329,7 @@ pub fn restore() {
         }
         let _ = execute!(
             out,
+            EndSynchronizedUpdate,
             DisableFocusChange,
             DisableBracketedPaste,
             DisableMouseCapture,
@@ -496,26 +510,176 @@ async fn drain_or_abort(tasks: &mut rt::JoinSet<()>, grace: Duration) -> bool {
     false
 }
 
+/// Appends Kitty image cleanup, optional window title update, and DEC Mode 2026
+/// `EndSynchronizedUpdate` to the frame's buffered output and flushes. Ratatui's
+/// `Terminal::draw` flushes the cell diff itself; visual atomicity across cells,
+/// cleanup, and title comes from bracketing the whole frame with Mode 2026.
+fn write_frame_tail<W: Write>(
+    out: &mut W,
+    cleanup: &str,
+    title: Option<&str>,
+    title_active: bool,
+) -> io::Result<()> {
+    if !cleanup.is_empty() {
+        out.write_all(cleanup.as_bytes())?;
+    }
+    if title_active && let Some(title) = title {
+        queue!(out, SetTitle(title))?;
+    }
+    queue!(out, EndSynchronizedUpdate)?;
+    out.flush()
+}
+
+/// Collapses consecutive `Resize` events and consecutive same-button `Drag` events while
+/// preserving every key, paste, scroll, click, and focus event in order.
+fn coalesce_terminal_events(events: Vec<CrosstermEvent>) -> Vec<CrosstermEvent> {
+    let mut out: Vec<CrosstermEvent> = Vec::with_capacity(events.len());
+    for event in events {
+        match (&event, out.last_mut()) {
+            (CrosstermEvent::Resize(..), Some(last @ CrosstermEvent::Resize(..))) => {
+                *last = event;
+            }
+            (CrosstermEvent::Mouse(cur), Some(CrosstermEvent::Mouse(prev)))
+                if matches!(cur.kind, CrosstermMouseEventKind::Drag(_))
+                    && cur.kind == prev.kind =>
+            {
+                *prev = *cur;
+            }
+            _ => out.push(event),
+        }
+    }
+    out
+}
+
+/// Applies coalesced terminal input events from `batch` to `app`, stopping early
+/// whenever `app` needs a shell-loop turn before more input.
+///
+/// - On quit or an external editor request (`Action::ComposeInEditor`), remaining
+///   events in the batch are dropped so keys typed ahead for `$EDITOR` never land in
+///   the composer or send a draft prematurely.
+/// - On other single-slot shell hand-offs (suspend, paste, playback, recording,
+///   catch-up summary, clipboard copy), remaining events stay in `pending` so the next
+///   loop turn serves the hand-off first and then applies them in order.
+fn apply_input_batch(
+    batch: Vec<CrosstermEvent>,
+    pending: &mut VecDeque<CrosstermEvent>,
+    app: &mut App,
+) {
+    pending.extend(coalesce_terminal_events(batch));
+    apply_input_queue(pending, app);
+}
+
+fn apply_input_queue(pending: &mut VecDeque<CrosstermEvent>, app: &mut App) {
+    while let Some(event) = pending.pop_front() {
+        app.on_event(event.into());
+        if app.should_quit() || app.editor_requested() {
+            pending.clear();
+            break;
+        }
+        if app.wants_shell_turn() {
+            break;
+        }
+    }
+}
+
+/// Drains additional already-ready input events (up to [`DRAIN_MAX_INPUT`]) alongside
+/// `first`, coalescing resize/drag bursts before applying them to `app`. Returns `Err` on
+/// stream error or `Ok(false)` on stream EOF.
+fn drain_input_events(
+    first: CrosstermEvent,
+    events: &mut EventStream,
+    pending: &mut VecDeque<CrosstermEvent>,
+    app: &mut App,
+) -> Result<bool> {
+    let mut batch = vec![first];
+    let mut eof = false;
+    while batch.len() < DRAIN_MAX_INPUT {
+        match events.next().now_or_never() {
+            Some(Some(Ok(event))) => batch.push(event),
+            Some(Some(Err(err))) => {
+                apply_input_batch(batch, pending, app);
+                return Err(err.into());
+            }
+            Some(None) => {
+                eof = true;
+                break;
+            }
+            None => break,
+        }
+    }
+    apply_input_batch(batch, pending, app);
+    Ok(!eof)
+}
+
+/// Drains already-queued worker events through [`external_editor::HeldEvents`] snapshot
+/// coalescing (reusing the exact `Rooms`/`Spaces`/`Timeline`/`Typing`/`DetachedNew` rules)
+/// before handing coalesced events to `app` within [`DRAIN_BUDGET`].
+fn drain_matrix_events(
+    first: MatrixEvent,
+    held: &mut external_editor::HeldEvents,
+    events: Option<&mut tokio::sync::mpsc::UnboundedReceiver<MatrixEvent>>,
+    app: &mut App,
+) {
+    drain_matrix_events_with(first, held, events, app, DRAIN_MAX_MATRIX, DRAIN_BUDGET);
+}
+
+fn drain_matrix_events_with(
+    first: MatrixEvent,
+    held: &mut external_editor::HeldEvents,
+    events: Option<&mut tokio::sync::mpsc::UnboundedReceiver<MatrixEvent>>,
+    app: &mut App,
+    max_events: usize,
+    budget: Duration,
+) {
+    let started = Instant::now();
+    let mut applied = 0usize;
+    if held.is_empty() {
+        // `first` came straight from `events`: push it so any newer snapshot already
+        // queued in `events` replaces it before `app.on_matrix` runs.
+        held.push(first);
+    } else {
+        // `first` was popped from the front of older `$EDITOR`-held events: apply it in
+        // order before draining newer channel events behind the remaining held queue.
+        app.on_matrix(first);
+        applied = 1;
+    }
+    if let Some(rx) = events {
+        for _ in 0..max_events {
+            match rx.try_recv() {
+                Ok(event) => held.push(event),
+                Err(_) => break,
+            }
+        }
+    }
+    while applied < max_events {
+        if app.should_quit() || started.elapsed() >= budget {
+            break;
+        }
+        let Some(event) = held.pop() else {
+            break;
+        };
+        app.on_matrix(event);
+        applied += 1;
+    }
+}
+
+/// Shuts down an already-spawned Matrix worker if terminal/signal initialization fails
+/// before the main loop starts, so the worker is never dropped mid-store-write.
+async fn stop_worker_early(
+    matrix: Option<matrix::MatrixHandle>,
+    matrix_events: Option<tokio::sync::mpsc::UnboundedReceiver<MatrixEvent>>,
+) {
+    if let Some(matrix) = matrix {
+        matrix.shut_down();
+        let _ = rt::timeout(Duration::from_secs(3), matrix.stopped()).await;
+    }
+    drop(matrix_events);
+}
+
 pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<String>) -> Result<()> {
-    let (portal_scheme, mut scheme_watch) = crate::portal::SchemeWatch::start().await;
-    let guard = TerminalGuard::enter(config.mouse, config.window_title)?;
-    // Terminal queries (image protocol, background colour) go here: on the alternate
-    // screen, where a terminal that prints a question instead of answering does no
-    // harm, but before mouse and focus reports are on and before the event stream.
-    guard.alternate_screen()?;
-    let (graphics, term_reply) =
-        crate::images::Graphics::detect_with_term(config.images, portal_scheme.is_none());
-    let initial_scheme = crate::portal::resolve_initial_scheme(portal_scheme, term_reply);
-    let mut terminal = guard.activate()?;
-    let mut events = EventStream::new();
-    let mut tick = rt::interval(Duration::from_millis(250));
-    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    // Without these, a kill or a closed terminal window would skip all cleanup.
-    let mut sigterm = signal(SignalKind::terminate())?;
-    let mut sighup = signal(SignalKind::hangup())?;
-    // Before the worker starts, as the signals above: an error from here on is returned
-    // only after the worker was shut down (see `outcome` below).
-    let mut theme_watch = crate::watch::ThemeWatch::start(paths)?;
+    // Spawn the Matrix worker before D-Bus portal and stdin terminal queries so keyring,
+    // SQLite store opens, and SyncService setup overlap with OS/SSH round-trips. Any
+    // startup error below explicitly shuts the worker down before returning.
     let (matrix, mut matrix_events) = if demo {
         (None, None)
     } else {
@@ -525,6 +689,57 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
         let (handle, events) = matrix::spawn_with(paths.clone(), options);
         (Some(handle), Some(events))
     };
+
+    let init = async {
+        let (portal_scheme, scheme_watch) = crate::portal::SchemeWatch::start().await;
+        let guard = TerminalGuard::enter(config.mouse, config.window_title)?;
+        // Terminal queries (image protocol, kitty keyboard protocol, background colour)
+        // go here in a single round-trip: on the alternate screen, where a terminal that
+        // prints a question instead of answering does no harm, before mouse/focus reports
+        // and before the event stream.
+        guard.alternate_screen()?;
+        let (graphics, term_reply) =
+            crate::images::Graphics::detect_with_term(config.images, portal_scheme.is_none());
+        guard.set_keyboard_enhanced(term_reply.is_some_and(|r| r.keyboard_enhanced));
+        let initial_scheme = crate::portal::resolve_initial_scheme(portal_scheme, term_reply);
+        let terminal = guard.activate()?;
+        // Without these, a kill or a closed terminal window would skip all cleanup.
+        let sigterm = signal(SignalKind::terminate())?;
+        let sighup = signal(SignalKind::hangup())?;
+        let theme_watch = crate::watch::ThemeWatch::start(paths)?;
+        Ok::<_, anyhow::Error>((
+            guard,
+            terminal,
+            graphics,
+            initial_scheme,
+            scheme_watch,
+            sigterm,
+            sighup,
+            theme_watch,
+        ))
+    }
+    .await;
+
+    let (
+        guard,
+        mut terminal,
+        graphics,
+        initial_scheme,
+        mut scheme_watch,
+        mut sigterm,
+        mut sighup,
+        mut theme_watch,
+    ) = match init {
+        Ok(parts) => parts,
+        Err(err) => {
+            stop_worker_early(matrix, matrix_events).await;
+            return Err(err);
+        }
+    };
+
+    let mut events = EventStream::new();
+    let mut tick = rt::interval(Duration::from_millis(250));
+    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut app = App::new_in_scheme(
         config,
         Box::new(crate::storage::FsStorage::new(paths)),
@@ -543,7 +758,9 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     }
     app.set_startup_target(target);
     // Copies of sounds and mpv's sockets, and converted videos; what an earlier run left
-    // there goes now.
+    // there goes now. Kept synchronous before the loop rather than deferred to a
+    // background task: a deferred sweep could delete fresh temp sounds, mpv sockets, or
+    // converted videos created by this run.
     crate::audio::remove_leftovers(&paths.audio_dir());
     crate::transcode::remove_leftovers(&paths.video_dir());
     app.set_audio_dir(paths.audio_dir());
@@ -564,6 +781,10 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     }
     let _notify_cache_guard = NotifyCacheGuard(Arc::clone(&notify_icons));
     let mut encoded_images = app.start_images(graphics);
+    // Bound newly-encoded inline pictures per draw frame so media-heavy rooms stream in
+    // smoothly across a few frames instead of stalling the UI thread.
+    app.images
+        .set_encode_budget(Some(crate::images::NATIVE_ENCODE_PER_FRAME));
     // Clicks on desktop notifications come back here, as the room to open.
     let (notice_clicks, mut clicked) =
         tokio::sync::mpsc::unbounded_channel::<crate::notify::Click>();
@@ -587,6 +808,8 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     let mut conversions = rt::JoinSet::new();
     // What the worker said while the external editor had the terminal.
     let mut held_events = external_editor::HeldEvents::default();
+    // Coalesced input events paused mid-batch while a single-slot shell hand-off runs.
+    let mut pending_input: VecDeque<CrosstermEvent> = VecDeque::new();
 
     // An error ends the loop, not the function: what runs after it (players stopped,
     // the worker shut down cleanly) runs for an error too, and the error is returned
@@ -628,6 +851,7 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                 flush_images(&mut app, true);
                 // Its reader thread would take the keys meant for the editor: the stream
                 // is dropped, and a new one is read from once we are back.
+                pending_input.clear();
                 drop(std::mem::replace(&mut events, EventStream::new()));
                 rt::sleep(Duration::from_millis(50)).await;
                 absorb_reader_wake();
@@ -742,24 +966,39 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                 );
             }
             if app.take_dirty() {
+                queue!(terminal.backend_mut(), BeginSynchronizedUpdate)?;
                 terminal.draw(|frame| ui::draw(frame, &mut app))?;
                 app.after_draw();
-                flush_images(&mut app, false);
+                let cleanup = app.image_cleanup(false);
                 // Only when the count changed, and never with the setting off.
-                if let Some(title) = app.take_window_title() {
-                    write_window_title(&title)?;
-                }
+                let title = app.take_window_title();
+                let title_active =
+                    TITLE.load(Ordering::SeqCst) && TITLE_PUSHED.load(Ordering::SeqCst);
+                write_frame_tail(
+                    terminal.backend_mut(),
+                    &cleanup,
+                    title.as_deref(),
+                    title_active,
+                )?;
+            }
+            if !pending_input.is_empty() {
+                apply_input_queue(&mut pending_input, &mut app);
+                continue;
             }
             tokio::select! {
                 event = events.next() => match event {
-                    Some(Ok(event)) => app.on_event(event.into()),
+                    Some(Ok(event)) => {
+                        if !drain_input_events(event, &mut events, &mut pending_input, &mut app)? {
+                            break;
+                        }
+                    }
                     Some(Err(err)) => return Err(err.into()),
                     None => break,
                 },
                 Some(event) = external_editor::next_matrix_event(
                     &mut held_events,
                     matrix_events.as_mut(),
-                ) => app.on_matrix(event),
+                ) => drain_matrix_events(event, &mut held_events, matrix_events.as_mut(), &mut app),
                 Some(click) = clicked.recv() => app.on_matrix(MatrixEvent::NoticeClicked {
                     room_id: click.room_id,
                     event: click.event,
@@ -773,6 +1012,9 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                 _ = theme_watch.changed() => app.reload_theme(),
                 scheme = scheme_watch.changed() => app.on_color_scheme(scheme),
                 Some(done) = encoded_images.recv() => app.on_image_encoded(done),
+                // Progressive image-encode budget (or overwritten emoji) requested another
+                // frame: yield briefly to input events, then paint without waiting 250 ms.
+                () = rt::sleep(PROGRESSIVE_DRAW_WAIT), if app.dirty => {}
                 _ = wait_deadline(app.search_debounce_deadline()) => app.tick_global_search(),
                 _ = wait_deadline(app.user_search_debounce_deadline()) => app.tick_user_search(),
                 _ = wait_deadline(app.dir_search_debounce_deadline()) => app.tick_dir_search(),
@@ -1074,5 +1316,295 @@ mod tests {
         let mut other = request(Kind::PwPlay);
         super::name_socket(&mut other, &root.0);
         assert!(other.socket.is_none());
+    }
+
+    #[test]
+    fn synchronized_frame_tail_brackets_cleanup_and_title_before_end_marker() {
+        let mut buf: Vec<u8> = Vec::new();
+        crossterm::queue!(&mut buf, crossterm::terminal::BeginSynchronizedUpdate).unwrap();
+        buf.extend_from_slice(b"FRAME");
+        super::write_frame_tail(
+            &mut buf,
+            "\x1b_Ga=d,d=I,i=7\x1b\\",
+            Some("matrix-rat (2)"),
+            true,
+        )
+        .unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        let begin = text.find("\x1b[?2026h").expect("BeginSynchronizedUpdate");
+        let frame = text.find("FRAME").expect("frame");
+        let cleanup = text.find("\x1b_Ga=d,d=I,i=7\x1b\\").expect("kitty cleanup");
+        let title = text.find("matrix-rat (2)").expect("window title");
+        let end = text.find("\x1b[?2026l").expect("EndSynchronizedUpdate");
+        assert!(begin < frame && frame < cleanup && cleanup < title && title < end);
+
+        // With title inactive, title is omitted while EndSynchronizedUpdate still lands.
+        let mut no_title: Vec<u8> = Vec::new();
+        super::write_frame_tail(&mut no_title, "", Some("matrix-rat (2)"), false).unwrap();
+        let no_title = String::from_utf8(no_title).unwrap();
+        assert!(!no_title.contains("matrix-rat (2)"));
+        assert!(no_title.contains("\x1b[?2026l"));
+    }
+
+    #[test]
+    fn coalesce_terminal_events_collapses_resizes_and_drags_only() {
+        use crossterm::event::{
+            Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+        };
+        let drag = |col| {
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: col,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        let scroll = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 10,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        });
+        let key = Event::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        let coalesced = super::coalesce_terminal_events(vec![
+            Event::Resize(80, 24),
+            Event::Resize(90, 24),
+            Event::Resize(100, 30),
+            scroll.clone(),
+            scroll.clone(),
+            drag(20),
+            drag(25),
+            drag(30),
+            key.clone(),
+            Event::Resize(120, 40),
+        ]);
+        assert_eq!(
+            coalesced,
+            vec![
+                Event::Resize(100, 30),
+                scroll.clone(),
+                scroll,
+                drag(30),
+                key,
+                Event::Resize(120, 40),
+            ]
+        );
+    }
+
+    #[test]
+    fn input_batch_stops_for_editor_and_queues_remainder_for_single_slot_handoffs() {
+        use std::collections::VecDeque;
+
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+        use crate::action::{Action, Pane};
+        use crate::app::App;
+        use crate::config::Config;
+        use crate::matrix::MatrixHandle;
+        use crate::model::{Room, RoomKind};
+        use crate::probes::{Probes, TestProbes};
+        use crate::theme::ColorScheme;
+
+        struct FakeEditorProbes(TestProbes);
+
+        impl Probes for FakeEditorProbes {
+            fn truecolor(&self) -> bool {
+                self.0.truecolor()
+            }
+            fn no_color(&self) -> bool {
+                self.0.no_color()
+            }
+            fn ssh(&self) -> bool {
+                self.0.ssh()
+            }
+            fn notify_auto(&self) -> crate::notify::NotifyMode {
+                self.0.notify_auto()
+            }
+            fn player(&self, s: &str) -> Result<crate::audio::Player, crate::audio::NoPlayer> {
+                self.0.player(s)
+            }
+            fn recorder(
+                &self,
+                s: &str,
+                ssh: bool,
+            ) -> Result<crate::audio::recorder::Recorder, crate::audio::recorder::NoRecorder>
+            {
+                self.0.recorder(s, ssh)
+            }
+            fn transcriber(
+                &self,
+                c: &str,
+                m: &str,
+            ) -> Result<crate::notes::Transcriber, crate::notes::NoTranscriber> {
+                self.0.transcriber(c, m)
+            }
+            fn translator(
+                &self,
+                c: &str,
+            ) -> Result<crate::notes::Translator, crate::notes::NoTranslator> {
+                self.0.translator(c)
+            }
+            fn summary(
+                &self,
+                s: &str,
+            ) -> Result<crate::catchup::Command, crate::catchup::NoCommand> {
+                self.0.summary(s)
+            }
+            fn editor(&self) -> Result<Vec<String>, crate::editor::Failure> {
+                Ok(vec!["fake-editor".to_owned()])
+            }
+            fn clipboard_tools(&self) -> Vec<crate::clipboard::Tool> {
+                self.0.clipboard_tools()
+            }
+            fn environment(&self) -> crate::doctor::Facts {
+                self.0.environment()
+            }
+        }
+
+        let (handle, mut commands) = MatrixHandle::for_test();
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::FsStorage::default()),
+            Box::new(FakeEditorProbes(TestProbes::default())),
+            Some(handle),
+            ColorScheme::Dark,
+        );
+        app.rooms = vec![Room::new("!a", "Alpha", RoomKind::Room)];
+        app.active = 0;
+        app.perform(Action::Focus(Pane::Composer));
+        app.composer.insert("draft");
+        while commands.try_recv().is_ok() {}
+
+        let key = |code, mods| Event::Key(KeyEvent::new(code, mods));
+        let mut pending = VecDeque::new();
+        // Alt-V requests `$EDITOR`; trailing keys meant for the editor must be dropped,
+        // leaving the draft untouched and sending nothing to the room.
+        super::apply_input_batch(
+            vec![
+                key(KeyCode::Char('v'), KeyModifiers::ALT),
+                key(KeyCode::Char('x'), KeyModifiers::NONE),
+                key(KeyCode::Enter, KeyModifiers::NONE),
+            ],
+            &mut pending,
+            &mut app,
+        );
+        assert!(app.editor_requested());
+        assert!(pending.is_empty());
+        assert_eq!(app.composer.text(), "draft");
+        while let Ok(command) = commands.try_recv() {
+            assert!(!format!("{command:?}").starts_with("Send"), "{command:?}");
+        }
+        assert!(app.take_editor_request().is_some());
+
+        // Single-slot shell hand-offs (such as Ctrl-Z suspend) pause the batch so the
+        // shell loop serves the hand-off first, preserving trailing keys for next turn.
+        super::apply_input_batch(
+            vec![
+                key(KeyCode::Char('z'), KeyModifiers::CONTROL),
+                key(KeyCode::Char('a'), KeyModifiers::NONE),
+                key(KeyCode::Char('b'), KeyModifiers::NONE),
+            ],
+            &mut pending,
+            &mut app,
+        );
+        assert!(app.suspend_requested);
+        assert_eq!(app.composer.text(), "draft");
+        assert_eq!(pending.len(), 2);
+
+        app.suspend_requested = false;
+        super::apply_input_queue(&mut pending, &mut app);
+        assert!(pending.is_empty());
+        assert_eq!(app.composer.text(), "draftab");
+    }
+
+    #[test]
+    fn drain_matrix_events_coalesces_snapshots_respects_held_order_and_caps_budget() {
+        use std::time::Duration;
+
+        use crate::app::App;
+        use crate::matrix::{MatrixEvent, SyncStatus};
+        use crate::model::{ItemRef, Message};
+
+        let mut app = App::demo();
+        let room_id = app.rooms[0].id.clone();
+        let msg = |id: &str, body: &str| Message {
+            id: id.to_owned(),
+            item: Some(ItemRef::Event(format!("${id}"))),
+            sender: "ann".to_owned(),
+            body: body.to_owned(),
+            ..Message::default()
+        };
+        let timeline = |id: &str, body: &str| MatrixEvent::Timeline {
+            room_id: room_id.clone(),
+            generation: 0,
+            messages: vec![msg(id, body)],
+            reached_start: true,
+            detached: None,
+        };
+
+        // 1. With no older held events, `first` is coalesced with a newer snapshot of the
+        //    same generation already waiting in the channel before `on_matrix` runs.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut held = super::external_editor::HeldEvents::default();
+        let rev_before = app.timeline_rev;
+        tx.send(timeline("2", "fresh")).unwrap();
+        tx.send(MatrixEvent::Typing {
+            generation: 0,
+            names: vec!["ann".into()],
+        })
+        .unwrap();
+        super::drain_matrix_events_with(
+            timeline("1", "stale"),
+            &mut held,
+            Some(&mut rx),
+            &mut app,
+            8,
+            Duration::from_secs(1),
+        );
+        assert_eq!(app.rooms[0].messages.len(), 1);
+        assert_eq!(app.rooms[0].messages[0].body, "fresh");
+        assert_eq!(app.timeline_rev, rev_before + 1);
+        assert_eq!(app.rooms[0].typing.as_deref(), Some("ann"));
+        assert!(held.is_empty());
+
+        // 2. With older held events present, held events apply first, a newer channel
+        //    snapshot replaces the queued held one, and a 1-event cap leaves the rest
+        //    safely held for the next turn without losing any.
+        held.push(MatrixEvent::Sync(SyncStatus::Offline));
+        held.push(timeline("3", "old-held"));
+        held.push(MatrixEvent::Typing {
+            generation: 0,
+            names: vec!["bob".into()],
+        });
+        tx.send(timeline("4", "newer-chan")).unwrap();
+
+        let rev_mid = app.timeline_rev;
+        let first = held.pop().unwrap();
+        super::drain_matrix_events_with(
+            first,
+            &mut held,
+            Some(&mut rx),
+            &mut app,
+            1,
+            Duration::from_secs(1),
+        );
+        assert_eq!(app.sync, Some(SyncStatus::Offline));
+        assert_eq!(app.rooms[0].messages[0].body, "fresh");
+        assert_eq!(app.timeline_rev, rev_mid);
+        assert!(!held.is_empty());
+
+        let second = held.pop().unwrap();
+        super::drain_matrix_events_with(
+            second,
+            &mut held,
+            Some(&mut rx),
+            &mut app,
+            8,
+            Duration::from_secs(1),
+        );
+        assert_eq!(app.rooms[0].messages[0].body, "newer-chan");
+        assert_eq!(app.timeline_rev, rev_mid + 1);
+        assert_eq!(app.rooms[0].typing.as_deref(), Some("bob"));
+        assert!(held.is_empty());
     }
 }

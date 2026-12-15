@@ -46,6 +46,29 @@ impl App {
         self.editor_request.take()
     }
 
+    /// Whether `Action::ComposeInEditor` has requested the terminal; the shell drops any
+    /// remaining buffered keys from the current input batch so keys typed ahead for
+    /// `$EDITOR` never leak into the composer.
+    #[cfg(any(not(target_family = "wasm"), test))]
+    pub(crate) fn editor_requested(&self) -> bool {
+        self.editor_request.is_some()
+    }
+
+    /// Whether the shell loop must run its top-of-turn hand-offs before applying more
+    /// coalesced input events (quit, suspend, editor, or any single-slot request whose
+    /// slot a subsequent key in the same burst could overwrite).
+    #[cfg(any(not(target_family = "wasm"), test))]
+    pub(crate) fn wants_shell_turn(&self) -> bool {
+        self.should_quit()
+            || self.suspend_requested
+            || self.editor_request.is_some()
+            || self.attach.paste_request.is_some()
+            || self.audio.start.is_some()
+            || self.audio.record_start.is_some()
+            || self.collect.start.is_some()
+            || self.pending_copy.is_some()
+    }
+
     /// The editor is done: its text goes into the composer (not sent), or the draft stays
     /// as it was and a toast says why.
     #[cfg(any(not(target_family = "wasm"), test))]

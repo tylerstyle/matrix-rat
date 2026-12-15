@@ -33,8 +33,6 @@ use crate::platform::Platform;
 
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use detect::{in_multiplexer, placeholders_broken};
-#[cfg(not(target_family = "wasm"))]
-pub use store::EncodeDone;
 #[cfg(target_family = "wasm")]
 pub use store::SlicedProtocol;
 pub use store::{
@@ -42,6 +40,8 @@ pub use store::{
     PicturePlacement, ViewerContent,
 };
 pub(crate) use store::{BrowserAvatarGuard, SavedAvatarCell};
+#[cfg(not(target_family = "wasm"))]
+pub use store::{EncodeDone, NATIVE_ENCODE_PER_FRAME};
 
 /// The largest picture drawn between messages, in cells.
 pub const MAX_COLS: u16 = 40;

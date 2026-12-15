@@ -79,7 +79,7 @@ pub struct AudioState {
     pub(super) next_id: u64,
     current: Option<Sound>,
     /// A player to start; the event loop takes it (see [`App::take_audio_start`]).
-    start: Option<audio::Request>,
+    pub(super) start: Option<audio::Request>,
     /// What was last shown of the position, to redraw only when that changes.
     shown: Option<(u64, bool)>,
 }
