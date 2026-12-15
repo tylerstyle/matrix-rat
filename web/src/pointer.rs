@@ -2,7 +2,7 @@
 //! (pixel, line and page modes brought to lines) and touch gestures (tap, long press,
 //! vertical swipe) (docs/WEB-PHASE-2.md §2, "Keys and mouse").
 
-use matrix_rat_engine::engine::{KeyModifiers, MouseButton, MouseEventKind};
+use matrix_rat_engine::engine::{KeyModifiers, MouseButton};
 
 /// `WheelEvent.DOM_DELTA_PIXEL`: `deltaY` is in CSS pixels.
 pub const DELTA_PIXEL: u32 = 0;
@@ -19,8 +19,14 @@ pub const KEYBAR_LONG_PRESS_MS: u64 = 450;
 /// becomes a swipe.
 pub const MOVE_TOLERANCE_PX: f64 = 10.0;
 
-/// Maximum scroll events emitted from one wheel or touch-move event.
-const MAX_SCROLL_STEPS: usize = 24;
+/// Maximum scroll lines emitted from one wheel or touch-move event.
+const MAX_SCROLL_STEPS: i16 = 24;
+/// Desktop mouse-wheel / trackpad gain multiplier (`1.0` = ~5 rows per 100 px Chromium
+/// notch, 3 rows per Firefox line-mode notch; single tunable constant, no Settings bloat).
+pub const WHEEL_GAIN: f64 = 1.0;
+/// Idle pause (`ms`) after which [`WheelScroll`] resets any leftover fractional pixel
+/// remainder so the next scroll gesture starts cleanly.
+pub const WHEEL_PAUSE_MS: f64 = 250.0;
 /// Rounding tolerance when turning accumulated fractional lines into whole steps so exact
 /// multiples like `-100/18 - 8/18` do not fall short of `1.0` due to binary float rounding.
 const FLOAT_EPS: f64 = 1e-9;
@@ -150,25 +156,41 @@ pub fn wheel_lines(delta_y: f64, delta_mode: u32, grid: &Grid) -> f64 {
 }
 
 /// Accumulates fractional wheel motion (e.g. trackpad pixel deltas smaller than a cell)
-/// into whole line scroll steps.
+/// into whole signed line scroll steps (`+` down, `-` up), resetting leftover fractions on
+/// reversal, idle pause (> [`WHEEL_PAUSE_MS`]), or pane change.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct WheelScroll {
     remainder: f64,
+    last_ms: Option<f64>,
+    last_pane: u8,
 }
 
 impl WheelScroll {
-    /// Feeds one wheel event and returns the direction and number of scroll events to
-    /// emit, if at least one whole line was accumulated.
+    /// Feeds one wheel event and returns signed lines to scroll (`+` down, `-` up),
+    /// if at least one whole line was accumulated.
     pub fn feed(
         &mut self,
         delta_y: f64,
         delta_mode: u32,
+        now_ms: f64,
+        pane_key: u8,
         grid: &Grid,
-    ) -> Option<(MouseEventKind, usize)> {
-        let lines = wheel_lines(delta_y, delta_mode, grid);
+    ) -> Option<i16> {
+        let lines = wheel_lines(delta_y, delta_mode, grid) * WHEEL_GAIN;
         if !lines.is_finite() || lines == 0.0 {
             return None;
         }
+        let paused = now_ms.is_finite()
+            && self
+                .last_ms
+                .is_some_and(|prev| now_ms - prev > WHEEL_PAUSE_MS || now_ms < prev);
+        if paused || pane_key != self.last_pane {
+            self.remainder = 0.0;
+        }
+        if now_ms.is_finite() {
+            self.last_ms = Some(now_ms);
+        }
+        self.last_pane = pane_key;
         if self.remainder != 0.0 && (self.remainder > 0.0) != (lines > 0.0) {
             self.remainder = 0.0;
         }
@@ -182,13 +204,8 @@ impl WheelScroll {
         if self.remainder.abs() < FLOAT_EPS {
             self.remainder = 0.0;
         }
-        let steps = (whole as usize).min(MAX_SCROLL_STEPS);
-        let kind = if sign > 0.0 {
-            MouseEventKind::ScrollDown
-        } else {
-            MouseEventKind::ScrollUp
-        };
-        Some((kind, steps))
+        let mag = (whole as i16).clamp(1, MAX_SCROLL_STEPS);
+        Some(if sign > 0.0 { mag } else { -mag })
     }
 }
 
@@ -200,12 +217,8 @@ pub enum TouchEffect {
     /// A long press (held for [`LONG_PRESS_MS`] within [`MOVE_TOLERANCE_PX`]): right
     /// click (`Down` + `Up`) at `cell`, opening the context menu.
     LongPress { cell: (u16, u16) },
-    /// A vertical swipe: `steps` scroll events at `cell`.
-    Swipe {
-        kind: MouseEventKind,
-        steps: usize,
-        cell: (u16, u16),
-    },
+    /// A vertical swipe: exact signed `lines` (`+` down, `-` up) at `cell` (1:1 cell height).
+    Swipe { lines: i16, cell: (u16, u16) },
     /// Swipe inertia glide started on lift with `velocity_px_per_ms` at `cell`.
     GlideStart {
         velocity_px_per_ms: f64,
@@ -426,19 +439,14 @@ impl TouchGesture {
                 if remainder_y.abs() < FLOAT_EPS * grid.cell_height {
                     remainder_y = 0.0;
                 }
-                let steps = (whole as usize).min(MAX_SCROLL_STEPS);
+                let mag = (whole as i16).clamp(1, MAX_SCROLL_STEPS);
                 // Natural scrolling: dragging the finger down reveals older content
-                // above (ScrollUp); dragging up reveals newer content below (ScrollDown).
-                let kind = if sign > 0.0 {
-                    MouseEventKind::ScrollUp
-                } else {
-                    MouseEventKind::ScrollDown
-                };
+                // above (negative lines); dragging up reveals newer content below (+lines).
+                let lines = if sign > 0.0 { -mag } else { mag };
                 // Keep scrolling the pane where the swipe began even if the finger drifts
                 // into the composer or across the sidebar border.
                 Some(TouchEffect::Swipe {
-                    kind,
-                    steps,
+                    lines,
                     cell: active.start_cell,
                 })
             } else {
@@ -531,13 +539,10 @@ impl ScrollGlide {
         self.remainder = 0.0;
     }
 
-    /// Advances the glide to `now_ms` and returns any whole-line scroll steps for
-    /// `cell_height`, stopping once velocity decays below [`GLIDE_STOP_VELOCITY`].
-    pub fn step(
-        &mut self,
-        now_ms: f64,
-        cell_height: f64,
-    ) -> Option<(MouseEventKind, usize, (u16, u16))> {
+    /// Advances the glide to `now_ms` and returns any signed whole-line scroll delta
+    /// (`+` down, `-` up) for `cell_height`, stopping once velocity decays below
+    /// [`GLIDE_STOP_VELOCITY`].
+    pub fn step(&mut self, now_ms: f64, cell_height: f64) -> Option<(i16, (u16, u16))> {
         if !self.active {
             return None;
         }
@@ -572,13 +577,9 @@ impl ScrollGlide {
         if self.remainder.abs() < FLOAT_EPS * cell_height {
             self.remainder = 0.0;
         }
-        let steps = (whole as usize).min(MAX_SCROLL_STEPS);
-        let kind = if sign > 0.0 {
-            MouseEventKind::ScrollUp
-        } else {
-            MouseEventKind::ScrollDown
-        };
-        Some((kind, steps, self.cell))
+        let mag = (whole as i16).clamp(1, MAX_SCROLL_STEPS);
+        let lines = if sign > 0.0 { -mag } else { mag };
+        Some((lines, self.cell))
     }
 }
 
@@ -1377,40 +1378,34 @@ mod tests {
     }
 
     #[test]
-    fn wheel_scroll_accumulates_trackpad_pixels_and_resets_on_reversal() {
+    fn wheel_scroll_accumulates_trackpad_pixels_and_resets_on_reversal_pause_or_pane_switch() {
         let mut wheel = WheelScroll::default();
-        // Three 6 px ticks on an 18 px cell add up to one line down.
-        assert_eq!(wheel.feed(6.0, DELTA_PIXEL, &GRID), None);
-        assert_eq!(wheel.feed(6.0, DELTA_PIXEL, &GRID), None);
-        assert_eq!(
-            wheel.feed(6.0, DELTA_PIXEL, &GRID),
-            Some((MouseEventKind::ScrollDown, 1))
-        );
-        // A 100 px desktop notch emits 5 lines and keeps the 10 px remainder.
-        assert_eq!(
-            wheel.feed(-100.0, DELTA_PIXEL, &GRID),
-            Some((MouseEventKind::ScrollUp, 5))
-        );
-        // Another -8 px finishes the 6th line.
-        assert_eq!(
-            wheel.feed(-8.0, DELTA_PIXEL, &GRID),
-            Some((MouseEventKind::ScrollUp, 1))
-        );
+        // Three 6 px ticks on an 18 px cell add up to one line down (+1).
+        assert_eq!(wheel.feed(6.0, DELTA_PIXEL, 100.0, 2, &GRID), None);
+        assert_eq!(wheel.feed(6.0, DELTA_PIXEL, 120.0, 2, &GRID), None);
+        assert_eq!(wheel.feed(6.0, DELTA_PIXEL, 140.0, 2, &GRID), Some(1));
+        // A 100 px desktop notch emits 5 lines (-5) and keeps the 10 px remainder.
+        assert_eq!(wheel.feed(-100.0, DELTA_PIXEL, 160.0, 2, &GRID), Some(-5));
+        // Another -8 px finishes the 6th line (-1).
+        assert_eq!(wheel.feed(-8.0, DELTA_PIXEL, 180.0, 2, &GRID), Some(-1));
         // Reversing direction discards any leftover fractional remainder.
-        assert_eq!(wheel.feed(-12.0, DELTA_PIXEL, &GRID), None);
-        assert_eq!(wheel.feed(12.0, DELTA_PIXEL, &GRID), None);
+        assert_eq!(wheel.feed(-12.0, DELTA_PIXEL, 200.0, 2, &GRID), None);
+        assert_eq!(wheel.feed(12.0, DELTA_PIXEL, 220.0, 2, &GRID), None);
+        assert_eq!(wheel.feed(6.0, DELTA_PIXEL, 240.0, 2, &GRID), Some(1));
+        // Idle pause > WHEEL_PAUSE_MS (250 ms) resets fractional remainder.
+        assert_eq!(wheel.feed(12.0, DELTA_PIXEL, 300.0, 2, &GRID), None);
+        assert_eq!(wheel.feed(8.0, DELTA_PIXEL, 700.0, 2, &GRID), None);
+        // Switching panes resets fractional remainder even without pausing:
+        // start fresh after a pause on pane 2 (12 px remainder), then 8 px on pane 1
+        // 20 ms later must not combine with pane 2's remainder.
+        assert_eq!(wheel.feed(12.0, DELTA_PIXEL, 1000.0, 2, &GRID), None);
+        assert_eq!(wheel.feed(8.0, DELTA_PIXEL, 1020.0, 1, &GRID), None);
+        assert_eq!(wheel.feed(10.0, DELTA_PIXEL, 1040.0, 1, &GRID), Some(1));
+        // Line and page modes emit whole signed lines, capped at MAX_SCROLL_STEPS.
+        assert_eq!(wheel.feed(3.0, DELTA_LINE, 1060.0, 1, &GRID), Some(3));
         assert_eq!(
-            wheel.feed(6.0, DELTA_PIXEL, &GRID),
-            Some((MouseEventKind::ScrollDown, 1))
-        );
-        // Line and page modes emit whole steps, capped at MAX_SCROLL_STEPS.
-        assert_eq!(
-            wheel.feed(3.0, DELTA_LINE, &GRID),
-            Some((MouseEventKind::ScrollDown, 3))
-        );
-        assert_eq!(
-            wheel.feed(-2.0, DELTA_PAGE, &GRID),
-            Some((MouseEventKind::ScrollUp, MAX_SCROLL_STEPS))
+            wheel.feed(-2.0, DELTA_PAGE, 1080.0, 1, &GRID),
+            Some(-MAX_SCROLL_STEPS)
         );
     }
 
@@ -1460,30 +1455,27 @@ mod tests {
         assert_eq!(touch.move_to(2, 100.0, 212.0, 100.0, &GRID), None);
         // Long press is now cancelled.
         assert_eq!(touch.long_press(2, token), None);
-        // 6 px more down = 18 px total -> 1 ScrollUp (natural scrolling) at start_cell.
+        // 6 px more down = 18 px total -> -1 line (natural scrolling up) at start_cell.
         assert_eq!(
             touch.move_to(2, 100.0, 218.0, 200.0, &GRID),
             Some(TouchEffect::Swipe {
-                kind: MouseEventKind::ScrollUp,
-                steps: 1,
+                lines: -1,
                 cell: (11, 9),
             })
         );
-        // 36 px more down (drifting horizontally too) -> 2 ScrollUp steps still at start_cell.
+        // 36 px more down (drifting horizontally too) -> -2 lines still at start_cell.
         assert_eq!(
             touch.move_to(2, 10.0, 254.0, 300.0, &GRID),
             Some(TouchEffect::Swipe {
-                kind: MouseEventKind::ScrollUp,
-                steps: 2,
+                lines: -2,
                 cell: (11, 9),
             })
         );
-        // Dragging up 54 px -> 3 ScrollDown steps still at start_cell.
+        // Dragging up 54 px -> +3 lines still at start_cell.
         assert_eq!(
             touch.move_to(2, 10.0, 200.0, 400.0, &GRID),
             Some(TouchEffect::Swipe {
-                kind: MouseEventKind::ScrollDown,
-                steps: 3,
+                lines: 3,
                 cell: (11, 9),
             })
         );
@@ -1577,17 +1569,17 @@ mod tests {
         assert!(!glide.is_active());
         assert_eq!(glide.step(100.0, 18.0), None);
 
-        // Downward flick (+1.5 px/ms) -> ScrollUp (natural scrolling).
+        // Downward flick (+1.5 px/ms) -> negative lines (natural scrolling up).
         glide.start(1.5, (12, 8), 1000.0);
         assert!(glide.is_active());
         let mut total_up = 0usize;
         let mut t = 1000.0;
         for _ in 0..80 {
             t += 16.0;
-            if let Some((kind, steps, cell)) = glide.step(t, 18.0) {
-                assert_eq!(kind, MouseEventKind::ScrollUp);
+            if let Some((lines, cell)) = glide.step(t, 18.0) {
+                assert!(lines < 0, "expected negative (up) lines, got {lines}");
                 assert_eq!(cell, (12, 8));
-                total_up += steps;
+                total_up += usize::from(lines.unsigned_abs());
             }
             if !glide.is_active() {
                 break;
@@ -1599,10 +1591,10 @@ mod tests {
             "expected substantial inertia steps, got {total_up}"
         );
 
-        // Upward flick (-1.5 px/ms) -> ScrollDown.
+        // Upward flick (-1.5 px/ms) -> positive lines (down).
         glide.start(-1.5, (5, 4), 2000.0);
         let first = glide.step(2016.0, 18.0);
-        assert_eq!(first, Some((MouseEventKind::ScrollDown, 1, (5, 4))));
+        assert_eq!(first, Some((1, (5, 4))));
 
         // Cancel stops immediately and clears remainder.
         glide.cancel();

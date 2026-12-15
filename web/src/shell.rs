@@ -24,12 +24,12 @@ use std::time::Duration;
 
 use matrix_rat_engine::engine::{
     App, AudioEnd, BROWSER_SEND_LIMIT, ColorScheme, Config, HeldEvents, InputEvent, Instant,
-    KeyEvent, KeyModifiers, MAX_SYNTAX_PACK_BYTES, MatrixEvent, MatrixHandle, MissedTickBehavior,
-    MouseEvent, NothingHere, NotificationFailure, NotificationPermission, OsRequest, PageColors,
-    Paths, Picked, PictureKind, Platform, PlayerEvent, PlayerUpdate, PushSubscribeFailure,
-    PushSubscription, ReadyNotices, RecordUpdate, SecretStoreMode, Storage, StorageEstimate,
-    SyncStatus, TextKind, UpdateBanner, VideoEvent, VideoUpdate, WorkerOptions, Zeroizing,
-    browser_login_offered, draw, install_syntaxes, interval, sleep_until, spawn_with, yield_turn,
+    KeyEvent, MAX_SYNTAX_PACK_BYTES, MatrixEvent, MatrixHandle, MissedTickBehavior, NothingHere,
+    NotificationFailure, NotificationPermission, OsRequest, PageColors, Paths, Picked, PictureKind,
+    Platform, PlayerEvent, PlayerUpdate, PushSubscribeFailure, PushSubscription, ReadyNotices,
+    RecordUpdate, SecretStoreMode, Storage, StorageEstimate, SyncStatus, TextKind, UpdateBanner,
+    VideoEvent, VideoUpdate, WorkerOptions, Zeroizing, browser_login_offered, draw,
+    install_syntaxes, interval, sleep_until, spawn_with, yield_turn,
 };
 use ratzilla::CellSized;
 use ratzilla::DomBackend;
@@ -447,8 +447,8 @@ pub(crate) struct Shell {
     /// The next animation frame must repaint the zoomed/panned viewer canvas (coalesced to
     /// one repaint per vsync without triggering a full grid draw when nothing else changed).
     viewer_repaint_pending: Cell<bool>,
-    /// The animation frame's callback, made once.
-    on_frame: OnceCell<Closure<dyn FnMut()>>,
+    /// The animation frame's callback, made once (receives the browser's rAF timestamp).
+    on_frame: OnceCell<Closure<dyn FnMut(f64)>>,
     /// The size the app was last told (`Resize`).
     told: Cell<Option<Size>>,
     /// The `window_title` setting as it was at the last frame.
@@ -502,12 +502,8 @@ pub(crate) struct Shell {
     viewer_zoom: RefCell<pointer::ViewerZoom>,
     /// Last `App::text_size()` mirrored to `:root`'s `--mr-font-size`.
     text_size: Cell<u8>,
-    /// Active touch swipe inertia glide state.
+    /// Active touch swipe inertia glide state (stepped inside `Shell::frame`).
     glide: RefCell<pointer::ScrollGlide>,
-    /// Pending `requestAnimationFrame` ID for `glide`.
-    glide_raf: Cell<Option<i32>>,
-    /// The glide animation frame callback, created once.
-    on_glide_frame: OnceCell<Closure<dyn FnMut(f64)>>,
     /// Decoded `ImageBitmap` store for browser message pictures (`OsRequest::DecodeImage`).
     bitmaps: RefCell<bitmaps::BitmapStore>,
     /// Bounded concurrent `createImageBitmap` queue (max 2 concurrent decodes).
@@ -728,8 +724,6 @@ impl Shell {
             viewer_zoom: RefCell::new(pointer::ViewerZoom::default()),
             text_size: Cell::new(initial_text_size),
             glide: RefCell::new(pointer::ScrollGlide::default()),
-            glide_raf: Cell::new(None),
-            on_glide_frame: OnceCell::new(),
             bitmaps: RefCell::new(bitmaps::BitmapStore::default()),
             decode_queue: RefCell::new(bitmaps::DecodeQueue::default()),
             dpr_watch: listen::DprWatch::default(),
@@ -751,15 +745,9 @@ impl Shell {
             }));
         }
         let weak = Rc::downgrade(&shell);
-        let _ = shell.on_frame.set(Closure::new(move || {
+        let _ = shell.on_frame.set(Closure::new(move |now_ms: f64| {
             if let Some(shell) = weak.upgrade() {
-                shell.frame();
-            }
-        }));
-        let weak_glide = Rc::downgrade(&shell);
-        let _ = shell.on_glide_frame.set(Closure::new(move |now_ms: f64| {
-            if let Some(shell) = weak_glide.upgrade() {
-                shell.glide_frame(now_ms);
+                shell.frame(now_ms);
             }
         }));
         if let Err(kind) = listen::install(&shell) {
@@ -1268,6 +1256,14 @@ impl Shell {
         self.run(Work::NudgeSync);
     }
 
+    /// Pane bucket under `(column, row)` for resetting browser wheel fractional remainders
+    /// when the pointer moves between panes or modals.
+    pub(crate) fn scroll_pane_key(&self, column: u16, row: u16) -> u8 {
+        self.app
+            .try_borrow()
+            .map_or(0, |app| app.scroll_pane_key(column, row))
+    }
+
     /// Starts an inertia scroll glide from a touch swipe release velocity (`px/ms`).
     pub(crate) fn start_glide(
         self: &Rc<Self>,
@@ -1279,62 +1275,19 @@ impl Shell {
             return;
         }
         self.cancel_glide();
-        if let Ok(mut glide) = self.glide.try_borrow_mut() {
+        let active = self.glide.try_borrow_mut().is_ok_and(|mut glide| {
             glide.start(velocity_px_per_ms, cell, now_ms);
+            glide.is_active()
+        });
+        if active {
+            self.schedule_frame();
         }
-        self.schedule_glide_frame();
     }
 
-    /// Cancels any active inertia glide and its pending `requestAnimationFrame` callback.
+    /// Cancels any active inertia glide immediately.
     pub(crate) fn cancel_glide(&self) {
-        if let Some(id) = self.glide_raf.take()
-            && let Some(window) = dom::window()
-        {
-            let _ = window.cancel_animation_frame(id);
-        }
         if let Ok(mut glide) = self.glide.try_borrow_mut() {
             glide.cancel();
-        }
-    }
-
-    fn schedule_glide_frame(&self) {
-        if self.stopped() || self.glide_raf.get().is_some() {
-            return;
-        }
-        let active = self.glide.try_borrow().is_ok_and(|g| g.is_active());
-        if !active {
-            return;
-        }
-        if let Some((cb, window)) = self.on_glide_frame.get().zip(dom::window())
-            && let Ok(id) = window.request_animation_frame(cb.as_ref().unchecked_ref())
-        {
-            self.glide_raf.set(Some(id));
-        }
-    }
-
-    fn glide_frame(self: &Rc<Self>, now_ms: f64) {
-        self.glide_raf.set(None);
-        if self.stopped() {
-            self.cancel_glide();
-            return;
-        }
-        let cell_height = self.cell_metrics.get().map_or(0.0, |(_, h)| f64::from(h));
-        let (step, still_active) = match self.glide.try_borrow_mut() {
-            Ok(mut glide) => (glide.step(now_ms, cell_height), glide.is_active()),
-            Err(_) => (None, false),
-        };
-        if let Some((kind, steps, cell)) = step {
-            for _ in 0..steps {
-                self.run(Work::Input(InputEvent::Mouse(MouseEvent {
-                    kind,
-                    column: cell.0,
-                    row: cell.1,
-                    modifiers: KeyModifiers::NONE,
-                })));
-            }
-        }
-        if still_active && !self.stopped() {
-            self.schedule_glide_frame();
         }
     }
 
@@ -2114,19 +2067,43 @@ impl Shell {
         self.schedule_frame();
     }
 
-    /// The animation frame: the size first, then the draw (or viewer-only repaint), then
-    /// the work that came meanwhile.
-    fn frame(self: &Rc<Self>) {
+    /// The animation frame: advance touch inertia glide first so it draws on THIS vsync
+    /// (zero extra frame lag), then draw (or repaint viewer), drain queued work, and
+    /// schedule the next frame if glide is still decaying.
+    fn frame(self: &Rc<Self>, now_ms: f64) {
         self.frame_asked.set(false);
         if self.stopped() {
             self.grid_draw_needed.set(false);
             self.viewer_repaint_pending.set(false);
+            self.cancel_glide();
             return;
         }
         if self.busy.replace(true) {
             // Never: a frame does not run inside a listener. Drawn in the next one.
             self.schedule_frame();
             return;
+        }
+        let cell_height = self.cell_metrics.get().map_or(0.0, |(_, h)| f64::from(h));
+        let (glide_step, glide_active) = match self.glide.try_borrow_mut() {
+            Ok(mut glide) => (glide.step(now_ms, cell_height), glide.is_active()),
+            Err(_) => (None, false),
+        };
+        if let Some((lines, (column, row))) = glide_step {
+            let (effects, room_changed, glide_dirty) = {
+                let mut app = self.app.borrow_mut();
+                app.on_event(InputEvent::Scroll { column, row, lines });
+                let room_changed = self.note_room_changed(&app);
+                let glide_dirty = app.take_dirty();
+                (self.take_effects(&mut app), room_changed, glide_dirty)
+            };
+            if room_changed {
+                self.cancel_composition_state();
+            }
+            self.carry_out(effects);
+            self.sync_field(GestureFocus::None, false);
+            if glide_dirty {
+                self.grid_draw_needed.set(true);
+            }
         }
         let draw_grid = self.grid_draw_needed.replace(false);
         let repaint_viewer = self.viewer_repaint_pending.replace(false);
@@ -2139,6 +2116,9 @@ impl Shell {
         self.drain();
         self.busy.set(false);
         self.settle();
+        if glide_active && !self.stopped() && self.glide.try_borrow().is_ok_and(|g| g.is_active()) {
+            self.schedule_frame();
+        }
     }
 
     /// Tells the app a new size, draws it and takes what it asked for meanwhile.

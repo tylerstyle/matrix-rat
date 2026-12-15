@@ -1216,10 +1216,12 @@ fn emit_touch(shell: &Rc<Shell>, effect: TouchEffect, time_ms: f64) {
             shell.run(touch_mouse(MouseEventKind::Down(MouseButton::Right), cell));
             shell.run(touch_mouse(MouseEventKind::Up(MouseButton::Right), cell));
         }
-        TouchEffect::Swipe { kind, steps, cell } => {
-            for _ in 0..steps {
-                shell.run(touch_mouse(kind, cell));
-            }
+        TouchEffect::Swipe { lines, cell } => {
+            shell.run(Work::Input(InputEvent::Scroll {
+                column: cell.0,
+                row: cell.1,
+                lines,
+            }));
         }
         TouchEffect::GlideStart {
             velocity_px_per_ms,
@@ -1596,10 +1598,14 @@ fn pointer_up(
     shell.run(mouse(MouseEventKind::Up(press.button), cell, event));
 }
 
-/// Wheel over the grid: pixel, line and page modes brought to whole lines. With Ctrl it
-/// is the browser's zoom.
+/// Wheel over the grid: pixel, line and page modes brought to signed whole lines. With
+/// Ctrl it is the browser's zoom.
 fn wheel(shell: &Rc<Shell>, term: &Element, scroll: &Cell<WheelScroll>, event: &WheelEvent) {
     if event.ctrl_key() || shell.stopped() {
+        return;
+    }
+    let delta_y = event.delta_y();
+    if !delta_y.is_finite() || delta_y == 0.0 {
         return;
     }
     shell.cancel_glide();
@@ -1610,12 +1616,21 @@ fn wheel(shell: &Rc<Shell>, term: &Element, scroll: &Cell<WheelScroll>, event: &
     let Some(cell) = grid.cell_near(event.client_x().into(), event.client_y().into()) else {
         return;
     };
+    let pane_key = shell.scroll_pane_key(cell.0, cell.1);
     let mut state = scroll.get();
-    let result = state.feed(event.delta_y(), event.delta_mode(), &grid);
+    let result = state.feed(
+        delta_y,
+        event.delta_mode(),
+        event.time_stamp(),
+        pane_key,
+        &grid,
+    );
     scroll.set(state);
-    if let Some((kind, steps)) = result {
-        for _ in 0..steps {
-            shell.run(mouse(kind, cell, event));
-        }
+    if let Some(lines) = result {
+        shell.run(Work::Input(InputEvent::Scroll {
+            column: cell.0,
+            row: cell.1,
+            lines,
+        }));
     }
 }

@@ -1799,6 +1799,22 @@ impl App {
         std::mem::take(&mut self.dirty)
     }
 
+    /// Pane bucket under `(column, row)` for resetting browser wheel fractional remainders
+    /// when the pointer moves between panes or into/out of a modal or help screen.
+    pub fn scroll_pane_key(&self, column: u16, row: u16) -> u8 {
+        if self.modal.is_some() {
+            return 3;
+        }
+        if self.help_open {
+            return 4;
+        }
+        match self.hits.pane_at(column, row) {
+            Some(Pane::Sidebar) => 1,
+            Some(Pane::Timeline) => 2,
+            _ => 0,
+        }
+    }
+
     /// The screen is to be drawn again: the shell had handed it to something else.
     pub fn mark_dirty(&mut self) {
         self.dirty = true;
@@ -6364,6 +6380,11 @@ impl App {
                 self.update_typing();
                 self.note_draft();
             }
+            InputEvent::Scroll { column, row, lines } => {
+                self.on_scroll(column, row, lines);
+                self.update_typing();
+                self.note_draft();
+            }
             InputEvent::Paste(mut text) => {
                 // A secret is taken as it is and our copy of it wiped; everything
                 // else goes the usual way.
@@ -7508,6 +7529,141 @@ impl App {
                 self.dirty = true;
             }
             _ => {}
+        }
+    }
+
+    /// Exact line-counted vertical scroll (browser wheel, 1:1 touch drag, and touch
+    /// inertia glide). Positive `lines` scrolls down; negative `lines` scrolls up.
+    fn on_scroll(&mut self, column: u16, row: u16, lines: i16) {
+        if lines == 0 {
+            return;
+        }
+        let delta = isize::from(lines);
+        let up = lines < 0;
+        let step_abs = usize::from(lines.unsigned_abs());
+        if let Some(Modal::Menu(menu)) = &mut self.modal {
+            // A menu taller than the window scrolls with its selection.
+            if let Some(last) = menu.items.len().checked_sub(1) {
+                let to = if up {
+                    menu.selected.saturating_sub(step_abs)
+                } else {
+                    menu.selected.saturating_add(step_abs).min(last)
+                };
+                menu.select(to);
+                self.dirty = true;
+            }
+            return;
+        }
+        if matches!(
+            self.modal,
+            Some(
+                Modal::Emoji(_)
+                    | Modal::Palette(_)
+                    | Modal::GlobalSearch(_)
+                    | Modal::RoomInfo(_)
+                    | Modal::Keybinds(_)
+                    | Modal::IgnoredUsers(_)
+                    | Modal::Pinned(_)
+                    | Modal::Sessions(_)
+                    | Modal::UserInfo(_)
+                    | Modal::Settings(_)
+                    | Modal::PollForm(_)
+                    | Modal::PollVote(_)
+                    | Modal::Stickers(_)
+                    | Modal::Details(_)
+                    | Modal::Threads(_)
+                    | Modal::Keywords(_)
+                    | Modal::Identities(_)
+                    | Modal::Saved(_)
+                    | Modal::Doctor(_)
+                    | Modal::Collect(_)
+                    | Modal::Gallery(_)
+            )
+        ) {
+            match &mut self.modal {
+                Some(Modal::Emoji(picker)) => picker.scroll_by(delta),
+                Some(Modal::Palette(palette)) => palette.scroll_by(delta),
+                Some(Modal::GlobalSearch(search)) => search.scroll_by(delta),
+                Some(Modal::RoomInfo(_)) => self.manage_scroll(delta),
+                Some(Modal::Keybinds(editor)) => editor.scroll_by(delta),
+                Some(Modal::IgnoredUsers(_)) => self.scroll_ignored_users(delta),
+                Some(Modal::Pinned(_)) => self.scroll_pinned(delta),
+                Some(Modal::Sessions(popup)) => {
+                    if matches!(popup.stage, crate::devices::SessionStage::List) {
+                        popup.step(self.devices.sessions(), delta.signum());
+                    }
+                }
+                Some(Modal::UserInfo(_)) => self.scroll_user_info(delta),
+                Some(Modal::PollForm(_) | Modal::PollVote(_)) => {
+                    self.scroll_poll_modal(delta);
+                }
+                Some(Modal::Stickers(_)) => self.scroll_stickers(delta),
+                Some(Modal::Details(_)) => self.scroll_details(delta),
+                Some(Modal::Threads(_)) => self.scroll_threads(delta),
+                Some(Modal::Keywords(_)) => self.scroll_keywords(delta),
+                Some(Modal::Identities(popup)) => popup.scroll_by(delta),
+                Some(Modal::Saved(_)) => self.scroll_saved(delta),
+                Some(Modal::Doctor(_)) => self.scroll_doctor(delta),
+                Some(Modal::Collect(_)) => self.scroll_collect(delta),
+                Some(Modal::Gallery(_)) => self.scroll_gallery(delta),
+                Some(Modal::Settings(menu)) if menu.editing.is_none() => {
+                    menu.step(delta.signum());
+                }
+                _ => {}
+            }
+            self.dirty = true;
+            return;
+        }
+        if matches!(
+            self.modal,
+            Some(Modal::New(ref popup)) if popup.stage == crate::manage::Stage::Browse
+        ) {
+            self.scroll_dir_browse(delta.signum());
+            self.dirty = true;
+            return;
+        }
+        if matches!(self.modal, Some(Modal::Search(_))) {
+            self.search_step(up);
+            self.dirty = true;
+            return;
+        }
+        if self.help_open && self.modal.is_none() {
+            self.help_scroll = if up {
+                self.help_scroll.saturating_sub(step_abs)
+            } else {
+                self.help_scroll.saturating_add(step_abs)
+            };
+            self.dirty = true;
+            return;
+        }
+        if !self.help_open
+            && self.modal.is_none()
+            && !self.images.viewer_open()
+            && !self.video_open()
+        {
+            match self.hits.pane_at(column, row) {
+                Some(Pane::Timeline) => {
+                    self.cancel_pending_jump();
+                    self.timeline.older_armed |= up;
+                    self.timeline.newer_armed |= !up;
+                    self.timeline.scroll = if up {
+                        self.timeline.scroll.saturating_add(step_abs)
+                    } else {
+                        self.timeline.scroll.saturating_sub(step_abs)
+                    };
+                    self.dirty = true;
+                }
+                Some(Pane::Sidebar) => {
+                    self.cancel_pending_jump();
+                    self.sidebar.scroll = if up {
+                        self.sidebar.scroll.saturating_sub(step_abs)
+                    } else {
+                        self.sidebar.scroll.saturating_add(step_abs)
+                    };
+                    self.dirty = true;
+                }
+                _ => {}
+            }
         }
     }
 
@@ -15185,5 +15341,65 @@ mod tests {
             app.toast.as_ref().map(|(t, _)| t.as_str()),
             Some("Could not look up that date")
         );
+    }
+
+    #[test]
+    fn input_scroll_moves_timeline_and_sidebar_one_to_one_while_mouse_wheel_stays_three() {
+        let mut app = App::demo();
+        // Lay out a desktop screen so hit rects for Sidebar and Timeline are populated.
+        let backend = ratatui::backend::TestBackend::new(100, 30);
+        let mut term = ratatui::Terminal::new(backend).unwrap();
+        term.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        let tl_col = app.sidebar.width + 5;
+        let sb_col = 2;
+        let row = 5;
+        assert_eq!(app.scroll_pane_key(sb_col, row), 1);
+        assert_eq!(app.scroll_pane_key(tl_col, row), 2);
+
+        // InputEvent::Scroll moves the timeline 1:1 (exact signed lines).
+        app.timeline.scroll = 0;
+        app.on_event(InputEvent::Scroll {
+            column: tl_col,
+            row,
+            lines: -1,
+        });
+        assert_eq!(app.timeline.scroll, 1);
+        app.on_event(InputEvent::Scroll {
+            column: tl_col,
+            row,
+            lines: -5,
+        });
+        assert_eq!(app.timeline.scroll, 6);
+        app.on_event(InputEvent::Scroll {
+            column: tl_col,
+            row,
+            lines: 2,
+        });
+        assert_eq!(app.timeline.scroll, 4);
+
+        // InputEvent::Scroll moves the sidebar 1:1 as well.
+        app.sidebar.scroll = 0;
+        app.on_event(InputEvent::Scroll {
+            column: sb_col,
+            row,
+            lines: 3,
+        });
+        assert_eq!(app.sidebar.scroll, 3);
+        app.on_event(InputEvent::Scroll {
+            column: sb_col,
+            row,
+            lines: -1,
+        });
+        assert_eq!(app.sidebar.scroll, 2);
+
+        // Native terminal MouseEventKind::ScrollUp still moves WHEEL_LINES (3).
+        app.timeline.scroll = 0;
+        app.on_event(InputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: tl_col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert_eq!(app.timeline.scroll, WHEEL_LINES);
     }
 }
