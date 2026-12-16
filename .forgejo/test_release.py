@@ -800,8 +800,8 @@ class Preflight(unittest.TestCase):
         # to syntax-check and exercise the generated crash-overlay loader scaffold.
         self.assertRegex(
             checks,
-            r"apt-get install[^\n]*\bnodejs\b[\s\S]*web/tools/test_tools\.py",
-            "checks.yml must install nodejs before running web/tools/test_tools.py",
+            r"apt-get install[^\n]*\bnodejs\b[\s\S]*sh \.forgejo/as-builder\.sh node --version[\s\S]*web/tools/test_tools\.py",
+            "checks.yml must install nodejs and verify it via as-builder.sh before running web/tools/test_tools.py",
         )
 
         workflow = (HERE / "workflows" / "release.yml").read_text(encoding="utf-8")

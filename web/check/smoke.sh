@@ -27,10 +27,15 @@
 # check/oauth-servers.sh (Synapse + MAS, started separately), e.g. with SMOKE_ONLY=oauth.
 # Optional: SMOKE_DIST (default: dist) selects another built output directory, e.g. for
 # the opt-in real-panic smoke build (`check/crash-panic.sh`, `--features test-crash-hook`).
+# On a full run (no SMOKE_ONLY, no custom SMOKE_DIST, and SMOKE_SKIP_CRASH_HOOK unset),
+# smoke.sh automatically builds `--features test-crash-hook` into a temp dir and runs
+# `check/crash-panic.sh` at the end.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-dist_dir="${SMOKE_DIST:-dist}"
+custom_dist="${SMOKE_DIST:-}"
+dist_dir="${custom_dist:-dist}"
 [ -f "$dist_dir/index.html" ] || { echo "smoke: build first (trunk build)" >&2; exit 2; }
+dist_dir="$(cd "$dist_dir" && pwd)"
 http_port="${SMOKE_HTTP_PORT:-8093}"
 other_port="${SMOKE_OTHER_PORT:-8094}"
 debug_port="${SMOKE_DEBUG_PORT:-9233}"
@@ -63,7 +68,7 @@ EOF
 # dist/ as GitHub Pages serves it, and the addresses of the checks (check/serve.py): the
 # frame check, a page outside the worker's files, the homeserver's stand-in, another
 # origin, and the next build.
-python3 -I check/serve.py "$PWD/$dist_dir" "$http_port" "$other_port" "$next" >/dev/null 2>&1 &
+python3 -I check/serve.py "$dist_dir" "$http_port" "$other_port" "$next" >/dev/null 2>&1 &
 server=$!
 
 # `plain.test` is this same server under a name that is not localhost: a page on plain
@@ -99,6 +104,16 @@ for _ in $(seq 100); do
   fi
   sleep 0.2
 done
-SMOKE_DIST="$PWD/dist" SMOKE_NEXT="$next" SMOKE_OTHER="http://127.0.0.1:$other_port/" \
+SMOKE_DIST="$dist_dir" SMOKE_NEXT="$next" SMOKE_OTHER="http://127.0.0.1:$other_port/" \
   SMOKE_FIXTURES="$fixtures" SMOKE_DOWNLOADS="$downloads" \
   node check/smoke.mjs "http://127.0.0.1:$http_port/" "$debug_port" "$shots" "${SMOKE_SESSION_URL:-}"
+
+# Full runs also verify the real Wasm panic hook end-to-end against an isolated
+# `--features test-crash-hook` build inside `$work` (cleaned up on exit) and check that
+# `tools/check_dist.py` refuses it as a release artifact.
+if [ -z "${SMOKE_ONLY:-}" ] && [ -z "$custom_dist" ] && [ -z "${SMOKE_SKIP_CRASH_HOOK:-}" ]; then
+  kill "$browser" "$server" 2>/dev/null || true
+  wait "$browser" "$server" 2>/dev/null || true
+  trunk build --release --cargo-profile web --locked --features test-crash-hook --dist "$work/dist-crash"
+  SMOKE_DIST="$work/dist-crash" check/crash-panic.sh ${shots:+"$shots"}
+fi

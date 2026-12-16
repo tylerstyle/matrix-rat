@@ -457,7 +457,7 @@ mod tests {
         assert!(s50.contains("rooms"), "{s50}");
     }
 
-    /// Finding #17 & N5: on a wrapped browser monitor status row with multiple items
+    /// Finding #17 & N5 / L1: on a wrapped browser monitor status row with multiple items
     /// (`offline`, `DND`, `Crashed  View `), clicking `"offline"` or `"DND"` does NOT open
     /// `Modal::CrashNote`, while clicking the crash item's exact column range DOES.
     #[test]
@@ -474,27 +474,69 @@ mod tests {
         // row 1 (y=19): " Crashed  View " (HitId::CrashNoteView)
         let mut terminal = Terminal::new(TestBackend::new(28, 20)).unwrap();
         let screen = draw_screen(&mut app, &mut terminal);
-        assert!(screen.contains("offline"), "{screen}");
-        assert!(screen.contains("DND"), "{screen}");
-        assert!(screen.contains("View"), "{screen}");
+        let find_cell = |needle: &str| -> (u16, u16) {
+            let buf = terminal.backend().buffer();
+            for y in 0..buf.area.height {
+                let mut row = String::with_capacity(usize::from(buf.area.width));
+                for x in 0..buf.area.width {
+                    row.push_str(buf[(x, y)].symbol());
+                }
+                if let Some(byte_idx) = row.find(needle) {
+                    let col = row[..byte_idx].chars().count() as u16;
+                    return (col, y);
+                }
+            }
+            panic!("needle {needle:?} not found in rendered screen:\n{screen}");
+        };
+        let (offline_x, offline_y) = find_cell("offline");
+        let (dnd_x, dnd_y) = find_cell("DND");
+        let (crashed_x, crashed_y) = find_cell("Crashed");
+        let (view_x, view_y) = find_cell("View");
+        assert!(
+            offline_y < crashed_y && dnd_y == offline_y && view_y == crashed_y,
+            "expected offline/DND on upper wrapped row and Crashed/View on lower row:\n{screen}"
+        );
+
         let view_rect = app
             .hits
             .rect_of(HitId::CrashNoteView)
             .expect("wrapped multi-item browser row must register CrashNoteView hit");
-        // Clicking the "offline" / "DND" row above the crash item must NOT hit CrashNoteView.
-        let non_crash_y = view_rect.y.saturating_sub(1);
-        assert_ne!(
-            app.hits.at(2, non_crash_y),
-            Some(HitId::CrashNoteView),
-            "clicking offline/DND on wrapped row must not trigger CrashNoteView"
+        assert_eq!(
+            view_rect.height, 1,
+            "CrashNoteView hit must cover only the crash item's row, not the upper row"
         );
-        app.on_event(click(2, non_crash_y));
+        assert_eq!(
+            view_rect.y, crashed_y,
+            "CrashNoteView hit must lie on the crash item's row"
+        );
         assert!(
-            app.modal.is_none(),
-            "clicking offline/DND must not open Modal::CrashNote"
+            view_rect.x <= crashed_x
+                && view_rect.x + view_rect.width >= view_x + "View".len() as u16
+                && view_rect.width < 28,
+            "CrashNoteView hit must span only the crash item columns, got {view_rect:?}"
         );
-        // Clicking the crash item's own hit opens Modal::CrashNote cleanly.
-        app.on_event(click(view_rect.x, view_rect.y));
+
+        // Clicking exact "offline", "DND", or trailing empty cells must NOT hit CrashNoteView.
+        for (label, x, y) in [
+            ("offline", offline_x, offline_y),
+            ("DND", dnd_x, dnd_y),
+            ("trailing space", 27, crashed_y),
+        ] {
+            assert_ne!(
+                app.hits.at(x, y),
+                Some(HitId::CrashNoteView),
+                "clicking {label} at ({x}, {y}) must not hit CrashNoteView"
+            );
+            app.on_event(click(x, y));
+            assert!(
+                app.modal.is_none(),
+                "clicking {label} at ({x}, {y}) must not open Modal::CrashNote"
+            );
+        }
+
+        // Clicking "View" on the crash item's own hit opens Modal::CrashNote cleanly.
+        assert_eq!(app.hits.at(view_x, view_y), Some(HitId::CrashNoteView));
+        app.on_event(click(view_x, view_y));
         assert!(
             matches!(app.modal, Some(Modal::CrashNote(_))),
             "clicking wrapped crash item must open Modal::CrashNote"

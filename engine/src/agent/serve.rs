@@ -446,6 +446,8 @@ impl Hub {
                 requests: sender,
                 limits,
                 closed,
+                #[cfg(test)]
+                saw_survivable: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             },
         )
     }
@@ -956,6 +958,8 @@ pub struct HubHandle {
     limits: Limits,
     /// Turns true (or closes) when `serve` is stopping.
     closed: watch::Receiver<bool>,
+    #[cfg(test)]
+    saw_survivable: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl HubHandle {
@@ -1023,6 +1027,11 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    #[cfg(test)]
+    if crate::crash::is_survivable_task_for_test() {
+        hub.saw_survivable
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
     let limits = hub.limits;
     let mut closed = hub.closed.clone();
     let mut lines = LineReader::new(reader, proto::MAX_REQUEST_LINE);
@@ -1339,6 +1348,13 @@ impl Served {
     #[cfg(test)]
     pub async fn unread(&self, room_id: &str) -> bool {
         self.handle.unread(room_id).await == Some(true)
+    }
+
+    #[cfg(test)]
+    pub fn saw_survivable(&self) -> bool {
+        self.handle
+            .saw_survivable
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 }
 

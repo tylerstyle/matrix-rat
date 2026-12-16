@@ -15516,7 +15516,8 @@ if (only === "crash-note-panic") {
         !afterPanic.noteText.includes("/home/alice");
 
       ok("crash-note-panic: real Rust panic saves note, double-panic keeps first note byte-for-byte & 1 log line, Copy/Clear work with dead Wasm",
-        trapped.trapped && trapped2.trapped &&
+        trapped.trapped && trapped.name === "RuntimeError" &&
+        trapped2.trapped && trapped2.name === "RuntimeError" &&
         firstStored === afterPanic.stored && firstStored === afterPanic.noteText &&
         afterPanic.overlayShown && afterPanic.overlayRole === "alert" &&
         afterPanic.recordedAttr === "1" && afterPanic.noteShown && afterPanic.hintShown &&
@@ -15531,7 +15532,7 @@ if (only === "crash-note-panic") {
         afterClear.stored === null && afterClear.noteHidden && afterClear.hintHidden &&
         afterClear.actionsHidden && afterClear.activeId === "overlay-link" &&
         sanitizedLogs.length === 1,
-        `trapped=${trapped.trapped}/${trapped2.trapped}, sameNote=${firstStored === afterPanic.stored}, focus=${afterPanic.activeId}->${afterClear.activeId}, copy=${afterCopy.btnText}/${afterCopy.clip === afterPanic.stored}, logs=${sanitizedLogs.length}`);
+        `trapped=${trapped.name}/${trapped2.name}, sameNote=${firstStored === afterPanic.stored}, focus=${afterPanic.activeId}->${afterClear.activeId}, copy=${afterCopy.btnText}/${afterCopy.clip === afterPanic.stored}, logs=${sanitizedLogs.length}`);
     }
   } finally {
     await page.close().catch(() => {});
@@ -15573,6 +15574,81 @@ if (only === "crash-note-panic") {
       JSON.stringify({ trapped: res.trapped, stored: res.stored, hint: res.hintText }));
   } finally {
     await quotaPage.close().catch(() => {});
+  }
+
+  // 3. Browser N1 / L2: a panic occurring AFTER `STOPPED` was already set (e.g. during
+  //    worker shutdown after a failed startup) must STILL record `mr.crash_note` and
+  //    release all Web Locks (`lock::let_go_of_all()`) so a second tab can take over
+  //    without hanging on unreleased `mr.page`/`mr.worker` locks.
+  const stoppedPage = await Page.open("crash-note-panic-stopped", pageUrl, 1280, 800);
+  let secondTab = null;
+  try {
+    await stoppedPage.waitText("Log in to Matrix", 30000);
+    await stoppedPage.eval("localStorage.removeItem('mr.crash_note')");
+    const hasMarkStopped = await stoppedPage.eval(
+      "typeof window.wasmBindings?.test_crash_hook_mark_stopped === 'function'"
+    );
+    const logsBefore = consoleLines.length;
+    let res = { trapped: false, name: "", overlayShown: false, noteText: "", stored: null };
+    if (hasMarkStopped) {
+      res = await stoppedPage.eval(`(() => {
+        window.wasmBindings.test_crash_hook_mark_stopped();
+        let trapped = false;
+        let name = '';
+        try {
+          window.wasmBindings.test_crash_hook_panic();
+        } catch (err) {
+          trapped = true;
+          name = String(err?.name || 'Error');
+        }
+        return {
+          trapped,
+          name,
+          overlayShown: !document.getElementById('overlay').hidden,
+          noteShown: !document.getElementById('overlay-note').hidden,
+          noteText: document.getElementById('overlay-note').textContent || '',
+          stored: localStorage.getItem('mr.crash_note'),
+        };
+      })()`);
+    }
+    await sleep(150);
+    // Keep `stoppedPage` open so unreleased locks would remain held; open a second tab
+    // in the same browser context (same origin & Web Lock manager) and assert it starts
+    // straight into the app (or takes over cleanly) without hanging on `mr.worker`.
+    secondTab = await Page.open(
+      "crash-note-panic-stopped-tab2",
+      pageUrl,
+      1280,
+      800,
+      "dark",
+      stoppedPage.browserContextId,
+    );
+    const tab2Started = await secondTab.waitText("Log in to Matrix", 15000).then(() => true, () => false);
+    const tab2Overlay = await secondTab.eval(`(() => ({
+      hidden: !!document.getElementById('overlay')?.hidden,
+      text: document.getElementById('overlay-text')?.textContent ?? '',
+    }))()`);
+    const newPanicLogs = consoleLines
+      .slice(logsBefore)
+      .filter((l) => /^\[log\] matrix-rat: stopped by a panic at web\/src\/start\.rs:\d+$/.test(l));
+    ok("crash-note-panic: panic after STOPPED=true still saves mr.crash_note and releases Web Locks for a second tab",
+      hasMarkStopped && res.trapped && res.name === "RuntimeError" &&
+      res.overlayShown && res.noteShown &&
+      typeof res.stored === "string" && res.stored === res.noteText &&
+      res.stored.includes("where: web/src/start.rs:") &&
+      newPanicLogs.length === 1 &&
+      tab2Started && tab2Overlay.hidden,
+      JSON.stringify({
+        hasMarkStopped,
+        trapped: res.name,
+        stored: !!res.stored,
+        newPanicLogs: newPanicLogs.length,
+        tab2Started,
+        tab2Overlay,
+      }));
+  } finally {
+    if (secondTab) await secondTab.close().catch(() => {});
+    await stoppedPage.close().catch(() => {});
   }
 }
 

@@ -266,6 +266,8 @@ pub struct Server {
     /// `serve` does not tell a listener: an answer missed in a gap of the sync that
     /// was loaded since.
     relook: Duration,
+    #[cfg(test)]
+    saw_survivable: std::sync::atomic::AtomicBool,
 }
 
 /// What a line from the client leads to.
@@ -293,7 +295,15 @@ impl Server {
             grace: Duration::from_secs(10),
             progress: Duration::from_secs(15),
             relook: Duration::from_secs(60),
+            #[cfg(test)]
+            saw_survivable: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn saw_survivable(&self) -> bool {
+        self.saw_survivable
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     #[cfg(test)]
@@ -629,6 +639,11 @@ impl Server {
 
     /// Carries out a `tools/call` and makes the line that answers it.
     async fn call(&self, id: &Value, params: &Value, out: &mpsc::Sender<String>) -> String {
+        #[cfg(test)]
+        if crate::crash::is_survivable_task_for_test() {
+            self.saw_survivable
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
         let progress = Progress {
             token: params
                 .get("_meta")

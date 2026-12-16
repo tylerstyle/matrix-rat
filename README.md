@@ -1043,7 +1043,8 @@ There is no command that lists or removes profiles; a profile is its two folders
   on the terminal, or `mr.crash_note` in the browser's `localStorage`) with version, build,
   target, platform, component, sanitized `file:line`, and UTC time — never panic messages,
   message text, ids, or local paths, and nothing is sent automatically. View or clear the
-  last note from the status bar, command palette ("View last crash note"), or `matrix-rat doctor`.
+  last note from the status bar or command palette ("View last crash note"); `matrix-rat doctor`
+  also displays it read-only.
   For local debugging with `RUST_BACKTRACE=1`, setting `MATRIX_RAT_RAW_PANIC=1` chains
   Rust's default panic hook after the sanitized handler; **this prints the raw panic message
   (which may contain message text, ids, or paths) to stderr** (the saved crash note itself

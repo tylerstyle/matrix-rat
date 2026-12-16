@@ -1338,6 +1338,11 @@ mod native {
     }
 
     #[cfg(test)]
+    pub fn is_survivable_task_for_test() -> bool {
+        in_survivable_task()
+    }
+
+    #[cfg(test)]
     pub(super) fn set_restore_override_for_test(f: fn()) {
         let _ = RESTORE_OVERRIDE.set(f);
     }
@@ -1572,13 +1577,13 @@ mod native {
     }
 }
 
-#[cfg(all(test, not(target_family = "wasm")))]
-pub(crate) use native::is_worker_slot_suppressed_for_test;
 #[cfg(not(target_family = "wasm"))]
 pub use native::{
     install_panic_hook, read_note_file, record_worker_panic, record_worker_panic_for,
     remove_note_file, scope_survivable_task, set_note_path, set_part, supervise_worker_task,
 };
+#[cfg(all(test, not(target_family = "wasm")))]
+pub(crate) use native::{is_survivable_task_for_test, is_worker_slot_suppressed_for_test};
 
 #[cfg(test)]
 mod tests {

@@ -12,10 +12,10 @@ Browser shell around `matrix-rat-engine`, compiled to `wasm32-unknown-unknown` w
 - **Build tool & pin checks**: `scripts/check.sh` runs the tools' tests (`python3 -I -B web/tools/test_tools.py`); `.forgejo/workflows/release.yml` runs `python3 -I -B web/tools/check_versions.py` against the shell's pinned versions.
 - **Release bundle**: inside `web/shell.nix`:
   `cd web && trunk build --release --cargo-profile web`
-- **Headless Chromium suite**: `web/check/smoke.sh` (`SMOKE_ONLY=<part>` for one part; syntax-check edits with `node --check web/check/smoke.mjs`).
+- **Headless Chromium suite**: `web/check/smoke.sh` (`SMOKE_ONLY=<part>` for one part; syntax-check edits with `node --check web/check/smoke.mjs`). Full runs (without `SMOKE_ONLY` or custom `SMOKE_DIST`) automatically build `--features test-crash-hook` into a temporary directory and run `check/crash-panic.sh` at the end (`SMOKE_SKIP_CRASH_HOOK=1` skips it).
 - **Opt-in real-Wasm panic smoke** (`test-crash-hook`, disabled in normal builds and rejected by `tools/check_dist.py`):
   - Wasm clippy: `CLIPPY_CONF_DIR=scripts/wasm32 cargo clippy --target wasm32-unknown-unknown -p matrix-rat-engine -p matrix-rat-web --features test-crash-hook --lib -- -D warnings`
-  - Build & run (from `web/` inside `web/shell.nix`, into its own `dist-crash/`):
+  - Standalone build & run (from `web/` inside `web/shell.nix`, into its own `dist-crash/`):
     `trunk build --release --cargo-profile web --locked --features test-crash-hook --dist dist-crash && check/crash-panic.sh`
 
 ## Hard Browser Rules

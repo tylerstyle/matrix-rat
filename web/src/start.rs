@@ -70,16 +70,16 @@ pub fn start() {
     });
 }
 
-/// A panic ends the module: on wasm32 there is no unwinding, so nothing catches it (not
-/// even the `catch_unwind` around matrix-sdk #5416, `matrix::paging`). The hook says
-/// where it happened, never what (its message can quote the text it failed on), and the
-/// page says that the app stopped and how to start it again. Drafts are in the storage
-/// already.
 /// Dedicated first-panic latch separate from [`STOPPED`] (Browser N1): a failed startup
 /// sets `STOPPED` before waiting for worker shutdown, so a panic during shutdown must
 /// still record the note and release all Web Locks.
 static PANICKED: AtomicBool = AtomicBool::new(false);
 
+/// A panic ends the module: on wasm32 there is no unwinding, so nothing catches it (not
+/// even the `catch_unwind` around matrix-sdk #5416, `matrix::paging`). The hook says
+/// where it happened, never what (its message can quote the text it failed on), and the
+/// page says that the app stopped and how to start it again. Drafts are in the storage
+/// already.
 fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
         // First panic wins (Finding #3): a re-entrant or secondary panic cannot overwrite
@@ -122,4 +122,15 @@ fn install_panic_hook() {
 #[wasm_bindgen]
 pub fn test_crash_hook_panic() {
     panic!("CANARY_WASM_PANIC_SECRET @alice:secret.org /home/alice/private.key");
+}
+
+/// Opt-in headless smoke hook (`--features test-crash-hook`, forbidden in release builds
+/// by `tools/check_dist.py`) that sets `STOPPED = true` while this page still holds its
+/// `mr.page`/`mr.worker` Web Locks (simulating a failed start awaiting worker shutdown),
+/// proving a subsequent panic still writes `mr.crash_note` and calls `lock::let_go_of_all()`
+/// because the hook latches on [`PANICKED`] rather than [`STOPPED`] (Browser N1 / L2).
+#[cfg(feature = "test-crash-hook")]
+#[wasm_bindgen]
+pub fn test_crash_hook_mark_stopped() {
+    STOPPED.store(true, Ordering::SeqCst);
 }

@@ -87,7 +87,7 @@ jobs:
           apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends brotli zstd nodejs >/dev/null
           brotli --version
           zstd --version
-          node --version
+          sh .forgejo/as-builder.sh node --version
           # The crates' sources: a tool test reads syntect's grammar file from them, as the
           # browser build does (builder's cargo home is empty until now). Fetching only
           # downloads and checks the lock; it runs no crate code.
