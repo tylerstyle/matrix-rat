@@ -35,6 +35,10 @@ impl<F: FnOnce()> ReplyOnDrop<F> {
         Self(Some(on_drop))
     }
 
+    #[cfg_attr(
+        target_family = "wasm",
+        expect(dead_code, reason = "disarm is used by native OS worker threads")
+    )]
     pub(crate) fn disarm(&mut self) {
         self.0 = None;
     }

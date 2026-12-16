@@ -58,6 +58,7 @@ mod voice;
 
 pub use attach::AttachState;
 pub(crate) use attach::Scope;
+#[cfg(not(target_family = "wasm"))]
 pub use fs_query::FsReply;
 pub(crate) use media::ViewerNav;
 pub use playback::{AudioState, AudioView};

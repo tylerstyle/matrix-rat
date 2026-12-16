@@ -419,17 +419,14 @@ mod tests {
         let reached_end_flag = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&reached_end_flag);
         let paging = Paging::spawn(tx, async move {
-            let reached_end = match unpanicked(
+            let reached_end = unpanicked(
                 async {
                     panic!("synthetic paginate_forwards panic");
                 },
                 SOON,
             )
             .await
-            {
-                Ok(reached_end) => reached_end,
-                Err(_) => true,
-            };
+            .unwrap_or(true);
             flag.store(reached_end, Ordering::Release);
             MatrixEvent::PaginatedForwards {
                 generation: 7,

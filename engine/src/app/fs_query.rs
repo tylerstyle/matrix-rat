@@ -20,6 +20,10 @@ pub(super) type AttachScope = (String, Option<String>);
 
 /// Result of stating an import key file path on disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    target_family = "wasm",
+    expect(dead_code, reason = "the browser has no local key files to stat")
+)]
 pub(super) enum ImportStatOutcome {
     File,
     Dir,
@@ -123,6 +127,13 @@ pub(super) enum FsReplyKind {
         outcome: ImportStatOutcome,
     },
     /// Blocking worker panicked before producing a result; clears any matching pending slot.
+    #[cfg_attr(
+        target_family = "wasm",
+        expect(
+            dead_code,
+            reason = "only constructed by native spawn_blocking panic fallback"
+        )
+    )]
     Failed,
 }
 
@@ -142,6 +153,7 @@ impl FsReplyKind {
 
 impl FsReply {
     /// Fallback reply sent by the shell if the `spawn_blocking` task panics.
+    #[cfg(not(target_family = "wasm"))]
     pub fn failed(id: u64) -> Self {
         Self {
             id,
