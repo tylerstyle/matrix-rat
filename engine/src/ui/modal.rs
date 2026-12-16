@@ -286,8 +286,17 @@ pub(super) fn draw_paste_text(frame: &mut Frame, app: &mut App, row_rect: Rect) 
 
 /// What the selected row does, for the bottom of the settings. In the browser the
 /// notifications row also says what the browser answered, and the row for
-/// notifications when closed why it cannot be used.
-fn settings_hint(app: &App, setting: Setting) -> &'static str {
+/// notifications when closed why it cannot be used. A logout to confirm says what it
+/// loses ([`App::logout_losses`]).
+fn settings_hint(app: &App, menu: &SettingsMenu) -> &'static str {
+    let setting = menu.current();
+    // Asked to confirm a logout: what it loses, where that is more than the hint says.
+    if setting == Setting::Logout
+        && menu.confirm_logout
+        && let Some(losses) = app.logout_losses()
+    {
+        return losses;
+    }
     if setting == Setting::PushWhenClosed
         && let Some(why) = app.push_shown().why
     {
@@ -859,10 +868,8 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
     let theme = app.theme.clone();
     // The last lines belong to what the selected row does: they are kept free also
     // where the rows alone would fill the popup, and the rows scroll instead.
-    let hint_wrapped = crate::text::wrap_at_spaces(
-        settings_hint(app, menu.current()),
-        inner.width.max(1) as usize,
-    );
+    let hint_wrapped =
+        crate::text::wrap_at_spaces(settings_hint(app, menu), inner.width.max(1) as usize);
     let needed_hint = u16::try_from(hint_wrapped.len()).unwrap_or(u16::MAX);
     let hint_lines: u16 = match inner.height {
         0..=5 => 0,

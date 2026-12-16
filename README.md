@@ -622,9 +622,11 @@ There is no command that lists or removes profiles; a profile is its two folders
   that was started at least once.
 - **To remove one:** have your recovery key first. Either way below, the encryption
   keys in the profile's store are gone, and they may exist nowhere else. Then start the
-  profile and choose **Log out** in the settings (`F2`). That tells the server to end
-  the session and deletes the login, the message store with its keys and the search
-  index. Quit, then delete what is left (the lock file and the logs):
+  profile and choose **Log out** in the settings (`F2`), then once more to confirm
+  (the confirmation says so when key backup is not on or messages are not sent yet).
+  That tells the server to end the session and deletes the login, the message store
+  with its keys and the search index. Quit, then delete what is left (the lock file
+  and the logs):
   `rm -r ~/.local/share/matrix-rat/work ~/.local/state/matrix-rat/work`. Deleting the
   folders without logging out removes the same, but leaves the session listed on your
   account and, with `secret_store = "keyring"`, the profile's entry in the keyring.

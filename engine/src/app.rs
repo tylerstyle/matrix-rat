@@ -303,6 +303,13 @@ pub enum UpdateBanner {
     SyncReload,
 }
 
+/// What the logout's confirmation says it loses (`App::logout_losses`).
+const LOGOUT_UNSENT: &str = "Some messages are not sent yet: logging out drops them.";
+const LOGOUT_NO_BACKUP: &str = "Key backup is not on: encrypted messages read here may not \
+     open again after logging out.";
+const LOGOUT_UNSENT_NO_BACKUP: &str = "Some messages are not sent yet, and key backup is not \
+     on: logging out drops them, and encrypted messages read here may not open again.";
+
 /// The status line's note while the session's refreshed tokens are not saved.
 const SESSION_UNSAVED: &str = "session not saved: trying again";
 /// What a toast says when that starts.
@@ -2875,6 +2882,31 @@ impl App {
                     menu.confirm_logout = true;
                 }
             }
+        }
+    }
+
+    /// What a logout loses that the user may not know of, for its confirmation:
+    /// messages not sent yet (or a change to one, or a file on its way), and, where key
+    /// backup is known not to be on, the keys of what can be read here. None when it
+    /// loses only what the setting's hint says.
+    pub(crate) fn logout_losses(&self) -> Option<&'static str> {
+        let unsent = self.sends_out()
+            || self.rooms.iter().any(|room| {
+                room.messages
+                    .iter()
+                    .any(|message| message.state == SendState::Sending || message.failed_any())
+            });
+        let no_backup = self.verify.security.is_some_and(|security| {
+            !matches!(
+                security.backup,
+                crate::matrix::BackupStatus::Enabled | crate::matrix::BackupStatus::Downloading
+            )
+        });
+        match (unsent, no_backup) {
+            (false, false) => None,
+            (true, false) => Some(LOGOUT_UNSENT),
+            (false, true) => Some(LOGOUT_NO_BACKUP),
+            (true, true) => Some(LOGOUT_UNSENT_NO_BACKUP),
         }
     }
 

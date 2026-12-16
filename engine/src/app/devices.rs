@@ -2374,6 +2374,63 @@ mod tests {
         (app, terminal, commands)
     }
 
+    /// C3-12: asked to confirm a logout, the settings say what it loses beyond the
+    /// row's hint: messages not sent yet, and, where key backup is not on, what lets
+    /// encrypted messages read here open again.
+    #[test]
+    fn a_logout_to_confirm_says_what_it_loses() {
+        let (mut app, mut terminal, _commands) = with_recovery();
+        app.modal = Some(Modal::Settings(crate::modal::SettingsMenu::select_on(
+            Setting::Logout,
+            false,
+            app.platform,
+        )));
+        let arm = |app: &mut App, armed: bool| {
+            if let Some(Modal::Settings(menu)) = &mut app.modal {
+                menu.confirm_logout = armed;
+            }
+        };
+        // Backed up, nothing waiting: the hint as ever.
+        arm(&mut app, true);
+        assert_eq!(app.logout_losses(), None);
+        let text = screen(&mut app, &mut terminal);
+        assert!(text.contains("Ends this session"), "{text}");
+
+        app.on_matrix(MatrixEvent::Security(security(
+            DeviceTrust::Verified,
+            BackupStatus::Inactive,
+            RecoveryStatus::NotSetUp,
+        )));
+        let text = screen(&mut app, &mut terminal);
+        assert!(text.contains("Key backup is not on"), "{text}");
+        // Not before Log out is chosen once.
+        arm(&mut app, false);
+        let text = screen(&mut app, &mut terminal);
+        assert!(!text.contains("Key backup is not on"), "{text}");
+        arm(&mut app, true);
+
+        let room = app.rooms.iter_mut().find(|room| room.id == ROOM).unwrap();
+        room.messages.push(Message {
+            state: crate::model::SendState::Failed,
+            ..Message::default()
+        });
+        let text = screen(&mut app, &mut terminal);
+        assert!(
+            text.contains("Some messages are not sent yet, and key backup is"),
+            "{text}"
+        );
+        app.on_matrix(MatrixEvent::Security(security(
+            DeviceTrust::Verified,
+            BackupStatus::Enabled,
+            RecoveryStatus::Ready,
+        )));
+        let text = screen(&mut app, &mut terminal);
+        assert!(
+            text.contains("Some messages are not sent yet: logging out drops"),
+            "{text}"
+        );
+    }
+
     fn key_confirmed(sent: &[MatrixCmd]) -> bool {
         sent.iter()
             .any(|command| matches!(command, MatrixCmd::Devices(DevicesCmd::KeyConfirmed)))
