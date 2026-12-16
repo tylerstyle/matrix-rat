@@ -2033,8 +2033,9 @@ mod tests {
         Some(crate::modal::Modal::Menu(menu))
     }
 
-    #[test]
-    fn tiny_sizes_do_not_panic() {
+    /// The popups `tiny_sizes_do_not_panic` draws: some in states of their own, then one
+    /// of every kind (`modal::tests::every_popup`).
+    fn tiny_size_modals() -> Vec<Option<crate::modal::Modal>> {
         use crate::modal::{EmojiPicker, LoginForm, Modal, RecoveryForm, SettingsMenu};
         let mut with_palette = App::demo();
         with_palette.perform(Action::OpenPalette);
@@ -2139,42 +2140,53 @@ mod tests {
                 "bob".into(),
             ))),
         ];
-        for modal in modals {
-            let mut app = App::demo();
-            app.perform(Action::ToggleHelp);
-            app.modal = modal;
-            for (w, h) in [
-                (1, 1),
-                (3, 2),
-                (10, 4),
-                (20, 3),
-                (25, 7),
-                (61, 5),
-                (200, 2),
-                (80, 24),
-            ] {
-                render(&mut app, w, h);
-                if app.modal.is_none() {
-                    app.perform(Action::FocusNext);
-                }
+        let every_kind = crate::modal::tests::every_popup().into_iter().map(Some);
+        modals.into_iter().chain(every_kind).collect()
+    }
+
+    #[test]
+    fn tiny_sizes_do_not_panic() {
+        // Every size up to 30 by 12 (a layout subtraction that goes below zero shows at
+        // one of them), then a few wide or flat ones.
+        let sizes: Vec<(u16, u16)> = (0..=30)
+            .flat_map(|w| (0..=12).map(move |h| (w, h)))
+            .chain([(61, 5), (200, 2), (80, 24)])
+            .collect();
+        // Drawn only: the test backend cannot print a screen without columns.
+        let draw = |app: &mut App, width: u16, height: u16| {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal.draw(|frame| super::draw(frame, app)).unwrap();
+        };
+        // Some 20,000 screens: the popups are shared out to a few threads, each making
+        // its own (a panic in one fails the test when the scope ends).
+        let threads = std::thread::available_parallelism()
+            .map_or(4, usize::from)
+            .min(8);
+        std::thread::scope(|scope| {
+            for first in 0..threads {
+                let sizes = &sizes;
+                scope.spawn(move || {
+                    for modal in tiny_size_modals().into_iter().skip(first).step_by(threads) {
+                        let mut app = App::demo();
+                        app.perform(Action::ToggleHelp);
+                        app.modal = modal;
+                        for &(w, h) in sizes {
+                            draw(&mut app, w, h);
+                            if app.modal.is_none() {
+                                app.perform(Action::FocusNext);
+                            }
+                        }
+                    }
+                });
             }
-        }
+        });
         // Also exercise the completion popup across all tiny sizes.
         let mut completed = App::demo();
         for c in "@".chars() {
             completed.on_event(key(KeyCode::Char(c)));
         }
-        for (w, h) in [
-            (1, 1),
-            (3, 2),
-            (10, 4),
-            (20, 3),
-            (25, 7),
-            (61, 5),
-            (200, 2),
-            (80, 24),
-        ] {
-            render(&mut completed, w, h);
+        for &(w, h) in &sizes {
+            draw(&mut completed, w, h);
         }
     }
 
