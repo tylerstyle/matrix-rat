@@ -2,7 +2,7 @@
 //! passed it, decoding on a blocking thread, pixels handed to the UI.
 
 use std::collections::{HashMap, HashSet};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -577,40 +577,18 @@ impl Media {
         self.spawn_save_work(key, open, async move {
             let _slot = save_slot.acquire().await;
             match to {
+                // Piece by piece, with a cap, given up when it stalls (C5-4).
+                #[cfg(not(target_family = "wasm"))]
                 SaveTo::Dir(dir) => {
-                    let name = file.name;
-                    let work = async {
-                        let request = MediaRequestParameters {
-                            source: *file.source,
-                            format: MediaFormat::File,
-                        };
-                        // Not kept in the SDK's cache: the copy on disk is the point.
-                        let bytes = client
-                            .media()
-                            .get_media_content(&request, false)
-                            .await
-                            .map_err(|err| {
-                                tracing::debug!(why = %crate::logsafe::kind(&err), "could not download file");
-                                "the download failed".to_owned()
-                            })?;
-                        #[cfg(not(target_family = "wasm"))]
-                        let written = tokio::task::spawn_blocking(move || {
-                            files::write_new(&dir, &name, &bytes)
-                        })
-                        .await;
-                        // The browser has the page's thread only: the work is done in place.
-                        #[cfg(target_family = "wasm")]
-                        let written = Ok::<_, rt::JoinError>(files::write_new(&dir, &name, &bytes));
-                        written
-                            .map_err(|_| "writing the file failed".to_owned())?
-                            .map(Saved::Path)
-                            .map_err(|err| format!("{err}"))
-                    };
+                    let work = save_to_dir(&client, &file.source, dir, file.name, SAVE_MAX, IDLE);
                     match rt::timeout(SAVE_TIMEOUT, work).await {
-                        Ok(result) => result,
+                        Ok(result) => result.map(Saved::Path),
                         Err(_) => Err("the download took too long".to_owned()),
                     }
                 }
+                // The browser saves through its own downloads (`SaveTo::Download`).
+                #[cfg(target_family = "wasm")]
+                SaveTo::Dir(_) => Err("the browser saves through its downloads".to_owned()),
                 SaveTo::Download => {
                     let name = file.name;
                     let limit = max_bytes.unwrap_or(files::LARGE_FILE);
@@ -743,6 +721,214 @@ impl Media {
             .await;
         });
     }
+}
+
+/// The most a file saved into a folder may have (C5-4). It goes to the disk piece by
+/// piece, so its size costs no memory; the cap keeps a server from filling the disk.
+#[cfg(not(target_family = "wasm"))]
+const SAVE_MAX: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Pieces of a download on their way to the thread that writes them.
+#[cfg(not(target_family = "wasm"))]
+enum Piece {
+    Bytes(Vec<u8>),
+    /// All came: without it the download ended early, and nothing is kept.
+    End,
+}
+
+/// Downloads `source` into `dir` under its `name` (or a free name like it), decrypting
+/// it if needed, piece by piece: never more than `limit` bytes, given up after `idle`
+/// without a byte. The file appears under its name only when it is complete (and, if it
+/// was encrypted, its hash checked); one given up leaves nothing behind. A file the SDK
+/// keeps in its media store (one of ours still on its way, or one seen before) is taken
+/// from there.
+#[cfg(not(target_family = "wasm"))]
+async fn save_to_dir(
+    client: &Client,
+    source: &MediaSource,
+    dir: PathBuf,
+    name: String,
+    limit: u64,
+    idle: Duration,
+) -> Result<PathBuf, String> {
+    const FAILED_DOWNLOAD: &str = "the download failed";
+    const FAILED_WRITE: &str = "writing the file failed";
+    let clean = files::safe_name(&name);
+    let too_large = |size: Option<u64>| match size {
+        Some(size) => format!(
+            "{clean} is too large: {}, more than {} is not saved",
+            human_size_up(size),
+            human_size_down(limit)
+        ),
+        None => format!(
+            "{clean} is too large: more than {} is not saved",
+            human_size_down(limit)
+        ),
+    };
+    let refused = |refused: Refused| match refused {
+        Refused::TooLarge(size) | Refused::LargerThanDeclared { actual: size, .. } => {
+            too_large(size)
+        }
+        Refused::Busy | Refused::Failed => FAILED_DOWNLOAD.to_owned(),
+    };
+    let uri = match source {
+        MediaSource::Plain(uri) => uri,
+        MediaSource::Encrypted(file) => &file.url,
+    };
+    let request = MediaRequestParameters {
+        source: source.clone(),
+        format: MediaFormat::File,
+    };
+    let kept = match client.media_store().lock().await {
+        Ok(store) => store.get_media_content(&request).await.ok().flatten(),
+        Err(_) => None,
+    };
+    if let Some(bytes) = kept {
+        if bytes.len() as u64 > limit {
+            return Err(too_large(Some(bytes.len() as u64)));
+        }
+        return tokio::task::spawn_blocking(move || files::write_new(&dir, &name, &bytes))
+            .await
+            .map_err(|_| FAILED_WRITE.to_owned())?
+            .map_err(|err| format!("{err}"));
+    }
+    if is_local_send_queue_uri(uri) {
+        return Err(FAILED_DOWNLOAD.to_owned());
+    }
+    let url = media_url(client, uri, None, true).map_err(refused)?;
+    let response = match open_get(client, url, true, limit, idle)
+        .await
+        .map_err(refused)?
+    {
+        Some(response) => response,
+        None => {
+            let url = media_url(client, uri, None, false).map_err(refused)?;
+            open_get(client, url, false, limit, idle)
+                .await
+                .map_err(refused)?
+                .ok_or_else(|| FAILED_DOWNLOAD.to_owned())?
+        }
+    };
+    let info = match source {
+        MediaSource::Plain(_) => None,
+        MediaSource::Encrypted(file) => Some(MediaEncryptionInfo::from((**file).clone())),
+    };
+    // A few pieces may wait for the disk; then the download waits for it.
+    let (pieces, received) = tokio::sync::mpsc::channel(4);
+    let writer = tokio::task::spawn_blocking(move || {
+        write_pieces(Pieces::new(received), info, &dir, &name, limit)
+    });
+    let streamed = stream_pieces(response, limit, idle, &pieces).await;
+    if streamed.is_ok() {
+        let _ = pieces.send(Piece::End).await;
+    }
+    // Without `End` the writer drops what it wrote.
+    drop(pieces);
+    let written = writer.await.map_err(|_| FAILED_WRITE.to_owned())?;
+    streamed.map_err(refused)?;
+    written
+}
+
+/// Sends the body of `response` to the writer piece by piece: given up when it passes
+/// `limit`, when no piece came for `idle`, or when the writer stopped.
+#[cfg(not(target_family = "wasm"))]
+async fn stream_pieces(
+    mut response: reqwest::Response,
+    limit: u64,
+    idle: Duration,
+    pieces: &tokio::sync::mpsc::Sender<Piece>,
+) -> Result<(), Refused> {
+    let mut length: u64 = 0;
+    while let Some(chunk) = rt::timeout(idle, response.chunk())
+        .await
+        .map_err(|_| stalled())?
+        .map_err(download_failed)?
+    {
+        length = length.saturating_add(chunk.len() as u64);
+        if length > limit {
+            return Err(Refused::TooLarge(None));
+        }
+        if pieces.send(Piece::Bytes(chunk.to_vec())).await.is_err() {
+            // The writer ended (it could not write): it says why.
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+/// The pieces of a download, read on the thread that writes them.
+#[cfg(not(target_family = "wasm"))]
+struct Pieces {
+    received: tokio::sync::mpsc::Receiver<Piece>,
+    current: Vec<u8>,
+    at: usize,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl Pieces {
+    fn new(received: tokio::sync::mpsc::Receiver<Piece>) -> Self {
+        Self {
+            received,
+            current: Vec::new(),
+            at: 0,
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl std::io::Read for Pieces {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        while self.at >= self.current.len() {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "a blocking thread of its own (`save_to_dir`), which waits for the download's next piece; the download ends it by dropping the sender"
+            )]
+            let next = self.received.blocking_recv();
+            match next {
+                Some(Piece::Bytes(bytes)) => {
+                    self.current = bytes;
+                    self.at = 0;
+                }
+                Some(Piece::End) => return Ok(0),
+                None => return Err(std::io::Error::other("the download ended early")),
+            }
+        }
+        let piece = self.current.get(self.at..).unwrap_or_default();
+        let n = piece.len().min(buf.len());
+        buf[..n].copy_from_slice(&piece[..n]);
+        self.at += n;
+        Ok(n)
+    }
+}
+
+/// Writes what `pieces` brings into a new file in `dir`, decrypted with `info` if it is
+/// encrypted, and gives it its name once all came. Runs on a blocking thread.
+#[cfg(not(target_family = "wasm"))]
+fn write_pieces(
+    mut pieces: Pieces,
+    info: Option<MediaEncryptionInfo>,
+    dir: &std::path::Path,
+    name: &str,
+    limit: u64,
+) -> Result<PathBuf, String> {
+    let mut file = files::NewFile::create(dir, name).map_err(|err| format!("{err}"))?;
+    match info {
+        Some(info) => {
+            decrypt_to_writer(&mut pieces, &mut file, info, limit).map_err(|_| {
+                // A download that ended early, a wrong hash or a file that could not be
+                // written: the download's own error, if any, is told instead.
+                "the download failed".to_owned()
+            })?;
+        }
+        None => {
+            std::io::copy(&mut pieces, &mut file).map_err(|err| {
+                tracing::debug!(why = %crate::logsafe::kind(&err), "could not save a file");
+                "the download failed".to_owned()
+            })?;
+        }
+    }
+    // Dropped unfinished on an error above: nothing of it stays.
+    file.finish().map_err(|err| format!("{err}"))
 }
 
 /// Checks downloaded bytes against `limit`, cleans the sender's file name, and chooses a
@@ -1365,10 +1551,40 @@ async fn bounded_get_idle(
     size_hint: Option<u64>,
     idle: Duration,
 ) -> Result<Option<Vec<u8>>, Refused> {
-    let failed = |err: reqwest::Error| {
-        tracing::debug!(why = %crate::logsafe::kind(&err), "could not download media");
-        Refused::Failed
+    let Some(response) = open_get(client, url, authenticated, limit, idle).await? else {
+        return Ok(None);
     };
+    let content_length = response.content_length();
+    read_body(
+        response,
+        limit,
+        content_length,
+        size_hint,
+        idle,
+        download_failed,
+    )
+    .await
+    .map(Some)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn download_failed(err: reqwest::Error) -> Refused {
+    tracing::debug!(why = %crate::logsafe::kind(&err), "could not download media");
+    Refused::Failed
+}
+
+/// The answer to a download of `url`, its body not read yet: refused if it says it is
+/// longer than `limit`, `Ok(None)` if the server does not know the address (see
+/// [`bounded_get`]), given up after `idle` without an answer.
+#[cfg(not(target_family = "wasm"))]
+async fn open_get(
+    client: &Client,
+    url: Url,
+    authenticated: bool,
+    limit: u64,
+    idle: Duration,
+) -> Result<Option<reqwest::Response>, Refused> {
+    let failed = download_failed;
     let mut refreshed = false;
     let response = loop {
         let mut request = client
@@ -1403,13 +1619,10 @@ async fn bounded_get_idle(
         tracing::debug!(%status, "media download refused");
         return Err(Refused::Failed);
     }
-    let content_length = response.content_length();
-    if let Some(length) = content_length.filter(|length| *length > limit) {
+    if let Some(length) = response.content_length().filter(|length| *length > limit) {
         return Err(Refused::TooLarge(Some(length)));
     }
-    read_body(response, limit, content_length, size_hint, idle, failed)
-        .await
-        .map(Some)
+    Ok(Some(response))
 }
 
 /// A download that went [`IDLE`] without a byte.
@@ -1978,11 +2191,8 @@ impl<'a> DecryptState<'a> {
 /// Callers writing to disk must write to a temporary file and rename it into place only
 /// after `Ok(written)` returns, because AES-CTR emits bytes before the final SHA-256
 /// digest check runs at EOF.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "shared streaming decryptor prepared for H6 C5-4")
-)]
-pub(crate) fn decrypt_to_writer<R: Read, W: Write>(
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn decrypt_to_writer<R: Read, W: std::io::Write>(
     input: &mut R,
     output: &mut W,
     info: MediaEncryptionInfo,
@@ -2520,6 +2730,108 @@ mod tests {
             took < Duration::from_millis(1500),
             "a stalled download ends when idle, not at the client's timeout: {took:?}"
         );
+    }
+
+    /// C5-4: a file saved into a folder comes piece by piece and is written as it comes:
+    /// one that goes on and on stops at the cap, one that stalls is given up when idle,
+    /// an encrypted one is decrypted on the way and kept only if its hash holds, and none
+    /// of those that failed leaves anything in the folder. Before, the SDK read the whole
+    /// file into memory, without a cap, and a stall held the save for 30 minutes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_saved_into_a_folder_is_capped_checked_and_given_up_when_it_stalls() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use matrix_sdk::ruma::events::room::EncryptedFile;
+        use matrix_sdk_base::crypto::AttachmentEncryptor;
+
+        // Larger than one piece of the body.
+        let plain: Vec<u8> = (0..300_000u32).map(|n| (n % 251) as u8).collect();
+        let mut input = std::io::Cursor::new(plain.clone());
+        let mut encryptor = AttachmentEncryptor::new(&mut input);
+        let mut secret = Vec::new();
+        encryptor.read_to_end(&mut secret).unwrap();
+        let keys = encryptor.finish();
+        let sent = Arc::new(AtomicU64::new(0));
+        let client = serve_with(sent.clone(), secret).await;
+        let plain_file = |name: &str| MediaSource::Plain(<&MxcUri>::from(name).to_owned());
+        let encrypted = |name: &str| {
+            let uri = <&MxcUri>::from(name).to_owned();
+            let file = EncryptedFile::new(uri, keys.encryption_info.clone(), keys.hashes.clone());
+            MediaSource::Encrypted(Box::new(file))
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "matrix-rat-save-dir-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let idle = Duration::from_millis(400);
+        let save = |source: MediaSource, name: &str, limit: u64| {
+            let client = client.clone();
+            let dir = dir.clone();
+            let name = name.to_owned();
+            async move { save_to_dir(&client, &source, dir, name, limit, idle).await }
+        };
+
+        let small = save(plain_file("mxc://example.org/small"), "note.txt", 1000).await;
+        assert_eq!(small, Ok(dir.join("note.txt")));
+        assert_eq!(std::fs::read(dir.join("note.txt")).unwrap(), b"hello");
+
+        let secret = save(encrypted("mxc://example.org/secret"), "data.bin", 1_000_000).await;
+        assert_eq!(secret, Ok(dir.join("data.bin")));
+        assert_eq!(std::fs::read(dir.join("data.bin")).unwrap(), plain);
+
+        let tampered = save(
+            encrypted("mxc://example.org/tampered"),
+            "bad.bin",
+            1_000_000,
+        )
+        .await;
+        assert_eq!(tampered, Err("the download failed".to_owned()));
+
+        // Goes on for 256 MB if allowed to.
+        let endless = save(
+            plain_file("mxc://example.org/endless"),
+            "big.bin",
+            1_000_000,
+        )
+        .await;
+        let endless = endless.unwrap_err();
+        assert!(endless.starts_with("big.bin is too large"), "{endless}");
+        assert!(sent.load(Ordering::SeqCst) < 64 * 1024 * 1024);
+
+        // Says it is 1 GB: refused before the body.
+        let declared = save(
+            plain_file("mxc://example.org/declared"),
+            "huge.bin",
+            1_000_000,
+        )
+        .await;
+        let declared = declared.unwrap_err();
+        assert!(
+            declared.starts_with("huge.bin is too large: 1"),
+            "{declared}"
+        );
+
+        let began = crate::time::Instant::now();
+        let stalled = save(
+            plain_file("mxc://example.org/stall"),
+            "stall.bin",
+            1_000_000,
+        )
+        .await;
+        assert_eq!(stalled, Err("the download failed".to_owned()));
+        assert!(began.elapsed() < Duration::from_millis(1500));
+
+        // Nothing of those that failed stays, not even a hidden partial file.
+        let mut left: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["data.bin", "note.txt"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test(flavor = "multi_thread")]
