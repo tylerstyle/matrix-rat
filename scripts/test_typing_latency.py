@@ -27,7 +27,8 @@ sys.modules["typing_latency"] = harness
 spec.loader.exec_module(harness)
 
 # MODE: "sync" (a frame in one write, wrapped in CSI ? 2026 h/l), "split" (its end in a
-# second write 5 ms later, as 1.7.0 flushes), "plain" (no synchronized updates, as 1.6.2).
+# second write 5 ms later, as 1.7.0 flushes), "cut" (both markers cut in two by a write
+# boundary, the end's second half 50 ms later), "plain" (no synchronized updates, as 1.6.2).
 # COALESCE: one frame for every key that arrived together, or one per key.
 FAKE_APP = r"""
 import os, re, select, signal, sys, termios, time, tty
@@ -49,6 +50,12 @@ def frame(cells):
         os.write(1, b"\x1b[?2026h" + cells)
         time.sleep(0.005)
         os.write(1, b"\x1b[?2026l")
+    elif MODE == "cut":
+        os.write(1, b"\x1b[?20")
+        time.sleep(0.005)
+        os.write(1, b"26h" + cells + b"\x1b[?20")
+        time.sleep(0.05)
+        os.write(1, b"26l")
     else:
         os.write(1, b"\x1b[?2026h" + cells + b"\x1b[?2026l")
 
@@ -113,6 +120,15 @@ class Harness(unittest.TestCase):
         self.assertGreaterEqual(report["sync_us"]["median"], 5000)
         self.assertGreaterEqual(report["reads"]["median"], 2)
 
+    def test_markers_cut_by_a_read_boundary_are_still_found(self):
+        report = self.measure(self.fake("cut"))
+        self.assertTrue(report["sync"])
+        self.assertEqual(report["sync_us"]["n"], 6)
+        self.assertEqual(report["split_frames"], 6)
+        self.assertGreaterEqual(report["sync_us"]["median"], 50000)
+        self.assertEqual(report["unseen"], 0)
+        self.assertGreaterEqual(report["burst"]["last_sync_us"], 50000)
+
     def test_without_synchronized_updates_only_the_quiet_end_is_reported(self):
         report = self.measure(self.fake("plain"))
         self.assertFalse(report["sync"])
@@ -141,9 +157,62 @@ class Harness(unittest.TestCase):
         half = self.measure_again(self.fake("sync"), "--graphics", "halfblocks")
         self.assertIn(b"HALF ", half["dump"])
 
+    def test_no_keys_report_no_share_of_their_time(self):
+        report = self.measure(self.fake("sync"), "--keys", "0")
+        self.assertEqual(report["keys"], 0)
+        self.assertIsNone(report["cpu_share"])
+
+    def test_a_run_that_cannot_start_leaves_no_folder_and_no_open_file(self):
+        temp = self.tmp / "temp"
+        temp.mkdir()
+        dump = self.tmp / "dump"
+        before = sorted(os.listdir("/proc/self/fd"))
+        saved, tempfile.tempdir = tempfile.tempdir, str(temp)
+        try:
+            with self.assertRaises(OSError):
+                harness.main([str(self.tmp / "no-such-app"), "--dump", str(dump)])
+        finally:
+            tempfile.tempdir = saved
+        self.assertEqual(list(temp.iterdir()), [])
+        self.assertEqual(sorted(os.listdir("/proc/self/fd")), before)
+
     def measure_again(self, app: str, *extra: str) -> dict:
         (self.tmp / "runs.json").unlink()
         return self.measure(app, *extra)
+
+
+def chunks(*parts: tuple[int, bytes]) -> list:
+    return [harness.Chunk(ns, data) for ns, data in parts]
+
+
+class AnalyseKey(unittest.TestCase):
+    def test_a_letter_inside_an_escape_sequence_is_not_the_key_shown(self):
+        frame = chunks((1000, b"\x1b[?2026h\x1b[0m\x1b[?2026l"))
+        for char in (b"h", b"l", b"m"):
+            with self.subTest(char=char):
+                self.assertFalse(harness.analyse_key(0, frame, char, 0.0).seen)
+
+    def test_the_frame_timed_is_the_one_that_shows_the_key(self):
+        key = harness.analyse_key(0, chunks(
+            (1000, b"\x1b[?2026h\x1b[0m\x1b[?2026l"),
+            (5000, b"\x1b[?2026h\x1b[1;1Hm\x1b[?2026l")), b"m", 0.0)
+        self.assertTrue(key.seen)
+        self.assertEqual(key.sync_us, 5.0)
+        self.assertEqual(key.frames, 2)
+
+    def test_an_end_cut_by_a_read_boundary_ends_the_frame_in_the_later_read(self):
+        key = harness.analyse_key(0, chunks(
+            (1000, b"\x1b[?2026hx\x1b[?20"), (4000, b"26l")), b"x", 0.0)
+        self.assertEqual(key.sync_us, 4.0)
+        self.assertEqual(key.frames, 1)
+        self.assertTrue(key.split)
+        self.assertEqual(key.tail_gap_us, 3.0)
+
+    def test_a_beginning_cut_by_a_read_boundary_still_opens_the_frame(self):
+        key = harness.analyse_key(0, chunks(
+            (1000, b"\x1b[?20"), (2000, b"26hx\x1b[?2026l")), b"x", 0.0)
+        self.assertEqual(key.sync_us, 2.0)
+        self.assertFalse(key.split)
 
 
 class Answers(unittest.TestCase):

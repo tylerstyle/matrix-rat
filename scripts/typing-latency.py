@@ -28,7 +28,9 @@ Standard library only; Linux.
 from __future__ import annotations
 
 import argparse
+import bisect
 import fcntl
+import itertools
 import json
 import os
 import random
@@ -52,6 +54,9 @@ ALT_3 = b"\x1b3"
 PASTE_BEGIN = b"\x1b[200~"
 PASTE_END = b"\x1b[201~"
 TYPED = b"abcdefghijklmnopqrstuvwxyz"
+# What a read keeps of the one before it: a marker cut by a read boundary is then found
+# whole, and one already found whole cannot be found again.
+MARK_CARRY = len(SYNC_BEGIN) - 1
 # More than the questions at start, less than any first frame.
 FIRST_FRAME_BYTES = 1024
 FILLER = "the quick brown rat jumps over the lazy cat and types a long draft "
@@ -154,6 +159,24 @@ ESCAPE = re.compile(
 )
 
 
+def visible(data: bytes) -> bytes:
+    """Output without its escape sequences: h, l and m end some of every frame's own."""
+    return ESCAPE.sub(b"", data)
+
+
+def find_marks(chunks: list[Chunk], marker: bytes) -> list[tuple[int, int]]:
+    """Where a marker begins in the joined output of some reads, with the read that
+    completes it (a marker may be cut by a read boundary)."""
+    ends = list(itertools.accumulate(len(c.data) for c in chunks))
+    data = b"".join(c.data for c in chunks)
+    found = []
+    at = data.find(marker)
+    while at >= 0:
+        found.append((at, bisect.bisect_right(ends, at + len(marker) - 1)))
+        at = data.find(marker, at + len(marker))
+    return found
+
+
 def spell(data: bytes) -> str:
     """The escape sequences of some output spelled out, the text between them only
     counted (it is the demo's, but a frame's text says nothing about its timing)."""
@@ -206,9 +229,7 @@ def take_tty() -> None:
 class App:
     def __init__(self, command: list[str], cols: int, rows: int, cell: tuple[int, int],
                  graphics: str, home: str, dump=None):
-        master, slave = os.openpty()
         size = struct.pack("HHHH", rows, cols, cols * cell[0], rows * cell[1])
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, size)
         env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "HOME": home,
@@ -222,17 +243,27 @@ class App:
             "TERM_PROGRAM": "ghostty",
             "LANG": "C.UTF-8",
         }
-        os.makedirs(env["XDG_RUNTIME_DIR"], mode=0o700)
-        self.proc = subprocess.Popen(
-            command, stdin=slave, stdout=slave, stderr=slave, env=env, cwd=home,
-            start_new_session=True, preexec_fn=take_tty, close_fds=True)
-        os.close(slave)
+        self.fd = None
+        master, slave = os.openpty()
+        try:
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, size)
+            os.makedirs(env["XDG_RUNTIME_DIR"], mode=0o700)
+            self.proc = subprocess.Popen(
+                command, stdin=slave, stdout=slave, stderr=slave, env=env, cwd=home,
+                start_new_session=True, preexec_fn=take_tty, close_fds=True)
+        except BaseException:
+            os.close(master)
+            raise
+        finally:
+            os.close(slave)
         os.set_blocking(master, False)
         self.fd = master
         self.answers = Answers(graphics, cell)
         self.dump = dump
         self.total = 0
         self.sync = False
+        self.carry = b""
+        self.recent = b""
         # The app asks only at start: answering is turned off for the measured keys so
         # the search for questions costs nothing then.
         self.answering = True
@@ -248,7 +279,10 @@ class App:
             raise EOFError("the app's terminal closed")
         chunk = Chunk(time.perf_counter_ns(), data)
         self.total += len(data)
-        if SYNC_BEGIN in data:
+        # This read with the end of the one before: what collect looks for markers in.
+        self.recent = self.carry + data
+        self.carry = self.recent[-MARK_CARRY:]
+        if SYNC_BEGIN in self.recent:
             self.sync = True
         if self.dump:
             self.dump.write(data)
@@ -292,7 +326,7 @@ class App:
             chunks.append(chunk)
             last = time.perf_counter()
             if frame_end:
-                data = chunk.data
+                data = self.recent
                 begin = data.rfind(SYNC_BEGIN)
                 end = data.rfind(SYNC_END)
                 if begin > end:
@@ -325,8 +359,16 @@ class App:
                     break
             if self.proc.poll() is None:
                 os.killpg(self.proc.pid, signal.SIGKILL)
+        self.close()
+
+    def close(self) -> None:
+        """Kills what is left of the app and closes the terminal; again does nothing."""
+        if self.proc.poll() is None:
+            os.killpg(self.proc.pid, signal.SIGKILL)
         self.proc.wait()
-        os.close(self.fd)
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
 
 
 def analyse_key(t0: int, chunks: list[Chunk], char: bytes, wall: float) -> Key:
@@ -334,28 +376,27 @@ def analyse_key(t0: int, chunks: list[Chunk], char: bytes, wall: float) -> Key:
     if not chunks:
         return Key(float("nan"), float("nan"), None, 0, 0, 0, False, False, None, wall)
     data = b"".join(c.data for c in chunks)
-    # The end of the first frame that holds the key, and how its frame came in.
+    # The end of the first frame that shows the key (else of the first frame), and how
+    # that frame came in. Found in the joined output: a marker may be cut by a read.
     sync_us = None
     split = False
     tail_gap = None
-    began = None
-    frame = b""
-    for index, chunk in enumerate(chunks):
-        if began is None and SYNC_BEGIN in chunk.data:
-            began = index
-            frame = b""
-        if began is None:
+    ends = iter(find_marks(chunks, SYNC_END))
+    end = (-1, -1)
+    for begin, began in find_marks(chunks, SYNC_BEGIN):
+        if begin < end[0]:
             continue
-        frame += chunk.data
-        if SYNC_END in chunk.data:
-            if char in frame or sync_us is None:
-                sync_us = us(chunk.ns)
-                if index > began:
-                    split = True
-                    tail_gap = (chunk.ns - chunks[index - 1].ns) / 1000
-                if char in frame:
-                    break
-            began = None
+        end = next((e for e in ends if e[0] > begin), None)
+        if end is None:
+            break
+        shows = char in visible(data[begin + len(SYNC_BEGIN):end[0]])
+        if shows or sync_us is None:
+            index = end[1]
+            sync_us = us(chunks[index].ns)
+            split = index > began
+            tail_gap = (chunks[index].ns - chunks[index - 1].ns) / 1000 if split else None
+        if shows:
+            break
     return Key(
         first_us=us(chunks[0].ns),
         quiet_us=us(chunks[-1].ns),
@@ -363,7 +404,7 @@ def analyse_key(t0: int, chunks: list[Chunk], char: bytes, wall: float) -> Key:
         bytes=len(data),
         reads=len(chunks),
         frames=data.count(SYNC_END),
-        seen=char in data,
+        seen=char in visible(data),
         split=split,
         tail_gap_us=tail_gap,
         wall=wall,
@@ -447,9 +488,11 @@ def one_run(args, label: str) -> Run:
     if strace_log:
         command = ["strace", "-f", "-qq", "-ttt", "-e", "trace=write,writev", "-e",
                    "signal=none", "-o", strace_log] + command
-    dump = open(args.dump, "wb") if args.dump else None
-    app = App(command, cols, rows, cell, args.graphics, home, dump)
+    dump = None
+    app = None
     try:
+        dump = open(args.dump, "wb") if args.dump else None
+        app = App(command, cols, rows, cell, args.graphics, home, dump)
         started = time.perf_counter()
         # The questions come first and may go unanswered for a second (--graphics none):
         # the first frame is more than they are.
@@ -504,8 +547,9 @@ def one_run(args, label: str) -> Run:
                 for chunk in chunks:
                     print(f"  +{(chunk.ns - t0) / 1000:9.1f} us {len(chunk.data):6d} B: "
                           f"{spell(chunk.data)}")
-        if app_pid:
-            wall = time.perf_counter() - wall_start
+        wall = time.perf_counter() - wall_start
+        # No keys, no share of their time (and no time to divide by).
+        if app_pid and run.keys and wall > 0:
             run.cpu_share = (cpu_seconds(app_pid) - cpu_start) / wall
         if args.burst:
             app.collect(args.idle_ms / 1000, 5)
@@ -513,9 +557,7 @@ def one_run(args, label: str) -> Run:
             t0 = app.write(keys)
             chunks = app.collect(args.quiet_ms / 1000, 10, first=3, frame_end=app.sync)
             data = b"".join(c.data for c in chunks)
-            ends = []
-            for chunk in chunks:
-                ends += [chunk.ns] * chunk.data.count(SYNC_END)
+            ends = [chunks[index].ns for _, index in find_marks(chunks, SYNC_END)]
             run.burst = {
                 "keys": args.burst,
                 "quiet_us": round((chunks[-1].ns - t0) / 1000, 1) if chunks else None,
@@ -529,9 +571,8 @@ def one_run(args, label: str) -> Run:
             run.strace = strace_writes(strace_log, marks)
         return run
     finally:
-        if app.proc.poll() is None:
-            os.killpg(app.proc.pid, signal.SIGKILL)
-            app.proc.wait()
+        if app is not None:
+            app.close()
         if dump:
             dump.close()
         shutil.rmtree(home, ignore_errors=True)
