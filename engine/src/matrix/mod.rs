@@ -7113,6 +7113,60 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A message handed over while there is no session (here: before the login) is
+    /// answered at once as not sent, so that its text goes back to its conversation.
+    /// Before, it was dropped without a word, and its text was gone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_message_with_no_session_to_go_in_is_answered_as_not_sent() {
+        let root =
+            std::env::temp_dir().join(format!("matrix-rat-nosession-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            log_dir: root.join("log"),
+            runtime_dir: root.join("run"),
+            profile: "nosessiontest".into(),
+        };
+        paths.create_dirs().unwrap();
+        let (handle, mut events) =
+            spawn_with(paths.clone(), WorkerOptions::agent(SecretStoreMode::File));
+        assert!(matches!(
+            events.recv().await.unwrap(),
+            MatrixEvent::NeedLogin { .. }
+        ));
+        let send = |send: u64| MatrixCmd::Send {
+            send,
+            room_id: "!room:localhost".into(),
+            message: crate::format::parse("hello"),
+            reply_to: None,
+        };
+        handle.send(send(5));
+        handle.send(MatrixCmd::InThread {
+            root: "$root:localhost".into(),
+            command: Box::new(send(6)),
+        });
+        let mut answered = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while answered.len() < 2 {
+                match events.recv().await.expect("worker stopped") {
+                    MatrixEvent::TextNotSent { send, reason } => {
+                        assert_eq!(reason, "Could not send: not connected");
+                        answered.push(send);
+                    }
+                    MatrixEvent::TextQueued(send) => panic!("{send} was queued"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("both messages are answered");
+        assert_eq!(answered, [5, 6]);
+        handle.send(MatrixCmd::Shutdown);
+        while events.recv().await.is_some() {}
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// C3-3: a message the send queue kept from an earlier run (the app was closed, or
     /// ended, before it went) goes out at the next start, also when its room is never
     /// opened. Before, it waited until the room's timeline was built, which only
