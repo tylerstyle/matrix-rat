@@ -9916,10 +9916,80 @@ if (sessionUrl && part("avatars")) {
         phoneRoomAfterTrip.px?.[2] > 180 && blobsAfterTrip === blobsAfterPhoneRooms,
       `count=${phoneRooms.count}, room=${!!phoneRoomAvatar}, sameSrc=${phoneRoomAfterTrip?.src === phoneRoomAvatar?.src}, blobs=${blobsAfterPhoneRooms}->${blobsAfterTrip}`);
 
-    // Restore desktop metrics before logout check.
+    // Restore desktop metrics before oversized-avatar DownscaleAvatar + logout checks.
     await avPage.cmd("Emulation.setTouchEmulationEnabled", { enabled: false });
     await avPage.cmd("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 2, mobile: false });
     await sleep(250);
+
+    // Oversized (600x600 > 512) un-thumbnailed avatar fallback exercises the full
+    // OsRequest::DownscaleAvatar -> AvatarDownscaleQueue -> downscale_avatar_bytes ->
+    // static 96x96 PNG <img> pipeline end-to-end in Chromium (H1/M3/L5).
+    const bigAvPng = makePng(600, 600, [48, 200, 96, 255], [240, 240, 48, 255]);
+    const bigAvMxc = await csUpload(bobToken, "big-avatar.png", bigAvPng);
+    const bigAvId = bigAvMxc ? bigAvMxc.split("/").pop() : "";
+    let scaledAvOk = false;
+    let scaledAvInfo = "setup failed";
+    if (bigAvMxc && bigAvId) {
+      await avPage.eval(`(() => {
+        const origFetch = window.fetch.bind(window);
+        const target = ${JSON.stringify(bigAvId)};
+        window.fetch = function (input, init) {
+          const url = typeof input === "string" ? input : (input && input.url) || "";
+          if (url.includes("/thumbnail/") && url.includes(target)) {
+            return Promise.resolve(new Response("", { status: 404 }));
+          }
+          return origFetch(input, init);
+        };
+        return true;
+      })()`);
+      const scaledRoom = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
+        name: "Scaled Avatar Room",
+        preset: "private_chat",
+        initial_state: [{ type: "m.room.avatar", state_key: "", content: { url: bigAvMxc } }],
+      });
+      if (scaledRoom.json?.room_id) {
+        createdRooms.push(scaledRoom.json.room_id);
+        await avPage.key("k", "KeyK", 75, 2);
+        await avPage.type("Scaled Avatar");
+        const foundScaled = await avPage.waitText("Scaled Avatar Room", 15000);
+        if (foundScaled) {
+          await avPage.key("Enter", "Enter", 13);
+          for (let i = 0; i < 60 && !scaledAvOk; i++) {
+            await sleep(150);
+            const snap = await avPage.eval(`(() => {
+              const imgs = [...document.querySelectorAll('#avatars .mr-avatar-room img.mr-avatar-img')];
+              return imgs.map((img) => ({
+                complete: img.complete,
+                nw: img.naturalWidth,
+                nh: img.naturalHeight,
+                src: img.getAttribute('src') || '',
+              }));
+            })()`);
+            // Check green interior pixel on any 96x96 room avatar img (600x600 downscaled to 96x96).
+            const probe = await avPage.eval(`(() => {
+              const imgs = [...document.querySelectorAll('#avatars .mr-avatar-room img.mr-avatar-img')];
+              const out = [];
+              for (const img of imgs) {
+                if (!img.complete || img.naturalWidth <= 0) continue;
+                const c = document.createElement('canvas');
+                c.width = img.naturalWidth;
+                c.height = img.naturalHeight;
+                const ctx = c.getContext('2d');
+                ctx.drawImage(img, 0, 0);
+                const d = ctx.getImageData(Math.floor(c.width / 2), Math.floor(c.height / 2), 1, 1).data;
+                out.push({ nw: img.naturalWidth, nh: img.naturalHeight, px: [d[0], d[1], d[2], d[3]] });
+              }
+              return out;
+            })()`);
+            const match = (probe || []).find((p) => p.nw === 96 && p.nh === 96 && p.px[1] > 170 && p.px[0] < 90);
+            scaledAvInfo = JSON.stringify({ snapLen: (snap || []).length, probe });
+            if (match) scaledAvOk = true;
+          }
+        }
+      }
+    }
+    ok("avatars: oversized 600x600 un-thumbnailed avatar downscales through DownscaleAvatar to a 96x96 PNG img",
+      scaledAvOk, scaledAvInfo);
 
     // Logout: reload returns to the login screen with ZERO avatar elements left AND every
     // created avatar blob: URL explicitly revoked before reload.
@@ -10951,6 +11021,74 @@ if (sessionUrl && part("decode")) {
     ok("decode: 50 distinct image decodes leave wasm linear memory bounded (<= 4 MiB growth) and zero stale canvases after leaving room",
       openedFifty && fiftyClean && leftFifty && afterLeaveSnap.count === 0 && hbCheck.count === 0 && memBefore > 0 && memDelta <= 4 * 1024 * 1024,
       `before=${(memBefore / 1048576).toFixed(2)} MiB after=${(memAfter / 1048576).toFixed(2)} MiB delta=${(memDelta / 1024).toFixed(1)} KiB stale=${afterLeaveSnap.count}`);
+
+    // 5. M1 regression check: a valid-header PNG whose IDAT fails inside createImageBitmap
+    // must NOT flip the page into Safari < 17 fallback mode; a subsequent > 12 MP (12.6 MP)
+    // encrypted PNG still decodes and displays cleanly as a real <canvas> picture.
+    const makeBadIdatPng = (w, h) => {
+      const ihdr = Buffer.alloc(13);
+      ihdr.writeUInt32BE(w, 0);
+      ihdr.writeUInt32BE(h, 4);
+      ihdr[8] = 8; ihdr[9] = 6;
+      return Buffer.concat([
+        Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+        pngChunk("IHDR", ihdr),
+        pngChunk("IDAT", Buffer.from([0x00, 0x01, 0x02, 0x03, 0xff, 0xfe])),
+        pngChunk("IEND", Buffer.alloc(0)),
+      ]);
+    };
+    const makeSolidGrayPng = (w, h, gray) => {
+      const raw = Buffer.alloc((w + 1) * h, gray);
+      for (let y = 0; y < h; y++) raw[y * (w + 1)] = 0;
+      const ihdr = Buffer.alloc(13);
+      ihdr.writeUInt32BE(w, 0);
+      ihdr.writeUInt32BE(h, 4);
+      ihdr[8] = 8; ihdr[9] = 0; // 8-bit grayscale
+      return Buffer.concat([
+        Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+        pngChunk("IHDR", ihdr),
+        pngChunk("IDAT", deflateSync(raw)),
+        pngChunk("IEND", Buffer.alloc(0)),
+      ]);
+    };
+    const rM1 = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
+      name: "Decode M1 Room",
+      preset: "private_chat",
+    });
+    const m1RoomId = rM1.json?.room_id;
+    let m1BadFailed = false;
+    let m1HugeDecoded = false;
+    let m1Note = "setup failed";
+    if (m1RoomId) {
+      createdRooms.push(m1RoomId);
+      const badIdatBuf = makeBadIdatPng(64, 64);
+      const badIdatFile = await csUploadEncrypted(bobToken, "bad-idat.png", badIdatBuf);
+      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(m1RoomId)}/send/m.room.message/dec-m1-bad`, bobToken, {
+        msgtype: "m.image", body: "bad-idat.png", file: badIdatFile, info: { mimetype: "image/png", w: 64, h: 64, size: badIdatBuf.length },
+      });
+      const openedM1 = await openRoomByQuickJump("Decode M1 Room", "m1 room");
+      m1BadFailed = openedM1 && (await decPage.waitFor(
+        (t) => t.includes("bad-idat.png — could not be loaded") || t.includes("bad-idat.png — the file is damaged"),
+        "bad-idat.png decode error",
+        15000,
+      ));
+      const huge13MpBuf = makeSolidGrayPng(4200, 3000, 0x80);
+      const huge13MpFile = await csUploadEncrypted(bobToken, "huge-13mp.png", huge13MpBuf);
+      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(m1RoomId)}/send/m.room.message/dec-m1-huge`, bobToken, {
+        msgtype: "m.image", body: "huge-13mp.png", file: huge13MpFile, info: { mimetype: "image/png", w: 4200, h: 3000, size: huge13MpBuf.length },
+      });
+      for (let w = 0; w < 100 && m1BadFailed && !m1HugeDecoded; w++) {
+        await sleep(150);
+        const snap = await scanPictures();
+        const txt = await decPage.text();
+        m1Note = `inline=${snap.inlineCount} tooLarge=${txt.includes("too large to display in this browser")}`;
+        if (txt.includes("too large to display in this browser")) break;
+        if (snap.inlineCount >= 1) m1HugeDecoded = true;
+      }
+    }
+    ok("decode: undecodable image leaves ImageBitmapOptions resize enabled so a >12 MP photo still decodes (M1)",
+      m1BadFailed && m1HugeDecoded,
+      `badFailed=${m1BadFailed} hugeDecoded=${m1HugeDecoded} ${m1Note}`);
 
     // Pinch-to-resize in a persisted logged-in session writes text_size into mr.config and survives reload.
     const gPinch = await decPage.geometry();
@@ -12203,6 +12341,53 @@ if (sessionUrl && part("send-memory")) {
     ok("send-memory: a lost send is not offered or tried again; discarded, the room sends again",
       lostHints && notTried && discarded && unblocked && (afterDiscard.uploads ?? -1) === 0,
       `hints=${lostHints} enter=${notTried} discarded=${discarded} sent=${unblocked} uploads=${afterDiscard.uploads}`);
+
+    // A1-2 / H3-1 / H3-2 browser check: picking three 11 MB files (33 MB total, each <= 20 MB)
+    // in one batch reads ONLY the first whole into wasm (`File.prototype.arrayBuffer` called
+    // once) and spills the 2nd and 3rd to `Source::Picked`, then sends all three in exact pick order.
+    const SPILL_SIZE = 11_000_000;
+    for (const name of ["spill1.bin", "spill2.bin", "spill3.bin"]) {
+      writeFileSync(join(dir, name), Buffer.alloc(SPILL_SIZE, 0x41));
+    }
+    await page.eval(`(() => {
+      window.__spillReads = 0;
+      const origRead = File.prototype.arrayBuffer;
+      File.prototype.arrayBuffer = function () { window.__spillReads++; return origRead.apply(this, arguments); };
+      return true;
+    })()`);
+    const sentBeforeSpill = (await counts().catch(() => ({}))).sent ?? 0;
+    const spillChooserP = waitEvent("Page.fileChooserOpened", (d) => d.sessionId === page.sessionId, 15000);
+    if (unblocked) await page.key("a", "KeyA", 65, 1);
+    const spillChooser = unblocked ? await spillChooserP.catch(() => null) : null;
+    if (spillChooser) {
+      await page.cmd("DOM.setFileInputFiles", {
+        backendNodeId: spillChooser.backendNodeId,
+        files: [join(dir, "spill1.bin"), join(dir, "spill2.bin"), join(dir, "spill3.bin")],
+      });
+    }
+    const spillAttached = !!spillChooser && (await page.waitFor(
+      (t) => t.includes("spill1.bin") && t.includes("spill2.bin") && t.includes("spill3.bin"),
+      "all three 11 MB batch files attached",
+      15000,
+    ));
+    const spillReads = await page.eval("window.__spillReads");
+    if (spillAttached) {
+      await page.key("Enter", "Enter", 13);
+    }
+    const spillSent = spillAttached && (await waitSent(0, sentBeforeSpill + 3, 180000));
+    const spillOrderOk = spillSent && (await page.waitFor(
+      (t) => {
+        const i1 = t.indexOf("spill1.bin");
+        const i2 = t.indexOf("spill2.bin");
+        const i3 = t.indexOf("spill3.bin");
+        return i1 >= 0 && i2 > i1 && i3 > i2;
+      },
+      "spill1/spill2/spill3 landed in pick order",
+      30000,
+    ));
+    ok("send-memory: three 11 MB files spill past 20 MB after 1 whole read and arrive in exact pick order (A1-2/H3-1/H3-2)",
+      spillAttached && spillReads === 1 && spillSent && spillOrderOk,
+      `attached=${spillAttached} reads=${spillReads} sent=${spillSent} order=${spillOrderOk}`);
 
     // On a touch screen (a coarse pointer, as the video player's phone cap) the browser
     // sends up to 100 MiB of one file as a computer does (1.5: 64 MB): a 70 MB pick is
