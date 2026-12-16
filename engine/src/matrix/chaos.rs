@@ -602,7 +602,7 @@ mod tests {
         room
     }
 
-    /// Waits until the worker lists a room that was made after its first sync.
+    /// Waits until the worker lists a room (its list loads after the first sync, in parts).
     async fn listed(session: &mut Session, room_id: &str) {
         until(&mut session.events, 60, "the room in the list", |event| {
             matches!(event, MatrixEvent::Rooms(rooms) if rooms.iter().any(|room| room.id == room_id))
@@ -807,6 +807,8 @@ mod tests {
         let room_id = room_with(&helper, 60).await.room_id().to_string();
         let proxy = Proxy::start(&homeserver()).await;
         let mut session = log_in(&proxy, "paging", options(crate::matrix::SYNC_STALL)).await;
+        // "Synced" may come before the room list has loaded.
+        listed(&mut session, &room_id).await;
         open(&mut session, &room_id, 1).await;
         let pages_before = proxy.seen("/messages").len();
         let bad_gateway = Fault::Status {
