@@ -24,7 +24,7 @@ use super::drafts::Hand;
 use crate::files::{PickedFile, Source};
 use crate::format::Outgoing;
 use crate::images::human_size;
-use crate::matrix::{BigUploadCmd, BigUploadState, BigUploadUpdate, MatrixCmd};
+use crate::matrix::{BigUploadCmd, BigUploadState, BigUploadUpdate, Interrupted, MatrixCmd};
 use crate::model::{LocalUpload, Message, OWN_NAME, SendState};
 use crate::upload::Chosen;
 
@@ -148,6 +148,9 @@ pub(crate) struct BigUploads {
     next_deferred: u64,
     /// Monotonic pick-order sequence across both `BigUpload` and `DeferredFile` stand-ins.
     order: u64,
+    /// Uploads a closed or killed page cut off, as the worker found them noted at the
+    /// start: told once the rooms are listed.
+    interrupted: Vec<Interrupted>,
 }
 
 /// Hand-written: names, captions and rooms stay out of logs; counts say enough.
@@ -157,6 +160,7 @@ impl std::fmt::Debug for BigUploads {
             .field("list", &self.list)
             .field("deferred", &self.deferred)
             .field("next", &self.next)
+            .field("interrupted", &self.interrupted.len())
             .finish()
     }
 }
@@ -166,6 +170,8 @@ impl BigUploads {
     pub(super) fn clear(&mut self) {
         self.list.clear();
         self.deferred.clear();
+        // Those of the session that ended, not told yet, are not the next one's.
+        self.interrupted.clear();
     }
 
     /// Some upload is still on its way (queued, encrypting, or uploading): leaving the
@@ -818,6 +824,41 @@ impl App {
         self.pump_big_uploads();
         self.show_big_uploads();
         true
+    }
+
+    /// At the start of a session: big uploads that a closed or killed page cut off, never
+    /// sent. Told once the rooms are listed, so that the room has its name.
+    pub(super) fn on_big_uploads_interrupted(&mut self, interrupted: Vec<Interrupted>) {
+        self.big_uploads.interrupted = interrupted;
+        self.tell_interrupted_uploads();
+    }
+
+    /// Tells of the uploads that were cut off (see `on_big_uploads_interrupted`), once
+    /// there are rooms to name.
+    pub(super) fn tell_interrupted_uploads(&mut self) {
+        if self.rooms.is_empty() {
+            return;
+        }
+        let interrupted = std::mem::take(&mut self.big_uploads.interrupted);
+        let Some(first) = interrupted.first() else {
+            return;
+        };
+        let what = format!("{} ({})", first.name, human_size(first.size));
+        let place = self
+            .rooms
+            .iter()
+            .find(|room| room.id == first.room_id)
+            .map(|room| format!(" in {}", room.name))
+            .unwrap_or_default();
+        self.show_toast(match interrupted.len() {
+            1 => {
+                format!("An upload did not finish and was not sent: {what}{place}. Attach it again")
+            }
+            n => format!(
+                "{n} uploads did not finish and were not sent, {what}{place} among them. Attach \
+                 them again"
+            ),
+        });
     }
 
     /// A room is gone from the list: its uploads stop, and nothing of them is sent.
@@ -1483,7 +1524,7 @@ mod tests {
         assert_eq!(toast(&app), "film.mp4: upload cancelled, nothing was sent");
         assert_eq!(
             format!("{:?}", app.big_uploads),
-            "BigUploads { list: [], deferred: [], next: 1 }"
+            "BigUploads { list: [], deferred: [], next: 1, interrupted: 0 }"
         );
     }
 
@@ -2359,5 +2400,67 @@ mod tests {
             assert_eq!(after_p2.len(), 1, "V4 must start once deferred p2 settles");
             assert_eq!(after_p2[0].0, 2);
         }
+    }
+
+    /// C3-9: big uploads a closed or killed page cut off are told at the next start, by
+    /// name, size and room, once the rooms are listed; and only once.
+    #[test]
+    fn uploads_a_closed_page_cut_off_are_told_at_the_next_start() {
+        let (mut app, _commands) = connected();
+        app.rooms.clear();
+        let cut_off = |name: &str| Interrupted {
+            room_id: "!film".to_owned(),
+            name: name.to_owned(),
+            size: 3 * 1024 * 1024 * 1024,
+        };
+        app.on_matrix(MatrixEvent::BigUploadsInterrupted(vec![cut_off(
+            "holiday.mp4",
+        )]));
+        // No rooms yet: it waits for them.
+        assert_eq!(toast(&app), "");
+        let mut listed = crate::matrix::RoomSummary {
+            encrypted: false,
+            id: "!film".to_owned(),
+            name: "Film night".to_owned(),
+            category: crate::matrix::RoomCategory::Room,
+            notifications: 0,
+            preview: None,
+            server_notifications: 0,
+            mention: false,
+            mentions: 0,
+            unread: false,
+            marked_unread: false,
+            avatar: None,
+            alias: None,
+            direct: false,
+            muted: false,
+            call_participants: 0,
+            lineage: Default::default(),
+        };
+        app.on_matrix(MatrixEvent::Rooms(vec![listed.clone()]));
+        assert_eq!(
+            toast(&app),
+            format!(
+                "An upload did not finish and was not sent: holiday.mp4 ({}) in Film night. \
+                 Attach it again",
+                human_size(3 * 1024 * 1024 * 1024)
+            )
+        );
+        // Told once.
+        app.toast = None;
+        listed.unread = true;
+        app.on_matrix(MatrixEvent::Rooms(vec![listed]));
+        assert_eq!(toast(&app), "");
+
+        // Several: how many, and the first.
+        app.on_matrix(MatrixEvent::BigUploadsInterrupted(vec![
+            cut_off("one.mp4"),
+            cut_off("two.mp4"),
+        ]));
+        assert!(
+            toast(&app).starts_with("2 uploads did not finish and were not sent, one.mp4 ("),
+            "{}",
+            toast(&app)
+        );
     }
 }

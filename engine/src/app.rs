@@ -6082,6 +6082,7 @@ impl App {
                 self.open_pending_room();
                 self.search_check_room();
                 self.maybe_open_startup_target();
+                self.tell_interrupted_uploads();
             }
             // News of a session that has ended must not ask the next one for its key.
             MatrixEvent::Recovery(_) if self.logged_out => {}
@@ -6308,6 +6309,9 @@ impl App {
                 self.draft_not_sent(drafts::Hand::Text(send), &reason);
             }
             MatrixEvent::BigUpload(update) => self.on_big_upload(update),
+            MatrixEvent::BigUploadsInterrupted(interrupted) => {
+                self.on_big_uploads_interrupted(interrupted);
+            }
             MatrixEvent::RoomMembers {
                 room_id,
                 members,

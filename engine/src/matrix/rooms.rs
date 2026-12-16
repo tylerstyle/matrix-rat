@@ -2170,7 +2170,7 @@ impl Timelines {
                 }
             },
             MatrixCmd::BigUpload(BigUploadCmd::Cancel { upload }) => {
-                self.big_uploads.cancel(upload);
+                self.big_uploads.cancel(upload).await;
             }
             _ => {}
         }
@@ -8051,6 +8051,141 @@ mod tests {
             answer,
             (5, 1, "The connection stopped before it was sent".to_owned())
         );
+    }
+
+    /// C3-9: a big upload under way is noted in the store of the login, so that one a
+    /// closed or killed page cut off is told of at the next start, once. One sent, or
+    /// put away by the user, is not; one that failed stays noted until it is put away.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_big_upload_cut_off_is_told_at_the_next_start_once() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU8, Ordering};
+
+        use crate::files::PickedFile;
+        use crate::matrix::big_upload::take_interrupted;
+        use crate::matrix::left::LeftRooms;
+        use crate::matrix::spaces::fake;
+        use crate::matrix::{BigUploadCmd, BigUploadState, MatrixCmd, MatrixEvent};
+
+        const ROOM: &str = "!big:localhost";
+        // How the server takes the file: 0 takes it, 1 never answers, 2 refuses it.
+        let taking = Arc::new(AtomicU8::new(0));
+        let server = fake::Server::answering(
+            serde_json::json!({ "join": { ROOM: fake::joined(false, vec![]) } }),
+            Box::new({
+                let taking = Arc::clone(&taking);
+                move |request| {
+                    let path = request.path.as_str();
+                    if request.method == "GET" && path.contains("/state/m.room.encryption") {
+                        return Some(fake::Reply::Status(
+                            404,
+                            serde_json::json!({ "errcode": "M_NOT_FOUND", "error": "no" })
+                                .to_string(),
+                        ));
+                    }
+                    if path.ends_with("/media/config") {
+                        return Some(fake::Reply::Json(
+                            serde_json::json!({ "m.upload.size": 1_000_000 }).to_string(),
+                        ));
+                    }
+                    if request.method != "POST" || !path.ends_with("/media/v3/upload") {
+                        return None;
+                    }
+                    Some(match taking.load(Ordering::SeqCst) {
+                        0 => fake::Reply::Json(
+                            serde_json::json!({ "content_uri": "mxc://localhost/big" }).to_string(),
+                        ),
+                        1 => fake::Reply::Never,
+                        _ => fake::Reply::Status(
+                            403,
+                            serde_json::json!({ "errcode": "M_FORBIDDEN", "error": "no" })
+                                .to_string(),
+                        ),
+                    })
+                }
+            }),
+        )
+        .await;
+        let client = fake_client_with_cache(&server.url).await;
+        let (mut timelines, mut events, _watches) =
+            live_timelines_of(client.clone(), &LeftRooms::default());
+        timelines
+            .handle(MatrixCmd::OpenRoom {
+                room_id: ROOM.to_owned(),
+                generation: 1,
+            })
+            .await;
+        timeline_where(&mut events, ROOM, 1, |_| true).await;
+        let start = |upload: u64, name: &str| {
+            MatrixCmd::BigUpload(BigUploadCmd::Start {
+                upload,
+                attempt: 1,
+                room_id: ROOM.to_owned(),
+                file: PickedFile::from_bytes(name, "application/pdf", vec![7; 1000]),
+                caption: None,
+                reply_to: None,
+            })
+        };
+        // Waits for upload `upload` to be where `at` says.
+        async fn until(
+            events: &mut tokio::sync::mpsc::UnboundedReceiver<MatrixEvent>,
+            upload: u64,
+            at: impl Fn(&BigUploadState) -> bool,
+        ) {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    match events.recv().await {
+                        Some(MatrixEvent::BigUpload(update))
+                            if update.upload == upload && at(&update.state) =>
+                        {
+                            return;
+                        }
+                        Some(_) => {}
+                        None => panic!("no answer"),
+                    }
+                }
+            })
+            .await
+            .expect("the upload gets there");
+        }
+
+        // Sent.
+        timelines.handle(start(1, "one.pdf")).await;
+        until(&mut events, 1, |state| *state == BigUploadState::Sent).await;
+        // Refused by the server, and not put away.
+        taking.store(2, Ordering::SeqCst);
+        timelines.handle(start(2, "two.pdf")).await;
+        until(&mut events, 2, |state| {
+            matches!(state, BigUploadState::Failed(_))
+        })
+        .await;
+        // On its way, and cancelled.
+        taking.store(1, Ordering::SeqCst);
+        timelines.handle(start(3, "three.pdf")).await;
+        until(&mut events, 3, |state| {
+            matches!(state, BigUploadState::Uploading { .. })
+        })
+        .await;
+        timelines
+            .handle(MatrixCmd::BigUpload(BigUploadCmd::Cancel { upload: 3 }))
+            .await;
+        // On its way when the session ends.
+        timelines.handle(start(4, "four.pdf")).await;
+        until(&mut events, 4, |state| {
+            matches!(state, BigUploadState::Uploading { .. })
+        })
+        .await;
+        drop(timelines);
+
+        // The next start: what did not go, by room, name and size; then nothing more.
+        let told = take_interrupted(&client).await;
+        assert_eq!(
+            told.iter()
+                .map(|cut| (cut.room_id.as_str(), cut.name.as_str(), cut.size))
+                .collect::<Vec<_>>(),
+            [(ROOM, "two.pdf", 1000), (ROOM, "four.pdf", 1000)]
+        );
+        assert!(take_interrupted(&client).await.is_empty());
     }
 
     /// A file on its way shows in the room at once as ours and being sent, with how much

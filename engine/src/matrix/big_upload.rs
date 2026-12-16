@@ -10,8 +10,11 @@
 //!
 //! An upload lives while the page does: the file is the page's, and a reload loses it.
 //! Trying again reuses it while the page lives (the app sends [`BigUploadCmd::Start`]
-//! again). Cancelled before its message is in the send queue, nothing is sent; once it
-//! is there it goes, and the answer to the cancel says so ([`BigUploadState::Cancelled`]).
+//! again). So that a page closed or killed meanwhile does not lose it without a trace,
+//! the uploads under way are noted in the store of the login (encrypted, as the store
+//! is): the next start tells what did not finish ([`take_interrupted`]). Cancelled
+//! before its message is in the send queue, nothing is sent; once it is there it goes,
+//! and the answer to the cancel says so ([`BigUploadState::Cancelled`]).
 //!
 //! The slices, the encryption, the upload's answer and the message are here, on both
 //! targets (natively only tests make a big file, [`MemoryIo`]); reading the browser's
@@ -44,7 +47,8 @@ use crate::logsafe;
 use crate::movie::{self, Movie};
 use crate::rt::{self, JoinSet};
 #[cfg(any(target_family = "wasm", test))]
-use crate::text::{sanitize_line, truncate};
+use crate::text::sanitize_line;
+use crate::text::truncate;
 use crate::upload::{self, BigFile, Thumbnail};
 
 /// How much of a file is read, encrypted and gathered at a time: a few megabytes. AES
@@ -156,6 +160,7 @@ impl std::fmt::Debug for BigUploadState {
 pub struct BigUploads {
     client: Client,
     events: UnboundedSender<MatrixEvent>,
+    under_way: UnderWay,
     tasks: JoinSet<()>,
     /// The uploads by their numbers: what stops each, and where it is. One whose message
     /// is in the send queue is kept after its task ended, for a cancel that crossed the
@@ -173,6 +178,7 @@ struct Running {
 impl BigUploads {
     pub fn new(client: Client, events: UnboundedSender<MatrixEvent>) -> Self {
         Self {
+            under_way: UnderWay::new(client.clone()),
             client,
             events,
             tasks: JoinSet::new(),
@@ -192,6 +198,7 @@ impl BigUploads {
         }
         let client = self.client.clone();
         let events = self.events.clone();
+        let under_way = self.under_way.clone();
         let (upload, attempt) = (command.upload, command.attempt);
         let control = Arc::new(Control::default());
         let task = self.tasks.spawn({
@@ -204,8 +211,22 @@ impl BigUploads {
                         state,
                     }));
                 };
+                under_way
+                    .note(Noted {
+                        upload,
+                        room_id: timeline.room().room_id().to_string(),
+                        name: truncate(command.file.name(), MAX_NOTED_NAME),
+                        size: command.file.size(),
+                    })
+                    .await;
                 let outcome = send(&client, &timeline, command, &tell, &control).await;
                 if let Some(state) = control.end(outcome) {
+                    // Sent or cancelled: nothing is left to tell at the next start. One
+                    // that failed stays noted: its page may still go before it is tried
+                    // again or put away.
+                    if !matches!(state, BigUploadState::Failed(_)) {
+                        under_way.forget(upload).await;
+                    }
                     tell(state);
                 }
             }
@@ -233,11 +254,13 @@ impl BigUploads {
     /// Stops the upload numbered `upload` if its message is not in the send queue yet:
     /// what was gathered is dropped (the browser's upload with it), and nothing is
     /// sent. Answers whether its message went to the queue; for one whose message is
-    /// being handed to it right now, its task answers once that is done.
-    pub fn cancel(&mut self, upload: u64) {
+    /// being handed to it right now, its task answers once that is done. Either way the
+    /// user is done with it: it is no longer noted as under way.
+    pub async fn cancel(&mut self, upload: u64) {
         let Some(running) = self.running.get(&upload) else {
-            // Never started, or ended without a message and forgotten.
+            // Never started, or ended without a message (a failed one put away).
             self.cancelled(upload, 0, false);
+            self.under_way.forget(upload).await;
             return;
         };
         let Some(sent) = running.control.cancel() else {
@@ -249,6 +272,7 @@ impl BigUploads {
         let attempt = running.attempt;
         self.running.remove(&upload);
         self.cancelled(upload, attempt, sent);
+        self.under_way.forget(upload).await;
     }
 
     fn cancelled(&self, upload: u64, attempt: u32, sent: bool) {
@@ -259,7 +283,8 @@ impl BigUploads {
         }));
     }
 
-    /// At the end of the session: every upload stops, nothing more is sent.
+    /// At the end of the session: every upload stops, nothing more is sent. Those not
+    /// sent stay noted: the next start tells of them.
     pub fn stop(&mut self) {
         self.running.clear();
         self.tasks.abort_all();
@@ -350,6 +375,126 @@ impl Control {
         *step = Step::Ended;
         Some(state)
     }
+}
+
+// ----- what is under way, in the store ------------------------------------------------
+
+/// Where the uploads under way are noted in the store of the login.
+const UNDER_WAY: &[u8] = b"matrix-rat.big-uploads-under-way";
+/// The most uploads noted: a page sends a few at a time.
+const MAX_NOTED: usize = 16;
+/// The most of a file's name that is noted, in columns.
+const MAX_NOTED_NAME: usize = 200;
+/// The most of the note that is read back: far more than [`MAX_NOTED`] notes take.
+const MAX_NOTE_BYTES: usize = 64 * 1024;
+
+/// An upload under way, as noted in the store.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct Noted {
+    upload: u64,
+    room_id: String,
+    name: String,
+    size: u64,
+}
+
+/// A big upload that a closed or killed page cut off: the room it was going to, and the
+/// file's name and size.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Interrupted {
+    pub room_id: String,
+    pub name: String,
+    pub size: u64,
+}
+
+/// Hand-written: the room and the name are the user's.
+impl std::fmt::Debug for Interrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Interrupted({} bytes)", self.size)
+    }
+}
+
+/// The uploads under way in this session. Each change writes them whole, one change at
+/// a time (the lock is held across the write), so the store has them as they are.
+#[derive(Clone)]
+struct UnderWay {
+    client: Client,
+    noted: Arc<tokio::sync::Mutex<Vec<Noted>>>,
+}
+
+impl UnderWay {
+    fn new(client: Client) -> Self {
+        Self {
+            client,
+            noted: Arc::default(),
+        }
+    }
+
+    /// `noted` is under way (again, for another attempt).
+    async fn note(&self, noted: Noted) {
+        let mut all = self.noted.lock().await;
+        all.retain(|other| other.upload != noted.upload);
+        if all.len() >= MAX_NOTED {
+            all.remove(0);
+        }
+        all.push(noted);
+        self.write(&all).await;
+    }
+
+    /// The upload numbered `upload` is no longer under way.
+    async fn forget(&self, upload: u64) {
+        let mut all = self.noted.lock().await;
+        let before = all.len();
+        all.retain(|other| other.upload != upload);
+        if all.len() != before {
+            self.write(&all).await;
+        }
+    }
+
+    async fn write(&self, all: &[Noted]) {
+        let store = self.client.state_store();
+        let written = if all.is_empty() {
+            store.remove_custom_value(UNDER_WAY).await.map(drop)
+        } else {
+            match serde_json::to_vec(all) {
+                Ok(bytes) => store.set_custom_value(UNDER_WAY, bytes).await.map(drop),
+                Err(_) => Ok(()),
+            }
+        };
+        if let Err(err) = written {
+            tracing::warn!(why = %logsafe::kind(&err), "could not note the big uploads under way");
+        }
+    }
+}
+
+/// The big uploads that were under way when this login's last page stopped (closed,
+/// killed, or the session ended): told once, then no more noted. At the start of a
+/// session, before any upload of its own begins.
+pub async fn take_interrupted(client: &Client) -> Vec<Interrupted> {
+    let store = client.state_store();
+    let bytes = match store.get_custom_value(UNDER_WAY).await {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Vec::new(),
+        Err(err) => {
+            tracing::warn!(why = %logsafe::kind(&err), "could not read the big uploads under way");
+            return Vec::new();
+        }
+    };
+    if let Err(err) = store.remove_custom_value(UNDER_WAY).await {
+        tracing::warn!(why = %logsafe::kind(&err), "could not clear the big uploads under way");
+    }
+    if bytes.len() > MAX_NOTE_BYTES {
+        return Vec::new();
+    }
+    serde_json::from_slice::<Vec<Noted>>(&bytes)
+        .unwrap_or_default()
+        .into_iter()
+        .take(MAX_NOTED)
+        .map(|noted| Interrupted {
+            room_id: noted.room_id,
+            name: truncate(&noted.name, MAX_NOTED_NAME),
+            size: noted.size,
+        })
+        .collect()
 }
 
 /// A [`BigUploadCmd::Start`], taken apart.
@@ -1660,7 +1805,7 @@ mod tests {
         let queued = add(&mut uploads, 2, Step::Queued);
         add(&mut uploads, 3, Step::Queueing { cancel: false });
 
-        uploads.cancel(1);
+        uploads.cancel(1).await;
         assert_eq!(
             answer(),
             Some((1, BigUploadState::Cancelled { sent: false }))
@@ -1674,7 +1819,7 @@ mod tests {
         );
         assert!(!uploads.running.contains_key(&1));
 
-        uploads.cancel(2);
+        uploads.cancel(2).await;
         assert_eq!(
             answer(),
             Some((2, BigUploadState::Cancelled { sent: true }))
@@ -1684,13 +1829,13 @@ mod tests {
         }
         assert!(!queued.load(std::sync::atomic::Ordering::SeqCst));
 
-        uploads.cancel(9);
+        uploads.cancel(9).await;
         assert_eq!(
             answer(),
             Some((9, BigUploadState::Cancelled { sent: false }))
         );
 
-        uploads.cancel(3);
+        uploads.cancel(3).await;
         assert_eq!(answer(), None, "its task answers");
         assert_eq!(
             uploads.running[&3].control.step(),

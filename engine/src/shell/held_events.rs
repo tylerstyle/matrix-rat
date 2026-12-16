@@ -96,6 +96,7 @@ fn snapshot_of(event: &MatrixEvent) -> Option<Snapshot<'_>> {
         | MatrixEvent::TextQueued(_)
         | MatrixEvent::TextNotSent { .. }
         | MatrixEvent::BigUpload(_)
+        | MatrixEvent::BigUploadsInterrupted(_)
         | MatrixEvent::RoomMembers { .. }
         | MatrixEvent::Manage(_)
         | MatrixEvent::NeedReauth { .. }
