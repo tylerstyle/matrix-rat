@@ -238,7 +238,8 @@ const CLICKABLE_MOST: usize = 64;
 /// Signals of the notification service that may wait to be looked at.
 const SIGNALS_MOST: std::num::NonZeroUsize = std::num::NonZeroUsize::new(1024).unwrap();
 /// After the notification service did not answer in time, nothing is sent to it for
-/// this long.
+/// this long; after it could not be reached at all (no service on the bus), it is
+/// not tried again for this long either.
 const RETRY_AFTER: Duration = Duration::from_secs(60);
 
 /// Notifications that may wait for the thread at a time. More come only in a burst the
@@ -419,8 +420,10 @@ fn timed_out(err: &zbus::Error) -> bool {
 enum Link {
     Untried,
     Up(Box<Live>),
-    /// Not reachable when last tried: tried again for the next notification.
-    Down,
+    /// No connection: since when it could not be had (tried again after
+    /// [`RETRY_AFTER`]), or `None` if one that was up ended (tried again at once: the
+    /// service may just have been restarted).
+    Down(Option<Instant>),
 }
 
 struct Live {
@@ -528,7 +531,12 @@ impl Clickable {
         notification: &notify_rust::Notification,
         click: Option<(Click, Clicks)>,
     ) -> bool {
-        if matches!(self.link, Link::Untried | Link::Down) {
+        let retry = match &self.link {
+            Link::Untried | Link::Down(None) => true,
+            Link::Down(Some(since)) => since.elapsed() >= RETRY_AFTER,
+            Link::Up(_) => false,
+        };
+        if retry {
             self.link = match Self::connect(self.address.as_deref()).await {
                 Ok(link) => link,
                 Err(err) => {
@@ -536,7 +544,9 @@ impl Clickable {
                     if timed_out(&err) {
                         self.stuck = Some(Instant::now());
                     }
-                    Link::Down
+                    // Not each notification again: each try connects, and may have the
+                    // bus start a service that is not there.
+                    Link::Down(Some(Instant::now()))
                 }
             };
         }
@@ -596,7 +606,7 @@ impl Clickable {
 
     /// The connection is gone, and with it the clicks on what was shown through it.
     fn lost(&mut self) {
-        self.link = Link::Down;
+        self.link = Link::Down(None);
         self.shown.clear();
     }
 
@@ -606,7 +616,7 @@ impl Clickable {
         use futures::StreamExt;
         let Some(signals) = (match &mut self.link {
             Link::Up(live) => live.signals.as_mut(),
-            Link::Untried | Link::Down => None,
+            Link::Untried | Link::Down(_) => None,
         }) else {
             return std::future::pending().await;
         };
@@ -995,12 +1005,14 @@ mod tests {
         });
         ended.await.expect("the end of the bus went unnoticed");
         assert!(clickable.shown.is_empty());
-        assert!(matches!(clickable.link, Link::Down));
+        // Tried again at once, and not after that for a while.
+        assert!(matches!(clickable.link, Link::Down(None)));
         assert!(
             !clickable
                 .show(&notification, on_click("!rust:example.org", &clicks))
                 .await
         );
+        assert!(matches!(clickable.link, Link::Down(Some(_))));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1056,11 +1068,42 @@ mod tests {
         let waiting = tokio::time::timeout(Duration::from_millis(50), clickable.next_signal());
         assert!(waiting.await.is_err());
 
-        // No bus at all: nothing is shown, and the next one tries again.
+        // No bus at all: nothing is shown.
         let mut nowhere = Clickable::new(Some("unix:path=/nonexistent/matrix-rat-bus".into()));
         assert!(!nowhere.show(&notification, None).await);
-        assert!(matches!(nowhere.link, Link::Down));
+        assert!(matches!(nowhere.link, Link::Down(Some(_))));
         assert!(!nowhere.service_stuck());
+    }
+
+    /// Review M3: a bus without a notification service is not asked again for each
+    /// notification (each try connects, and may have the bus start a service), but
+    /// after a while; one that was up and ended is tried again at once. Before, every
+    /// notification connected anew.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_bus_without_the_service_is_tried_again_only_after_a_while() {
+        let Some(bus) = TestBus::start("notify-none") else {
+            eprintln!("no dbus-daemon to run: not tested");
+            return;
+        };
+        let notification = clickable_notification();
+        let mut clickable = Clickable::new(Some(bus.address.clone()));
+        assert!(!clickable.show(&notification, None).await);
+        assert!(!clickable.service_stuck());
+        // The service comes now: it is not asked for a while yet.
+        let (_service, mut asked) = bus.serve(&["body"]).await;
+        assert!(!clickable.show(&notification, None).await);
+        assert!(asked.try_recv().is_err());
+        // Once the while is over, it is.
+        let Link::Down(Some(since)) = &mut clickable.link else {
+            panic!("down since the first try");
+        };
+        *since -= RETRY_AFTER;
+        assert!(clickable.show(&notification, None).await);
+        asked.recv().await.unwrap();
+        // A connection that ends is tried again with the next notification.
+        clickable.lost();
+        assert!(clickable.show(&notification, None).await);
+        asked.recv().await.unwrap();
     }
 
     /// A6-9: a service that answers what it can do and then never answers a
