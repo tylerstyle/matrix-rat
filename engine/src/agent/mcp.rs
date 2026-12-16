@@ -433,11 +433,16 @@ impl Server {
                 }
                 Action::Call { id, params } => {
                     // What has ended meanwhile no longer counts, nor holds its id.
+                    let mut heard = true;
                     while let Some(done) = calls.try_join_next_with_id() {
-                        // (Should the writer have given up, the next turn ends.)
                         if let Some(line) = ended(done, &mut running) {
-                            let _ = out.send(line).await;
+                            heard &= out.send(line).await.is_ok();
                         }
+                    }
+                    // The writer has given up: nobody would hear this call's answer,
+                    // and it is not begun.
+                    if !heard || out.is_closed() {
+                        break;
                     }
                     let name = key(&id);
                     // An id names one request at a time: a second one under an id
