@@ -6899,6 +6899,12 @@ mod tests {
             room_id: room_id.clone(),
             generation: 1,
         });
+        // A list can come without Bob: his join may not have reached Alice's store yet
+        // when her members already count as synced (since 1.7 the background own-member
+        // fetches of a fresh login run after the first room list, while Bob joins). Then
+        // she asks again, as opening the room again would; never on a timer, so a first
+        // request that brings no list at all (what this test guards) still fails.
+        let mut lists_without_bob = 0_u32;
         let bob_member = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 match events.recv().await.expect("worker stopped") {
@@ -6915,13 +6921,22 @@ mod tests {
                         {
                             return found;
                         }
+                        lists_without_bob += 1;
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        handle.send(MatrixCmd::FetchMembers {
+                            room_id: room_id.clone(),
+                        });
                     }
                     _ => {}
                 }
             }
         })
         .await
-        .expect("timed out waiting for Bob in RoomMembers");
+        .unwrap_or_else(|_| {
+            panic!(
+                "timed out waiting for Bob in RoomMembers ({lists_without_bob} lists without him)"
+            )
+        });
 
         // Send a message using the mention completion mark and verify Bob receives m.mentions.
         let needle = format!("mention-check-{}", std::process::id());
