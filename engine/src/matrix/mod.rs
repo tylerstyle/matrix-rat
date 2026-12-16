@@ -2200,7 +2200,7 @@ impl Worker {
                 let passphrase = active.passphrase.clone();
                 let in_keyring = active.in_keyring;
                 let keyring_profile = active.keyring_profile.clone().filter(|_| in_keyring);
-                if let Err(err) = session::mark_soft_logout(&self.paths, &active) {
+                if let Err(err) = session::mark_soft_logout(&self.paths, &active).await {
                     tracing::warn!(why = %crate::logsafe::kind_any(&err), "could not record soft logout state");
                 }
                 let joined = search::joined_room_ids(&active.client, &left);
@@ -3348,22 +3348,9 @@ struct TokenSave {
 }
 
 impl TokenSave {
-    /// Natively on the blocking threads: the session file is written whole and flushed
-    /// to the disk.
+    /// Natively the session file is written whole and flushed to the disk, on the
+    /// blocking threads (`session::save_tokens`).
     async fn save(self) -> Result<()> {
-        #[cfg(not(target_family = "wasm"))]
-        {
-            tokio::task::spawn_blocking(move || self.save_here())
-                .await
-                .unwrap_or_else(|_| Err(anyhow!("the save of the tokens did not finish")))
-        }
-        #[cfg(target_family = "wasm")]
-        {
-            self.save_here()
-        }
-    }
-
-    fn save_here(&self) -> Result<()> {
         session::save_tokens(
             &self.paths,
             &self.client,
@@ -3371,6 +3358,7 @@ impl TokenSave {
             self.in_keyring,
             self.keyring_profile.as_deref(),
         )
+        .await
     }
 }
 
@@ -6819,7 +6807,7 @@ mod tests {
 
         // Server invalidates the old access token via /logout and we record soft-logout state.
         active.client.logout().await.unwrap();
-        session::mark_soft_logout(&paths, &active).unwrap();
+        session::mark_soft_logout(&paths, &active).await.unwrap();
         drop(active);
 
         let session::RestoreOutcome::NeedReauth {

@@ -1307,7 +1307,7 @@ async fn whoami(
 
 /// Writes the soft-logout mark into the record: a reload still asks to log in again,
 /// keeping the device and the stores.
-pub fn mark_soft_logout(_paths: &Paths, active: &ActiveSession) -> Result<()> {
+pub async fn mark_soft_logout(_paths: &Paths, active: &ActiveSession) -> Result<()> {
     let local = local()?;
     match record::read(&local) {
         Saved::Record(mut saved)
@@ -1324,7 +1324,7 @@ pub fn mark_soft_logout(_paths: &Paths, active: &ActiveSession) -> Result<()> {
 
 /// Saves refreshed tokens at once: the old refresh token no longer works. Only into
 /// the record of this session; one that is gone (logged out meanwhile) stays gone.
-pub fn save_tokens(
+pub async fn save_tokens(
     _paths: &Paths,
     client: &Client,
     _passphrase: &str,
