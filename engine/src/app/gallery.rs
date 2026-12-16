@@ -1928,12 +1928,20 @@ mod tests {
         )
     }
 
+    /// The demo on the day of [`NOON`]: a row is dated on the day it is drawn.
+    fn demo_on_noons_day() -> App {
+        let mut app = App::demo();
+        app.date_clock = crate::dates::Clock::Fixed(jiff::civil::date(2026, 12, 8));
+        app.on_tick();
+        app
+    }
+
     #[test]
     fn the_list_on_a_desktop_and_on_a_phone() {
-        let mut app = App::demo();
+        let mut app = demo_on_noons_day();
         app.modal = Some(Modal::Gallery(Box::new(walked_list())));
         insta::assert_snapshot!("gallery_list_80", screen(&mut app, 80));
-        let mut app = App::demo();
+        let mut app = demo_on_noons_day();
         app.set_platform(crate::platform::Platform::Browser);
         app.modal = Some(Modal::Gallery(Box::new(walked_list())));
         insta::assert_snapshot!("gallery_list_41", screen(&mut app, 41));
