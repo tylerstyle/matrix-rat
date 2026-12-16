@@ -7,20 +7,37 @@ pub fn width(s: &str) -> usize {
     UnicodeWidthStr::width(s)
 }
 
+/// The characters kept on one character as it is drawn (a grapheme): combining marks,
+/// joiners, variation selectors. Real text and emoji stack a few; "zalgo" text stacks
+/// thousands on one letter, which fill one cell and are sent to the terminal again on
+/// every redraw.
+const MAX_JOINED: usize = 16;
+
 /// Makes text from outside safe to put on the screen: control characters (which could
-/// carry terminal escape sequences) are removed, tabs become spaces. Newlines stay.
+/// carry terminal escape sequences) are removed, tabs become spaces, and a character
+/// keeps at most [`MAX_JOINED`] marks. Newlines stay.
 pub fn sanitize(text: &str) -> String {
-    if !text.contains(|c: char| unsafe_char(c) && c != '\n') {
+    // ASCII stacks nothing: a combining mark is never ASCII.
+    let stacked = !text.is_ascii()
+        && text
+            .graphemes(true)
+            .any(|grapheme| grapheme.chars().nth(MAX_JOINED + 1).is_some());
+    if !stacked && !text.contains(|c: char| unsafe_char(c) && c != '\n') {
         return text.to_owned();
     }
     let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '\n' => out.push('\n'),
-            '\t' => out.push_str("    "),
-            c if unsafe_char(c) => {}
-            c => out.push(c),
+    let mut push = |c: char| match c {
+        '\n' => out.push('\n'),
+        '\t' => out.push_str("    "),
+        c if unsafe_char(c) => {}
+        c => out.push(c),
+    };
+    if stacked {
+        for grapheme in text.graphemes(true) {
+            grapheme.chars().take(MAX_JOINED + 1).for_each(&mut push);
         }
+    } else {
+        text.chars().for_each(push);
     }
     out
 }
@@ -357,6 +374,38 @@ mod tests {
         );
         assert_eq!(sanitize("abc\u{202e}def\u{2066}"), "abcdef");
         assert_eq!(sanitize_line("a\nb\tc"), "a b    c");
+    }
+
+    /// Marks stacked on one letter were all kept: one cell held any number of them, sent
+    /// to the terminal again on every redraw.
+    #[test]
+    fn a_character_keeps_at_most_sixteen_marks() {
+        let acute = |n: usize| "\u{0301}".repeat(n);
+        assert_eq!(
+            sanitize(&format!("a{}b", acute(1000))),
+            format!("a{}b", acute(MAX_JOINED))
+        );
+        // Removed in the same pass as the controls around it.
+        assert_eq!(
+            sanitize(&format!("\u{1b}[1mx{}\ty", acute(40))),
+            format!("[1mx{}    y", acute(MAX_JOINED))
+        );
+        assert_eq!(
+            sanitize_line(&format!("ü{}\nz", acute(17))),
+            format!("ü{} z", acute(MAX_JOINED))
+        );
+        // Real text and emoji keep all of theirs.
+        let flag = "\u{1f3f4}\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}";
+        let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}\u{200d}\u{1f466}";
+        for kept in [
+            format!("e{}", acute(MAX_JOINED)),
+            flag.to_owned(),
+            family.to_owned(),
+            "नमस्ते".to_owned(),
+            "e\u{0301}\u{0323} ạ́".repeat(100),
+        ] {
+            assert_eq!(sanitize(&kept), kept);
+        }
     }
 
     #[test]
