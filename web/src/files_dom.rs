@@ -463,7 +463,8 @@ pub(crate) fn download_blob(name: &str, blob: &web_sys::Blob) {
     }
     anchor.click();
     anchor.remove();
-    let (id, evicted) = PENDING_DOWNLOADS.with(|slot| slot.borrow_mut().push(url));
+    let blob_size = blob.size().max(0.0) as u64;
+    let (id, evicted) = PENDING_DOWNLOADS.with(|slot| slot.borrow_mut().push(url, blob_size));
     for old in evicted {
         let _ = Url::revoke_object_url(&old);
     }

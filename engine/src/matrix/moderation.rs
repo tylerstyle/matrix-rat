@@ -558,6 +558,7 @@ pub(super) async fn forward_message(
     from_room: &Room,
     to_room: &Room,
     event_id: &str,
+    budget: Option<&super::media::ByteBudget>,
 ) -> Result<(), String> {
     if to_room.state() != RoomState::Joined {
         return Err("Join the target room before forwarding to it.".to_owned());
@@ -606,7 +607,7 @@ pub(super) async fn forward_message(
                     return Ok(());
                 }
                 // Cross-boundary forwarding: download decrypted bytes and re-upload appropriately.
-                forward_media_reupload(client, to_room, media).await
+                forward_media_reupload(client, to_room, media, budget).await
             } else {
                 // Standalone copy: `RoomMessageEventContent::new` clears `relates_to` and `mentions`.
                 to_room
@@ -656,7 +657,7 @@ pub(super) async fn forward_message(
                             is_animated: None,
                         }),
                     };
-                    forward_media_reupload(client, to_room, media).await
+                    forward_media_reupload(client, to_room, media, budget).await
                 }
             }
         }
@@ -664,32 +665,61 @@ pub(super) async fn forward_message(
     }
 }
 
+fn forward_declared_size(info: &AttachmentInfo) -> Option<u64> {
+    match info {
+        AttachmentInfo::Image(info) => info.size.map(u64::from),
+        AttachmentInfo::File(info) => info.size.map(u64::from),
+        AttachmentInfo::Video(info) => info.size.map(u64::from),
+        AttachmentInfo::Audio(info) => info.size.map(u64::from),
+        AttachmentInfo::Voice { info, .. } => info.size.map(u64::from),
+    }
+}
+
 async fn forward_media_reupload(
     client: &Client,
     to_room: &Room,
     media: MediaForward,
+    budget: Option<&super::media::ByteBudget>,
 ) -> Result<(), String> {
-    let request = MediaRequestParameters {
-        source: media.source,
-        format: MediaFormat::File,
+    let max_bytes = if budget.is_some() {
+        crate::files::BIG_FILE
+    } else {
+        super::media::FORWARD_MAX_BYTES
     };
-    let data = rt::timeout(
+    let declared_size = forward_declared_size(&media.info);
+    let data = super::media::download_for_forward(
+        client,
+        &media.source,
+        declared_size,
+        max_bytes,
         FORWARD_TIMEOUT,
-        client.media().get_media_content(&request, false),
+        budget,
     )
     .await
-    .map_err(|_| "Could not forward media: downloading took too long.".to_owned())?
-    .map_err(|err| manage::failed("download the forwarded media", &err))?;
+    .map_err(|refused| match refused {
+        super::media::Refused::TooLarge(Some(size)) => format!(
+            "Could not forward media: too large ({}; up to {}).",
+            crate::images::human_size_up(size),
+            crate::images::human_size_down(max_bytes),
+        ),
+        super::media::Refused::TooLarge(None) => format!(
+            "Could not forward media: exceeds the {} limit.",
+            crate::images::human_size_down(max_bytes),
+        ),
+        super::media::Refused::Failed => {
+            "Could not forward media: downloading failed or took too long.".to_owned()
+        }
+    })?;
 
     let thumbnail = match (media.thumbnail_source, media.thumbnail_size) {
         (Some(thumb_source), Some((width, height, thumb_mime))) => {
-            let thumb_req = MediaRequestParameters {
-                source: thumb_source,
-                format: MediaFormat::File,
-            };
-            if let Ok(Ok(thumb_bytes)) = rt::timeout(
+            if let Ok(thumb_bytes) = super::media::download_for_forward(
+                client,
+                &thumb_source,
+                None,
+                1024 * 1024,
                 FORWARD_TIMEOUT,
-                client.media().get_media_content(&thumb_req, false),
+                budget,
             )
             .await
                 && let Ok(content_type) = thumb_mime.parse::<mime::Mime>()

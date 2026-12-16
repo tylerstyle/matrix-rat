@@ -1473,11 +1473,16 @@ impl Timelines {
                 };
                 let client = self.client.clone();
                 let events = self.events.clone();
+                let budget = self.media.budget_handle();
                 self.spawn_action(async move {
                     let raw_name = super::room_display_name(&to_room);
                     let to_room_name = crate::text::sanitize_line(&raw_name);
                     let result = super::moderation::forward_message(
-                        &client, &from_room, &to_room, &event_id,
+                        &client,
+                        &from_room,
+                        &to_room,
+                        &event_id,
+                        budget.as_ref(),
                     )
                     .await;
                     let _ = events.send(MatrixEvent::ForwardResult {

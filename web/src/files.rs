@@ -16,44 +16,59 @@ pub const IMAGE_ACCEPT: &str = "image/*";
 /// the user time to confirm while still releasing the blob memory afterwards.
 pub const REVOKE_DELAY: Duration = Duration::from_secs(60);
 
-/// Maximum number of completed-download `blob:` URLs retained concurrently while waiting
-/// for [`REVOKE_DELAY`]. Back-to-back saves evict and revoke the oldest URL early so
-/// multiple 50–100 MB downloads cannot stay pinned in memory at once.
-pub const MAX_PENDING_DOWNLOAD_URLS: usize = 2;
+/// Maximum cumulative byte size of completed-download `blob:` URLs retained concurrently
+/// while waiting for [`REVOKE_DELAY`]. Back-to-back large saves evict and revoke the
+/// oldest URL early so multiple 100 MB downloads cannot stay pinned in memory at once,
+/// while back-to-back small saves never prematurely revoke an unread download prompt.
+pub const MAX_PENDING_DOWNLOAD_BYTES: u64 = matrix_rat_engine::engine::LARGE_FILE;
 
-/// Bounded FIFO tracker for pending download `blob:` URLs waiting on [`REVOKE_DELAY`].
+/// Safety ceiling on concurrent pending download URLs for many tiny files.
+pub const MAX_PENDING_DOWNLOAD_URLS: usize = 16;
+
+/// Byte- and count-bounded FIFO tracker for pending download `blob:` URLs waiting on
+/// [`REVOKE_DELAY`].
 ///
 /// Intentionally does not implement `Debug` so object URLs never appear in logs.
 pub struct PendingDownloadUrls<U> {
     next_id: u64,
-    entries: VecDeque<(u64, U)>,
-    max: usize,
+    entries: VecDeque<(u64, U, u64)>,
+    total_bytes: u64,
+    max_bytes: u64,
+    max_count: usize,
 }
 
 impl<U> Default for PendingDownloadUrls<U> {
     fn default() -> Self {
-        Self::with_limit(MAX_PENDING_DOWNLOAD_URLS)
+        Self::with_limits(MAX_PENDING_DOWNLOAD_BYTES, MAX_PENDING_DOWNLOAD_URLS)
     }
 }
 
 impl<U> PendingDownloadUrls<U> {
-    pub fn with_limit(max: usize) -> Self {
+    pub fn with_limits(max_bytes: u64, max_count: usize) -> Self {
         Self {
             next_id: 1,
             entries: VecDeque::new(),
-            max: max.max(1),
+            total_bytes: 0,
+            max_bytes: max_bytes.max(1),
+            max_count: max_count.max(1),
         }
     }
 
-    /// Registers `url` and returns `(id, evicted)` where `evicted` contains any oldest
-    /// URL(s) displaced past the cap that must be revoked immediately.
-    pub fn push(&mut self, url: U) -> (u64, Vec<U>) {
+    /// Registers `url` (backed by a `bytes`-sized blob) and returns `(id, evicted)` where
+    /// `evicted` contains any oldest URL(s) displaced past the byte or count cap that
+    /// must be revoked immediately. The newly pushed URL is always kept even if a single
+    /// desktop download exceeds `max_bytes`.
+    pub fn push(&mut self, url: U, bytes: u64) -> (u64, Vec<U>) {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
-        self.entries.push_back((id, url));
+        self.entries.push_back((id, url, bytes));
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
         let mut evicted = Vec::new();
-        while self.entries.len() > self.max {
-            if let Some((_, old)) = self.entries.pop_front() {
+        while self.entries.len() > 1
+            && (self.total_bytes > self.max_bytes || self.entries.len() > self.max_count)
+        {
+            if let Some((_, old, old_bytes)) = self.entries.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
                 evicted.push(old);
             }
         }
@@ -65,18 +80,27 @@ impl<U> PendingDownloadUrls<U> {
         let pos = self
             .entries
             .iter()
-            .position(|(entry_id, _)| *entry_id == id)?;
-        self.entries.remove(pos).map(|(_, url)| url)
+            .position(|(entry_id, _, _)| *entry_id == id)?;
+        self.entries.remove(pos).map(|(_, url, bytes)| {
+            self.total_bytes = self.total_bytes.saturating_sub(bytes);
+            url
+        })
     }
 
     /// Drains every pending URL (on logout or shell stop) so all blobs are revoked.
     pub fn drain_all(&mut self) -> Vec<U> {
-        self.entries.drain(..).map(|(_, url)| url).collect()
+        self.total_bytes = 0;
+        self.entries.drain(..).map(|(_, url, _)| url).collect()
     }
 
     #[cfg(test)]
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub fn total_bytes(&self) -> u64 {
+        self.total_bytes
     }
 
     #[cfg(test)]
@@ -444,31 +468,50 @@ mod tests {
     }
 
     #[test]
-    fn pending_download_urls_cap_evicts_oldest_and_deduplicates_revoke() {
+    fn pending_download_urls_cap_evicts_by_bytes_without_revoking_small_saves() {
         let mut pending: PendingDownloadUrls<&'static str> = PendingDownloadUrls::default();
-        assert_eq!(MAX_PENDING_DOWNLOAD_URLS, 2);
+        assert_eq!(
+            MAX_PENDING_DOWNLOAD_BYTES,
+            matrix_rat_engine::engine::LARGE_FILE
+        );
 
-        let (id1, evicted1) = pending.push("blob:one");
-        assert!(evicted1.is_empty());
-        let (id2, evicted2) = pending.push("blob:two");
-        assert!(evicted2.is_empty());
-        assert_eq!(pending.len(), 2);
+        // Three small files fit comfortably under the byte cap: none is evicted early.
+        let (s1, ev) = pending.push("blob:small-1", 10_000);
+        assert!(ev.is_empty());
+        let (s2, ev) = pending.push("blob:small-2", 10_000);
+        assert!(ev.is_empty());
+        let (s3, ev) = pending.push("blob:small-3", 10_000);
+        assert!(ev.is_empty());
+        assert_eq!(pending.len(), 3);
+        assert_eq!(pending.total_bytes(), 30_000);
 
-        // A third download evicts the oldest URL immediately instead of holding all three.
-        let (id3, evicted3) = pending.push("blob:three");
-        assert_eq!(evicted3, vec!["blob:one"]);
-        assert_eq!(pending.len(), 2);
-
-        // Late 60s timer for the already-evicted first URL is a no-op.
-        assert_eq!(pending.take(id1), None);
-        // Active URLs can be taken once when their timer fires.
-        assert_eq!(pending.take(id2), Some("blob:two"));
-        assert_eq!(pending.take(id2), None);
+        // A 100 MB save evicts the oldest entries so total stays <= 100 MB (new save kept).
+        let (b1, ev) = pending.push("blob:big-1", MAX_PENDING_DOWNLOAD_BYTES);
+        assert_eq!(ev, vec!["blob:small-1", "blob:small-2", "blob:small-3"]);
         assert_eq!(pending.len(), 1);
+        assert_eq!(pending.total_bytes(), MAX_PENDING_DOWNLOAD_BYTES);
+        assert_eq!(pending.take(s1), None);
+        assert_eq!(pending.take(s2), None);
+        assert_eq!(pending.take(s3), None);
+
+        // A second large download immediately evicts the first large one instead of holding 200 MB.
+        let (b2, ev) = pending.push("blob:big-2", 60_000_000);
+        assert_eq!(ev, vec!["blob:big-1"]);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending.total_bytes(), 60_000_000);
+        assert_eq!(pending.take(b1), None);
+
+        // Active URLs can be taken once when their timer fires, updating total_bytes.
+        let (s4, ev) = pending.push("blob:small-4", 5_000);
+        assert!(ev.is_empty());
+        assert_eq!(pending.take(b2), Some("blob:big-2"));
+        assert_eq!(pending.take(b2), None);
+        assert_eq!(pending.total_bytes(), 5_000);
 
         // Logout / stop drains everything remaining.
-        assert_eq!(pending.drain_all(), vec!["blob:three"]);
-        assert_eq!(pending.take(id3), None);
+        assert_eq!(pending.drain_all(), vec!["blob:small-4"]);
+        assert_eq!(pending.take(s4), None);
         assert!(pending.is_empty());
+        assert_eq!(pending.total_bytes(), 0);
     }
 }
