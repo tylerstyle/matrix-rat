@@ -6282,7 +6282,9 @@ if (sessionUrl && part("session")) {
               await sleep(25);
             }
             // User taps "Use here" in the focused loser while winner is still restoring.
-            await takeoverLoserTab.eval("document.querySelector('#overlay button')?.click(); true");
+            // `#overlay-button` by its id: the overlay has other buttons before it (Copy
+            // note, Copy unsent draft), hidden here.
+            await takeoverLoserTab.eval("document.getElementById('overlay-button')?.click(); true");
             const takeoverClick = await takeoverClickPromise;
             const loserTookOverOpened =
               !!takeoverClick &&
