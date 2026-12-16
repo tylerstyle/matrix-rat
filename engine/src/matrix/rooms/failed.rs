@@ -85,6 +85,11 @@ impl Stage {
                         json!({ "errcode": "M_NOT_FOUND", "error": "not found" }).to_string(),
                     ));
                 }
+                // A message replied to that the server is asked for and never gives: a
+                // send stuck on its way to the send queue.
+                if request.method == "GET" && path.contains("/event/") && path.contains("never") {
+                    return Some(fake::Reply::Never);
+                }
                 if request.method != "PUT"
                     || !(path.contains("/send/") || path.contains("/redact/"))
                 {
@@ -148,6 +153,7 @@ impl Stage {
 
     async fn send(&mut self, text: &str) {
         self.handle(MatrixCmd::Send {
+            send: 0,
             room_id: ROOM.to_owned(),
             message: text_of(text),
             reply_to: None,
@@ -767,6 +773,7 @@ async fn failed_changes_can_be_retried_or_discarded() {
         mentions: None,
     };
     let send = |body: &str| MatrixCmd::Send {
+        send: 0,
         room_id: room_id.clone(),
         message: text(body),
         reply_to: None,
@@ -973,4 +980,68 @@ async fn failed_changes_can_be_retried_or_discarded() {
     let _ = bob_room.leave().await;
     let _ = bob.matrix_auth().logout().await;
     let _ = std::fs::remove_dir_all(root);
+}
+
+/// Every message is answered by its number: queued once the send queue holds it, or not
+/// sent when it never got there (a reply to a message the server does not give, a room
+/// that is not there), so that its text goes back to the composer instead of being lost
+/// with a toast.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_message_is_answered_queued_or_not_sent() {
+    let mut stage = Stage::new(Refused::Message("never said"), 0).await;
+    let send = |send: u64, room_id: &str, body: &str, reply_to: Option<&str>| MatrixCmd::Send {
+        send,
+        room_id: room_id.to_owned(),
+        message: text_of(body),
+        reply_to: reply_to.map(str::to_owned),
+    };
+    stage.handle(send(7, ROOM, "plain", None)).await;
+    stage
+        .handle(send(8, ROOM, "an answer", Some("$unknown:localhost")))
+        .await;
+    stage
+        .handle(send(9, "!nowhere:localhost", "lost", None))
+        .await;
+    let mut queued = Vec::new();
+    let mut not_sent = Vec::new();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while queued.len() + not_sent.len() < 3 {
+            match stage.events.recv().await {
+                Some(MatrixEvent::TextQueued(n)) => queued.push(n),
+                Some(MatrixEvent::TextNotSent { send, reason }) => {
+                    assert!(reason.starts_with("Could not send"), "{reason}");
+                    not_sent.push(send);
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
+    })
+    .await
+    .expect("every message is answered");
+    not_sent.sort_unstable();
+    assert_eq!(queued, [7]);
+    assert_eq!(not_sent, [8, 9]);
+
+    // Stuck on its way (the message replied to does not come), and the session ends:
+    // answered as not sent all the same.
+    stage
+        .handle(send(10, ROOM, "stuck", Some("$never:localhost")))
+        .await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    stage.timelines.stop();
+    let stopped = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            match stage.events.recv().await {
+                Some(MatrixEvent::TextNotSent { send, reason }) => return (send, reason),
+                Some(MatrixEvent::TextQueued(n)) => panic!("{n} was not queued"),
+                Some(_) => {}
+                None => panic!("the worker stopped"),
+            }
+        }
+    })
+    .await
+    .expect("a message stopped half-way is answered");
+    assert_eq!(stopped.0, 10);
+    assert_eq!(stopped.1, "The connection stopped before it was sent");
 }

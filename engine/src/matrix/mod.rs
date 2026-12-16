@@ -221,7 +221,12 @@ pub enum MatrixCmd {
         room_id: String,
         generation: u64,
     },
+    /// A new message (or a reply). Answered with [`MatrixEvent::TextQueued`] once the
+    /// send queue holds it, or with [`MatrixEvent::TextNotSent`] if it never got there:
+    /// until then its text is still the draft of its conversation.
     Send {
+        /// The app's number for this send; the answer carries it.
+        send: u64,
         room_id: String,
         message: Outgoing,
         /// Event id of the message being replied to.
@@ -1302,6 +1307,16 @@ pub enum MatrixEvent {
     /// own): none of them is needed on disk any more. Every `SendFiles` is answered by
     /// this or by [`MatrixEvent::FilesNotSent`].
     FilesSent(u64),
+    /// The message of a [`MatrixCmd::Send`] (by its number) is in the send queue, which
+    /// keeps it across a restart: its text is no draft any more.
+    TextQueued(u64),
+    /// The message of a [`MatrixCmd::Send`] never reached the send queue (no timeline,
+    /// the message replied to could not be fetched, the store refused it, no session):
+    /// nothing was sent, and its text goes back to its conversation. Carries the reason.
+    TextNotSent {
+        send: u64,
+        reason: String,
+    },
     /// How a [`MatrixCmd::BigUpload`] goes.
     BigUpload(BigUploadUpdate),
     /// Joined members and `@room` permission for a room, used for `@` completions.
@@ -1669,6 +1684,12 @@ impl MatrixEvent {
             // The reason names a file.
             Self::FilesNotSent { .. } => ("FilesNotSent", vec![]),
             Self::FilesSent(_) => ("FilesSent", vec![]),
+            Self::TextQueued(send) => ("TextQueued", vec![Some(format!("send {send}"))]),
+            // The reason may be the server's words.
+            Self::TextNotSent { send, reason } => (
+                "TextNotSent",
+                vec![Some(format!("send {send}")), text(reason)],
+            ),
             // A failure's reason may be the server's words: its `Debug` leaves it out.
             Self::BigUpload(update) => ("BigUpload", vec![Some(format!("{update:?}"))]),
             // Member display names and user ids are omitted from the log.
@@ -2494,7 +2515,9 @@ impl Worker {
                             Some(MatrixCmd::SearchHistory { enabled }) => {
                                 self.options.search_history = enabled;
                             }
-                            Some(_) => {}
+                            // A message gets its text back; anything else waits for
+                            // nothing.
+                            Some(command) => refuse_text(&self.events, &command),
                         },
                     }
                 }
@@ -2568,6 +2591,12 @@ impl Worker {
                     }
                     continue;
                 }
+                // A message: there is no session to send it in, and its text goes back
+                // to its conversation.
+                command @ (MatrixCmd::Send { .. } | MatrixCmd::InThread { .. }) => {
+                    refuse_text(events, &command);
+                    continue;
+                }
                 // Anything else was meant for a session that has ended.
                 MatrixCmd::CancelLogin
                 | MatrixCmd::RetryRestore
@@ -2578,7 +2607,6 @@ impl Worker {
                 | MatrixCmd::CancelOpenEvent { .. }
                 | MatrixCmd::Paginate { .. }
                 | MatrixCmd::PaginateForwards { .. }
-                | MatrixCmd::Send { .. }
                 | MatrixCmd::Edit { .. }
                 | MatrixCmd::SendPoll { .. }
                 | MatrixCmd::EditPoll { .. }
@@ -2617,7 +2645,6 @@ impl Worker {
                 | MatrixCmd::FetchAvatar { .. }
                 | MatrixCmd::FetchEmotePicture { .. }
                 | MatrixCmd::OpenThread { .. }
-                | MatrixCmd::InThread { .. }
                 | MatrixCmd::SendFiles { .. }
                 | MatrixCmd::BigUpload(_)
                 | MatrixCmd::FetchMembers { .. }
@@ -3854,6 +3881,64 @@ fn event_cache_failed(err: &matrix_sdk_ui::sync_service::Error) -> bool {
     }
 }
 
+/// The answer a piece of work owes the UI, given once: by [`Self::give`], or, if the
+/// work ends without it (the session stopped it, or it was dropped), the one it was
+/// made with. So a message or a file whose task is stopped half-way is still answered
+/// as not sent, and its text goes back to its conversation instead of waiting for an
+/// answer that never comes.
+struct Owed {
+    events: UnboundedSender<MatrixEvent>,
+    owed: Option<MatrixEvent>,
+}
+
+impl Owed {
+    fn new(events: UnboundedSender<MatrixEvent>, if_stopped: MatrixEvent) -> Self {
+        Self {
+            events,
+            owed: Some(if_stopped),
+        }
+    }
+
+    fn give(mut self, answer: MatrixEvent) {
+        self.owed = None;
+        let _ = self.events.send(answer);
+    }
+
+    /// From here on, stopping the work answers with `answer`.
+    fn owe(&mut self, answer: MatrixEvent) {
+        self.owed = Some(answer);
+    }
+}
+
+impl Drop for Owed {
+    fn drop(&mut self) {
+        if let Some(answer) = self.owed.take() {
+            let _ = self.events.send(answer);
+        }
+    }
+}
+
+/// What a message or files stopped half-way are answered with.
+const STOPPED: &str = "The connection stopped before it was sent";
+
+/// A message handed over while there is no session to send it in (before a login, or
+/// while a failed session waits to start again) is answered at once, so that its text
+/// goes back to its conversation (see [`MatrixEvent::TextNotSent`]). Other commands
+/// are left alone.
+fn refuse_text(events: &UnboundedSender<MatrixEvent>, command: &MatrixCmd) {
+    let inner = if let MatrixCmd::InThread { command, .. } = command {
+        command.as_ref()
+    } else {
+        command
+    };
+    if let MatrixCmd::Send { send, .. } = inner {
+        let _ = events.send(MatrixEvent::TextNotSent {
+            send: *send,
+            reason: "Could not send: not connected".to_owned(),
+        });
+    }
+}
+
 /// The sync is through again after it failed: what waited for the connection goes
 /// on. The search history catches up on what an outage left short. Every room's send
 /// queue is turned on again: a failure the SDK takes as passing (a network error) stops
@@ -5053,6 +5138,30 @@ mod tests {
             command.describe(),
             "InThread($root:example.org, Typing(!room:example.org, true))"
         );
+        // A message on its way, and its answers: the number only, never its text, the
+        // room or what the server said.
+        let command = MatrixCmd::Send {
+            send: 3,
+            room_id: "!room:example.org".into(),
+            message: crate::format::Outgoing::Text {
+                plain: "secret words".into(),
+                html: None,
+                mentions: None,
+            },
+            reply_to: Some("$event:example.org".into()),
+        };
+        assert_eq!(format!("{command:?}"), "Send");
+        let event = MatrixEvent::TextQueued(3);
+        assert_eq!(format!("{event:?}"), "TextQueued(send 3)");
+        let event = MatrixEvent::TextNotSent {
+            send: 3,
+            reason: "Could not send: refused by example.org".into(),
+        };
+        assert_eq!(format!("{event:?}"), "TextNotSent(send 3)");
+        assert_eq!(
+            event.describe(),
+            "TextNotSent(send 3, Could not send: refused by example.org)"
+        );
         let bridges_ev = MatrixEvent::RoomBridges {
             room_id: "!room:example.org".into(),
             networks: vec!["Signal".into()],
@@ -6094,6 +6203,7 @@ mod tests {
                                 // As the app does once it is logged in.
                                 handle.send(MatrixCmd::Previews(true));
                                 handle.send(MatrixCmd::Send {
+                                    send: 0,
                                     room_id: room.id.clone(),
                                     message: crate::format::parse(&text),
                                     reply_to: None,
@@ -6230,6 +6340,7 @@ mod tests {
                                 generation: 1,
                             });
                             handle.send(MatrixCmd::Send {
+                                send: 0,
                                 room_id: room.id.clone(),
                                 message: crate::format::parse(&format!("**{body}**")),
                                 reply_to: None,

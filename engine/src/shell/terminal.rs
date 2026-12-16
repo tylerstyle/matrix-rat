@@ -172,6 +172,9 @@ const DRAIN_BUDGET: Duration = Duration::from_millis(4);
 /// Short yield before drawing the next progressive image-encode batch (native
 /// `NATIVE_ENCODE_PER_FRAME` budget), keeping input responsive without waiting 250 ms.
 const PROGRESSIVE_DRAW_WAIT: Duration = Duration::from_millis(8);
+/// At quit, how long the worker's answer to a message sent a moment ago is waited for
+/// (it normally takes a few milliseconds: the message is written to the send queue).
+const TEXT_ANSWER_WAIT: Duration = Duration::from_secs(2);
 
 static RAW: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -1248,6 +1251,7 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
         } else {
             Duration::from_secs(3)
         };
+        wait_for_text_answers(&mut app, &mut events, TEXT_ANSWER_WAIT).await;
         // The worker takes commands in order: the draft is written before it stops.
         app.shut_down_worker();
         // Close every command sender so the worker also sees the channel end.
@@ -1269,6 +1273,26 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     crate::clipboard::remove_leftovers(&paths.compose_dir());
     crate::editor::remove_leftovers(&paths.compose_dir());
     outcome
+}
+
+/// At quit: a message sent a moment ago is still the stored draft until the worker says
+/// the send queue holds it. Its answer is waited for, up to `wait`, so that the draft is
+/// removed if it went (it would come back at the next start), and written again with
+/// the text if it did not.
+async fn wait_for_text_answers(
+    app: &mut App,
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<MatrixEvent>,
+    wait: Duration,
+) {
+    let answered = async {
+        while app.texts_out() {
+            match events.recv().await {
+                Some(event) => app.on_matrix(event),
+                None => break,
+            }
+        }
+    };
+    let _ = rt::timeout(wait, answered).await;
 }
 
 async fn wait_deadline(deadline: Option<Instant>) {
@@ -1998,6 +2022,81 @@ mod tests {
         super::apply_input_queue(&mut pending, &mut app);
         assert!(pending.is_empty());
         assert_eq!(app.composer.text(), "draftab");
+    }
+
+    /// C3-2 at quit: the answer to a message sent a moment ago is waited for, so that
+    /// the draft it emptied is removed once the send queue holds it (it would come back
+    /// at the next start); with no answer, quitting goes on after the wait, and the
+    /// draft stays stored.
+    #[tokio::test]
+    async fn quitting_waits_briefly_for_the_answer_to_a_message_just_sent() {
+        use std::collections::VecDeque;
+        use std::time::Duration;
+
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+        use crate::action::{Action, Pane};
+        use crate::app::App;
+        use crate::config::Config;
+        use crate::matrix::{MatrixCmd, MatrixEvent, MatrixHandle};
+        use crate::model::{Room, RoomKind};
+        use crate::probes::TestProbes;
+        use crate::theme::ColorScheme;
+
+        let (handle, mut commands) = MatrixHandle::for_test();
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(TestProbes::default()),
+            Some(handle),
+            ColorScheme::Dark,
+        );
+        app.rooms = vec![Room::new("!a", "Alpha", RoomKind::Room)];
+        app.active = 0;
+        app.perform(Action::Focus(Pane::Composer));
+        let mut pending = VecDeque::new();
+        let mut send_text = |app: &mut App, text: &str| {
+            app.composer.insert(text);
+            super::apply_input_batch(
+                vec![Event::Key(KeyEvent::new(
+                    KeyCode::Enter,
+                    KeyModifiers::NONE,
+                ))],
+                &mut pending,
+                app,
+            );
+        };
+        let drafts_saved = |commands: &mut tokio::sync::mpsc::UnboundedReceiver<MatrixCmd>| {
+            let mut sent = None;
+            let mut saved = Vec::new();
+            while let Ok(command) = commands.try_recv() {
+                match command {
+                    MatrixCmd::Send { send, .. } => sent = Some(send),
+                    MatrixCmd::SaveDraft { text, .. } => saved.push(text),
+                    _ => {}
+                }
+            }
+            (sent, saved)
+        };
+
+        send_text(&mut app, "hello");
+        let (sent, saved) = drafts_saved(&mut commands);
+        assert!(saved.is_empty(), "{saved:?}");
+        assert!(app.texts_out());
+        let (worker, mut events) = tokio::sync::mpsc::unbounded_channel();
+        worker
+            .send(MatrixEvent::TextQueued(sent.expect("the message")))
+            .unwrap();
+        super::wait_for_text_answers(&mut app, &mut events, Duration::from_secs(5)).await;
+        assert!(!app.texts_out());
+        assert_eq!(drafts_saved(&mut commands).1, [String::new()]);
+
+        // No answer: the wait ends, and nothing is cleared.
+        send_text(&mut app, "again");
+        let _ = drafts_saved(&mut commands);
+        super::wait_for_text_answers(&mut app, &mut events, Duration::from_millis(50)).await;
+        assert!(app.texts_out());
+        assert!(drafts_saved(&mut commands).1.is_empty());
     }
 
     #[test]

@@ -1551,6 +1551,7 @@ mod tests {
 
             // Bob sends a message and gets its event_id.
             h_b.send(MatrixCmd::Send {
+                send: 0,
                 room_id: room_id.clone(),
                 message: format::parse("bob plain msg"),
                 reply_to: None,
@@ -1763,6 +1764,7 @@ mod tests {
                 generation: 1,
             });
             h1.send(MatrixCmd::Send {
+                send: 0,
                 room_id: room_id.clone(),
                 message: format::parse("pin worthy message"),
                 reply_to: None,
@@ -1911,6 +1913,7 @@ mod tests {
                 generation: 1,
             });
             handle.send(MatrixCmd::Send {
+                send: 0,
                 room_id: src_room.clone(),
                 message: format::parse("root message"),
                 reply_to: None,
@@ -1925,6 +1928,7 @@ mod tests {
 
             // Send a reply to strip when forwarded, plus a file attachment.
             handle.send(MatrixCmd::Send {
+                send: 0,
                 room_id: src_room.clone(),
                 message: format::parse("forwarded standalone reply"),
                 reply_to: Some(base_id),
@@ -2085,6 +2089,7 @@ mod tests {
             let mut ids = Vec::new();
             for body in ["bob spam", "bob wrong room"] {
                 h_b.send(MatrixCmd::Send {
+                    send: 0,
                     room_id: room_id.clone(),
                     message: format::parse(body),
                     reply_to: None,

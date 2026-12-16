@@ -219,6 +219,15 @@ impl Uploads {
         while self.sends.try_join_next().is_some() {}
         let client = self.client.clone();
         let events = self.events.clone();
+        // Stopped before the first file is in the send queue (the session ends): none
+        // was sent, and they and their caption go back to the composer.
+        let mut answer = super::Owed::new(
+            events.clone(),
+            MatrixEvent::FilesNotSent {
+                send,
+                reason: super::STOPPED.to_owned(),
+            },
+        );
         self.sends.spawn(async move {
             let limit = rt::timeout(LIMIT_WAIT, client.load_or_fetch_max_upload_size())
                 .await
@@ -260,9 +269,13 @@ impl Uploads {
                     }
                 };
                 match outcome {
-                    Ok(()) => {}
+                    Ok(()) => {
+                        // The first is in the send queue, with the caption: stopped
+                        // from here on, the send is over for the app all the same.
+                        answer.owe(MatrixEvent::FilesSent(send));
+                    }
                     Err(reason) if n == 0 => {
-                        let _ = events.send(MatrixEvent::FilesNotSent { send, reason });
+                        answer.give(MatrixEvent::FilesNotSent { send, reason });
                         return;
                     }
                     Err(reason) => {
@@ -274,7 +287,7 @@ impl Uploads {
                 caption_mentions = None;
                 reply_to = None;
             }
-            let _ = events.send(MatrixEvent::FilesSent(send));
+            answer.give(MatrixEvent::FilesSent(send));
         });
     }
 }

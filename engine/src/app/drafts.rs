@@ -6,7 +6,7 @@
 //! Only the text of a new message is kept. An edit is not a draft (the draft put aside
 //! for it is), and a reply is stored as plain text: what it answered is not restored.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use super::attach::Scope;
@@ -28,6 +28,29 @@ struct AsideDraft {
     marks: Vec<crate::complete::MentionMark>,
 }
 
+/// A send handed to the worker whose text was the draft of its conversation: a new
+/// message (its number is the [`MatrixCmd::Send`]'s) or the caption of files (that of
+/// the [`MatrixCmd::SendFiles`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Hand {
+    Text(u64),
+    Files(u64),
+}
+
+/// What such a send took from the composer, to give it back if it never reaches the
+/// send queue.
+struct Handed {
+    scope: Scope,
+    text: String,
+}
+
+/// Hand-written: what was written stays out of logs.
+impl std::fmt::Debug for Handed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Handed({} bytes)", self.text.len())
+    }
+}
+
 #[derive(Default)]
 pub struct Drafts {
     /// What the store holds per conversation, as far as known: what the worker
@@ -46,6 +69,17 @@ pub struct Drafts {
     /// still in the composer, so running, cancelling, or turning the command into plain
     /// text puts the draft back untouched.
     aside: HashMap<Scope, AsideDraft>,
+    /// Sends whose text was the draft of their conversation, handed to the worker and
+    /// not answered yet. Until the send queue holds such a message its text is still
+    /// that draft: the store keeps it (a crash or a kill meanwhile loses nothing), and
+    /// it comes back to its conversation if the message never gets there.
+    handed: HashMap<Hand, Handed>,
+    /// Messages numbered so far; kept by `clear`, so that an answer from before a logout
+    /// is never taken for that of a new message.
+    sends: u64,
+    /// Conversations emptied by sending: their stored draft is removed once the send
+    /// queue holds what was sent (see `write_draft`).
+    clear_when_queued: HashSet<Scope>,
 }
 
 /// Hand-written: drafts are what was typed, kept under the ids of rooms and threads.
@@ -58,7 +92,42 @@ impl std::fmt::Debug for Drafts {
             .field("changed", &self.changed.is_some())
             .field("carried", &self.carried.is_some())
             .field("aside", &self.aside.len())
+            .field("handed", &self.handed)
+            .field("sends", &self.sends)
+            .field("clear_when_queued", &self.clear_when_queued.len())
             .finish()
+    }
+}
+
+impl Drafts {
+    /// Forgets everything (a logout), keeping the count of messages.
+    pub(super) fn clear(&mut self) {
+        let sends = self.sends;
+        *self = Self::default();
+        self.sends = sends;
+    }
+
+    /// The number for the next new message.
+    pub(super) fn next_send(&mut self) -> u64 {
+        self.sends += 1;
+        self.sends
+    }
+
+    /// The number of the message handed to the worker last.
+    #[cfg(test)]
+    pub(super) fn last_send(&self) -> u64 {
+        self.sends
+    }
+
+    /// A message handed to the worker has not been answered yet: leaving now could lose
+    /// it.
+    pub(crate) fn texts_out(&self) -> bool {
+        self.handed.keys().any(|hand| matches!(hand, Hand::Text(_)))
+    }
+
+    /// Whether a send from `scope` is out, its text still the draft there.
+    fn holds(&self, scope: &Scope) -> bool {
+        self.handed.values().any(|handed| handed.scope == *scope)
     }
 }
 
@@ -374,12 +443,150 @@ impl App {
         if same {
             return;
         }
+        // Emptied by sending: what was sent stays the stored draft until the send queue
+        // holds it (`draft_queued`), so that a failure, a crash or a kill meanwhile
+        // never loses it.
+        if text.is_empty() && self.drafts.holds(&scope) {
+            self.drafts.clear_when_queued.insert(scope);
+            return;
+        }
+        self.drafts.clear_when_queued.remove(&scope);
         // Addressed to the open thread by `send_matrix`, like the scope says.
         self.send_matrix(MatrixCmd::SaveDraft {
             room_id: scope.0.clone(),
             text: text.clone(),
         });
         self.drafts.stored.insert(scope, text);
+    }
+
+    /// Writes `text` as the stored draft of `scope`, which need not be the open one.
+    fn write_draft_of(&mut self, scope: Scope, text: String) {
+        let command = MatrixCmd::SaveDraft {
+            room_id: scope.0.clone(),
+            text: text.clone(),
+        };
+        let command = match &scope.1 {
+            Some(root) => MatrixCmd::InThread {
+                root: root.clone(),
+                command: Box::new(command),
+            },
+            None => command,
+        };
+        // Not through `send_matrix`: that addresses the open thread.
+        if let Some(matrix) = &self.matrix {
+            matrix.send(command);
+        }
+        self.drafts.stored.insert(scope, text);
+    }
+
+    /// `text`, the draft of `scope`, was handed to the worker in the send `hand`.
+    pub(super) fn hand_draft(&mut self, hand: Hand, scope: Scope, text: String) {
+        if text.trim().is_empty() {
+            return;
+        }
+        self.drafts.handed.insert(hand, Handed { scope, text });
+    }
+
+    /// The send queue holds what `hand` sent: its text is no draft any more, and the
+    /// draft it emptied is removed from the store (once no other send from there is
+    /// out). Stale answers are ignored.
+    pub(super) fn draft_queued(&mut self, hand: Hand) {
+        let Some(handed) = self.drafts.handed.remove(&hand) else {
+            return;
+        };
+        let scope = handed.scope;
+        if self.logged_out || self.drafts.holds(&scope) {
+            return;
+        }
+        if self.draft_scope().as_ref() == Some(&scope) {
+            self.drafts.clear_when_queued.remove(&scope);
+            self.write_draft(true);
+        } else if self.drafts.clear_when_queued.remove(&scope) {
+            self.write_draft_of(scope, String::new());
+        }
+    }
+
+    /// What `hand` sent never reached the send queue: its text goes back to its
+    /// conversation, above anything written there since, and into the store. A toast
+    /// says why (`reason`). Stale answers are ignored.
+    /// False if `hand` took no text (files without a caption) or was answered already.
+    pub(super) fn draft_not_sent(&mut self, hand: Hand, reason: &str) -> bool {
+        self.give_draft_back(hand, &format!("{reason}. Nothing was sent"))
+    }
+
+    /// Puts the text `hand` took back, saying `said` and where it went.
+    fn give_draft_back(&mut self, hand: Hand, said: &str) -> bool {
+        let Some(Handed { scope, text }) = self.drafts.handed.remove(&hand) else {
+            return false;
+        };
+        if self.logged_out {
+            return true;
+        }
+        self.drafts.clear_when_queued.remove(&scope);
+        // A room that was left meanwhile has no conversation for it to go back to.
+        if !self.rooms.iter().any(|room| room.id == scope.0) {
+            self.show_toast(said);
+            return true;
+        }
+        if self.draft_scope().as_ref() == Some(&scope) {
+            self.put_back_open(&scope, &text);
+            self.note_draft();
+            self.save_draft();
+            self.show_toast(format!("{said}: the text is back in the composer"));
+        } else {
+            let (room_id, thread) = scope.clone();
+            let merged = self.put_back_waiting(room_id, thread, &text);
+            self.write_draft_of(scope, merged);
+            self.show_toast(format!("{said}: the text waits in its conversation"));
+        }
+        true
+    }
+
+    /// Puts `text` back where the open conversation's draft is: the composer, or behind
+    /// an edit or an `/upload` command begun meanwhile. Above what is there: it was
+    /// written first.
+    fn put_back_open(&mut self, scope: &Scope, text: &str) {
+        let above = |below: &str| {
+            if below.trim().is_empty() {
+                text.to_owned()
+            } else {
+                format!("{text}\n\n{below}")
+            }
+        };
+        if matches!(self.compose_mode, ComposeMode::Edit(_)) {
+            let below = self.edit_stash.take().unwrap_or_default();
+            if !below.trim().is_empty() {
+                self.anchor_edit_stash_marks(&below, text.len() + 2);
+            }
+            self.edit_stash = Some(above(&below));
+        } else if crate::upload::command_argument(self.composer.text()).is_some() {
+            self.attach
+                .merge_stashed_draft(scope.clone(), text.to_owned());
+        } else if starts_with_slash(self.composer.text()) {
+            // A command is being written: the text waits aside, as a saved draft does.
+            let aside = self
+                .drafts
+                .aside
+                .entry(scope.clone())
+                .or_insert_with(|| AsideDraft {
+                    text: String::new(),
+                    marks: Vec::new(),
+                });
+            if !aside.text.trim().is_empty() {
+                crate::complete::anchor_marks_in_segment(
+                    &aside.text,
+                    &mut aside.marks,
+                    text.len() + 2,
+                );
+            }
+            aside.text = above(&aside.text);
+        } else if self.composer.text().trim().is_empty() {
+            self.composer.set_text(text);
+            self.clear_completion_marks();
+            self.sync_completion();
+        } else {
+            self.merge_draft_with_marks(text, Vec::new());
+        }
     }
 
     /// Every tick: saves the draft once nothing was typed for `wait`.
@@ -961,13 +1168,21 @@ mod tests {
         assert_eq!(saves(&mut commands), ["!a=abcd"]);
     }
 
+    /// The worker says the send queue holds the message sent last.
+    fn queued(app: &mut App) {
+        let send = app.drafts.last_send();
+        app.on_matrix(MatrixEvent::TextQueued(send));
+    }
+
     #[test]
-    fn sending_clears_the_stored_draft() {
+    fn sending_clears_the_stored_draft_once_the_queue_holds_the_message() {
         // A restored draft is sent.
         let (mut app, mut commands) = connected();
         app.on_matrix(stored("!a", "hello"));
         app.on_event(key(KeyCode::Enter));
         assert_eq!(app.composer.text(), "");
+        assert_eq!(saves(&mut commands), Vec::<String>::new());
+        queued(&mut app);
         assert_eq!(saves(&mut commands), ["!a="]);
 
         // Saved at a pause, then sent.
@@ -976,6 +1191,7 @@ mod tests {
         type_text(&mut app, "abc");
         app.save_idle_draft(Duration::ZERO);
         app.on_event(key(KeyCode::Enter));
+        queued(&mut app);
         assert_eq!(saves(&mut commands), ["!a=abc", "!a="]);
 
         // The store is known to hold nothing: nothing to clear.
@@ -983,6 +1199,7 @@ mod tests {
         app.on_matrix(stored("!a", ""));
         type_text(&mut app, "abc");
         app.on_event(key(KeyCode::Enter));
+        queued(&mut app);
         assert_eq!(saves(&mut commands), Vec::<String>::new());
 
         // Sent before the worker said what is stored: cleared to be sure, and the
@@ -990,11 +1207,112 @@ mod tests {
         let (mut app, mut commands) = connected();
         type_text(&mut app, "abc");
         app.on_event(key(KeyCode::Enter));
-        assert_eq!(saves(&mut commands), ["!a="]);
         app.on_matrix(stored("!a", "old"));
         assert_eq!(app.composer.text(), "");
+        queued(&mut app);
+        assert_eq!(saves(&mut commands), ["!a="]);
         app.perform(Action::OpenRoom(1));
         assert_eq!(app.rooms[0].draft, "");
+    }
+
+    /// C3-2: until the worker says the send queue holds a message, its text stays the
+    /// stored draft: a pause, leaving the room or quitting never clears it, so a crash,
+    /// a kill or a failure meanwhile loses nothing. (Before, the draft was cleared at
+    /// once, while the message was still on its way to the queue.)
+    #[test]
+    fn a_sent_message_stays_the_stored_draft_until_the_queue_holds_it() {
+        let (mut app, mut commands) = connected();
+        type_text(&mut app, "abc");
+        app.save_idle_draft(Duration::ZERO);
+        assert_eq!(saves(&mut commands), ["!a=abc"]);
+        app.on_event(key(KeyCode::Enter));
+        assert!(app.sends_out() && app.texts_out());
+        app.save_idle_draft(Duration::ZERO);
+        assert_eq!(saves(&mut commands), Vec::<String>::new());
+
+        // Left meanwhile: still kept, and removed once the answer comes.
+        app.perform(Action::OpenRoom(1));
+        assert_eq!(saves(&mut commands), Vec::<String>::new());
+        queued(&mut app);
+        assert_eq!(saves(&mut commands), ["!a="]);
+        assert!(!app.sends_out());
+
+        // Quitting before the answer leaves it stored.
+        let (mut app, mut commands) = connected();
+        type_text(&mut app, "abc");
+        app.save_idle_draft(Duration::ZERO);
+        app.on_event(key(KeyCode::Enter));
+        app.shut_down_worker();
+        assert_eq!(saves(&mut commands), ["!a=abc"]);
+
+        // Written again meanwhile: that is the draft now, and the answer leaves it.
+        let (mut app, mut commands) = connected();
+        type_text(&mut app, "abc");
+        app.on_event(key(KeyCode::Enter));
+        type_text(&mut app, "next");
+        app.save_idle_draft(Duration::ZERO);
+        queued(&mut app);
+        assert_eq!(saves(&mut commands), ["!a=next"]);
+        assert_eq!(app.composer.text(), "next");
+    }
+
+    /// C3-2: a message that never reached the send queue (the worker says so) comes
+    /// back above what was written since, into the composer and the store, with the
+    /// reason; one from a room that is not open waits there. Before, it was lost with a
+    /// toast.
+    #[test]
+    fn a_message_that_never_reached_the_queue_comes_back() {
+        let not_sent = |app: &mut App| {
+            let send = app.drafts.last_send();
+            app.on_matrix(MatrixEvent::TextNotSent {
+                send,
+                reason: "Could not send: offline".to_owned(),
+            });
+        };
+        let (mut app, mut commands) = connected();
+        type_text(&mut app, "hello");
+        app.on_event(key(KeyCode::Enter));
+        type_text(&mut app, "more");
+        not_sent(&mut app);
+        assert_eq!(app.composer.text(), "hello\n\nmore");
+        assert_eq!(
+            app.toast.as_ref().map(|(text, _)| text.as_str()),
+            Some("Could not send: offline. Nothing was sent: the text is back in the composer")
+        );
+        assert_eq!(saves(&mut commands), ["!a=hello\n\nmore"]);
+        assert!(!app.sends_out());
+        // Answered once: a second answer changes nothing.
+        not_sent(&mut app);
+        assert_eq!(app.composer.text(), "hello\n\nmore");
+
+        // Into an empty composer as it was.
+        let (mut app, _commands) = connected();
+        type_text(&mut app, "hello");
+        app.on_event(key(KeyCode::Enter));
+        not_sent(&mut app);
+        assert_eq!(app.composer.text(), "hello");
+
+        // The room was left meanwhile: the text waits there, and in the store.
+        let (mut app, mut commands) = connected();
+        type_text(&mut app, "hello");
+        app.on_event(key(KeyCode::Enter));
+        app.perform(Action::OpenRoom(1));
+        let _ = saves(&mut commands);
+        not_sent(&mut app);
+        assert_eq!(saves(&mut commands), ["!a=hello"]);
+        app.perform(Action::OpenRoom(0));
+        assert_eq!(app.composer.text(), "hello");
+
+        // Behind an edit begun meanwhile: it comes back when the edit ends.
+        let (mut app, _commands) = connected();
+        type_text(&mut app, "hello");
+        app.on_event(key(KeyCode::Enter));
+        app.timeline.selected = Some(1);
+        app.perform(Action::Edit);
+        not_sent(&mut app);
+        assert_eq!(app.composer.text(), "line 1");
+        app.on_event(key(KeyCode::Esc));
+        assert_eq!(app.composer.text(), "hello");
     }
 
     #[test]

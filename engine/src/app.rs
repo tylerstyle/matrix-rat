@@ -3356,7 +3356,7 @@ impl App {
         self.attach.clear();
         // The worker stops them with the session.
         self.big_uploads.clear();
-        self.drafts = Default::default();
+        self.drafts.clear();
         self.unread = Default::default();
         self.complete.reset_session();
         self.manage = Default::default();
@@ -3875,8 +3875,12 @@ impl App {
         };
 
         if self.matrix.is_some() {
+            // Numbered, so that the answer finds its text: until the send queue holds
+            // the message, the text stays the stored draft (`Self::draft_queued`).
+            let send = self.drafts.next_send();
             let command = match self.compose_mode {
                 ComposeMode::Normal => MatrixCmd::Send {
+                    send,
                     room_id,
                     message: outgoing,
                     reply_to: None,
@@ -3884,6 +3888,7 @@ impl App {
                 ComposeMode::Reply(i) => {
                     match self.messages().get(i).and_then(|m| m.item.clone()) {
                         Some(ItemRef::Event(event_id)) => MatrixCmd::Send {
+                            send,
                             room_id,
                             message: outgoing,
                             reply_to: Some(event_id),
@@ -3900,6 +3905,12 @@ impl App {
                     None => return self.show_toast("That message cannot be edited"),
                 },
             };
+            if matches!(command, MatrixCmd::Send { .. })
+                && let Some(scope) = self.attach_scope()
+            {
+                let text = self.composer.text().to_owned();
+                self.hand_draft(drafts::Hand::Text(send), scope, text);
+            }
             self.send_matrix(command);
             // Whoever writes in a room has read it.
             if let Some(open) = self.open_index() {
@@ -6233,6 +6244,10 @@ impl App {
             MatrixEvent::UploadLimit(bytes) => self.attach.limit = Some(bytes),
             MatrixEvent::FilesNotSent { send, reason } => self.on_files_not_sent(send, reason),
             MatrixEvent::FilesSent(send) => self.on_files_sent(send),
+            MatrixEvent::TextQueued(send) => self.draft_queued(drafts::Hand::Text(send)),
+            MatrixEvent::TextNotSent { send, reason } => {
+                self.draft_not_sent(drafts::Hand::Text(send), &reason);
+            }
             MatrixEvent::BigUpload(update) => self.on_big_upload(update),
             MatrixEvent::RoomMembers {
                 room_id,
@@ -14739,6 +14754,17 @@ mod tests {
         assert!(app.complete.active.is_some());
         shown.push(format!("{app:?} {:?}", app.text_focus()));
         app.on_event(key(KeyCode::Esc));
+        // A message on its way keeps its text until the worker has it queued.
+        if let Some(scope) = app.attach_scope() {
+            let send = app.drafts.next_send();
+            app.hand_draft(
+                drafts::Hand::Text(send),
+                scope,
+                "my private draft handed".into(),
+            );
+        }
+        assert!(app.texts_out());
+        shown.push(format!("{app:?}"));
 
         app.set_crash_note(Some(crate::crash::format_note(
             crate::platform::Platform::Terminal,

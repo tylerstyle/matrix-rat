@@ -26,22 +26,17 @@ pub(crate) const BROWSER_MAX_PENDING_BYTES: u64 = 32 * 1024 * 1024;
 /// Like drafts, they belong to the conversation they were attached in.
 pub type Scope = (String, Option<String>);
 
-/// What a send handed to the worker, to give it back if none of it could be sent.
+/// What a send handed to the worker, to give it back if none of it could be sent. Its
+/// caption is kept with the drafts (`drafts::Hand::Files`).
 struct Handed {
     scope: Scope,
     files: Vec<Chosen>,
-    text: String,
 }
 
-/// Hand-written: which room, which files and what text stay out of logs.
+/// Hand-written: which room and which files stay out of logs.
 impl std::fmt::Debug for Handed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "Handed({} files, {} bytes of text)",
-            self.files.len(),
-            self.text.len()
-        )
+        write!(f, "Handed({} files)", self.files.len())
     }
 }
 
@@ -303,7 +298,14 @@ impl App {
     /// A send was handed to the worker and not answered yet: at the end, the shell
     /// gives the worker longer to finish.
     pub fn sends_out(&self) -> bool {
-        self.attach.sends_out() || self.big_uploads.running()
+        self.attach.sends_out() || self.big_uploads.running() || self.drafts.texts_out()
+    }
+
+    /// A message was handed to the worker and not answered yet: its draft is cleared
+    /// only once the answer says the send queue holds it, so the shell waits a moment
+    /// for that answer before it stops the worker.
+    pub fn texts_out(&self) -> bool {
+        self.drafts.texts_out()
     }
 
     /// The files waiting to be sent to the open room.
@@ -772,12 +774,19 @@ impl App {
                             caption: cap,
                             reply_to: rep,
                         });
+                        // What comes back if none of it can be sent: the text only if it
+                        // was their caption. Until the send queue holds them, it stays
+                        // the stored draft.
+                        self.hand_draft(
+                            super::drafts::Hand::Files(send_id),
+                            scope.clone(),
+                            handed_text,
+                        );
                         self.attach.handed.insert(
                             send_id,
                             Handed {
                                 scope: scope.clone(),
                                 files: group,
-                                text: handed_text,
                             },
                         );
                     }
@@ -870,20 +879,25 @@ impl App {
         if let Some(matrix) = &self.matrix {
             matrix.send(command);
         }
+        self.hand_draft(
+            super::drafts::Hand::Files(item.send_id),
+            item.scope.clone(),
+            item.text,
+        );
         self.attach.handed.insert(
             item.send_id,
             Handed {
                 scope: item.scope,
                 files,
-                text: item.text,
             },
         );
     }
 
     /// The worker could not send the first of a send's files, the one the caption (and a
-    /// reply) belonged to, and so sent none: they wait again, and the text is back if
-    /// nothing was written in the meantime.
+    /// reply) belonged to, and so sent none: they wait again, and so does the caption,
+    /// above anything written since (`App::draft_not_sent`).
     pub(super) fn on_files_not_sent(&mut self, send: u64, reason: String) {
+        let hand = super::drafts::Hand::Files(send);
         // Stale answers (already answered, or from before a logout) are ignored quietly
         // so they never flash an error toast over the login form.
         let Some(handed) = self.attach.handed.remove(&send) else {
@@ -892,32 +906,34 @@ impl App {
         };
         if self.logged_out {
             self.sweep_attachments();
+            // Forgets the caption too, quietly.
+            self.draft_not_sent(hand, &reason);
             return;
         }
         // A room that was left meanwhile has no composer for them to wait in.
         if self.rooms.iter().any(|room| room.id == handed.scope.0) {
-            let here = self.attach_scope().as_ref() == Some(&handed.scope);
             let waiting = self.attach.pending.entry(handed.scope).or_default();
             for file in handed.files {
                 if !waiting.iter().any(|other| other.source == file.source) {
                     waiting.push(file);
                 }
             }
-            if here && self.composer.is_empty() && self.compose_mode == ComposeMode::Normal {
-                self.composer.set_text(&handed.text);
-            }
         }
         // After the files are back: a pasted picture among them stays.
         self.sweep_attachments();
-        self.show_toast(format!("{reason}. Nothing was sent"));
+        if !self.draft_not_sent(hand, &reason) {
+            self.show_toast(format!("{reason}. Nothing was sent"));
+        }
         self.on_big_upload_send_finished(send);
     }
 
     /// The worker has read the files of a send and needs them no more: pasted pictures
-    /// that no chip shows go, once no other send is out.
+    /// that no chip shows go, once no other send is out. Their caption is in the send
+    /// queue with the first of them: no draft any more.
     pub(super) fn on_files_sent(&mut self, send: u64) {
         self.attach.handed.remove(&send);
         self.sweep_attachments();
+        self.draft_queued(super::drafts::Hand::Files(send));
         self.on_big_upload_send_finished(send);
     }
 }
@@ -1694,7 +1710,10 @@ mod tests {
             send: app.attach.last_send(),
             reason: "notes.txt does not exist".to_owned(),
         });
-        assert_eq!(toast(&app), "notes.txt does not exist. Nothing was sent");
+        assert_eq!(
+            toast(&app),
+            "notes.txt does not exist. Nothing was sent: the text is back in the composer"
+        );
         assert_eq!(paths(&app), [notes.clone(), other.clone()]);
         assert_eq!(app.composer.text(), "the caption");
         // Only once, and never over something written since.

@@ -772,6 +772,7 @@ mod tests {
         let text = |what: &str| format!("thread test {stamp}: {what}");
         let send = |root: Option<&str>, body: &str, reply_to: Option<&str>| {
             let command = MatrixCmd::Send {
+                send: 0,
                 room_id: room_id.clone(),
                 message: parse(body),
                 reply_to: reply_to.map(str::to_owned),

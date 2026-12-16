@@ -604,6 +604,16 @@ impl Timelines {
             .send(MatrixEvent::ActionFailed(format!("{what}: {err:#}")));
     }
 
+    /// A [`MatrixCmd::Send`] whose message cannot reach the send queue: its text goes
+    /// back to the composer. The log only gets what kind of error it was.
+    fn text_not_sent(&self, send: u64, err: &anyhow::Error) {
+        tracing::warn!(why = %logsafe::kind_any(err), "Could not send");
+        let _ = self.events.send(MatrixEvent::TextNotSent {
+            send,
+            reason: format!("Could not send: {err:#}"),
+        });
+    }
+
     /// A [`MatrixCmd::SendFiles`] that could not even start is answered like one whose
     /// first file could not be sent: the files go back to the composer, and the app
     /// knows that they are not being read.
@@ -1327,27 +1337,53 @@ impl Timelines {
                 }));
             }
             MatrixCmd::Send {
+                send,
                 room_id,
                 message,
                 reply_to,
             } => {
-                self.with_timeline(&room_id, "Could not send", |timeline| async move {
-                    match reply_to {
-                        Some(event_id) => {
-                            let event_id = EventId::parse(&event_id)
-                                .map_err(|_| anyhow!("invalid event id"))?;
-                            timeline
-                                .send_reply(content_without_relation(&message)?, event_id)
-                                .await
-                                .sdk()?;
+                // Answered either way, also when the session stops it half-way: until
+                // the send queue holds the message, its text is still the draft of its
+                // conversation (`App::draft_not_sent`).
+                let timeline = match self.timeline(&room_id).await {
+                    Ok(timeline) => timeline,
+                    Err(err) => return self.text_not_sent(send, &err),
+                };
+                let answer = super::Owed::new(
+                    self.events.clone(),
+                    MatrixEvent::TextNotSent {
+                        send,
+                        reason: super::STOPPED.to_owned(),
+                    },
+                );
+                self.spawn_action(async move {
+                    let queued = async {
+                        match reply_to {
+                            Some(event_id) => {
+                                let event_id = EventId::parse(&event_id)
+                                    .map_err(|_| anyhow!("invalid event id"))?;
+                                timeline
+                                    .send_reply(content_without_relation(&message)?, event_id)
+                                    .await
+                                    .sdk()?;
+                            }
+                            None => {
+                                timeline.send(content(&message)?.into()).await.sdk()?;
+                            }
                         }
-                        None => {
-                            timeline.send(content(&message)?.into()).await.sdk()?;
+                        anyhow::Ok(())
+                    };
+                    answer.give(match queued.await {
+                        Ok(()) => MatrixEvent::TextQueued(send),
+                        Err(err) => {
+                            tracing::warn!(why = %logsafe::kind_any(&err), "Could not send");
+                            MatrixEvent::TextNotSent {
+                                send,
+                                reason: format!("Could not send: {err:#}"),
+                            }
                         }
-                    }
-                    Ok(())
-                })
-                .await;
+                    });
+                });
             }
             MatrixCmd::Edit {
                 room_id,
@@ -6973,6 +7009,7 @@ mod tests {
             false,
         );
         handle.send(MatrixCmd::Send {
+            send: 0,
             room_id: room_id.clone(),
             message: outgoing,
             reply_to: None,
@@ -7208,6 +7245,7 @@ mod tests {
             generation: 1,
         });
         handle.send(MatrixCmd::Send {
+            send: 0,
             room_id: room_id.clone(),
             message: crate::format::parse(&text),
             reply_to: None,
@@ -7405,6 +7443,7 @@ mod tests {
             generation: 1,
         });
         handle.send(MatrixCmd::Send {
+            send: 0,
             room_id: room_id.clone(),
             message: crate::format::parse(&ours),
             reply_to: None,
@@ -7859,6 +7898,67 @@ mod tests {
         handle.send(MatrixCmd::Shutdown);
         while events.recv().await.is_some() {}
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Files whose send the session stops before the first is in the send queue (here
+    /// it waits for the server's upload limit, which never comes) are answered as not
+    /// sent, so that they and their caption go back to the composer. Before, the answer
+    /// never came: the files were neither sent nor given back.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn files_stopped_before_the_send_queue_has_them_are_answered_as_not_sent() {
+        use crate::matrix::left::LeftRooms;
+        use crate::matrix::spaces::fake;
+        use crate::matrix::{MatrixCmd, MatrixEvent};
+
+        const ROOM: &str = "!stopped:localhost";
+        let server = fake::Server::answering(
+            serde_json::json!({ "join": { ROOM: fake::joined(false, vec![]) } }),
+            Box::new(|request| {
+                request
+                    .path
+                    .ends_with("/media/config")
+                    .then_some(fake::Reply::Never)
+            }),
+        )
+        .await;
+        let client = fake_client_with_cache(&server.url).await;
+        let (mut timelines, mut events, _watches) =
+            live_timelines_of(client.clone(), &LeftRooms::default());
+        timelines
+            .handle(MatrixCmd::OpenRoom {
+                room_id: ROOM.to_owned(),
+                generation: 1,
+            })
+            .await;
+        timeline_where(&mut events, ROOM, 1, |_| true).await;
+        let scratch = crate::upload::tests::Scratch::new("stopped-files");
+        let path = scratch.file("notes.txt", b"notes");
+        timelines
+            .handle(MatrixCmd::SendFiles {
+                send: 4,
+                room_id: ROOM.to_owned(),
+                files: vec![path.into()],
+                caption: Some(crate::format::parse("the caption")),
+                reply_to: None,
+            })
+            .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // The session ends.
+        drop(timelines);
+        let answer = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match events.recv().await {
+                    Some(MatrixEvent::FilesNotSent { send, reason }) => return (send, reason),
+                    Some(MatrixEvent::FilesSent(_)) => panic!("the files were not sent"),
+                    Some(_) => {}
+                    None => panic!("no answer"),
+                }
+            }
+        })
+        .await
+        .expect("files stopped half-way are answered");
+        assert_eq!(answer.0, 4);
+        assert_eq!(answer.1, "The connection stopped before it was sent");
     }
 
     /// A file on its way shows in the room at once as ours and being sent, with how much
@@ -8556,6 +8656,7 @@ mod tests {
             // Alice sends a message.
             let body = format!("extras test message {tag}");
             alice.handle.send(MatrixCmd::Send {
+                send: 0,
                 room_id: room_id.clone(),
                 message: crate::format::Outgoing::Text {
                     plain: body.clone(),
@@ -8946,6 +9047,7 @@ mod tests {
             // Phase 3: alice2 sends a follow-up message; the send queue must not be wedged.
             timelines
                 .handle(MatrixCmd::Send {
+                    send: 0,
                     room_id: room_id.to_string(),
                     message: crate::format::Outgoing::Text {
                         plain: "after dup reaction".to_owned(),
@@ -9197,6 +9299,7 @@ mod tests {
             // Alice sends the original message and edits it three times.
             let orig_body = format!("v0 original {tag}");
             alice.handle.send(MatrixCmd::Send {
+                send: 0,
                 room_id: room_id.clone(),
                 message: crate::format::Outgoing::Text {
                     plain: orig_body.clone(),

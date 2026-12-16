@@ -509,6 +509,48 @@ impl App {
         }
     }
 
+    /// The text of a message that was never sent goes back to a conversation that is
+    /// not the one being written in: above the unsent text waiting there (it was written
+    /// first), or as the caption an `/upload` command waiting there will take. Returns
+    /// what the conversation's draft is now, for the store.
+    pub(super) fn put_back_waiting(
+        &mut self,
+        room_id: String,
+        thread: Option<String>,
+        text: &str,
+    ) -> String {
+        let above = |below: &str| {
+            if below.trim().is_empty() {
+                text.to_owned()
+            } else {
+                format!("{text}\n\n{below}")
+            }
+        };
+        let waiting = match &thread {
+            Some(root) => self
+                .threads
+                .drafts
+                .entry((room_id.clone(), root.clone()))
+                .or_default(),
+            None => {
+                let Some(index) = self.rooms.iter().position(|room| room.id == room_id) else {
+                    return text.to_owned();
+                };
+                // The open room's draft is put aside while one of its threads is shown.
+                let open = self.open_index();
+                self.room_draft_mut(index, open)
+            }
+        };
+        if crate::upload::command_argument(waiting).is_some() {
+            let scope = (room_id, thread);
+            self.attach
+                .merge_stashed_draft(scope.clone(), text.to_owned());
+            return self.attach.stashed(&scope).to_owned();
+        }
+        *waiting = above(waiting);
+        waiting.clone()
+    }
+
     /// Drops the unsent text kept for the threads of a room that is gone, and says
     /// which threads those were.
     pub(super) fn forget_thread_drafts(&mut self, room_id: &str) -> Vec<String> {
