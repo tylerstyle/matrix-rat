@@ -3465,6 +3465,7 @@ impl App {
         let opened_id = self.rooms[index].id.clone();
         self.clear_room_notice_cooldown(&opened_id);
         self.sidebar.filter.clear();
+        self.evict_inactive_room_messages();
         self.request_members_for_open_room();
     }
 
@@ -3550,6 +3551,7 @@ impl App {
         self.repaint = true;
         // A replaced room kept in the list while it was open is left now.
         self.hide_left_replaced();
+        self.evict_inactive_room_messages();
     }
 
     fn open_room(&mut self, index: usize) {
@@ -3988,6 +3990,54 @@ impl App {
     }
 
     const MAX_ROOM_HISTORY: usize = 32;
+    /// Maximum number of rooms whose `Room::messages` vectors stay populated in memory
+    /// (matching the worker's `KEEP_TIMELINES`: 3 on browser, 6 on terminal).
+    const BROWSER_KEPT_ROOM_MESSAGES: usize = 3;
+    const NATIVE_KEPT_ROOM_MESSAGES: usize = 6;
+
+    /// Evicts cached `Room::messages` from least-recently-visited inactive rooms when
+    /// connected to a live worker (never in demo mode), keeping the currently open room,
+    /// the most recently visited rooms up to the platform cap, and any room with an
+    /// active outgoing media upload still visible in [`Self::upload_progress`].
+    fn evict_inactive_room_messages(&mut self) {
+        if self.matrix.is_none() {
+            return;
+        }
+        let limit = if self.platform.is_browser() {
+            Self::BROWSER_KEPT_ROOM_MESSAGES
+        } else {
+            Self::NATIVE_KEPT_ROOM_MESSAGES
+        };
+        let mut keep = std::collections::HashSet::with_capacity(limit);
+        if let Some(open) = self.open_index()
+            && let Some(room) = self.rooms.get(open)
+        {
+            keep.insert(room.id.clone());
+        }
+        for id in self.room_history.iter().rev() {
+            if keep.len() >= limit {
+                break;
+            }
+            if self.rooms.iter().any(|room| room.id == *id) {
+                keep.insert(id.clone());
+            }
+        }
+        for room in &mut self.rooms {
+            if room.messages.is_empty() || keep.contains(&room.id) {
+                continue;
+            }
+            let has_active_upload = room.messages.iter().any(|m| {
+                m.state == SendState::Sending
+                    && m.local.is_none()
+                    && (m.upload.is_some() || m.file.is_some() || m.image.is_some())
+            });
+            if has_active_upload {
+                continue;
+            }
+            room.messages.clear();
+            room.messages.shrink_to_fit();
+        }
+    }
 
     /// Records `room_id` at the back of the visited-room history, deduplicated and capped.
     pub(super) fn record_room_history(&mut self, room_id: String) {
@@ -15438,6 +15488,69 @@ mod tests {
             .expect("LastRoom in palette");
         assert!(entry_some.enabled);
         assert_eq!(entry_some.hint.as_deref(), Some("Alt-P"));
+    }
+
+    #[test]
+    fn browser_evicts_inactive_room_messages_beyond_lru_cap() {
+        let mut app = App::demo();
+        let (handle, _commands) = MatrixHandle::for_test();
+        app.matrix = Some(handle);
+        app.platform = crate::platform::Platform::Browser;
+        app.rooms = (0..6)
+            .map(|i| {
+                let mut room = Room::new(format!("!r{i}:example.org"), format!("R{i}"), RoomKind::Room);
+                room.messages = vec![Message {
+                    id: format!("m{i}"),
+                    sender: "alice".to_owned(),
+                    body: format!("msg {i}"),
+                    ..Message::default()
+                }];
+                room
+            })
+            .collect();
+        // Give room 1 an active in-flight upload so it must be spared while sending.
+        app.rooms[1].messages.push(Message {
+            id: "u1".to_owned(),
+            sender: "me".to_owned(),
+            state: SendState::Sending,
+            upload: Some((50, 100)),
+            ..Message::default()
+        });
+        app.active = 0;
+
+        // Visit 0 -> 1 -> 2 -> 3 -> 4 -> 5 sequentially.
+        for idx in 1..6 {
+            app.open_room(idx);
+        }
+
+        // Open room (5) + two most recent (4, 3) stay populated; room 1 is spared due to
+        // its active upload; rooms 0 and 2 were evicted and shrunk.
+        assert!(app.rooms[0].messages.is_empty());
+        assert_eq!(app.rooms[0].messages.capacity(), 0);
+        assert!(!app.rooms[1].messages.is_empty());
+        assert!(app.rooms[2].messages.is_empty());
+        assert_eq!(app.rooms[2].messages.capacity(), 0);
+        assert!(!app.rooms[3].messages.is_empty());
+        assert!(!app.rooms[4].messages.is_empty());
+        assert!(!app.rooms[5].messages.is_empty());
+
+        // Demo mode (`matrix.is_none()`) never evicts inactive rooms.
+        let mut demo = App::demo();
+        demo.platform = crate::platform::Platform::Browser;
+        let initial_non_empty: Vec<bool> = demo
+            .rooms
+            .iter()
+            .map(|r| !r.messages.is_empty())
+            .collect();
+        for idx in 0..demo.rooms.len() {
+            demo.open_room(idx);
+        }
+        let after_non_empty: Vec<bool> = demo
+            .rooms
+            .iter()
+            .map(|r| !r.messages.is_empty())
+            .collect();
+        assert_eq!(initial_non_empty, after_non_empty);
     }
 
     #[test]

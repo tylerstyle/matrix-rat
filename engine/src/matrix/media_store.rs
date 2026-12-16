@@ -18,6 +18,8 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
+#[cfg(any(target_family = "wasm", test))]
+use std::time::Duration;
 
 use matrix_sdk::async_trait;
 use matrix_sdk::ruma::{MxcUri, OwnedMxcUri};
@@ -37,6 +39,65 @@ pub(crate) const SMALL: usize = crate::upload::MAX_VIDEO_THUMBNAIL_BYTES;
 /// store: what this one writes stays under about 6 times [`SMALL`]. 1.4.3 kept files of
 /// any size there, at almost 5 times their size; reading one back took some 13 times.
 const STORED_TOO_LARGE: u64 = 16 * SMALL as u64;
+
+/// Maximum total stored (encrypted + base64-encoded) size kept in the browser's IndexedDB
+/// media store (~50 MiB stored ≈ ~10 MiB raw thumbnails/avatars/posters), preventing
+/// unbounded origin-storage growth across long browser sessions.
+#[cfg(any(target_family = "wasm", test))]
+pub(crate) const BROWSER_MEDIA_CACHE_BYTES: u64 = 50 * 1024 * 1024;
+/// Maximum stored size of one entry in the browser's IndexedDB media store (8 MiB,
+/// comfortably accommodating any `<= SMALL` 1 MiB thumbnail/poster after ~5–6× encoding
+/// overhead while letting `clean()` purge oversized legacy 1.4.3 entries).
+#[cfg(any(target_family = "wasm", test))]
+pub(crate) const BROWSER_MEDIA_MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+/// Unaccessed media entries expire after 14 days in the browser store.
+#[cfg(any(target_family = "wasm", test))]
+pub(crate) const BROWSER_MEDIA_EXPIRY: Duration = Duration::from_secs(14 * 24 * 60 * 60);
+/// Automatic IndexedDB media cleanup interval.
+#[cfg(any(target_family = "wasm", test))]
+pub(crate) const BROWSER_MEDIA_CLEANUP_FREQUENCY: Duration = Duration::from_secs(60 * 60);
+
+/// Bounded retention policy for the browser's IndexedDB media store.
+#[cfg(any(target_family = "wasm", test))]
+pub(crate) fn browser_media_retention_policy() -> MediaRetentionPolicy {
+    MediaRetentionPolicy::empty()
+        .with_max_cache_size(Some(BROWSER_MEDIA_CACHE_BYTES))
+        .with_max_file_size(Some(BROWSER_MEDIA_MAX_FILE_BYTES))
+        .with_last_access_expiry(Some(BROWSER_MEDIA_EXPIRY))
+        .with_cleanup_frequency(Some(BROWSER_MEDIA_CLEANUP_FREQUENCY))
+}
+
+/// Applies [`browser_media_retention_policy`] to `client`'s media store and schedules a
+/// non-blocking startup cleanup so stale or oversized legacy entries are pruned without
+/// delaying initial render.
+#[cfg(any(target_family = "wasm", test))]
+pub(crate) async fn configure_browser_retention(client: &matrix_sdk::Client) {
+    if let Ok(store) = client.media_store().lock().await {
+        if let Err(err) = store
+            .set_media_retention_policy(browser_media_retention_policy())
+            .await
+        {
+            tracing::warn!(
+                why = %crate::logsafe::kind(&err),
+                "could not set browser media retention policy"
+            );
+            return;
+        }
+    } else {
+        return;
+    }
+    let client = client.clone();
+    crate::rt::spawn(async move {
+        if let Ok(store) = client.media_store().lock().await
+            && let Err(err) = store.clean().await
+        {
+            tracing::debug!(
+                why = %crate::logsafe::kind(&err),
+                "browser startup media cleanup failed"
+            );
+        }
+    });
+}
 
 /// The SDK's media store in front of which this one stands (see the module).
 pub(crate) struct LeanMediaStore<S> {
@@ -556,5 +617,69 @@ mod tests {
             store.get_media_content(&kept).await.unwrap(),
             Some(vec![6; SMALL])
         );
+    }
+
+    #[tokio::test]
+    async fn browser_retention_policy_is_bounded_and_cleans_legacy_entries() {
+        let policy = browser_media_retention_policy();
+        assert_eq!(policy.max_cache_size, Some(BROWSER_MEDIA_CACHE_BYTES));
+        assert_eq!(policy.max_file_size, Some(BROWSER_MEDIA_MAX_FILE_BYTES));
+        assert_eq!(policy.last_access_expiry, Some(BROWSER_MEDIA_EXPIRY));
+        assert_eq!(
+            policy.cleanup_frequency,
+            Some(BROWSER_MEDIA_CLEANUP_FREQUENCY)
+        );
+        // Stored max_file_size accommodates `SMALL` (1 MiB) after ~6× IndexedDB encoding.
+        assert!(BROWSER_MEDIA_MAX_FILE_BYTES >= 6 * SMALL as u64);
+
+        let store = LeanMediaStore::new(MemoryMediaStore::new());
+        // Seed an oversized legacy entry directly in the inner store before applying policy.
+        let legacy = file(mxc_uri!("mxc://localhost/legacy-oversized"));
+        store
+            .inner
+            .add_media_content(
+                &legacy,
+                vec![9; (BROWSER_MEDIA_MAX_FILE_BYTES as usize) + 1],
+                IgnoreMediaRetentionPolicy::No,
+            )
+            .await
+            .unwrap();
+        let kept = file(mxc_uri!("mxc://localhost/thumb"));
+        store
+            .add_media_content(&kept, vec![1; 4096], IgnoreMediaRetentionPolicy::No)
+            .await
+            .unwrap();
+
+        store.set_media_retention_policy(policy).await.unwrap();
+        assert_eq!(store.media_retention_policy(), policy);
+        store.clean().await.unwrap();
+
+        // Cleanup purges the oversized legacy entry while keeping the bounded thumbnail.
+        assert_eq!(store.inner.get_media_content(&legacy).await.unwrap(), None);
+        assert_eq!(
+            store.get_media_content(&kept).await.unwrap(),
+            Some(vec![1; 4096])
+        );
+
+        // `configure_browser_retention` wires the policy onto a live Client and runs
+        // startup cleanup without blocking.
+        let config = matrix_sdk::config::StoreConfig::new(
+            matrix_sdk::store::CrossProcessLockConfig::SingleProcess,
+        )
+        .media_store(LeanMediaStore::new(MemoryMediaStore::new()));
+        let client = matrix_sdk::Client::builder()
+            .homeserver_url("http://127.0.0.1:1")
+            .store_config(config)
+            .build()
+            .await
+            .unwrap();
+        configure_browser_retention(&client).await;
+        let applied = client
+            .media_store()
+            .lock()
+            .await
+            .unwrap()
+            .media_retention_policy();
+        assert_eq!(applied, policy);
     }
 }

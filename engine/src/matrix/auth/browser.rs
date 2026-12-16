@@ -625,6 +625,7 @@ async fn commit_new_stores(
         record::remember_homeserver(local, typed);
     }
     record::mark_format(local);
+    crate::matrix::media_store::configure_browser_retention(&client).await;
     page::log_kind("logged in: new stores");
     Ok(ActiveSession {
         client,
@@ -665,6 +666,7 @@ async fn commit_kept(
     }
     saved.write(local).map_err(|_| anyhow!(NO_STORAGE))?;
     record::mark_format(local);
+    crate::matrix::media_store::configure_browser_retention(&client).await;
     page::log_kind("logged in again: the stores were kept");
     Ok(ActiveSession {
         client,
@@ -1030,6 +1032,7 @@ async fn restore_record(
         page::log_kind("the saved session could not be restored");
         return blocked(Hold::Unreadable, note, NOT_RESTORED_KEPT);
     }
+    crate::matrix::media_store::configure_browser_retention(&client).await;
     page::log_kind("session restored");
     let session = ActiveSession {
         client,
