@@ -2192,7 +2192,7 @@ impl<'a> DecryptState<'a> {
 /// after `Ok(written)` returns, because AES-CTR emits bytes before the final SHA-256
 /// digest check runs at EOF.
 #[cfg(not(target_family = "wasm"))]
-pub(crate) fn decrypt_to_writer<R: Read, W: std::io::Write>(
+fn decrypt_to_writer<R: Read, W: std::io::Write>(
     input: &mut R,
     output: &mut W,
     info: MediaEncryptionInfo,
