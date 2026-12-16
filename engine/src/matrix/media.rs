@@ -2,8 +2,9 @@
 //! passed it, decoding on a blocking thread, pixels handed to the UI.
 
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -61,6 +62,51 @@ const FAILED: &str = "could not be loaded";
 /// (`matrix_sdk::media::LOCAL_MXC_SERVER_NAME`, private in `matrix-sdk` 0.20.0).
 const LOCAL_SEND_QUEUE_SERVER: &str = "send-queue.localhost";
 
+/// Shared browser in-memory download budget (128 MiB, tracked in 1 MiB permits) across
+/// concurrent picture fetches, browser file saves, in-memory audio, and video downloads.
+#[cfg(any(target_family = "wasm", test))]
+const BROWSER_INFLIGHT_BUDGET_MIB: u32 = 128;
+
+/// Shared inflight download byte budget tracked in 1 MiB permits.
+///
+/// Requests larger than `total_mib` clamp to `total_mib` (exclusive access) so a single
+/// desktop 250 MB video never deadlocks while still preventing concurrent saves/audio/
+/// pictures from stacking on top of it.
+#[cfg(any(target_family = "wasm", test))]
+#[derive(Clone)]
+struct ByteBudget {
+    permits: Arc<Semaphore>,
+    total_mib: u32,
+}
+
+#[cfg(any(target_family = "wasm", test))]
+impl ByteBudget {
+    const MIB: u64 = 1024 * 1024;
+
+    fn new(total_mib: u32) -> Self {
+        let total = total_mib.max(1);
+        Self {
+            permits: Arc::new(Semaphore::new(total as usize)),
+            total_mib: total,
+        }
+    }
+
+    fn permits_for(&self, bytes: u64) -> u32 {
+        let mib = bytes.div_ceil(Self::MIB).max(1);
+        u32::try_from(mib)
+            .unwrap_or(self.total_mib)
+            .min(self.total_mib)
+    }
+
+    async fn acquire(
+        &self,
+        bytes: u64,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, tokio::sync::AcquireError> {
+        let count = self.permits_for(bytes);
+        Arc::clone(&self.permits).acquire_many_owned(count).await
+    }
+}
+
 pub struct Media {
     client: Client,
     events: UnboundedSender<MatrixEvent>,
@@ -73,6 +119,10 @@ pub struct Media {
     /// picture decodes per event-loop turn.
     #[cfg(target_family = "wasm")]
     decode_slot: Arc<Semaphore>,
+    /// Shared inflight-byte budget across browser in-memory downloads (pictures, saves,
+    /// audio, video) so concurrent transfers cannot stack past the phone memory envelope.
+    #[cfg(target_family = "wasm")]
+    inflight_budget: ByteBudget,
     /// Saving holds a whole file in memory, so only one runs at a time.
     save_slot: Arc<Semaphore>,
     /// The running picture fetches, and files being saved. They end with the session:
@@ -100,6 +150,8 @@ impl Media {
             emote_slots: Arc::new(Semaphore::new(2)),
             #[cfg(target_family = "wasm")]
             decode_slot: Arc::new(Semaphore::new(1)),
+            #[cfg(target_family = "wasm")]
+            inflight_budget: ByteBudget::new(BROWSER_INFLIGHT_BUDGET_MIB),
             save_slot: Arc::new(Semaphore::new(1)),
             fetches: Mutex::default(),
             audio: Mutex::default(),
@@ -128,6 +180,8 @@ impl Media {
         let events = self.events.clone();
         let busy = self.busy.clone();
         let slots = self.slots.clone();
+        #[cfg(target_family = "wasm")]
+        let inflight_budget = self.inflight_budget.clone();
         let mut fetches = lock_or_recover(&self.fetches);
         // Forget the ones that are done.
         while fetches.try_join_next().is_some() {}
@@ -152,7 +206,13 @@ impl Media {
             let event = {
                 let loaded = async {
                     let _slot = slots.acquire().await.map_err(|_| FAILED.to_owned())?;
-                    let work = load_browser(&client, &media, size, full, max_pixels);
+                    let work = async {
+                        let _budget = inflight_budget
+                            .acquire(MAX_DOWNLOAD)
+                            .await
+                            .map_err(|_| FAILED.to_owned())?;
+                        load_browser(&client, &media, size, full, max_pixels).await
+                    };
                     match rt::timeout(TIMEOUT, work).await {
                         Ok(result) => result,
                         Err(_) => Err("took too long to load".to_owned()),
@@ -274,6 +334,8 @@ impl Media {
         let events = self.events.clone();
         let busy = self.busy.clone();
         let save_slot = self.save_slot.clone();
+        #[cfg(target_family = "wasm")]
+        let inflight_budget = self.inflight_budget.clone();
         let mut fetches = lock_or_recover(&self.fetches);
         while fetches.try_join_next().is_some() {}
         fetches.spawn(async move {
@@ -317,6 +379,11 @@ impl Media {
                         {
                             return Err(reason);
                         }
+                        #[cfg(target_family = "wasm")]
+                        let _budget = inflight_budget
+                            .acquire(limit)
+                            .await
+                            .map_err(|_| "the download failed".to_owned())?;
                         let bytes = get_with_cache(&client, &file.source, None, limit, false)
                             .await
                             .map_err(|refused| match refused {
@@ -387,6 +454,8 @@ impl Media {
     pub fn fetch_audio(&self, id: u64, file: Attachment, dir: Option<PathBuf>) {
         let client = self.client.clone();
         let events = self.events.clone();
+        #[cfg(target_family = "wasm")]
+        let inflight_budget = self.inflight_budget.clone();
         let mut audio = lock_or_recover(&self.audio);
         audio.abort_all();
         while audio.try_join_next().is_some() {}
@@ -394,7 +463,21 @@ impl Media {
             let load = async {
                 match dir {
                     Some(dir) => load_audio(&client, &file, dir).await.map(Fetched::File),
-                    None => load_audio_bytes(&client, &file).await.map(Fetched::Bytes),
+                    None => {
+                        // Reject declared-oversize audio before reserving shared budget.
+                        if let Some(size) = file.size.filter(|size| *size > audio::MAX_FILE) {
+                            return Err(format!(
+                                "too large to play here ({})",
+                                human_size_up(size)
+                            ));
+                        }
+                        #[cfg(target_family = "wasm")]
+                        let _budget = inflight_budget
+                            .acquire(audio::MAX_FILE)
+                            .await
+                            .map_err(|_| "the download failed".to_owned())?;
+                        load_audio_bytes(&client, &file).await.map(Fetched::Bytes)
+                    }
                 }
             };
             let result = match rt::timeout(AUDIO_TIMEOUT, load).await {
@@ -416,16 +499,27 @@ impl Media {
     pub fn fetch_video(&self, id: u64, file: Attachment, max_bytes: u64) {
         let client = self.client.clone();
         let events = self.events.clone();
+        #[cfg(target_family = "wasm")]
+        let inflight_budget = self.inflight_budget.clone();
         let mut video = lock_or_recover(&self.video);
         video.abort_all();
         while video.try_join_next().is_some() {}
         video.spawn(async move {
-            let result =
-                match rt::timeout(VIDEO_TIMEOUT, load_video_bytes(&client, &file, max_bytes)).await
-                {
-                    Ok(result) => result,
-                    Err(_) => Err(crate::video::FetchError::TimedOut),
-                };
+            let load = async {
+                if file.size.is_some_and(|size| size > max_bytes) {
+                    return Err(crate::video::FetchError::TooLarge);
+                }
+                #[cfg(target_family = "wasm")]
+                let _budget = inflight_budget
+                    .acquire(max_bytes)
+                    .await
+                    .map_err(|_| crate::video::FetchError::Failed)?;
+                load_video_bytes(&client, &file, max_bytes).await
+            };
+            let result = match rt::timeout(VIDEO_TIMEOUT, load).await {
+                Ok(result) => result,
+                Err(_) => Err(crate::video::FetchError::TimedOut),
+            };
             let _ = events.send(MatrixEvent::VideoFetched { id, result });
         });
     }
@@ -707,7 +801,7 @@ async fn load_emote(
 
 /// Why a download was given up.
 #[derive(Debug, PartialEq, Eq)]
-enum Refused {
+pub(crate) enum Refused {
     /// More bytes than allowed; the size if the server stated one.
     TooLarge(Option<u64>),
     Failed,
@@ -776,6 +870,34 @@ async fn bounded_get(
     read_body(response, limit, failed).await.map(Some)
 }
 
+/// Grows `buf` so it can hold `additional` more bytes without exceeding `limit` in
+/// either length or reserved capacity (avoiding `Vec`'s 2× overshoot when a server omits
+/// `Content-Length`).
+fn grow_bounded(buf: &mut Vec<u8>, additional: usize, limit: u64) -> Result<(), Refused> {
+    let Some(needed) = buf.len().checked_add(additional) else {
+        return Err(Refused::TooLarge(None));
+    };
+    if (needed as u64) > limit {
+        return Err(Refused::TooLarge(None));
+    }
+    if needed <= buf.capacity() {
+        return Ok(());
+    }
+    let limit_cap = usize::try_from(limit).unwrap_or(usize::MAX);
+    let target = buf
+        .capacity()
+        .saturating_mul(2)
+        .max(needed)
+        .min(limit_cap);
+    if buf.try_reserve_exact(target - buf.len()).is_err()
+        && (target == needed || buf.try_reserve_exact(additional).is_err())
+    {
+        tracing::debug!("could not allocate media buffer");
+        return Err(Refused::Failed);
+    }
+    Ok(())
+}
+
 /// The body of `response`, read piece by piece and dropped as soon as it passes `limit`.
 #[cfg(not(target_family = "wasm"))]
 async fn read_body(
@@ -785,13 +907,7 @@ async fn read_body(
 ) -> Result<Vec<u8>, Refused> {
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(&failed)? {
-        if (bytes.len() as u64).saturating_add(chunk.len() as u64) > limit {
-            return Err(Refused::TooLarge(None));
-        }
-        if bytes.try_reserve(chunk.len()).is_err() {
-            tracing::debug!("could not allocate media buffer");
-            return Err(Refused::Failed);
-        }
+        grow_bounded(&mut bytes, chunk.len(), limit)?;
         bytes.extend_from_slice(&chunk);
     }
     Ok(bytes)
@@ -942,15 +1058,10 @@ async fn bounded_get(
             }
             let chunk: Uint8Array = value.dyn_into().map_err(|_| Refused::Failed)?;
             let len = chunk.byte_length() as usize;
-            if (out.len() as u64).saturating_add(len as u64) > limit {
-                cancel_reader(&reader);
-                return Err(Refused::TooLarge(None));
-            }
             if len > 0 {
-                if out.try_reserve(len).is_err() {
+                if let Err(refused) = grow_bounded(&mut out, len, limit) {
                     cancel_reader(&reader);
-                    tracing::debug!("could not allocate media buffer");
-                    return Err(Refused::Failed);
+                    return Err(refused);
                 }
                 let start = out.len();
                 out.resize(start + len, 0);
@@ -1155,57 +1266,70 @@ fn cacheable(len: usize) -> bool {
     len <= NATIVE_CACHE_MAX_BYTES
 }
 
-/// Chunked AES-256-CTR attachment decryptor shared across native (`spawn_blocking`) and
-/// `wasm32` (yielding between slices) so verification and EOF probing live in one place.
+/// Reader for in-place decryption with [`AttachmentDecryptor`]: each non-empty slice
+/// passed to `read` already contains the next ciphertext chunk, so returning
+/// `Ok(buf.len())` lets `AttachmentDecryptor` hash the ciphertext and apply the
+/// AES-256-CTR keystream directly in place (zero second full-file allocation). Flipping
+/// `eof` to `true` makes the final probe return `Ok(0)` so `AttachmentDecryptor` verifies
+/// the SHA-256 digest before any plaintext is handed back to the caller.
+struct InPlaceRead {
+    eof: Arc<AtomicBool>,
+}
+
+impl Read for InPlaceRead {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.eof.load(Ordering::Relaxed) {
+            Ok(0)
+        } else {
+            Ok(buf.len())
+        }
+    }
+}
+
+/// Chunked in-place AES-256-CTR attachment decryptor shared across native
+/// (`spawn_blocking`) and `wasm32` (yielding between slices) so peak memory stays at
+/// `1× file` and SHA-256 verification always completes before plaintext is returned.
 struct DecryptState<'a> {
-    reader: AttachmentDecryptor<'a, std::io::Cursor<Vec<u8>>>,
-    plain: Vec<u8>,
-    cipher_len: usize,
+    reader: AttachmentDecryptor<'a, InPlaceRead>,
+    eof: Arc<AtomicBool>,
+    data: Vec<u8>,
     written: usize,
 }
 
 impl<'a> DecryptState<'a> {
     fn new(
-        input: &'a mut std::io::Cursor<Vec<u8>>,
+        source: &'a mut InPlaceRead,
+        eof: Arc<AtomicBool>,
+        ciphertext: Vec<u8>,
         info: MediaEncryptionInfo,
     ) -> Result<Self, Refused> {
-        let cipher_len = input.get_ref().len();
-        let reader = match AttachmentDecryptor::new(input, info) {
+        let reader = match AttachmentDecryptor::new(source, info) {
             Ok(reader) => reader,
             Err(_) => {
                 tracing::debug!("could not decrypt media");
                 return Err(Refused::Failed);
             }
         };
-        let mut plain = Vec::new();
-        if plain.try_reserve_exact(cipher_len).is_err() {
-            tracing::debug!("could not allocate buffer to decrypt media");
-            return Err(Refused::Failed);
-        }
         Ok(Self {
             reader,
-            plain,
-            cipher_len,
+            eof,
+            data: ciphertext,
             written: 0,
         })
     }
 
-    /// Decrypts the next [`DECRYPT_CHUNK`] slice; returns `Ok(true)` if more chunks remain,
-    /// or `Ok(false)` once EOF has been reached and SHA-256 verified.
+    /// Decrypts the next [`DECRYPT_CHUNK`] slice in place; returns `Ok(true)` if more
+    /// chunks remain, or `Ok(false)` once EOF has been probed and SHA-256 verified.
     fn step(&mut self) -> Result<bool, Refused> {
-        if self.written < self.cipher_len {
-            let end = self
-                .written
-                .saturating_add(DECRYPT_CHUNK)
-                .min(self.cipher_len);
-            self.plain.resize(end, 0);
+        let total = self.data.len();
+        if self.written < total {
+            let end = self.written.saturating_add(DECRYPT_CHUNK).min(total);
             let mut chunk_done = self.written;
             while chunk_done < end {
-                match self.reader.read(&mut self.plain[chunk_done..end]) {
+                match self.reader.read(&mut self.data[chunk_done..end]) {
                     Ok(0) => {
-                        self.plain.truncate(chunk_done);
-                        self.written = chunk_done;
-                        return Ok(false);
+                        tracing::debug!("unexpected EOF while decrypting media");
+                        return Err(Refused::Failed);
                     }
                     Ok(n) => chunk_done += n,
                     Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -1216,13 +1340,14 @@ impl<'a> DecryptState<'a> {
                 }
             }
             self.written = chunk_done;
-            if self.written < self.cipher_len {
+            if self.written < total {
                 return Ok(true);
             }
         }
-        // Probe EOF without growing `plain` so `AttachmentDecryptor` runs its final SHA-256
-        // verification (plaintext length equals ciphertext length under AES-256-CTR).
-        let mut probe = [0u8; 64];
+        // Probe EOF so `AttachmentDecryptor` runs its final SHA-256 verification before
+        // `finish` ever returns the decrypted bytes.
+        self.eof.store(true, Ordering::Relaxed);
+        let mut probe = [0u8; 1];
         loop {
             match self.reader.read(&mut probe) {
                 Ok(0) => return Ok(false),
@@ -1240,17 +1365,64 @@ impl<'a> DecryptState<'a> {
     }
 
     fn finish(self) -> Vec<u8> {
-        self.plain
+        self.data
     }
 }
 
-/// Decrypts an AES-256-CTR Matrix attachment on a blocking pool thread on native targets
-/// so large attachments never pin a Tokio async worker thread.
+/// Streams and decrypts an AES-256-CTR Matrix attachment from `input` into `output` in
+/// bounded 64 KiB chunks, enforcing `max_bytes` and verifying the SHA-256 digest at EOF.
+///
+/// Callers writing to disk must write to a temporary file and rename it into place only
+/// after `Ok(written)` returns, because AES-CTR emits bytes before the final SHA-256
+/// digest check runs at EOF.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "shared streaming decryptor prepared for H6 C5-4")
+)]
+pub(crate) fn decrypt_to_writer<R: Read, W: Write>(
+    input: &mut R,
+    output: &mut W,
+    info: MediaEncryptionInfo,
+    max_bytes: u64,
+) -> Result<u64, Refused> {
+    let mut reader = AttachmentDecryptor::new(input, info).map_err(|_| {
+        tracing::debug!("could not decrypt media");
+        Refused::Failed
+    })?;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => return Ok(total),
+            Ok(n) => {
+                if total.saturating_add(n as u64) > max_bytes {
+                    return Err(Refused::TooLarge(None));
+                }
+                if output.write_all(&buf[..n]).is_err() {
+                    tracing::debug!("could not write decrypted media");
+                    return Err(Refused::Failed);
+                }
+                total += n as u64;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                tracing::debug!("could not decrypt media");
+                return Err(Refused::Failed);
+            }
+        }
+    }
+}
+
+/// Decrypts an AES-256-CTR Matrix attachment in place on a blocking pool thread on native
+/// targets so large attachments never pin a Tokio async worker thread or double RAM.
 #[cfg(not(target_family = "wasm"))]
 async fn decrypt_media(ciphertext: Vec<u8>, info: MediaEncryptionInfo) -> Result<Vec<u8>, Refused> {
     tokio::task::spawn_blocking(move || {
-        let mut input = std::io::Cursor::new(ciphertext);
-        let mut state = DecryptState::new(&mut input, info)?;
+        let eof = Arc::new(AtomicBool::new(false));
+        let mut source = InPlaceRead {
+            eof: Arc::clone(&eof),
+        };
+        let mut state = DecryptState::new(&mut source, eof, ciphertext, info)?;
         while state.step()? {}
         Ok(state.finish())
     })
@@ -1258,13 +1430,17 @@ async fn decrypt_media(ciphertext: Vec<u8>, info: MediaEncryptionInfo) -> Result
     .unwrap_or(Err(Refused::Failed))
 }
 
-/// Decrypts an AES-256-CTR Matrix attachment in [`DECRYPT_CHUNK`] slices, verifying its
-/// SHA-256 digest at EOF. On `wasm32` this yields to the browser event loop between
-/// slices so Close/Esc and `CancelVideo` stay responsive and can abort mid-file.
+/// Decrypts an AES-256-CTR Matrix attachment in place in [`DECRYPT_CHUNK`] slices,
+/// verifying its SHA-256 digest at EOF. On `wasm32` this yields to the browser event loop
+/// between slices so Close/Esc and `CancelVideo` stay responsive and can abort mid-file
+/// without allocating a second full-file buffer.
 #[cfg(target_family = "wasm")]
 async fn decrypt_media(ciphertext: Vec<u8>, info: MediaEncryptionInfo) -> Result<Vec<u8>, Refused> {
-    let mut input = std::io::Cursor::new(ciphertext);
-    let mut state = DecryptState::new(&mut input, info)?;
+    let eof = Arc::new(AtomicBool::new(false));
+    let mut source = InPlaceRead {
+        eof: Arc::clone(&eof),
+    };
+    let mut state = DecryptState::new(&mut source, eof, ciphertext, info)?;
     while state.step()? {
         rt::yield_turn().await;
     }
@@ -1623,25 +1799,171 @@ mod tests {
             (ciphertext, file)
         };
 
-        for len in [0usize, 17, DECRYPT_CHUNK, DECRYPT_CHUNK + 123] {
+        for len in [
+            0usize,
+            1,
+            15,
+            16,
+            17,
+            DECRYPT_CHUNK - 1,
+            DECRYPT_CHUNK,
+            DECRYPT_CHUNK + 123,
+            DECRYPT_CHUNK * 2 + 37,
+        ] {
             let plain: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
             let (ciphertext, file) = encrypt(&plain);
-            assert_eq!(
-                decrypt_media(ciphertext.clone(), MediaEncryptionInfo::from(file.clone())).await,
-                Ok(plain),
-                "round-trip failed for len={len}"
-            );
-            if !ciphertext.is_empty() {
-                let mut tampered = ciphertext;
-                let last = tampered.len() - 1;
-                tampered[last] ^= 0x01;
+            let in_place = ciphertext.clone();
+            let orig_ptr = in_place.as_ptr();
+            let decrypted = decrypt_media(in_place, MediaEncryptionInfo::from(file.clone()))
+                .await
+                .unwrap_or_else(|err| panic!("round-trip failed for len={len}: {err:?}"));
+            assert_eq!(decrypted, plain, "round-trip mismatch for len={len}");
+            if len > 0 {
+                // Zero-copy in-place decryption reuses the exact ciphertext allocation.
                 assert_eq!(
-                    decrypt_media(tampered, MediaEncryptionInfo::from(file)).await,
-                    Err(Refused::Failed),
-                    "tampered ciphertext accepted for len={len}"
+                    decrypted.as_ptr(),
+                    orig_ptr,
+                    "decrypt_media reallocated instead of decrypting in place for len={len}"
+                );
+            }
+            if !ciphertext.is_empty() {
+                for idx in [0, ciphertext.len() / 2, ciphertext.len() - 1] {
+                    let mut tampered = ciphertext.clone();
+                    tampered[idx] ^= 0x01;
+                    assert_eq!(
+                        decrypt_media(tampered, MediaEncryptionInfo::from(file.clone())).await,
+                        Err(Refused::Failed),
+                        "tampered ciphertext accepted for len={len} at idx={idx}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn decrypt_to_writer_streams_enforces_limit_and_verifies_hash() {
+        use matrix_sdk::ruma::events::room::EncryptedFile;
+        use matrix_sdk::ruma::mxc_uri;
+        use matrix_sdk_base::crypto::AttachmentEncryptor;
+
+        let encrypt = |plain: &[u8]| {
+            let mut input = std::io::Cursor::new(plain);
+            let mut encryptor = AttachmentEncryptor::new(&mut input);
+            let mut ciphertext = Vec::new();
+            encryptor.read_to_end(&mut ciphertext).unwrap();
+            let keys = encryptor.finish();
+            let file = EncryptedFile::new(
+                mxc_uri!("mxc://example.org/stream").to_owned(),
+                keys.encryption_info,
+                keys.hashes,
+            );
+            (ciphertext, file)
+        };
+
+        // Empty and multi-64KiB-chunk payloads stream cleanly.
+        for len in [0usize, 17, 64 * 1024, 64 * 1024 * 2 + 99] {
+            let plain: Vec<u8> = (0..len).map(|i| ((i * 7) % 251) as u8).collect();
+            let (ciphertext, file) = encrypt(&plain);
+            let mut out = Vec::new();
+            let written = decrypt_to_writer(
+                &mut std::io::Cursor::new(&ciphertext),
+                &mut out,
+                MediaEncryptionInfo::from(file.clone()),
+                len as u64,
+            )
+            .unwrap();
+            assert_eq!(written, len as u64);
+            assert_eq!(out, plain);
+
+            if len > 0 {
+                // One byte over max_bytes is refused immediately.
+                let mut truncated = Vec::new();
+                assert_eq!(
+                    decrypt_to_writer(
+                        &mut std::io::Cursor::new(&ciphertext),
+                        &mut truncated,
+                        MediaEncryptionInfo::from(file.clone()),
+                        (len - 1) as u64,
+                    ),
+                    Err(Refused::TooLarge(None))
+                );
+                // Tampered payload fails SHA-256 verification at EOF.
+                let mut bad = ciphertext;
+                bad[len / 2] ^= 0x80;
+                let mut sink = Vec::new();
+                assert_eq!(
+                    decrypt_to_writer(
+                        &mut std::io::Cursor::new(&bad),
+                        &mut sink,
+                        MediaEncryptionInfo::from(file),
+                        len as u64,
+                    ),
+                    Err(Refused::Failed)
                 );
             }
         }
+    }
+
+    #[test]
+    fn grow_bounded_caps_capacity_at_limit_and_refuses_overflow() {
+        const LIMIT: u64 = 1_000_000;
+        let mut buf = Vec::new();
+        let chunk = [0xABu8; 64 * 1024];
+        while (buf.len() as u64) + (chunk.len() as u64) <= LIMIT {
+            grow_bounded(&mut buf, chunk.len(), LIMIT).unwrap();
+            buf.extend_from_slice(&chunk);
+            assert!(
+                buf.capacity() as u64 <= LIMIT,
+                "capacity {} exceeded limit {LIMIT}",
+                buf.capacity()
+            );
+        }
+        let remaining = (LIMIT as usize) - buf.len();
+        grow_bounded(&mut buf, remaining, LIMIT).unwrap();
+        buf.extend_from_slice(&chunk[..remaining]);
+        assert_eq!(buf.len() as u64, LIMIT);
+        assert_eq!(buf.capacity() as u64, LIMIT);
+
+        // One more byte refuses cleanly without reallocating.
+        assert_eq!(grow_bounded(&mut buf, 1, LIMIT), Err(Refused::TooLarge(None)));
+        assert_eq!(buf.capacity() as u64, LIMIT);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn byte_budget_clamps_oversized_requests_and_serializes_large_transfers() {
+        let budget = ByteBudget::new(128);
+        assert_eq!(budget.permits_for(0), 1);
+        assert_eq!(budget.permits_for(1), 1);
+        assert_eq!(budget.permits_for(1024 * 1024), 1);
+        assert_eq!(budget.permits_for(1024 * 1024 + 1), 2);
+        // Desktop 250 MB video clamps to 128 MiB so it never deadlocks.
+        assert_eq!(budget.permits_for(250_000_000), 128);
+
+        let exclusive = budget.acquire(250_000_000).await.unwrap();
+        // While an exclusive transfer holds the budget, a second transfer waits.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), budget.acquire(1024 * 1024))
+                .await
+                .is_err()
+        );
+        drop(exclusive);
+
+        // Once released, a 96 MiB save blocks a concurrent 96 MiB video, but 4× 20 MiB
+        // photos fit comfortably alongside a 48 MiB audio download (80 + 48 = 128 MiB).
+        let save_permit = budget.acquire(100_000_000).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), budget.acquire(100_000_000))
+                .await
+                .is_err()
+        );
+        drop(save_permit);
+
+        let mut concurrent = Vec::new();
+        for _ in 0..4 {
+            concurrent.push(budget.acquire(MAX_DOWNLOAD).await.unwrap());
+        }
+        concurrent.push(budget.acquire(audio::MAX_FILE).await.unwrap());
+        assert_eq!(concurrent.len(), 5);
     }
 
     #[cfg(not(target_family = "wasm"))]

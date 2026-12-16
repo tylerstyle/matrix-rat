@@ -1745,6 +1745,7 @@ impl Shell {
         self.cancel_recording();
         self.cancel_composition_state();
         self.clear_badge();
+        files_dom::revoke_pending_downloads();
         notify_dom::clear_notice_key_cache();
         if let Ok(mut avatars) = self.avatars.try_borrow_mut() {
             avatars.clear();
@@ -2739,6 +2740,7 @@ impl Shell {
         dom::unregister_crash_stop();
         self.cancel_glide();
         self.clear_badge();
+        files_dom::revoke_pending_downloads();
         service_worker::set_listener(None);
         dom::show_bar(true);
         dom::sync_grid_cursor(&mut self.cursor_el.borrow_mut(), None);

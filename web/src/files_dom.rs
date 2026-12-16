@@ -23,7 +23,7 @@ use web_sys::{
 
 use crate::audio_dom::blob_from_bytes;
 use crate::dom;
-use crate::files::{self, SizeDecision};
+use crate::files::{self, PendingDownloadUrls, SizeDecision};
 use crate::shell::{Shell, Work};
 use crate::{picture_small_dom, video_poster, video_poster_dom};
 
@@ -349,8 +349,22 @@ pub(crate) fn drop_files(shell: &Rc<Shell>, event: &DragEvent) {
     }
 }
 
+thread_local! {
+    static PENDING_DOWNLOADS: RefCell<PendingDownloadUrls<String>> =
+        RefCell::new(PendingDownloadUrls::default());
+}
+
+/// Revokes every pending download `blob:` URL immediately (called on logout and shell stop).
+pub(crate) fn revoke_pending_downloads() {
+    let urls = PENDING_DOWNLOADS.with(|slot| slot.borrow_mut().drain_all());
+    for url in urls {
+        let _ = Url::revoke_object_url(&url);
+    }
+}
+
 /// Triggers a browser download (`OsRequest::Download`) using a `Blob`, an object URL and a
-/// temporary `<a download>` element, revoking the URL after [`files::REVOKE_DELAY`].
+/// temporary `<a download>` element, revoking the URL after [`files::REVOKE_DELAY`] (or
+/// earlier if more than [`files::MAX_PENDING_DOWNLOAD_URLS`] downloads overlap).
 pub(crate) fn download(name: &str, mime: &str, bytes: &[u8]) {
     let mime = files::download_mime(mime);
     let Some(blob) = blob_from_bytes(bytes, mime) else {
@@ -361,8 +375,10 @@ pub(crate) fn download(name: &str, mime: &str, bytes: &[u8]) {
 }
 
 /// Triggers a browser download from an existing `Blob` without copying its bytes, minting
-/// a dedicated object URL that is revoked after [`files::REVOKE_DELAY`] so closing a media
-/// overlay immediately afterwards never cancels an in-flight browser save.
+/// a dedicated object URL that is revoked after [`files::REVOKE_DELAY`] (or earlier if
+/// more than [`files::MAX_PENDING_DOWNLOAD_URLS`] downloads overlap) so closing a media
+/// overlay immediately afterwards never cancels an in-flight browser save while keeping
+/// concurrent download memory bounded.
 pub(crate) fn download_blob(name: &str, blob: &web_sys::Blob) {
     let name = files::download_name(name);
     let Some(document) = dom::document() else {
@@ -397,11 +413,17 @@ pub(crate) fn download_blob(name: &str, blob: &web_sys::Blob) {
     }
     anchor.click();
     anchor.remove();
-    // Revoke after `REVOKE_DELAY` (60 s): Chromium/Firefox/Safari read the blob URL
-    // asynchronously after `.click()`, and iOS Safari shows a confirmation sheet before
-    // fetching it.
+    let (id, evicted) = PENDING_DOWNLOADS.with(|slot| slot.borrow_mut().push(url));
+    for old in evicted {
+        let _ = Url::revoke_object_url(&old);
+    }
+    // Revoke after `REVOKE_DELAY` (60 s) unless evicted early or cleared on logout/stop:
+    // Chromium/Firefox/Safari read the blob URL asynchronously after `.click()`, and iOS
+    // Safari shows a confirmation sheet before fetching it.
     wasm_bindgen_futures::spawn_local(async move {
         sleep_until(Instant::now() + files::REVOKE_DELAY).await;
-        let _ = Url::revoke_object_url(&url);
+        if let Some(url) = PENDING_DOWNLOADS.with(|slot| slot.borrow_mut().take(id)) {
+            let _ = Url::revoke_object_url(&url);
+        }
     });
 }

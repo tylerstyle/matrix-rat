@@ -4,6 +4,7 @@
 //! fallback names for unnamed pasted files, drag-type detection and download defaults.
 //! Tested natively in `cargo test --workspace`.
 
+use std::collections::VecDeque;
 use std::time::Duration;
 
 /// The `accept` attribute when the app asks for pictures only (avatars).
@@ -14,6 +15,67 @@ pub const IMAGE_ACCEPT: &str = "image/*";
 /// Safari shows a confirmation sheet before fetching the `blob:` URL; 60 seconds gives
 /// the user time to confirm while still releasing the blob memory afterwards.
 pub const REVOKE_DELAY: Duration = Duration::from_secs(60);
+
+/// Maximum number of completed-download `blob:` URLs retained concurrently while waiting
+/// for [`REVOKE_DELAY`]. Back-to-back saves evict and revoke the oldest URL early so
+/// multiple 50–100 MB downloads cannot stay pinned in memory at once.
+pub const MAX_PENDING_DOWNLOAD_URLS: usize = 2;
+
+/// Bounded FIFO tracker for pending download `blob:` URLs waiting on [`REVOKE_DELAY`].
+///
+/// Intentionally does not implement `Debug` so object URLs never appear in logs.
+pub struct PendingDownloadUrls<U> {
+    next_id: u64,
+    entries: VecDeque<(u64, U)>,
+    max: usize,
+}
+
+impl<U> Default for PendingDownloadUrls<U> {
+    fn default() -> Self {
+        Self::with_limit(MAX_PENDING_DOWNLOAD_URLS)
+    }
+}
+
+impl<U> PendingDownloadUrls<U> {
+    pub fn with_limit(max: usize) -> Self {
+        Self {
+            next_id: 1,
+            entries: VecDeque::new(),
+            max: max.max(1),
+        }
+    }
+
+    /// Registers `url` and returns `(id, evicted)` where `evicted` contains any oldest
+    /// URL(s) displaced past the cap that must be revoked immediately.
+    pub fn push(&mut self, url: U) -> (u64, Vec<U>) {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        self.entries.push_back((id, url));
+        let mut evicted = Vec::new();
+        while self.entries.len() > self.max {
+            if let Some((_, old)) = self.entries.pop_front() {
+                evicted.push(old);
+            }
+        }
+        (id, evicted)
+    }
+
+    /// Removes and returns the URL for `id` if it has not already been evicted or cleared.
+    pub fn take(&mut self, id: u64) -> Option<U> {
+        let pos = self.entries.iter().position(|(entry_id, _)| *entry_id == id)?;
+        self.entries.remove(pos).map(|(_, url)| url)
+    }
+
+    /// Drains every pending URL (on logout or shell stop) so all blobs are revoked.
+    pub fn drain_all(&mut self) -> Vec<U> {
+        self.entries.drain(..).map(|(_, url)| url).collect()
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
 
 /// Attributes of the hidden `<input type="file">` for an `OsRequest::PickFiles`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -298,5 +360,34 @@ mod tests {
         assert_eq!(download_mime("text/markdown"), "text/markdown");
         assert_eq!(download_mime(""), "application/octet-stream");
         assert_eq!(download_mime("  "), "application/octet-stream");
+    }
+
+    #[test]
+    fn pending_download_urls_cap_evicts_oldest_and_deduplicates_revoke() {
+        let mut pending: PendingDownloadUrls<&'static str> = PendingDownloadUrls::default();
+        assert_eq!(MAX_PENDING_DOWNLOAD_URLS, 2);
+
+        let (id1, evicted1) = pending.push("blob:one");
+        assert!(evicted1.is_empty());
+        let (id2, evicted2) = pending.push("blob:two");
+        assert!(evicted2.is_empty());
+        assert_eq!(pending.len(), 2);
+
+        // A third download evicts the oldest URL immediately instead of holding all three.
+        let (id3, evicted3) = pending.push("blob:three");
+        assert_eq!(evicted3, vec!["blob:one"]);
+        assert_eq!(pending.len(), 2);
+
+        // Late 60s timer for the already-evicted first URL is a no-op.
+        assert_eq!(pending.take(id1), None);
+        // Active URLs can be taken once when their timer fires.
+        assert_eq!(pending.take(id2), Some("blob:two"));
+        assert_eq!(pending.take(id2), None);
+        assert_eq!(pending.len(), 1);
+
+        // Logout / stop drains everything remaining.
+        assert_eq!(pending.drain_all(), vec!["blob:three"]);
+        assert_eq!(pending.take(id3), None);
+        assert_eq!(pending.len(), 0);
     }
 }
