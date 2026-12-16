@@ -7171,8 +7171,23 @@ mod tests {
     /// ended, before it went) goes out at the next start, also when its room is never
     /// opened. Before, it waited until the room's timeline was built, which only
     /// opening the room does.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_message_kept_from_an_earlier_run_goes_out_at_the_next_start() {
+    #[test]
+    fn a_message_kept_from_an_earlier_run_goes_out_at_the_next_start() {
+        // With a room in its store, the worker of a test build went deeper than the 2 MiB
+        // a thread of tokio's has by default (it overflowed in the 20 s the test waits
+        // without the fix, which aborts every test of the run): its threads get more.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .thread_stack_size(16 << 20)
+            .enable_all()
+            .build()
+            .unwrap();
+        let test = runtime.spawn(message_kept_from_an_earlier_run_goes_out());
+        if let Err(err) = runtime.block_on(test) {
+            std::panic::resume_unwind(err.into_panic());
+        }
+    }
+
+    async fn message_kept_from_an_earlier_run_goes_out() {
         use std::sync::atomic::Ordering;
         const ROOM: &str = "!waited:localhost";
 
