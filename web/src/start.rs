@@ -82,14 +82,19 @@ static PANICKED: AtomicBool = AtomicBool::new(false);
 /// already.
 fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
-        // First panic wins (Finding #3): a re-entrant or secondary panic cannot overwrite
-        // the original crash note, overlay, or console location line.
-        if !page::claim_first_panic(&PANICKED) {
-            return;
-        }
+        // Always release locks and run safe DOM/media/secret teardown before any
+        // first-note-wins early return (`A7-9`, Browser N4).
         STOPPED.store(true, Ordering::SeqCst);
         // Another page (or this one, reloaded) may run the session now.
         lock::let_go_of_all();
+        dom::js_crash_teardown();
+        // Symmetric first-note-wins (Finding #3, Browser N1 & N4): neither a secondary
+        // Rust panic nor a panic after an earlier JS trap may overwrite `mr.crash_note`,
+        // `#overlay-note`, or emit a duplicate panic console line.
+        let already_recorded = dom::is_crash_recorded();
+        if !page::should_record_rust_panic(&PANICKED, already_recorded) {
+            return;
+        }
         let file = info.location().map(std::panic::Location::file);
         let line = info.location().map(std::panic::Location::line);
         match (file, line) {
@@ -110,8 +115,8 @@ fn install_panic_hook() {
         // tells the user the note was not saved and to copy it now (Finding #18).
         let saved = dom::local_set(crash::STORAGE_KEY, &note);
         dom::show_stopped_with_note("matrix-rat stopped.", &note, saved);
-        // The bar does not wait for sending to end; a waiting build is still offered.
-        service_worker::on_stopped();
+        // Flip `#bar` synchronously without spawning a future into dead Wasm (`A7-9`).
+        service_worker::on_panicked();
     }));
 }
 

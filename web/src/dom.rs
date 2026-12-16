@@ -15,8 +15,8 @@ use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
-    AddEventListenerOptions, Document, Element, Event, HtmlElement, PageTransitionEvent,
-    VisualViewport, Window,
+    AddEventListenerOptions, Document, Element, Event, FocusOptions, HtmlElement, HtmlInputElement,
+    HtmlMediaElement, MediaStream, PageTransitionEvent, VisualViewport, Window,
 };
 
 use crate::page;
@@ -137,6 +137,106 @@ pub(crate) fn show_stopped(text: &str) {
     show_overlay(text, Some(("Reload", &address())));
 }
 
+/// Focuses `el` with `{ preventScroll: true }` (falling back to plain `focus()`) so tall
+/// landscape phone overlays do not scroll "matrix-rat stopped." off the top (`#21`).
+fn focus_no_scroll(el: &HtmlElement) {
+    let opts = FocusOptions::new();
+    opts.set_prevent_scroll(true);
+    if el.focus_with_options(&opts).is_err() {
+        let _ = el.focus();
+    }
+}
+
+fn call_crash_overlay(method: &str, arg: Option<&JsValue>) -> Option<JsValue> {
+    let window = window()?;
+    let api = Reflect::get(&window, &JsValue::from_str("__mrCrashOverlay")).ok()?;
+    if api.is_undefined() || api.is_null() {
+        return None;
+    }
+    let func = Reflect::get(&api, &JsValue::from_str(method))
+        .ok()?
+        .dyn_into::<Function>()
+        .ok()?;
+    match arg {
+        Some(arg) => func.call1(&api, arg).ok(),
+        None => func.call0(&api).ok(),
+    }
+}
+
+/// Whether a crash note was already recorded for this page run (either by a prior JS trap
+/// or by Rust's panic hook), checked symmetrically before recording a new note (Browser N4).
+pub(crate) fn is_crash_recorded() -> bool {
+    if element("overlay")
+        .and_then(|el| el.get_attribute("data-crash-recorded"))
+        .as_deref()
+        == Some("1")
+    {
+        return true;
+    }
+    call_crash_overlay("isCrashRecorded", None)
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+/// Invokes the pure-JS crash teardown helper (releasing registered Web Locks, wiping
+/// `#field-secret`, hiding `#field`, blurring `activeElement`, pausing media, stopping
+/// active mic tracks, suppressing `beforeunload`, and refreshing any waiting SW in `#bar`)
+/// plus a direct DOM fallback when running unwrapped in dev mode (`A7-8`, `A7-9`).
+pub(crate) fn js_crash_teardown() {
+    let _ = call_crash_overlay("teardown", None);
+    // Direct DOM fallback in case the page runs unwrapped (e.g. `trunk serve` without post_build).
+    if let Some(secret) =
+        element("field-secret").and_then(|el| el.dyn_into::<HtmlInputElement>().ok())
+    {
+        secret.set_value("");
+    }
+    if let Some(active) = document()
+        .and_then(|doc| doc.active_element())
+        .and_then(|el| el.dyn_into::<HtmlElement>().ok())
+    {
+        let _ = active.blur();
+    }
+    if let Some(field) = element("field") {
+        let _ = field.set_attribute("hidden", "");
+        let classes = field.class_list();
+        let _ = classes.remove_2("mr-field-overlay", "mr-field-focused");
+    }
+    if let Some(vp) = element("video-player").and_then(|el| el.dyn_into::<HtmlMediaElement>().ok())
+    {
+        let _ = vp.pause();
+    }
+    if let Some(vo) = element("video-overlay") {
+        let _ = vo.set_attribute("hidden", "");
+    }
+}
+
+/// Registers a Web Lock's JS `resolve` callback in the pure-JS teardown registry so a
+/// Wasm OOM/trap releases locks without calling into dead Wasm (`A7-8`).
+pub(crate) fn register_crash_lock(release: &Function) {
+    let _ = call_crash_overlay("registerLock", Some(release.as_ref()));
+}
+
+/// Removes a Web Lock's JS `resolve` callback once released normally.
+pub(crate) fn unregister_crash_lock(release: &Function) {
+    let _ = call_crash_overlay("unregisterLock", Some(release.as_ref()));
+}
+
+/// Registers an active microphone `MediaStream` in the pure-JS teardown registry (`A7-9`).
+pub(crate) fn register_crash_media_stream(stream: &MediaStream) {
+    let _ = call_crash_overlay("registerMediaStream", Some(stream.as_ref()));
+}
+
+/// Removes a microphone `MediaStream` from the pure-JS teardown registry once stopped.
+pub(crate) fn unregister_crash_media_stream(stream: &MediaStream) {
+    let _ = call_crash_overlay("unregisterMediaStream", Some(stream.as_ref()));
+}
+
+/// Registers an off-DOM media element (such as `AudioOut`'s `new Audio()`) so pure-JS
+/// crash teardown pauses it even after Wasm aborts (`A7-9`).
+pub(crate) fn register_crash_media_element(el: &HtmlMediaElement) {
+    let _ = call_crash_overlay("registerMediaElement", Some(el.as_ref()));
+}
+
 /// Like [`show_stopped`], also revealing the sanitized local crash note (`#overlay-note`,
 /// `#overlay-hint`, `#overlay-actions`). `#overlay-copy` and `#overlay-clear` are wired in
 /// pure JS by the external loader (`tools/post_build.py`), so they continue working even
@@ -171,7 +271,7 @@ pub(crate) fn show_stopped_with_note(text: &str, note_text: &str, saved: bool) {
     if let Some(copy_btn) =
         element("overlay-copy").and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok())
     {
-        let _ = copy_btn.focus();
+        focus_no_scroll(&copy_btn);
     }
 }
 

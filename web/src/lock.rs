@@ -66,12 +66,31 @@ thread_local! {
     static GRANTED: RefCell<Vec<Function>> = const { RefCell::new(Vec::new()) };
 }
 
+fn track_granted(release: &Function) {
+    dom::register_crash_lock(release);
+    GRANTED.with(|granted| {
+        if let Ok(mut granted) = granted.try_borrow_mut() {
+            granted.push(release.clone());
+        }
+    });
+}
+
+fn untrack_granted(release: &Function) {
+    dom::unregister_crash_lock(release);
+    GRANTED.with(|granted| {
+        if let Ok(mut granted) = granted.try_borrow_mut() {
+            granted.retain(|f| !js_sys::Object::is(f.as_ref(), release.as_ref()));
+        }
+    });
+}
+
 /// The panic hook's: lets go of every lock this page holds, so that another page (or this
 /// one, reloaded) can run the session. The module runs nothing more after a panic.
 pub(crate) fn let_go_of_all() {
     GRANTED.with(|granted| {
-        if let Ok(granted) = granted.try_borrow() {
-            for release in granted.iter() {
+        if let Ok(mut granted) = granted.try_borrow_mut() {
+            for release in granted.drain(..) {
+                dom::unregister_crash_lock(&release);
                 let _ = release.call0(&JsValue::NULL);
             }
         }
@@ -90,10 +109,13 @@ struct Held {
 impl Held {
     /// Waits until the lock is no longer this page's; whether another page took it.
     async fn taken_away(&self) -> bool {
-        JsFuture::from(self.ends.clone()).await.is_err()
+        let taken = JsFuture::from(self.ends.clone()).await.is_err();
+        untrack_granted(&self.release);
+        taken
     }
 
     fn release(self) {
+        untrack_granted(&self.release);
         let _ = self.release.call0(&JsValue::NULL);
     }
 }
@@ -171,7 +193,7 @@ async fn take(name: &str, mode: Mode) -> Taken {
         .and_then(|found| found.as_string());
     match found.as_deref() {
         Some("held") => {
-            GRANTED.with(|granted| granted.borrow_mut().push(release.clone()));
+            track_granted(&release);
             Taken::Held(Held { release, ends })
         }
         Some("elsewhere") => Taken::Elsewhere,
@@ -209,6 +231,7 @@ impl Here {
     fn let_go_of_page(&self) {
         let release = self.page.borrow_mut().take();
         if let Some(release) = release {
+            untrack_granted(&release);
             let _ = release.call0(&JsValue::NULL);
         }
     }

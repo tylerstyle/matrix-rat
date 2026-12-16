@@ -178,6 +178,21 @@ pub(crate) fn on_stopped() {
     }
 }
 
+/// Like [`on_stopped`], for the Wasm panic hook: flips `#bar` synchronously without
+/// spawning `register()` into a Wasm module that is about to abort (`A7-9`).
+pub(crate) fn on_panicked() {
+    let prompt = UPDATE.with(|update| {
+        let mut update = update.try_borrow_mut().ok()?;
+        update.stopped();
+        Some(update.prompt())
+    });
+    if let Some(prompt) = prompt
+        && SHOWN.replace(prompt) != prompt
+    {
+        show(prompt);
+    }
+}
+
 /// `navigator.serviceWorker`, where there is one (a secure context; not every private
 /// window).
 pub(crate) fn container() -> Option<ServiceWorkerContainer> {

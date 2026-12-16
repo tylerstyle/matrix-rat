@@ -69,6 +69,7 @@ impl AudioOut {
         let element = HtmlAudioElement::new().ok()?;
         element.set_preload("auto");
         set_preserves_pitch(&element, true);
+        dom::register_crash_media_element(element.as_ref());
         Some(Self {
             element,
             out: RefCell::new(Out::default()),

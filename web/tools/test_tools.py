@@ -1382,7 +1382,7 @@ class PrecompressTests(unittest.TestCase):
         self.assertIn("Safari 16.4", wrapped)
         self.assertIn("Chrome 91", wrapped)
         self.assertIn("Firefox 89", wrapped)
-        # Never inject HTML or raw error text into the DOM.
+        # Never inject HTML, raw error text, filenames, or inline styles into the DOM.
         for forbidden in (
             "innerHTML",
             "outerHTML",
@@ -1390,10 +1390,16 @@ class PrecompressTests(unittest.TestCase):
             "err.message",
             "String(err)",
             "err.stack",
+            "event.filename",
+            "ev.filename",
+            "event.message",
+            "ev.message",
+            ".style.",
+            'setAttribute("style"',
         ):
             self.assertNotIn(forbidden, wrapped)
-        # Pure-JS crash-note scaffold (P6) wires Copy/Clear, allowlist validation,
-        # trapNote(kind), first-note-wins, and exposes __mrCrashOverlay.
+        # Pure-JS crash-note scaffold & H4 trap guard wire Copy/Clear, allowlist validation,
+        # trapNote(kind), closed recordTrap(kind) (N3), teardown, SW fallback, and __mrCrashOverlay.
         for required in (
             "mr.crash_note",
             "overlay-note",
@@ -1407,11 +1413,22 @@ class PrecompressTests(unittest.TestCase):
             "window.__mrCrashOverlay",
             "isValidNote",
             "trapNote",
-            "recordCrash",
+            "recordTrap",
+            "teardown",
+            "registerLock",
+            "registerMediaStream",
+            "registerMediaElement",
+            "wasm-oom-or-trap",
+            "stack-overflow",
+            "module-load-failed",
+            "unhandledrejection",
+            "preventScroll",
             "data-crash-recorded",
             'document.getElementById("overlay-link")',
         ):
             self.assertIn(required, wrapped)
+        # Browser N3: free-text/free-note `recordCrash` must NOT exist on the scaffold.
+        self.assertNotIn("recordCrash", wrapped)
 
         # Finding #20: `node --check` MUST run in the gate (never silently skipped).
         node = shutil.which("node")
@@ -1431,7 +1448,7 @@ class PrecompressTests(unittest.TestCase):
             self.assertEqual(res.returncode, 0, msg=res.stderr)
 
     def test_crash_overlay_scaffold_enforces_allowlist_first_wins_unsaved_hint_and_focus(self) -> None:
-        """Findings #4, #18, #21: execute CRASH_OVERLAY_SCAFFOLD_JS in Node against a mock DOM."""
+        """Findings #4, #18, #21, A7-8, A7-9, N3/N4: execute CRASH_OVERLAY_SCAFFOLD_JS in Node."""
         node = shutil.which("node")
         self.assertIsNotNone(node, "node must be on PATH")
 
@@ -1439,31 +1456,70 @@ class PrecompressTests(unittest.TestCase):
 const assert = require("assert");
 const vm = require("vm");
 
-function runScaffold({ buildMeta = "1.7.0+717c556", failStorage = false } = {}) {
+function runScaffold({ buildMeta = "1.7.0+717c556", failStorage = false, waitingSw = false } = {}) {
   const attrsMap = new Map();
   let activeElement = null;
+  let lastFocusOpts = null;
+  let reloadCount = 0;
+  let swActivated = 0;
+  let swControllerListeners = [];
+  const consoleLogs = [];
   const initiallyHidden = new Set([
+    "bar", "bar-update", "bar-reload", "video-overlay",
     "overlay", "overlay-note", "overlay-hint", "overlay-actions", "overlay-link", "overlay-button",
   ]);
   const makeEl = (id) => {
     const attrs = new Map();
-    const listeners = new Map();
+    const classes = new Set();
+    const captureListeners = new Map();
+    const bubbleListeners = new Map();
     const el = {
       id,
       hidden: initiallyHidden.has(id),
       textContent: "",
+      value: "",
+      paused: false,
+      blurred: false,
+      classList: {
+        add(...cs) { for (const c of cs) classes.add(c); },
+        remove(...cs) { for (const c of cs) classes.delete(c); },
+        contains(c) { return classes.has(c); },
+      },
       setAttribute(k, v) { attrs.set(k, String(v)); },
       getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
       removeAttribute(k) { attrs.delete(k); },
-      addEventListener(ev, fn) { listeners.set(ev, fn); },
-      focus() { activeElement = el; },
-      click() { const fn = listeners.get("click"); if (fn) fn(); },
+      addEventListener(ev, fn, capture = false) {
+        const map = capture ? captureListeners : bubbleListeners;
+        if (!map.has(ev)) map.set(ev, []);
+        map.get(ev).push(fn);
+      },
+      focus(opts) { activeElement = el; lastFocusOpts = opts ?? null; },
+      blur() { el.blurred = true; if (activeElement === el) activeElement = null; },
+      pause() { el.paused = true; },
+      click() {
+        let stoppedNow = false;
+        const ev = {
+          stopImmediatePropagation() { stoppedNow = true; },
+          preventDefault() {},
+        };
+        for (const fn of captureListeners.get("click") || []) {
+          fn(ev);
+          if (stoppedNow) return;
+        }
+        for (const fn of bubbleListeners.get("click") || []) {
+          fn(ev);
+          if (stoppedNow) return;
+        }
+      },
     };
     attrsMap.set(id, el);
     return el;
   };
   const ids = [
-    "bar", "overlay", "overlay-text", "overlay-note", "overlay-hint",
+    "bar", "bar-update", "bar-update-text", "bar-reload",
+    "field", "field-text", "field-secret",
+    "video-overlay", "video-player",
+    "overlay", "overlay-text", "overlay-note", "overlay-hint",
     "overlay-actions", "overlay-copy", "overlay-clear", "overlay-link", "overlay-button",
   ];
   for (const id of ids) makeEl(id);
@@ -1478,7 +1534,9 @@ function runScaffold({ buildMeta = "1.7.0+717c556", failStorage = false } = {}) 
     removeItem(k) { storage.delete(k); },
   };
   let clipboardText = null;
+  const domMedia = [attrsMap.get("video-player"), makeEl("extra-audio")];
   const document = {
+    get activeElement() { return activeElement; },
     getElementById(id) { return attrsMap.get(id) || null; },
     querySelector(sel) {
       if (sel === 'meta[name="build"]') {
@@ -1486,26 +1544,92 @@ function runScaffold({ buildMeta = "1.7.0+717c556", failStorage = false } = {}) 
       }
       return null;
     },
+    querySelectorAll(sel) {
+      if (sel === "audio, video") return domMedia;
+      return [];
+    },
   };
-  const windowObj = {};
+  const winCapture = new Map();
+  const winBubble = new Map();
+  const windowObj = {
+    onbeforeunload: () => "stay",
+    addEventListener(ev, fn, capture = false) {
+      const map = capture ? winCapture : winBubble;
+      if (!map.has(ev)) map.set(ev, []);
+      map.get(ev).push(fn);
+    },
+    dispatchEvent(type, ev = {}) {
+      let stoppedNow = false;
+      const eventObj = Object.assign(
+        {
+          target: windowObj,
+          stopImmediatePropagation() { stoppedNow = true; },
+          preventDefault() { this.defaultPrevented = true; },
+          defaultPrevented: false,
+        },
+        ev,
+      );
+      for (const fn of winCapture.get(type) || []) {
+        fn(eventObj);
+        if (stoppedNow) return eventObj;
+      }
+      for (const fn of winBubble.get(type) || []) {
+        fn(eventObj);
+        if (stoppedNow) return eventObj;
+      }
+      return eventObj;
+    },
+  };
+  const swObj = {
+    addEventListener(ev, fn) {
+      if (ev === "controllerchange") swControllerListeners.push(fn);
+    },
+    getRegistration() {
+      return Promise.resolve(
+        waitingSw
+          ? {
+              waiting: {
+                postMessage(msg) {
+                  if (msg === "activate") {
+                    swActivated += 1;
+                    for (const fn of swControllerListeners.splice(0)) fn();
+                  }
+                },
+              },
+            }
+          : null,
+      );
+    },
+  };
   const ctx = {
     window: windowObj,
     document,
     localStorage,
-    location: { href: "https://example.invalid/app/#frag" },
+    console: { log(msg) { consoleLogs.push(String(msg)); } },
+    setTimeout(fn) { return 1; },
+    location: {
+      href: "https://example.invalid/app/#frag",
+      reload() { reloadCount += 1; },
+    },
     navigator: {
       clipboard: {
         writeText(v) { clipboardText = v; return Promise.resolve(); },
       },
+      serviceWorker: swObj,
     },
   };
   vm.runInNewContext(process.env.SCAFFOLD_JS, ctx);
   return {
     api: windowObj.__mrCrashOverlay,
+    windowObj,
     byId: (id) => attrsMap.get(id),
     storage,
+    consoleLogs,
     getActive: () => activeElement,
+    getFocusOpts: () => lastFocusOpts,
     getClip: () => clipboardText,
+    getReloadCount: () => reloadCount,
+    getSwActivated: () => swActivated,
   };
 }
 
@@ -1521,17 +1645,22 @@ const validNote = [
 ].join("\n") + "\n";
 
 // 1. Validator accepts canonical note and trapNote(closedKind), rejects hostile inputs.
+//    Browser N3: `recordCrash` is removed; `showStopped` collapses arbitrary messages.
 {
   const { api, byId, storage } = runScaffold();
   assert.strictEqual(Object.isFrozen(api), true);
+  assert.strictEqual(api.recordCrash, undefined);
+  assert.strictEqual(typeof api.recordTrap, "function");
   assert.strictEqual(api.isValidNote(validNote), true);
 
-  const trap = api.trapNote("wasm-trap");
-  assert.strictEqual(api.isValidNote(trap), true, trap);
-  assert.ok(trap.includes("part: js-trap\n"));
-  assert.ok(trap.includes("where: wasm-trap\n"));
-  assert.ok(trap.includes("version: 1.7.0\n"));
-  assert.ok(trap.includes("build: 1.7.0+717c556\n"));
+  for (const kind of ["wasm-oom-or-trap", "stack-overflow", "module-load-failed", "js-error", "unhandled-rejection"]) {
+    const trap = api.trapNote(kind);
+    assert.strictEqual(api.isValidNote(trap), true, trap);
+    assert.ok(trap.includes("part: js-trap\n"));
+    assert.ok(trap.includes("where: " + kind + "\n"), trap);
+    assert.ok(trap.includes("version: 1.7.0\n"));
+    assert.ok(trap.includes("build: 1.7.0+717c556\n"));
+  }
 
   // Free text / URLs passed to trapNote MUST collapse to `where: unknown`.
   const hostileTrap = api.trapNote("https://evil.invalid/secret?token=1");
@@ -1559,65 +1688,251 @@ const validNote = [
     assert.strictEqual(api.saveNote(bad), false);
     assert.strictEqual(api.showNote(bad), false);
     if (bad.length > 0) {
-      assert.strictEqual(api.showStopped("stopped", bad), false);
+      assert.strictEqual(api.showStopped("matrix-rat stopped.", bad), false);
     }
-    assert.strictEqual(api.recordCrash("stopped", bad), false);
   }
   assert.strictEqual(storage.get("mr.crash_note"), undefined);
   assert.strictEqual(byId("overlay-note").hidden, true);
+  // Browser N3: arbitrary message passed to showStopped collapses to static "matrix-rat stopped."
+  assert.strictEqual(api.showStopped("SECRET @alice:evil.org raw err.message", ""), true);
+  assert.strictEqual(byId("overlay-text").textContent, "matrix-rat stopped.");
 }
 
-// 2. First crash note wins (Rust DOM marker OR earlier JS crash blocks follow-up wasm-trap).
+// 2. First crash note wins, recordTrap uses closed kind & static message, focus uses preventScroll (#21).
 {
-  const { api, byId, storage, getActive } = runScaffold();
-  assert.strictEqual(api.recordCrash("matrix-rat stopped.", validNote), true);
-  assert.strictEqual(storage.get("mr.crash_note"), validNote);
-  assert.strictEqual(byId("overlay-note").textContent, validNote);
+  const { api, byId, storage, consoleLogs, getActive, getFocusOpts } = runScaffold();
+  assert.strictEqual(api.recordTrap("wasm-oom-or-trap"), true);
+  const firstNote = storage.get("mr.crash_note");
+  assert.ok(firstNote && firstNote.includes("where: wasm-oom-or-trap\n"), firstNote);
+  assert.strictEqual(byId("overlay-text").textContent, "matrix-rat stopped.");
+  assert.strictEqual(byId("overlay-note").textContent, firstNote);
   assert.strictEqual(byId("overlay").getAttribute("data-crash-recorded"), "1");
-  // Finding #21: Copy button focused on crash-note show.
   assert.strictEqual(getActive().id, "overlay-copy");
+  assert.strictEqual(getFocusOpts()?.preventScroll, true);
+  assert.deepStrictEqual(consoleLogs, ["matrix-rat: stopped by a trap (wasm-oom-or-trap)"]);
 
-  // Follow-up H4 wasm-trap CANNOT overwrite the first note or storage.
-  const second = api.trapNote("wasm-trap");
-  assert.strictEqual(api.saveNote(second), false);
-  assert.strictEqual(api.showStopped("stopped again", second), false);
-  assert.strictEqual(api.recordCrash("stopped again", second), false);
-  assert.strictEqual(storage.get("mr.crash_note"), validNote);
-  assert.strictEqual(byId("overlay-note").textContent, validNote);
+  // Follow-up trap CANNOT overwrite the first note, storage, or console.
+  assert.strictEqual(api.recordTrap("js-error"), false);
+  assert.strictEqual(api.showStopped("matrix-rat stopped.", validNote), false);
+  assert.strictEqual(storage.get("mr.crash_note"), firstNote);
+  assert.strictEqual(byId("overlay-note").textContent, firstNote);
+  assert.strictEqual(consoleLogs.length, 1);
 
-  // Clear erases storage, hides note, and moves focus to Reload (#overlay-link) (#21).
+  // Clear erases storage, hides note, and moves focus to Reload (#overlay-link) with preventScroll.
   byId("overlay-clear").click();
   assert.strictEqual(storage.has("mr.crash_note"), false);
   assert.strictEqual(byId("overlay-note").hidden, true);
   assert.strictEqual(getActive().id, "overlay-link");
+  assert.strictEqual(getFocusOpts()?.preventScroll, true);
 }
 
-// 3. Rust panic setting data-crash-recorded="1" also locks out H4 JS trap overwrite.
+// 3. Teardown runs BEFORE first-note-wins early return (review-crash-note.md carry-over, A7-8, A7-9):
+//    even when Rust already set data-crash-recorded="1", JS trap still releases locks, wipes
+//    #field-secret, blurs activeElement, hides #field, pauses media, stops mic tracks, and blocks beforeunload.
 {
-  const { api, byId, storage } = runScaffold();
+  const { api, windowObj, byId, storage } = runScaffold();
   storage.set("mr.crash_note", validNote);
   byId("overlay").setAttribute("data-crash-recorded", "1");
   byId("overlay-note").textContent = validNote;
   byId("overlay-note").hidden = false;
-  const second = api.trapNote("wasm-trap");
-  assert.strictEqual(api.saveNote(second), false);
-  assert.strictEqual(api.showStopped("stopped", second), false);
+
+  let lockReleased = 0;
+  let micStopped = 0;
+  let detachedPaused = 0;
+  api.registerLock(() => { lockReleased += 1; });
+  api.registerMediaStream({ getTracks: () => [{ stop() { micStopped += 1; } }] });
+  api.registerMediaElement({ pause() { detachedPaused += 1; } });
+
+  byId("field").hidden = false;
+  byId("field").classList.add("mr-field-overlay", "mr-field-focused");
+  byId("field-secret").value = "TOP_SECRET_RECOVERY_KEY";
+  byId("field-secret").focus();
+  byId("video-overlay").hidden = false;
+
+  // Register a simulated dead-Wasm beforeunload handler that would prompt if invoked.
+  let wasmBeforeUnloadCalled = false;
+  windowObj.addEventListener("beforeunload", (ev) => {
+    wasmBeforeUnloadCalled = true;
+    ev.preventDefault();
+  });
+
+  // Dispatch a follow-up WebAssembly.RuntimeError on window.
+  windowObj.dispatchEvent("error", { error: new WebAssembly.RuntimeError("CANARY_RAW_ERR_MSG") });
+
+  // Original Rust note stayed untouched (first note wins)...
   assert.strictEqual(storage.get("mr.crash_note"), validNote);
   assert.strictEqual(byId("overlay-note").textContent, validNote);
+  // ...AND teardown STILL ran completely!
+  assert.strictEqual(lockReleased, 1);
+  assert.strictEqual(micStopped, 1);
+  assert.strictEqual(detachedPaused, 1);
+  assert.strictEqual(byId("field-secret").value, "");
+  assert.strictEqual(byId("field-secret").blurred, true);
+  assert.strictEqual(byId("field").hidden, true);
+  assert.strictEqual(byId("field").classList.contains("mr-field-overlay"), false);
+  assert.strictEqual(byId("video-player").paused, true);
+  assert.strictEqual(byId("video-overlay").hidden, true);
+  assert.strictEqual(windowObj.onbeforeunload, null);
+
+  // Capture-phase beforeunload guard blocks the dead Wasm handler from prompting.
+  const bu = windowObj.dispatchEvent("beforeunload", {});
+  assert.strictEqual(wasmBeforeUnloadCalled, false);
+  assert.strictEqual(bu.defaultPrevented, false);
 }
 
-// 4. Finding #18: failed localStorage.setItem shows honest unsaved hint ("copy it now").
+// 4. Window error & unhandledrejection classify traps into closed kinds without leaking err.message.
+{
+  const { windowObj, storage, consoleLogs } = runScaffold();
+  windowObj.dispatchEvent("unhandledrejection", {
+    reason: new RangeError("CANARY_STACK_SECRET https://secret.example/u"),
+  });
+  const stored = storage.get("mr.crash_note");
+  assert.ok(stored && stored.includes("where: stack-overflow\n"), stored);
+  assert.ok(!stored.includes("CANARY_STACK_SECRET"));
+  assert.ok(!stored.includes("secret.example"));
+  assert.deepStrictEqual(consoleLogs, ["matrix-rat: stopped by a trap (stack-overflow)"]);
+}
+{
+  const { windowObj, storage } = runScaffold();
+  windowObj.dispatchEvent("error", {
+    error: new WebAssembly.RuntimeError("CANARY_OOM_SECRET"),
+    filename: "https://secret.invalid/app.js",
+  });
+  const stored = storage.get("mr.crash_note");
+  assert.ok(stored && stored.includes("where: wasm-oom-or-trap\n"), stored);
+  assert.ok(!stored.includes("CANARY_OOM_SECRET"));
+  assert.ok(!stored.includes("secret.invalid"));
+}
+
+// 5. Pure-JS #bar-reload SW activation fallback works when stopped without entering dead Wasm (A7-9).
+async function checkBarReload() {
+  const { api, byId, getSwActivated, getReloadCount } = runScaffold({ waitingSw: true });
+  let deadWasmCalled = false;
+  byId("bar-reload").addEventListener("click", () => { deadWasmCalled = true; });
+  assert.strictEqual(api.recordTrap("js-error"), true);
+  await new Promise((r) => setImmediate(r));
+  assert.strictEqual(byId("bar-update").hidden, false);
+  assert.strictEqual(byId("bar-reload").hidden, false);
+  byId("bar-reload").click();
+  await new Promise((r) => setImmediate(r));
+  assert.strictEqual(deadWasmCalled, false);
+  assert.strictEqual(getSwActivated(), 1);
+  assert.strictEqual(getReloadCount(), 1);
+}
+
+// 6. Finding #18: failed localStorage.setItem shows honest unsaved hint ("copy it now").
 {
   const { api, byId } = runScaffold({ failStorage: true });
   assert.strictEqual(api.saveNote(validNote), false);
-  assert.strictEqual(api.recordCrash("matrix-rat stopped.", validNote), true);
-  assert.strictEqual(byId("overlay-note").textContent, validNote);
+  assert.strictEqual(api.recordTrap("js-error"), true);
+  assert.ok(byId("overlay-note").textContent.includes("where: js-error\n"));
   assert.strictEqual(byId("overlay-hint").hidden, false);
   assert.ok(byId("overlay-hint").textContent.includes("Not saved locally"), byId("overlay-hint").textContent);
   assert.ok(byId("overlay-hint").textContent.includes("copy it now"), byId("overlay-hint").textContent);
 }
+
+checkBarReload().catch((err) => { console.error(err); process.exit(1); });
 """
         env = dict(os.environ, SCAFFOLD_JS=post_build.CRASH_OVERLAY_SCAFFOLD_JS)
+        res = subprocess.run(
+            [node, "-e", harness],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, msg=f"stdout={res.stdout}\nstderr={res.stderr}")
+
+    def test_wrap_loader_catch_unhides_reload_link_and_records_module_load_failed(self) -> None:
+        """A7-9: startup loader catch sets #overlay-link href, unhides it, and calls recordTrap."""
+        node = shutil.which("node")
+        self.assertIsNotNone(node, "node must be on PATH")
+
+        raw_trunk_loader = (
+            "throw globalThis.__TEST_LOAD_ERR;\n"
+            'dispatchEvent(new CustomEvent("TrunkApplicationStarted", {detail: {}}));\n'
+        )
+        wrapped = post_build.wrap_loader(raw_trunk_loader)
+
+        harness = r"""
+const assert = require("assert");
+const vm = require("vm");
+
+async function runLoaderCatch(err) {
+  const els = new Map();
+  const makeEl = (id, hidden) => {
+    const attrs = new Map();
+    const el = {
+      id,
+      hidden,
+      textContent: "",
+      value: "",
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      removeAttribute(k) { attrs.delete(k); },
+      addEventListener() {},
+      focus() {},
+      blur() {},
+    };
+    els.set(id, el);
+    return el;
+  };
+  for (const id of [
+    "bar", "bar-update", "bar-update-text", "bar-reload",
+    "field", "field-secret", "video-overlay", "video-player",
+    "overlay", "overlay-text", "overlay-note", "overlay-hint",
+    "overlay-actions", "overlay-copy", "overlay-clear", "overlay-link", "overlay-button",
+  ]) {
+    makeEl(id, id !== "overlay-text");
+  }
+  const storage = new Map();
+  const ctx = {
+    __TEST_LOAD_ERR: err,
+    window: { addEventListener() {} },
+    document: {
+      getElementById: (id) => els.get(id) || null,
+      querySelector: () => ({ getAttribute: () => "1.7.0+717c556" }),
+      querySelectorAll: () => [],
+    },
+    localStorage: {
+      getItem: (k) => storage.get(k) ?? null,
+      setItem: (k, v) => storage.set(k, String(v)),
+      removeItem: (k) => storage.delete(k),
+    },
+    console: { log() {} },
+    location: { href: "https://example.invalid/app/#room" },
+    navigator: {},
+    WebAssembly,
+  };
+  vm.runInNewContext(process.env.WRAPPED_JS, ctx);
+  await new Promise((r) => setImmediate(r));
+  return { els, storage };
+}
+
+(async () => {
+  // Generic load error: module-load-failed note + unhidden Reload link pointing to href sans #frag.
+  const generic = await runLoaderCatch(new Error("CANARY_NETWORK_URL https://secret.example/x"));
+  assert.strictEqual(generic.els.get("overlay").hidden, false);
+  assert.strictEqual(generic.els.get("overlay-link").hidden, false);
+  assert.strictEqual(generic.els.get("overlay-link").textContent, "Reload");
+  assert.strictEqual(generic.els.get("overlay-link").getAttribute("href"), "https://example.invalid/app/");
+  assert.strictEqual(
+    generic.els.get("overlay-text").textContent,
+    "matrix-rat could not start. Reload the page to try again.",
+  );
+  const note = generic.storage.get("mr.crash_note") || "";
+  assert.ok(note.includes("where: module-load-failed\n"), note);
+  assert.ok(!note.includes("CANARY_NETWORK_URL"));
+
+  // CompileError (old browser without SIMD): old-browser message + unhidden Reload link.
+  const old = await runLoaderCatch(new WebAssembly.CompileError("CANARY_SIMD_ERR"));
+  assert.strictEqual(old.els.get("overlay").hidden, false);
+  assert.strictEqual(old.els.get("overlay-link").hidden, false);
+  assert.strictEqual(old.els.get("overlay-link").getAttribute("href"), "https://example.invalid/app/");
+  assert.ok(old.els.get("overlay-text").textContent.includes("Safari 16.4"));
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+        env = dict(os.environ, WRAPPED_JS=wrapped)
         res = subprocess.run(
             [node, "-e", harness],
             capture_output=True,

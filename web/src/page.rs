@@ -118,6 +118,21 @@ pub fn claim_first_panic(flag: &std::sync::atomic::AtomicBool) -> bool {
     !flag.swap(true, std::sync::atomic::Ordering::SeqCst)
 }
 
+/// Decides whether the Rust panic hook should record a new crash note and log line
+/// (symmetric first-note-wins across Rust and JS, Browser N4): returns `false` if either
+/// an earlier JS trap already marked `#overlay[data-crash-recorded="1"]` OR a Rust panic
+/// already claimed `flag`. Safe teardown and Web Lock release always run before this check.
+pub fn should_record_rust_panic(
+    flag: &std::sync::atomic::AtomicBool,
+    already_recorded_in_dom: bool,
+) -> bool {
+    if already_recorded_in_dom {
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        return false;
+    }
+    claim_first_panic(flag)
+}
+
 /// Validates a raw `mr.crash_note` string read from `localStorage` at startup.
 /// Returns `(valid_note, should_remove)`: when a value was present in `localStorage` but
 /// failed [`crash::CrashNote::parse`], `should_remove` is `true` so corrupt or tampered
@@ -712,5 +727,20 @@ mod tests {
         assert!(claim_first_panic(&panicked));
         // Any second panic in the same page run is ignored (first panic wins).
         assert!(!claim_first_panic(&panicked));
+    }
+
+    #[test]
+    fn should_record_rust_panic_preserves_prior_js_trap_note_symmetrically() {
+        use std::sync::atomic::AtomicBool;
+        // JS trap recorded first -> Rust panic must NOT overwrite note or claim recording.
+        let panicked_after_js = AtomicBool::new(false);
+        assert!(!should_record_rust_panic(&panicked_after_js, true));
+        // Even if the DOM attribute is later cleared, the latch stays closed for this run.
+        assert!(!should_record_rust_panic(&panicked_after_js, false));
+
+        // Fresh run with no prior JS trap -> first Rust panic records, second does not.
+        let fresh = AtomicBool::new(false);
+        assert!(should_record_rust_panic(&fresh, false));
+        assert!(!should_record_rust_panic(&fresh, false));
     }
 }
