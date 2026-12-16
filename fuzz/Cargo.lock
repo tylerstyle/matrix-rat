@@ -2901,6 +2901,8 @@ dependencies = [
  "gif",
  "gloo-timers",
  "hkdf",
+ "hyper",
+ "hyper-util",
  "image",
  "imagesize",
  "jiff",

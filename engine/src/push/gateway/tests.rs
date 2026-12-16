@@ -17,6 +17,8 @@ use p256::ecdsa::{Signature, VerifyingKey};
 use p256::elliptic_curve::Generate;
 use p256::elliptic_curve::sec1::ToSec1Point;
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::TcpStream;
 
 use super::notify::tests::tuwunel_notify;
 use super::*;
@@ -154,13 +156,17 @@ struct Running {
 
 impl Running {
     async fn start(allow: Allowlist) -> Self {
+        Self::start_with(allow, Doors::default()).await
+    }
+
+    async fn start_with(allow: Allowlist, doors: Doors) -> Self {
         let key = VapidKey::generate().unwrap();
         let public_key = key.public_key().to_owned();
         let gateway = Arc::new(Gateway::new(key, SUBJECT.to_owned(), allow).unwrap());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-        let done = tokio::spawn(serve(listener, Arc::clone(&gateway), async move {
+        let done = tokio::spawn(serve(listener, Arc::clone(&gateway), doors, async move {
             let _ = stopped.await;
         }));
         Self {
@@ -720,6 +726,118 @@ async fn what_the_headers_refuse_waits_for_no_turn() {
     let response = waiting.await.unwrap().unwrap();
     assert_eq!(response.status().as_u16(), 200);
     assert_eq!(service.seen().len(), 1);
+}
+
+/// Whether the other side has closed `stream` (or reset it) within `limit`: it reads
+/// to its end in time.
+async fn closed_within(stream: &mut TcpStream, limit: Duration) -> bool {
+    let mut read = Vec::new();
+    tokio::time::timeout(limit, stream.read_to_end(&mut read))
+        .await
+        .is_ok()
+}
+
+/// A client that never finishes its request's headers, and a connection kept open and
+/// idle after its request, are closed once the header time is up: what the internet
+/// holds open costs a place for a while, not for good.
+#[tokio::test]
+async fn unfinished_headers_and_idle_connections_are_closed_in_time() {
+    let service = PushService::start().await;
+    let doors = Doors {
+        connections: 8,
+        header: Duration::from_millis(300),
+    };
+    let gateway = Running::start_with(Allowlist::Local(service.port), doors).await;
+    let address = gateway.base.trim_start_matches("http://").to_owned();
+    let mut unfinished = TcpStream::connect(&address).await.unwrap();
+    unfinished
+        .write_all(format!("POST {NOTIFY_PATH} HTTP/1.1\r\nHost: gateway\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut silent = TcpStream::connect(&address).await.unwrap();
+    let mut idle = TcpStream::connect(&address).await.unwrap();
+    idle.write_all(b"GET /nothing HTTP/1.1\r\nHost: gateway\r\n\r\n")
+        .await
+        .unwrap();
+    let mut answer = [0u8; 12];
+    idle.read_exact(&mut answer).await.unwrap();
+    assert_eq!(&answer, b"HTTP/1.1 404");
+    for stream in [&mut unfinished, &mut silent, &mut idle] {
+        assert!(closed_within(stream, Duration::from_secs(3)).await);
+    }
+    // And the gateway serves as before.
+    let browser = Browser::new();
+    let notify = tuwunel_notify(json!([browser.device(&service.endpoint("ok/1"))]));
+    let (status, answer) = gateway.post(&notify).await;
+    assert_eq!((status, rejected(&answer)), (200, Vec::<String>::new()));
+}
+
+/// Beyond the cap, a connection is closed at once; those let in are closed when their
+/// header time is up; then a notification gets through as before.
+#[tokio::test]
+async fn connections_beyond_the_cap_are_closed_and_a_notification_still_gets_through() {
+    let service = PushService::start().await;
+    let doors = Doors {
+        connections: 8,
+        header: Duration::from_millis(1500),
+    };
+    let gateway = Running::start_with(Allowlist::Local(service.port), doors).await;
+    let address = gateway.base.trim_start_matches("http://").to_owned();
+    let mut held = Vec::new();
+    for _ in 0..doors.connections + 50 {
+        let mut stream = TcpStream::connect(&address).await.unwrap();
+        // Refused already, the write may fail: the read below says.
+        let _ = stream
+            .write_all(format!("POST {NOTIFY_PATH} HTTP/1.1\r\n").as_bytes())
+            .await;
+        held.push(stream);
+    }
+    let soon = futures::future::join_all(
+        held.iter_mut()
+            .map(|stream| closed_within(stream, Duration::from_millis(500))),
+    )
+    .await;
+    let closed_at_once = soon.iter().filter(|closed| **closed).count();
+    assert_eq!(closed_at_once, 50, "{soon:?}");
+    let later = futures::future::join_all(
+        held.iter_mut()
+            .map(|stream| closed_within(stream, Duration::from_secs(5))),
+    )
+    .await;
+    assert!(later.iter().all(|closed| *closed), "{later:?}");
+    let browser = Browser::new();
+    let notify = tuwunel_notify(json!([browser.device(&service.endpoint("ok/1"))]));
+    let (status, answer) = gateway.post(&notify).await;
+    assert_eq!((status, rejected(&answer)), (200, Vec::<String>::new()));
+}
+
+/// Bodies that are slow to come hold no turn of a notification: one that comes whole
+/// is served at once while every turn's worth of them trickles.
+#[tokio::test]
+async fn slow_bodies_hold_no_turn_of_a_notification() {
+    let service = PushService::start().await;
+    let gateway = Running::start(Allowlist::Local(service.port)).await;
+    let address = gateway.base.trim_start_matches("http://").to_owned();
+    let mut trickling = Vec::new();
+    for _ in 0..MAX_NOTIFIES {
+        let mut stream = TcpStream::connect(&address).await.unwrap();
+        let head = format!(
+            "POST {NOTIFY_PATH} HTTP/1.1\r\nHost: gateway\r\nContent-Type: application/json\r\n\
+             Content-Length: 1000\r\n\r\n{{\"notif"
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        trickling.push(stream);
+    }
+    // They have all reached the handler.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let browser = Browser::new();
+    let notify = tuwunel_notify(json!([browser.device(&service.endpoint("ok/1"))]));
+    let (status, answer) = tokio::time::timeout(Duration::from_secs(3), gateway.post(&notify))
+        .await
+        .expect("a whole notification waited behind bodies that trickle");
+    assert_eq!((status, rejected(&answer)), (200, Vec::<String>::new()));
+    assert_eq!(service.seen().len(), 1);
+    drop(trickling);
 }
 
 /// A server that fails ends `run` with an error, so that the service manager starts the

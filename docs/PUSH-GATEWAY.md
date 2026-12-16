@@ -42,7 +42,7 @@ Only **who wrote in which room, never what**: the room's ID and name, the event'
      --subject mailto:you@example.org
    Restart=on-failure
    ```
-   It serves until `SIGTERM` or `Ctrl-C`, then stops accepting new requests and waits up to 15 seconds for in-flight deliveries to finish. If the HTTP listener fails, it exits non-zero so `Restart=on-failure` restarts it.
+   It serves until `SIGTERM`, `SIGHUP` or `Ctrl-C`, then stops accepting new requests and waits up to 15 seconds for in-flight deliveries to finish. If the HTTP listener fails, it exits non-zero so `Restart=on-failure` restarts it.
 
 3. **Expose it through your reverse proxy — for your homeserver only:**
    Proxy `https://<your-server>/_matrix/push/v1/notify` to the gateway's `--listen` address, **restricting access to your homeserver's own IP address** (see [Why a public address that only the server may use](#why-a-public-address-that-only-the-server-may-use)).
@@ -83,7 +83,8 @@ At the same time, anyone who can POST to that endpoint could make your gateway s
 
 ## Limits, delivery rules, and logging
 
-- **Incoming requests:** Must be JSON of at most 64 KiB (if `Content-Type` is given, it must be `application/json`, with no duplicate `Content-Type` headers), body read within 10 seconds, at most 8 devices per notification; anything else is refused with a Matrix error.
+- **Incoming connections:** HTTP/1.1, at most 128 at once (one more is closed at once). A request's headers must arrive within 10 seconds of the connection opening (or of the previous answer on a kept-alive connection), and an idle connection is closed after that long, so clients that never finish hold no place for long.
+- **Incoming requests:** Must be JSON of at most 64 KiB (if `Content-Type` is given, it must be `application/json`, with no duplicate `Content-Type` headers), body read within 10 seconds, at most 8 devices per notification; anything else is refused with a Matrix error. At most 32 notifications are delivered at once; a body that is still arriving does not count toward them.
 - **Outgoing push delivery:** Sends only over `https` on port 443 to Apple (`*.push.apple.com`), Google (`fcm.googleapis.com`), Mozilla (`updates.push.services.mozilla.com`), and Microsoft (`*.notify.windows.com`), with no redirects and no environment HTTP proxy. Timeouts: 5 seconds to connect, 10 seconds total per delivery, reading at most 4 KiB of the response.
 - **Rejected pushkeys:** Returns `rejected` pushkeys to the homeserver for wrong `app_id`, invalid/disallowed endpoints or keys, and subscriptions the push service reports gone (`404`, `410`), so the homeserver deletes stale pushers. Transient push-service errors (`429`, `5xx`, timeouts) and VAPID auth errors (`401`, `403`) do **not** reject the pusher — a bad key file will not wipe all users' pushers.
 - **Privacy-safe logging:** Logs counts and failure kinds only to stderr (systemd journal): device counts, delivered/gone/unusable/failed totals, and push-service status codes. Never logs IDs, names, endpoints, keys, or raw error text. `MATRIX_RAT_LOG` sets the log level (`matrix_rat=debug` adds detail, still with nothing private).

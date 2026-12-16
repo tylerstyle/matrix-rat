@@ -104,6 +104,11 @@ zbus = { version = "6.5.0", default-features = false, features = ["default-rt", 
 # (VAPID, RFC 8292: ECDSA on P-256): RustCrypto's p256 and aes-gcm are new with it;
 # hkdf, sha2, base64 and getrandom are the versions already in the tree.
 axum = "0.8.9"
+# Its connections are served by hyper itself: axum's `serve` sets hyper no timer, so it
+# has no header or idle timeout, and it takes every connection that comes. The
+# versions and features that axum already brings; nothing new in the tree.
+hyper = { version = "1.13.1", default-features = false, features = ["server", "http1"] }
+hyper-util = { version = "0.1.22", default-features = false, features = ["tokio", "service"] }
 p256 = { version = "0.14.0", default-features = false, features = ["ecdh", "ecdsa", "getrandom"] }
 aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc"] }
 hkdf = "0.13.0"
