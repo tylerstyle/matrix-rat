@@ -526,8 +526,10 @@ impl Hub {
             MatrixEvent::Agent(event) => self.on_agent(event),
             // Everything else is for a screen: there is none.
             // Serve never logs out; the worker's clean-up is for the app's storage.
+            // A token save that fails is logged by the worker, which tries again.
             MatrixEvent::LoggedOut
             | MatrixEvent::LoginFailed(_)
+            | MatrixEvent::SessionSaved(_)
             | MatrixEvent::BrowserLoginUrl(_)
             | MatrixEvent::BrowserLoginBack { .. }
             | MatrixEvent::Sync(_)

@@ -1095,6 +1095,10 @@ pub enum MatrixEvent {
         reason: String,
     },
     LoginFailed(String),
+    /// Whether the session's refreshed tokens are saved: `false` when a save failed
+    /// (the worker tries again every [`TOKENS_RETRY`] until one works), `true` once one
+    /// worked after that. Without them, the next start would find a used-up token.
+    SessionSaved(bool),
     /// The page the user has to open to continue a browser login.
     BrowserLoginUrl(String),
     /// The browser's, after `NeedLogin` or `NeedReauth` at a page start: a login by the
@@ -1489,6 +1493,7 @@ impl MatrixEvent {
                 ("Blocked", vec![Some(format!("{hold:?}")), text(reason)])
             }
             Self::LoginFailed(error) => ("LoginFailed", vec![text(error)]),
+            Self::SessionSaved(saved) => ("SessionSaved", vec![Some(saved.to_string())]),
             Self::BrowserLoginUrl(_) => ("BrowserLoginUrl", vec![]),
             Self::BrowserLoginBack { homeserver, again } => (
                 "BrowserLoginBack",
@@ -2517,29 +2522,27 @@ impl Worker {
         // that fails to start (an early return below) must not leave it running.
         let mut token_saver = rt::JoinSet::new();
         {
-            let mut changes = client.subscribe_to_session_changes();
+            let changes = client.subscribe_to_session_changes();
             let (paths, client, passphrase) =
                 (self.paths.clone(), client.clone(), passphrase.to_owned());
-            token_saver.spawn(async move {
-                use tokio::sync::broadcast::error::RecvError;
-                loop {
-                    match changes.recv().await {
-                        // Having missed news means tokens may have changed: save.
-                        Ok(SessionChange::TokensRefreshed) | Err(RecvError::Lagged(_)) => {
-                            if let Err(err) =
-                                session::save_tokens(&paths, &client, &passphrase, in_keyring)
-                            {
-                                tracing::error!(
-                                    why = %crate::logsafe::kind_any(&err),
-                                    "could not save refreshed tokens"
-                                );
-                            }
-                        }
-                        Ok(SessionChange::UnknownToken { .. }) => {}
-                        Err(RecvError::Closed) => break,
+            let events = self.events.clone();
+            token_saver.spawn(keep_tokens_saved(
+                changes,
+                move || match session::save_tokens(&paths, &client, &passphrase, in_keyring) {
+                    Ok(()) => true,
+                    Err(err) => {
+                        tracing::error!(
+                            why = %crate::logsafe::kind_any(&err),
+                            "could not save refreshed tokens"
+                        );
+                        false
                     }
-                }
-            });
+                },
+                move |saved| {
+                    let _ = events.send(MatrixEvent::SessionSaved(saved));
+                },
+                TOKENS_RETRY,
+            ));
         }
 
         // Without the SDK's offline mode: that starts the sync again the moment the server
@@ -3270,6 +3273,42 @@ impl Worker {
             tracing::error!(why = %crate::logsafe::kind_any(&err), "could not save the session");
         }
         Ok(end)
+    }
+}
+
+/// How often a failed save of refreshed tokens is tried again.
+const TOKENS_RETRY: Duration = Duration::from_secs(30);
+
+/// Saves the session each time the SDK refreshed its tokens (`save` says whether it
+/// worked). A save that failed is tried again every `retry` until one works, and `tell`
+/// hears when it starts to fail (`false`) and when it works again (`true`), for the app
+/// to say so until then.
+async fn keep_tokens_saved(
+    mut changes: tokio::sync::broadcast::Receiver<SessionChange>,
+    mut save: impl FnMut() -> bool,
+    tell: impl Fn(bool),
+    retry: Duration,
+) {
+    use tokio::sync::broadcast::error::RecvError;
+    let mut unsaved = false;
+    loop {
+        let change = if unsaved {
+            // The time to try again is a reason to save as good as news.
+            rt::timeout(retry, changes.recv()).await.ok()
+        } else {
+            Some(changes.recv().await)
+        };
+        match change {
+            // Having missed news means tokens may have changed: save.
+            Some(Ok(SessionChange::TokensRefreshed) | Err(RecvError::Lagged(_))) | None => {}
+            Some(Ok(SessionChange::UnknownToken { .. })) => continue,
+            Some(Err(RecvError::Closed)) => break,
+        }
+        let saved = save();
+        if saved == unsaved {
+            unsaved = !saved;
+            tell(saved);
+        }
     }
 }
 
@@ -5998,6 +6037,60 @@ mod tests {
             });
         client.restore_session(session).await.unwrap();
         client.encryption().ed25519_key().await.unwrap_or_default()
+    }
+
+    /// A failed save of refreshed tokens is said, and tried again on a timer until it
+    /// works (C3-10); a save that works is said once, and nothing more until the next
+    /// failure.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_token_save_is_said_and_tried_again_until_it_works() {
+        use std::sync::{Arc, Mutex};
+        let (news, changes) = tokio::sync::broadcast::channel(4);
+        // Taken from the end: fails twice, then works; later fails once, then works.
+        let results = Arc::new(Mutex::new(vec![true, false, true, false, false]));
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let saver = tokio::spawn(keep_tokens_saved(
+            changes,
+            {
+                let results = results.clone();
+                move || results.lock().unwrap().pop().unwrap_or(true)
+            },
+            {
+                let told = told.clone();
+                move |saved| told.lock().unwrap().push(saved)
+            },
+            Duration::from_millis(20),
+        ));
+        let wait_for = |count: usize| {
+            let told = told.clone();
+            async move {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while told.lock().unwrap().len() < count {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("told in time");
+            }
+        };
+        news.send(SessionChange::TokensRefreshed).unwrap();
+        // Failed: said; tried again by itself, failed, tried again, worked: said.
+        wait_for(2).await;
+        assert_eq!(*told.lock().unwrap(), [false, true]);
+        assert_eq!(results.lock().unwrap().len(), 2, "three saves so far");
+        // Once saved, it waits for news; the next failure is said again.
+        news.send(SessionChange::TokensRefreshed).unwrap();
+        wait_for(4).await;
+        assert_eq!(*told.lock().unwrap(), [false, true, false, true]);
+        drop(news);
+        tokio::time::timeout(Duration::from_secs(5), saver)
+            .await
+            .expect("ends with its news")
+            .unwrap();
+        assert_eq!(
+            format!("{:?}", MatrixEvent::SessionSaved(false)),
+            "SessionSaved(false)"
+        );
     }
 
     /// A start that could not open the saved session tidies nothing away and waits:

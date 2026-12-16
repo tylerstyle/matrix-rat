@@ -279,7 +279,7 @@ fn prefix_before_verify(app: &App, limit: u16) -> usize {
         }
     }
     if app.banner() == UpdateBanner::None
-        && let Some(note) = app.page_note
+        && let Some(note) = app.status_note()
     {
         cols += width(note) + 2;
     }
@@ -416,7 +416,7 @@ fn full_width_notice(app: &App, area_width: u16, max_rows: u16) -> Option<FullWi
 
     let due = app.reminders_due();
     let has_other =
-        app.recording().is_some() || app.do_not_disturb || due > 0 || app.page_note.is_some();
+        app.recording().is_some() || app.do_not_disturb || due > 0 || app.status_note().is_some();
     if !has_other {
         return None;
     }
@@ -431,7 +431,7 @@ fn full_width_notice(app: &App, area_width: u16, max_rows: u16) -> Option<FullWi
     if due > 0 {
         min_cols += width(&format!("{due} due")) + 2;
     }
-    if let Some(note) = app.page_note {
+    if let Some(note) = app.status_note() {
         min_cols += width(note) + 2;
     }
     let min_end = min_cols.saturating_sub(2);
@@ -455,7 +455,7 @@ fn full_width_notice(app: &App, area_width: u16, max_rows: u16) -> Option<FullWi
             format!("{due} reminders due")
         });
     }
-    if let Some(note) = app.page_note {
+    if let Some(note) = app.status_note() {
         parts.push(note.to_owned());
     }
     let lines = wrap_two_lines(&parts.join("  "), inner_w, max_rows);
@@ -594,7 +594,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         }
     }
     if app.banner() == UpdateBanner::None
-        && let Some(note) = app.page_note
+        && let Some(note) = app.status_note()
     {
         spans.push(Span::styled(format!("{note}  "), theme.style(Role::Banner)));
     }
@@ -1465,7 +1465,7 @@ fn browser_phone_items(app: &App) -> Vec<ActivityItem> {
             hit: None,
         });
     }
-    if let Some(note) = app.page_note {
+    if let Some(note) = app.status_note() {
         items.push(ActivityItem {
             long: vec![(note.to_owned(), Role::Banner)],
             short: vec![(note.to_owned(), Role::Banner)],
@@ -1599,7 +1599,7 @@ fn browser_monitor_items(app: &App) -> Vec<ActivityItem> {
             hit: None,
         });
     }
-    if let Some(note) = app.page_note {
+    if let Some(note) = app.status_note() {
         items.push(ActivityItem {
             long: vec![(note.to_owned(), Role::Banner)],
             short: vec![(note.to_owned(), Role::Banner)],
@@ -1729,7 +1729,7 @@ fn monitor_notice_layout(app: &App, area_width: u16, max_rows: u16) -> Option<Fu
     if app.toast.is_some() || app.banner() != UpdateBanner::None || area_width == 0 {
         return None;
     }
-    let has_notice = app.page_note.is_some()
+    let has_notice = app.status_note().is_some()
         || show_crash_pill(app)
         || super::verify::status_notice(&app.verify, &app.modal).is_some();
     if !has_notice {

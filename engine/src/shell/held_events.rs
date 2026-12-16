@@ -56,6 +56,7 @@ fn snapshot_of(event: &MatrixEvent) -> Option<Snapshot<'_>> {
         MatrixEvent::NeedLogin { .. }
         | MatrixEvent::Blocked { .. }
         | MatrixEvent::LoginFailed(_)
+        | MatrixEvent::SessionSaved(_)
         | MatrixEvent::BrowserLoginUrl(_)
         | MatrixEvent::BrowserLoginBack { .. }
         | MatrixEvent::LoggedIn { .. }

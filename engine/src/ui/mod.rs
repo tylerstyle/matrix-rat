@@ -5655,6 +5655,43 @@ mod tests {
         assert!(!screen.contains("Sync keeps failing"), "{screen}");
     }
 
+    /// A failed save of the session's refreshed tokens is said in a toast and then in
+    /// the status line, in the terminal and in the browser, until a save works (C3-10).
+    #[test]
+    fn an_unsaved_session_is_said_in_the_status_line_until_it_is_saved() {
+        use crate::matrix::MatrixEvent;
+        use crate::platform::Platform;
+        for platform in [Platform::Terminal, Platform::Browser] {
+            let mut app = App::demo();
+            app.set_platform(platform);
+            app.on_matrix(MatrixEvent::SessionSaved(false));
+            let toast = app.toast.as_ref().map(|(text, _)| text.clone());
+            assert!(
+                toast
+                    .as_deref()
+                    .is_some_and(|text| text.contains("tries again")),
+                "{toast:?}"
+            );
+            app.toast = None;
+            let screen = render(&mut app, 100, 30);
+            assert!(
+                screen
+                    .lines()
+                    .last()
+                    .unwrap()
+                    .contains("session not saved: trying again"),
+                "{platform:?}\n{screen}"
+            );
+            // Still failing: no new toast.
+            app.on_matrix(MatrixEvent::SessionSaved(false));
+            assert!(app.toast.is_none());
+            // Saved after all: the note goes.
+            app.on_matrix(MatrixEvent::SessionSaved(true));
+            let screen = render(&mut app, 100, 30);
+            assert!(!screen.contains("session not saved"), "{screen}");
+        }
+    }
+
     #[test]
     fn status_line_update_banner_page_note_and_palette_reload() {
         use crate::app::{OsRequest, UpdateBanner};

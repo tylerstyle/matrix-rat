@@ -303,6 +303,12 @@ pub enum UpdateBanner {
     SyncReload,
 }
 
+/// The status line's note while the session's refreshed tokens are not saved.
+const SESSION_UNSAVED: &str = "session not saved: trying again";
+/// What a toast says when that starts.
+const SESSION_UNSAVED_LONG: &str = "Could not save the session here. matrix-rat tries again \
+     every 30 seconds; until it works, the next start may ask you to log in again.";
+
 /// Whether a room (by its id) is the one sought: `App::set_startup_room`.
 pub type RoomTest = Box<dyn Fn(&str) -> bool>;
 
@@ -605,6 +611,9 @@ pub struct App {
     pub(crate) crash_note: Option<crate::crash::CrashNote>,
     /// User dismissed the crash-note status pill for this session while keeping the note file.
     pub(crate) crash_pill_hidden: bool,
+    /// The worker could not save the session's refreshed tokens and tries again: said in
+    /// the status line until a save works ([`MatrixEvent::SessionSaved`]).
+    pub(crate) session_unsaved: bool,
     /// Bounded queue of `(request_id, active text target)` pairs recorded when async
     /// `OsRequest::ReadClipboard { id }` calls were issued, so late or out-of-order
     /// clipboard reads are matched by ID, never mis-paired after a dropped/hung read,
@@ -929,6 +938,7 @@ impl std::fmt::Debug for App {
             .field("update_banner", &self.update_banner)
             .field("page_note", &self.page_note.is_some())
             .field("crash_note", &self.crash_note.is_some())
+            .field("session_unsaved", &self.session_unsaved)
             .field("notify_mode", &self.notify_mode)
             .field("notify_auto", &self.notify_auto)
             .field("notification_permission", &self.notification_permission)
@@ -1179,6 +1189,7 @@ impl App {
             page_note: None,
             crash_note: None,
             crash_pill_hidden: false,
+            session_unsaved: false,
             pending_pastes: std::collections::VecDeque::new(),
             next_paste_id: 1,
             rooms,
@@ -1658,6 +1669,16 @@ impl App {
     /// Whether a persistent browser page note is already set.
     pub fn has_page_note(&self) -> bool {
         self.page_note.is_some()
+    }
+
+    /// What the status line says for as long as it holds: an unsaved session first
+    /// (a restart could ask to log in again), else the page's note.
+    pub(crate) fn status_note(&self) -> Option<&'static str> {
+        if self.session_unsaved {
+            Some(SESSION_UNSAVED)
+        } else {
+            self.page_note
+        }
     }
 
     /// The Reload pill: in the browser, takes the offered update, or loads the page anew
@@ -3137,6 +3158,7 @@ impl App {
         self.user_id = None;
         self.recovery_prompted = false;
         self.recovery_due = false;
+        self.session_unsaved = false;
         self.verify = Default::default();
         self.logged_out = true;
         self.spaces.clear();
@@ -5692,6 +5714,12 @@ impl App {
                     form.browser_url = None;
                     form.error = Some(error);
                 }
+            }
+            MatrixEvent::SessionSaved(saved) => {
+                if !saved && !self.session_unsaved {
+                    self.show_toast(SESSION_UNSAVED_LONG);
+                }
+                self.session_unsaved = !saved;
             }
             // In the browser the page goes there itself, and comes back with the
             // answer: its address is not shown (it holds the login's state). Only while
