@@ -3,12 +3,11 @@
 //! failed load, not the end of the task that asked for it.
 
 use std::fmt;
-use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use futures::{FutureExt, pin_mut};
+use futures::pin_mut;
 use matrix_sdk::SendOutsideWasm;
 use matrix_sdk_ui::timeline::{Error as TimelineError, Timeline};
 use tokio::sync::mpsc::UnboundedSender;
@@ -159,7 +158,7 @@ async fn unpanicked(
     page: impl Future<Output = Result<bool, TimelineError>>,
     look_again: Duration,
 ) -> Result<bool, PageError> {
-    let page = AssertUnwindSafe(page).catch_unwind();
+    let page = crate::crash::catch_unwind_future(page);
     pin_mut!(page);
     let answer = loop {
         tokio::select! {

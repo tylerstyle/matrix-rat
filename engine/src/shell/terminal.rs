@@ -53,28 +53,62 @@ use crate::ui;
 
 pub type Tui = Terminal<CrosstermBackend<FrameWriter<Stdout>>>;
 
-/// Buffered frame writer whose `Drop` discards unflushed bytes rather than flushing them
-/// (`A7-1`).
+enum ActiveGate {
+    Static(&'static AtomicBool),
+    #[cfg(test)]
+    Owned(std::sync::Arc<AtomicBool>),
+}
+
+impl ActiveGate {
+    fn is_suppressed(&self) -> bool {
+        let active = match self {
+            Self::Static(flag) => flag.load(Ordering::SeqCst),
+            #[cfg(test)]
+            Self::Owned(flag) => flag.load(Ordering::SeqCst),
+        };
+        !active || std::thread::panicking()
+    }
+}
+
+/// Buffered frame writer whose `Drop`, `write`, and `flush` discard unflushed bytes once
+/// the alternate screen has been restored (`!ACTIVE`) or while unwinding (`A7-1`).
 ///
-/// Every complete frame calls [`Write::flush`] explicitly. If `ui::draw` panics mid-frame,
-/// the panic hook calls [`restore`] before stack unwinding; dropping a standard
-/// `BufWriter` would then flush buffered `BeginSynchronizedUpdate` (`\x1b[?2026h`) or
-/// `SetTitle` bytes *after* `restore()` already left the alternate screen, freezing
-/// Mode-2026 terminals. Discarding unflushed bytes on drop prevents trailing escape codes.
+/// Every complete frame calls [`Write::flush`] explicitly. If `ui::draw` panics mid-frame
+/// (for instance when the cursor is hidden on the room list or timeline), the panic hook
+/// calls [`restore`] before stack unwinding; ratatui's `Terminal::drop` then calls
+/// `backend.show_cursor()` via `execute!`, which calls `write` + `flush`. Checking both
+/// `ACTIVE` and `std::thread::panicking()` ensures neither `Drop` nor `Terminal::drop`'s
+/// `show_cursor()` can ever flush buffered `\x1b[?2026h` (`BeginSynchronizedUpdate`),
+/// `\x1b[?25h`, or `SetTitle` onto the restored terminal.
 pub struct FrameWriter<W: Write> {
     inner: W,
     buf: Vec<u8>,
+    gate: ActiveGate,
 }
 
 impl<W: Write> FrameWriter<W> {
-    pub fn with_capacity(cap: usize, inner: W) -> Self {
+    fn with_static_gate(cap: usize, inner: W, active: &'static AtomicBool) -> Self {
         Self {
             inner,
             buf: Vec::with_capacity(cap),
+            gate: ActiveGate::Static(active),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_active_flag(cap: usize, inner: W, active: std::sync::Arc<AtomicBool>) -> Self {
+        Self {
+            inner,
+            buf: Vec::with_capacity(cap),
+            gate: ActiveGate::Owned(active),
         }
     }
 
     fn flush_buf(&mut self) -> io::Result<()> {
+        if self.gate.is_suppressed() {
+            self.buf.clear();
+            return Ok(());
+        }
         let mut written = 0usize;
         while written < self.buf.len() {
             match self.inner.write(&self.buf[written..]) {
@@ -100,6 +134,10 @@ impl<W: Write> FrameWriter<W> {
 
 impl<W: Write> Write for FrameWriter<W> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if self.gate.is_suppressed() {
+            self.buf.clear();
+            return Ok(data.len());
+        }
         let cap = self.buf.capacity();
         if self.buf.len() + data.len() > cap {
             self.flush_buf()?;
@@ -112,6 +150,10 @@ impl<W: Write> Write for FrameWriter<W> {
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        if self.gate.is_suppressed() {
+            self.buf.clear();
+            return Ok(());
+        }
         self.flush_buf()?;
         self.inner.flush()
     }
@@ -210,7 +252,7 @@ impl TerminalGuard {
     /// kitty keyboard protocol so Shift-Enter can be told apart from Enter.
     pub fn activate(&self) -> Result<Tui> {
         write_activation()?;
-        let out = FrameWriter::with_capacity(STDOUT_BUF_BYTES, io::stdout());
+        let out = FrameWriter::with_static_gate(STDOUT_BUF_BYTES, io::stdout(), &ACTIVE);
         let mut terminal = Terminal::new(CrosstermBackend::new(out))?;
         clear(&mut terminal)?;
         Ok(terminal)
@@ -448,17 +490,22 @@ fn open_in_browser(url: &str) {
 
 /// Does what the app asked of the desktop. `notice_icons`: the icon files of desktop
 /// notifications; `crash_note_file`: `<log_dir>/last-crash.txt` cleared on request.
+/// Returns `Some(cleared)` when `OsRequest::ClearCrashNote` was handled so `App` can
+/// confirm or report deletion failure.
 fn carry_out(
     requests: Vec<OsRequest>,
     notice_icons: &icon_cache::IconCache,
     crash_note_file: &std::path::Path,
-) {
+) -> Option<bool> {
+    let mut cleared_crash_note = None;
     for request in requests {
         match request {
             OsRequest::Open(target) => open_in_browser(&target),
             OsRequest::RaiseWindow(command) => crate::focus::raise_window(&command),
             OsRequest::ClearNoticeIcons => notice_icons.clear(),
-            OsRequest::ClearCrashNote => crate::crash::remove_note_file(crash_note_file),
+            OsRequest::ClearCrashNote => {
+                cleared_crash_note = Some(crate::crash::remove_note_file(crash_note_file).is_ok());
+            }
             // Never asked here: the terminal takes paths, writes into its download
             // folder, and has no such permission.
             OsRequest::RequestNotificationPermission
@@ -490,6 +537,7 @@ fn carry_out(
             | OsRequest::RecordControl { .. } => {}
         }
     }
+    cleared_crash_note
 }
 
 /// Names mpv's control socket in `dir`, the private folder of sounds, before the player
@@ -844,11 +892,13 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     let outcome = async {
         while !app.should_quit() {
             // What the app asked of the desktop, as soon as it asked.
-            carry_out(
+            if let Some(cleared) = carry_out(
                 app.take_os_requests(),
                 &notify_icons,
                 &paths.crash_note_file(),
-            );
+            ) {
+                app.finish_clear_crash_note(cleared);
+            }
             if app.suspend_requested {
                 app.suspend_requested = false;
                 // What played or recorded was told to stop: wait for them to end, and abort
@@ -1218,12 +1268,18 @@ mod tests {
         assert_eq!(POP_TITLE, "\x1b[23;0t");
     }
 
-    /// A7-1: a panic inside `ui::draw` after queuing `BeginSynchronizedUpdate` must NOT
-    /// flush `\x1b[?2026h` after `restore()` already ran.
+    /// A7-1 (Finding #1): a panic inside `terminal.draw(...)` after queuing
+    /// `BeginSynchronizedUpdate` when the cursor is hidden MUST NOT flush `\x1b[?2026h` or
+    /// `\x1b[?25h` during `ratatui::Terminal::drop` (`show_cursor()` -> `execute!`).
     #[test]
     fn frame_writer_discards_buffered_begin_sync_update_on_panic_after_restore() {
         use std::io::{self, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{Arc, Mutex};
+
+        use ratatui::TerminalOptions;
+        use ratatui::Viewport;
+        use ratatui::backend::CrosstermBackend;
 
         #[derive(Clone, Default)]
         struct SharedSink(Arc<Mutex<Vec<u8>>>);
@@ -1237,30 +1293,70 @@ mod tests {
             }
         }
 
+        // Exercise a real `Terminal<CrosstermBackend<FrameWriter<_>>>`:
+        // 1. Render one frame without setting a cursor (so ratatui marks `hidden_cursor = true`
+        //    and its `Drop` will call `backend.show_cursor()` -> `execute!` -> `flush()`).
+        // 2. Queue `BeginSynchronizedUpdate` + `SetTitle("stale")` for the next frame.
+        // 3. Simulate the panic hook calling `restore()` (clearing `active`) right before
+        //    panicking inside `terminal.draw(...)` with `terminal` moved into `catch_unwind`.
         let sink = SharedSink::default();
+        let active = Arc::new(AtomicBool::new(true));
         let restore_sink = sink.clone();
+        let restore_active = Arc::clone(&active);
         let inspect_sink = sink.clone();
+
+        let out = FrameWriter::with_active_flag(64 * 1024, sink, Arc::clone(&active));
+        let mut terminal = Terminal::with_options(
+            CrosstermBackend::new(out),
+            TerminalOptions {
+                viewport: Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 20, 4)),
+            },
+        )
+        .unwrap();
+        // Frame 1: no cursor position -> ratatui hides cursor so `Terminal::drop` will try
+        // to emit `Show` (`\x1b[?25h`) and flush `FrameWriter` when dropped.
+        terminal
+            .draw(|f| f.render_widget(Paragraph::new("frame 1"), f.area()))
+            .unwrap();
+        inspect_sink.0.lock().unwrap().clear();
+
+        let restore_end = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let record_restore_end = Arc::clone(&restore_end);
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            let mut out = FrameWriter::with_capacity(64 * 1024, sink);
             crossterm::queue!(
-                out,
+                terminal.backend_mut(),
                 crossterm::terminal::BeginSynchronizedUpdate,
                 crossterm::terminal::SetTitle("stale")
             )
             .unwrap();
-            // Simulate panic hook calling `restore()` *before* stack unwinding drops `out`.
-            let mut hook_out = restore_sink;
-            restore_modes_to(&mut hook_out, false, false);
-            panic!("simulated ui::draw panic");
+            let _ = terminal.draw(|_frame| {
+                // Panic hook runs *before* stack unwinding drops `terminal`.
+                restore_active.store(false, Ordering::SeqCst);
+                let mut hook_out = restore_sink.clone();
+                restore_modes_to(&mut hook_out, false, false);
+                record_restore_end.store(restore_sink.0.lock().unwrap().len(), Ordering::SeqCst);
+                panic!("simulated ui::draw panic");
+            });
         }));
         assert!(caught.is_err());
 
         let emitted = String::from_utf8(inspect_sink.0.lock().unwrap().clone()).unwrap();
-        let end = emitted
+        let after_restore = restore_end.load(Ordering::SeqCst);
+        let end_sync = emitted
             .find("\x1b[?2026l")
             .expect("restore emitted EndSynchronizedUpdate");
         assert!(
-            !emitted[end..].contains("\x1b[?2026h"),
+            emitted.contains("\x1b[?1049l"),
+            "restore emitted LeaveAlternateScreen"
+        );
+        assert_eq!(
+            &emitted[after_restore..],
+            "",
+            "Terminal::drop leaked bytes after restore(): {:?}",
+            &emitted[after_restore..]
+        );
+        assert!(
+            !emitted[end_sync..].contains("\x1b[?2026h"),
             "BeginSynchronizedUpdate flushed after EndSynchronizedUpdate: {emitted:?}"
         );
         assert!(
@@ -1272,10 +1368,11 @@ mod tests {
             "unflushed SetTitle must be discarded on drop: {emitted:?}"
         );
 
-        // Normal complete frames flush all buffered bytes cleanly.
+        // Normal complete frames flush all buffered bytes cleanly when active.
         let ok_sink = SharedSink::default();
+        let ok_active = Arc::new(AtomicBool::new(true));
         {
-            let mut out = FrameWriter::with_capacity(64 * 1024, ok_sink.clone());
+            let mut out = FrameWriter::with_active_flag(64 * 1024, ok_sink.clone(), ok_active);
             crossterm::queue!(out, crossterm::terminal::BeginSynchronizedUpdate).unwrap();
             out.write_all(b"CELLS").unwrap();
             crossterm::queue!(out, crossterm::terminal::EndSynchronizedUpdate).unwrap();
@@ -1387,7 +1484,7 @@ mod tests {
         assert!(cache.ensure_file(&tile, epoch).is_some());
         let crash_file = root.0.join("last-crash.txt");
         std::fs::write(&crash_file, "note").unwrap();
-        super::carry_out(
+        let cleared = super::carry_out(
             vec![
                 crate::app::OsRequest::ClearNoticeIcons,
                 crate::app::OsRequest::ClearCrashNote,
@@ -1395,8 +1492,20 @@ mod tests {
             &cache,
             &crash_file,
         );
+        assert_eq!(cleared, Some(true));
         assert!(!dir.exists());
         assert!(!crash_file.exists());
+        // Failed clear (e.g. path is a directory) reports `Some(false)`.
+        let bogus_dir = root.0.join("crash-is-dir");
+        std::fs::create_dir_all(&bogus_dir).unwrap();
+        assert_eq!(
+            super::carry_out(
+                vec![crate::app::OsRequest::ClearCrashNote],
+                &cache,
+                &bogus_dir,
+            ),
+            Some(false)
+        );
         assert_eq!(cache.ensure_file(&tile, epoch), None);
         assert!(!dir.exists());
     }

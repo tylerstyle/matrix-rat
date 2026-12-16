@@ -9,9 +9,11 @@
 //! - `MATRIX_RAT_TARGET`: validated Cargo `TARGET` triple.
 
 use std::env;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+#[path = "build_git.rs"]
+mod build_git;
 
 fn main() {
     println!("cargo:rerun-if-env-changed=MATRIX_RAT_BUILD_COMMIT");
@@ -81,57 +83,12 @@ fn git_short_head(repo_root: &Path) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-/// Registers Cargo rerun triggers for `.git/HEAD` (and the active branch ref) when `.git`
-/// is present, handling both normal checkouts and git worktrees without touching anything
-/// when `.git` is absent (such as Nix builds).
+/// Registers Cargo rerun triggers for `.git/HEAD`, its reflog (`logs/HEAD`), the active
+/// branch ref, and `packed-refs` when `.git` is present, handling both normal checkouts
+/// and git worktrees without touching anything when `.git` is absent (such as Nix builds).
 fn watch_git_head(repo_root: &Path) {
-    let dot_git = repo_root.join(".git");
-    let git_dir = if dot_git.is_dir() {
-        dot_git
-    } else if dot_git.is_file() {
-        let Ok(text) = fs::read_to_string(&dot_git) else {
-            return;
-        };
-        let Some(rest) = text.trim().strip_prefix("gitdir:") else {
-            return;
-        };
-        let path = PathBuf::from(rest.trim());
-        if path.is_absolute() {
-            path
-        } else {
-            repo_root.join(path)
-        }
-    } else {
-        return;
-    };
-
-    let head = git_dir.join("HEAD");
-    if !head.is_file() {
-        return;
-    }
-    println!("cargo:rerun-if-changed={}", head.display());
-    if let Ok(head_text) = fs::read_to_string(&head)
-        && let Some(ref_name) = head_text.trim().strip_prefix("ref:")
-    {
-        let ref_rel = ref_name.trim();
-        let direct = git_dir.join(ref_rel);
-        if direct.is_file() {
-            println!("cargo:rerun-if-changed={}", direct.display());
-            return;
-        }
-        // Worktree refs live under the shared commondir.
-        let commondir_file = git_dir.join("commondir");
-        if let Ok(common_rel) = fs::read_to_string(&commondir_file) {
-            let common = git_dir.join(common_rel.trim());
-            let shared_ref = common.join(ref_rel);
-            if shared_ref.is_file() {
-                println!("cargo:rerun-if-changed={}", shared_ref.display());
-            }
-            let packed = common.join("packed-refs");
-            if packed.is_file() {
-                println!("cargo:rerun-if-changed={}", packed.display());
-            }
-        }
+    for path in build_git::watch_git_paths(repo_root) {
+        println!("cargo:rerun-if-changed={}", path.display());
     }
 }
 
