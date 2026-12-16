@@ -3907,20 +3907,17 @@ impl Worker {
                         retry.answered(now);
                     }
                     // Running, and no answer for long: the request hangs (a black-holed
-                    // network, a hung server, a 429 with a long wait). Stopped and started
-                    // again as after a failure, which `retry` paces and tells. Looked at again
-                    // a stall from now on, whatever the state. Not while paused or fenced:
-                    // nothing may start the sync then.
+                    // network, a hung server, a 429 with a long wait). Counted and told as a
+                    // failure (`retry` says when the bar goes offline), and started again at
+                    // once: the watchdog's own wait is longer than any of `retry`'s pauses.
+                    // Looked at again a stall from now on, whatever the state (C5-1, C5-2).
+                    // Not while paused or fenced: nothing may start the sync then.
                     () = stall_due, if !sync_paused && !self.is_fenced() => {
                         let now = crate::time::Instant::now();
                         last_sync_response = now;
                         if matches!(sync.state().get(), State::Running) {
                             let failed = retry.stalled(now);
-                            tracing::warn!(
-                                in_a_row = failed.in_a_row,
-                                pause_s = failed.pause.as_secs(),
-                                "the sync stalled"
-                            );
+                            tracing::warn!(in_a_row = failed.in_a_row, "the sync stalled");
                             if failed.went_down {
                                 history.offline();
                             }
@@ -3935,21 +3932,8 @@ impl Worker {
                             };
                             self.emit(MatrixEvent::SyncTrouble(told.clone()));
                             trouble = Some(told);
-                            let start_now = failed.pause.is_zero();
-                            if start_now {
-                                retry.started();
-                            }
-                            let sync = sync.clone();
-                            sync_ops.enqueue(async move {
-                                if rt::timeout(SYNC_STOP_TIMEOUT, sync.stop()).await.is_err() {
-                                    tracing::warn!("sync.stop timed out after a stall");
-                                }
-                                if start_now
-                                    && rt::timeout(SYNC_START_TIMEOUT, sync.start()).await.is_err()
-                                {
-                                    tracing::warn!("sync.start timed out after a stall");
-                                }
-                            });
+                            retry.started();
+                            sync_ops.enqueue(restart_stalled(sync.clone()));
                         }
                     }
                     () = retry_due, if !sync_paused && !self.is_fenced() => {
@@ -5228,6 +5212,18 @@ async fn run_nudge_restart<Stop, WaitIdle, Start, Enable>(
         tracing::warn!("sync.start timed out during nudge");
     }
     let _ = rt::timeout(start_timeout, enable_send_queue).await;
+}
+
+/// Starts a sync again that runs but got no answer for long (the session loop's
+/// watchdog): its request is dropped with the stop. Each step bounded, as for a nudge.
+async fn restart_stalled(sync: std::sync::Arc<SyncService>) {
+    if rt::timeout(SYNC_STOP_TIMEOUT, sync.stop()).await.is_err() {
+        tracing::warn!("sync.stop timed out after a stall");
+        let _ = rt::timeout(SYNC_STOP_TIMEOUT, wait_sync_not_running(&sync)).await;
+    }
+    if rt::timeout(SYNC_START_TIMEOUT, sync.start()).await.is_err() {
+        tracing::warn!("sync.start timed out after a stall");
+    }
 }
 
 /// How often a failed save of refreshed tokens is tried again.

@@ -131,9 +131,9 @@ impl Retry {
     }
 
     /// The sync stalled at `now`: it runs, and has had no answer for long (the session
-    /// loop's watchdog). A failure like one that got no answer: answers before it say
-    /// nothing of the app, so it is never the app's own ([`local`]) and brings neither a
-    /// repair nor the offer of a reload.
+    /// loop's watchdog, which starts it again at once). A failure like one that got no
+    /// answer: answers before it say nothing of the app, so it is never the app's own
+    /// ([`local`]) and brings neither a repair nor the offer of a reload.
     pub(super) fn stalled(&mut self, now: Instant) -> Failed {
         // What holding brought before the stall still counts (the pauses start small).
         self.steady(now);
