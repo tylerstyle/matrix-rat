@@ -55,7 +55,7 @@ scrolling and resizing no longer tear, also over SSH.
 ## Faster in the browser
 
 - **A smaller first visit, downloaded once.** The app's code now travels at about
-  TBD-WASM (TBD-WASM-BEFORE in 1.6.2) where the server sends the new Brotli copies. A first
+  4.46 MiB (7.09 MiB in 1.6.2) where the server sends the new Brotli copies. A first
   visit used to download it twice, once for the page and once for the offline copy; the
   offline copy now comes from the browser's cache. The bold font is loaded with the
   regular one, which the first screen waits for too.
@@ -129,8 +129,24 @@ scrolling and resizing no longer tear, also over SSH.
 - **Scrolling on a phone keeps pace**: on a OnePlus 8 Pro (120 Hz), 95% of the frames
   while scrolling are drawn within 16.7 ms (17.5 ms at most), so no rewrite of the
   screen's drawing is planned.
-- **Size**: TBD-SIZE
-- **Testing**: TBD-TESTS
+- **Size**: the first visit loads about 4.77 MiB compressed where the server sends the
+  Brotli copies (4.46 MiB for the 16.86 MiB WebAssembly module; 17.75 MiB uncompressed
+  across 16 files, the grammars among them but fetched only with the first code block),
+  and 6.76 MiB where it compresses on the fly as before; 7.40 MiB with 1.6.2. Later visits
+  start from the browser's cache.
+- **Testing**: 2,809 unit tests (`matrix-rat` 7, `matrix-rat-engine` 2,612, `matrix-rat-web`
+  190, plus 3 unit and 6 doc-tests in vendored `ratzilla`), 101 tests against a real
+  homeserver (the whole server suite passing in one run on Continuwuity 26.11.1 and in one
+  on Tuwunel 2.1.0), 44 browser-tool tests and 28 tests of the release workflow, and
+  375 headless Chromium checks (0 CSP violations, 0 console errors). The speed was
+  measured in headless Chromium slowed four times and on a OnePlus 8 Pro; sending photos
+  and a video from the browser was tried by hand before the release.
+  New among them: the room list sent before the per-room reads, and a preview kept while
+  a newer one is made; the room list's 30 ms batching; input batches that end at an editor
+  request; the browser's picture-thumbnail rules; the real grammar file read as the
+  browser reads it, and grammars fetched on the first code block; scroll steps and the
+  glide; and the Olm repair for a sender whose devices were not yet known (against the
+  server).
 
 ## Dependencies
 
