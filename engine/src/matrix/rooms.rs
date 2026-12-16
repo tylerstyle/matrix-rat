@@ -7939,15 +7939,22 @@ mod tests {
         assert!(matches!(file.item, Some(ItemRef::Transaction(_))));
         assert_eq!(file.upload, Some((20_000, 20_000)));
         assert_eq!(messages.iter().filter(|m| is_ours(m)).count(), 1);
-        // The file went to the server; its message waits for it.
-        let requests = server.requests();
+        // The file went to the server; its message waits for it. Waited for: the SDK
+        // counts a piece as gone when it hands it to the connection, and the stand-in
+        // server notes a request once it has read all of it, so the room can show the
+        // whole file gone a moment before the server has it noted.
+        let uploaded =
+            |r: &fake::Request| r.method == "POST" && r.path.ends_with("/media/v3/upload");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !server.requests().iter().any(uploaded) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the file never reached the server");
         assert!(
-            requests
-                .iter()
-                .any(|r| r.method == "POST" && r.path.ends_with("/media/v3/upload"))
-        );
-        assert!(
-            !requests
+            !server
+                .requests()
                 .iter()
                 .any(|r| r.method == "PUT" && r.path.contains("/send/")),
             "the message went out before its file"
