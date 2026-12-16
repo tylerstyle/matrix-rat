@@ -8,7 +8,9 @@ mod big_upload;
 mod bridge;
 mod cache;
 mod calls;
+mod channel;
 mod collect;
+pub use channel::{MatrixEventRx, MatrixEventTx, matrix_event_channel};
 mod convert;
 mod devices;
 mod directory;
@@ -2134,7 +2136,7 @@ impl WorkerOptions {
 /// Starts the worker on the current tokio runtime using `SecretStoreMode::Auto`, with
 /// `serve`'s options ([`WorkerOptions::agent`]).
 #[allow(dead_code)]
-pub fn spawn(paths: Paths) -> (MatrixHandle, UnboundedReceiver<MatrixEvent>) {
+pub fn spawn(paths: Paths) -> (MatrixHandle, crate::matrix::MatrixEventRx) {
     spawn_with(paths, WorkerOptions::agent(SecretStoreMode::Auto))
 }
 
@@ -2144,7 +2146,7 @@ pub fn spawn(paths: Paths) -> (MatrixHandle, UnboundedReceiver<MatrixEvent>) {
 pub(crate) fn spawn_app(
     paths: Paths,
     search_history: bool,
-) -> (MatrixHandle, UnboundedReceiver<MatrixEvent>) {
+) -> (MatrixHandle, crate::matrix::MatrixEventRx) {
     spawn_with(
         paths,
         WorkerOptions::app(SecretStoreMode::Auto, search_history),
@@ -2230,12 +2232,9 @@ async fn wait_panic_abandon() {
 }
 
 /// Starts the worker on the current tokio runtime with these options.
-pub fn spawn_with(
-    paths: Paths,
-    options: WorkerOptions,
-) -> (MatrixHandle, UnboundedReceiver<MatrixEvent>) {
+pub fn spawn_with(paths: Paths, options: WorkerOptions) -> (MatrixHandle, MatrixEventRx) {
     let (commands, command_rx) = unbounded_channel();
-    let (events, event_rx) = unbounded_channel();
+    let (events, event_rx) = matrix_event_channel();
     let fenced = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let fence_notify = std::sync::Arc::new(tokio::sync::Notify::new());
     let worker_fenced = std::sync::Arc::clone(&fenced);
@@ -2303,7 +2302,7 @@ pub fn spawn_with(
 #[cfg(not(target_family = "wasm"))]
 async fn supervise_spawned_worker(
     inner: rt::JoinHandle<()>,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     record_panic: impl FnOnce() + Send,
 ) {
     match inner.await {
@@ -2323,7 +2322,7 @@ async fn supervise_spawned_worker(
 /// and the login that starts again by itself after the token endpoint's
 /// `invalid_client` (once), for the login screen (`reauth` false) or the login again.
 #[cfg(target_family = "wasm")]
-fn browser_login_back(events: &UnboundedSender<MatrixEvent>, reauth: bool) -> Option<MatrixCmd> {
+fn browser_login_back(events: &crate::matrix::MatrixEventTx, reauth: bool) -> Option<MatrixCmd> {
     let (homeserver, restart) = session::take_back(reauth);
     if homeserver.is_some() || restart.is_some() {
         let _ = events.send(MatrixEvent::BrowserLoginBack {
@@ -2335,7 +2334,7 @@ fn browser_login_back(events: &UnboundedSender<MatrixEvent>, reauth: bool) -> Op
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn browser_login_back(_events: &UnboundedSender<MatrixEvent>, _reauth: bool) -> Option<MatrixCmd> {
+fn browser_login_back(_events: &crate::matrix::MatrixEventTx, _reauth: bool) -> Option<MatrixCmd> {
     None
 }
 
@@ -2466,7 +2465,7 @@ struct Worker {
     /// `search_history` follows [`MatrixCmd::SearchHistory`], in a session and out.
     options: WorkerOptions,
     commands: UnboundedReceiver<MatrixCmd>,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     fenced: std::sync::Arc<std::sync::atomic::AtomicBool>,
     fence_notify: std::sync::Arc<tokio::sync::Notify>,
     #[cfg(not(target_family = "wasm"))]
@@ -2917,6 +2916,10 @@ impl Worker {
             };
             // A copy: the setting may change while the login goes on.
             let login_options = *options;
+            // Thin adapter for `session::login_browser` / `reauth_browser` (keeps
+            // `session.rs` and `auth/browser.rs` untouched while forwarding the single
+            // `BrowserLoginUrl` event onto the coalescing `MatrixEventTx`).
+            let (oauth_tx, mut oauth_rx) = unbounded_channel::<MatrixEvent>();
             let login = async {
                 #[expect(
                     clippy::wildcard_enum_match_arm,
@@ -2939,8 +2942,9 @@ impl Worker {
                         Ok((s, None))
                     }
                     MatrixCmd::LoginBrowser { homeserver } => {
-                        let s = session::login_browser(paths, homeserver, events, &login_options)
-                            .await?;
+                        let s =
+                            session::login_browser(paths, homeserver, &oauth_tx, &login_options)
+                                .await?;
                         Ok((s, None))
                     }
                     MatrixCmd::ReauthPassword { password } => {
@@ -2977,7 +2981,7 @@ impl Worker {
                         let outcome = session::reauth_browser(
                             paths,
                             target,
-                            events,
+                            &oauth_tx,
                             passphrase,
                             *in_keyring,
                             keyring_profile.as_deref(),
@@ -2999,7 +3003,15 @@ impl Worker {
                 tokio::select! {
                     biased;
                     () = wait_panic_abandon() => return None,
-                    result = &mut login => break Some(result),
+                    result = &mut login => {
+                        while let Ok(ev) = oauth_rx.try_recv() {
+                            let _ = events.send(ev);
+                        }
+                        break Some(result);
+                    }
+                    Some(ev) = oauth_rx.recv() => {
+                        let _ = events.send(ev);
+                    }
                     command = commands.recv() => match command {
                         Some(MatrixCmd::Shutdown | MatrixCmd::Abandon) | None => return None,
                         Some(MatrixCmd::CancelLogin) => break None,
@@ -4219,7 +4231,7 @@ enum ErrorRetryAction {
 async fn wait_session_error_retry(
     commands: &mut UnboundedReceiver<MatrixCmd>,
     search_history: &mut bool,
-    events: &UnboundedSender<MatrixEvent>,
+    events: &crate::matrix::MatrixEventTx,
     delay: Duration,
 ) -> ErrorRetryAction {
     let retry = rt::sleep(delay);
@@ -4249,7 +4261,7 @@ async fn wait_session_error_retry(
 /// Emits `LoggedIn` (plus any post-login notice and initial `Connecting` status) only
 /// after `SyncService::build()` and `all_rooms()` both succeeded (`A4-4`).
 fn emit_session_started(
-    events: &UnboundedSender<MatrixEvent>,
+    events: &crate::matrix::MatrixEventTx,
     user_id: String,
     post_notice: Option<String>,
 ) {
@@ -4669,12 +4681,12 @@ async fn send_what_waited(client: &Client) {
 /// as not sent, and its text goes back to its conversation instead of waiting for an
 /// answer that never comes.
 struct Owed {
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     owed: Option<MatrixEvent>,
 }
 
 impl Owed {
-    fn new(events: UnboundedSender<MatrixEvent>, if_stopped: MatrixEvent) -> Self {
+    fn new(events: crate::matrix::MatrixEventTx, if_stopped: MatrixEvent) -> Self {
         Self {
             events,
             owed: Some(if_stopped),
@@ -4708,7 +4720,7 @@ const STOPPED: &str = "The connection stopped before it was sent";
 /// answered at once, so that they go back to their conversation (see
 /// [`MatrixEvent::TextNotSent`], [`MatrixEvent::FilesNotSent`]; a big upload fails, to
 /// be tried again). Other commands are left alone: whether `command` was answered.
-fn refuse_send(events: &UnboundedSender<MatrixEvent>, command: &MatrixCmd, reason: &str) -> bool {
+fn refuse_send(events: &crate::matrix::MatrixEventTx, command: &MatrixCmd, reason: &str) -> bool {
     let inner = if let MatrixCmd::InThread { command, .. } = command {
         command.as_ref()
     } else {
@@ -5368,7 +5380,7 @@ mod tests {
             .await
             .unwrap();
         let (_commands, command_rx) = unbounded_channel();
-        let (events, _events) = unbounded_channel();
+        let (events, _events) = crate::matrix::matrix_event_channel();
         let nowhere = std::env::temp_dir().join("matrix-rat-never-opened");
         let mut worker = Worker {
             paths: Paths {
@@ -6048,7 +6060,7 @@ mod tests {
         tx.send(MatrixCmd::Logout).unwrap();
 
         let started = crate::time::Instant::now();
-        let (events, _answers) = unbounded_channel();
+        let (events, _answers) = crate::matrix::matrix_event_channel();
         let action = wait_session_error_retry(
             &mut rx,
             &mut search_history,
@@ -7437,7 +7449,7 @@ mod tests {
         paths.create_dirs().unwrap();
 
         async fn until_rooms(
-            events: &mut UnboundedReceiver<MatrixEvent>,
+            events: &mut crate::matrix::MatrixEventRx,
         ) -> (bool, Vec<RoomSummary>) {
             let mut needed_login = false;
             let wait = async {
@@ -8292,7 +8304,7 @@ mod tests {
     #[tokio::test]
     async fn a_message_while_a_failed_session_waits_to_be_tried_again_is_answered_as_not_sent() {
         let (commands, mut receiver) = unbounded_channel();
-        let (events, mut answers) = unbounded_channel();
+        let (events, mut answers) = crate::matrix::matrix_event_channel();
         let mut options = WorkerOptions::agent(SecretStoreMode::File);
         let history = options.search_history;
         commands
@@ -8374,7 +8386,7 @@ mod tests {
             command: Box::new(command),
         };
         // What came back, in order: texts and files by number, big uploads by theirs.
-        async fn answers(events: &mut UnboundedReceiver<MatrixEvent>, count: usize) -> Vec<String> {
+        async fn answers(events: &mut crate::matrix::MatrixEventRx, count: usize) -> Vec<String> {
             let mut answered = Vec::new();
             tokio::time::timeout(Duration::from_secs(10), async {
                 while answered.len() < count {
@@ -9503,7 +9515,7 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
 
         // 1. Panicking inner task -> record_panic called + WorkerCrashed + channel closes.
-        let (events_tx, mut events_rx) = unbounded_channel();
+        let (events_tx, mut events_rx) = crate::matrix::matrix_event_channel();
         let recorded = Arc::new(AtomicBool::new(false));
         let recorded_flag = Arc::clone(&recorded);
         let worker_events = events_tx.clone();
@@ -9526,7 +9538,7 @@ mod tests {
         );
 
         // 2. Clean Ok(()) exit -> record_panic NOT called, NO WorkerCrashed, channel closes.
-        let (events_tx, mut events_rx) = unbounded_channel();
+        let (events_tx, mut events_rx) = crate::matrix::matrix_event_channel();
         let recorded = Arc::new(AtomicBool::new(false));
         let recorded_flag = Arc::clone(&recorded);
         let worker_events = events_tx.clone();
@@ -9558,7 +9570,7 @@ mod tests {
             .await
             .unwrap();
         let weak_client = client.downgrade();
-        let (events_tx, mut events_rx) = unbounded_channel();
+        let (events_tx, mut events_rx) = crate::matrix::matrix_event_channel();
 
         let task = rt::spawn(async move {
             let (_ignored_tx, ignored) = tokio::sync::watch::channel(safety::IgnoredSet::default());
@@ -9700,7 +9712,7 @@ mod tests {
             .await
             .unwrap();
         let (_cmd_tx, cmd_rx) = unbounded_channel();
-        let (events_tx, mut events_rx) = unbounded_channel();
+        let (events_tx, mut events_rx) = crate::matrix::matrix_event_channel();
         let nowhere = std::env::temp_dir().join("matrix-rat-no-login-on-fail");
         let mut worker = Worker {
             paths: Paths {

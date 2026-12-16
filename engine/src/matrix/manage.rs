@@ -32,7 +32,7 @@ use matrix_sdk::{
     Client, NotificationSettingsError, Room, RoomMemberships, RoomState, SendOutsideWasm,
 };
 use matrix_sdk_ui::spaces::SpaceService;
-use tokio::sync::{Notify, mpsc::UnboundedSender, watch};
+use tokio::sync::{Notify, watch};
 
 use super::MatrixEvent;
 use super::spaces::{SpaceDetails, SpaceEdit};
@@ -892,7 +892,7 @@ impl std::fmt::Debug for RoomDetails {
 
 pub struct Manager {
     client: Client,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     /// Keeps the open room info view current.
     watcher: Option<JoinHandle<()>>,
     /// Wakes the open room info watcher after local moderation or membership changes.
@@ -977,7 +977,7 @@ impl Manager {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         client: Client,
-        events: UnboundedSender<MatrixEvent>,
+        events: crate::matrix::MatrixEventTx,
         own_room_names: super::people::OwnRoomNames,
         people_poke: Arc<Notify>,
         own_refresh: Arc<watch::Sender<u64>>,
@@ -2217,7 +2217,7 @@ pub(super) async fn power_for_room(room: &Room) -> RoomPower {
     }
 }
 
-pub(super) async fn emit_room_power(events: &UnboundedSender<MatrixEvent>, room: &Room) {
+pub(super) async fn emit_room_power(events: &crate::matrix::MatrixEventTx, room: &Room) {
     let power = power_for_room(room).await;
     let _ = events.send(MatrixEvent::RoomPower {
         room_id: room.room_id().to_string(),
@@ -2953,7 +2953,7 @@ async fn fetch_effective_retention(room: &Room) -> Option<RoomRetention> {
 async fn watch(
     client: Client,
     room_id: String,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     mut refresh: watch::Receiver<u64>,
     own_room_names: super::people::OwnRoomNames,
     notify_settings: NotificationSettings,
@@ -3268,7 +3268,6 @@ pub(super) mod tests {
     use crate::paths::Paths;
     use matrix_sdk::config::SyncSettings;
     use matrix_sdk::ruma::room_id;
-    use tokio::sync::mpsc::UnboundedReceiver;
 
     /// What a command left running holds the session's client: it is given up when the
     /// session ends, so that nothing of the session outlives it.
@@ -3277,7 +3276,7 @@ pub(super) mod tests {
         let client = Server::default().client().await;
         let settings = client.notification_settings().await;
         let space_service = Arc::new(SpaceService::new(client.clone()).await);
-        let (events, _received) = tokio::sync::mpsc::unbounded_channel();
+        let (events, _received) = crate::matrix::matrix_event_channel();
         let mut manager = Manager::new(
             client,
             events,
@@ -3358,7 +3357,7 @@ pub(super) mod tests {
         let settings = client.notification_settings().await;
         let space_service = Arc::new(SpaceService::new(client.clone()).await);
         let relist = Arc::new(Notify::new());
-        let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let (events, mut received) = crate::matrix::matrix_event_channel();
         let mut manager = Manager::new(
             client.clone(),
             events,
@@ -3444,7 +3443,7 @@ pub(super) mod tests {
         let left = LeftRooms::default();
         left.mark(gone);
         left.mark(asked);
-        let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let (events, mut received) = crate::matrix::matrix_event_channel();
         let mut manager = Manager::new(
             client,
             events,
@@ -3516,7 +3515,7 @@ pub(super) mod tests {
         let client = fake::client(&server).await;
         let settings = client.notification_settings().await;
         let space_service = Arc::new(SpaceService::new(client.clone()).await);
-        let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let (events, mut received) = crate::matrix::matrix_event_channel();
         let (_refresh, changes) = watch::channel(0u64);
         tokio::time::timeout(
             Duration::from_secs(10),
@@ -3600,7 +3599,7 @@ pub(super) mod tests {
                 (room.joined_members_count(), room.invited_members_count()),
                 (0, 0)
             );
-            let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+            let (events, mut received) = crate::matrix::matrix_event_channel();
             let (_refresh, changes) = watch::channel(0u64);
             let watcher = tokio::spawn(watch(
                 client.clone(),
@@ -3644,7 +3643,7 @@ pub(super) mod tests {
         let client = fake::client(&server).await;
         let settings = client.notification_settings().await;
         let space_service = Arc::new(SpaceService::new(client.clone()).await);
-        let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let (events, mut received) = crate::matrix::matrix_event_channel();
         let (_refresh, changes) = watch::channel(0u64);
         let left = LeftRooms::default();
         left.mark(room_id!("!gone:localhost"));
@@ -3771,7 +3770,7 @@ pub(super) mod tests {
         assert!(!format!("{details:?}").contains("secret"));
     }
 
-    async fn next_manage(events: &mut UnboundedReceiver<MatrixEvent>) -> ManageEvent {
+    async fn next_manage(events: &mut crate::matrix::MatrixEventRx) -> ManageEvent {
         let wait = async {
             loop {
                 match events.recv().await.expect("worker stopped") {
@@ -3786,7 +3785,7 @@ pub(super) mod tests {
             .expect("timed out waiting for the answer")
     }
 
-    async fn opened(events: &mut UnboundedReceiver<MatrixEvent>) -> Result<String, String> {
+    async fn opened(events: &mut crate::matrix::MatrixEventRx) -> Result<String, String> {
         loop {
             if let ManageEvent::Opened { result, .. } = next_manage(events).await {
                 return result;
@@ -3797,7 +3796,7 @@ pub(super) mod tests {
     /// The answer to a request for a direct chat that was not to be made: the room
     /// of the chat there is, or `None`.
     async fn looked_for_chat(
-        events: &mut UnboundedReceiver<MatrixEvent>,
+        events: &mut crate::matrix::MatrixEventRx,
         wanted: u64,
     ) -> Option<String> {
         loop {
@@ -3811,7 +3810,7 @@ pub(super) mod tests {
         }
     }
 
-    async fn left(events: &mut UnboundedReceiver<MatrixEvent>, wanted: &str) {
+    async fn left(events: &mut crate::matrix::MatrixEventRx, wanted: &str) {
         loop {
             if let ManageEvent::Left { room_id, result } = next_manage(events).await
                 && room_id == wanted
@@ -3822,7 +3821,7 @@ pub(super) mod tests {
         }
     }
 
-    async fn done(events: &mut UnboundedReceiver<MatrixEvent>, wanted: Change) {
+    async fn done(events: &mut crate::matrix::MatrixEventRx, wanted: Change) {
         loop {
             if let ManageEvent::Done { change, result, .. } = next_manage(events).await
                 && change == wanted
@@ -3835,7 +3834,7 @@ pub(super) mod tests {
 
     /// Details of `room_id`, once they satisfy `ready`.
     async fn info(
-        events: &mut UnboundedReceiver<MatrixEvent>,
+        events: &mut crate::matrix::MatrixEventRx,
         room_id: &str,
         ready: impl Fn(&RoomDetails) -> bool,
     ) -> RoomDetails {
@@ -4597,7 +4596,7 @@ pub(super) mod tests {
         let room_id = opened(&mut events).await.expect("created room");
 
         async fn wait_category(
-            events: &mut UnboundedReceiver<MatrixEvent>,
+            events: &mut crate::matrix::MatrixEventRx,
             room_id: &str,
             wanted: super::super::RoomCategory,
         ) {
@@ -5088,7 +5087,7 @@ pub(super) mod tests {
     pub(in crate::matrix) struct ServerWorker {
         pub(in crate::matrix) root: std::path::PathBuf,
         pub(in crate::matrix) handle: crate::matrix::MatrixHandle,
-        pub(in crate::matrix) events: UnboundedReceiver<MatrixEvent>,
+        pub(in crate::matrix) events: crate::matrix::MatrixEventRx,
         pub(in crate::matrix) user_id: String,
     }
 
@@ -5186,7 +5185,7 @@ pub(super) mod tests {
         (hs, alice_user, alice_pass, bob_user, bob_pass)
     }
 
-    async fn wait_knocked(events: &mut UnboundedReceiver<MatrixEvent>, wanted_req: u64) {
+    async fn wait_knocked(events: &mut crate::matrix::MatrixEventRx, wanted_req: u64) {
         loop {
             if let ManageEvent::Knocked { request, result } = next_manage(events).await
                 && request == wanted_req
@@ -5721,7 +5720,7 @@ pub(super) mod tests {
 
     /// The answer to the request numbered `wanted` that opens a room.
     async fn answer(
-        events: &mut UnboundedReceiver<MatrixEvent>,
+        events: &mut crate::matrix::MatrixEventRx,
         wanted: u64,
     ) -> Result<String, String> {
         loop {
@@ -5735,7 +5734,7 @@ pub(super) mod tests {
 
     /// The first room list that is `ready`.
     async fn rooms_until(
-        events: &mut UnboundedReceiver<MatrixEvent>,
+        events: &mut crate::matrix::MatrixEventRx,
         ready: impl Fn(&[crate::matrix::RoomSummary]) -> bool,
     ) -> Vec<crate::matrix::RoomSummary> {
         let wait = async {

@@ -21,7 +21,6 @@ use matrix_sdk::{Client, Room, RoomState};
 use matrix_sdk_base::crypto::{
     IdentityState, IdentityStatusChange, RoomIdentityProvider, UserIdentity,
 };
-use tokio::sync::mpsc::UnboundedSender;
 
 use super::MatrixEvent;
 use crate::identity::{ChangedPerson, LIST_MAX, Warning};
@@ -113,13 +112,13 @@ impl std::fmt::Debug for IdentityEvent {
 /// Lives as long as a session.
 pub struct Identities {
     client: Client,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     watcher: Option<JoinHandle<()>>,
     tasks: JoinSet<()>,
 }
 
 impl Identities {
-    pub fn new(client: Client, events: UnboundedSender<MatrixEvent>) -> Self {
+    pub fn new(client: Client, events: crate::matrix::MatrixEventTx) -> Self {
         Self {
             client,
             events,
@@ -216,7 +215,7 @@ fn watchable(client: &Client, room_id: &str) -> Option<Room> {
 /// Sends the people of the room whose identity changed, now and on every change, until
 /// it is aborted. One task does all the sending, so an older list never arrives after
 /// a newer one.
-async fn watch(client: Client, events: UnboundedSender<MatrixEvent>, id: u64, room_id: String) {
+async fn watch(client: Client, events: crate::matrix::MatrixEventTx, id: u64, room_id: String) {
     let send = |people, total| {
         events
             .send(MatrixEvent::Identity(IdentityEvent::Changed {
@@ -527,7 +526,6 @@ mod tests {
     use matrix_sdk::encryption::CrossSigningResetAuthType;
     use matrix_sdk::ruma::OwnedRoomId;
     use matrix_sdk::ruma::api::client::uiaa::{MatrixUserIdentifier, UserIdentifier};
-    use tokio::sync::mpsc::UnboundedReceiver;
 
     use crate::matrix::verify::tests::{homeserver, new_account, trace, wait_for, worker_paths};
     use crate::matrix::{MatrixCmd, MatrixHandle, RoomCategory, UserVerifyStatus, spawn};
@@ -598,7 +596,7 @@ mod tests {
 
     /// The next list for watch `id`, once `check` accepts it.
     async fn list_for(
-        events: &mut UnboundedReceiver<MatrixEvent>,
+        events: &mut crate::matrix::MatrixEventRx,
         id: u64,
         what: &str,
         mut check: impl FnMut(&[ChangedPerson]) -> bool,
@@ -620,7 +618,7 @@ mod tests {
     /// What the person's details say about their identity.
     async fn status(
         alice: &MatrixHandle,
-        events: &mut UnboundedReceiver<MatrixEvent>,
+        events: &mut crate::matrix::MatrixEventRx,
         request: u64,
         user_id: &UserId,
     ) -> UserVerifyStatus {

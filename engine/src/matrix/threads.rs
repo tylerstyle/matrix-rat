@@ -621,7 +621,7 @@ mod tests {
 
     /// Waits for a timeline update of `generation` that `check` accepts.
     async fn until<T>(
-        events: &mut tokio::sync::mpsc::UnboundedReceiver<crate::matrix::MatrixEvent>,
+        events: &mut crate::matrix::MatrixEventRx,
         what: &str,
         generation: u64,
         mut check: impl FnMut(&[Message]) -> Option<T>,

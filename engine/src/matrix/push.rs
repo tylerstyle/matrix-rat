@@ -11,7 +11,6 @@ use std::time::Duration;
 
 use matrix_sdk::Client;
 use matrix_sdk::reqwest::{StatusCode, header};
-use tokio::sync::mpsc::UnboundedSender;
 use url::Url;
 
 use super::MatrixEvent;
@@ -106,7 +105,7 @@ impl std::fmt::Debug for PushEvent {
 /// Lives as long as a session.
 pub struct Push {
     client: Client,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     /// The key of the pusher set in this session: what a logout removes.
     registered: Arc<Mutex<Option<String>>>,
     tasks: JoinSet<()>,
@@ -117,7 +116,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl Push {
-    pub fn new(client: Client, events: UnboundedSender<MatrixEvent>) -> Self {
+    pub fn new(client: Client, events: crate::matrix::MatrixEventTx) -> Self {
         Self {
             client,
             events,

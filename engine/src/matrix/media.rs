@@ -19,7 +19,6 @@ use matrix_sdk::ruma::{MxcUri, UInt};
 use matrix_sdk_base::crypto::AttachmentDecryptor;
 use matrix_sdk_base::media::store::IgnoreMediaRetentionPolicy;
 use tokio::sync::Semaphore;
-use tokio::sync::mpsc::UnboundedSender;
 use url::Url;
 
 use super::MatrixEvent;
@@ -232,7 +231,7 @@ async fn acquire_budget(
 
 pub struct Media {
     client: Client,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     /// What is being fetched right now: key and whether it is the whole file.
     busy: Arc<Mutex<HashSet<(String, bool)>>>,
     slots: Arc<Semaphore>,
@@ -260,7 +259,7 @@ pub struct Media {
 }
 
 impl Media {
-    pub fn new(client: Client, events: UnboundedSender<MatrixEvent>) -> Self {
+    pub fn new(client: Client, events: crate::matrix::MatrixEventTx) -> Self {
         #[cfg(target_family = "wasm")]
         let inflight_budget = Some(ByteBudget::new(BROWSER_INFLIGHT_BUDGET_MIB));
         #[cfg(not(target_family = "wasm"))]
@@ -270,7 +269,7 @@ impl Media {
 
     fn with_budget(
         client: Client,
-        events: UnboundedSender<MatrixEvent>,
+        events: crate::matrix::MatrixEventTx,
         inflight_budget: Option<ByteBudget>,
     ) -> Self {
         Self {
@@ -293,7 +292,7 @@ impl Media {
     #[cfg(test)]
     pub(super) fn with_budget_for_test(
         client: Client,
-        events: UnboundedSender<MatrixEvent>,
+        events: crate::matrix::MatrixEventTx,
         budget: ByteBudget,
     ) -> Self {
         Self::with_budget(client, events, Some(budget))
@@ -2810,7 +2809,7 @@ mod tests {
 
         let png = tiny_png_bytes();
         let client = serve_with(Arc::default(), png.clone()).await;
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = crate::matrix::matrix_event_channel();
         let budget = ByteBudget::new(BROWSER_INFLIGHT_BUDGET_MIB);
         let media = Media::with_budget_for_test(client.clone(), tx, budget.clone());
 
@@ -2926,7 +2925,7 @@ mod tests {
 
         let png = tiny_png_bytes();
         let client = serve_with(Arc::default(), png.clone()).await;
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = crate::matrix::matrix_event_channel();
         let budget = ByteBudget::new(BROWSER_INFLIGHT_BUDGET_MIB);
         let media = Media::with_budget_for_test(client.clone(), tx, budget.clone());
 
@@ -3046,7 +3045,7 @@ mod tests {
         // Serve a 2 MiB body on /secret.
         let two_mib = vec![0x5Au8; 2 * 1024 * 1024];
         let client = serve_with(Arc::default(), two_mib.clone()).await;
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = crate::matrix::matrix_event_channel();
         let budget = ByteBudget::new(BROWSER_INFLIGHT_BUDGET_MIB);
         let media = Media::with_budget_for_test(client.clone(), tx, budget.clone());
         let src = MediaSource::Plain(mxc_uri!("mxc://example.org/secret").to_owned());
@@ -3279,7 +3278,7 @@ mod tests {
         //     and run through `Media::fetch` so an outer `rt::timeout(TIMEOUT, ..)` in `fetch`
         //     would fail this test.
         let budget = ByteBudget::new(BROWSER_INFLIGHT_BUDGET_MIB);
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = crate::matrix::matrix_event_channel();
         let media = Media::with_budget_for_test(client.clone(), tx, budget.clone());
         let exclusive = budget.acquire(250_000_000).await.unwrap();
         tokio::spawn(async move {
@@ -3821,7 +3820,7 @@ mod tests {
 
         // Through the worker's way in: one at a time. A download that is replaced, or
         // given up, is not answered.
-        let (events, mut answers) = tokio::sync::mpsc::unbounded_channel();
+        let (events, mut answers) = crate::matrix::matrix_event_channel();
         let media = Media::new(client.clone(), events);
         media.fetch_audio(
             1,
@@ -3937,7 +3936,7 @@ mod tests {
         use matrix_sdk::ruma::mxc_uri;
 
         let client = serve(Arc::default()).await;
-        let (events, mut answers) = tokio::sync::mpsc::unbounded_channel();
+        let (events, mut answers) = crate::matrix::matrix_event_channel();
         let media = Media::new(client, events);
         crate::locks::poison(&media.busy);
         crate::locks::poison(&media.fetches);
@@ -4027,7 +4026,7 @@ mod tests {
             .build()
             .await
             .unwrap();
-        let (events, mut answers) = tokio::sync::mpsc::unbounded_channel();
+        let (events, mut answers) = crate::matrix::matrix_event_channel();
         let media = Media::new(client, events);
         let pic = MediaRef {
             full: MediaSource::Plain(mxc_uri!("mxc://example.org/pic").to_owned()),
@@ -4214,7 +4213,7 @@ mod tests {
 
         let sent = Arc::new(AtomicU64::new(0));
         let client = serve(sent.clone()).await;
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = crate::matrix::matrix_event_channel();
         let media = Media::new(client, tx);
         media.fetch_emote("https://example.invalid/not-mxc".to_owned());
         let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
@@ -5457,7 +5456,7 @@ mod tests {
             .build()
             .await
             .unwrap();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = crate::matrix::matrix_event_channel();
         let media = Media::new(client, tx);
 
         media.spawn_save_work("file-1".to_owned(), true, async {

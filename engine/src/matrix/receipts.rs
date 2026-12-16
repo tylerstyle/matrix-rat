@@ -815,7 +815,7 @@ mod tests {
 
         // Waits for a state of the room's messages that `check` accepts.
         async fn until<T>(
-            events: &mut tokio::sync::mpsc::UnboundedReceiver<MatrixEvent>,
+            events: &mut crate::matrix::MatrixEventRx,
             what: &str,
             check: impl Fn(&[Message]) -> Option<T>,
         ) -> T {

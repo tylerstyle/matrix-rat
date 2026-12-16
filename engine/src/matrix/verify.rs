@@ -440,7 +440,7 @@ struct Running {
 /// Lives as long as a session: watches for requests and runs verifications.
 pub struct Verifier {
     client: Client,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     incoming: UnboundedReceiver<Incoming>,
     handlers: Vec<EventHandlerHandle>,
     next_flow: u64,
@@ -564,7 +564,7 @@ async fn send_queued(client: Client, wake: Arc<Notify>) {
 }
 
 impl Verifier {
-    pub fn start(client: &Client, events: UnboundedSender<MatrixEvent>) -> Self {
+    pub fn start(client: &Client, events: crate::matrix::MatrixEventTx) -> Self {
         let (tx, incoming) = unbounded_channel();
         let to_device = tx.clone();
         let from_device =
@@ -1066,7 +1066,7 @@ type SasStream = Pin<Box<dyn Stream<Item = SasState>>>;
 /// One verification, from request to result. Runs on its own task.
 struct Flow {
     id: u64,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     refresh: Arc<Notify>,
     finished: Arc<AtomicBool>,
     peer: String,
@@ -1591,7 +1591,7 @@ fn cancel_reason(info: &CancelInfo) -> String {
 /// Sends [`Security`] at the start and whenever it changes, for the whole session.
 async fn watch_security(
     client: Client,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     refresh: Arc<Notify>,
     askable: Arc<AtomicBool>,
 ) {
@@ -2076,7 +2076,7 @@ pub(super) mod tests {
             .build()
             .await
             .expect("client");
-        let (tx, mut rx) = unbounded_channel();
+        let (tx, mut rx) = crate::matrix::matrix_event_channel();
         let verifier = Verifier::start(&client, tx);
         let refresh = Arc::downgrade(&verifier.refresh);
 
@@ -2129,7 +2129,7 @@ pub(super) mod tests {
 
     /// Waits for an event the check accepts, failing on errors.
     pub(in crate::matrix) async fn wait_for(
-        events: &mut UnboundedReceiver<MatrixEvent>,
+        events: &mut crate::matrix::MatrixEventRx,
         what: &str,
         check: impl FnMut(&MatrixEvent) -> bool,
     ) {
@@ -2141,7 +2141,7 @@ pub(super) mod tests {
     /// As [`wait_for`], but false when it does not come in time: the caller says what
     /// it saw instead.
     pub(in crate::matrix) async fn came(
-        events: &mut UnboundedReceiver<MatrixEvent>,
+        events: &mut crate::matrix::MatrixEventRx,
         what: &str,
         mut check: impl FnMut(&MatrixEvent) -> bool,
     ) -> bool {
@@ -2229,9 +2229,9 @@ pub(super) mod tests {
     struct Pair {
         root: std::path::PathBuf,
         a: MatrixHandle,
-        a_events: UnboundedReceiver<MatrixEvent>,
+        a_events: crate::matrix::MatrixEventRx,
         b: MatrixHandle,
-        b_events: UnboundedReceiver<MatrixEvent>,
+        b_events: crate::matrix::MatrixEventRx,
     }
 
     pub(in crate::matrix) fn worker_paths(root: &std::path::Path, device: &str) -> Paths {
@@ -2252,7 +2252,7 @@ pub(super) mod tests {
         root: &std::path::Path,
         name: &str,
         password: &str,
-    ) -> (MatrixHandle, UnboundedReceiver<MatrixEvent>) {
+    ) -> (MatrixHandle, crate::matrix::MatrixEventRx) {
         let (a, mut a_events) = spawn(worker_paths(root, "a"));
         a.send(MatrixCmd::LoginPassword {
             homeserver: homeserver(),
@@ -2520,7 +2520,7 @@ pub(super) mod tests {
     }
 
     /// The next verification update, skipping other news.
-    async fn next_update(events: &mut UnboundedReceiver<MatrixEvent>, what: &str) -> VerifyUpdate {
+    async fn next_update(events: &mut crate::matrix::MatrixEventRx, what: &str) -> VerifyUpdate {
         let wait = async {
             loop {
                 match events.recv().await.expect("worker stopped") {
@@ -2672,7 +2672,7 @@ pub(super) mod tests {
         /// A's recovery key, if it set up recovery.
         recovery_key: Option<String>,
         b: MatrixHandle,
-        b_events: UnboundedReceiver<MatrixEvent>,
+        b_events: crate::matrix::MatrixEventRx,
     }
 
     /// A sets up cross-signing (and recovery, if asked), B logs in, and A signs B's
@@ -3366,7 +3366,7 @@ pub(super) mod tests {
                 .build()
                 .await
                 .unwrap();
-            let (events, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let (events, _rx) = crate::matrix::matrix_event_channel();
             let mut verifier = Verifier::start(&client, events);
             let (answers, mut answer_rx) = tokio::sync::mpsc::unbounded_channel();
             let saw_cancel = Arc::new(AtomicBool::new(false));

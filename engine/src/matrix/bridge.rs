@@ -48,7 +48,7 @@ use matrix_sdk_ui::eyeball_im::Vector;
 use matrix_sdk_ui::timeline::TimelineItem;
 use serde_json::Value;
 use tokio::sync::broadcast::{self, error::RecvError};
-use tokio::sync::{Notify, mpsc::UnboundedSender, watch};
+use tokio::sync::{Notify, watch};
 
 use super::MatrixEvent;
 use super::left::LeftRooms;
@@ -528,7 +528,7 @@ impl BridgeStates {
         &self,
         client: Client,
         left: LeftRooms,
-        events: UnboundedSender<MatrixEvent>,
+        events: crate::matrix::MatrixEventTx,
         own_refresh: Arc<watch::Sender<u64>>,
         initial_updates: tokio::sync::broadcast::Receiver<matrix_sdk::sync::RoomUpdates>,
     ) -> (BridgeFetcher, BridgeTasks) {
@@ -627,7 +627,7 @@ impl BridgeStates {
         &self,
         client: Client,
         left: LeftRooms,
-        events: UnboundedSender<MatrixEvent>,
+        events: crate::matrix::MatrixEventTx,
         own_refresh: Arc<watch::Sender<u64>>,
         tasks: &mut rt::JoinSet<()>,
     ) -> BridgeFetcher {
@@ -768,7 +768,7 @@ async fn run_fetch_loop(
     client: Client,
     left: LeftRooms,
     notify: Arc<Notify>,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     own_refresh: Arc<watch::Sender<u64>>,
 ) {
     let _alive = FetcherAliveGuard {
@@ -799,7 +799,7 @@ async fn fetch_one(
     client: &Client,
     left: &LeftRooms,
     notify: &Notify,
-    events: &UnboundedSender<MatrixEvent>,
+    events: &crate::matrix::MatrixEventTx,
     own_refresh: &Arc<watch::Sender<u64>>,
     owned_room_id: OwnedRoomId,
 ) {
@@ -1062,7 +1062,7 @@ pub(super) async fn follow_bridges(
     client: Client,
     left: LeftRooms,
     bridges: BridgeStates,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     own_refresh: Arc<watch::Sender<u64>>,
 ) {
     loop {
@@ -1795,7 +1795,7 @@ mod tests {
 
         let client = fake::client(&server).await;
         let left = LeftRooms::default();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = crate::matrix::matrix_event_channel();
         let own_refresh = Arc::new(watch::Sender::new(0u64));
         let mut own_rx = own_refresh.subscribe();
         let states = BridgeStates::default();

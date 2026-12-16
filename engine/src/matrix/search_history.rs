@@ -255,7 +255,7 @@ impl Drop for EndReport {
 /// was told.
 pub(super) struct SearchHistory {
     client: Client,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     rules: Rules,
     /// The number of the run going; a report of another is late and ignored.
     run: u64,
@@ -283,7 +283,7 @@ impl SearchHistory {
     /// [`SearchHistory::caught_up`].
     pub(super) fn new(
         client: Client,
-        events: UnboundedSender<MatrixEvent>,
+        events: crate::matrix::MatrixEventTx,
         enabled: bool,
         index_dir: Option<PathBuf>,
     ) -> Self {
@@ -1011,7 +1011,6 @@ mod tests {
         use matrix_sdk::Client;
         use matrix_sdk::config::SyncSettings;
         use serde_json::{Value, json};
-        use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
         use super::super::{DONE, HistoryRun, INDEXING, REINDEXED, Report, SearchHistory};
         use crate::matrix::spaces::fake::{self, Reply};
@@ -1120,7 +1119,7 @@ mod tests {
         /// the way, in order.
         async fn until(
             history: &mut SearchHistory,
-            events: &mut UnboundedReceiver<MatrixEvent>,
+            events: &mut crate::matrix::MatrixEventRx,
             last: fn(&HistoryRun) -> bool,
         ) -> Vec<HistoryRun> {
             let mut shown = Vec::new();
@@ -1161,7 +1160,7 @@ mod tests {
             )
             .await;
             let client = signed_in(&server, app_options(true)).await;
-            let (events, mut shown) = unbounded_channel();
+            let (events, mut shown) = crate::matrix::matrix_event_channel();
             let mut history = SearchHistory::new(client.clone(), events, true, None);
             assert_eq!(
                 asked_for_messages(&server),
@@ -1200,7 +1199,7 @@ mod tests {
             )
             .await;
             let client = signed_in(&server, app_options(false)).await;
-            let (events, mut shown) = unbounded_channel();
+            let (events, mut shown) = crate::matrix::matrix_event_channel();
             let mut history = SearchHistory::new(client.clone(), events, false, None);
             history.caught_up();
             assert_eq!(
@@ -1234,7 +1233,7 @@ mod tests {
             )
             .await;
             let client = signed_in(&server, WorkerOptions::agent(SecretStoreMode::File)).await;
-            let (events, mut shown) = unbounded_channel();
+            let (events, mut shown) = crate::matrix::matrix_event_channel();
             let mut history = SearchHistory::new(client.clone(), events, true, None);
             history.caught_up();
             let seen = until(&mut history, &mut shown, |run| *run == HistoryRun::Stopped).await;
@@ -1253,7 +1252,7 @@ mod tests {
             )
             .await;
             let client = signed_in(&server, app_options(true)).await;
-            let (events, mut shown) = unbounded_channel();
+            let (events, mut shown) = crate::matrix::matrix_event_channel();
             let mut history = SearchHistory::new(client.clone(), events, true, None);
             history.caught_up();
             tokio::time::timeout(Duration::from_secs(10), async {
@@ -1317,7 +1316,7 @@ mod tests {
                 fake::Server::answering(rooms(vec![message("$own", fake::ME)], vec![]), older)
                     .await;
             let client = signed_in(&server, app_options(true)).await;
-            let (events, mut shown) = unbounded_channel();
+            let (events, mut shown) = crate::matrix::matrix_event_channel();
             let mut history = SearchHistory::new(client.clone(), events, true, None);
             history.caught_up();
             until(&mut history, &mut shown, |run| {
@@ -1392,7 +1391,7 @@ mod tests {
             let (root, paths) = super::server::profile("history-marks");
             let dir = paths.search_dir();
             let session = |client: &Client, settle: Duration| {
-                let (events, shown) = unbounded_channel();
+                let (events, shown) = crate::matrix::matrix_event_channel();
                 let mut history =
                     SearchHistory::new(client.clone(), events, true, Some(dir.clone()));
                 history.settle = settle;
@@ -1461,7 +1460,7 @@ mod tests {
             for mark in [INDEXING, DONE, REINDEXED] {
                 std::fs::write(dir.join(mark), b"").unwrap();
             }
-            let (events, mut shown) = unbounded_channel();
+            let (events, mut shown) = crate::matrix::matrix_event_channel();
             let mut history = SearchHistory::new(client.clone(), events, true, Some(dir.clone()));
             history.start_delay = Duration::from_secs(3600);
             history.settle = Duration::from_secs(3600);
@@ -1489,7 +1488,7 @@ mod tests {
             let server = fake::Server::answering(three_rooms(), Box::new(failing)).await;
             let client = signed_in(&server, app_options(true)).await;
             let (root, dir) = marked("history-failing", &[DONE, REINDEXED]);
-            let (events, mut shown) = unbounded_channel();
+            let (events, mut shown) = crate::matrix::matrix_event_channel();
             let mut history = SearchHistory::new(client.clone(), events, true, Some(dir));
             let started = std::time::Instant::now();
             history.caught_up();
@@ -1516,7 +1515,7 @@ mod tests {
             .await;
             let client = signed_in(&server, app_options(true)).await;
             let (root, dir) = marked("history-stopped", &[DONE, REINDEXED]);
-            let (events, _shown) = unbounded_channel();
+            let (events, _shown) = crate::matrix::matrix_event_channel();
             let mut history = SearchHistory::new(client.clone(), events, true, Some(dir.clone()));
             history.caught_up();
             tokio::time::timeout(Duration::from_secs(10), async {
@@ -1570,7 +1569,7 @@ mod tests {
             .await;
             let client = signed_in(&server, app_options(true)).await;
             let (root, dir) = marked("history-failed-first", &[]);
-            let (events, mut shown) = unbounded_channel();
+            let (events, mut shown) = crate::matrix::matrix_event_channel();
             let mut history = SearchHistory::new(client.clone(), events, true, Some(dir.clone()));
             history.caught_up();
             until(&mut history, &mut shown, |run| {
@@ -1596,7 +1595,7 @@ mod tests {
             .await;
             let client = signed_in(&server, app_options(true)).await;
             let (root, dir) = marked("history-outage-first", &[]);
-            let (events, mut shown) = unbounded_channel();
+            let (events, mut shown) = crate::matrix::matrix_event_channel();
             let mut history = SearchHistory::new(client.clone(), events, true, Some(dir.clone()));
             history.caught_up();
             history.offline();
@@ -1695,7 +1694,6 @@ mod tests {
         use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
         use matrix_sdk::ruma::events::room::topic::RoomTopicEventContent;
         use matrix_sdk::ruma::{OwnedEventId, OwnedRoomId};
-        use tokio::sync::mpsc::UnboundedReceiver;
 
         use super::super::HistoryRun;
         use crate::matrix::{MatrixCmd, MatrixEvent, MatrixHandle, spawn_app};
@@ -1820,7 +1818,7 @@ mod tests {
 
         /// The worker's events until `found` picks one, within `secs`.
         pub(super) async fn until<T>(
-            events: &mut UnboundedReceiver<MatrixEvent>,
+            events: &mut crate::matrix::MatrixEventRx,
             secs: u64,
             what: &str,
             mut found: impl FnMut(MatrixEvent) -> Option<T>,
@@ -1845,7 +1843,7 @@ mod tests {
         /// How many messages a search for `query` finds.
         pub(super) async fn found(
             handle: &MatrixHandle,
-            events: &mut UnboundedReceiver<MatrixEvent>,
+            events: &mut crate::matrix::MatrixEventRx,
             generation: u64,
             query: &str,
         ) -> usize {
@@ -1871,7 +1869,7 @@ mod tests {
 
         pub(super) async fn shut_down(
             handle: MatrixHandle,
-            mut events: UnboundedReceiver<MatrixEvent>,
+            mut events: crate::matrix::MatrixEventRx,
         ) {
             handle.send(MatrixCmd::Shutdown);
             while events.recv().await.is_some() {}
@@ -2058,7 +2056,6 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
         use tokio::net::{TcpListener, TcpStream};
-        use tokio::sync::mpsc::UnboundedReceiver;
 
         use super::super::HistoryRun;
         use super::server::{
@@ -2475,7 +2472,7 @@ mod tests {
         /// For each room, the deepest of its marks that a search finds (0: none).
         async fn reached(
             handle: &MatrixHandle,
-            events: &mut UnboundedReceiver<MatrixEvent>,
+            events: &mut crate::matrix::MatrixEventRx,
             generation: &mut u64,
             stamp: u128,
         ) -> Vec<usize> {
@@ -2509,7 +2506,7 @@ mod tests {
         /// at a time, in a task of its own, so the index can lag behind the run.
         async fn until_indexed(
             handle: &MatrixHandle,
-            events: &mut UnboundedReceiver<MatrixEvent>,
+            events: &mut crate::matrix::MatrixEventRx,
             generation: &mut u64,
             stamp: u128,
         ) -> String {
@@ -2538,7 +2535,7 @@ mod tests {
         /// `start`. Other events are dropped meanwhile.
         async fn until_quiet(
             relay: &Relay,
-            events: &mut UnboundedReceiver<MatrixEvent>,
+            events: &mut crate::matrix::MatrixEventRx,
             start: Instant,
             quiet: Duration,
         ) -> Duration {
@@ -2559,7 +2556,7 @@ mod tests {
         }
 
         /// Until the run is done; how long it went from `Running`.
-        async fn until_done(events: &mut UnboundedReceiver<MatrixEvent>) -> Duration {
+        async fn until_done(events: &mut crate::matrix::MatrixEventRx) -> Duration {
             let mut running = None;
             until(events, 60 * 60, "the run's end", |event| match event {
                 MatrixEvent::SearchHistory(HistoryRun::Running { .. }) => {

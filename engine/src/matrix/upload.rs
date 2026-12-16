@@ -15,7 +15,6 @@ use matrix_sdk::ruma::events::room::message::TextMessageEventContent;
 use matrix_sdk::ruma::{OwnedEventId, UInt};
 use matrix_sdk::{Client, QueueWedgeError};
 use matrix_sdk_ui::timeline::{AttachmentConfig, AttachmentSource, Timeline};
-use tokio::sync::mpsc::UnboundedSender;
 
 use super::MatrixEvent;
 use super::big_upload::SentNotes;
@@ -151,7 +150,7 @@ pub(super) type Prepare =
 
 pub struct Uploads {
     client: Client,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     prepare: Prepare,
     /// The background loop that learns the server's size limit; stopped immediately on
     /// exit so an offline retry sleep never delays shutdown.
@@ -176,7 +175,7 @@ async fn drain_set(tasks: &mut JoinSet<()>, wait: Duration) {
 }
 
 impl Uploads {
-    pub fn new(client: Client, events: UnboundedSender<MatrixEvent>) -> Self {
+    pub fn new(client: Client, events: crate::matrix::MatrixEventTx) -> Self {
         // The browser's fetch tells nothing of an upload's progress: the SDK would read
         // each file back from its store only to learn its size (twice for a video with a
         // poster), for a figure that moves when a part is done. "uploading…" instead
@@ -554,7 +553,7 @@ mod tests {
             .build()
             .await
             .unwrap();
-        let (events, _answers) = tokio::sync::mpsc::unbounded_channel();
+        let (events, _answers) = crate::matrix::matrix_event_channel();
         let mut big = BigUploads::new(client.clone(), events.clone());
         let fence = Arc::new(AtomicBool::new(false));
         big.set_write_fence(Arc::clone(&fence));

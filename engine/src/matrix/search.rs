@@ -25,7 +25,6 @@ use matrix_sdk::ruma::events::{
 use matrix_sdk::ruma::{EventId, OwnedRoomId, OwnedUserId, RoomId, UserId};
 use matrix_sdk::{Client, Room};
 use matrix_sdk_base::event_cache::store::EventCacheStoreLockState;
-use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::watch;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -123,7 +122,7 @@ pub(crate) async fn prune_search_dir_off_loop(_search_dir: &Path, _joined: HashS
 
 pub(super) struct Searcher {
     client: Client,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     ignored: watch::Receiver<IgnoredSet>,
     left: LeftRooms,
     task: Option<JoinHandle<()>>,
@@ -132,7 +131,7 @@ pub(super) struct Searcher {
 impl Searcher {
     pub(super) fn new(
         client: Client,
-        events: UnboundedSender<MatrixEvent>,
+        events: crate::matrix::MatrixEventTx,
         ignored: watch::Receiver<IgnoredSet>,
         left: LeftRooms,
     ) -> Self {
@@ -222,7 +221,7 @@ async fn try_decrypt_utd(room: &Room, event: &TimelineEvent) -> Option<TimelineE
 #[cfg(not(target_family = "wasm"))]
 async fn run_search(
     client: Client,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     ignored: watch::Receiver<IgnoredSet>,
     left: &LeftRooms,
     generation: u64,
@@ -328,7 +327,7 @@ async fn run_search(
 #[cfg(target_family = "wasm")]
 async fn run_search(
     _client: Client,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     _ignored: watch::Receiver<IgnoredSet>,
     _left: &LeftRooms,
     generation: u64,
@@ -762,7 +761,6 @@ mod tests {
     use matrix_sdk::ruma::events::InitialStateEvent;
     use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
     use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
-    use tokio::sync::mpsc::UnboundedReceiver;
 
     use super::*;
     use crate::matrix::left::testing::{BOB, Server};
@@ -1015,7 +1013,7 @@ mod tests {
 
     async fn run_search_cmd(
         handle: &MatrixHandle,
-        events: &mut UnboundedReceiver<MatrixEvent>,
+        events: &mut crate::matrix::MatrixEventRx,
         generation: u64,
         query: &str,
     ) -> (Vec<SearchHit>, Option<String>) {
@@ -1052,7 +1050,7 @@ mod tests {
 
     async fn poll_search_until(
         handle: &MatrixHandle,
-        events: &mut UnboundedReceiver<MatrixEvent>,
+        events: &mut crate::matrix::MatrixEventRx,
         gen_counter: &mut u64,
         query: &str,
         what: &str,

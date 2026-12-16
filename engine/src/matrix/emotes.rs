@@ -19,7 +19,7 @@ use matrix_sdk::{Client, Room, RoomState};
 use matrix_sdk_ui::image_packs::{ImagePack, image_packs};
 use matrix_sdk_ui::spaces::SpaceService;
 use serde_json::Value;
-use tokio::sync::{Notify, mpsc::UnboundedSender};
+use tokio::sync::Notify;
 
 use super::MatrixEvent;
 use super::left::LeftRooms;
@@ -591,7 +591,7 @@ fn lock(state: &Mutex<CacheState>) -> MutexGuard<'_, CacheState> {
 /// Loads the packs when asked to, and again when they change.
 pub(super) struct EmoteManager {
     client: Client,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     state: Arc<Mutex<CacheState>>,
     poke: Arc<Notify>,
     manage_refresh: Arc<Refresh>,
@@ -602,7 +602,7 @@ pub(super) struct EmoteManager {
 impl EmoteManager {
     pub fn new(
         client: Client,
-        events: UnboundedSender<MatrixEvent>,
+        events: crate::matrix::MatrixEventTx,
         left: LeftRooms,
         space_service: Arc<SpaceService>,
         manage_refresh: Arc<Refresh>,

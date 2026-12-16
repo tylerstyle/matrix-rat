@@ -767,7 +767,7 @@ mod input {
 fn drain_matrix_events(
     first: MatrixEvent,
     held: &mut external_editor::HeldEvents,
-    events: Option<&mut tokio::sync::mpsc::UnboundedReceiver<MatrixEvent>>,
+    events: Option<&mut crate::matrix::MatrixEventRx>,
     app: &mut App,
 ) -> bool {
     drain_matrix_events_with(first, held, events, app, DRAIN_MAX_MATRIX, DRAIN_BUDGET)
@@ -776,7 +776,7 @@ fn drain_matrix_events(
 fn drain_matrix_events_with(
     first: MatrixEvent,
     held: &mut external_editor::HeldEvents,
-    events: Option<&mut tokio::sync::mpsc::UnboundedReceiver<MatrixEvent>>,
+    events: Option<&mut crate::matrix::MatrixEventRx>,
     app: &mut App,
     max_events: usize,
     budget: Duration,
@@ -864,7 +864,7 @@ const WORKER_CLIENT_FENCE_POLL: Duration = Duration::from_millis(50);
 
 struct WorkerLoopState {
     matrix: Option<matrix::MatrixHandle>,
-    events: Option<tokio::sync::mpsc::UnboundedReceiver<MatrixEvent>>,
+    events: Option<crate::matrix::MatrixEventRx>,
     alive: bool,
     held: external_editor::HeldEvents,
     budget: WorkerRestartBudget,
@@ -928,10 +928,7 @@ impl WorkerLoopState {
         spawn_fn: F,
     ) -> bool
     where
-        F: FnOnce() -> (
-            matrix::MatrixHandle,
-            tokio::sync::mpsc::UnboundedReceiver<MatrixEvent>,
-        ),
+        F: FnOnce() -> (matrix::MatrixHandle, crate::matrix::MatrixEventRx),
     {
         if let Some(slot) = &self.dying_client
             && slot.is_alive()
@@ -973,7 +970,7 @@ impl WorkerLoopState {
 /// before the main loop starts, so the worker is never dropped mid-store-write.
 async fn stop_worker_early(
     matrix: Option<matrix::MatrixHandle>,
-    matrix_events: Option<tokio::sync::mpsc::UnboundedReceiver<MatrixEvent>>,
+    matrix_events: Option<crate::matrix::MatrixEventRx>,
 ) {
     if let Some(matrix) = matrix {
         matrix.shut_down();
@@ -1604,7 +1601,7 @@ async fn save_draft_after_panic(
 async fn wait_for_text_answers(
     app: &mut App,
     held: &mut external_editor::HeldEvents,
-    events: &mut tokio::sync::mpsc::UnboundedReceiver<MatrixEvent>,
+    events: &mut crate::matrix::MatrixEventRx,
     wait: Duration,
 ) {
     let answered = async {
@@ -1623,7 +1620,7 @@ async fn wait_for_text_answers(
 async fn drain_at_close(
     app: &mut App,
     held: &mut external_editor::HeldEvents,
-    events: &mut tokio::sync::mpsc::UnboundedReceiver<MatrixEvent>,
+    events: &mut crate::matrix::MatrixEventRx,
 ) {
     while let Some(event) = external_editor::next_matrix_event(held, Some(&mut *events)).await {
         if matches!(event, MatrixEvent::LoggedOut) {
@@ -2492,7 +2489,7 @@ mod tests {
         }
         assert_eq!(saved, ["the notes"]);
         assert!(app.texts_out());
-        let (worker, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let (worker, mut events) = crate::matrix::matrix_event_channel();
         worker
             .send(MatrixEvent::FilesSent(send.expect("the files")))
             .unwrap();
@@ -2569,7 +2566,7 @@ mod tests {
         let (sent, saved) = drafts_saved(&mut commands);
         assert_eq!(saved, ["hello"]);
         assert!(app.texts_out());
-        let (worker, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let (worker, mut events) = crate::matrix::matrix_event_channel();
         worker
             .send(MatrixEvent::TextQueued(sent.expect("the message")))
             .unwrap();
@@ -2612,7 +2609,7 @@ mod tests {
         app.composer.set_selection(Some((0, 5)));
         let mut held = super::external_editor::HeldEvents::default();
         held.push(MatrixEvent::LoggedOut);
-        let (worker, mut events) = tokio::sync::mpsc::unbounded_channel::<MatrixEvent>();
+        let (worker, mut events) = crate::matrix::matrix_event_channel();
         drop(worker);
         super::drain_at_close(&mut app, &mut held, &mut events).await;
         assert_eq!(app.composer.selection(), None);
@@ -2646,7 +2643,7 @@ mod tests {
 
         // 1. With no older held events, `first` is coalesced with a newer snapshot of the
         //    same generation already waiting in the channel before `on_matrix` runs.
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = crate::matrix::matrix_event_channel();
         let mut held = super::external_editor::HeldEvents::default();
         let rev_before = app.timeline_rev;
         tx.send(timeline("2", "fresh")).unwrap();
@@ -2861,7 +2858,7 @@ mod tests {
             crate::theme::ColorScheme::Dark,
         );
         let mut held = super::external_editor::HeldEvents::default();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = crate::matrix::matrix_event_channel();
 
         // Direct WorkerCrashed returns true immediately.
         assert!(super::drain_matrix_events(
@@ -2905,7 +2902,7 @@ mod tests {
             .await
             .unwrap();
         handle.client_slot().set_for_test(&client);
-        let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_tx, rx) = crate::matrix::matrix_event_channel();
 
         let mut app = App::new_in_scheme(
             &Config::default(),
@@ -2937,7 +2934,7 @@ mod tests {
         let spawned = worker.try_respawn_with(&paths, &mut app, t_backoff, || {
             spawns += 1;
             let (h, _c) = crate::matrix::MatrixHandle::for_test();
-            let (_tx, r) = tokio::sync::mpsc::unbounded_channel();
+            let (_tx, r) = crate::matrix::matrix_event_channel();
             (h, r)
         });
         assert!(!spawned, "must not respawn while old Client is still alive");
@@ -2954,7 +2951,7 @@ mod tests {
         let spawned = worker.try_respawn_with(&paths, &mut app, t_expired, || {
             spawns += 1;
             let (h, _c) = crate::matrix::MatrixHandle::for_test();
-            let (_tx, r) = tokio::sync::mpsc::unbounded_channel();
+            let (_tx, r) = crate::matrix::matrix_event_channel();
             (h, r)
         });
         assert!(!spawned);
@@ -2968,7 +2965,7 @@ mod tests {
             worker.try_respawn_with(&paths, &mut app, t_expired + Duration::from_secs(1), || {
                 spawns += 1;
                 let (h, _c) = crate::matrix::MatrixHandle::for_test();
-                let (_tx, r) = tokio::sync::mpsc::unbounded_channel();
+                let (_tx, r) = crate::matrix::matrix_event_channel();
                 (h, r)
             });
         assert!(spawned, "respawn must succeed once previous Client drops");

@@ -3,7 +3,6 @@
 //! names a room, an event, a file or a path.
 
 use matrix_sdk::{Client, MediaType};
-use tokio::sync::mpsc;
 
 use super::MatrixEvent;
 use crate::doctor::{MediaCacheMetrics, MediaKindUsage, StoreSizes};
@@ -14,7 +13,7 @@ use crate::logsafe;
 /// moment later. A failure is said as `None` and logged by its kind alone.
 pub(super) async fn measure_stores(
     client: Client,
-    events: mpsc::UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     generation: u64,
 ) {
     let sizes = match client.get_store_sizes().await {

@@ -13,7 +13,6 @@ use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{EventId, OwnedEventId, OwnedRoomId, OwnedUserId, UserId};
 use matrix_sdk::sync::Notification;
 use matrix_sdk::{Client, Room};
-use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::watch;
 
 use super::MatrixEvent;
@@ -55,7 +54,7 @@ const SETTLE: Duration = Duration::from_secs(20);
 
 #[derive(Default)]
 struct WatchState {
-    events: Option<UnboundedSender<MatrixEvent>>,
+    events: Option<crate::matrix::MatrixEventTx>,
     /// When the first room list arrived: the session is up from then on.
     armed: Option<crate::time::Instant>,
     /// Rooms whose invitation has been announced.
@@ -86,7 +85,7 @@ impl Drop for Watch {
 /// Registers the handler for this session.
 pub async fn watch(
     client: &Client,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     ignored: watch::Receiver<IgnoredSet>,
     left: LeftRooms,
 ) -> Watch {
@@ -973,7 +972,7 @@ mod tests {
     /// the whole program.
     #[test]
     fn a_watch_whose_lock_was_poisoned_still_arms_and_lets_go_of_the_channel() {
-        let (events, _answers) = tokio::sync::mpsc::unbounded_channel();
+        let (events, _answers) = crate::matrix::matrix_event_channel();
         let state = std::sync::Arc::new(std::sync::Mutex::new(WatchState {
             events: Some(events),
             ..WatchState::default()

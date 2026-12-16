@@ -72,8 +72,6 @@ pub async fn forget(client: &Client, room_id: &str, threads: &[String]) -> Resul
 mod tests {
     use std::time::Duration;
 
-    use tokio::sync::mpsc::UnboundedReceiver;
-
     use crate::matrix::{MatrixCmd, MatrixEvent, MatrixHandle, spawn};
     use crate::paths::Paths;
 
@@ -81,7 +79,7 @@ mod tests {
     /// test room and returns its id with the draft the worker reports for it.
     async fn open_first_room(
         handle: &MatrixHandle,
-        events: &mut UnboundedReceiver<MatrixEvent>,
+        events: &mut crate::matrix::MatrixEventRx,
     ) -> (String, String) {
         let wait = async {
             let mut opened: Option<String> = None;
@@ -125,7 +123,7 @@ mod tests {
             .expect("timed out waiting for the room's draft")
     }
 
-    async fn shut_down(handle: MatrixHandle, mut events: UnboundedReceiver<MatrixEvent>) {
+    async fn shut_down(handle: MatrixHandle, mut events: crate::matrix::MatrixEventRx) {
         handle.send(MatrixCmd::Shutdown);
         drop(handle);
         while events.recv().await.is_some() {}

@@ -24,7 +24,6 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UnixListener;
 use tokio::signal::unix::{Signal, SignalKind, signal};
-use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
@@ -432,7 +431,7 @@ impl Watch {
 /// The one place that talks to the worker.
 pub struct Hub {
     matrix: MatrixHandle,
-    events: UnboundedReceiver<MatrixEvent>,
+    events: crate::matrix::MatrixEventRx,
     requests: mpsc::Receiver<HubRequest>,
     /// Turns true (or closes) when `serve` is stopping.
     closed: watch::Receiver<bool>,
@@ -479,7 +478,7 @@ impl Hub {
     /// `closed`: turns true, or closes, when `serve` is stopping.
     pub fn new(
         matrix: MatrixHandle,
-        events: UnboundedReceiver<MatrixEvent>,
+        events: crate::matrix::MatrixEventRx,
         limits: Limits,
         closed: watch::Receiver<bool>,
     ) -> (Self, HubHandle) {
@@ -1374,7 +1373,7 @@ impl Served {
     /// serves. On failure the worker has been told to stop.
     pub async fn begin(
         matrix: MatrixHandle,
-        events: UnboundedReceiver<MatrixEvent>,
+        events: crate::matrix::MatrixEventRx,
         socket: &Path,
         limits: Limits,
     ) -> Result<Self, StartError> {

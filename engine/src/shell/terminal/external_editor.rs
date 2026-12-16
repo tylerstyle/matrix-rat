@@ -10,8 +10,6 @@
 
 use std::time::Duration;
 
-use tokio::sync::mpsc::UnboundedReceiver;
-
 use crate::app::App;
 use crate::editor::{Editor, Kept, Outcome, Sent};
 use crate::matrix::MatrixEvent;
@@ -115,7 +113,7 @@ fn kept_message(kept: &Kept) -> String {
 /// Nothing is handed to the app here. `events` is `None` in the demo.
 pub async fn hold_events_while<T>(
     editor: impl Future<Output = T>,
-    events: Option<&mut UnboundedReceiver<MatrixEvent>>,
+    events: Option<&mut crate::matrix::MatrixEventRx>,
     held: &mut HeldEvents,
 ) -> T {
     let Some(events) = events else {
@@ -144,7 +142,7 @@ pub async fn hold_events_while<T>(
 /// first, in its order, then the channel. Never ends for the demo, which has no worker.
 pub async fn next_matrix_event(
     held: &mut HeldEvents,
-    events: Option<&mut UnboundedReceiver<MatrixEvent>>,
+    events: Option<&mut crate::matrix::MatrixEventRx>,
 ) -> Option<MatrixEvent> {
     if let Some(event) = held.pop() {
         return Some(event);
@@ -445,7 +443,7 @@ mod tests {
     /// place of the first; every other event is held as it came, in order.
     #[tokio::test]
     async fn while_the_editor_runs_each_snapshot_is_held_once_and_the_rest_in_order() {
-        let (worker, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let (worker, mut events) = crate::matrix::matrix_event_channel();
         let (done, wait) = std::sync::mpsc::channel::<()>();
         // The editor: a thread that blocks until the worker below has said everything.
         let editor = tokio::task::spawn_blocking(move || {
@@ -617,7 +615,7 @@ mod tests {
     /// channel has.
     #[tokio::test]
     async fn what_was_held_comes_before_the_channel() {
-        let (worker, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let (worker, mut events) = crate::matrix::matrix_event_channel();
         let mut held = HeldEvents::default();
         held.push(failed(1));
         held.push(failed(2));

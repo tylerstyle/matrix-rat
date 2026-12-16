@@ -7,7 +7,6 @@ use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::sync::mpsc::unbounded_channel;
 
 use super::*;
 use crate::agent::client::{ClientError, Conn, Listener};
@@ -807,7 +806,7 @@ async fn without_a_session_serve_does_not_start_and_tries_no_login() {
         let dir = Dir::new(name);
         let socket = dir.path().join("run").join("t.sock");
         let (matrix, mut commands) = MatrixHandle::for_test();
-        let (events, received) = unbounded_channel();
+        let (events, received) = crate::matrix::matrix_event_channel();
         let expected = match event {
             Some(MatrixEvent::Blocked { hold, reason }) => {
                 events.send(MatrixEvent::Blocked { hold, reason }).unwrap();
@@ -847,7 +846,7 @@ async fn a_socket_that_cannot_be_made_stops_the_worker() {
     std::fs::write(dir.path().join("run"), "in the way").unwrap();
     let socket = dir.path().join("run").join("t.sock");
     let (matrix, mut commands) = MatrixHandle::for_test();
-    let (events, received) = unbounded_channel();
+    let (events, received) = crate::matrix::matrix_event_channel();
     events
         .send(MatrixEvent::LoggedIn {
             user_id: BOT.into(),
@@ -1166,7 +1165,7 @@ fn the_debug_output_of_the_hub_holds_nothing_private() {
         "example.org",
     ];
     let (matrix, _commands) = MatrixHandle::for_test();
-    let (_events, received) = unbounded_channel();
+    let (_events, received) = crate::matrix::matrix_event_channel();
     let (_closing, closed) = watch::channel(false);
     let (mut hub, _handle) = Hub::new(matrix, received, quick(), closed);
     let mut held = Vec::new();
@@ -1318,7 +1317,7 @@ async fn accepted_connections_run_inside_survivable_task_scope() {
 async fn worker_crashed_and_eof_refuse_listeners_and_requests_with_stopping() {
     for send_crash_event in [true, false] {
         let (matrix, _commands) = MatrixHandle::for_test();
-        let (events_tx, events_rx) = unbounded_channel();
+        let (events_tx, events_rx) = crate::matrix::matrix_event_channel();
         let (_closing, closed) = watch::channel(false);
         let (mut hub, handle) = Hub::new(matrix, events_rx, quick(), closed);
 

@@ -177,7 +177,7 @@ struct DetachedForward {
 
 pub struct Timelines {
     client: Client,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     /// Most recently used last.
     cache: VecDeque<Cached>,
     /// The cache keys of what is shown: the open room, and the open thread in it. Their
@@ -254,7 +254,7 @@ pub struct Timelines {
 impl Timelines {
     pub fn new(
         client: Client,
-        events: UnboundedSender<MatrixEvent>,
+        events: crate::matrix::MatrixEventTx,
         ignored: watch::Receiver<IgnoredSet>,
         own_refresh: watch::Receiver<u64>,
         own_room_names: super::people::OwnRoomNames,
@@ -3457,7 +3457,7 @@ impl UnreadFlags {
     const TRUST_SENT: std::time::Duration = std::time::Duration::from_secs(30);
 
     /// Ends when the last copy of the handle is dropped, or at [`Self::stop`].
-    fn start(events: UnboundedSender<MatrixEvent>, left: super::left::LeftRooms) -> Self {
+    fn start(events: crate::matrix::MatrixEventTx, left: super::left::LeftRooms) -> Self {
         use matrix_sdk::ruma::events::marked_unread::MarkedUnreadEventContent;
         let (queue, mut wanted) = tokio::sync::mpsc::unbounded_channel::<(Room, bool)>();
         let task = rt::spawn(async move {
@@ -3945,7 +3945,7 @@ async fn forward(
     timeline: Arc<Timeline>,
     room_id: String,
     generation: u64,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     thread: Option<String>,
     read_marks: threads::ReadMarks,
     detached: Option<DetachedForward>,
@@ -4676,11 +4676,8 @@ mod tests {
     fn timelines_of(
         client: matrix_sdk::Client,
         left: &crate::matrix::left::LeftRooms,
-    ) -> (
-        super::Timelines,
-        tokio::sync::mpsc::UnboundedReceiver<crate::matrix::MatrixEvent>,
-    ) {
-        let (events, received) = tokio::sync::mpsc::unbounded_channel();
+    ) -> (super::Timelines, crate::matrix::MatrixEventRx) {
+        let (events, received) = crate::matrix::matrix_event_channel();
         let (_, ignored) = tokio::sync::watch::channel(super::IgnoredSet::default());
         let (_, own_refresh) = tokio::sync::watch::channel(0);
         let timelines = super::Timelines::new(
@@ -5261,7 +5258,7 @@ mod tests {
         client.sync_once(SyncSettings::default()).await.unwrap();
 
         let left = LeftRooms::default();
-        let (event_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let (event_tx, mut events) = crate::matrix::matrix_event_channel();
         // Keep the watch senders alive so `forward` stays in its select loop.
         let (_ignored_tx, ignored) = tokio::sync::watch::channel(super::IgnoredSet::default());
         let (_own_refresh_tx, own_refresh) = tokio::sync::watch::channel(0);
@@ -5393,9 +5390,9 @@ mod tests {
     async fn a_command_for_another_thread_keeps_the_shown_thread() {
         use std::sync::Arc;
 
+        use crate::matrix::MatrixCmd;
         use crate::matrix::left::LeftRooms;
         use crate::matrix::spaces::fake;
-        use crate::matrix::{MatrixCmd, MatrixEvent};
         use matrix_sdk::authentication::SessionTokens;
         use matrix_sdk::authentication::matrix::MatrixSession;
         use matrix_sdk::{AuthSession, Client, SessionMeta};
@@ -5459,7 +5456,7 @@ mod tests {
             .unwrap();
         client.sync_once(SyncSettings::default()).await.unwrap();
 
-        let (event_tx, _events) = tokio::sync::mpsc::unbounded_channel::<MatrixEvent>();
+        let (event_tx, _events) = crate::matrix::matrix_event_channel();
         let (_ignored_tx, ignored) = tokio::sync::watch::channel(super::IgnoredSet::default());
         let (_own_refresh_tx, own_refresh) = tokio::sync::watch::channel(0);
         let mut timelines = super::Timelines::new(
@@ -5592,7 +5589,7 @@ mod tests {
 
         let (mut timelines, mut events, _watches) =
             live_timelines_of(client.clone(), &LeftRooms::default());
-        let wait_body = async |events: &mut tokio::sync::mpsc::UnboundedReceiver<MatrixEvent>,
+        let wait_body = async |events: &mut crate::matrix::MatrixEventRx,
                                want_room: &str,
                                want_gen: u64,
                                needle: &str| {
@@ -5709,13 +5706,13 @@ mod tests {
         left: &crate::matrix::left::LeftRooms,
     ) -> (
         super::Timelines,
-        tokio::sync::mpsc::UnboundedReceiver<crate::matrix::MatrixEvent>,
+        crate::matrix::MatrixEventRx,
         (
             tokio::sync::watch::Sender<super::IgnoredSet>,
             tokio::sync::watch::Sender<u64>,
         ),
     ) {
-        let (events, received) = tokio::sync::mpsc::unbounded_channel();
+        let (events, received) = crate::matrix::matrix_event_channel();
         let (ignored_tx, ignored) = tokio::sync::watch::channel(super::IgnoredSet::default());
         let (own_refresh_tx, own_refresh) = tokio::sync::watch::channel(0);
         let timelines = super::Timelines::new(
@@ -5759,7 +5756,7 @@ mod tests {
     }
 
     async fn wait_for_timeline(
-        events: &mut tokio::sync::mpsc::UnboundedReceiver<crate::matrix::MatrixEvent>,
+        events: &mut crate::matrix::MatrixEventRx,
         want_room: &str,
         want_gen: u64,
         needle: &str,
@@ -5793,7 +5790,7 @@ mod tests {
     }
 
     async fn wait_for_restored_timeline(
-        events: &mut tokio::sync::mpsc::UnboundedReceiver<crate::matrix::MatrixEvent>,
+        events: &mut crate::matrix::MatrixEventRx,
         want_room: &str,
         want_gen: u64,
         needle: &str,
@@ -6628,7 +6625,7 @@ mod tests {
         crate::matrix::spaces::fake::Server,
         matrix_sdk::Client,
         super::Timelines,
-        tokio::sync::mpsc::UnboundedReceiver<crate::matrix::MatrixEvent>,
+        crate::matrix::MatrixEventRx,
         (
             tokio::sync::watch::Sender<super::IgnoredSet>,
             tokio::sync::watch::Sender<u64>,
@@ -6645,7 +6642,7 @@ mod tests {
 
     /// The first timeline of `room` under `generation` that `ready` accepts.
     pub(super) async fn timeline_where(
-        events: &mut tokio::sync::mpsc::UnboundedReceiver<crate::matrix::MatrixEvent>,
+        events: &mut crate::matrix::MatrixEventRx,
         room: &str,
         generation: u64,
         ready: impl Fn(&[crate::model::Message]) -> bool,
@@ -8333,7 +8330,7 @@ mod tests {
         // Waits for a room list in which the room is marked or not, as wanted.
         // `None` for the room: any joined room that both clients know.
         async fn listed(
-            events: &mut tokio::sync::mpsc::UnboundedReceiver<MatrixEvent>,
+            events: &mut crate::matrix::MatrixEventRx,
             other: &Client,
             room_id: Option<&str>,
             marked: bool,
@@ -8592,7 +8589,7 @@ mod tests {
         // Waits for messages of the room, as asked for with `generation`, that
         // `check` accepts.
         async fn until<T>(
-            events: &mut tokio::sync::mpsc::UnboundedReceiver<MatrixEvent>,
+            events: &mut crate::matrix::MatrixEventRx,
             generation: u64,
             what: &str,
             check: impl Fn(&[Message]) -> Option<T>,
@@ -9438,7 +9435,7 @@ mod tests {
         };
         // Waits for upload `upload` to be where `at` says.
         async fn until(
-            events: &mut tokio::sync::mpsc::UnboundedReceiver<MatrixEvent>,
+            events: &mut crate::matrix::MatrixEventRx,
             upload: u64,
             at: impl Fn(&BigUploadState) -> bool,
         ) {
@@ -9509,7 +9506,7 @@ mod tests {
             [(ROOM, "two.pdf", 1000), (ROOM, "four.pdf", 1000)]
         );
         // Once the app has told of them, nothing more.
-        let (answers, _) = tokio::sync::mpsc::unbounded_channel();
+        let (answers, _) = crate::matrix::matrix_event_channel();
         crate::matrix::big_upload::BigUploads::new(client.clone(), answers)
             .told()
             .await;
@@ -10079,7 +10076,7 @@ mod tests {
 
         async fn run_case(
             timelines: &mut super::Timelines,
-            events: &mut tokio::sync::mpsc::UnboundedReceiver<MatrixEvent>,
+            events: &mut crate::matrix::MatrixEventRx,
             req: u64,
             ts_ms: u64,
         ) -> std::result::Result<String, DateJumpError> {
@@ -11279,7 +11276,7 @@ mod tests {
             .unwrap();
         client.sync_once(SyncSettings::default()).await.unwrap();
 
-        let (event_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let (event_tx, mut events) = crate::matrix::matrix_event_channel();
         let (_ignored_tx, ignored) = tokio::sync::watch::channel(super::IgnoredSet::default());
         let (_own_refresh_tx, own_refresh) = tokio::sync::watch::channel(0);
         let mut timelines = super::Timelines::new(
@@ -11304,7 +11301,7 @@ mod tests {
             .await;
 
         async fn next_forward_result(
-            rx: &mut tokio::sync::mpsc::UnboundedReceiver<MatrixEvent>,
+            rx: &mut crate::matrix::MatrixEventRx,
         ) -> (String, Result<(), String>) {
             loop {
                 let ev = rx.recv().await.expect("event channel open");

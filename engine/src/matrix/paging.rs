@@ -10,7 +10,6 @@ use std::time::Duration;
 use futures::pin_mut;
 use matrix_sdk::SendOutsideWasm;
 use matrix_sdk_ui::timeline::{Error as TimelineError, Timeline};
-use tokio::sync::mpsc::UnboundedSender;
 
 use super::MatrixEvent;
 use crate::logsafe;
@@ -33,7 +32,7 @@ pub(super) struct Paging {
 impl Paging {
     /// Loads the page with `load`, and sends the UI the answer it gives.
     pub(super) fn spawn(
-        events: UnboundedSender<MatrixEvent>,
+        events: crate::matrix::MatrixEventTx,
         load: impl Future<Output = MatrixEvent> + SendOutsideWasm + 'static,
     ) -> Self {
         let answered = Arc::new(AtomicBool::new(false));
@@ -415,7 +414,7 @@ mod tests {
 
         use super::{MatrixEvent, Paging};
 
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = crate::matrix::matrix_event_channel();
         let reached_end_flag = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&reached_end_flag);
         let paging = Paging::spawn(tx, async move {

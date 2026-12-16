@@ -64,7 +64,7 @@ async fn read_ignored_content(client: &Client) -> matrix_sdk::Result<IgnoredUser
 }
 
 impl IgnoreTracker {
-    pub(super) async fn start(client: Client, events: UnboundedSender<MatrixEvent>) -> Self {
+    pub(super) async fn start(client: Client, events: crate::matrix::MatrixEventTx) -> Self {
         let initial = match read_ignored_content(&client).await {
             Ok(content) => content,
             Err(err) => {
@@ -158,7 +158,7 @@ impl Drop for IgnoreTracker {
 
 async fn handle_ignore_op(
     client: &Client,
-    events: &UnboundedSender<MatrixEvent>,
+    events: &crate::matrix::MatrixEventTx,
     tx: &watch::Sender<IgnoredSet>,
     local_content: &mut Option<(Instant, IgnoredUserListEventContent)>,
     user_id: String,
@@ -236,7 +236,7 @@ fn sorted_ids(users: &HashSet<OwnedUserId>) -> Vec<String> {
 
 pub(super) async fn report_content(
     client: Client,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     room_id: String,
     event_id: String,
     reason: Option<String>,
@@ -262,7 +262,7 @@ pub(super) async fn report_content(
 
 pub(super) struct UserSearcher {
     client: Client,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     ignored: watch::Receiver<IgnoredSet>,
     task: Option<JoinHandle<()>>,
 }
@@ -270,7 +270,7 @@ pub(super) struct UserSearcher {
 impl UserSearcher {
     pub(super) fn new(
         client: Client,
-        events: UnboundedSender<MatrixEvent>,
+        events: crate::matrix::MatrixEventTx,
         ignored: watch::Receiver<IgnoredSet>,
     ) -> Self {
         Self {
@@ -372,7 +372,7 @@ mod tests {
     ) -> (
         std::path::PathBuf,
         crate::matrix::MatrixHandle,
-        tokio::sync::mpsc::UnboundedReceiver<MatrixEvent>,
+        crate::matrix::MatrixEventRx,
         String,
     ) {
         let nanos = crate::time::SystemTime::now()
@@ -410,7 +410,7 @@ mod tests {
     }
 
     async fn wait_for_ignored(
-        events: &mut tokio::sync::mpsc::UnboundedReceiver<MatrixEvent>,
+        events: &mut crate::matrix::MatrixEventRx,
         target: &str,
         present: bool,
     ) {
@@ -431,10 +431,7 @@ mod tests {
         .expect("timed out waiting for IgnoredUsers sync");
     }
 
-    async fn wait_for_room_joined(
-        events: &mut tokio::sync::mpsc::UnboundedReceiver<MatrixEvent>,
-        room_id: &str,
-    ) {
+    async fn wait_for_room_joined(events: &mut crate::matrix::MatrixEventRx, room_id: &str) {
         tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 match events.recv().await.expect("worker stopped") {
@@ -453,7 +450,7 @@ mod tests {
     }
 
     async fn wait_for_timeline_contains(
-        events: &mut tokio::sync::mpsc::UnboundedReceiver<MatrixEvent>,
+        events: &mut crate::matrix::MatrixEventRx,
         room_id: &str,
         needle: &str,
         present: bool,

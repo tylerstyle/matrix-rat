@@ -1002,7 +1002,7 @@ async fn server_with_bursts(
 /// timeline, and what it says to the interface.
 struct Opened {
     timelines: super::Timelines,
-    events: tokio::sync::mpsc::UnboundedReceiver<crate::matrix::MatrixEvent>,
+    events: crate::matrix::MatrixEventRx,
     // Kept: `forward` ends when they are gone.
     _ignored: tokio::sync::watch::Sender<super::IgnoredSet>,
     _own_refresh: tokio::sync::watch::Sender<u64>,
@@ -1075,7 +1075,7 @@ impl Heard {
 
 impl Opened {
     async fn new(client: Client) -> Self {
-        let (events, received) = tokio::sync::mpsc::unbounded_channel();
+        let (events, received) = crate::matrix::matrix_event_channel();
         let (_ignored, ignored) = tokio::sync::watch::channel(super::IgnoredSet::default());
         let (_own_refresh, own_refresh) = tokio::sync::watch::channel(0);
         let mut timelines = super::Timelines::new(
@@ -1544,7 +1544,7 @@ async fn a_request_for_older_messages_right_after_an_answer_is_answered() {
 
     let server = fake::Server::start(json!({ "join": { ROOM: sample_room(100) } })).await;
     let (client, _room) = client_of(&server, SearchIndexStoreKind::InMemory).await;
-    let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let (events, mut received) = crate::matrix::matrix_event_channel();
     let (_ignored, ignored) = tokio::sync::watch::channel(super::IgnoredSet::default());
     let (_own_refresh, own_refresh) = tokio::sync::watch::channel(0);
     let mut timelines = super::Timelines::new(

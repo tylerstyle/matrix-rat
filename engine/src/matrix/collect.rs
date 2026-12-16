@@ -44,7 +44,6 @@ use matrix_sdk_ui::timeline::{
     RoomExt, Timeline, TimelineFocus, TimelineItem, TimelineReadReceiptTracking, TimelineUniqueId,
     VirtualTimelineItem,
 };
-use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::watch;
 
 use super::paging::{self, PageError};
@@ -359,7 +358,7 @@ impl CollectEvent {
 /// Lives as long as a session.
 pub struct Collector {
     client: matrix_sdk::Client,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     ignored: watch::Receiver<IgnoredSet>,
     left: super::left::LeftRooms,
     /// The collection that runs, if one does.
@@ -369,7 +368,7 @@ pub struct Collector {
 impl Collector {
     pub fn new(
         client: matrix_sdk::Client,
-        events: UnboundedSender<MatrixEvent>,
+        events: crate::matrix::MatrixEventTx,
         ignored: watch::Receiver<IgnoredSet>,
         left: super::left::LeftRooms,
     ) -> Self {
@@ -588,12 +587,12 @@ enum Wanted {
 
 /// Tells the app how far a collection is.
 struct Progress<'a> {
-    events: &'a UnboundedSender<MatrixEvent>,
+    events: &'a crate::matrix::MatrixEventTx,
     request: u64,
 }
 
 impl<'a> Progress<'a> {
-    fn new(events: &'a UnboundedSender<MatrixEvent>, request: u64) -> Self {
+    fn new(events: &'a crate::matrix::MatrixEventTx, request: u64) -> Self {
         Self { events, request }
     }
 
@@ -3271,7 +3270,7 @@ mod tests {
     /// (theirs is a plain client), that our worker, logged in, has joined.
     struct Joined {
         handle: crate::matrix::MatrixHandle,
-        events: tokio::sync::mpsc::UnboundedReceiver<MatrixEvent>,
+        events: crate::matrix::MatrixEventRx,
         other: matrix_sdk::Client,
         other_room: matrix_sdk::Room,
         room_id: String,
@@ -3390,10 +3389,7 @@ mod tests {
     }
 
     // The answer to a collection, whatever else the worker says meanwhile.
-    async fn answer(
-        events: &mut tokio::sync::mpsc::UnboundedReceiver<MatrixEvent>,
-        request: u64,
-    ) -> CollectEvent {
+    async fn answer(events: &mut crate::matrix::MatrixEventRx, request: u64) -> CollectEvent {
         let wait = async {
             loop {
                 let MatrixEvent::Collect(event) = events.recv().await.expect("worker stopped")
@@ -3503,7 +3499,6 @@ mod tests {
     #[ignore = "needs a local homeserver"]
     async fn an_open_room_is_archived_whole_and_unread_is_what_came_after_reading_or_not_known() {
         use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
-        use tokio::sync::mpsc::UnboundedReceiver;
 
         use crate::matrix::MatrixCmd;
         use crate::model::MsgKind;
@@ -3533,7 +3528,7 @@ mod tests {
         // what the other one just sent).
         async fn unread_until(
             handle: &crate::matrix::MatrixHandle,
-            events: &mut UnboundedReceiver<MatrixEvent>,
+            events: &mut crate::matrix::MatrixEventRx,
             room_id: &str,
             first_request: u64,
             newest: usize,
@@ -3829,7 +3824,6 @@ mod tests {
         use matrix_sdk::config::SyncSettings;
         use matrix_sdk::ruma::api::client::room::create_room::v3::Request as CreateRoom;
         use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
-        use tokio::sync::mpsc::UnboundedReceiver;
 
         use crate::matrix::{MatrixCmd, MatrixHandle, RoomCategory, spawn};
 
@@ -3934,7 +3928,7 @@ mod tests {
         };
         // The answer to a collection, whatever else the worker says meanwhile.
         async fn answer(
-            events: &mut UnboundedReceiver<MatrixEvent>,
+            events: &mut crate::matrix::MatrixEventRx,
             request: u64,
         ) -> Result<UnreadText, String> {
             let wait = async {
@@ -3974,7 +3968,7 @@ mod tests {
         // behind what the other one just sent.
         async fn until(
             handle: &MatrixHandle,
-            events: &mut UnboundedReceiver<MatrixEvent>,
+            events: &mut crate::matrix::MatrixEventRx,
             first_request: u64,
             command: impl Fn(u64) -> CollectCmd,
             done: impl Fn(&UnreadText) -> bool,
@@ -4728,7 +4722,7 @@ mod tests {
 
         let dir = temp("archive-m3-empty");
         let (_ignored_tx, ignored_rx) = watch::channel(IgnoredSet::default());
-        let (ev_tx, _ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ev_tx, _ev_rx) = crate::matrix::matrix_event_channel();
         let progress = Progress::new(&ev_tx, 1);
         let started = Instant::now();
         let err = archive::archive_at(
@@ -5450,7 +5444,7 @@ mod tests {
 
         let ignored_set: IgnoredSet = Arc::new([troll_id.clone()].into_iter().collect());
         let (_ignored_tx, ignored_rx) = watch::channel(ignored_set);
-        let (ev_tx, _ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ev_tx, _ev_rx) = crate::matrix::matrix_event_channel();
         let progress = Progress::new(&ev_tx, 1);
         let now = crate::archive::Stamp::now();
 
@@ -6220,7 +6214,7 @@ mod tests {
                 });
 
                 let (_tx, ignored_rx) = watch::channel(IgnoredSet::default());
-                let (ev_tx, _ev_rx) = tokio::sync::mpsc::unbounded_channel();
+                let (ev_tx, _ev_rx) = crate::matrix::matrix_event_channel();
                 let progress = Progress::new(&ev_tx, 1);
                 let now = crate::archive::Stamp::now();
                 let dir = temp(label);
@@ -6460,7 +6454,7 @@ mod tests {
         let room_b = dev_b.get_room(&room_id).expect("room on B");
 
         let (_tx, ignored_rx) = watch::channel(IgnoredSet::default());
-        let (ev_tx, _ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ev_tx, _ev_rx) = crate::matrix::matrix_event_channel();
         let progress = Progress::new(&ev_tx, 1);
         let archived = archive::archive_at(
             &room_b,
@@ -6634,7 +6628,7 @@ mod tests {
         let room_b = dev_b.get_room(&room_id).expect("room on B");
 
         let (_tx, ignored_rx) = watch::channel(IgnoredSet::default());
-        let (ev_tx, _ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ev_tx, _ev_rx) = crate::matrix::matrix_event_channel();
         let progress = Progress::new(&ev_tx, 1);
 
         // Archive 1: backed-up message decrypts via targeted retry (1 retry attempt),
@@ -6860,7 +6854,7 @@ mod tests {
             .expect("A send encrypted msg");
 
         let (_tx, ignored_rx) = watch::channel(IgnoredSet::default());
-        let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ev_tx, mut ev_rx) = crate::matrix::matrix_event_channel();
         let progress = Progress::new(&ev_tx, 1);
 
         // Trigger B's sync_once deterministically on the first CollectEvent::Progress with
@@ -7047,7 +7041,7 @@ mod tests {
         let room_b = dev_b.get_room(&room_id).expect("room on B");
 
         let (_tx, ignored_rx) = watch::channel(IgnoredSet::default());
-        let (ev_tx, _ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ev_tx, _ev_rx) = crate::matrix::matrix_event_channel();
         let progress = Progress::new(&ev_tx, 1);
 
         let arch = archive::archive_at(
@@ -7213,7 +7207,7 @@ mod tests {
         );
 
         let (_tx, ignored_rx) = watch::channel(IgnoredSet::default());
-        let (ev_tx, _ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ev_tx, _ev_rx) = crate::matrix::matrix_event_channel();
         let progress = Progress::new(&ev_tx, 1);
 
         let t0 = Instant::now();
@@ -7261,7 +7255,7 @@ mod tests {
             .build()
             .await
             .unwrap();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = crate::matrix::matrix_event_channel();
         let (_ig_tx, ignored) = watch::channel(IgnoredSet::default());
         let mut collector = Collector::new(
             client,

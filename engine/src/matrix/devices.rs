@@ -349,7 +349,7 @@ const POLL: Duration = Duration::from_secs(30);
 /// Lives as long as a session.
 pub struct Devices {
     client: Client,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     watcher: Option<JoinHandle<()>>,
     /// Asks the watcher to look again.
     refresh: Arc<Notify>,
@@ -359,7 +359,7 @@ pub struct Devices {
 }
 
 impl Devices {
-    pub fn new(client: Client, events: UnboundedSender<MatrixEvent>) -> Self {
+    pub fn new(client: Client, events: crate::matrix::MatrixEventTx) -> Self {
         let (imported_tx, imported_rx) = unbounded_channel();
         Self {
             client,
@@ -676,7 +676,7 @@ impl Drop for Devices {
 /// news is not recognisable and waits for the clock.
 async fn watch(
     client: Client,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     refresh: Arc<Notify>,
     id: u64,
 ) {
@@ -1307,7 +1307,7 @@ mod tests {
         use crate::matrix::spaces::fake;
         let server = fake::Server::start(serde_json::json!({})).await;
         let client = fake::client(&server).await;
-        let (events, _shown) = unbounded_channel();
+        let (events, _shown) = crate::matrix::matrix_event_channel();
         let mut serve = Devices::new(client.clone(), events.clone());
         serve.offer_recovery_hint(&WorkerOptions::agent(SecretStoreMode::File));
         // Nothing started: no request, no wait.
@@ -1584,7 +1584,6 @@ mod tests {
     // `verify::tests::new_account`) and ends every session it began.
 
     use matrix_sdk::config::SyncSettings;
-    use tokio::sync::mpsc::UnboundedReceiver;
 
     use crate::matrix::verify::tests::{
         came, first_device, homeserver, new_account, trace, wait_for, worker_paths,
@@ -1633,7 +1632,7 @@ mod tests {
     }
 
     /// Ends a worker's session on the server and stops the worker.
-    async fn log_out(handle: MatrixHandle, mut events: UnboundedReceiver<MatrixEvent>) {
+    async fn log_out(handle: MatrixHandle, mut events: crate::matrix::MatrixEventRx) {
         handle.send(MatrixCmd::Logout);
         // The app is told, for what it keeps, before the login form is asked for.
         wait_for(&mut events, "the logout", |e| {

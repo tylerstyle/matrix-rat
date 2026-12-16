@@ -20,7 +20,7 @@ use matrix_sdk::ruma::{OwnedMxcUri, OwnedUserId, UserId};
 use matrix_sdk::sync::{RoomUpdates, State as SyncState};
 use matrix_sdk::{Client, Room, RoomMemberships, RoomState};
 use tokio::sync::broadcast::{self, error::RecvError};
-use tokio::sync::{Notify, mpsc::UnboundedSender, watch};
+use tokio::sync::{Notify, watch};
 
 use super::MatrixEvent;
 use super::left::LeftRooms;
@@ -793,7 +793,7 @@ impl MemberSyncCooldown {
 /// Watches own-profile sync updates and serializes own-profile edits / user lookups.
 pub struct People {
     client: Client,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     sync_poke: Arc<Notify>,
     own_room_names: OwnRoomNames,
     shared_cooldown: MemberSyncCooldown,
@@ -807,7 +807,7 @@ pub struct People {
 impl People {
     pub fn start(
         client: Client,
-        events: UnboundedSender<MatrixEvent>,
+        events: crate::matrix::MatrixEventTx,
         own_refresh: Arc<watch::Sender<u64>>,
         own_room_names: OwnRoomNames,
         left: LeftRooms,
@@ -3283,13 +3283,12 @@ mod tests {
     async fn own_avatar_from_bytes_is_set_and_removed() {
         use matrix_sdk::media::{MediaFormat, MediaRequestParameters};
         use matrix_sdk::ruma::events::room::MediaSource;
-        use tokio::sync::mpsc::UnboundedReceiver;
 
         use crate::matrix::{MatrixCmd, MatrixEvent, spawn};
         use crate::paths::Paths;
 
         async fn next(
-            events: &mut UnboundedReceiver<MatrixEvent>,
+            events: &mut crate::matrix::MatrixEventRx,
             step: &str,
             mut pick: impl FnMut(MatrixEvent) -> Option<MatrixEvent>,
         ) -> MatrixEvent {
@@ -3450,7 +3449,6 @@ mod tests {
 
         use futures::FutureExt;
         use matrix_sdk::ruma::OwnedRoomId;
-        use tokio::sync::mpsc::UnboundedReceiver;
 
         use crate::format::Outgoing;
         use crate::matrix::{
@@ -3459,7 +3457,7 @@ mod tests {
         use crate::paths::Paths;
 
         async fn recv_until<T>(
-            events: &mut UnboundedReceiver<MatrixEvent>,
+            events: &mut crate::matrix::MatrixEventRx,
             step: &str,
             mut pick: impl FnMut(MatrixEvent) -> Option<T>,
         ) -> T {

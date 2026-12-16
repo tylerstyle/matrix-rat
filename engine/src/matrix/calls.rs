@@ -18,7 +18,6 @@ use matrix_sdk::ruma::events::{AnySyncMessageLikeEvent, AnySyncTimelineEvent};
 use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{EventId, OwnedEventId, RoomId, UserId};
 use matrix_sdk::{Client, Room, RoomState};
-use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::watch;
 
 use super::MatrixEvent;
@@ -146,7 +145,7 @@ pub(super) fn classify_rtc_notification(
 /// Coordinates incoming call rings, cross-device decline tracking, and call links.
 pub(super) struct Calls {
     client: Client,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     ignored: watch::Receiver<IgnoredSet>,
     left: LeftRooms,
     caught_up: Arc<AtomicBool>,
@@ -158,7 +157,7 @@ pub(super) struct Calls {
 impl Calls {
     pub(super) fn new(
         client: Client,
-        events: UnboundedSender<MatrixEvent>,
+        events: crate::matrix::MatrixEventTx,
         ignored: watch::Receiver<IgnoredSet>,
         left: LeftRooms,
         caught_up_at_start: bool,

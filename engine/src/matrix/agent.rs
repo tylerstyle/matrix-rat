@@ -28,7 +28,6 @@ use matrix_sdk_ui::eyeball_im::{Vector, VectorDiff};
 use matrix_sdk_ui::timeline::{
     MsgLikeKind, RoomExt, Timeline, TimelineFocus, TimelineItem, TimelineItemContent,
 };
-use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::watch;
 
 use super::MatrixEvent;
@@ -219,7 +218,7 @@ impl AgentEvent {
 /// Lives as long as a session.
 pub struct Agent {
     client: Client,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     ignored: watch::Receiver<IgnoredSet>,
     left: super::left::LeftRooms,
     /// By room id: the task that tells a watched room's news.
@@ -231,7 +230,7 @@ pub struct Agent {
 impl Agent {
     pub fn new(
         client: Client,
-        events: UnboundedSender<MatrixEvent>,
+        events: crate::matrix::MatrixEventTx,
         ignored: watch::Receiver<IgnoredSet>,
         left: super::left::LeftRooms,
     ) -> Self {
@@ -383,7 +382,7 @@ impl Agent {
 /// forever (`Pass 1 L2`).
 fn spawn_guarded_watch(
     room_id: String,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     work: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> JoinHandle<()> {
     rt::spawn(async move {
@@ -484,7 +483,7 @@ async fn read_latest(
 async fn watch_room(
     room: Room,
     room_id: String,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     ignored: watch::Receiver<IgnoredSet>,
 ) {
     watch_room_keeping(room, room_id, events, ignored, WATCH_KEEP, || {}).await;
@@ -498,7 +497,7 @@ async fn watch_room(
 async fn watch_room_keeping(
     room: Room,
     room_id: String,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     mut ignored: watch::Receiver<IgnoredSet>,
     keep: Keep,
     mut opening: impl FnMut(),
@@ -882,19 +881,19 @@ mod tests {
 
     use matrix_sdk::RoomState;
     use matrix_sdk::ruma::RoomId;
-    use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+    use tokio::sync::mpsc::unbounded_channel;
 
     use super::*;
     use crate::matrix::left::LeftRooms;
     use crate::matrix::left::testing::Server;
 
-    fn agent_of(client: Client, left: &LeftRooms) -> (Agent, UnboundedReceiver<MatrixEvent>) {
-        let (events, received) = unbounded_channel();
+    fn agent_of(client: Client, left: &LeftRooms) -> (Agent, crate::matrix::MatrixEventRx) {
+        let (events, received) = crate::matrix::matrix_event_channel();
         let (_, ignored) = watch::channel(IgnoredSet::default());
         (Agent::new(client, events, ignored, left.clone()), received)
     }
 
-    async fn next(events: &mut UnboundedReceiver<MatrixEvent>) -> AgentEvent {
+    async fn next(events: &mut crate::matrix::MatrixEventRx) -> AgentEvent {
         let event = tokio::time::timeout(Duration::from_secs(20), events.recv())
             .await
             .expect("an answer in time")
@@ -1445,7 +1444,7 @@ mod tests {
 
         const BOB: &str = "@bob:localhost";
         let (_server, room) = room_saying(&[("$a", BOB, "hello")]).await;
-        let (events, mut told) = unbounded_channel();
+        let (events, mut told) = crate::matrix::matrix_event_channel();
         let (ignore, ignored) = watch::channel(IgnoredSet::default());
         let watching = tokio::spawn(watch_room(room, SAID.to_owned(), events, ignored));
         loop {
@@ -1597,7 +1596,7 @@ mod tests {
         });
         let (_server, room) =
             room_answering(vec![text_event("$a", BOB, "hello", 10)], answer).await;
-        let (events, mut told) = unbounded_channel();
+        let (events, mut told) = crate::matrix::matrix_event_channel();
         let (_ignore, ignored) = watch::channel(IgnoredSet::default());
         let opened = Arc::new(AtomicUsize::new(0));
         let opening = {
@@ -1620,7 +1619,7 @@ mod tests {
             opening,
         ));
         /// The next list of messages told that ends with `event_id`.
-        async fn until_told(told: &mut UnboundedReceiver<MatrixEvent>, event_id: &str) -> Vec<Msg> {
+        async fn until_told(told: &mut crate::matrix::MatrixEventRx, event_id: &str) -> Vec<Msg> {
             loop {
                 match next(told).await {
                     AgentEvent::Watched { messages, .. }
@@ -2015,7 +2014,7 @@ mod tests {
     /// instead of silently starving `listen` / `mcp wait_for_message` forever.
     #[tokio::test]
     async fn panicking_agent_watch_emits_watch_ended() {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = crate::matrix::matrix_event_channel();
         let handle = spawn_guarded_watch("!watch:example.org".to_owned(), tx, async {
             panic!("synthetic watch_room panic");
         });

@@ -34,6 +34,8 @@ enum Snapshot<'a> {
     Spaces,
     Typing(u64),
     DetachedNew(u64),
+    PinnedEvents(&'a str),
+    OwnProfile,
 }
 
 fn snapshot_of(event: &MatrixEvent) -> Option<Snapshot<'_>> {
@@ -53,6 +55,8 @@ fn snapshot_of(event: &MatrixEvent) -> Option<Snapshot<'_>> {
         MatrixEvent::Spaces(_) => Some(Snapshot::Spaces),
         MatrixEvent::Typing { generation, .. } => Some(Snapshot::Typing(*generation)),
         MatrixEvent::DetachedNew { generation, .. } => Some(Snapshot::DetachedNew(*generation)),
+        MatrixEvent::PinnedEvents { room_id, .. } => Some(Snapshot::PinnedEvents(room_id)),
+        MatrixEvent::OwnProfile(_) => Some(Snapshot::OwnProfile),
         MatrixEvent::NeedLogin { .. }
         | MatrixEvent::Blocked { .. }
         | MatrixEvent::LoginFailed(_)
@@ -112,7 +116,6 @@ fn snapshot_of(event: &MatrixEvent) -> Option<Snapshot<'_>> {
         | MatrixEvent::UserSearchResults { .. }
         | MatrixEvent::RoomPower { .. }
         | MatrixEvent::RoomBridges { .. }
-        | MatrixEvent::PinnedEvents { .. }
         | MatrixEvent::PinnedList { .. }
         | MatrixEvent::ForwardResult { .. }
         | MatrixEvent::Devices(_)
@@ -121,7 +124,6 @@ fn snapshot_of(event: &MatrixEvent) -> Option<Snapshot<'_>> {
         | MatrixEvent::Identity(_)
         | MatrixEvent::Saved(_)
         | MatrixEvent::DecryptionRetried { .. }
-        | MatrixEvent::OwnProfile(_)
         | MatrixEvent::OwnProfileResult { .. }
         | MatrixEvent::Source { .. }
         | MatrixEvent::EditHistory { .. }
@@ -217,6 +219,12 @@ impl HeldEvents {
         let event = self.events.pop_front()?;
         self.session_start = self.session_start.saturating_sub(1);
         Some(event)
+    }
+
+    /// Drops every queued event (used when the receiving end closes).
+    pub fn clear(&mut self) {
+        self.events.clear();
+        self.session_start = 0;
     }
 }
 

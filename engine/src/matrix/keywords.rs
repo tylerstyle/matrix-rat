@@ -14,7 +14,6 @@ use matrix_sdk::ruma::push::{Action, HighlightTweakValue, RuleKind, SoundTweakVa
 use matrix_sdk::{Client, NotificationSettingsError};
 use tokio::sync::Notify;
 use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::mpsc::UnboundedSender;
 
 use super::MatrixEvent;
 use crate::rt::{self, JoinHandle, JoinSet};
@@ -103,7 +102,7 @@ pub struct Keywords {
     /// The session's one instance: changes made through it show in it at once, and
     /// it hears of the changes other clients make.
     settings: NotificationSettings,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     watcher: Option<JoinHandle<()>>,
     /// Asks the watcher to look again: a change made here is not announced by the
     /// settings until the server sends it back.
@@ -115,7 +114,7 @@ impl Keywords {
     pub fn new(
         client: Client,
         settings: NotificationSettings,
-        events: UnboundedSender<MatrixEvent>,
+        events: crate::matrix::MatrixEventTx,
     ) -> Self {
         Self {
             client,
@@ -195,7 +194,7 @@ impl Drop for Keywords {
 /// One task does all the sending, so that an older list never arrives after a newer.
 async fn watch(
     settings: NotificationSettings,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     refresh: Arc<Notify>,
     id: u64,
 ) {
@@ -231,7 +230,7 @@ async fn watch(
 /// Runs one request and tells its outcome; the open popup is then sent the list as
 /// it is now.
 async fn answer(
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     refresh: Arc<Notify>,
     request: u64,
     work: impl Future<Output = Result<(), String>>,

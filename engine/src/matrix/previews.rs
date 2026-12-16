@@ -14,7 +14,6 @@ use matrix_sdk::Client;
 use matrix_sdk::config::RequestConfig;
 use matrix_sdk::ruma::api::client::authenticated_media::get_media_preview::v1::Request;
 use tokio::sync::Semaphore;
-use tokio::sync::mpsc::UnboundedSender;
 
 use super::MatrixEvent;
 use crate::locks::lock_or_recover;
@@ -30,14 +29,14 @@ const FIELD_CAP: usize = 2000;
 
 pub struct Previews {
     client: Client,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     slots: Arc<Semaphore>,
     /// The running requests. They end with the session: dropping this stops them.
     fetches: Mutex<JoinSet<()>>,
 }
 
 impl Previews {
-    pub fn new(client: Client, events: UnboundedSender<MatrixEvent>) -> Self {
+    pub fn new(client: Client, events: crate::matrix::MatrixEventTx) -> Self {
         Self {
             client,
             events,
