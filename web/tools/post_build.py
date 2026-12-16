@@ -33,6 +33,7 @@ import tomllib
 from pathlib import Path
 
 WORKER = "sw.js"
+SYNTAXES_RE = re.compile(r"^syntaxes-[0-9a-f]{16}\.packdump$")
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 COMMIT_RE = re.compile(r"^[0-9a-f]{7,40}(\+dirty)?$")
 REQUIRED_ICONS = (
@@ -180,15 +181,89 @@ def build_manifest(public_url: str) -> dict[str, object]:
     }
 
 
+def _locked_syntect_version(repo_root: Path) -> str | None:
+    try:
+        lock = tomllib.loads((repo_root / "Cargo.lock").read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return None
+    versions = [
+        pkg["version"]
+        for pkg in lock.get("package", [])
+        if pkg.get("name") == "syntect" and isinstance(pkg.get("version"), str)
+    ]
+    return versions[0] if len(versions) == 1 else None
+
+
+def resolve_syntaxes_packdump(repo_root: Path, env: dict[str, str]) -> bytes:
+    """Reads `syntect`'s locked `assets/default_newlines.packdump` without network access."""
+    override = env.get("MATRIX_RAT_SYNTAXES_PACKDUMP", "").strip()
+    if override:
+        try:
+            data = Path(override).read_bytes()
+        except OSError as exc:
+            raise PostBuildError("configured syntaxes packdump could not be read") from exc
+        if not data:
+            raise PostBuildError("configured syntaxes packdump is empty")
+        return data
+
+    # Fast path: locate the exact locked syntect crate directly in CARGO_HOME/registry/src.
+    version = _locked_syntect_version(repo_root)
+    if version:
+        cargo_home = Path(env.get("CARGO_HOME") or (Path.home() / ".cargo"))
+        reg_src = cargo_home / "registry" / "src"
+        if reg_src.is_dir():
+            for idx_dir in sorted(reg_src.iterdir()):
+                pack = idx_dir / f"syntect-{version}" / "assets" / "default_newlines.packdump"
+                if pack.is_file():
+                    data = pack.read_bytes()
+                    if data:
+                        return data
+
+    # Fallback (e.g. vendored offline Nix builds): ask cargo metadata --locked --offline.
+    result = subprocess.run(
+        [
+            "cargo",
+            "metadata",
+            "--format-version",
+            "1",
+            "--locked",
+            "--offline",
+            "--manifest-path",
+            str(repo_root / "Cargo.toml"),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise PostBuildError("cargo metadata failed while locating syntect packdump")
+    try:
+        meta = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise PostBuildError("cargo metadata output was not valid JSON") from exc
+
+    syntect_pkgs = [p for p in meta.get("packages", []) if p.get("name") == "syntect"]
+    if len(syntect_pkgs) != 1 or not isinstance(syntect_pkgs[0].get("manifest_path"), str):
+        raise PostBuildError("could not resolve unique syntect package from Cargo.lock")
+    pack = Path(syntect_pkgs[0]["manifest_path"]).parent / "assets" / "default_newlines.packdump"
+    try:
+        data = pack.read_bytes()
+    except OSError as exc:
+        raise PostBuildError("syntect default_newlines.packdump could not be read") from exc
+    if not data:
+        raise PostBuildError("syntect default_newlines.packdump is empty")
+    return data
+
+
 def worker_files(stage: Path) -> list[tuple[str, str]]:
-    """Every runtime file of the build except the worker and precompressed sidecars:
-    (its path relative to the worker, its integrity), sorted by path."""
+    """Every runtime file precached during install (excludes sw.js, on-demand syntax packs,
+    and precompressed sidecars): `(path, integrity)`, sorted by path."""
     files: list[tuple[str, str]] = []
     for file in stage.rglob("*"):
         if not file.is_file():
             continue
         path = file.relative_to(stage).as_posix()
-        if path == WORKER or path.endswith((".br", ".zst")):
+        if path == WORKER or path.endswith((".br", ".zst")) or SYNTAXES_RE.fullmatch(path):
             continue
         files.append((f"./{path}", sri(file.read_bytes())))
     files.sort()
@@ -197,21 +272,47 @@ def worker_files(stage: Path) -> list[tuple[str, str]]:
     return files
 
 
-def build_name(version: str, files: list[tuple[str, str]], template: str) -> str:
-    """The version and a digest of every file and of the worker itself: two builds of one
-    version (previews, or a change of sw.js alone) have caches of their own, and any
-    change is a new worker."""
-    payload = json.dumps({"files": files, "worker": template}).encode("utf-8")
+def on_demand_files(stage: Path) -> list[tuple[str, str]]:
+    """On-demand build assets cached on first fetch (never during install), sorted by path."""
+    entries: list[tuple[str, str]] = []
+    for file in stage.rglob("*"):
+        if not file.is_file():
+            continue
+        path = file.relative_to(stage).as_posix()
+        if SYNTAXES_RE.fullmatch(path):
+            entries.append((f"./{path}", sri(file.read_bytes())))
+    entries.sort()
+    return entries
+
+
+def build_name(
+    version: str,
+    files: list[tuple[str, str]],
+    on_demand: list[tuple[str, str]],
+    template: str,
+) -> str:
+    """The version and a digest of every file, on-demand asset, and the worker itself: two
+    builds of one version (previews, or a change of sw.js alone) have caches of their own,
+    and any change is a new worker."""
+    payload = json.dumps({"files": files, "on_demand": on_demand, "worker": template}).encode(
+        "utf-8"
+    )
     digest = hashlib.sha256(payload).hexdigest()[:16]
     return f"{version}-{digest}"
 
 
-def fill_worker(template: str, build: str, files: list[tuple[str, str]]) -> str:
-    """The worker with this build's name and files in place of its two empty values."""
+def fill_worker(
+    template: str,
+    build: str,
+    files: list[tuple[str, str]],
+    on_demand: list[tuple[str, str]],
+) -> str:
+    """The worker with this build's name, install files, and on-demand assets filled in."""
     filled = template
     for marker, value in (
         ('/* build */ ""', json.dumps(build)),
         ("/* files */ []", json.dumps([list(entry) for entry in files], indent=2)),
+        ("/* on_demand */ []", json.dumps([list(entry) for entry in on_demand], indent=2)),
     ):
         if filled.count(marker) != 1:
             raise PostBuildError("the worker's placeholders not found")
@@ -296,7 +397,13 @@ def run_post_build(stage: Path, repo_root: Path, env: dict[str, str]) -> None:
     if re.search(r"<style\b", html, re.I):
         raise PostBuildError("an inline style element is left")
 
-    # 2. Fill in build metadata (version + commit, build time, optional preview commit).
+    # 2. Stage the lazy-loaded syntect syntax pack (fetched on first code block, never
+    #    precached on install) and fill in build metadata.
+    syntaxes_bytes = resolve_syntaxes_packdump(repo_root, env)
+    syntaxes_name = f"syntaxes-{hashlib.sha256(syntaxes_bytes).hexdigest()[:16]}.packdump"
+    (stage / syntaxes_name).write_bytes(syntaxes_bytes)
+    syntaxes_sri = sri(syntaxes_bytes)
+
     version = workspace_version(repo_root)
     commit = resolve_commit(repo_root, env)
     built = resolve_build_time(env)
@@ -304,6 +411,7 @@ def run_post_build(stage: Path, repo_root: Path, env: dict[str, str]) -> None:
     html = replace_meta_placeholder(html, "build", f"{version}+{commit}")
     html = replace_meta_placeholder(html, "build-time", built)
     html = replace_meta_placeholder(html, "preview", preview)
+    html = replace_meta_placeholder(html, "syntaxes", f"{syntaxes_name} {syntaxes_sri}")
     html_file.write_text(html, encoding="utf-8")
 
     # 3. Verify that trunk copied the committed home-screen icons.
@@ -328,7 +436,8 @@ def run_post_build(stage: Path, repo_root: Path, env: dict[str, str]) -> None:
     except OSError as exc:
         raise PostBuildError("service worker template could not be read") from exc
     files = worker_files(stage)
-    worker = fill_worker(template, build_name(version, files, template), files)
+    on_demand = on_demand_files(stage)
+    worker = fill_worker(template, build_name(version, files, on_demand, template), files, on_demand)
     (stage / WORKER).write_text(worker, encoding="utf-8")
 
 

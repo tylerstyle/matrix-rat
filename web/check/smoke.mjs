@@ -13998,7 +13998,8 @@ function workerOf(dir) {
   const text = readFileSync(`${dir}/sw.js`, "utf8");
   const build = JSON.parse(text.match(/const BUILD = (".*?");/)?.[1] ?? '""');
   const files = JSON.parse(text.match(/const FILES = (\[[\s\S]*?\]);\n/)?.[1] ?? "[]");
-  return { build, files, version: build.slice(0, build.lastIndexOf("-")) };
+  const onDemand = JSON.parse(text.match(/const ON_DEMAND = (\[[\s\S]*?\]);\n/)?.[1] ?? "[]");
+  return { build, files, onDemand, version: build.slice(0, build.lastIndexOf("-")) };
 }
 // Every file of a build, as the worker names them.
 function filesOf(dir) {
@@ -14228,15 +14229,23 @@ if (part("worker")) {
   const dist = process.env.SMOKE_DIST;
   const next = process.env.SMOKE_NEXT || null;
   const built = workerOf(dist);
-  const onDisk = filesOf(dist).filter((file) => file !== "./sw.js");
+  const onDemandPaths = built.onDemand.map(([path]) => path);
+  const onDisk = filesOf(dist).filter((file) => file !== "./sw.js" && !onDemandPaths.includes(file));
   const listed = built.files.map(([path]) => path);
   const wrong = built.files.filter(([path, sri]) => !onDisk.includes(path) || integrity(`${dist}/${path}`) !== sri);
-  ok("the build wrote its name and every file of it, with its integrity, into the worker",
-    /^\d+\.\d+\.\d+(-[\w.]+)?-[0-9a-f]{16}$/.test(built.build) && same(listed, onDisk) && wrong.length === 0,
-    `${built.build}: ${listed.join(" ")}`);
+  const wrongOnDemand = built.onDemand.filter(
+    ([path, sri]) => !/^\.\/syntaxes-[0-9a-f]{16}\.packdump$/.test(path) || integrity(`${dist}/${path}`) !== sri,
+  );
+  ok("the build wrote its name, precached files, and on-demand syntax pack with integrities into the worker",
+    /^\d+\.\d+\.\d+(-[\w.]+)?-[0-9a-f]{16}$/.test(built.build) && same(listed, onDisk) && wrong.length === 0 &&
+      built.onDemand.length === 1 && wrongOnDemand.length === 0,
+    `${built.build}: ${listed.join(" ")} | onDemand: ${onDemandPaths.join(" ")}`);
   ok("the worker's file list includes the notification icon and monochrome badge",
     listed.includes("./icons/icon-192.png") && listed.includes("./icons/badge-96.png"));
   const own = new Set([new URL(pageUrl).pathname, ...built.files.map(([path]) => new URL(path, pageUrl).pathname)]);
+  const syntaxesRel = onDemandPaths[0];
+  const syntaxesPath = new URL(syntaxesRel, pageUrl).pathname;
+  const syntaxesHref = new URL(syntaxesRel, pageUrl).href;
   const barText = (b) => `matrix-rat ${b.version}`;
 
   // Cold first visit under live host headers (immutable 1y, no ETag/Last-Modified on
@@ -14263,9 +14272,10 @@ if (part("worker")) {
     const coldAsked = await requests();
     const wasmCount = coldAsked.filter((p) => p === wasmPath).length;
     const boldCount = coldAsked.filter((p) => p === boldFontPath).length;
-    ok("cold first visit under immutable/no-ETag headers downloads wasm and bold font only once",
-      coldReg?.active === "activated" && wasmCount === 1 && boldCount === 1,
-      `active=${coldReg?.active}, wasm=${wasmCount} (${wasmPath}), bold=${boldCount}`);
+    const synCount = coldAsked.filter((p) => p === syntaxesPath).length;
+    ok("cold first visit under immutable/no-ETag headers downloads wasm and bold font only once and skips lazy syntaxes",
+      coldReg?.active === "activated" && wasmCount === 1 && boldCount === 1 && synCount === 0,
+      `active=${coldReg?.active}, wasm=${wasmCount} (${wasmPath}), bold=${boldCount}, syntaxes=${synCount}`);
   } finally {
     if (cold) {
       await cold.eval(`(async () => {
@@ -14414,6 +14424,68 @@ if (part("worker")) {
     offlineDrawn && offlineBar.version === barText(built) && offlineMatrix === "failed" &&
       reached.filter((path) => path !== "/sw.js").length === 0,
     `${offlineBar.version}; the homeserver: ${offlineMatrix}; reached the server: ${reached.join(" ") || "nothing"}`);
+
+  // Lazy syntect packdump: not fetched on code-free rooms, fetched once with SRI on the
+  // first fenced code block, automatically highlights the block, and serves from Cache
+  // Storage offline on reload.
+  const sendRustFence = async (tab, bodyLine) => {
+    await tab.type("```rust");
+    await tab.key("Enter", "Enter", 13, 8); // Shift+Enter newline
+    await tab.type(bodyLine);
+    await tab.key("Enter", "Enter", 13, 8);
+    await tab.type("```");
+    await tab.key("Enter", "Enter", 13);
+  };
+  const codeHighlighted = (tab, needle) =>
+    tab.eval(`(() => {
+      const g = ${GRID}; if (!g) return null;
+      for (const row of g.children) {
+        const cells = [...row.children];
+        const txt = cells.map((s) => s.textContent || ' ').join('');
+        const idx = txt.indexOf(${JSON.stringify(needle)});
+        if (idx < 0) continue;
+        const fnCol = idx;
+        const numCol = txt.indexOf('42', idx);
+        if (numCol < 0) continue;
+        const cFn = getComputedStyle(cells[fnCol]).color;
+        const cNum = getComputedStyle(cells[numCol]).color;
+        return { cFn, cNum, distinct: cFn !== cNum };
+      }
+      return null;
+    })()`);
+
+  await server("__requests");
+  await sendRustFence(page, "fn hello() -> u32 { 42 }");
+  let hl = null;
+  for (let i = 0; i < 80; i++) {
+    hl = await codeHighlighted(page, "fn hello()");
+    if (hl?.distinct) break;
+    await sleep(100);
+  }
+  const synFirstAsked = (await requests()).filter((p) => p === syntaxesPath).length;
+  const synCached = (await page.eval(CACHES))[prefix + built.build]?.includes(syntaxesHref) === true;
+  ok("first fenced code block fetches lazy syntaxes once with SRI, highlights automatically, and caches in SW",
+    synFirstAsked === 1 && hl?.distinct === true && synCached,
+    `fetched=${synFirstAsked}, hl=${JSON.stringify(hl)}, cached=${synCached}`);
+
+  await server("__requests");
+  cut = true;
+  await network(true);
+  await page.navigate(demoUrl);
+  await page.waitText("Rooms");
+  await sendRustFence(page, "fn offline() -> u32 { 42 }");
+  let hlOff = null;
+  for (let i = 0; i < 80; i++) {
+    hlOff = await codeHighlighted(page, "fn offline()");
+    if (hlOff?.distinct) break;
+    await sleep(100);
+  }
+  const synOfflineAsked = (await requests()).filter((p) => p !== "/sw.js");
+  await network(false);
+  cut = false;
+  ok("after caching, fenced code blocks highlight offline from SW Cache Storage with zero server requests",
+    hlOff?.distinct === true && synOfflineAsked.length === 0,
+    `hlOff=${JSON.stringify(hlOff)}, asked=${synOfflineAsked.join(" ") || "none"}`);
 
   // From one build to the next (check/next-build.sh): a second tab, then the next build at
   // the same address.

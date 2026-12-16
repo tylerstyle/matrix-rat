@@ -10,6 +10,10 @@
 
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
+#[cfg(target_family = "wasm")]
+use std::sync::OnceLock;
+#[cfg(target_family = "wasm")]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
@@ -51,11 +55,434 @@ const BUDGET: Duration = Duration::from_secs(30);
 const MAX_OVERRUNS: usize = 3;
 /// Remembered outcomes; when full, the least lately used goes.
 const REMEMBERED: usize = 256;
+/// Upper bound on a lazy-fetched `syntaxes-*.packdump` payload (`syntect 5.3.0`'s
+/// `default_newlines.packdump` is ~368 KiB).
+pub const MAX_SYNTAX_PACK_BYTES: usize = 2 * 1024 * 1024;
 
 /// One line's pieces: byte length and mark, in order, covering the line.
 type Marks = Vec<Vec<(usize, Syntax)>>;
 
+#[cfg(not(target_family = "wasm"))]
 static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_newlines);
+
+#[cfg(target_family = "wasm")]
+static SYNTAXES: OnceLock<SyntaxSet> = OnceLock::new();
+
+#[cfg(target_family = "wasm")]
+static WANT_SYNTAXES: AtomicBool = AtomicBool::new(false);
+
+/// Lowercased syntax names and file extensions of `syntect 5.3.0`'s
+/// `default_newlines.packdump` (excluding `"Plain Text"` / `"txt"`), sorted for binary
+/// search. Used on `wasm32` before the syntax pack is fetched so [`known`] and outgoing
+/// Markdown fencing behave identically before and after lazy loading; pinned to
+/// `SyntaxSet::load_defaults_newlines()` by a native unit test.
+#[cfg(any(target_family = "wasm", test))]
+const KNOWN_TOKENS: &[&str] = &[
+    ".bash_aliases",
+    ".bash_completions",
+    ".bash_functions",
+    ".bash_login",
+    ".bash_logout",
+    ".bash_profile",
+    ".bash_variables",
+    ".bashrc",
+    ".profile",
+    ".textmate_init",
+    "actionscript",
+    "adp",
+    "appfile",
+    "applescript",
+    "appraisals",
+    "as",
+    "asa",
+    "asp",
+    "bash",
+    "bat",
+    "batch file",
+    "berksfile",
+    "bib",
+    "bibtex",
+    "bourne again shell (bash)",
+    "brewfile",
+    "bsh",
+    "build",
+    "builder",
+    "c",
+    "c#",
+    "c++",
+    "camlp4",
+    "capfile",
+    "cargo build results",
+    "cc",
+    "cgi",
+    "cheffile",
+    "cl",
+    "clisp",
+    "clj",
+    "clojure",
+    "cls",
+    "cmd",
+    "commands-builtin-shell-bash",
+    "config.ru",
+    "cp",
+    "cpp",
+    "cpy",
+    "cs",
+    "css",
+    "css.erb",
+    "css.liquid",
+    "csx",
+    "cxx",
+    "d",
+    "ddl",
+    "deliverfile",
+    "di",
+    "diff",
+    "dml",
+    "dot",
+    "dpr",
+    "dtml",
+    "el",
+    "emakefile",
+    "erb",
+    "erbsql",
+    "erl",
+    "erlang",
+    "fasl",
+    "fastfile",
+    "fcgi",
+    "fish",
+    "gemfile",
+    "gemspec",
+    "gnumakefile",
+    "go",
+    "gradle",
+    "graphviz (dot)",
+    "groovy",
+    "guardfile",
+    "gv",
+    "gvy",
+    "gyp",
+    "gypi",
+    "h",
+    "h++",
+    "haml",
+    "haskell",
+    "hh",
+    "hpp",
+    "hrl",
+    "hs",
+    "htc",
+    "htm",
+    "html",
+    "html (asp)",
+    "html (erlang)",
+    "html (rails)",
+    "html (tcl)",
+    "html.erb",
+    "hxx",
+    "inc",
+    "inl",
+    "ipp",
+    "irbrc",
+    "java",
+    "java properties",
+    "java server page (jsp)",
+    "javadoc",
+    "javascript",
+    "javascript (rails)",
+    "jbuilder",
+    "js",
+    "js.erb",
+    "json",
+    "jsp",
+    "l",
+    "latex",
+    "latex log",
+    "lhs",
+    "lisp",
+    "literate haskell",
+    "lsp",
+    "ltx",
+    "lua",
+    "m",
+    "mak",
+    "make",
+    "make output",
+    "makefile",
+    "markdn",
+    "markdown",
+    "matlab",
+    "md",
+    "mdown",
+    "mk",
+    "ml",
+    "mli",
+    "mll",
+    "mly",
+    "mm",
+    "mud",
+    "multimarkdown",
+    "nant build file",
+    "objective-c",
+    "objective-c++",
+    "ocaml",
+    "ocamllex",
+    "ocamlmakefile",
+    "ocamlyacc",
+    "opml",
+    "p",
+    "pas",
+    "pascal",
+    "patch",
+    "perl",
+    "php",
+    "php source",
+    "php3",
+    "php4",
+    "php5",
+    "php7",
+    "phps",
+    "phpt",
+    "phtml",
+    "pl",
+    "pm",
+    "pod",
+    "podspec",
+    "prawn",
+    "properties",
+    "pxd",
+    "pxd.in",
+    "pxi",
+    "pxi.in",
+    "py",
+    "py3",
+    "pyi",
+    "python",
+    "pyw",
+    "pyx",
+    "pyx.in",
+    "r",
+    "r console",
+    "rabl",
+    "rails",
+    "rake",
+    "rakefile",
+    "rantfile",
+    "rb",
+    "rbx",
+    "rd",
+    "rd (r documentation)",
+    "re",
+    "regular expression",
+    "regular expressions (javascript)",
+    "regular expressions (python)",
+    "rest",
+    "restructuredtext",
+    "rhtml",
+    "rjs",
+    "rprofile",
+    "rpy",
+    "rs",
+    "rss",
+    "rst",
+    "ruby",
+    "ruby haml",
+    "ruby on rails",
+    "ruby.rail",
+    "rust",
+    "rxml",
+    "s",
+    "sass",
+    "sbt",
+    "scala",
+    "scanfile",
+    "scm",
+    "sconscript",
+    "sconstruct",
+    "script editor",
+    "sh",
+    "shell-unix-generic",
+    "shtml",
+    "simplecov",
+    "snakefile",
+    "snapfile",
+    "sql",
+    "sql (rails)",
+    "sql.erb",
+    "ss",
+    "sty",
+    "sublime-build",
+    "sublime-color-scheme",
+    "sublime-commands",
+    "sublime-completions",
+    "sublime-keymap",
+    "sublime-macro",
+    "sublime-menu",
+    "sublime-mousemap",
+    "sublime-project",
+    "sublime-settings",
+    "sublime-syntax",
+    "sublime-theme",
+    "svg",
+    "t",
+    "tcl",
+    "tex",
+    "textile",
+    "thor",
+    "thorfile",
+    "tld",
+    "tmpl",
+    "tpl",
+    "vagrantfile",
+    "wscript",
+    "xhtml",
+    "xml",
+    "xsd",
+    "xslt",
+    "yaml",
+    "yaws",
+    "yml",
+    "zsh",
+];
+
+/// Why a lazy-fetched `syntect` `.packdump` could not be installed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyntaxPackError {
+    /// The response payload was empty.
+    Empty,
+    /// The response payload exceeded [`MAX_SYNTAX_PACK_BYTES`].
+    TooLarge,
+    /// The bytes were not a valid uncompressed `SyntaxSet` bincode dump.
+    Invalid,
+}
+
+/// Validates the uncompressed bincode layout of a `syntect::parsing::SyntaxSet` before
+/// handing `bytes` to `syntect::dumps::from_uncompressed_data`. `bincode 1.x` trusts
+/// raw `u64` length prefixes when pre-allocating `Vec`/`String`, so unvalidated input
+/// can abort with OOM; walking the exact `SyntaxSet` wire framing here bounds every
+/// count and slice length to `bytes.len()` with zero allocations.
+fn validate_packdump_bounds(bytes: &[u8]) -> Result<(), SyntaxPackError> {
+    const MAX_SYNTAXES: usize = 512;
+    const MAX_FIELD_ITEMS: usize = 256;
+
+    let mut pos = 0usize;
+    let read_u8 = |pos: &mut usize| -> Result<u8, SyntaxPackError> {
+        let b = *bytes.get(*pos).ok_or(SyntaxPackError::Invalid)?;
+        *pos += 1;
+        Ok(b)
+    };
+    let read_u64 = |pos: &mut usize| -> Result<u64, SyntaxPackError> {
+        let end = pos.checked_add(8).ok_or(SyntaxPackError::Invalid)?;
+        let slice = bytes.get(*pos..end).ok_or(SyntaxPackError::Invalid)?;
+        let arr: [u8; 8] = slice.try_into().map_err(|_| SyntaxPackError::Invalid)?;
+        *pos = end;
+        Ok(u64::from_le_bytes(arr))
+    };
+    let read_count = |pos: &mut usize, cap: usize| -> Result<usize, SyntaxPackError> {
+        let raw = read_u64(pos)?;
+        let n = usize::try_from(raw).map_err(|_| SyntaxPackError::Invalid)?;
+        if n > cap || n > bytes.len().saturating_sub(*pos) {
+            return Err(SyntaxPackError::Invalid);
+        }
+        Ok(n)
+    };
+    let skip_bytes = |pos: &mut usize, utf8: bool| -> Result<(), SyntaxPackError> {
+        let raw = read_u64(pos)?;
+        let n = usize::try_from(raw).map_err(|_| SyntaxPackError::Invalid)?;
+        let end = pos.checked_add(n).ok_or(SyntaxPackError::Invalid)?;
+        let slice = bytes.get(*pos..end).ok_or(SyntaxPackError::Invalid)?;
+        if utf8 && std::str::from_utf8(slice).is_err() {
+            return Err(SyntaxPackError::Invalid);
+        }
+        *pos = end;
+        Ok(())
+    };
+
+    // `syntaxes: Vec<SyntaxReference>`
+    let n_syntaxes = read_count(&mut pos, MAX_SYNTAXES)?;
+    for _ in 0..n_syntaxes {
+        skip_bytes(&mut pos, true)?; // name: String
+        let n_exts = read_count(&mut pos, MAX_FIELD_ITEMS)?;
+        for _ in 0..n_exts {
+            skip_bytes(&mut pos, true)?; // file_extensions[i]: String
+        }
+        skip_bytes(&mut pos, true)?; // scope: Scope (serialized as String)
+        match read_u8(&mut pos)? {
+            0 => {}
+            1 => skip_bytes(&mut pos, true)?, // first_line_match: Option<String>
+            _ => return Err(SyntaxPackError::Invalid),
+        }
+        if read_u8(&mut pos)? > 1 {
+            return Err(SyntaxPackError::Invalid); // hidden: bool
+        }
+        let n_vars = read_count(&mut pos, MAX_FIELD_ITEMS)?;
+        for _ in 0..n_vars {
+            skip_bytes(&mut pos, true)?; // key: String
+            skip_bytes(&mut pos, true)?; // val: String
+        }
+        skip_bytes(&mut pos, false)?; // serialized_lazy_contexts: Vec<u8>
+    }
+    // `path_syntaxes: Vec<(String, usize)>`
+    let n_paths = read_count(&mut pos, MAX_SYNTAXES)?;
+    for _ in 0..n_paths {
+        skip_bytes(&mut pos, true)?; // path: String
+        let _idx = read_u64(&mut pos)?; // usize (serialized as u64 in bincode 1)
+    }
+    if pos != bytes.len() {
+        return Err(SyntaxPackError::Invalid);
+    }
+    Ok(())
+}
+
+fn decode_syntaxes(bytes: &[u8]) -> Result<SyntaxSet, SyntaxPackError> {
+    if bytes.is_empty() {
+        return Err(SyntaxPackError::Empty);
+    }
+    if bytes.len() > MAX_SYNTAX_PACK_BYTES {
+        return Err(SyntaxPackError::TooLarge);
+    }
+    validate_packdump_bounds(bytes)?;
+    syntect::dumps::from_uncompressed_data::<SyntaxSet>(bytes).map_err(|_| SyntaxPackError::Invalid)
+}
+
+/// Installs a lazy-fetched `syntect` `.packdump` into the browser highlight engine.
+/// Returns a [`SyntaxPackError`] if `bytes` are empty, oversized, or fail deserialisation.
+pub fn install_syntaxes(bytes: &[u8]) -> Result<(), SyntaxPackError> {
+    let set = decode_syntaxes(bytes)?;
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = SYNTAXES.set(set);
+        WANT_SYNTAXES.store(false, Ordering::Relaxed);
+    }
+    #[cfg(not(target_family = "wasm"))]
+    let _ = set;
+    Ok(())
+}
+
+/// Whether browser timeline layout saw a code block with a known language while the
+/// lazy syntax pack was not yet loaded (cleared on read). Always `false` natively.
+pub fn take_want_syntaxes() -> bool {
+    #[cfg(target_family = "wasm")]
+    {
+        WANT_SYNTAXES.swap(false, Ordering::Relaxed)
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        false
+    }
+}
+
+fn loaded_syntaxes() -> Option<&'static SyntaxSet> {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        Some(LazyLock::force(&SYNTAXES))
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        SYNTAXES.get()
+    }
+}
 
 /// Scope prefixes and what they mean; the first that matches wins, so the more specific
 /// come first.
@@ -176,8 +603,22 @@ pub fn colour(rich: &mut Rich) -> bool {
     if rich.code_blocks.iter().all(|block| block.lang.is_none()) {
         return cut_short;
     }
-    // Reading the grammars in happens once and is not the sender's doing.
-    LazyLock::force(&SYNTAXES);
+    let Some(syntaxes) = loaded_syntaxes() else {
+        // Browser before the lazy syntax pack has been fetched: only ask for the pack
+        // when this message actually holds a highlightable block with a known language,
+        // and mark `cut_short` so `memo.rs` re-lays it out once the pack arrives.
+        let needs_pack = rich.code_blocks.iter().any(|block| {
+            block
+                .lang
+                .as_deref()
+                .is_some_and(|lang| block.text.len() <= MAX_BYTES && known(lang))
+        });
+        #[cfg(target_family = "wasm")]
+        if needs_pack {
+            WANT_SYNTAXES.store(true, Ordering::Relaxed);
+        }
+        return needs_pack;
+    };
     // One budget for the whole message, however many blocks it has.
     let started = Instant::now();
     for block in 0..rich.code_blocks.len() {
@@ -208,7 +649,7 @@ pub fn colour(rich: &mut Rich) -> bool {
         {
             continue;
         }
-        let marks = match remembered(&lang, &texts, started) {
+        let marks = match remembered(syntaxes, &lang, &texts, started) {
             Ok(Some(marks)) => marks,
             Ok(None) => continue,
             Err(Late) => {
@@ -224,29 +665,53 @@ pub fn colour(rich: &mut Rich) -> bool {
     cut_short
 }
 
+fn canonical_token(lang: &str) -> String {
+    let lower = lang.to_ascii_lowercase();
+    match lower.as_str() {
+        "shell" | "shellscript" | "console" | "terminal" | "fish" => "bash".to_owned(),
+        "ts" | "typescript" | "jsx" | "tsx" | "mjs" => "js".to_owned(),
+        "jsonc" | "json5" => "json".to_owned(),
+        "kotlin" | "kt" => "java".to_owned(),
+        "h" | "hpp" | "cc" | "cxx" => "cpp".to_owned(),
+        _ => lower,
+    }
+}
+
 /// The grammar for what a sender wrote as the language. Some usual names are not the
 /// grammars' own, and some languages without a grammar here read well enough with a
 /// relative's.
-fn syntax_for(lang: &str) -> Option<&'static syntect::parsing::SyntaxReference> {
-    let lang = lang.to_ascii_lowercase();
-    let token = match lang.as_str() {
-        "shell" | "shellscript" | "console" | "terminal" | "fish" => "bash",
-        "ts" | "typescript" | "jsx" | "tsx" | "mjs" => "js",
-        "jsonc" | "json5" => "json",
-        "kotlin" | "kt" => "java",
-        "h" | "hpp" | "cc" | "cxx" => "cpp",
-        other => other,
-    };
-    SYNTAXES.find_syntax_by_token(token)
+fn syntax_for<'a>(
+    syntaxes: &'a SyntaxSet,
+    lang: &str,
+) -> Option<&'a syntect::parsing::SyntaxReference> {
+    let token = canonical_token(lang);
+    syntaxes.find_syntax_by_token(&token)
 }
 
 /// Whether there is a grammar for this language name (and it is not just plain text).
 pub(crate) fn known(lang: &str) -> bool {
-    syntax_for(lang).is_some_and(|syntax| syntax.name != SYNTAXES.find_syntax_plain_text().name)
+    if let Some(syntaxes) = loaded_syntaxes() {
+        return syntax_for(syntaxes, lang)
+            .is_some_and(|syntax| syntax.name != syntaxes.find_syntax_plain_text().name);
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        let token = canonical_token(lang);
+        KNOWN_TOKENS.binary_search(&token.as_str()).is_ok()
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        false
+    }
 }
 
 /// The marks of a block, remembered or found now; `None` when it stays plain.
-fn remembered(lang: &str, lines: &[String], started: Instant) -> Result<Option<Arc<Marks>>, Late> {
+fn remembered(
+    syntaxes: &SyntaxSet,
+    lang: &str,
+    lines: &[String],
+    started: Instant,
+) -> Result<Option<Arc<Marks>>, Late> {
     let mut hasher = DefaultHasher::new();
     lang.hash(&mut hasher);
     lines.hash(&mut hasher);
@@ -265,15 +730,14 @@ fn remembered(lang: &str, lines: &[String], started: Instant) -> Result<Option<A
     if spent(started) {
         return Err(Late);
     }
-    let marks = marks(lang, lines, started).map(Arc::new);
+    let marks = marks(syntaxes, lang, lines, started).map(Arc::new);
     memory.insert(key, marks.clone());
     Ok(marks)
 }
 
 /// The marks for every line, or `None` when the block stays plain.
-fn marks(lang: &str, lines: &[String], started: Instant) -> Option<Marks> {
-    let syntaxes = &*SYNTAXES;
-    let syntax = syntax_for(lang)?;
+fn marks(syntaxes: &SyntaxSet, lang: &str, lines: &[String], started: Instant) -> Option<Marks> {
+    let syntax = syntax_for(syntaxes, lang)?;
     let mut state = ParseState::new(syntax);
     let mut stack = ScopeStack::new();
     let mut all = Vec::with_capacity(lines.len());
@@ -621,5 +1085,96 @@ mod tests {
         assert!(out[0].format.bold);
         assert_eq!(out[0].format.syntax, Some(Syntax::Keyword));
         assert!(!out[1].format.bold);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn known_tokens_matches_bundled_syntect_defaults() {
+        use std::collections::BTreeSet;
+
+        assert!(
+            KNOWN_TOKENS.windows(2).all(|w| w[0] < w[1]),
+            "KNOWN_TOKENS must be strictly sorted and deduplicated"
+        );
+        let syntaxes = SyntaxSet::load_defaults_newlines();
+        let plain_name = syntaxes.find_syntax_plain_text().name.as_str();
+        let mut plain_tokens = BTreeSet::new();
+        let mut expected = BTreeSet::new();
+        for s in syntaxes.syntaxes() {
+            if s.name == plain_name {
+                plain_tokens.insert(s.name.to_ascii_lowercase());
+                for ext in &s.file_extensions {
+                    plain_tokens.insert(ext.to_ascii_lowercase());
+                }
+            } else {
+                expected.insert(s.name.to_ascii_lowercase());
+                for ext in &s.file_extensions {
+                    expected.insert(ext.to_ascii_lowercase());
+                }
+            }
+        }
+        for pt in &plain_tokens {
+            expected.remove(pt);
+        }
+        let actual: BTreeSet<String> = KNOWN_TOKENS.iter().map(|s| (*s).to_owned()).collect();
+        assert_eq!(
+            actual, expected,
+            "KNOWN_TOKENS drifted from syntect's bundled default_newlines.packdump"
+        );
+    }
+
+    #[test]
+    fn install_syntaxes_rejects_empty_oversized_and_corrupt_bytes() {
+        assert_eq!(install_syntaxes(&[]), Err(SyntaxPackError::Empty));
+        assert_eq!(
+            install_syntaxes(b"not a valid bincode syntax dump"),
+            Err(SyntaxPackError::Invalid)
+        );
+        // Crafted huge nested length prefix (1 syntax, name len = u64::MAX) must fail
+        // bounds validation without attempting a huge allocation.
+        let mut crafted = Vec::new();
+        crafted.extend_from_slice(&1u64.to_le_bytes());
+        crafted.extend_from_slice(&u64::MAX.to_le_bytes());
+        assert_eq!(install_syntaxes(&crafted), Err(SyntaxPackError::Invalid));
+        // Trailing bytes after a valid empty SyntaxSet are rejected.
+        let mut trailing = vec![0u8; 17];
+        trailing[16] = 1;
+        assert_eq!(install_syntaxes(&trailing), Err(SyntaxPackError::Invalid));
+        let too_big = vec![0u8; MAX_SYNTAX_PACK_BYTES + 1];
+        assert_eq!(install_syntaxes(&too_big), Err(SyntaxPackError::TooLarge));
+    }
+
+    #[test]
+    fn decode_syntaxes_accepts_valid_uncompressed_packdump() {
+        // An empty `SyntaxSet` in bincode is two zero-length Vecs (two little-endian u64 zeros).
+        let empty_packdump = [0u8; 16];
+        let loaded = decode_syntaxes(&empty_packdump).expect("decode uncompressed packdump");
+        assert!(loaded.syntaxes().is_empty());
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn decode_syntaxes_accepts_real_bundled_packdump() {
+        let defaults = SyntaxSet::load_defaults_newlines();
+        let tmp = std::env::temp_dir().join(format!(
+            "matrix-rat-syntect-real-{}.packdump",
+            std::process::id()
+        ));
+        syntect::dumps::dump_to_uncompressed_file(&defaults, &tmp)
+            .expect("dump real SyntaxSet to uncompressed packdump");
+        let mut bytes = std::fs::read(&tmp).expect("read dumped packdump");
+        let _ = std::fs::remove_file(&tmp);
+
+        let loaded = decode_syntaxes(&bytes).expect("validate and decode real packdump");
+        assert_eq!(loaded.syntaxes().len(), defaults.syntaxes().len());
+        assert!(syntax_for(&loaded, "rust").is_some());
+        assert!(syntax_for(&loaded, "ts").is_some());
+
+        // Truncating the real packdump must be rejected by bounds validation.
+        bytes.pop();
+        assert_eq!(
+            decode_syntaxes(&bytes).unwrap_err(),
+            SyntaxPackError::Invalid
+        );
     }
 }

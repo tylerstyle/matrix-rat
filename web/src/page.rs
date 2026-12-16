@@ -240,6 +240,67 @@ pub fn apply_matrix_batch(
     applied
 }
 
+/// Parses `<meta name="syntaxes" content="syntaxes-<16hex>.packdump sha384-..." />`
+/// into `(relative_path, sri_integrity)`, rejecting anything outside the expected shape.
+pub fn parse_syntaxes_meta(raw: &str) -> Option<(&str, &str)> {
+    let mut parts = raw.split_ascii_whitespace();
+    let path = parts.next()?;
+    let integrity = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let hex = path.strip_prefix("syntaxes-")?.strip_suffix(".packdump")?;
+    if hex.len() != 16 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    let digest = integrity.strip_prefix("sha384-")?;
+    if digest.is_empty()
+        || digest.len() > 128
+        || !digest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+    {
+        return None;
+    }
+    Some((path, integrity))
+}
+
+/// Lifecycle state for lazily fetching `syntaxes-<hash>.packdump` in the browser.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyntaxFetchState {
+    Idle,
+    Loading,
+    /// Fetch rejected (network / offline / transient SRI failure): retry once on reconnect.
+    FailedOffline,
+    /// HTTP non-ok status, redirect, invalid size, or corrupt packdump: stop for the page.
+    FailedPermanent,
+    Loaded,
+}
+
+/// Outcome of a single lazy syntax-pack fetch + install attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyntaxFetchOutcome {
+    Installed,
+    NetworkError,
+    InvalidResponse,
+}
+
+/// Maps a fetch outcome to the next [`SyntaxFetchState`]: only network/offline errors
+/// transition to [`SyntaxFetchState::FailedOffline`] so permanent errors never re-fetch
+/// 334 KiB on every reconnect.
+pub fn syntax_state_after_fetch(outcome: SyntaxFetchOutcome) -> SyntaxFetchState {
+    match outcome {
+        SyntaxFetchOutcome::Installed => SyntaxFetchState::Loaded,
+        SyntaxFetchOutcome::NetworkError => SyntaxFetchState::FailedOffline,
+        SyntaxFetchOutcome::InvalidResponse => SyntaxFetchState::FailedPermanent,
+    }
+}
+
+/// Whether a sync reconnect should retry fetching the lazy syntax pack.
+pub fn syntax_should_retry_on_reconnect(state: SyntaxFetchState) -> bool {
+    state == SyntaxFetchState::FailedOffline
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -285,6 +346,26 @@ mod tests {
         assert!(!wants_demo("?"));
         assert!(!wants_demo("?demonstration"));
         assert!(!wants_demo("?code=demo"));
+    }
+
+    #[test]
+    fn parse_syntaxes_meta_accepts_only_hashed_packdump_with_sha384_sri() {
+        assert_eq!(
+            parse_syntaxes_meta("syntaxes-0123456789abcdef.packdump sha384-abcDEF012+/=="),
+            Some(("syntaxes-0123456789abcdef.packdump", "sha384-abcDEF012+/=="))
+        );
+        for bad in [
+            "",
+            "syntaxes-0123456789abcdef.packdump",
+            "../syntaxes-0123456789abcdef.packdump sha384-abc",
+            "https://evil.example/syntaxes-0123456789abcdef.packdump sha384-abc",
+            "syntaxes-short.packdump sha384-abc",
+            "syntaxes-0123456789ABCDEF.packdump sha384-abc",
+            "syntaxes-0123456789abcdef.packdump sha256-abc",
+            "syntaxes-0123456789abcdef.packdump sha384-abc extra",
+        ] {
+            assert_eq!(parse_syntaxes_meta(bad), None, "{bad:?}");
+        }
     }
 
     #[test]
@@ -509,5 +590,22 @@ mod tests {
         );
         assert!(matches!(batch3[0], MatrixEvent::ActionFailed(_)));
         assert!(held.is_empty());
+    }
+
+    #[test]
+    fn syntax_fetch_state_retries_only_network_errors_and_stops_on_invalid_response() {
+        let loaded = syntax_state_after_fetch(SyntaxFetchOutcome::Installed);
+        assert_eq!(loaded, SyntaxFetchState::Loaded);
+        assert!(!syntax_should_retry_on_reconnect(loaded));
+
+        let offline = syntax_state_after_fetch(SyntaxFetchOutcome::NetworkError);
+        assert_eq!(offline, SyntaxFetchState::FailedOffline);
+        assert!(syntax_should_retry_on_reconnect(offline));
+
+        let permanent = syntax_state_after_fetch(SyntaxFetchOutcome::InvalidResponse);
+        assert_eq!(permanent, SyntaxFetchState::FailedPermanent);
+        assert!(!syntax_should_retry_on_reconnect(permanent));
+        assert!(!syntax_should_retry_on_reconnect(SyntaxFetchState::Idle));
+        assert!(!syntax_should_retry_on_reconnect(SyntaxFetchState::Loading));
     }
 }

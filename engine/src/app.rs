@@ -1804,6 +1804,20 @@ impl App {
         self.dirty = true;
     }
 
+    /// Whether browser timeline layout encountered a highlightable code block while the
+    /// lazy syntax pack was not yet installed (cleared on read).
+    pub fn take_want_syntaxes(&self) -> bool {
+        crate::highlight::take_want_syntaxes()
+    }
+
+    /// Called by the browser shell after installing the lazy syntax pack: bumps the
+    /// timeline revision so `cut_short` code-block messages re-lay out with colours while
+    /// non-code messages reuse their memoised rows.
+    pub fn on_syntaxes_loaded(&mut self) {
+        self.timeline_rev = self.timeline_rev.wrapping_add(1);
+        self.dirty = true;
+    }
+
     /// Whether the whole screen is to be drawn afresh, not only what changed, cleared
     /// by asking.
     pub fn take_repaint(&mut self) -> bool {
