@@ -1345,7 +1345,7 @@ impl Timelines {
                     let reached_end = if !is_joined(timeline.room(), &left) {
                         true
                     } else {
-                        match timeline.paginate_forwards(PAGE).await {
+                        match paging::forwards(&timeline, PAGE).await {
                             Ok(reached_end) => reached_end,
                             Err(err) => {
                                 tracing::warn!(why = %logsafe::kind(&err), "could not load newer messages");

@@ -274,83 +274,93 @@ impl Uploads {
             },
         );
         self.sends.spawn(async move {
-            let limit = rt::timeout(LIMIT_WAIT, client.load_or_fetch_max_upload_size())
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .map(u64::from);
-            let (mut caption, mut caption_mentions) =
-                caption.map(caption_content).unwrap_or((None, None));
-            let mut reply_to = reply_to;
-            for (n, file) in files.into_iter().enumerate() {
-                #[cfg(not(target_family = "wasm"))]
-                let ready = {
-                    let prepare = Arc::clone(&prepare);
-                    tokio::task::spawn_blocking(move || prepare(file, limit)).await
-                };
-                // The browser has the page's thread only: the work is done in place.
-                #[cfg(target_family = "wasm")]
-                let ready = Ok::<_, rt::JoinError>(prepare(file, limit));
-                let outcome = match ready {
-                    Ok(Ok((told, source, mime, mut config))) => {
-                        // Only ever with the first file.
-                        config.caption = caption.take();
-                        config.mentions = caption_mentions.take();
-                        config.in_reply_to = reply_to.take();
-                        timeline
-                            .send_attachment(source, mime, config)
-                            .use_send_queue()
-                            .await
-                            .map_err(|err| {
-                                tracing::warn!(why = %logsafe::kind(&err), "could not queue a file for sending");
-                                short(&format!("Could not send {told}: {err}"))
-                            })
-                    }
-                    // The reason names the file; the path stays out of the log.
-                    Ok(Err(reason)) => {
-                        tracing::warn!("a file could not be prepared for sending");
-                        Err(short(&reason))
-                    }
-                    Err(err) => {
-                        tracing::warn!(why = %logsafe::kind(&err), "preparing a file for sending failed");
-                        Err("Could not send the file".to_owned())
-                    }
-                };
-                match outcome {
-                    Ok(()) => {}
-                    Err(reason) if n == 0 => {
-                        answer.give(MatrixEvent::FilesNotSent { send, reason });
-                        if let Some(noted) = &noted {
-                            noted.forget_all().await;
+            // A panic is caught here, not taken for the worker's: unwinding drops
+            // `answer`, which tells what the stop left (none sent, or those after the
+            // last one queued), so nothing more is said.
+            crate::reply_guard::run_or_reply_on_panic(
+                "upload::send_files",
+                async move {
+                    let limit = rt::timeout(LIMIT_WAIT, client.load_or_fetch_max_upload_size())
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .map(u64::from);
+                    let (mut caption, mut caption_mentions) =
+                        caption.map(caption_content).unwrap_or((None, None));
+                    let mut reply_to = reply_to;
+                    for (n, file) in files.into_iter().enumerate() {
+                        #[cfg(not(target_family = "wasm"))]
+                        let ready = {
+                            let prepare = Arc::clone(&prepare);
+                            tokio::task::spawn_blocking(move || prepare(file, limit)).await
+                        };
+                        // The browser has the page's thread only: the work is done in place.
+                        #[cfg(target_family = "wasm")]
+                        let ready = Ok::<_, rt::JoinError>(prepare(file, limit));
+                        let outcome = match ready {
+                            Ok(Ok((told, source, mime, mut config))) => {
+                                // Only ever with the first file.
+                                config.caption = caption.take();
+                                config.mentions = caption_mentions.take();
+                                config.in_reply_to = reply_to.take();
+                                timeline
+                                    .send_attachment(source, mime, config)
+                                    .use_send_queue()
+                                    .await
+                                    .map_err(|err| {
+                                        tracing::warn!(why = %logsafe::kind(&err), "could not queue a file for sending");
+                                        short(&format!("Could not send {told}: {err}"))
+                                    })
+                            }
+                            // The reason names the file; the path stays out of the log.
+                            Ok(Err(reason)) => {
+                                tracing::warn!("a file could not be prepared for sending");
+                                Err(short(&reason))
+                            }
+                            Err(err) => {
+                                tracing::warn!(why = %logsafe::kind(&err), "preparing a file for sending failed");
+                                Err("Could not send the file".to_owned())
+                            }
+                        };
+                        match outcome {
+                            Ok(()) => {}
+                            Err(reason) if n == 0 => {
+                                answer.give(MatrixEvent::FilesNotSent { send, reason });
+                                if let Some(noted) = &noted {
+                                    noted.forget_all().await;
+                                }
+                                return;
+                            }
+                            Err(reason) => {
+                                let _ = events.send(MatrixEvent::ActionFailed(reason));
+                            }
                         }
-                        return;
+                        // The first is in the send queue, with the caption: stopped from here
+                        // on, the files after this one were not sent.
+                        answer.owe(if n + 1 < count {
+                            MatrixEvent::FilesPartlySent {
+                                send,
+                                from: n + 1,
+                                reason: super::STOPPED.to_owned(),
+                            }
+                        } else {
+                            MatrixEvent::FilesSent(send)
+                        });
+                        // In the send queue, or told of as not sent: no longer waiting. After the
+                        // answer owed is right, as a stop may come while the note is written.
+                        if let Some(noted) = &noted {
+                            noted.forget(n).await;
+                        }
+                        // What belonged to the first file goes with no other.
+                        caption = None;
+                        caption_mentions = None;
+                        reply_to = None;
                     }
-                    Err(reason) => {
-                        let _ = events.send(MatrixEvent::ActionFailed(reason));
-                    }
-                }
-                // The first is in the send queue, with the caption: stopped from here
-                // on, the files after this one were not sent.
-                answer.owe(if n + 1 < count {
-                    MatrixEvent::FilesPartlySent {
-                        send,
-                        from: n + 1,
-                        reason: super::STOPPED.to_owned(),
-                    }
-                } else {
-                    MatrixEvent::FilesSent(send)
-                });
-                // In the send queue, or told of as not sent: no longer waiting. After the
-                // answer owed is right, as a stop may come while the note is written.
-                if let Some(noted) = &noted {
-                    noted.forget(n).await;
-                }
-                // What belonged to the first file goes with no other.
-                caption = None;
-                caption_mentions = None;
-                reply_to = None;
-            }
-            answer.give(MatrixEvent::FilesSent(send));
+                    answer.give(MatrixEvent::FilesSent(send));
+                },
+                || {},
+            )
+            .await;
         });
     }
 }

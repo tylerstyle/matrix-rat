@@ -814,11 +814,27 @@ impl Verifier {
             VerifyCmd::SetUp { password } => {
                 let client = self.client.clone();
                 let events = self.events.clone();
+                let events_fail = events.clone();
                 let refresh = self.refresh.clone();
+                let refresh_fail = refresh.clone();
                 self.spawn(async move {
-                    let outcome = set_up_cross_signing(&client, password).await;
-                    let _ = events.send(MatrixEvent::CrossSigningSetUp(outcome));
-                    refresh.notify_one();
+                    crate::reply_guard::run_or_reply_on_panic(
+                        "verify::set_up",
+                        async move {
+                            let outcome = set_up_cross_signing(&client, password).await;
+                            let _ = events.send(MatrixEvent::CrossSigningSetUp(outcome));
+                            refresh.notify_one();
+                        },
+                        move || {
+                            let _ = events_fail.send(MatrixEvent::CrossSigningSetUp(
+                                SetUpOutcome::Failed(
+                                    "Setting up verification failed unexpectedly.".to_owned(),
+                                ),
+                            ));
+                            refresh_fail.notify_one();
+                        },
+                    )
+                    .await;
                 });
             }
         }

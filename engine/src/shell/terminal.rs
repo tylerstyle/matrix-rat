@@ -1107,34 +1107,91 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                 name_socket(&mut request, &paths.audio_dir());
                 // A task on the async threads, which live as long as the app: the player is
                 // started from there (see `audio::play`).
-                players.spawn(crate::audio::run(request, player_news.clone()));
+                let id = request.id;
+                let news = player_news.clone();
+                let news_fail = player_news.clone();
+                players.spawn(spawn_guarded_shell_child(
+                    "shell::player",
+                    crate::audio::run(request, news),
+                    news_fail,
+                    move || crate::audio::PlayerUpdate {
+                        id,
+                        event: crate::audio::PlayerEvent::Ended(crate::audio::End::Failed),
+                    },
+                ));
             }
             if let Some(request) = app.take_record_start() {
                 // As the players: the programs are tied to the thread that starts them.
-                recorders.spawn(crate::audio::record::run(request, record_news.clone()));
+                let id = request.id;
+                let news = record_news.clone();
+                let news_fail = record_news.clone();
+                recorders.spawn(spawn_guarded_shell_child(
+                    "shell::recorder",
+                    crate::audio::record::run(request, news),
+                    news_fail,
+                    move || crate::audio::record::RecordUpdate {
+                        id,
+                        event: crate::audio::record::RecordEvent::Failed(
+                            crate::audio::record::Failure::Capture,
+                        ),
+                    },
+                ));
             }
-            while players.try_join_next().is_some() {}
-            while recorders.try_join_next().is_some() {}
+            reap_shell_join_set("shell::player", &mut players);
+            reap_shell_join_set("shell::recorder", &mut recorders);
             // A transcription's converted sound gets its file next to the fetched one.
             for request in app.take_wav_requests() {
                 let wav = crate::audio::TempAudio::create(&request.dir, Some("audio/wav"), &[]);
                 app.on_wav_file(request, wav);
             }
             for request in app.take_note_starts() {
-                note_programs.spawn(crate::textcmd::run(request, note_news.clone()));
+                let id = request.id;
+                let news = note_news.clone();
+                let news_fail = note_news.clone();
+                note_programs.spawn(spawn_guarded_shell_child(
+                    "shell::note",
+                    crate::textcmd::run(request, news),
+                    news_fail,
+                    move || crate::textcmd::Done {
+                        id,
+                        result: Err(crate::textcmd::Failure::Exit(None)),
+                    },
+                ));
             }
-            while note_programs.try_join_next().is_some() {}
+            reap_shell_join_set("shell::note", &mut note_programs);
             if let Some(request) = app.take_summary_start() {
-                summaries.spawn(crate::catchup::run(request, summary_news.clone()));
+                let id = request.id;
+                let news = summary_news.clone();
+                let news_fail = summary_news.clone();
+                summaries.spawn(spawn_guarded_shell_child(
+                    "shell::summary",
+                    crate::catchup::run(request, news),
+                    news_fail,
+                    move || crate::catchup::Done {
+                        id,
+                        outcome: crate::catchup::Outcome::Failed(crate::catchup::Failure::Exit),
+                    },
+                ));
             }
-            while summaries.try_join_next().is_some() {}
+            reap_shell_join_set("shell::summary", &mut summaries);
             for request in app.take_transcode_starts() {
                 // As the players: ffmpeg is tied to the thread that starts it. The
                 // converted video goes into the profile's own folder, on disk.
                 let dir = paths.video_dir();
-                conversions.spawn(crate::transcode::run(request, dir, video_news.clone()));
+                let id = request.id;
+                let news = video_news.clone();
+                let news_fail = video_news.clone();
+                conversions.spawn(spawn_guarded_shell_child(
+                    "shell::transcode",
+                    crate::transcode::run(request, dir, news),
+                    news_fail,
+                    move || crate::transcode::Update {
+                        id,
+                        event: crate::transcode::Event::Failed,
+                    },
+                ));
             }
-            while conversions.try_join_next().is_some() {}
+            reap_shell_join_set("shell::transcode", &mut conversions);
             set_mouse(app.mouse_on())?;
             set_window_title(app.window_title_on())?;
             if app.take_repaint() {
@@ -1353,6 +1410,34 @@ async fn wait_deadline(deadline: Option<Instant>) {
     match deadline {
         Some(at) => rt::sleep_until(at).await,
         None => std::future::pending().await,
+    }
+}
+
+/// Runs a shell child task (`audio`, `record`, `textcmd`, `catchup`, `transcode`) with
+/// panic recovery so a panic delivers `on_panic()` instead of wedging UI guards.
+async fn spawn_guarded_shell_child<F, T>(
+    label: &'static str,
+    work: F,
+    news: tokio::sync::mpsc::UnboundedSender<T>,
+    on_panic: impl FnOnce() -> T,
+) where
+    F: std::future::Future<Output = ()>,
+{
+    crate::reply_guard::run_or_reply_on_panic(label, work, move || {
+        let _ = news.send(on_panic());
+    })
+    .await;
+}
+
+/// Reaps completed shell child tasks, logging a sanitized warning if any panicked past
+/// its inner guard (for example, during drop).
+fn reap_shell_join_set(label: &'static str, set: &mut rt::JoinSet<()>) {
+    while let Some(res) = set.try_join_next() {
+        if let Err(err) = res
+            && err.is_panic()
+        {
+            tracing::warn!(task = label, "shell child task panicked");
+        }
     }
 }
 
@@ -2397,5 +2482,108 @@ mod tests {
         assert_eq!(app.timeline_rev, rev_mid + 1);
         assert_eq!(app.rooms[0].typing.as_deref(), Some("bob"));
         assert!(held.is_empty());
+    }
+
+    /// A4-6: A panic inside any shell child runner (`players`, `recorders`, `note_programs`,
+    /// `summaries`, `conversions`) delivers its fallback failure update instead of silently
+    /// leaving `App` guards (like `conversion_refuses_send`) wedged forever.
+    #[tokio::test]
+    async fn shell_child_join_set_panics_deliver_failure_updates() {
+        let mut set = crate::rt::JoinSet::new();
+
+        let (player_tx, mut player_rx) = tokio::sync::mpsc::unbounded_channel();
+        set.spawn(super::spawn_guarded_shell_child(
+            "shell::player",
+            async { panic!("synthetic player panic") },
+            player_tx,
+            || crate::audio::PlayerUpdate {
+                id: 1,
+                event: crate::audio::PlayerEvent::Ended(crate::audio::End::Failed),
+            },
+        ));
+
+        let (record_tx, mut record_rx) = tokio::sync::mpsc::unbounded_channel();
+        set.spawn(super::spawn_guarded_shell_child(
+            "shell::recorder",
+            async { panic!("synthetic recorder panic") },
+            record_tx,
+            || crate::audio::record::RecordUpdate {
+                id: 2,
+                event: crate::audio::record::RecordEvent::Failed(
+                    crate::audio::record::Failure::Capture,
+                ),
+            },
+        ));
+
+        let (note_tx, mut note_rx) = tokio::sync::mpsc::unbounded_channel();
+        set.spawn(super::spawn_guarded_shell_child(
+            "shell::note",
+            async { panic!("synthetic note panic") },
+            note_tx,
+            || crate::textcmd::Done {
+                id: 3,
+                result: Err(crate::textcmd::Failure::Exit(None)),
+            },
+        ));
+
+        let (summary_tx, mut summary_rx) = tokio::sync::mpsc::unbounded_channel();
+        set.spawn(super::spawn_guarded_shell_child(
+            "shell::summary",
+            async { panic!("synthetic summary panic") },
+            summary_tx,
+            || crate::catchup::Done {
+                id: 4,
+                outcome: crate::catchup::Outcome::Failed(crate::catchup::Failure::Exit),
+            },
+        ));
+
+        let (video_tx, mut video_rx) = tokio::sync::mpsc::unbounded_channel();
+        set.spawn(super::spawn_guarded_shell_child(
+            "shell::transcode",
+            async { panic!("synthetic transcode panic") },
+            video_tx,
+            || crate::transcode::Update {
+                id: 5,
+                event: crate::transcode::Event::Failed,
+            },
+        ));
+
+        while set.join_next().await.is_some() {}
+
+        assert!(matches!(
+            player_rx.try_recv().unwrap(),
+            crate::audio::PlayerUpdate {
+                id: 1,
+                event: crate::audio::PlayerEvent::Ended(crate::audio::End::Failed)
+            }
+        ));
+        assert!(matches!(
+            record_rx.try_recv().unwrap(),
+            crate::audio::record::RecordUpdate {
+                id: 2,
+                event: crate::audio::record::RecordEvent::Failed(_)
+            }
+        ));
+        assert!(matches!(
+            note_rx.try_recv().unwrap(),
+            crate::textcmd::Done {
+                id: 3,
+                result: Err(_)
+            }
+        ));
+        assert!(matches!(
+            summary_rx.try_recv().unwrap(),
+            crate::catchup::Done {
+                id: 4,
+                outcome: crate::catchup::Outcome::Failed(_)
+            }
+        ));
+        assert!(matches!(
+            video_rx.try_recv().unwrap(),
+            crate::transcode::Update {
+                id: 5,
+                event: crate::transcode::Event::Failed
+            }
+        ));
     }
 }

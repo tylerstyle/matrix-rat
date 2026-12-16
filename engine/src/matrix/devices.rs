@@ -402,20 +402,33 @@ impl Devices {
                 device_id,
                 name,
             } => {
+                let send_fail = send.clone();
                 self.tasks.spawn(async move {
-                    let device: OwnedDeviceId = device_id.into();
-                    let result = client
-                        .rename_device(&device, name.trim())
-                        .await
-                        .map(|_| ())
-                        .map_err(|err| format!("Could not rename the session: {err}"));
-                    // (What went wrong is told to the user; its text can name
-                    // sessions and servers and stays out of the log.)
-                    if result.is_err() {
-                        tracing::warn!("a session could not be renamed");
-                    }
-                    send(DevicesEvent::Renamed { request, result });
-                    refresh.notify_one();
+                    crate::reply_guard::run_or_reply_on_panic(
+                        "devices::rename",
+                        async move {
+                            let device: OwnedDeviceId = device_id.into();
+                            let result = client
+                                .rename_device(&device, name.trim())
+                                .await
+                                .map(|_| ())
+                                .map_err(|err| format!("Could not rename the session: {err}"));
+                            // (What went wrong is told to the user; its text can name
+                            // sessions and servers and stays out of the log.)
+                            if result.is_err() {
+                                tracing::warn!("a session could not be renamed");
+                            }
+                            send(DevicesEvent::Renamed { request, result });
+                            refresh.notify_one();
+                        },
+                        move || {
+                            send_fail(DevicesEvent::Renamed {
+                                request,
+                                result: Err("Could not rename the session".to_owned()),
+                            });
+                        },
+                    )
+                    .await;
                 });
             }
             DevicesCmd::SignOut {
@@ -423,20 +436,35 @@ impl Devices {
                 device_id,
                 password,
             } => {
+                let send_fail = send.clone();
                 self.tasks.spawn(async move {
-                    let outcome = sign_out(&client, &device_id, password).await;
-                    if matches!(outcome, SignOutOutcome::Failed(_)) {
-                        tracing::warn!("a session could not be signed out");
-                    }
-                    if outcome == SignOutOutcome::Done {
-                        // The crypto store forgets the device when the keys are
-                        // fetched again.
-                        if let Some(user) = client.user_id() {
-                            let _ = client.encryption().request_user_identity(user).await;
-                        }
-                    }
-                    send(DevicesEvent::SignedOut { request, outcome });
-                    refresh.notify_one();
+                    crate::reply_guard::run_or_reply_on_panic(
+                        "devices::sign_out",
+                        async move {
+                            let outcome = sign_out(&client, &device_id, password).await;
+                            if matches!(outcome, SignOutOutcome::Failed(_)) {
+                                tracing::warn!("a session could not be signed out");
+                            }
+                            if outcome == SignOutOutcome::Done {
+                                // The crypto store forgets the device when the keys are
+                                // fetched again.
+                                if let Some(user) = client.user_id() {
+                                    let _ = client.encryption().request_user_identity(user).await;
+                                }
+                            }
+                            send(DevicesEvent::SignedOut { request, outcome });
+                            refresh.notify_one();
+                        },
+                        move || {
+                            send_fail(DevicesEvent::SignedOut {
+                                request,
+                                outcome: SignOutOutcome::Failed(
+                                    "Could not sign out the session".to_owned(),
+                                ),
+                            });
+                        },
+                    )
+                    .await;
                 });
             }
             DevicesCmd::ExportKeys {
@@ -444,13 +472,26 @@ impl Devices {
                 path,
                 passphrase,
             } => {
+                let send_fail = send.clone();
                 self.tasks.spawn(async move {
-                    let result = export_keys(&client, path, passphrase).await;
-                    // (The reason names the file; it is shown, not logged.)
-                    if result.is_err() {
-                        tracing::warn!("the message keys could not be exported");
-                    }
-                    send(DevicesEvent::Exported { request, result });
+                    crate::reply_guard::run_or_reply_on_panic(
+                        "devices::export_keys",
+                        async move {
+                            let result = export_keys(&client, path, passphrase).await;
+                            // (The reason names the file; it is shown, not logged.)
+                            if result.is_err() {
+                                tracing::warn!("the message keys could not be exported");
+                            }
+                            send(DevicesEvent::Exported { request, result });
+                        },
+                        move || {
+                            send_fail(DevicesEvent::Exported {
+                                request,
+                                result: Err("Could not export the message keys".to_owned()),
+                            });
+                        },
+                    )
+                    .await;
                 });
             }
             DevicesCmd::ImportKeys {
@@ -459,31 +500,80 @@ impl Devices {
                 passphrase,
             } => {
                 let imported = self.imported_tx.clone();
+                let send_fail = send.clone();
                 self.tasks.spawn(async move {
-                    let result = import_keys(&client, path, passphrase).await;
-                    match &result {
-                        Ok(_) => {
-                            let _ = imported.send(());
-                        }
-                        Err(_) => tracing::warn!("the message keys could not be imported"),
-                    }
-                    send(DevicesEvent::Imported { request, result });
-                    // A backup takes the new keys up.
-                    refresh.notify_one();
+                    crate::reply_guard::run_or_reply_on_panic(
+                        "devices::import_keys",
+                        async move {
+                            let result = import_keys(&client, path, passphrase).await;
+                            match &result {
+                                Ok(_) => {
+                                    let _ = imported.send(());
+                                }
+                                Err(_) => {
+                                    tracing::warn!("the message keys could not be imported")
+                                }
+                            }
+                            send(DevicesEvent::Imported { request, result });
+                            // A backup takes the new keys up.
+                            refresh.notify_one();
+                        },
+                        move || {
+                            send_fail(DevicesEvent::Imported {
+                                request,
+                                result: Err("Could not import the message keys".to_owned()),
+                            });
+                        },
+                    )
+                    .await;
                 });
             }
             DevicesCmd::SetUpRecovery { request, password } => {
+                let send_fail = send.clone();
+                let refresh_fail = refresh.clone();
                 self.tasks.spawn(async move {
-                    let outcome = recovery::set_up(&client, password).await;
-                    send(DevicesEvent::Recovery { request, outcome });
-                    refresh.notify_one();
+                    crate::reply_guard::run_or_reply_on_panic(
+                        "devices::set_up_recovery",
+                        async move {
+                            let outcome = recovery::set_up(&client, password).await;
+                            send(DevicesEvent::Recovery { request, outcome });
+                            refresh.notify_one();
+                        },
+                        move || {
+                            send_fail(DevicesEvent::Recovery {
+                                request,
+                                outcome: RecoveryOutcome::Failed(
+                                    "Setting up recovery failed unexpectedly.".to_owned(),
+                                ),
+                            });
+                            refresh_fail.notify_one();
+                        },
+                    )
+                    .await;
                 });
             }
             DevicesCmd::ResetRecoveryKey { request } => {
+                let send_fail = send.clone();
+                let refresh_fail = refresh.clone();
                 self.tasks.spawn(async move {
-                    let outcome = recovery::reset_key(&client).await;
-                    send(DevicesEvent::Recovery { request, outcome });
-                    refresh.notify_one();
+                    crate::reply_guard::run_or_reply_on_panic(
+                        "devices::reset_recovery_key",
+                        async move {
+                            let outcome = recovery::reset_key(&client).await;
+                            send(DevicesEvent::Recovery { request, outcome });
+                            refresh.notify_one();
+                        },
+                        move || {
+                            send_fail(DevicesEvent::Recovery {
+                                request,
+                                outcome: RecoveryOutcome::Failed(
+                                    "Resetting the recovery key failed unexpectedly.".to_owned(),
+                                ),
+                            });
+                            refresh_fail.notify_one();
+                        },
+                    )
+                    .await;
                 });
             }
             DevicesCmd::SaveRecoveryKey {
@@ -492,9 +582,22 @@ impl Devices {
                 name,
                 text,
             } => {
+                let send_fail = send.clone();
                 self.tasks.spawn(async move {
-                    let result = recovery::save_key(dir, name, text).await;
-                    send(DevicesEvent::RecoveryKeySaved { request, result });
+                    crate::reply_guard::run_or_reply_on_panic(
+                        "devices::save_recovery_key",
+                        async move {
+                            let result = recovery::save_key(dir, name, text).await;
+                            send(DevicesEvent::RecoveryKeySaved { request, result });
+                        },
+                        move || {
+                            send_fail(DevicesEvent::RecoveryKeySaved {
+                                request,
+                                result: Err("Could not save the recovery key.".to_owned()),
+                            });
+                        },
+                    )
+                    .await;
                 });
             }
             DevicesCmd::DismissRecoveryHint => {

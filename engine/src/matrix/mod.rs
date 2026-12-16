@@ -3590,13 +3590,25 @@ impl Worker {
                         // Can take a while (downloads keys); must not block the loop.
                         let recovery = client.encryption().recovery();
                         let events = self.events.clone();
+                        let events_fail = events.clone();
                         while session_tasks.try_join_next().is_some() {}
                         session_tasks.spawn(async move {
-                            let result = recovery
-                                .recover(key.trim())
-                                .await
-                                .map_err(|err| err.to_string());
-                            let _ = events.send(MatrixEvent::RecoverResult(result));
+                            crate::reply_guard::run_or_reply_on_panic(
+                                "session::recover",
+                                async move {
+                                    let result = recovery
+                                        .recover(key.trim())
+                                        .await
+                                        .map_err(|err| err.to_string());
+                                    let _ = events.send(MatrixEvent::RecoverResult(result));
+                                },
+                                move || {
+                                    let _ = events_fail.send(MatrixEvent::RecoverResult(Err(
+                                        "Recovery failed unexpectedly.".to_owned(),
+                                    )));
+                                },
+                            )
+                            .await;
                         });
                     }
                     Some(MatrixCmd::Logout) => {
@@ -3666,9 +3678,22 @@ impl Worker {
                     }) => {
                         let client = client.clone();
                         let events = self.events.clone();
+                        let events_fail = events.clone();
                         while session_tasks.try_join_next().is_some() {}
                         session_tasks.spawn(async move {
-                            safety::report_content(client, events, room_id, event_id, reason).await;
+                            crate::reply_guard::run_or_reply_on_panic(
+                                "session::report_content",
+                                async move {
+                                    safety::report_content(client, events, room_id, event_id, reason)
+                                        .await;
+                                },
+                                move || {
+                                    let _ = events_fail.send(MatrixEvent::ReportResult(Err(
+                                        "Reporting the message failed unexpectedly.".to_owned(),
+                                    )));
+                                },
+                            )
+                            .await;
                         });
                     }
                     Some(MatrixCmd::SearchUsers { generation, query }) => {
@@ -3710,9 +3735,26 @@ impl Worker {
                         }
                         let client = client.clone();
                         let events = self.events.clone();
+                        let events_fail = events.clone();
                         while session_tasks.try_join_next().is_some() {}
                         measuring = Some(session_tasks.spawn(async move {
-                            measure_stores(client, events, generation).await;
+                            crate::reply_guard::run_or_reply_on_panic(
+                                "session::measure_stores",
+                                async move {
+                                    measure_stores(client, events, generation).await;
+                                },
+                                move || {
+                                    let _ = events_fail.send(MatrixEvent::DoctorStoreSizes {
+                                        generation,
+                                        sizes: None,
+                                    });
+                                    let _ = events_fail.send(MatrixEvent::DoctorMediaMetrics {
+                                        generation,
+                                        metrics: None,
+                                    });
+                                },
+                            )
+                            .await;
                         }));
                     }
                     Some(MatrixCmd::DeclineCall { room_id, event_id }) => {

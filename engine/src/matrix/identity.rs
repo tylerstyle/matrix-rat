@@ -150,12 +150,26 @@ impl Identities {
             } => {
                 let client = self.client.clone();
                 let events = self.events.clone();
+                let events_fail = events.clone();
                 self.tasks.spawn(async move {
-                    let result = resolve(&client, &user_id, warning).await;
-                    let _ = events.send(MatrixEvent::Identity(IdentityEvent::Resolved {
-                        request,
-                        result,
-                    }));
+                    crate::reply_guard::run_or_reply_on_panic(
+                        "identity::resolve",
+                        async move {
+                            let result = resolve(&client, &user_id, warning).await;
+                            let _ = events.send(MatrixEvent::Identity(IdentityEvent::Resolved {
+                                request,
+                                result,
+                            }));
+                        },
+                        move || {
+                            let _ =
+                                events_fail.send(MatrixEvent::Identity(IdentityEvent::Resolved {
+                                    request,
+                                    result: Err("Could not update the identity.".to_owned()),
+                                }));
+                        },
+                    )
+                    .await;
                 });
             }
         }

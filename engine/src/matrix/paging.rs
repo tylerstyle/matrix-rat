@@ -106,6 +106,15 @@ pub(super) async fn backwards(timeline: &Timeline, count: u16) -> Result<bool, P
     }
 }
 
+/// Loads up to `count` newer events into a detached `timeline`, catching any SDK panic
+/// via [`unpanicked`] so `timeline.loading_newer` in the UI never stays wedged.
+pub(super) async fn forwards(timeline: &Timeline, count: u16) -> Result<bool, PageError> {
+    if timeline.room().state() != matrix_sdk::RoomState::Joined {
+        return Ok(true);
+    }
+    unpanicked(timeline.paginate_forwards(count), LOOK_AGAIN).await
+}
+
 /// Clears all rooms' event caches after a panic: the room's events in memory and in the
 /// store disagree, and stay so (later pages panic too, the room's new events are refused
 /// by the store), so they are cleared and loaded anew, as the SDK itself does when the
@@ -154,7 +163,7 @@ fn clear_due(last: &std::sync::Mutex<Option<Instant>>, now: Instant) -> bool {
 /// `page`'s answer, or [`PageError::Panicked`] if it panicked, looked at again every
 /// `look_again` while it loads. Nothing of the panic is kept: its message can quote what
 /// it failed on.
-async fn unpanicked(
+pub(super) async fn unpanicked(
     page: impl Future<Output = Result<bool, TimelineError>>,
     look_again: Duration,
 ) -> Result<bool, PageError> {
@@ -390,5 +399,53 @@ mod tests {
             saw_suppressed.load(Ordering::SeqCst),
             "paging::unpanicked must poll inside crash::catch_unwind_future"
         );
+    }
+
+    /// A4-6: A panic inside `PaginateForwards` wrapped in `paging::unpanicked` is converted
+    /// into `MatrixEvent::PaginatedForwards { reached_end: true }` so `loading_newer` clears.
+    #[tokio::test]
+    async fn paginate_forwards_panic_emits_paginated_forwards_and_clears_loading() {
+        use std::sync::atomic::AtomicBool;
+
+        use super::{MatrixEvent, Paging};
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let reached_end_flag = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&reached_end_flag);
+        let paging = Paging::spawn(tx, async move {
+            let reached_end = match unpanicked(
+                async {
+                    panic!("synthetic paginate_forwards panic");
+                },
+                SOON,
+            )
+            .await
+            {
+                Ok(reached_end) => reached_end,
+                Err(_) => true,
+            };
+            flag.store(reached_end, Ordering::Release);
+            MatrixEvent::PaginatedForwards {
+                generation: 7,
+                reached_end,
+            }
+        });
+
+        let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("timed out waiting for PaginatedForwards")
+            .expect("events closed");
+        assert!(
+            matches!(
+                event,
+                MatrixEvent::PaginatedForwards {
+                    generation: 7,
+                    reached_end: true
+                }
+            ),
+            "unexpected event: {event:?}"
+        );
+        assert!(reached_end_flag.load(Ordering::Acquire));
+        assert!(!paging.loading());
     }
 }
