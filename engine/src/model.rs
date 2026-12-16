@@ -146,7 +146,13 @@ pub struct Message {
     /// shown with the user ID (see [`Message::sender_name`]).
     pub sender_ambiguous: bool,
     pub time: String,
+    /// Tells the days apart: a day line goes where it changes. The line itself says
+    /// "Today" or "Yesterday" from `date` where there is one (see `crate::dates`).
     pub day: String,
+    /// The day it was sent on, in the user's time zone, worked out with `time`: the
+    /// interface writes the date beside the time from it, and the day lines, as seen on
+    /// the day they are drawn. `None` for demo data and lines that are not events.
+    pub date: Option<jiff::civil::Date>,
     /// When it was sent, in milliseconds since 1970: as the sender's server says, or
     /// for a message of ours on its way, when it was queued. `None` for demo data.
     pub sent_at: Option<u64>,

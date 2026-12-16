@@ -216,6 +216,20 @@ impl Stage {
             "check {} ({step}): used again is not made afresh",
             self.checks
         );
+        // The day a message was sent on is the one its time is of, in the user's time
+        // zone: the interface writes the date beside the time from it.
+        for message in fresh.iter().filter(|message| message.sent_at.is_some()) {
+            let when = message.sent_at.and_then(|at| Zone::Local.at_millis(at));
+            assert_eq!(
+                (message.date, message.time.clone()),
+                when.map_or((None, String::new()), |t| (
+                    Some(t.date()),
+                    t.strftime("%H:%M").to_string()
+                )),
+                "check {} ({step}): the date of a message",
+                self.checks
+            );
+        }
         let mut known: HashSet<usize> = if self.all_again {
             HashSet::new()
         } else {
@@ -839,6 +853,7 @@ fn whole(message: &Message) -> String {
         sender_ambiguous,
         time,
         day,
+        date,
         sent_at,
         encrypted,
         body,
@@ -988,7 +1003,7 @@ fn whole(message: &Message) -> String {
     });
     format!(
         "id {id}; item {item:?}; kind {kind:?}; state {state:?}; sender {sender} \
-         {sender_id:?} {sender_ambiguous}; time {time} {day} {sent_at:?}; encrypted {encrypted}; body {body}; \
+         {sender_id:?} {sender_ambiguous}; time {time} {day} {date:?} {sent_at:?}; encrypted {encrypted}; body {body}; \
          own {own}; edited {edited}; pinned {pinned}; saved {saved}; html {html:?}; \
          reply {reply_to:?} {reply_sender:?} {reply_event:?}; subject {subject:?}; reactions {reactions:?}; image {image:?}; \
          file {file:?}; thread {thread:?}; poll {poll:?}; upload {upload:?}; \

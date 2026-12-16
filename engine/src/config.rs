@@ -82,6 +82,10 @@ pub struct Config {
     /// "unencrypted" (rooms without encryption only) or "all". The server fetches the
     /// link, so it learns what is linked.
     pub link_previews: LinkPreviews,
+    /// The date beside the time on messages from an earlier day: "day-month" (the
+    /// default: `16 Dec`, `16 Dec 2025` from twelve months back), "dd.mm.yy", "iso",
+    /// "us" or "off" (the time only). Today's messages show the time only.
+    pub date_style: crate::dates::DateStyle,
     /// What Enter on a phone's own keyboard, and the key bar's `↵`, do in the browser's
     /// message box: "newline" (the default) or "send". The terminal app reads and ignores
     /// it.
@@ -174,6 +178,7 @@ impl std::fmt::Debug for Config {
             )
             .field("room_previews", &self.room_previews)
             .field("link_previews", &self.link_previews)
+            .field("date_style", &self.date_style)
             .field("phone_enter", &self.phone_enter)
             .field("text_size", &self.text_size)
             .field("record_voice", &self.record_voice)
@@ -358,6 +363,7 @@ impl Default for Config {
             notification_click_command: String::new(),
             room_previews: true,
             link_previews: LinkPreviews::Off,
+            date_style: crate::dates::DateStyle::DayMonth,
             phone_enter: PhoneEnter::Newline,
             text_size: TEXT_SIZE_DEFAULT,
             record_voice: false,
@@ -1143,6 +1149,53 @@ mod tests {
         }
         assert!(toml::from_str::<Config>("link_previews = \"yes\"").is_err());
         assert!(toml::from_str::<Config>("link_previews = true").is_err());
+    }
+
+    #[test]
+    fn the_date_style_is_day_and_month_unless_asked_for_and_a_wrong_one_is_named() {
+        use crate::dates::DateStyle;
+        assert_eq!(Config::default().date_style, DateStyle::DayMonth);
+        assert_eq!(
+            Config::parse("mouse = false").unwrap().date_style,
+            DateStyle::DayMonth
+        );
+        for style in DateStyle::ALL {
+            let config = Config::parse(&format!("date_style = \"{}\"", style.name())).unwrap();
+            assert_eq!(config.date_style, style);
+            assert!(config.ignored.is_empty(), "{:?}", config.ignored);
+        }
+        // Not guessed at: a value that is not one of the names keeps the default.
+        for bad in [
+            "date_style = \"de_DE\"",
+            "date_style = \"16 Dec\"",
+            "date_style = true",
+        ] {
+            let config = Config::parse(&format!("{bad}\nmouse = false")).unwrap();
+            assert_eq!(config.date_style, DateStyle::DayMonth, "{bad}");
+            assert_eq!(config.ignored, vec!["date_style".to_owned()], "{bad}");
+            assert!(!config.mouse, "{bad}");
+        }
+        assert!(format!("{:?}", Config::default()).contains("date_style: DayMonth"));
+    }
+
+    #[test]
+    fn a_date_style_saved_is_read_back_and_the_rest_of_the_file_kept() {
+        use crate::dates::DateStyle;
+        let dir = std::env::temp_dir().join(format!("matrix-rat-dates-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("config.toml");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, "# my dates\nmouse = false # for selecting\n").unwrap();
+        for style in DateStyle::ALL {
+            save_setting(&at(&path), "date_style", style.name()).unwrap();
+            let config = Config::load(&path).unwrap();
+            assert_eq!(config.date_style, style);
+            assert!(!config.mouse);
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# my dates"), "{text}");
+        assert!(text.contains("# for selecting"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

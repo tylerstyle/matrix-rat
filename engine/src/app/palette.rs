@@ -108,6 +108,7 @@ impl App {
             read_markers: self.read_markers,
             room_previews: self.room_previews,
             link_previews: self.link_previews,
+            date_style: self.date_style,
             notifications: self.notify_mode != crate::notify::NotifyMode::Off,
             notification_permission: self.notification_permission,
             download_dir: crate::files::display(&self.download_dir()),
@@ -366,6 +367,7 @@ impl App {
             | Setting::SearchHistory
             | Setting::RoomPreviews
             | Setting::LinkPreviews
+            | Setting::DateStyle
             | Setting::PhoneEnter
             | Setting::KeepNotes
             | Setting::RecordVoice

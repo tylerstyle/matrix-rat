@@ -2883,8 +2883,10 @@ fn convert_agg_item(
             .map(|t| t.strftime("%H:%M").to_string())
             .unwrap_or_default(),
         day: when
-            .map(|t| convert::day_label(&t, now))
+            .as_ref()
+            .map(|t| convert::day_label(t, now))
             .unwrap_or_default(),
+        date: when.map(|t| t.date()),
         sent_at: Some(u64::from(item.timestamp.get())),
         encrypted: item.encryption_info.is_some() || matches!(item.kind, AggKind::UnableToDecrypt),
         own: is_own,

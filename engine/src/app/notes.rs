@@ -879,6 +879,7 @@ impl App {
             | Setting::TextSize
             | Setting::RoomPreviews
             | Setting::LinkPreviews
+            | Setting::DateStyle
             | Setting::Mouse
             | Setting::EscClosesChat
             | Setting::PhoneEnter

@@ -489,6 +489,7 @@ fn setting_status_text_role(
         | Setting::TextSize
         | Setting::RoomPreviews
         | Setting::LinkPreviews
+        | Setting::DateStyle
         | Setting::PhoneEnter
         | Setting::Mouse
         | Setting::EscClosesChat
@@ -537,6 +538,7 @@ fn push_setting_visuals(
         | Setting::SidebarWidth
         | Setting::TextSize
         | Setting::LinkPreviews
+        | Setting::DateStyle
         | Setting::PhoneEnter => {
             if label_fits && 4 + width(&value) <= widths.inline_room {
                 out.push(SettingVisual::Inline { index, setting });
@@ -1018,6 +1020,7 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
                     | Setting::SidebarWidth
                     | Setting::TextSize
                     | Setting::LinkPreviews
+                    | Setting::DateStyle
                     | Setting::PhoneEnter => {
                         spans.extend(cycle_spans(
                             app,

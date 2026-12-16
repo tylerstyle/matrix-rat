@@ -550,12 +550,7 @@ pub(super) fn local_time(timestamp: MilliSecondsSinceUnixEpoch) -> Option<ZonedD
 
 /// "Today", "Yesterday", or a date.
 pub fn day_label(when: &ZonedDateTime, now: &ZonedDateTime) -> String {
-    let days = (now.date() - when.date()).get_days();
-    match days {
-        0 => "Today".to_owned(),
-        1 => "Yesterday".to_owned(),
-        _ => when.strftime("%a %-d %b %Y").to_string(),
-    }
+    crate::dates::day_line(when.date(), now.date())
 }
 
 /// `None` for events that are not worth a line in a chat view.
@@ -590,7 +585,8 @@ pub(super) fn event_message(
             .as_ref()
             .map(|t| t.strftime("%H:%M").to_string())
             .unwrap_or_default(),
-        day: when.map(|t| day_label(&t, now)).unwrap_or_default(),
+        day: when.as_ref().map(|t| day_label(t, now)).unwrap_or_default(),
+        date: when.map(|t| t.date()),
         sent_at: Some(u64::from(event.timestamp().get())),
         encrypted: event.encryption_info().is_some() || event.content().is_unable_to_decrypt(),
         own: event.is_own(),
