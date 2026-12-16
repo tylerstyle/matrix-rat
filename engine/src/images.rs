@@ -10,6 +10,10 @@
 //! [`detect`]; the cache, with what the terminal is sent (ratatui-image's encodings,
 //! made on a thread of their own for the viewer), is in [`store`].
 
+// The bytes come from a file of someone else's: they are read with `get` and the like,
+// and an index or slice that cannot fail says why.
+#![cfg_attr(not(test), warn(clippy::indexing_slicing))]
+
 #[cfg(feature = "bench-pictures")]
 pub mod bench;
 #[cfg(not(target_family = "wasm"))]
@@ -257,23 +261,23 @@ pub(crate) struct JpegHeader {
 /// [`JpegHeader`] of `bytes`, its segment framing checked up to `SOS` (see
 /// [`jpeg_header_exif_swaps`]).
 pub(crate) fn jpeg_header(bytes: &[u8]) -> Result<JpegHeader, String> {
-    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
-        return Err("the file is damaged".to_owned());
+    let damaged = || "the file is damaged".to_owned();
+    if bytes.len() < 4 || !bytes.starts_with(&[0xFF, 0xD8]) {
+        return Err(damaged());
     }
     let mut pos = 2usize;
     let mut swaps = false;
     let mut stored = None;
     while pos < bytes.len() {
-        while pos < bytes.len() && bytes[pos] != 0xFF {
+        while bytes.get(pos).is_some_and(|&byte| byte != 0xFF) {
             pos += 1;
         }
-        while pos < bytes.len() && bytes[pos] == 0xFF {
+        while bytes.get(pos) == Some(&0xFF) {
             pos += 1;
         }
-        if pos >= bytes.len() {
+        let Some(&marker) = bytes.get(pos) else {
             break;
-        }
-        let marker = bytes[pos];
+        };
         pos += 1;
         // Stuffed zero byte, TEM, or RST0..RST7 carry no length field.
         if marker == 0x00 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
@@ -283,28 +287,33 @@ pub(crate) fn jpeg_header(bytes: &[u8]) -> Result<JpegHeader, String> {
         if marker == 0xDA || marker == 0xD9 {
             break;
         }
-        if pos + 2 > bytes.len() {
-            return Err("the file is damaged".to_owned());
-        }
-        let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
-        if seg_len < 2 || pos + seg_len > bytes.len() {
-            return Err("the file is damaged".to_owned());
-        }
-        if marker == 0xE1 && seg_len > 8 {
-            let payload = &bytes[pos + 2..pos + seg_len];
-            if let Some(orientation) = parse_exif_orientation(payload) {
-                swaps = matches!(orientation, 5..=8);
-            }
+        // A segment: its length (two bytes, counting themselves), then its data.
+        let Some(&[high, low]) = bytes.get(pos..pos.saturating_add(2)) else {
+            return Err(damaged());
+        };
+        let seg_len = usize::from(u16::from_be_bytes([high, low]));
+        let Some(segment) = pos
+            .checked_add(seg_len)
+            .and_then(|end| bytes.get(pos..end))
+            .filter(|_| seg_len >= 2)
+        else {
+            return Err(damaged());
+        };
+        if marker == 0xE1
+            && seg_len > 8
+            && let Some(orientation) = segment.get(2..).and_then(parse_exif_orientation)
+        {
+            swaps = matches!(orientation, 5..=8);
         }
         // A frame header (`SOF0`..`SOF15`; `C4`, `C8` and `CC` are other segments):
         // length, precision, then height and width.
         if (0xC0..=0xCF).contains(&marker)
             && !matches!(marker, 0xC4 | 0xC8 | 0xCC)
             && stored.is_none()
-            && seg_len >= 7
+            && let Some(&[h_high, h_low, w_high, w_low]) = segment.get(3..7)
         {
-            let height = u16::from_be_bytes([bytes[pos + 3], bytes[pos + 4]]);
-            let width = u16::from_be_bytes([bytes[pos + 5], bytes[pos + 6]]);
+            let height = u16::from_be_bytes([h_high, h_low]);
+            let width = u16::from_be_bytes([w_high, w_low]);
             stored = Some((u32::from(width), u32::from(height)));
         }
         pos += seg_len;
@@ -833,12 +842,13 @@ pub fn human_size(bytes: u64) -> String {
         value /= 1000.0;
         unit += 1;
     }
-    if unit == 0 {
-        format!("{bytes} B")
-    } else if value < 10.0 {
-        format!("{value:.1} {}", UNITS[unit])
+    let Some(name) = UNITS.get(unit).filter(|_| unit > 0) else {
+        return format!("{bytes} B");
+    };
+    if value < 10.0 {
+        format!("{value:.1} {name}")
     } else {
-        format!("{value:.0} {}", UNITS[unit])
+        format!("{value:.0} {name}")
     }
 }
 

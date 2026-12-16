@@ -542,6 +542,10 @@ impl DeliveryState {
 
 /// 128-bit truncated domain-separated HMAC-SHA256 keyed with the per-session 32-byte key
 /// from `localStorage` (`mr.notice_key`), formatted as 32 lowercase hex characters.
+#[expect(
+    clippy::expect_used,
+    reason = "HMAC takes a key of any length: `new_from_slice` cannot fail"
+)]
 fn keyed_opaque_hash(key: &[u8; NOTICE_KEY_BYTES], domain: &str, a: &str, b: &str) -> String {
     type HmacSha256 = Hmac<Sha256>;
     let mut mac = HmacSha256::new_from_slice(key).expect("HMAC-SHA256 accepts any 32-byte key");

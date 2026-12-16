@@ -1021,6 +1021,10 @@ impl App {
             light.as_deref(),
             &config.theme,
         );
+        #[expect(
+            clippy::expect_used,
+            reason = "DEFAULT_THEME names a built-in theme (`theme::tests` load it)"
+        )]
         let (theme, failed) = match Theme::load(&initial, storage.as_ref()) {
             Ok(theme) => (theme, None),
             Err(err) => (

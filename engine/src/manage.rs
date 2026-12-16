@@ -1,6 +1,10 @@
 //! Room management on the UI side: the addresses people type or paste, and the state of
 //! the two popups ("New chat or room" and "Room info").
 
+// Text here comes from others: it is cut with `get`, `split_once` and the like, which
+// cannot panic inside a letter, not sliced; a slice that is sure to fit says why.
+#![cfg_attr(not(test), warn(clippy::string_slice))]
+
 use matrix_sdk::ruma::matrix_uri::MatrixId;
 use matrix_sdk::ruma::{EventId, MatrixToUri, MatrixUri, RoomAliasId, RoomId, ServerName, UserId};
 
@@ -165,7 +169,7 @@ fn matrix_to_rest(link: &str) -> Option<&str> {
         if let Some(head) = link.get(..base.len())
             && head.eq_ignore_ascii_case(base)
         {
-            return Some(&link[base.len()..]);
+            return link.get(base.len()..);
         }
     }
     let lower = link.to_ascii_lowercase();
@@ -238,11 +242,11 @@ pub fn parse_address(input: &str) -> Result<Address, String> {
         }
         let link = MatrixToUri::parse(&link).map_err(|_| BAD_MATRIX_TO.to_owned())?;
         (link.id().clone(), link.via().to_vec())
-    } else if first
+    } else if let Some(rest) = first
         .get(..7)
-        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("matrix:"))
+        .filter(|scheme| scheme.eq_ignore_ascii_case("matrix:"))
+        .and_then(|_| first.get(7..))
     {
-        let rest = &first[7..];
         // No server belongs in front of the path, and nothing behind the query.
         if rest.starts_with("//") || rest.contains('#') {
             return Err(BAD_MATRIX_URI.to_owned());
@@ -1062,8 +1066,12 @@ pub fn address_entries(details: &RoomDetails) -> Vec<AddressEntry> {
 /// Validates and expands `#name` or `#name:server` typed in the Addresses subview.
 pub fn normalize_alias_input(raw: &str, own_homeserver: Option<&str>) -> Result<String, String> {
     let mut text = crate::text::sanitize_line(raw).trim().to_owned();
-    if text.starts_with('<') && text.ends_with('>') && text.len() > 2 {
-        text = text[1..text.len() - 1].trim().to_owned();
+    if let Some(inner) = text
+        .strip_prefix('<')
+        .and_then(|rest| rest.strip_suffix('>'))
+        && !inner.is_empty()
+    {
+        text = inner.trim().to_owned();
     }
     if text.is_empty() {
         return Err("Enter a room address like #name:server.".to_owned());
@@ -2090,7 +2098,9 @@ impl InfoPopup {
         self.details_rev = self.details_rev.wrapping_add(1);
         // A question about someone who is gone, or whom we may no longer remove, is
         // withdrawn; so is an edit we no longer have the right to make.
-        let details = self.details.as_ref().expect("just set");
+        let Some(details) = self.details.as_ref() else {
+            return;
+        };
         let still = |user_id: &String, removable: bool| {
             details
                 .members

@@ -29,6 +29,9 @@
 // As in the engine: every match on one of our own enums names its variants.
 #![warn(clippy::wildcard_enum_match_arm)]
 #![cfg_attr(test, allow(clippy::wildcard_enum_match_arm))]
+// As in the engine: no `unwrap` or `expect` outside tests.
+#![warn(clippy::unwrap_used, clippy::expect_used)]
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod audio;
 pub mod avatars;

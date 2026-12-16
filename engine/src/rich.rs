@@ -4,6 +4,10 @@
 //! This is a display parser, not a browser: unknown tags are ignored (their text is
 //! kept), and nothing from the input is ever interpreted beyond styling.
 
+// Text here comes from others: it is cut with `get`, `split_once` and the like, which
+// cannot panic inside a letter, not sliced; a slice that is sure to fit says why.
+#![cfg_attr(not(test), warn(clippy::string_slice))]
+
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::text::{is_blank, sanitize, sanitize_line, truncate, unsafe_char, width};
@@ -26,10 +30,12 @@ pub(crate) fn is_emoticon(attributes: &str) -> bool {
             attribute(attributes, attr).is_some_and(|raw| {
                 let name = decode_entities(raw);
                 let name = name.trim();
-                name.len() > 2
-                    && name.starts_with(':')
-                    && name.ends_with(':')
-                    && !name[1..name.len() - 1].contains(|c: char| c == ':' || c.is_whitespace())
+                name.strip_prefix(':')
+                    .and_then(|name| name.strip_suffix(':'))
+                    .is_some_and(|inner| {
+                        !inner.is_empty()
+                            && !inner.contains(|c: char| c == ':' || c.is_whitespace())
+                    })
             })
         })
 }
@@ -291,24 +297,28 @@ impl Rich {
         for line in text.split('\n') {
             let mut segments = Vec::new();
             let mut rest = line;
-            while let Some((start, scheme_len)) = find_plain_link(rest) {
-                let tail = &rest[start..];
-                let end = tail.find(char::is_whitespace).unwrap_or(tail.len());
+            while let Some((start, scheme_len)) = find_plain_link(rest)
+                && let Some((before, tail)) = rest.split_at_checked(start)
+            {
+                let word = tail.split(char::is_whitespace).next().unwrap_or(tail);
                 // Punctuation that ends the sentence is not part of the address.
-                let url = tail[..end].trim_end_matches(LINK_TRAILERS);
+                let url = word.trim_end_matches(LINK_TRAILERS);
                 if url.len() <= scheme_len {
                     // Just the scheme: not a link.
-                    let cut = start + end.max(1);
+                    let Some((text, after)) = rest.split_at_checked(start + word.len().max(1))
+                    else {
+                        break;
+                    };
                     segments.push(Segment {
-                        text: rest[..cut].to_owned(),
+                        text: text.to_owned(),
                         format: Format::default(),
                     });
-                    rest = &rest[cut..];
+                    rest = after;
                     continue;
                 }
-                if start > 0 {
+                if !before.is_empty() {
                     segments.push(Segment {
-                        text: rest[..start].to_owned(),
+                        text: before.to_owned(),
                         format: Format::default(),
                     });
                 }
@@ -320,7 +330,8 @@ impl Rich {
                     },
                 });
                 rich.links.push(url.to_owned());
-                rest = &tail[url.len()..];
+                // The address is where `tail` starts, so its end is a character's.
+                rest = tail.get(url.len()..).unwrap_or_default();
             }
             if !rest.is_empty() || segments.is_empty() {
                 segments.push(Segment {
@@ -516,24 +527,22 @@ fn tokenize(html: &str) -> Vec<Token<'_>> {
     let mut tokens = Vec::new();
     let mut rest = html;
     while !rest.is_empty() {
-        let Some(start) = rest.find('<') else {
+        let Some((text, after)) = rest.split_once('<') else {
             tokens.push(Token::Text(rest));
             break;
         };
         // A `<` that does not start a tag is text.
-        let after = &rest[start + 1..];
         let is_tag = after.starts_with(|c: char| c.is_ascii_alphabetic() || c == '/' || c == '!');
-        let Some(end) = after.find('>').filter(|_| is_tag) else {
-            let cut = start + 1;
-            tokens.push(Token::Text(&rest[..cut]));
-            rest = &rest[cut..];
+        let Some((inside, behind)) = after.split_once('>').filter(|_| is_tag) else {
+            // The text with its `<`, which is one byte.
+            tokens.push(Token::Text(rest.get(..=text.len()).unwrap_or(rest)));
+            rest = after;
             continue;
         };
-        if start > 0 {
-            tokens.push(Token::Text(&rest[..start]));
+        if !text.is_empty() {
+            tokens.push(Token::Text(text));
         }
-        let inside = &after[..end];
-        rest = &after[end + 1..];
+        rest = behind;
         if inside.starts_with('!') {
             continue;
         }
@@ -542,10 +551,10 @@ fn tokenize(html: &str) -> Vec<Token<'_>> {
             continue;
         }
         let inside = inside.trim_end_matches('/');
-        let (name, attributes) = match inside.find(char::is_whitespace) {
-            Some(at) => (&inside[..at], &inside[at..]),
-            None => (inside, ""),
-        };
+        let (name, attributes) = inside
+            .find(char::is_whitespace)
+            .and_then(|at| inside.split_at_checked(at))
+            .unwrap_or((inside, ""));
         tokens.push(Token::Open(name.to_ascii_lowercase(), attributes));
     }
     tokens
@@ -562,23 +571,21 @@ pub(crate) fn attribute<'a>(attributes: &'a str, name: &str) -> Option<&'a str> 
         let key_end = rest
             .find(|c: char| c == '=' || c.is_whitespace())
             .unwrap_or(rest.len());
-        let key = &rest[..key_end];
-        rest = rest[key_end..].trim_start();
+        let (key, after_key) = rest.split_at_checked(key_end)?;
+        rest = after_key.trim_start();
         let value = if let Some(after) = rest.strip_prefix('=') {
             let after = after.trim_start();
-            match after.chars().next() {
+            // Up to the closing quote, or to the next space; the loop's `trim_start` takes
+            // what is left of the spaces.
+            let (value, behind) = match after.chars().next() {
                 Some(quote @ ('"' | '\'')) => {
-                    let body = &after[1..];
-                    let end = body.find(quote).unwrap_or(body.len());
-                    rest = body.get(end + 1..).unwrap_or("");
-                    &body[..end]
+                    let body = after.strip_prefix(quote).unwrap_or(after);
+                    body.split_once(quote).unwrap_or((body, ""))
                 }
-                _ => {
-                    let end = after.find(char::is_whitespace).unwrap_or(after.len());
-                    rest = &after[end..];
-                    &after[..end]
-                }
-            }
+                _ => after.split_once(char::is_whitespace).unwrap_or((after, "")),
+            };
+            rest = behind;
+            value
         } else {
             ""
         };
@@ -594,12 +601,12 @@ pub fn decode_entities(text: &str) -> String {
     }
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(at) = rest.find('&') {
-        out.push_str(&rest[..at]);
-        rest = &rest[at..];
-        let end = rest[1..].find(';').map(|e| e + 1).filter(|e| *e <= 10);
+    while let Some((before, after)) = rest.split_once('&') {
+        out.push_str(before);
+        // `after` starts behind the `&`; a name is at most nine bytes before its `;`.
+        let end = after.find(';').filter(|e| *e < 10);
         let decoded = end.and_then(|end| {
-            let name = &rest[1..end];
+            let name = after.get(..end)?;
             let ch = match name {
                 "amp" => '&',
                 "lt" => '<',
@@ -620,11 +627,11 @@ pub fn decode_entities(text: &str) -> String {
         match decoded {
             Some((ch, end)) => {
                 out.push(ch);
-                rest = &rest[end + 1..];
+                rest = after.get(end + 1..).unwrap_or_default();
             }
             None => {
                 out.push('&');
-                rest = &rest[1..];
+                rest = after;
             }
         }
     }
@@ -772,7 +779,7 @@ impl CellBuilder {
             (text, false)
         } else {
             let cut = text.floor_char_boundary(remaining);
-            (&text[..cut], true)
+            (text.get(..cut).unwrap_or_default(), true)
         };
         if let Some(line) = self.lines.last_mut() {
             if !piece.is_empty() {

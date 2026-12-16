@@ -1,5 +1,9 @@
 //! Key bindings, presets, config loading/validation, and the key-bindings editor state.
 
+// Text here comes from others: it is cut with `get`, `split_once` and the like, which
+// cannot panic inside a letter, not sliced; a slice that is sure to fit says why.
+#![cfg_attr(not(test), warn(clippy::string_slice))]
+
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 
@@ -270,6 +274,9 @@ const NONE: KeyModifiers = KeyModifiers::NONE;
 const CTRL: KeyModifiers = KeyModifiers::CONTROL;
 const ALT: KeyModifiers = KeyModifiers::ALT;
 const SHIFT: KeyModifiers = KeyModifiers::SHIFT;
+
+/// The editor shows only actions that can be bound; this is the answer for another.
+const NOT_BINDABLE: &str = "This action cannot have a key";
 
 const fn bind(
     context: Context,
@@ -1844,7 +1851,8 @@ impl Keymap {
                 b.context == context && b.code == code && b.mods == mods && b.action != target
             })
             .map(|b| b.action);
-        let spec = action_spec(target).expect("only bindable actions appear in editor");
+        // Only actions that can be bound appear in the editor; another one changes nothing.
+        let spec = action_spec(target)?;
         self.replace_action_bindings(context, spec, &[(code, mods)], None);
         displaced
     }
@@ -1854,7 +1862,7 @@ impl Keymap {
         if action == Action::Quit && self.quit_count_excluding(context, action, None) == 0 {
             return Err("Quit must keep at least one key binding".to_owned());
         }
-        let spec = action_spec(action).expect("only bindable actions appear in editor");
+        let spec = action_spec(action).ok_or_else(|| NOT_BINDABLE.to_owned())?;
         self.replace_action_bindings(context, spec, &[], None);
         Ok(())
     }
@@ -1880,7 +1888,7 @@ impl Keymap {
                 displaced.push(other);
             }
         }
-        let spec = action_spec(action).expect("only bindable actions appear in editor");
+        let spec = action_spec(action).ok_or_else(|| NOT_BINDABLE.to_owned())?;
         self.replace_action_bindings(context, spec, &base_keys, None);
         let mut touched = vec![action];
         touched.extend(displaced);
@@ -2286,6 +2294,21 @@ mod tests {
         ] {
             assert!(parse_key(Global, bad).is_err(), "{bad}");
         }
+    }
+
+    /// Binding, unbinding or resetting an action that cannot have a key panicked
+    /// (`expect`); the editor never offers one, and now it changes nothing.
+    #[test]
+    fn an_action_that_cannot_have_a_key_changes_nothing_and_does_not_panic() {
+        let mut keymap = Keymap::default();
+        let before = keymap.bindings.clone();
+        assert_eq!(
+            keymap.apply_rebind(Global, Action::LoginSubmit, Char('x'), CTRL),
+            None
+        );
+        assert!(keymap.unbind_action(Global, Action::LoginSubmit).is_err());
+        assert!(keymap.reset_action(Global, Action::LoginSubmit).is_err());
+        assert_eq!(keymap.bindings, before);
     }
 
     #[test]

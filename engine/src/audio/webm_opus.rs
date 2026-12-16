@@ -10,6 +10,10 @@
 //! byte (honouring `CodecDelay` and trailing `DiscardPadding`) so every player reports
 //! the true duration.
 
+// The bytes come from a file of someone else's: they are read with `get` and the like,
+// and an index or slice that cannot fail says why.
+#![cfg_attr(not(test), warn(clippy::indexing_slicing))]
+
 use std::fmt;
 use std::time::Duration;
 
@@ -149,7 +153,7 @@ fn remux_inner(input: &[u8], max_output: usize, salvage: bool) -> Result<Remuxed
         match id {
             ID_EBML => {
                 let end = known_end(payload_start, size, input.len())?;
-                check_ebml_header(&input[payload_start..end])?;
+                check_ebml_header(span(input, payload_start, end)?)?;
                 saw_ebml = true;
                 pos = end;
             }
@@ -241,7 +245,7 @@ fn check_ebml_header(header: &[u8]) -> Result<(), RemuxError> {
         let (id, size, start) = read_element_header(header, pos)?;
         let end = known_end(start, size, header.len())?;
         if id == ID_DOC_TYPE {
-            let raw = trim_nul(&header[start..end]);
+            let raw = trim_nul(span(header, start, end)?);
             if raw != b"webm" && raw != b"matroska" {
                 return Err(RemuxError::Malformed);
             }
@@ -357,7 +361,7 @@ fn parse_tracks<'a>(
                 return Err(RemuxError::Malformed);
             }
             if found.is_none() {
-                found = parse_track_entry(&input[start..end])?;
+                found = parse_track_entry(span(input, start, end)?)?;
             }
         }
         pos = end;
@@ -378,7 +382,7 @@ fn parse_track_entry(entry: &[u8]) -> Result<Option<OpusTrack<'_>>, RemuxError> 
     while pos < entry.len() {
         let (id, size, start) = read_element_header(entry, pos)?;
         let end = known_end(start, size, entry.len())?;
-        let data = &entry[start..end];
+        let data = span(entry, start, end)?;
         match id {
             ID_TRACK_NUMBER => number = Some(read_uint(data)?),
             ID_TRACK_TYPE => track_type = Some(read_uint(data)?),
@@ -390,7 +394,7 @@ fn parse_track_entry(entry: &[u8]) -> Result<Option<OpusTrack<'_>>, RemuxError> 
                 while apos < data.len() {
                     let (aid, asize, astart) = read_element_header(data, apos)?;
                     let aend = known_end(astart, asize, data.len())?;
-                    let adata = &data[astart..aend];
+                    let adata = span(data, astart, aend)?;
                     match aid {
                         ID_SAMPLING_FREQ => sampling_freq = Some(read_float(adata)?),
                         ID_CHANNELS => channels = Some(read_uint(adata)?),
@@ -449,7 +453,7 @@ fn parse_cluster<'a>(
         };
         match id {
             ID_SIMPLE_BLOCK => {
-                if extract_block(&input[start..end], track_num, packets)? {
+                if extract_block(span(input, start, end)?, track_num, packets)? {
                     *last_discard_ns = 0;
                 }
             }
@@ -461,8 +465,8 @@ fn parse_cluster<'a>(
                     let (gid, gsize, gstart) = read_element_header(input, gpos)?;
                     let gend = known_end(gstart, gsize, end)?;
                     match gid {
-                        ID_BLOCK => block = Some(&input[gstart..gend]),
-                        ID_DISCARD_PADDING => discard = read_sint(&input[gstart..gend])?,
+                        ID_BLOCK => block = Some(span(input, gstart, gend)?),
+                        ID_DISCARD_PADDING => discard = read_sint(span(input, gstart, gend)?)?,
                         _ => {}
                     }
                     gpos = gend;
@@ -489,16 +493,16 @@ fn extract_block<'a>(
 ) -> Result<bool, RemuxError> {
     let (block_track, used) = read_vint_u64(block)?;
     // Followed by 2-byte big-endian relative timestamp + 1-byte flags.
-    let header_len = used.checked_add(3).ok_or(RemuxError::Malformed)?;
-    if block.len() < header_len {
+    let Some((&[_, _, flags], payload)) = block
+        .get(used..)
+        .and_then(|rest| rest.split_first_chunk::<3>())
+    else {
         return Err(RemuxError::Malformed);
-    }
+    };
     if block_track != track_num {
         return Ok(false);
     }
-    let flags = block[used + 2];
     let lacing = (flags >> 1) & 0x03;
-    let payload = &block[header_len..];
 
     let mut push_frame = |frame: &'a [u8]| -> Result<(), RemuxError> {
         if packets.len() >= MAX_PACKETS {
@@ -532,7 +536,7 @@ fn extract_block<'a>(
                 }
                 sizes.push(size);
             }
-            slice_laced_frames(&rest[at..], &sizes, push_frame)?;
+            slice_laced_frames(tail(rest, at)?, &sizes, push_frame)?;
         }
         // Fixed-size lacing.
         2 => {
@@ -553,12 +557,12 @@ fn extract_block<'a>(
             let mut sizes = Vec::with_capacity(count - 1);
             let mut at = 0usize;
             if count > 1 {
-                let (first, used) = read_vint_u64(&rest[at..])?;
+                let (first, used) = read_vint_u64(tail(rest, at)?)?;
                 at += used;
                 let mut prev = i64::try_from(first).map_err(|_| RemuxError::Malformed)?;
                 sizes.push(usize::try_from(prev).map_err(|_| RemuxError::Malformed)?);
                 for _ in 1..count - 1 {
-                    let (delta, used) = read_vint_s64(&rest[at..])?;
+                    let (delta, used) = read_vint_s64(tail(rest, at)?)?;
                     at += used;
                     prev = prev.checked_add(delta).ok_or(RemuxError::Malformed)?;
                     if prev < 0 {
@@ -567,7 +571,7 @@ fn extract_block<'a>(
                     sizes.push(usize::try_from(prev).map_err(|_| RemuxError::Malformed)?);
                 }
             }
-            slice_laced_frames(&rest[at..], &sizes, push_frame)?;
+            slice_laced_frames(tail(rest, at)?, &sizes, push_frame)?;
         }
         _ => unreachable!("2-bit mask"),
     }
@@ -582,13 +586,10 @@ fn slice_laced_frames<'a>(
     let mut at = 0usize;
     for &size in prefix_sizes {
         let end = at.checked_add(size).ok_or(RemuxError::Malformed)?;
-        if end > data.len() {
-            return Err(RemuxError::Malformed);
-        }
-        push_frame(&data[at..end])?;
+        push_frame(span(data, at, end)?)?;
         at = end;
     }
-    push_frame(&data[at..])
+    push_frame(tail(data, at)?)
 }
 
 /// Validates or synthesizes an RFC 7845 §5.1 `OpusHead` identification packet.
@@ -600,46 +601,55 @@ fn build_opus_head(track: &OpusTrack<'_>) -> Result<(Vec<u8>, u8, u16), RemuxErr
         .map_or(OPUS_CLOCK_HZ as u32, |r| r.round() as u32);
 
     if let Some(raw) = track.codec_private {
-        if raw.len() < 19 || &raw[..8] != b"OpusHead" {
+        // The 19 bytes every `OpusHead` has (read at fixed places), then the channel
+        // mapping table of a family other than 0.
+        let Some((fixed, mapping)) = raw
+            .split_first_chunk::<19>()
+            .filter(|(fixed, _)| fixed.starts_with(b"OpusHead"))
+        else {
             return Err(RemuxError::NotOpus);
-        }
+        };
+        let mut fixed = *fixed;
         // RFC 7845 §5.1: major version (high nibble) must be 0.
-        if raw[8] & 0xF0 != 0 {
+        if fixed[8] & 0xF0 != 0 {
             return Err(RemuxError::NotOpus);
         }
-        let channels = raw[9];
+        let channels = fixed[9];
         if channels == 0 {
             return Err(RemuxError::NotOpus);
         }
-        let mapping_family = raw[18];
+        let mapping_family = fixed[18];
         if mapping_family == 0 {
-            if raw.len() != 19 {
+            if !mapping.is_empty() {
                 return Err(RemuxError::NotOpus);
             }
         } else {
-            let expected = 21usize
+            // Stream count, coupled count, then one byte per channel.
+            let expected = 2usize
                 .checked_add(usize::from(channels))
                 .ok_or(RemuxError::NotOpus)?;
-            if raw.len() != expected {
+            if mapping.len() != expected {
                 return Err(RemuxError::NotOpus);
             }
-            let stream_count = raw[19];
-            let coupled_count = raw[20];
+            let &[stream_count, coupled_count, ..] = mapping else {
+                return Err(RemuxError::NotOpus);
+            };
             if stream_count == 0 || coupled_count > stream_count {
                 return Err(RemuxError::NotOpus);
             }
         }
-        let mut head = raw.to_vec();
-        head[8] = 1;
-        let mut pre_skip = u16::from_le_bytes([head[10], head[11]]);
+        fixed[8] = 1;
+        let mut pre_skip = u16::from_le_bytes([fixed[10], fixed[11]]);
         if pre_skip == 0 && delay_samples > 0 {
             pre_skip = u16::try_from(delay_samples).unwrap_or(u16::MAX);
-            head[10..12].copy_from_slice(&pre_skip.to_le_bytes());
+            [fixed[10], fixed[11]] = pre_skip.to_le_bytes();
         }
-        let rate = u32::from_le_bytes([head[12], head[13], head[14], head[15]]);
+        let rate = u32::from_le_bytes([fixed[12], fixed[13], fixed[14], fixed[15]]);
         if rate == 0 {
-            head[12..16].copy_from_slice(&fallback_rate.to_le_bytes());
+            [fixed[12], fixed[13], fixed[14], fixed[15]] = fallback_rate.to_le_bytes();
         }
+        let mut head = fixed.to_vec();
+        head.extend_from_slice(mapping);
         return Ok((head, channels, pre_skip));
     }
 
@@ -786,21 +796,13 @@ fn write_ogg(
             page_granule = packet_granule;
         } else {
             // Very large Opus packet (> 65,024 bytes): span across continuation pages.
-            let mut offset = 0usize;
             let mut continued = 0u8;
-            while packet.len() - offset >= 255 * 255 {
-                let chunk_len = 255 * 255;
-                let full_segs = [255u8; 255];
-                writer.write_page(
-                    continued,
-                    u64::MAX,
-                    &full_segs,
-                    &packet[offset..offset + chunk_len],
-                )?;
-                offset += chunk_len;
+            // Pages of 255 full segments, then what is left.
+            let (full, tail) = packet.as_chunks::<{ 255 * 255 }>();
+            for chunk in full {
+                writer.write_page(continued, u64::MAX, &[255u8; 255], chunk)?;
                 continued = OGG_CONTINUED;
             }
-            let tail = &packet[offset..];
             push_packet_lacing(&mut page_segments, tail.len());
             page_body.extend_from_slice(tail);
             let flags = continued | if is_last { OGG_EOS } else { 0 };
@@ -896,8 +898,11 @@ impl OggWriter {
         self.out.push(segments.len() as u8);
         self.out.extend_from_slice(segments);
         self.out.extend_from_slice(body);
-        let crc = ogg_crc32(&self.out[start..]);
-        self.out[start + 22..start + 26].copy_from_slice(&crc.to_le_bytes());
+        // The page was written just above: its header alone is 27 bytes.
+        let crc = ogg_crc32(self.out.get(start..).unwrap_or_default());
+        if let Some(field) = self.out.get_mut(start + 22..start + 26) {
+            field.copy_from_slice(&crc.to_le_bytes());
+        }
         self.seq = self.seq.wrapping_add(1);
         Ok(())
     }
@@ -905,6 +910,11 @@ impl OggWriter {
 
 /// Unreflected (MSB-first) Ogg CRC-32 table for generator polynomial `0x04C11DB7`
 /// (RFC 3533 §6).
+#[expect(
+    clippy::indexing_slicing,
+    reason = "worked out while building: `i` runs over the 256 entries, and an index out \
+              of range would stop the build, not the app"
+)]
 const OGG_CRC_TABLE: [u32; 256] = {
     let mut table = [0u32; 256];
     let mut i = 0usize;
@@ -925,6 +935,10 @@ const OGG_CRC_TABLE: [u32; 256] = {
     table
 };
 
+#[expect(
+    clippy::indexing_slicing,
+    reason = "a byte's 256 values index the table's 256 entries"
+)]
 fn ogg_crc32(bytes: &[u8]) -> u32 {
     let mut crc = 0u32;
     for &b in bytes {
@@ -972,11 +986,8 @@ fn read_element_id_checked(input: &[u8]) -> Result<(u32, usize), ReadErr> {
     if len > 4 {
         return Err(ReadErr::Malformed);
     }
-    if input.len() < len {
-        return Err(ReadErr::Truncated);
-    }
     let mut value = 0u32;
-    for &b in &input[..len] {
+    for &b in input.get(..len).ok_or(ReadErr::Truncated)? {
         value = (value << 8) | u32::from(b);
     }
     // Reserved all-zero or all-one ID payloads (RFC 8794 §5).
@@ -997,11 +1008,8 @@ fn read_element_size_checked(input: &[u8]) -> Result<(Option<u64>, usize), ReadE
     if len > 8 {
         return Err(ReadErr::Malformed);
     }
-    if input.len() < len {
-        return Err(ReadErr::Truncated);
-    }
     let mut value = u64::from(first) & ((1u64 << (8 - len)) - 1);
-    for &b in &input[1..len] {
+    for &b in input.get(1..len).ok_or(ReadErr::Truncated)? {
         value = (value << 8) | u64::from(b);
     }
     let unknown_marker = (1u64 << (7 * len)) - 1;
@@ -1027,6 +1035,17 @@ fn read_vint_s64(input: &[u8]) -> Result<(i64, usize), RemuxError> {
         .checked_sub(bias)
         .ok_or(RemuxError::Malformed)?;
     Ok((signed, len))
+}
+
+/// `data[start..end]`, or `Malformed` where that is not within `data`. The walkers check
+/// each end against their limit first; this keeps a mistake there from being a panic.
+fn span(data: &[u8], start: usize, end: usize) -> Result<&[u8], RemuxError> {
+    data.get(start..end).ok_or(RemuxError::Malformed)
+}
+
+/// `data[at..]`, or `Malformed` (as [`span`]).
+fn tail(data: &[u8], at: usize) -> Result<&[u8], RemuxError> {
+    data.get(at..).ok_or(RemuxError::Malformed)
 }
 
 fn known_end(start: usize, size: Option<u64>, limit: usize) -> Result<usize, RemuxError> {
@@ -1063,7 +1082,8 @@ fn read_sint(data: &[u8]) -> Result<i64, RemuxError> {
     if data.len() > 8 {
         return Err(RemuxError::Malformed);
     }
-    let mut value: i64 = if data[0] & 0x80 != 0 { -1 } else { 0 };
+    let negative = data.first().is_some_and(|&b| b & 0x80 != 0);
+    let mut value: i64 = if negative { -1 } else { 0 };
     for &b in data {
         value = (value << 8) | i64::from(b);
     }
@@ -1071,21 +1091,17 @@ fn read_sint(data: &[u8]) -> Result<i64, RemuxError> {
 }
 
 fn read_float(data: &[u8]) -> Result<f64, RemuxError> {
-    match data.len() {
-        0 => Ok(0.0),
-        4 => Ok(f64::from(f32::from_be_bytes([
-            data[0], data[1], data[2], data[3],
-        ]))),
-        8 => Ok(f64::from_be_bytes([
-            data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7],
-        ])),
+    match *data {
+        [] => Ok(0.0),
+        [a, b, c, d] => Ok(f64::from(f32::from_be_bytes([a, b, c, d]))),
+        [a, b, c, d, e, f, g, h] => Ok(f64::from_be_bytes([a, b, c, d, e, f, g, h])),
         _ => Err(RemuxError::Malformed),
     }
 }
 
 fn trim_nul(mut bytes: &[u8]) -> &[u8] {
-    while let Some(&0) = bytes.last() {
-        bytes = &bytes[..bytes.len() - 1];
+    while let [rest @ .., 0] = bytes {
+        bytes = rest;
     }
     bytes
 }
