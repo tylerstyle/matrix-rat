@@ -79,6 +79,9 @@ const LOGIN_NOT_BACK: &str = "The browser login did not come back to this page; 
 const FRESH_STORE: &str = "Server issued a new device ID; started a fresh local store.";
 const STORES_GONE: &str = "The local stores of the saved session are gone; log in again to \
      start new ones.";
+/// This browser cannot list its databases, and did not say whether the stores are there.
+const STORES_NOT_CHECKED: &str = "Could not check the local stores just now; they were \
+     kept. Try again in a moment.";
 /// On the re-authenticate form, whose "Log out" is the way on.
 const STORES_GONE_REAUTH: &str = "The local stores of this session are gone, so its device \
      cannot be used here again: log out, then log in.";
@@ -607,17 +610,19 @@ async fn finish_reauth(
     options: &WorkerOptions,
 ) -> Result<ReauthOutcome> {
     let saved = record::read(local);
+    let same_device = (new.user.as_str(), new.device.as_str()) == target;
     let stores = match (&saved, passphrase) {
-        (Saved::Record(saved), Some(passphrase)) if !passphrase.is_empty() => {
-            match page::database_names().await {
-                Some(names) => record::stores_exist(&names, &saved.store),
-                None => {
-                    page::log_kind(
-                        "the databases could not be listed: the stores are taken as there",
-                    );
-                    true
-                }
-            }
+        // Only the same device's are opened: only then does it matter.
+        (Saved::Record(saved), Some(passphrase)) if !passphrase.is_empty() && same_device => {
+            let names = page::database_names().await;
+            // Never opened on a guess: missing, they would be made anew, with new keys
+            // for an old device. Nor are the tokens given back: that would end the
+            // device whose stores may well be there.
+            let Some(there) = stores_there(names.as_deref(), &saved.store).await else {
+                page::log_kind("the stores could not be checked: nothing changed");
+                bail!(STORES_NOT_CHECKED);
+            };
+            there
         }
         (Saved::Record(_) | Saved::None | Saved::OtherVersion | Saved::Damaged, _) => false,
     };
@@ -773,6 +778,16 @@ async fn restore_here(options: &WorkerOptions) -> RestoreOutcome {
     }
 }
 
+/// Whether the stores named `store` are there (their crypto database, which holds the
+/// device's keys): by the list of the page's databases (`names`), or, where the browser
+/// cannot list them, by asking for that one. `None` when the browser did not say.
+async fn stores_there(names: Option<&[String]>, store: &str) -> Option<bool> {
+    match names {
+        Some(names) => Some(record::stores_exist(names, store)),
+        None => page::database_exists(&record::crypto_database(store)).await,
+    }
+}
+
 /// `databases`: the page's databases as they are now, `None` if they could not be listed.
 async fn restore_record(
     local: &PageStorage,
@@ -787,13 +802,16 @@ async fn restore_record(
     };
     // Opening stores that are gone would make them anew: an empty crypto store, new
     // keys for an old device. (A login again would do the same.)
-    match databases {
-        Some(names) if !record::stores_exist(&names, &saved.store) => {
+    match stores_there(databases.as_deref(), &saved.store).await {
+        Some(true) => {}
+        Some(false) => {
             page::log_kind("the saved session's stores are gone");
             return blocked(Hold::Unusable, note, STORES_GONE);
         }
-        Some(_) => {}
-        None => page::log_kind("the databases could not be listed: the stores are taken as there"),
+        None => {
+            page::log_kind("the saved session's stores could not be checked: kept");
+            return blocked(Hold::Unreadable, note, STORES_NOT_CHECKED);
+        }
     }
     let target = saved.target();
     if saved.needs_reauth() {
@@ -867,7 +885,10 @@ async fn clean_leftovers(
     }
     leftovers::remove_keys(local, session_kv);
     for name in &found.databases {
-        page::delete_database(name).await;
+        // A browser that does not answer one is not asked about the rest now.
+        if !page::delete_database(name).await {
+            break;
+        }
     }
     page::log_kind("removed the test build's leftovers");
     !found.databases.is_empty()
@@ -978,7 +999,11 @@ async fn delete_unused(keep: &[String], databases: Option<&[String]>) -> bool {
         return false;
     }
     for name in &unused {
-        page::delete_database(name).await;
+        // A browser that does not answer one is not asked about the rest now: they go
+        // at a later start.
+        if !page::delete_database(name).await {
+            break;
+        }
     }
     page::log_kind("deleted the stores of an earlier login");
     true

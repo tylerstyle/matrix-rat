@@ -553,8 +553,12 @@ fn store_of(database: &str) -> Option<&str> {
 /// the device's keys (`{store}::matrix-sdk-crypto`). Without it, opening the stores
 /// would make an empty crypto store, with new identity keys for an old device.
 pub(crate) fn stores_exist(names: &[String], store: &str) -> bool {
-    let crypto = format!("{store}::matrix-sdk-crypto");
-    names.contains(&crypto)
+    names.contains(&crypto_database(store))
+}
+
+/// The name of the crypto store's database of the stores named `store`.
+pub(crate) fn crypto_database(store: &str) -> String {
+    format!("{store}::matrix-sdk-crypto")
 }
 
 /// Whether opening a store failed because one of its databases is of a newer version
