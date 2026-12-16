@@ -81,23 +81,32 @@ async fn run(mut command: Command, capture: bool, patience: Duration) -> Option<
     let mut stdout = program.take_stdout();
     let mut out = Vec::new();
     let work = async {
-        let status = match stdout.as_mut() {
+        let (status, too_much) = match stdout.as_mut() {
             Some(stdout) => {
                 let read = read_bounded(stdout, &mut out, MAX_ANSWER);
                 tokio::pin!(read);
                 tokio::select! {
-                    // The output ended (or was too much): then its end.
-                    _ = &mut read => program.wait().await,
+                    too_much = &mut read => {
+                        // More than an answer: not one, and not waited for (it would
+                        // wait on the full pipe until the patience ran out).
+                        if too_much {
+                            return false;
+                        }
+                        // The output ended: then its end.
+                        (program.wait().await, false)
+                    }
                     // Ended: what is still in the pipe is read.
                     status = program.wait() => {
-                        let _ = crate::rt::timeout(READ_GRACE, &mut read).await;
-                        status
+                        let too_much = crate::rt::timeout(READ_GRACE, &mut read)
+                            .await
+                            .unwrap_or(false);
+                        (status, too_much)
                     }
                 }
             }
-            None => program.wait().await,
+            None => (program.wait().await, false),
         };
-        status.is_ok_and(|status| status.success())
+        !too_much && status.is_ok_and(|status| status.success())
     };
     let succeeded = crate::rt::timeout(patience, work).await;
     // However it went, nothing of it stays.
@@ -307,6 +316,28 @@ mod tests {
         let left = number(&child).await;
         let _ = std::fs::remove_dir_all(&dir);
         assert!(gone(left).await, "what it started is gone");
+    }
+
+    /// Review L1: a helper that writes more than an answer is given up on as soon as
+    /// it has, and nothing of it stays. Before, it was waited for: on its full pipe,
+    /// until the patience ran out.
+    #[tokio::test]
+    async fn a_helper_that_writes_too_much_is_given_up_on_at_once() {
+        let dir =
+            std::env::temp_dir().join(format!("matrix-rat-focus-much-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid = dir.join("pid");
+        let script = format!("echo $$ > '{}'\nexec yes", pid.display());
+        let started = crate::time::Instant::now();
+        assert!(
+            run(sh(&script), true, Duration::from_secs(20))
+                .await
+                .is_none()
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let left = number(&pid).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(gone(left).await, "it is gone");
     }
 
     /// A6-13: a helper whose answer is wanted ends, but something it started holds
