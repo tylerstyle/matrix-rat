@@ -12,6 +12,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 
 use super::{Command, Done, Failure, NoCommand, OUTPUT_MAX, Outcome, Request, TIME_LIMIT, clean};
+use crate::audio::Group;
 
 /// The command for a `summary_command` setting: a command line split into words as a
 /// shell would (no shell runs it). Its program is looked up on `path` (the `PATH`
@@ -73,13 +74,10 @@ pub async fn run(request: Request, done: UnboundedSender<Done>) {
     let _ = done.send(Done { id, outcome });
 }
 
-/// A started command.
+/// A started command: a process group of its own ([`Group`]), killed with all it
+/// started when this is dropped.
 struct Running {
-    child: tokio::process::Child,
-    /// Its process group, numbered as itself.
-    group: libc::pid_t,
-    /// It was waited for: its number may be another's from now on.
-    reaped: bool,
+    group: Group,
 }
 
 impl Running {
@@ -88,61 +86,24 @@ impl Running {
     /// reach it, and it is killed with all it starts), and set to be killed by the
     /// kernel when the thread that started it ends (see `audio::play`).
     fn start(command: &Command) -> io::Result<Self> {
-        use std::os::unix::process::CommandExt;
         let mut start = std::process::Command::new(&command.program);
         start
             .args(&command.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .process_group(0);
-        let parent = std::process::id() as libc::pid_t;
-        // SAFETY: this runs in the new process between fork and exec, where only
-        // async-signal-safe calls may be made: these are three system calls, and the
-        // error built from the last one does not allocate.
-        unsafe {
-            start.pre_exec(move || {
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) == -1 {
-                    return Err(io::Error::last_os_error());
-                }
-                // The app may have ended before that was in place.
-                if libc::getppid() != parent {
-                    libc::_exit(1);
-                }
-                Ok(())
-            });
-        }
-        let child = tokio::process::Command::from(start)
-            .kill_on_drop(true)
-            .spawn()?;
-        let group = child
-            .id()
-            .map(|id| id as libc::pid_t)
-            .ok_or_else(|| io::Error::other("the command has no process number"))?;
+            .stderr(Stdio::null());
         Ok(Self {
-            child,
-            group,
-            reaped: false,
+            group: Group::spawn(start)?,
         })
-    }
-
-    /// Kills the command and all it started.
-    fn kill(&self) {
-        // SAFETY: a plain system call. While the group's leader is not waited for,
-        // its number is not given to another process; once it is, the group's number
-        // stays taken while anything is in it, and is nobody's when it is empty.
-        if !self.reaped {
-            unsafe { libc::kill(-self.group, libc::SIGKILL) };
-        }
     }
 
     /// Gives the command its text, takes what it says, and waits for its end; all of
     /// it within [`TIME_LIMIT`], and only until `stop` says so. Whatever happens, the
     /// command and what it started are gone and waited for afterwards.
     async fn talk(&mut self, input: &[u8], stop: &mut oneshot::Receiver<()>) -> Outcome {
-        let stdin = self.child.stdin.take();
-        let stdout = self.child.stdout.take();
-        let child = &mut self.child;
+        let stdin = self.group.take_stdin();
+        let stdout = self.group.take_stdout();
+        let group = &mut self.group;
         let work = async {
             let write = async {
                 if let Some(mut stdin) = stdin {
@@ -173,39 +134,26 @@ impl Running {
                 }
             };
             if said.len() > OUTPUT_MAX {
-                return (Outcome::Failed(Failure::TooMuch), false);
+                return Outcome::Failed(Failure::TooMuch);
             }
-            match child.wait().await {
-                Ok(status) if status.success() => (
-                    clean(&said).map_or(Outcome::Failed(Failure::Empty), Outcome::Summary),
-                    true,
-                ),
-                _ => (Outcome::Failed(Failure::Exit), true),
+            match group.wait().await {
+                Ok(status) if status.success() => {
+                    clean(&said).map_or(Outcome::Failed(Failure::Empty), Outcome::Summary)
+                }
+                _ => Outcome::Failed(Failure::Exit),
             }
         };
-        let (outcome, reaped) = tokio::select! {
+        let outcome = tokio::select! {
             ended = tokio::time::timeout(TIME_LIMIT, work) => {
-                ended.unwrap_or((Outcome::Failed(Failure::TimedOut), false))
+                ended.unwrap_or(Outcome::Failed(Failure::TimedOut))
             }
             // Told to stop, or the app's end of it is gone.
-            _ = stop => (Outcome::Stopped, false),
+            _ = stop => Outcome::Stopped,
         };
-        if !reaped {
-            self.kill();
-            let _ = self.child.wait().await;
-        }
-        self.reaped = true;
-        // Whatever it started and left behind in its group, if anything.
-        // SAFETY: a plain system call.
-        unsafe { libc::kill(-self.group, libc::SIGKILL) };
+        // Killed if it still runs, with whatever it started and left behind in its
+        // group, and waited for.
+        self.group.put_down().await;
         outcome
-    }
-}
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        // Dropped before its end (the task was): nothing of it stays.
-        self.kill();
     }
 }
 

@@ -1,13 +1,22 @@
-//! A program started for a sound, playing or recording (and ffmpeg converting a video,
-//! [`crate::transcode`]): in a process group of its own, which is killed as a whole, and
-//! never outliving the app.
+//! A program the app starts and watches: a sound playing or recording, ffmpeg converting
+//! a video ([`crate::transcode`]), a program run for a message ([`crate::textcmd`]), the
+//! summary command ([`crate::catchup`]) and the helpers that raise our window
+//! ([`crate::focus`]). Each is in a process group of its own, which is killed as a
+//! whole, and never outlives the app.
 //!
 //! It is killed, with everything it started, when its owner says so and when this is
 //! dropped (the task was: the runtime shutting down, a panic that unwinds); the kernel
-//! kills it when the app dies any other way (`PR_SET_PDEATHSIG`).
+//! kills it when the app dies any other way (`PR_SET_PDEATHSIG`, on Linux).
 
 use std::io;
 use std::process::ExitStatus;
+use std::time::Duration;
+
+use tokio::io::AsyncReadExt;
+
+/// How long the rest of a program's output is read for once it has ended: something it
+/// started and left behind may hold the output open for as long as it likes.
+pub(crate) const READ_GRACE: Duration = Duration::from_millis(500);
 
 /// A started program, the leader of its own process group.
 pub(crate) struct Group {
@@ -35,10 +44,14 @@ impl Group {
         // error built from the last one does not allocate.
         unsafe {
             command.pre_exec(move || {
-                // All five arguments, as the call is declared to take them.
-                let (signal, none) = (libc::SIGKILL as libc::c_ulong, 0 as libc::c_ulong);
-                if libc::prctl(libc::PR_SET_PDEATHSIG, signal, none, none, none) == -1 {
-                    return Err(io::Error::last_os_error());
+                // Only Linux has it; elsewhere the group is still killed by its owner.
+                #[cfg(target_os = "linux")]
+                {
+                    // All five arguments, as the call is declared to take them.
+                    let (signal, none) = (libc::SIGKILL as libc::c_ulong, 0 as libc::c_ulong);
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, signal, none, none, none) == -1 {
+                        return Err(io::Error::last_os_error());
+                    }
                 }
                 // The app may have ended before that was in place.
                 if libc::getppid() != parent {
@@ -121,5 +134,29 @@ impl Drop for Group {
     fn drop(&mut self) {
         // Dropped before its end (the task was): nothing of it stays.
         self.kill();
+    }
+}
+
+/// Reads into `kept` until the end or until more than `max` bytes came: at most `max`
+/// bytes are kept; whether there was more. What was read so far stays in `kept` if
+/// this is given up.
+pub(crate) async fn read_bounded(
+    from: &mut tokio::process::ChildStdout,
+    kept: &mut Vec<u8>,
+    max: usize,
+) -> bool {
+    let mut buffer = [0u8; 8192];
+    loop {
+        match from.read(&mut buffer).await {
+            Ok(0) | Err(_) => return false,
+            Ok(count) => {
+                let room = max.saturating_sub(kept.len());
+                if count > room {
+                    kept.extend_from_slice(&buffer[..room]);
+                    return true;
+                }
+                kept.extend_from_slice(&buffer[..count]);
+            }
+        }
     }
 }
