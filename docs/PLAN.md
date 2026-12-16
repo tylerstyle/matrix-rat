@@ -10,10 +10,11 @@ what comes next. It is kept current. Two things that used to live here have thei
 - the log of every review: [`docs/REVIEW-LOG.md`](REVIEW-LOG.md), with the reviews in
   [`docs/reviews/`](reviews/).
 
-Last brought up to date: 2026-12-13, with 1.6.2 (§6.1); releases up to 1.6.2. The plans of 0.8 and
+Last brought up to date: 2026-12-16, with 1.7.0 (§6.1); releases up to 1.7.0. The plans of 0.8 and
 0.9 moved to [`docs/history/`](history/) on 2026-11-20, the road to 1.0 on
 2026-11-21, the plan of 1.1.0 on 2026-11-28, the plan of 1.2.0 on 2026-11-30, the plan of
-1.3.0 on 2026-12-02, the plan of 1.4.0 on 2026-12-04, the plan of 1.5.0 on 2026-12-11.
+1.3.0 on 2026-12-02, the plan of 1.4.0 on 2026-12-04, the plan of 1.5.0 on 2026-12-11, the plan of
+1.6 on 2026-12-16.
 
 ## 1. What it is for
 
@@ -60,6 +61,7 @@ Not goals: calls, widgets, creating or deactivating accounts, a Windows build.
 | 1.6.0 | 2026-12-12 | Key backup and recovery set up in both apps (shown once, "I've saved it"; a new recovery key from a verified device; one offer after login), a room's warning when someone's encryption identity changes (Accept, Withdraw verification), replaced rooms that lead to the room they continue in and **Upgrade room…**, notices in a muted style with `/notice` to send one, tables aligned with box-drawing borders, the edit history in Message details, playback speed (1× to 2×, `X`), a larger emoji picker with recently used emoji and a category bar. In the browser: files of up to 100 MiB from phones too, a file over 50 MB read, encrypted and uploaded in slices around the send queue; notifications while the app is closed (Web Push), through `matrix-rat push-gateway` on the user's own server, never with the text. The Unlock prompt no longer takes typed text; a refusal rounds the file up and the limit down. ratatui-image 12, cargo-deny 0.22.3; the server tests run on Continuwuity and Tuwunel 2.1. |
 | 1.6.1 | 2026-12-13 | From use of 1.6.0 on the user's iPhone and iPad (where push and a 79 MB upload were tried and work): room and people pictures in the browser are `<img>` elements on PNG `blob:` URLs instead of canvases (after a room was entered and left quickly, Safari on iOS showed other rooms' pictures, one torn across); the keyboard's accessory bar no longer stays without a keyboard, and no blank band stays where the keyboard was (the caret is set only on a focused field, the screen's size is checked again after the field's blur and on the 4 Hz beat); files over 20 MB (was 50 MB) take the sliced upload around the send queue. Neither iOS fix could be tried on a phone before the release. |
 | 1.6.2 | 2026-12-13 | From use of 1.6.1 on the user's Android phone, where a bot's messages in two rooms stayed "sender not confirmed": a broken one-to-one Olm link loses the room keys sent over it for good, and matrix-sdk 0.20's own unwedging never reaches the sender (its `m.dummy` is never sent, upstream #7488; nothing at all without a session, #3427). `matrix::unwedge` sends an encrypted `m.dummy` over the newest Olm session when an Olm to-device message from a known device cannot be decrypted (60 min per device, 10 per 10 min), so the sender re-shares its active Megolm session; in the TUI, the browser and `serve`, with matrix-sdk's `experimental-send-custom-to-device` feature. Not tried on the phone before the release. |
+| 1.7.0 | 2026-12-16 | Speed, from a deep dive into both apps (§6.1). Both: the room list is sent from memory before our membership checks and the preview reads, which follow in the background (200 rooms at 4x CPU throttling: the list in 1.3 s, was 2.7 s); one room-list summary per 30 ms of changes; less work per key and per room switch. Browser: Brotli and zstd copies of each compressible file and the wasm downloaded once on a first visit; syntect's grammars fetched on the first code block; wasm SIMD and the crypto crates at opt-level 3 (the store key's PBKDF2 26% faster on a OnePlus 8 Pro), so Safari or iOS 16.4, Chrome 91 or Firefox 89 at least; worker events in batches, the grid's text nodes and styles reused; 1:1 touch scrolling, the wheel's own line count and a quicker flick (tuned with the user); a photo's thumbnail made by the browser, never a pixel decode in wasm (a 48 MP photo could end the page on an iPhone). Terminal: input in batches, each frame in one buffer inside synchronized output, at most 4 picture encodes per frame, media decryption off the worker's thread, the Nix binary stripped. 1.6.2's Olm repair no longer gives up on a sender whose devices were not yet known at start-up. |
 
 Each release is a tag, a release with notes, the Nix package in the NUR with a binary cache,
 and (from 0.7.0) archives for x86-64 and ARM64 Linux; from 1.2.0 also the browser app, on
@@ -85,7 +87,8 @@ tools and 294 headless browser checks; 2286 and 85 at 1.4.3; 2503 and 86 at 1.5.
 release workflow and 346 headless browser checks; 2761 and 92 at 1.6.0, with 37 tests of the browser build's
 tools, 28 of the release workflow and 367 headless browser checks; 2766 and 92 at 1.6.1, with the same tool and
 release-workflow tests and 367 headless browser checks; 2771 and 93 at 1.6.2, with the same tool and release-workflow
-tests and 369 headless browser checks;
+tests and 369 headless browser checks; 2809 and 101 at 1.7.0, with 44 tests of the browser build's tools, 28 of the
+release workflow and 375 headless browser checks;
 besides 13 measurements that are run by hand).
 
 **Stack.** `matrix-sdk`, `matrix-sdk-ui` and `matrix-sdk-base` 0.20.0 (0.19.1 up to 1.0.3),
@@ -223,119 +226,57 @@ What 0.8, 0.9 and 1.0 were planned as is kept in
 [`history/0.8-ideas-from-faro.md`](history/0.8-ideas-from-faro.md),
 [`history/0.9-agent-channel.md`](history/0.9-agent-channel.md) and
 [`history/1.0-road.md`](history/1.0-road.md) (features first, then the passes over the code as
-it would ship: the user, 2026-11-20); the plans of 1.1.0 to 1.5.0 in
+it would ship: the user, 2026-11-20); the plans of 1.1.0 to 1.6 in
 [`history/1.1-plan.md`](history/1.1-plan.md), [`history/1.2-plan.md`](history/1.2-plan.md),
-[`history/1.3-plan.md`](history/1.3-plan.md), [`history/1.4-plan.md`](history/1.4-plan.md) and
-[`history/1.5-plan.md`](history/1.5-plan.md).
+[`history/1.3-plan.md`](history/1.3-plan.md), [`history/1.4-plan.md`](history/1.4-plan.md),
+[`history/1.5-plan.md`](history/1.5-plan.md) and [`history/1.6-plan.md`](history/1.6-plan.md).
 
-### 6.1 1.6 (released: 1.6.0 on 2026-12-12, 1.6.1 and 1.6.2 on 2026-12-13)
+### 6.1 1.7 (released: 1.7.0 on 2026-12-16)
 
-Decided by the user on 2026-12-11 ("Sounds all very good. Do it!"), after a joint proposal by both agents (an audit
-of dependencies, the server and Matrix, then the feature-parity list of 2026-12-09) and a round of questions on every
-item. The plan of 1.5.0 is kept in [`history/1.5-plan.md`](history/1.5-plan.md). The six commits on local `main`
-since 1.5.0 (the agents' standards, a PLAN line) go out with 1.6, not before.
+Decided by the user on 2026-12-15, after a deep dive into speed by both agents (research notes, a joint report, a
+review of it and a round of questions on every item): one release of speed work, in load time, responsiveness and
+feel, in both apps. The plan of 1.6 is kept in [`history/1.6-plan.md`](history/1.6-plan.md). Each branch was
+reviewed by the other agent:
 
-The housekeeping branch comes first; the rest follow as branches of their own, the other agent reviewing each. Items 10
-and 11 change the user's server too: its half (the upload limit, the push gateway's service, the Caddy route, the
-`.well-known` entry) goes to the server's configuration once the code is reviewed (the user's OK, 2026-12-11). The
-server tests run on Continuwuity and Tuwunel 2.1 before the release (Tuwunel 2.0 was retired with item 1: no NixOS
-channel carries it any more); items 10 and 11 get the user's iPhone and iPad check after the merge. All eleven were
-merged on main on 2026-12-11 and 12-12, each reviewed by the other agent (`docs/REVIEW-LOG.md`).
+- **A, web delivery** (matrix-agy): Brotli and zstd copies beside every compressible file (not the fonts and icons), made by the release job (a host
+  serves them with Caddy's `precompressed br zstd gzip`); the service worker installs from the HTTP cache, so a first
+  visit downloads the wasm once; the bold font is preloaded.
+- **B, sending pictures from the browser** (matrix-claude): never a pixel decode in wasm (a 48 MP photo took 192 MB
+  there, and as much again to turn it upright); the browser makes the thumbnail, or there is none.
+- **C, the worker and the app** (matrix-claude): the room list's summary once per 30 ms of changes, a room switch
+  without a second layout, completion, thread read checks and code colours with less work.
+- **D, the terminal** (matrix-agy): input in batches, each frame through one buffer inside synchronized output (DEC
+  mode 2026), at most 4 picture encodes per frame, Kitty compression above 16,384 pixels, the keyboard question in
+  the start-up probe's round trip, media decryption off the worker's thread; the Nix package strips its binary.
+- **E, the browser's main thread** (matrix-agy): worker events in batches between frames, the text field's syncs
+  skipped when nothing changed, ratzilla's per-cell caches, `tracing` compiled out of the wasm. A gap in 1.6.2's
+  Olm repair, found by the headless check, closed here (a sender whose devices were not yet in the store at start-up).
+- **F, measurements** (matrix-agy; headless Chromium at 4× and 6× CPU throttling, and the user's OnePlus 8 Pro). The
+  plan's gate widened 1.7, with the user's OK, if scrolling's 95th-percentile frame took over 25 ms at 4× or the room
+  list over 1.5 s. Scrolling passed on the phone (16.7 ms at 120 Hz), so the screen is still drawn from Rust; the room
+  list took 1.81 s at 4× (2.67 s with 200 rooms), and the user approved moving our membership checks and the preview
+  reads off the first list (**boot-rooms-first**, matrix-agy; no Web Worker). Wasm SIMD and the crypto crates at
+  opt-level 3 (the store key's PBKDF2 26% faster on the phone) and reusing the grid's Text nodes went in as
+  **web-perf-wins** (matrix-agy). The browser now needs Safari or iOS 16.4, Chrome 91 or Firefox 89.
+- **G, scroll gearing** (matrix-agy): tuned with the user in a local preview: 1:1 touch, the wheel's own line count,
+  a flick at 1.5 times the finger's speed.
+- **H, grammars on demand** (matrix-agy): syntect's grammars leave the wasm; the first code block fetches them.
 
-1. **Housekeeping.** `cargo update` (38 compatible crates); ratatui-image 12.0.0 (sliced pictures no longer cut at
-   top and bottom, tmux passthrough; it takes ratatui 0.30, ours; 13 waits until it is stable); cargo-deny 0.22.3 in
-   CI; `scripts/dev-homeserver.sh` takes Tuwunel 2.1 from the host's nixpkgs; the terminal's ffmpeg fallback records
-   voice with `-application audio` (the 1.5 decision: no processing meant for calls), with a test. matrix-sdk stays
-   `=0.20.0`: 0.21 comes as a point release of its own once published (if that happens during 1.6, it goes first and
-   the branches rebase). Rust 1.100, trunk 0.22 and binaryen 134 wait until nixpkgs has them.
-2. **Tables aligned.** Today a table's cells go on one line, joined by ` │ ` (`rich.rs`). Box-drawing borders when
-   the table fits; cells wrap inside their columns; when even that is too narrow (phones), each row becomes a short
-   block of "Header: value" lines. Rows, columns and cells are bounded, as all remote input.
-3. **Notices.** An `m.notice` gets a muted style and a small `notice` mark, so the bridges' error notices and their
-   bot's status messages stand out without noise; `/notice <text>` sends one.
-4. **Replaced rooms.** A room with a tombstone shows a banner "This room continues in …" with "Go to new room" (joined
-   only by that action, never silently); the new room links back to the old one at its top; once the new room is
-   joined, the old one leaves the room list. "Upgrade room…" in the room's settings for those whose power level
-   allows it, greyed in bridged rooms ("a bridged room can't be upgraded here": mautrix bridgev2 follows a tombstone a
-   bridge admin sends, but it cannot be tried on a real chat). The SDK gives `successor_room()` and
-   `predecessor_room()`; the upgrade itself is the client-server API's.
-5. **Playback speed** for voice and audio messages in both apps: 1× → 1.25× → 1.5× → 2× on the audio bar, by click
-   or key, remembered as one setting. mpv changes it while playing (pitch kept); with ffplay it applies from the next
-   play (`atempo`); with paplay it is greyed, with the reason; the browser uses `playbackRate` with `preservesPitch`.
-6. **Edit history** in Message details: the versions newest first, the original marked, with their times. Only edits
-   by the message's sender count (the spec's rule); at most 50 versions. From the room's `m.replace` relations
-   (`Room::relations`), decrypted.
-7. **The emoji picker** (the user, 2026-12-11: the emoji look small; these four are enough for now): (a) the popup
-   grows with the screen (today a fixed 44×15, `ui/modal.rs`) and still fits 80×24; (b) a "recently used" row after
-   the ten fixed quick reactions, kept on the device; (c) a category bar (Smileys … Flags, Custom); (d) larger cells
-   on touch screens.
-8. **Key backup and recovery set up here** (lifts the limit in §7), in both apps, with `recovery().enable()` (it asks
-   for the password when it sets up cross-signing on the way). In Devices/Encryption where the status already shows,
-   plus one hint after login on an account without a backup, which can be dismissed. The recovery key is shown once,
-   grouped, with Copy and Save as .txt; closing needs "I've saved it"; no passphrase. "Reset recovery key" while this
-   device is verified. A backup that an older client left on the server without secret storage needs its own path
-   (to be read in the SDK first; as built, matrix-rat neither uses nor replaces it, and says to connect it in that
-   app or to verify with a device that uses it). Resetting the whole identity stays Later.
-9. **Identity changes.** When a person's identity changed: a banner in the room and a mark in the person's details;
-   it never blocks sending (matrix-sdk 0.20 shares room keys with all devices, `CollectStrategy::AllDevices`).
-   "Accept" for an unverified person (pinning the new identity), "Withdraw verification" for a verified one; one
-   acceptance per person counts in every room (a bridge that resets its keys shows up in many rooms at once). From
-   `Room::subscribe_to_identity_status_changes`.
-10. **Big uploads in the browser, and 100 MiB on the server.** Files above 20 MB (50 MB in 1.6.0; lowered in 1.6.1
-    once a 79 MB upload had worked on the user's iPhone, see below) take a new path: slices of the picked file are encrypted in Rust (AES-CTR, with the
-    SHA-256 over the ciphertext kept as it goes), gathered in a `Blob`, and sent with `fetch` and the session's
-    token, around the SDK's send queue (Safari and Firefox cannot stream a request body; as built, with
-    `XMLHttpRequest`, which reports the upload's progress); the message then goes
-    through the send queue. Smaller files keep the send queue (kept for retries, in order). A big upload lives while
-    the page is open and in front (iOS pauses a page that is left; Matrix has no resumable upload): Retry reuses the
-    picked file while the page lives, after a reload the file is picked again. Text written meanwhile goes out at
-    once, and the file lands when it is done (as in Signal and WhatsApp). "Encrypting…" and "Uploading 45%" show in
-    its place in the chat, with Cancel. The limit becomes 100 MiB on phones and computers once the server takes it
-    (Tuwunel's `max_request_size` from 50 to 100 MiB); the app keeps reading the server's `m.upload.size`. The
-    phones' cap of 100 MB for playing a video stays.
-11. **Notifications while the web app is closed (Web Push)**, through a gateway of our own:
-    - `matrix-rat push-gateway`, in the same binary: Matrix's `/_matrix/push/v1/notify` in, VAPID Web Push out
-      (RFC 8291, so the push services see only ciphertext). Tuwunel refuses a gateway on a loopback or private address
-      (`network.http.ip_range_denylist`, checked in 2.1.0's code), so it runs behind Caddy at a public HTTPS address
-      that lets only the server itself through. It pushes only to the known push services (Apple, Google, Mozilla,
-      Microsoft) and drops the event's content and the count-only pushes (iOS allows no silent push: after three the
-      subscription is removed). A NixOS service with its VAPID key as a secret.
-    - Only accounts on a server that announces a matrix-rat gateway in its `.well-known` are offered push; people on
-      other servers using the public web app get none, and the gateway never sees their data. Other self-hosters can
-      run their own.
-    - A notification shows the room's name and the sender, never the text; one per room, collecting the new ones;
-      shown also while the app is open (the iOS rule); the app clears a room's notifications once it is read; a tap
-      opens that room. The badge on the Home Screen icon takes each push's unread count.
-    - "Notifications when closed" in the browser app's settings, off until it is switched on, on each device (iOS
-      asks for permission only after a tap, and only for an app on the Home Screen, iOS 16.4 and later). Logging out
-      removes that device's pusher.
+Left for later (the user's decisions in the plan): the browser decoding avatars and custom emoji itself (then the
+Rust image stack can leave the wasm), a lower-memory encrypted download in the browser, a wrapper for inline picture
+canvases, trimming `serve`, moving the native store key off PBKDF2 (it cannot open an existing store, so only with
+the user's OK), and small touches (a splash before the wasm, "Connecting…", hover cursors, `viewport-fit=cover`).
+Found while measuring: a room's preview reads its sender's profile even where no name is shown (our own messages,
+one-to-one chats); skipping it needs our own conversion of the SDK's latest event.
 
-**1.6.1 (2026-12-13), from use on the user's iPhone and iPad.** After 1.6.0 both new browser features were tried in
-the Home Screen app: a push arrived, and a 79 MB video went out and plays on the desktop and inline on the iPad. The
-point release takes three things (the user, 2026-12-12 and 12-13; plan: a joint proposal of both agents):
-- **Room pictures as images.** After opening a room and leaving it quickly, room pictures in the list showed other
-  rooms' pictures, one torn across, until the app was restarted (Safari on iOS; no canvas has been shared between
-  pictures since 1.4.3; suspected: WebKit reusing canvas backing stores). Each room and people picture is now an
-  `<img>` on a PNG `blob:` URL made once per picture, with no `<canvas>` and no `putImageData` for them (pictures in
-  messages and the viewer keep their canvases); leaving a room also lets go of the pictures in its messages in a
-  safer order.
-- **The keyboard on iOS.** The keyboard's accessory bar (`^ v ✓`) could stay on screen with no keyboard, and a blank
-  band the keyboard's height could stay after it closed. The field's caret is set only on a field that has the
-  focus and keeps it; the screen's size is checked again after the field lets go of the focus and on the app's tick.
-- **Big uploads from 20 MB** (item 10): the send queue's way takes some five times a file's size at once (273 MB of
-  the app's memory for a 50 MB file in the browser check); the new way about 2 MB. Files of 20 to 50 MB lose the
-  send queue's retry after a reload.
-
-**1.6.2 (2026-12-13), from use on the user's Android phone.** In two rooms a bot's messages stayed "sender not
-confirmed" on the phone only. Not a refresh bug (the label clears natively and in the browser once the sender's own
-key arrives, Tasks 270 and 271); the label is shown once per run of messages from one sender, which hid that every
-message of that key session had it (the user's check in Message details). The phone held the bot's room key only
-from key backup: a broken one-to-one Olm link loses a room key for good, and the SDK's unwedging does not reach the
-sender (Task 272; see §7, "Wedged 1-to-1 Olm sessions"). The fix, `matrix::unwedge` (Tasks 273 and 274),
-was approved by the user with the experimental SDK feature it needs. What broke the link on the phone is not known.
+**Next: a hardening round** (the user, 2026-12-15). After 1.7, a deep dive into preventing crashes and into
+robustness, run as this one was: research, a joint report, a review, a locked plan, then branches.
 
 ### 6.2 Later, after 1.0.0 or by demand
 
+- **Stepping through pictures in the viewer** opened from a message: arrows at its sides and a swipe, to the room's
+  previous or next picture, as the viewer opened from **Media and files** already steps (the user, 2026-12-16, while
+  trying the 1.7 preview).
 - **Calls.** Step 0 shipped in 1.3.0 (`● call` in the room list, `"call in progress"` banner,
   incoming ringing/decline, and `V` / `"Open call"` to open the room's `matrix.to` link in the browser).
   In-app voice and video media wait until the SDK can join calls itself. Moved out of 1.6 by the user on
@@ -418,7 +359,7 @@ was approved by the user with the experimental SDK feature it needs. What broke 
 - **Room keys cannot be exported or imported in the browser**: matrix-sdk 0.20 offers both only
   outside the browser, with a file path. There the history is unlocked with the recovery key or
   by verifying from another device. Key backup and recovery are set up here since 1.6, in both
-  apps (§6.1 item 8); a key backup that another app made without recovery is neither used nor
+  apps ([`history/1.6-plan.md`](history/1.6-plan.md), item 8); a key backup that another app made without recovery is neither used nor
   replaced, and resetting the whole encryption identity (every device and the recovery key lost)
   still needs another client, such as Element.
 - **Verification by another person in a direct chat** has not been tried on real hardware.

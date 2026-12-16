@@ -3,6 +3,11 @@
 # the same Rust release; `nix-shell --run scripts/check.sh` provides them.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# Cargo.lock agrees with every manifest, as checks.yml's `--locked` clippy and release.yml's
+# `cargo fetch --locked` need (in 1.7 a dependency reached web/Cargo.toml without its line in
+# the lock, and nothing here noticed). First: cargo deny, trunk and every cargo command
+# without --locked would write the missing lines and hide it.
+cargo metadata --locked --format-version 1 >/dev/null
 # Every crate of the workspace (Cargo.toml): the app, its engine and the browser's shell
 # (natively, the web crate's pure modules and their tests).
 cargo fmt --all --check

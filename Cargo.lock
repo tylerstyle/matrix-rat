@@ -3106,7 +3106,7 @@ dependencies = [
 
 [[package]]
 name = "matrix-rat"
-version = "1.6.2"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3117,7 +3117,7 @@ dependencies = [
 
 [[package]]
 name = "matrix-rat-engine"
-version = "1.6.2"
+version = "1.7.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -3175,7 +3175,7 @@ dependencies = [
 
 [[package]]
 name = "matrix-rat-web"
-version = "1.6.2"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "hmac",
@@ -3183,6 +3183,7 @@ dependencies = [
  "matrix-rat-engine",
  "ratzilla",
  "sha2 0.11.3",
+ "tracing",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
