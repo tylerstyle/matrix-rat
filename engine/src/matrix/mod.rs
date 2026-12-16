@@ -9,6 +9,9 @@ mod bridge;
 mod cache;
 mod calls;
 mod channel;
+// The fault proxy of the server-backed tests of network trouble.
+#[cfg(all(test, not(target_family = "wasm")))]
+mod chaos;
 mod collect;
 pub use channel::{MatrixEventRx, MatrixEventTx, matrix_event_channel};
 mod convert;
@@ -8096,6 +8099,9 @@ mod tests {
             text.contains("Identity(Changed(watch 2, 1 of 3))"),
             "{text}"
         );
+        // A page of history that failed says which request, and nothing of why.
+        let failed = MatrixEvent::PaginateFailed { generation: 7 };
+        assert_eq!(format!("{failed:?}"), "PaginateFailed(generation 7)");
     }
 
     /// A sync brings several changes of the room list at once: they are summarized once

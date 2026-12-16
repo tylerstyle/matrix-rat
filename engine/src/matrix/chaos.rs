@@ -1,0 +1,843 @@
+//! A fault proxy between the app and the test homeserver (1.8 H6): it passes requests on
+//! and breaks some of them on purpose, the way a network and a homeserver in trouble do,
+//! so that what the app says and does then can be checked against a real server.
+//!
+//! One request per connection (`Connection: close` both ways). Rules pick requests by
+//! method and a part of the path, from the `after`-th on and for `times` of them; the
+//! first rule with a fault for a request decides. `down_for` is a restart of the
+//! homeserver: connections that wait are reset, new ones are refused until it is over.
+//!
+//! The tests are ignored (they need `scripts/dev-homeserver.sh`); run them with
+//! `cargo test chaos -- --ignored --test-threads=1`.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+
+/// What happens to a request a rule picked.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Fault {
+    /// Answered here with `code` and a Matrix error body (`Retry-After` and
+    /// `retry_after_ms` for `retry_after`); never passed on.
+    Status {
+        code: u16,
+        errcode: &'static str,
+        retry_after: Option<Duration>,
+    },
+    /// The connection is reset before anything is passed on.
+    Reset,
+    /// Passed on; the answer's head comes (if `after_head`), then nothing, the
+    /// connection held open.
+    Stall { after_head: bool },
+    /// Passed on; the answer is cut after `at` bytes of its body.
+    Truncate { at: usize },
+    /// Passed on; the answer's body comes at `bytes_per_s`.
+    Drip { bytes_per_s: usize },
+    /// Not passed on: 200 with a body that is no JSON.
+    Corrupt,
+    /// Not passed on: 401 `M_UNKNOWN_TOKEN` with `soft_logout: true`.
+    SoftLogout,
+}
+
+/// Which requests a fault is for.
+pub(super) struct Rule {
+    method: Option<&'static str>,
+    path: &'static str,
+    after: usize,
+    times: Option<usize>,
+    fault: Fault,
+    seen: usize,
+}
+
+impl Rule {
+    /// Every request whose path has `path` in it.
+    pub(super) fn on(path: &'static str, fault: Fault) -> Self {
+        Self {
+            method: None,
+            path,
+            after: 0,
+            times: None,
+            fault,
+            seen: 0,
+        }
+    }
+
+    pub(super) fn method(mut self, method: &'static str) -> Self {
+        self.method = Some(method);
+        self
+    }
+
+    /// The first `n` that match pass untouched.
+    pub(super) fn after(mut self, n: usize) -> Self {
+        self.after = n;
+        self
+    }
+
+    /// Only `n` of them get the fault.
+    pub(super) fn times(mut self, n: usize) -> Self {
+        self.times = Some(n);
+        self
+    }
+
+    fn picks(&mut self, request: &Request) -> Option<Fault> {
+        let matches = self.method.is_none_or(|method| method == request.method)
+            && request.path.contains(self.path);
+        if !matches {
+            return None;
+        }
+        self.seen += 1;
+        let nth = self.seen - 1;
+        let within = self.times.is_none_or(|times| nth < self.after + times);
+        (nth >= self.after && within).then_some(self.fault)
+    }
+}
+
+/// A request as it came: its head is passed on as it is, but for `Connection`.
+#[derive(Clone)]
+pub(super) struct Request {
+    pub method: String,
+    pub path: String,
+    pub query: String,
+    head: Vec<String>,
+    pub body: Vec<u8>,
+}
+
+#[derive(Default)]
+struct State {
+    rules: Vec<Rule>,
+    seen: Vec<Request>,
+}
+
+pub(super) struct Proxy {
+    pub url: String,
+    state: Arc<Mutex<State>>,
+    /// Until when the homeserver is "down", bumped by each `down_for`.
+    down: watch::Sender<Option<tokio::time::Instant>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Proxy {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Proxy {
+    /// A proxy in front of `upstream` (`http://host:port`).
+    pub(super) async fn start(upstream: &str) -> Self {
+        let upstream = upstream
+            .trim_start_matches("http://")
+            .trim_end_matches('/')
+            .to_owned();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let state = Arc::new(Mutex::new(State::default()));
+        let (down, _) = watch::channel(None);
+        let shared = state.clone();
+        let downs = down.clone();
+        let task = tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                let state = shared.clone();
+                let downs = downs.subscribe();
+                let upstream = upstream.clone();
+                tokio::spawn(async move { serve(client, upstream, state, downs).await });
+            }
+        });
+        Self {
+            url,
+            state,
+            down,
+            task,
+        }
+    }
+
+    pub(super) fn add(&self, rule: Rule) {
+        self.state.lock().unwrap().rules.push(rule);
+    }
+
+    pub(super) fn clear(&self) {
+        self.state.lock().unwrap().rules.clear();
+    }
+
+    /// A restart of the homeserver: what waits is reset, and new connections are refused
+    /// for `time`.
+    pub(super) fn down_for(&self, time: Duration) {
+        self.down
+            .send_replace(Some(tokio::time::Instant::now() + time));
+    }
+
+    /// The requests so far whose path has `path` in it.
+    pub(super) fn seen(&self, path: &str) -> Vec<Request> {
+        let state = self.state.lock().unwrap();
+        state
+            .seen
+            .iter()
+            .filter(|request| request.path.contains(path))
+            .cloned()
+            .collect()
+    }
+}
+
+fn is_down(downs: &watch::Receiver<Option<tokio::time::Instant>>) -> bool {
+    downs
+        .borrow()
+        .is_some_and(|until| tokio::time::Instant::now() < until)
+}
+
+/// Resets the connection: no answer, an RST.
+fn reset(stream: TcpStream) {
+    let _ = stream.set_zero_linger();
+    drop(stream);
+}
+
+async fn serve(
+    mut client: TcpStream,
+    upstream: String,
+    state: Arc<Mutex<State>>,
+    mut downs: watch::Receiver<Option<tokio::time::Instant>>,
+) {
+    if is_down(&downs) {
+        reset(client);
+        return;
+    }
+    let Some(request) = read_request(&mut client).await else {
+        return;
+    };
+    let fault = {
+        let mut state = state.lock().unwrap();
+        state.seen.push(request.clone());
+        // Each rule counts every request it matches, also those an earlier rule took.
+        let picked: Vec<Option<Fault>> = state
+            .rules
+            .iter_mut()
+            .map(|rule| rule.picks(&request))
+            .collect();
+        picked.into_iter().flatten().next()
+    };
+    let work = answer(&mut client, &upstream, &request, fault);
+    let went_down = async {
+        while downs.changed().await.is_ok() {
+            if is_down(&downs) {
+                return;
+            }
+        }
+        std::future::pending::<()>().await;
+    };
+    let reset_it = tokio::select! {
+        () = work => matches!(fault, Some(Fault::Reset)),
+        () = went_down => true,
+    };
+    if reset_it {
+        reset(client);
+    }
+}
+
+async fn read_request(stream: &mut TcpStream) -> Option<Request> {
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let end = loop {
+        if let Some(at) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+            break at;
+        }
+        let n = stream.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        bytes.extend_from_slice(&chunk[..n]);
+    };
+    let head_text = String::from_utf8_lossy(&bytes[..end]).into_owned();
+    let mut lines = head_text.split("\r\n");
+    let first = lines.next()?.to_owned();
+    let mut parts = first.split(' ');
+    let method = parts.next()?.to_owned();
+    let target = parts.next()?.to_owned();
+    let (path, query) = match target.split_once('?') {
+        Some((path, query)) => (path.to_owned(), query.to_owned()),
+        None => (target, String::new()),
+    };
+    let head: Vec<String> = std::iter::once(first)
+        .chain(lines.map(ToOwned::to_owned))
+        .collect();
+    let length: usize = head
+        .iter()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    let mut body = bytes[end + 4..].to_vec();
+    while body.len() < length {
+        let n = stream.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    Some(Request {
+        method,
+        path,
+        query,
+        head,
+        body,
+    })
+}
+
+/// The request as it goes on: `Connection: close`, and the upstream's `Host`.
+fn passed_on(request: &Request, upstream: &str) -> Vec<u8> {
+    let mut out = String::new();
+    for (n, line) in request.head.iter().enumerate() {
+        let name = line.split(':').next().unwrap_or_default();
+        if n > 0 && (name.eq_ignore_ascii_case("connection") || name.eq_ignore_ascii_case("host")) {
+            continue;
+        }
+        out.push_str(line);
+        out.push_str("\r\n");
+    }
+    out.push_str(&format!("Host: {upstream}\r\nConnection: close\r\n\r\n"));
+    let mut bytes = out.into_bytes();
+    bytes.extend_from_slice(&request.body);
+    bytes
+}
+
+/// The upstream's whole answer (it closes after it), its head with `Connection: close`.
+async fn fetch(upstream: &str, request: &Request) -> Option<(Vec<u8>, Vec<u8>)> {
+    let mut server = TcpStream::connect(upstream).await.ok()?;
+    server.write_all(&passed_on(request, upstream)).await.ok()?;
+    let mut answer = Vec::new();
+    server.read_to_end(&mut answer).await.ok()?;
+    let end = answer.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head_text = String::from_utf8_lossy(&answer[..end]).into_owned();
+    let mut head = String::new();
+    for line in head_text.split("\r\n") {
+        let name = line.split(':').next().unwrap_or_default();
+        if name.eq_ignore_ascii_case("connection") {
+            continue;
+        }
+        head.push_str(line);
+        head.push_str("\r\n");
+    }
+    head.push_str("Connection: close\r\n\r\n");
+    Some((head.into_bytes(), answer[end + 4..].to_vec()))
+}
+
+async fn answer(client: &mut TcpStream, upstream: &str, request: &Request, fault: Option<Fault>) {
+    match fault {
+        Some(Fault::Reset) => {}
+        Some(Fault::Status {
+            code,
+            errcode,
+            retry_after,
+        }) => {
+            let mut body = serde_json::json!({ "errcode": errcode, "error": "chaos" });
+            let mut extra = String::new();
+            if let Some(after) = retry_after {
+                body["retry_after_ms"] = serde_json::json!(after.as_millis() as u64);
+                extra = format!("Retry-After: {}\r\n", after.as_secs());
+            }
+            let body = body.to_string();
+            let head = format!(
+                "HTTP/1.1 {code} Chaos\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = client.write_all(head.as_bytes()).await;
+            let _ = client.write_all(body.as_bytes()).await;
+        }
+        Some(Fault::SoftLogout) => {
+            let body = serde_json::json!({
+                "errcode": "M_UNKNOWN_TOKEN",
+                "error": "chaos",
+                "soft_logout": true,
+            })
+            .to_string();
+            let head = format!(
+                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = client.write_all(head.as_bytes()).await;
+            let _ = client.write_all(body.as_bytes()).await;
+        }
+        Some(Fault::Corrupt) => {
+            let body = "{\"pos\": this is no json";
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = client.write_all(head.as_bytes()).await;
+            let _ = client.write_all(body.as_bytes()).await;
+        }
+        Some(Fault::Stall { after_head: false }) => std::future::pending::<()>().await,
+        other => {
+            let Some((head, body)) = fetch(upstream, request).await else {
+                return;
+            };
+            match other {
+                Some(Fault::Stall { .. }) => {
+                    let _ = client.write_all(&head).await;
+                    std::future::pending::<()>().await;
+                }
+                Some(Fault::Truncate { at }) => {
+                    let _ = client.write_all(&head).await;
+                    let _ = client.write_all(&body[..at.min(body.len())]).await;
+                }
+                Some(Fault::Drip { bytes_per_s }) => {
+                    let _ = client.write_all(&head).await;
+                    // Ten pieces a second.
+                    let piece = (bytes_per_s / 10).max(1);
+                    for part in body.chunks(piece) {
+                        if client.write_all(part).await.is_err() {
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                }
+                _ => {
+                    let _ = client.write_all(&head).await;
+                    let _ = client.write_all(&body).await;
+                }
+            }
+        }
+    }
+    let _ = client.flush().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    use matrix_sdk::Client;
+    use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
+
+    use super::{Fault, Proxy, Rule};
+    use crate::format::Outgoing;
+    use crate::matrix::{
+        MatrixCmd, MatrixEvent, MatrixEventRx, MatrixHandle, SecretStoreMode, SyncStatus,
+        WorkerOptions, spawn_with,
+    };
+    use crate::model::SendState;
+    use crate::paths::Paths;
+
+    const SYNC: &str = "/sync";
+
+    fn homeserver() -> String {
+        std::env::var("MATRIX_RAT_TEST_HOMESERVER")
+            .unwrap_or_else(|_| "http://127.0.0.1:6167".to_owned())
+    }
+
+    fn account() -> (String, String) {
+        let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name}"));
+        (var("MATRIX_RAT_TEST_USER"), var("MATRIX_RAT_TEST_PASSWORD"))
+    }
+
+    struct Session {
+        root: PathBuf,
+        paths: Paths,
+        handle: MatrixHandle,
+        events: MatrixEventRx,
+    }
+
+    impl Drop for Session {
+        fn drop(&mut self) {
+            self.handle.send(MatrixCmd::Shutdown);
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    /// The worker, logged in through `proxy`, once its sync is through.
+    async fn log_in(proxy: &Proxy, tag: &str, options: WorkerOptions) -> Session {
+        let root =
+            std::env::temp_dir().join(format!("matrix-rat-chaos-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            log_dir: root.join("log"),
+            runtime_dir: root.join("run"),
+            profile: "chaos".into(),
+        };
+        paths.create_dirs().unwrap();
+        let (handle, events) = spawn_with(paths.clone(), options);
+        let (username, password) = account();
+        handle.send(MatrixCmd::LoginPassword {
+            homeserver: proxy.url.clone(),
+            username,
+            password: password.into(),
+        });
+        let mut session = Session {
+            root,
+            paths,
+            handle,
+            events,
+        };
+        until(&mut session.events, 90, "the first sync", |event| {
+            matches!(event, MatrixEvent::Sync(SyncStatus::Synced))
+        })
+        .await;
+        session
+    }
+
+    fn options(stall: Duration) -> WorkerOptions {
+        WorkerOptions {
+            sync_stall: stall,
+            ..WorkerOptions::agent(SecretStoreMode::File)
+        }
+    }
+
+    /// Waits up to `secs` for an event `wanted` takes; panics on a login failure.
+    async fn until(
+        events: &mut MatrixEventRx,
+        secs: u64,
+        what: &str,
+        mut wanted: impl FnMut(&MatrixEvent) -> bool,
+    ) -> MatrixEvent {
+        tokio::time::timeout(Duration::from_secs(secs), async {
+            loop {
+                let event = events.recv().await.expect("the worker stopped");
+                if let MatrixEvent::LoginFailed(err) = &event {
+                    panic!("{err}");
+                }
+                if wanted(&event) {
+                    return event;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+    }
+
+    /// The same account in a client of its own, straight to the homeserver.
+    async fn helper() -> Client {
+        let client = Client::builder()
+            .homeserver_url(homeserver())
+            .build()
+            .await
+            .unwrap();
+        let (username, password) = account();
+        client
+            .matrix_auth()
+            .login_username(&username, &password)
+            .initial_device_display_name("matrix-rat chaos test")
+            .send()
+            .await
+            .unwrap();
+        client
+    }
+
+    /// A new room of the helper's (and so of the worker's account), with `messages` in it.
+    async fn room_with(helper: &Client, messages: usize) -> String {
+        let room = helper
+            .create_room(matrix_sdk::ruma::api::client::room::create_room::v3::Request::new())
+            .await
+            .unwrap();
+        for n in 0..messages {
+            room.send(RoomMessageEventContent::text_plain(format!("old {n}")))
+                .await
+                .unwrap();
+        }
+        room.room_id().to_string()
+    }
+
+    async fn open(session: &mut Session, room_id: &str, generation: u64) {
+        let id = room_id.to_owned();
+        until(&mut session.events, 60, "the room in the list", |event| {
+            matches!(event, MatrixEvent::Rooms(rooms) if rooms.iter().any(|room| room.id == id))
+        })
+        .await;
+        session.handle.send(MatrixCmd::OpenRoom {
+            room_id: room_id.to_owned(),
+            generation,
+        });
+        until(&mut session.events, 30, "the room's messages", |event| {
+            matches!(event, MatrixEvent::Timeline { room_id: r, generation: g, .. } if r == room_id && *g == generation)
+        })
+        .await;
+    }
+
+    /// 1. The homeserver restarts: the bar says offline once (after the grace), the sync
+    ///    is not asked for in a hot loop meanwhile, and once it is back the sync is too,
+    ///    with what was sent while it was down.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver (scripts/dev-homeserver.sh)"]
+    async fn chaos_a_homeserver_that_restarts_is_offline_once_then_synced_with_what_came() {
+        let proxy = Proxy::start(&homeserver()).await;
+        let mut session = log_in(&proxy, "restart", options(crate::matrix::SYNC_STALL)).await;
+        let helper = helper().await;
+        let room_id = room_with(&helper, 0).await;
+        open(&mut session, &room_id, 1).await;
+
+        let before = proxy.seen(SYNC).len();
+        proxy.down_for(Duration::from_secs(10));
+        let mut offline = 0;
+        let mut synced_again = false;
+        let room = helper
+            .get_room(<&matrix_sdk::ruma::RoomId>::try_from(room_id.as_str()).unwrap())
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        room.send(RoomMessageEventContent::text_plain("while it was down"))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                match session.events.recv().await.expect("the worker stopped") {
+                    MatrixEvent::Sync(SyncStatus::Offline) => offline += 1,
+                    MatrixEvent::Sync(SyncStatus::Synced) if offline > 0 => synced_again = true,
+                    MatrixEvent::Timeline { messages, .. }
+                        if synced_again
+                            && messages.iter().any(|m| m.body == "while it was down") =>
+                    {
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("synced again, with what came meanwhile");
+        assert_eq!(offline, 1, "offline once");
+        let tries = proxy.seen(SYNC).len() - before;
+        assert!(
+            tries <= 30,
+            "no hot loop while it is down: {tries} sync requests"
+        );
+    }
+
+    /// 2. Sync requests get no answer (a black-holed network): the app is told, the bar
+    ///    goes offline, and the sync is started again until it is through (C5-1, C5-2).
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver (scripts/dev-homeserver.sh)"]
+    async fn chaos_a_sync_that_hangs_is_told_and_started_again() {
+        let proxy = Proxy::start(&homeserver()).await;
+        let mut session = log_in(&proxy, "stall", options(Duration::from_secs(5))).await;
+        proxy.add(Rule::on(SYNC, Fault::Stall { after_head: false }).method("POST"));
+        let trouble = until(&mut session.events, 30, "the stall told", |event| {
+            matches!(event, MatrixEvent::SyncTrouble(_))
+        })
+        .await;
+        let MatrixEvent::SyncTrouble(trouble) = trouble else {
+            unreachable!()
+        };
+        assert_eq!(trouble.why, "timed out");
+        until(&mut session.events, 30, "offline", |event| {
+            matches!(event, MatrixEvent::Sync(SyncStatus::Offline))
+        })
+        .await;
+        proxy.clear();
+        until(&mut session.events, 60, "synced again", |event| {
+            matches!(event, MatrixEvent::Sync(SyncStatus::Synced))
+        })
+        .await;
+    }
+
+    /// 3. The server asks the sync to wait ten minutes (a 429): the wait is honoured no
+    ///    longer than the watchdog lets a sync go without an answer, and the sync is
+    ///    through once the server takes it again (C5-1, C5-2).
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver (scripts/dev-homeserver.sh)"]
+    async fn chaos_a_429_asking_for_ten_minutes_holds_the_sync_no_longer_than_the_watchdog() {
+        let proxy = Proxy::start(&homeserver()).await;
+        let mut session = log_in(&proxy, "slowdown", options(Duration::from_secs(5))).await;
+        proxy.add(
+            Rule::on(
+                SYNC,
+                Fault::Status {
+                    code: 429,
+                    errcode: "M_LIMIT_EXCEEDED",
+                    retry_after: Some(Duration::from_secs(600)),
+                },
+            )
+            .method("POST"),
+        );
+        until(&mut session.events, 30, "the wait told", |event| {
+            matches!(event, MatrixEvent::SyncTrouble(_))
+        })
+        .await;
+        proxy.clear();
+        until(&mut session.events, 60, "synced again", |event| {
+            matches!(event, MatrixEvent::Sync(SyncStatus::Synced))
+        })
+        .await;
+    }
+
+    /// 4. A message whose sending fails three times with 502 (the send queue's own
+    ///    tries) and then on a reset goes out by itself while the sync is fine (C5-6).
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver (scripts/dev-homeserver.sh)"]
+    async fn chaos_a_message_sent_through_502s_and_a_reset_goes_out_by_itself() {
+        let proxy = Proxy::start(&homeserver()).await;
+        let mut session = log_in(&proxy, "send", options(crate::matrix::SYNC_STALL)).await;
+        let helper = helper().await;
+        let room_id = room_with(&helper, 0).await;
+        open(&mut session, &room_id, 1).await;
+        let bad_gateway = Fault::Status {
+            code: 502,
+            errcode: "M_UNKNOWN",
+            retry_after: None,
+        };
+        proxy.add(Rule::on("/send/", bad_gateway).method("PUT").times(3));
+        proxy.add(
+            Rule::on("/send/", Fault::Reset)
+                .method("PUT")
+                .after(3)
+                .times(1),
+        );
+        session.handle.send(MatrixCmd::Send {
+            room_id: room_id.clone(),
+            message: Outgoing::Text {
+                plain: "through the trouble".to_owned(),
+                html: None,
+                mentions: None,
+            },
+            reply_to: None,
+            send: 1,
+        });
+        let mut said_failed = false;
+        tokio::time::timeout(Duration::from_secs(90), async {
+            loop {
+                let MatrixEvent::Timeline { messages, .. } =
+                    session.events.recv().await.expect("the worker stopped")
+                else {
+                    continue;
+                };
+                let Some(ours) = messages.iter().find(|m| m.body == "through the trouble") else {
+                    continue;
+                };
+                if ours.state == SendState::Failed {
+                    said_failed = true;
+                    assert!(
+                        ours.send_error
+                            .as_deref()
+                            .is_some_and(|why| why.ends_with("trying again")),
+                        "{:?}",
+                        ours.send_error
+                    );
+                }
+                if ours.state == SendState::Sent && said_failed {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("the message went out by itself");
+        assert!(proxy.seen("/send/").len() >= 5);
+    }
+
+    /// 6. A page of older messages that fails (both tries of the request) is told as a
+    ///    failure, not as the start of the room, and the next one loads (C5-5).
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver (scripts/dev-homeserver.sh)"]
+    async fn chaos_a_page_of_history_that_fails_is_told_and_the_next_one_loads() {
+        let proxy = Proxy::start(&homeserver()).await;
+        let mut session = log_in(&proxy, "paging", options(crate::matrix::SYNC_STALL)).await;
+        let helper = helper().await;
+        let room_id = room_with(&helper, 60).await;
+        open(&mut session, &room_id, 1).await;
+        let bad_gateway = Fault::Status {
+            code: 502,
+            errcode: "M_UNKNOWN",
+            retry_after: None,
+        };
+        proxy.add(Rule::on("/messages", bad_gateway).method("GET").times(2));
+        session.handle.send(MatrixCmd::Paginate {
+            room_id: room_id.clone(),
+            generation: 1,
+        });
+        let answer = until(&mut session.events, 60, "the page's answer", |event| {
+            matches!(
+                event,
+                MatrixEvent::PaginateFailed { generation: 1 }
+                    | MatrixEvent::Paginated { generation: 1, .. }
+            )
+        })
+        .await;
+        assert!(
+            matches!(answer, MatrixEvent::PaginateFailed { generation: 1 }),
+            "a failed page is no start of the room"
+        );
+        session.handle.send(MatrixCmd::Paginate {
+            room_id: room_id.clone(),
+            generation: 1,
+        });
+        until(&mut session.events, 60, "the next page", |event| {
+            matches!(
+                event,
+                MatrixEvent::Paginated {
+                    generation: 1,
+                    reached_start: false
+                }
+            )
+        })
+        .await;
+    }
+
+    /// 7. Two sync answers the app cannot read: told, the sync sessions are started
+    ///    anew (the repair: a request without `pos`), and it is through again.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver (scripts/dev-homeserver.sh)"]
+    async fn chaos_two_sync_answers_that_cannot_be_read_bring_the_repair() {
+        let proxy = Proxy::start(&homeserver()).await;
+        let mut session = log_in(&proxy, "corrupt", options(crate::matrix::SYNC_STALL)).await;
+        let before = proxy.seen(SYNC).len();
+        proxy.add(Rule::on(SYNC, Fault::Corrupt).method("POST").times(2));
+        until(
+            &mut session.events,
+            60,
+            "the second failure",
+            |event| matches!(event, MatrixEvent::SyncTrouble(trouble) if trouble.in_a_row >= 2),
+        )
+        .await;
+        until(&mut session.events, 60, "synced again", |event| {
+            matches!(event, MatrixEvent::Sync(SyncStatus::Synced))
+        })
+        .await;
+        let after: Vec<_> = proxy.seen(SYNC).into_iter().skip(before + 2).collect();
+        assert!(
+            after.iter().any(|request| !request.query.contains("pos=")),
+            "a sync started anew, without its position"
+        );
+    }
+
+    /// 8. A real sync answered with "unknown token, soft logout": the app asks to log in
+    ///    again for the same device, and its local store stays.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver (scripts/dev-homeserver.sh)"]
+    async fn chaos_a_soft_logout_on_a_real_sync_keeps_the_device_and_its_store() {
+        let proxy = Proxy::start(&homeserver()).await;
+        let mut session = log_in(&proxy, "softlogout", options(crate::matrix::SYNC_STALL)).await;
+        proxy.add(Rule::on(SYNC, Fault::SoftLogout).method("POST").times(1));
+        let asked = until(
+            &mut session.events,
+            60,
+            "the request to log in again",
+            |event| {
+                matches!(
+                    event,
+                    MatrixEvent::NeedReauth { .. } | MatrixEvent::NeedLogin { .. }
+                )
+            },
+        )
+        .await;
+        let MatrixEvent::NeedReauth { target, .. } = asked else {
+            panic!("a soft logout keeps the device: {asked:?}");
+        };
+        assert!(session.paths.store_dir().exists(), "the store stays");
+        let (_, password) = account();
+        session.handle.send(MatrixCmd::ReauthPassword {
+            password: password.into(),
+        });
+        until(&mut session.events, 60, "synced again", |event| {
+            matches!(event, MatrixEvent::Sync(SyncStatus::Synced))
+        })
+        .await;
+        let logins = proxy.seen("/login");
+        let again = logins.last().expect("logged in again");
+        assert!(
+            String::from_utf8_lossy(&again.body).contains(&target.device_id),
+            "the same device"
+        );
+    }
+}

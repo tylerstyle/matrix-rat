@@ -2834,6 +2834,85 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Fault proxy, media (C5-3): through a proxy in front of a real homeserver that drips,
+    /// cuts or stalls a file's answer, a slow download goes on past the client's timeout,
+    /// a cut one fails, and a stalled one ends when idle.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver (scripts/dev-homeserver.sh)"]
+    async fn chaos_media_that_drips_is_cut_or_stalls() {
+        use crate::matrix::chaos::{Fault, Proxy, Rule};
+
+        async fn log_in(url: &str, config: Option<matrix_sdk::config::RequestConfig>) -> Client {
+            let user = std::env::var("MATRIX_RAT_TEST_USER").expect("MATRIX_RAT_TEST_USER");
+            let password =
+                std::env::var("MATRIX_RAT_TEST_PASSWORD").expect("MATRIX_RAT_TEST_PASSWORD");
+            let mut builder = Client::builder().homeserver_url(url);
+            if let Some(config) = config {
+                builder = builder.request_config(config);
+            }
+            let client = builder.build().await.unwrap();
+            client
+                .matrix_auth()
+                .login_username(&user, &password)
+                .initial_device_display_name("matrix-rat chaos media test")
+                .send()
+                .await
+                .unwrap();
+            client
+        }
+
+        const LIMIT: u64 = 1024 * 1024;
+        let homeserver = std::env::var("MATRIX_RAT_TEST_HOMESERVER")
+            .unwrap_or_else(|_| "http://127.0.0.1:6167".to_owned());
+        let direct = log_in(&homeserver, None).await;
+        let data: Vec<u8> = (0..256 * 1024u32).map(|n| (n % 251) as u8).collect();
+        let uri = direct
+            .media()
+            .upload(&mime::APPLICATION_OCTET_STREAM, data.clone(), None)
+            .await
+            .unwrap()
+            .content_uri;
+        let proxy = Proxy::start(&homeserver).await;
+        let config = matrix_sdk::config::RequestConfig::new().timeout(Duration::from_secs(2));
+        let client = log_in(&proxy.url, Some(config)).await;
+        let url = || media_url(&client, &uri, None, true).unwrap();
+
+        // 256 KiB at 64 KiB a second: four seconds, twice the client's timeout.
+        proxy.add(
+            Rule::on(
+                "/download/",
+                Fault::Drip {
+                    bytes_per_s: 64 * 1024,
+                },
+            )
+            .times(1),
+        );
+        let began = crate::time::Instant::now();
+        let slow =
+            bounded_get_idle(&client, url(), true, LIMIT, None, Duration::from_secs(3)).await;
+        assert_eq!(slow, Ok(Some(data.clone())));
+        assert!(began.elapsed() > Duration::from_secs(2));
+
+        proxy.clear();
+        proxy.add(Rule::on("/download/", Fault::Truncate { at: 1000 }).times(1));
+        let cut = bounded_get_idle(&client, url(), true, LIMIT, None, Duration::from_secs(3)).await;
+        assert_eq!(cut, Err(Refused::Failed));
+
+        proxy.clear();
+        proxy.add(Rule::on("/download/", Fault::Stall { after_head: true }).times(1));
+        let began = crate::time::Instant::now();
+        let stalled =
+            bounded_get_idle(&client, url(), true, LIMIT, None, Duration::from_secs(1)).await;
+        assert_eq!(stalled, Err(Refused::Failed));
+        assert!(began.elapsed() < Duration::from_secs(5));
+
+        // And untouched, all of it.
+        proxy.clear();
+        let whole =
+            bounded_get_idle(&client, url(), true, LIMIT, None, Duration::from_secs(3)).await;
+        assert_eq!(whole, Ok(Some(data)));
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn downloads_stop_at_the_byte_limit() {
         use std::sync::atomic::{AtomicU64, Ordering};
