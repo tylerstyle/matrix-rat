@@ -720,6 +720,11 @@ pub struct App {
     edit_stash: Option<String>,
     /// When we last told the room we are typing, if we did.
     typing_sent: Option<Instant>,
+    /// The composer as the input being handled found it ([`Self::composer_mark`]): a
+    /// typing notice goes out only for text that input changed, never for text put back
+    /// (a discarded message, the editor's) nor for the draft another conversation brings
+    /// along. `None` outside input, and once text was put back.
+    typing_from: Option<(u64, u64)>,
     pub(crate) typing_notices: bool,
     pub(crate) read_receipts: bool,
     /// No notifications for now, whatever the mode says.
@@ -1284,6 +1289,7 @@ impl App {
             window_focused: true,
             edit_stash: None,
             typing_sent: None,
+            typing_from: None,
             typing_notices: true,
             read_receipts: true,
             do_not_disturb: false,
@@ -4024,10 +4030,16 @@ impl App {
                 .room()
                 .is_some_and(|room| !room.is_pending());
         let due = self.typing_sent.is_none_or(|sent| sent.elapsed() >= REPEAT);
+        // Typed by the input being handled, in the same conversation: others see
+        // "typing" only while the user types.
+        let typed = self.typing_from.is_some_and(|(place, text)| {
+            let (place_now, text_now) = self.composer_mark();
+            place == place_now && text != text_now
+        });
         let Some(room_id) = self.room_id() else {
             return;
         };
-        if typing && due {
+        if typing && typed && due {
             self.typing_sent = Some(Instant::now());
             self.send_matrix(MatrixCmd::Typing {
                 room_id,
@@ -4039,6 +4051,19 @@ impl App {
                 typing: false,
             });
         }
+    }
+
+    /// Where the composer writes (the conversation, and whether it edits a message) and
+    /// what it holds, each as a number: what changes the second but not the first between
+    /// two looks was typed (or put back, which says so: `typing_from`).
+    fn composer_mark(&self) -> (u64, u64) {
+        use std::hash::{Hash, Hasher};
+        let mut place = std::hash::DefaultHasher::new();
+        self.attach_scope().hash(&mut place);
+        matches!(self.compose_mode, ComposeMode::Edit(_)).hash(&mut place);
+        let mut text = std::hash::DefaultHasher::new();
+        self.composer.text().hash(&mut text);
+        (place.finish(), text.finish())
     }
 
     /// Opens the `n`th link of a message in the system browser.
@@ -6766,6 +6791,7 @@ impl App {
     // ----- input ---------------------------------------------------------------------
 
     pub fn on_event(&mut self, event: InputEvent) {
+        self.typing_from = Some(self.composer_mark());
         match event {
             InputEvent::Key(key) if key.kind != KeyEventKind::Release => {
                 self.on_key(key);
@@ -6852,6 +6878,7 @@ impl App {
         // command). Here, after the input is done with, not where a room is opened: what
         // opened it may still look rooms up by their place in the list.
         self.hide_left_replaced();
+        self.typing_from = None;
     }
 
     /// Mirrors a non-collapsed DOM text selection (or clears it) in the focused composer
@@ -11114,6 +11141,51 @@ mod tests {
         app.typing_notices = false;
         type_text(&mut app, "quiet");
         assert!(drain(&mut commands).is_empty());
+    }
+
+    /// Others see "typing" only for what the user types: not when a discarded message
+    /// comes back, not for a waiting draft while the user scrolls, not for the draft
+    /// another room brings along. The next key typed is typing again.
+    #[test]
+    fn only_what_is_typed_tells_the_room_we_are_typing() {
+        let (mut app, mut terminal, mut commands) = connected();
+        let typing = |commands: &mut tokio::sync::mpsc::UnboundedReceiver<MatrixCmd>| {
+            drain(commands)
+                .into_iter()
+                .filter(|seen| seen.starts_with("Typing"))
+                .collect::<Vec<_>>()
+        };
+        let mut failed = remote("9", "me", "did not go");
+        failed.state = SendState::Failed;
+        failed.item = Some(ItemRef::Transaction("txn1".into()));
+        app.on_matrix(timeline(&app, vec![failed]));
+        drain(&mut commands);
+        app.on_event(key(KeyCode::Up));
+        redraw(&mut app, &mut terminal);
+        app.on_event(key(KeyCode::Delete));
+        assert_eq!(app.composer.text(), "did not go");
+        assert_eq!(typing(&mut commands), Vec::<String>::new());
+
+        // Long after, a scroll while the draft waits.
+        app.typing_sent = None;
+        app.on_event(InputEvent::Scroll {
+            column: 0,
+            row: 0,
+            lines: -1,
+        });
+        assert_eq!(typing(&mut commands), Vec::<String>::new());
+
+        // Typed on: typing.
+        app.perform(Action::Focus(Pane::Composer));
+        app.on_event(key(KeyCode::Char('!')));
+        assert_eq!(typing(&mut commands), ["Typing(!a, true)"]);
+
+        // The next room has a draft of its own: it comes along, and is no typing there.
+        app.rooms[1].draft = "waiting in beta".to_owned();
+        app.on_event(key_mod(KeyCode::Down, KeyModifiers::CONTROL));
+        assert_eq!(app.room_id().as_deref(), Some("!b"));
+        assert_eq!(app.composer.text(), "waiting in beta");
+        assert_eq!(typing(&mut commands), ["Typing(!a, false)"]);
     }
 
     /// A send of ours whose file was lost (a reload of the page in the browser): the

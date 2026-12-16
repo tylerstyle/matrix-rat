@@ -671,6 +671,8 @@ impl App {
         } else {
             self.merge_draft_with_marks(text, Vec::new());
         }
+        // Put back, not typed: no typing notice for it.
+        self.typing_from = None;
     }
 
     /// Every tick: saves the draft once nothing was typed for `wait`.

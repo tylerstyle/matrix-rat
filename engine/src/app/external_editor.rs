@@ -91,6 +91,9 @@ impl App {
                 let edit_had_mentions = self.complete.edit_had_mentions;
                 self.clear_completion_marks();
                 self.complete.edit_had_mentions = edit_had_mentions;
+                // Written elsewhere, not typed here: no typing notice (an emptied draft
+                // still ends one).
+                self.typing_from = None;
                 self.update_typing();
                 // Counts as a change of the draft, like anything typed.
                 self.note_draft();
@@ -268,6 +271,29 @@ mod tests {
         );
         app.save_idle_draft(Duration::ZERO);
         assert_eq!(saves(&mut commands), ["!a=saved, then the window closed"]);
+    }
+
+    /// What comes back from the editor was not typed here: no typing notice for it. A key
+    /// typed afterwards is typing.
+    #[test]
+    fn the_editors_text_tells_nobody_we_are_typing() {
+        let (mut app, mut commands) = connected();
+        let typing = |commands: &mut UnboundedReceiver<MatrixCmd>| {
+            std::iter::from_fn(|| commands.try_recv().ok())
+                .filter_map(|command| match command {
+                    MatrixCmd::Typing { typing, .. } => Some(typing),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        write_in_editor(&mut app, |_| Some("written in the editor".to_owned()));
+        assert_eq!(app.composer.text(), "written in the editor");
+        assert_eq!(typing(&mut commands), Vec::<bool>::new());
+        app.on_event(InputEvent::Key(KeyEvent::new(
+            KeyCode::Char('!'),
+            KeyModifiers::NONE,
+        )));
+        assert_eq!(typing(&mut commands), [true]);
     }
 
     #[test]
