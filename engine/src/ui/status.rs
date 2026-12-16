@@ -14,6 +14,9 @@ use crate::theme::Role;
 
 const OPEN_PILL: &str = " Open → ";
 const RELOAD_PILL: &str = " Reload ";
+const VIEW_PILL: &str = " View ";
+const CRASH_NOTICE: &str = "Last run crashed";
+const CRASH_NOTICE_SHORT: &str = "Crashed";
 const UPDATE_OFFER: &str = "Update available";
 const UPDATE_OFFER_SHORT: &str = "New build";
 /// The browser's offer to load the page anew when the sync keeps failing there.
@@ -40,6 +43,14 @@ struct FullWidthToast {
     truncated: bool,
 }
 
+/// Exact column span of one clickable item inside a wrapped status-bar notice.
+struct WrappedHit {
+    line: usize,
+    col: u16,
+    width: u16,
+    id: HitId,
+}
+
 /// Layout for a status-line notice (verification/encryption alert, recording, DND, due
 /// reminder) that would be cut off by the right-side buttons.
 enum FullWidthNotice {
@@ -51,7 +62,12 @@ enum FullWidthNotice {
         text_role: Role,
         lines: Vec<String>,
         hit: Option<HitId>,
+        item_hits: Vec<WrappedHit>,
     },
+}
+
+fn show_crash_pill(app: &App) -> bool {
+    app.show_crash_pill()
 }
 
 fn right_buttons(app: &App) -> [(Button, String, String); 3] {
@@ -394,6 +410,7 @@ fn full_width_notice(app: &App, area_width: u16, max_rows: u16) -> Option<FullWi
             text_role: Role::StatusKey,
             lines,
             hit: Some(HitId::Do(notice.action)),
+            item_hits: Vec::new(),
         });
     }
 
@@ -447,6 +464,7 @@ fn full_width_notice(app: &App, area_width: u16, max_rows: u16) -> Option<FullWi
         text_role: Role::Banner,
         lines,
         hit: (due > 0).then_some(HitId::ReminderDue),
+        item_hits: Vec::new(),
     })
 }
 
@@ -510,9 +528,10 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         text_role,
         lines,
         hit,
+        item_hits,
     }) = notice_layout
     {
-        render_wrapped_notice(frame, app, area, mark, text_role, &lines, hit);
+        render_wrapped_notice(frame, app, area, mark, text_role, &lines, hit, &item_hits);
         return;
     }
     let notice_full_row = matches!(notice_layout, Some(FullWidthNotice::WithPrefix))
@@ -587,6 +606,40 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         Rect::new(area.x, area.y, right - area.x, 1),
         &mut spans,
     );
+    if app.toast.is_none() && app.banner() == UpdateBanner::None && show_crash_pill(app) {
+        let start = area.x + spans.iter().map(|s| width(&s.content) as u16).sum::<u16>();
+        let avail = usize::from(right.saturating_sub(start));
+        let pill_w = width(VIEW_PILL);
+        let palette_key = app.keymap.label_for(Action::OpenPalette).unwrap_or("");
+        let hint_and_palette = usize::from(button_width(palette_key, "palette")) + 14;
+        // Lowest priority on terminal: never displaces sync/recording/DND/reminders/buttons,
+        // uses the compact label whenever the long label would crowd out pane hints/palette,
+        // and disappears altogether when even the compact pill cannot fit (palette stays in).
+        let label = if width(CRASH_NOTICE) + 1 + pill_w + 2 + hint_and_palette <= avail {
+            Some(format!("{CRASH_NOTICE} "))
+        } else if width(CRASH_NOTICE_SHORT) + 1 + pill_w <= avail {
+            Some(format!("{CRASH_NOTICE_SHORT} "))
+        } else {
+            None
+        };
+        if let Some(label) = label {
+            let pill_x = start + width(&label) as u16;
+            spans.push(Span::styled(label, theme.style(Role::Banner)));
+            spans.push(Span::styled(
+                VIEW_PILL,
+                theme
+                    .style(Role::Pill)
+                    .add_modifier(ratatui::style::Modifier::BOLD),
+            ));
+            app.hits.add(
+                Rect::new(pill_x, area.y, pill_w as u16, 1),
+                HitId::CrashNoteView,
+            );
+            if usize::from(pill_x) + pill_w + 2 <= usize::from(right) {
+                spans.push(Span::styled("  ", status));
+            }
+        }
+    }
     if let Some((text, _)) = &app.toast {
         spans.push(Span::styled(format!(" {text} "), theme.style(Role::Toast)));
         if let Some((room_id, _)) = &app.toast_room
@@ -975,6 +1028,7 @@ fn render_full_row_update(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_wrapped_notice(
     frame: &mut Frame,
     app: &mut App,
@@ -983,6 +1037,7 @@ fn render_wrapped_notice(
     text_role: Role,
     lines: &[String],
     hit: Option<HitId>,
+    item_hits: &[WrappedHit],
 ) {
     let theme = &app.theme;
     let status = theme.style(Role::Status);
@@ -1022,7 +1077,116 @@ fn render_wrapped_notice(
                 app.hits.add(Rect::new(start_x, y, hit_w, 1), hit_id);
             }
         }
+        for item in item_hits.iter().filter(|h| h.line == idx) {
+            let item_x = start_x.saturating_add(item.col);
+            let item_w = item.width.min(area.right().saturating_sub(item_x));
+            if item_w > 0 {
+                app.hits.add(Rect::new(item_x, y, item_w, 1), item.id);
+            }
+        }
     }
+}
+
+/// Wraps browser activity items onto up to `max_rows` (at most 2) lines while recording
+/// the exact column span of each clickable item (N5), so non-clickable items like
+/// `"offline"` or `"DND"` never inherit a sibling item's click hit.
+fn wrap_items_two_lines(
+    items: &[ActivityItem],
+    inner_w: usize,
+    max_rows: u16,
+) -> (Vec<String>, Vec<WrappedHit>) {
+    let max_lines = usize::from(max_rows.clamp(1, 2));
+    let mut lines: Vec<String> = vec![String::new()];
+    let mut hits: Vec<WrappedHit> = Vec::new();
+
+    for item in items {
+        let text: String = item.short.iter().map(|(s, _)| s.as_str()).collect();
+        let text_w = width(&text);
+        if text_w == 0 {
+            continue;
+        }
+        let mut line_idx = lines.len() - 1;
+        let cur_w = width(&lines[line_idx]);
+        let gap = if cur_w == 0 { 0 } else { 2 };
+
+        if cur_w + gap + text_w <= inner_w {
+            if gap > 0 {
+                lines[line_idx].push_str("  ");
+            }
+            let col = (cur_w + gap) as u16;
+            lines[line_idx].push_str(&text);
+            if let Some(id) = item.hit {
+                hits.push(WrappedHit {
+                    line: line_idx,
+                    col,
+                    width: text_w as u16,
+                    id,
+                });
+            }
+            continue;
+        }
+
+        if cur_w > 0 && lines.len() < max_lines {
+            lines.push(String::new());
+            line_idx = lines.len() - 1;
+            let fitted = if text_w <= inner_w {
+                text
+            } else {
+                truncate(&text, inner_w)
+            };
+            let fitted_w = width(&fitted);
+            lines[line_idx].push_str(&fitted);
+            if let Some(id) = item.hit
+                && fitted_w > 0
+            {
+                hits.push(WrappedHit {
+                    line: line_idx,
+                    col: 0,
+                    width: fitted_w as u16,
+                    id,
+                });
+            }
+            continue;
+        }
+
+        // Last available line: place truncated if it starts the line or enough room remains.
+        if cur_w == 0 {
+            let fitted = truncate(&text, inner_w);
+            let fitted_w = width(&fitted);
+            lines[line_idx].push_str(&fitted);
+            if let Some(id) = item.hit
+                && fitted_w > 0
+            {
+                hits.push(WrappedHit {
+                    line: line_idx,
+                    col: 0,
+                    width: fitted_w as u16,
+                    id,
+                });
+            }
+        } else if cur_w + 2 < inner_w {
+            let avail = inner_w - (cur_w + 2);
+            if avail >= 3 {
+                lines[line_idx].push_str("  ");
+                let col = (cur_w + 2) as u16;
+                let fitted = truncate(&text, avail);
+                let fitted_w = width(&fitted);
+                lines[line_idx].push_str(&fitted);
+                if let Some(id) = item.hit
+                    && fitted_w > 0
+                {
+                    hits.push(WrappedHit {
+                        line: line_idx,
+                        col,
+                        width: fitted_w as u16,
+                        id,
+                    });
+                }
+            }
+        }
+    }
+
+    (lines, hits)
 }
 
 // ----- Browser bottom bar (phone + monitor) -----------------------------------------
@@ -1159,7 +1323,11 @@ fn render_packed_items(
         }
         let item_w = segs_width(&item.segs) as u16;
         for (text, role) in item.segs {
-            spans.push(Span::styled(text, theme.style(role)));
+            let mut style = theme.style(role);
+            if role == Role::Pill {
+                style = style.add_modifier(ratatui::style::Modifier::BOLD);
+            }
+            spans.push(Span::styled(text, style));
         }
         item_spans.push((x, item_w));
         item_hits.push(item.hit);
@@ -1315,6 +1483,17 @@ fn browser_phone_items(app: &App) -> Vec<ActivityItem> {
             hit: Some(HitId::Do(notice.action)),
         });
     }
+    if show_crash_pill(app) {
+        let segs = vec![
+            (format!("{CRASH_NOTICE_SHORT} "), Role::Banner),
+            (VIEW_PILL.to_owned(), Role::Pill),
+        ];
+        items.push(ActivityItem {
+            long: segs.clone(),
+            short: segs,
+            hit: Some(HitId::CrashNoteView),
+        });
+    }
     items
 }
 
@@ -1443,6 +1622,19 @@ fn browser_monitor_items(app: &App) -> Vec<ActivityItem> {
             hit: Some(HitId::Do(notice.action)),
         });
     }
+    if show_crash_pill(app) {
+        items.push(ActivityItem {
+            long: vec![
+                (format!("{CRASH_NOTICE} "), Role::Banner),
+                (VIEW_PILL.to_owned(), Role::Pill),
+            ],
+            short: vec![
+                (format!("{CRASH_NOTICE_SHORT} "), Role::Banner),
+                (VIEW_PILL.to_owned(), Role::Pill),
+            ],
+            hit: Some(HitId::CrashNoteView),
+        });
+    }
     items
 }
 
@@ -1537,8 +1729,9 @@ fn monitor_notice_layout(app: &App, area_width: u16, max_rows: u16) -> Option<Fu
     if app.toast.is_some() || app.banner() != UpdateBanner::None || area_width == 0 {
         return None;
     }
-    let has_notice =
-        app.page_note.is_some() || super::verify::status_notice(&app.verify, &app.modal).is_some();
+    let has_notice = app.page_note.is_some()
+        || show_crash_pill(app)
+        || super::verify::status_notice(&app.verify, &app.modal).is_some();
     if !has_notice {
         return None;
     }
@@ -1564,19 +1757,16 @@ fn monitor_notice_layout(app: &App, area_width: u16, max_rows: u16) -> Option<Fu
             text_role: Role::StatusKey,
             lines: wrap_two_lines(&full_text, inner_w, max_rows),
             hit: Some(HitId::Do(notice.action)),
+            item_hits: Vec::new(),
         });
     }
-    let joined: String = items
-        .iter()
-        .map(|it| it.short.iter().map(|(s, _)| s.as_str()).collect::<String>())
-        .collect::<Vec<_>>()
-        .join("  ");
-    let hit = (items.len() == 1).then(|| items[0].hit).flatten();
+    let (lines, item_hits) = wrap_items_two_lines(&items, inner_w, max_rows);
     Some(FullWidthNotice::Wrapped {
         mark: None,
         text_role: Role::Banner,
-        lines: wrap_two_lines(&joined, inner_w, max_rows),
-        hit,
+        lines,
+        hit: None,
+        item_hits,
     })
 }
 
@@ -1822,9 +2012,10 @@ fn draw_browser_monitor(frame: &mut Frame, app: &mut App, area: Rect) {
         text_role,
         lines,
         hit,
+        item_hits,
     }) = notice_layout
     {
-        render_wrapped_notice(frame, app, area, mark, text_role, &lines, hit);
+        render_wrapped_notice(frame, app, area, mark, text_role, &lines, hit, &item_hits);
         return;
     }
 
@@ -2069,5 +2260,23 @@ mod tests {
                 Some(HitId::Do(Action::StartVerification)),
             ]
         );
+
+        // Adding a validated crash note appends it in shared urgency order in both views.
+        let note = crate::crash::format_note(
+            Platform::Browser,
+            crate::crash::CrashPart::WebShell,
+            Some("1.7.0+717c556"),
+            Some("wasm32-unknown-unknown"),
+            Some("web/src/shell.rs"),
+            Some(42),
+            Some(1_797_430_925),
+        );
+        app.set_crash_note(Some(note));
+        let phone_with = browser_phone_items(&app);
+        let monitor_with = browser_monitor_items(&app);
+        assert_eq!(phone_with.len(), 11);
+        assert_eq!(monitor_with.len(), 11);
+        assert_eq!(phone_with[10].hit, Some(HitId::CrashNoteView));
+        assert_eq!(monitor_with[10].hit, Some(HitId::CrashNoteView));
     }
 }

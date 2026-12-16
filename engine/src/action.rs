@@ -210,6 +210,9 @@ pub enum Action {
     /// Show what the app found where it runs (terminal, pictures, the desktop's
     /// helpers, keys, config), to be copied into a bug report.
     Doctor,
+    /// Open the local crash note saved from a previous run (`Modal::CrashNote`).
+    /// Offered only when a valid crash note exists.
+    ShowCrashNote,
     /// Write the messages of the room (the open one; in the room list the one under
     /// the cursor) to a Markdown file: asks how far back first, and says that it is
     /// text only.
@@ -381,6 +384,7 @@ impl Action {
             | Action::OpenSaved
             // About the app and the terminal, not about a room.
             | Action::Doctor
+            | Action::ShowCrashNote
             | Action::ApplyUpdate
             // Calls can ring session-wide (even across rooms or when chat is closed).
             | Action::OpenCall

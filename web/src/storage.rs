@@ -433,9 +433,13 @@ mod tests {
             aside_prefix(&Key::Theme("50%.x".into())),
             "mr.aside.theme.50%25%2Ex."
         );
-        // The test build's keys are not ours.
+        // The test build's keys and the local crash note do not pollute themes.
         let storage = storage();
         storage.store().set("mrw.session", "x").unwrap();
+        storage
+            .store()
+            .set(matrix_rat_engine::engine::crash::STORAGE_KEY, "note")
+            .unwrap();
         assert!(storage.list(Listing::Themes).unwrap().is_empty());
     }
 }

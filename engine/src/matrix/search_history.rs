@@ -18,13 +18,11 @@
 //! index the stored events again then. Once a run of the profile has finished, a later
 //! start skips the SDK's sweep (see [`plan`]).
 
-use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use futures::FutureExt;
 use jiff::{Span, civil};
 use matrix_sdk::event_cache::{
     BackPaginationOutcome, EventCache, EventsOrigin, RoomEventCacheUpdate, RoomPagination,
@@ -773,7 +771,7 @@ fn from_the_server(held: &mut Subscriber<RoomEventCacheUpdate>) -> bool {
 /// empty the open room's timeline under the user; the user's own paging of that room
 /// clears them if the panic comes back there.
 async fn page(pagination: &RoomPagination) -> Result<Option<BackPaginationOutcome>, ()> {
-    let batch = AssertUnwindSafe(pagination.run_backwards_once(BATCH)).catch_unwind();
+    let batch = crate::crash::catch_unwind_future(pagination.run_backwards_once(BATCH));
     futures::pin_mut!(batch);
     let answer = loop {
         tokio::select! {

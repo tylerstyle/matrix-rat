@@ -2527,7 +2527,9 @@ pub enum Modal {
     /// The people in the open room whose encryption identity changed.
     Identities(crate::identity::IdentitiesPopup),
     /// What the app found where it runs, for a bug report.
-    Doctor(crate::doctor::Popup),
+    Doctor(Box<crate::doctor::Popup>),
+    /// Sanitized local crash note saved from a previous run (`Action::ShowCrashNote`).
+    CrashNote(CrashNotePopup),
     /// The messages saved for later, of all rooms, and the form that sets a reminder.
     Saved(crate::saved::SavedPopup),
     /// An archive of a room being asked for and written, or a summary of what is
@@ -2537,6 +2539,39 @@ pub enum Modal {
     Gallery(Box<crate::gallery::GalleryPopup>),
     /// Full text of a status-line toast that did not fit on one phone row.
     Toast(ToastPopup),
+}
+
+/// Scrollable local crash note from a previous run (`Action::ShowCrashNote`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct CrashNotePopup {
+    pub note: crate::crash::CrashNote,
+    pub scroll: usize,
+    pub page: usize,
+}
+
+impl CrashNotePopup {
+    pub fn new(note: crate::crash::CrashNote) -> Self {
+        Self {
+            note,
+            scroll: 0,
+            page: 0,
+        }
+    }
+
+    pub fn scroll_by(&mut self, lines: isize) {
+        self.scroll = self.scroll.saturating_add_signed(lines);
+    }
+}
+
+/// Hand-written: keeps popup debug logs minimal and structural.
+impl std::fmt::Debug for CrashNotePopup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CrashNotePopup")
+            .field("platform", &self.note.platform)
+            .field("part", &self.note.part)
+            .field("scroll", &self.scroll)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Full text of a truncated status-line toast opened by tapping the phone status bar.
@@ -2589,6 +2624,7 @@ impl std::fmt::Debug for Modal {
             // Its rows are the app's list of people: it holds no name itself.
             Self::Identities(popup) => ("Identities", popup),
             Self::Doctor(popup) => ("Doctor", popup),
+            Self::CrashNote(popup) => ("CrashNote", popup),
             Self::Saved(popup) => ("Saved", popup),
             Self::Collect(popup) => ("Collect", popup),
             Self::Gallery(popup) => ("Gallery", popup),
@@ -2993,7 +3029,9 @@ pub(crate) mod tests {
             Modal::Threads(threads),
             Modal::Keywords(keywords),
             Modal::Identities(crate::identity::IdentitiesPopup::new()),
-            Modal::Doctor(crate::doctor::Popup::new(&crate::doctor::sample())),
+            Modal::Doctor(Box::new(
+                crate::doctor::Popup::new(&crate::doctor::sample()),
+            )),
             Modal::Collect(crate::app::collect::Popup::Archive(
                 crate::app::collect::ArchivePopup {
                     room_id: "!secret-room:example.org".into(),
@@ -3046,6 +3084,18 @@ pub(crate) mod tests {
             Modal::Toast(ToastPopup {
                 text: "alice said a secret thing that did not fit on one row".into(),
             }),
+            Modal::CrashNote(CrashNotePopup::new(
+                crate::crash::CrashNote::parse(&crate::crash::format_note(
+                    crate::platform::Platform::Terminal,
+                    crate::crash::CrashPart::Ui,
+                    Some("717c556 (release)"),
+                    Some("x86_64-unknown-linux-gnu"),
+                    Some("engine/src/ui/timeline.rs"),
+                    Some(412),
+                    Some(1_797_430_925),
+                ))
+                .expect("valid crash note fixture"),
+            )),
         ];
         // A new kind of popup is added above: the names here are all there are.
         let kinds: std::collections::BTreeSet<&str> = popups.iter().map(kind).collect();
@@ -3054,7 +3104,7 @@ pub(crate) mod tests {
     }
 
     /// How many kinds of popup [`kind`] names.
-    const KINDS: usize = 32;
+    const KINDS: usize = 33;
 
     /// The kind of `modal`, matched without a wildcard: a new kind breaks the build here
     /// until [`every_popup`] has one of it (and [`KINDS`] counts it).
@@ -3092,6 +3142,7 @@ pub(crate) mod tests {
             Modal::Collect(_) => "Collect",
             Modal::Gallery(_) => "Gallery",
             Modal::Toast(_) => "Toast",
+            Modal::CrashNote(_) => "CrashNote",
         }
     }
 

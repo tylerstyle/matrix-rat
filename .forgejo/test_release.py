@@ -795,6 +795,15 @@ class Preflight(unittest.TestCase):
         self.assertEqual(api.mutating_calls(), [])
 
     def test_workflow_wiring(self) -> None:
+        checks = (HERE / "workflows" / "checks.yml").read_text(encoding="utf-8")
+        # web/tools/test_tools.py requires `node` on as-builder's minimal PATH (/usr/bin)
+        # to syntax-check and exercise the generated crash-overlay loader scaffold.
+        self.assertRegex(
+            checks,
+            r"apt-get install[^\n]*\bnodejs\b[\s\S]*sh \.forgejo/as-builder\.sh node --version[\s\S]*web/tools/test_tools\.py",
+            "checks.yml must install nodejs and verify it via as-builder.sh before running web/tools/test_tools.py",
+        )
+
         workflow = (HERE / "workflows" / "release.yml").read_text(encoding="utf-8")
         self.assertRegex(
             workflow,

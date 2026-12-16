@@ -104,6 +104,12 @@ impl Paths {
     pub fn video_dir(&self) -> PathBuf {
         self.data_dir.join("videos")
     }
+
+    /// Local crash note written on an uncaught panic (`<log_dir>/last-crash.txt`, `0600`).
+    /// Holds only build metadata, component, sanitized source location, and UTC time.
+    pub fn crash_note_file(&self) -> PathBuf {
+        self.log_dir.join("last-crash.txt")
+    }
 }
 
 /// Profiles become directory names, so keep them to a safe character set.

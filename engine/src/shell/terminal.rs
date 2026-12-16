@@ -20,7 +20,7 @@ pub mod icon_cache;
 pub mod termquery;
 
 use std::collections::VecDeque;
-use std::io::{self, BufWriter, Stdout, Write};
+use std::io::{self, Stdout, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -51,7 +51,113 @@ use crate::rt::{self, MissedTickBehavior};
 use crate::time::Instant;
 use crate::ui;
 
-pub type Tui = Terminal<CrosstermBackend<BufWriter<Stdout>>>;
+pub type Tui = Terminal<CrosstermBackend<FrameWriter<Stdout>>>;
+
+enum ActiveGate {
+    Static(&'static AtomicBool),
+    #[cfg(test)]
+    Owned(std::sync::Arc<AtomicBool>),
+}
+
+impl ActiveGate {
+    fn is_suppressed(&self) -> bool {
+        let active = match self {
+            Self::Static(flag) => flag.load(Ordering::SeqCst),
+            #[cfg(test)]
+            Self::Owned(flag) => flag.load(Ordering::SeqCst),
+        };
+        !active || std::thread::panicking()
+    }
+}
+
+/// Buffered frame writer whose `Drop`, `write`, and `flush` discard unflushed bytes once
+/// the alternate screen has been restored (`!ACTIVE`) or while unwinding (`A7-1`).
+///
+/// Every complete frame calls [`Write::flush`] explicitly. If `ui::draw` panics mid-frame
+/// (for instance when the cursor is hidden on the room list or timeline), the panic hook
+/// calls [`restore`] before stack unwinding; ratatui's `Terminal::drop` then calls
+/// `backend.show_cursor()` via `execute!`, which calls `write` + `flush`. Checking both
+/// `ACTIVE` and `std::thread::panicking()` ensures neither `Drop` nor `Terminal::drop`'s
+/// `show_cursor()` can ever flush buffered `\x1b[?2026h` (`BeginSynchronizedUpdate`),
+/// `\x1b[?25h`, or `SetTitle` onto the restored terminal.
+pub struct FrameWriter<W: Write> {
+    inner: W,
+    buf: Vec<u8>,
+    gate: ActiveGate,
+}
+
+impl<W: Write> FrameWriter<W> {
+    fn with_static_gate(cap: usize, inner: W, active: &'static AtomicBool) -> Self {
+        Self {
+            inner,
+            buf: Vec::with_capacity(cap),
+            gate: ActiveGate::Static(active),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_active_flag(cap: usize, inner: W, active: std::sync::Arc<AtomicBool>) -> Self {
+        Self {
+            inner,
+            buf: Vec::with_capacity(cap),
+            gate: ActiveGate::Owned(active),
+        }
+    }
+
+    fn flush_buf(&mut self) -> io::Result<()> {
+        if self.gate.is_suppressed() {
+            self.buf.clear();
+            return Ok(());
+        }
+        let mut written = 0usize;
+        while written < self.buf.len() {
+            match self.inner.write(&self.buf[written..]) {
+                Ok(0) => {
+                    self.buf.drain(..written);
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "failed to write buffered terminal frame",
+                    ));
+                }
+                Ok(n) => written += n,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    self.buf.drain(..written);
+                    return Err(err);
+                }
+            }
+        }
+        self.buf.clear();
+        Ok(())
+    }
+}
+
+impl<W: Write> Write for FrameWriter<W> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if self.gate.is_suppressed() {
+            self.buf.clear();
+            return Ok(data.len());
+        }
+        let cap = self.buf.capacity();
+        if self.buf.len() + data.len() > cap {
+            self.flush_buf()?;
+            if data.len() >= cap {
+                return self.inner.write(data);
+            }
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.gate.is_suppressed() {
+            self.buf.clear();
+            return Ok(());
+        }
+        self.flush_buf()?;
+        self.inner.flush()
+    }
+}
 
 /// Output buffer size for terminal frames (replaces Rust's 1 KiB `LineWriter` on `Stdout`
 /// so a frame and Kitty payloads go out in far fewer `write(2)` syscalls / SSH packets).
@@ -77,12 +183,17 @@ static MOUSE: AtomicBool = AtomicBool::new(true);
 static TITLE: AtomicBool = AtomicBool::new(false);
 /// The title that was there is on the terminal's title stack, to be put back.
 static TITLE_PUSHED: AtomicBool = AtomicBool::new(false);
+/// Kitty graphics protocol is active (`Protocol::Kitty`); [`restore`] clears cached images
+/// before leaving the alternate screen so a panic does not leak terminal graphics RAM (`A7-5`).
+static KITTY_GRAPHICS: AtomicBool = AtomicBool::new(false);
 
 /// Saves the window and icon titles on the terminal's title stack (xterm's
 /// `CSI 22 ; 0 t`); terminals without one ignore it.
 const PUSH_TITLE: &str = "\x1b[22;0t";
 /// Puts the saved titles back (`CSI 23 ; 0 t`).
 const POP_TITLE: &str = "\x1b[23;0t";
+/// Kitty graphics APC deleting all transmitted images quietly (`a=d,d=A,q=2`).
+const KITTY_DELETE_ALL: &str = "\x1b_Ga=d,d=A,q=2\x1b\\";
 
 /// Restores the terminal when dropped. Also restored by the panic hook, for a panic that
 /// ends the app.
@@ -97,13 +208,22 @@ impl TerminalGuard {
     /// [`TerminalGuard::set_keyboard_enhanced`]).
     /// `title`: the `window_title` setting (see the module's documentation).
     pub fn enter(mouse: bool, title: bool) -> Result<Self> {
-        install_panic_hook();
+        // `main()` installs the unified hook at process start; ensure it is active even if
+        // a caller enters the terminal directly.
+        crate::crash::install_panic_hook(crate::crash::CrashPart::Ui);
         MOUSE.store(mouse, Ordering::SeqCst);
         TITLE.store(title, Ordering::SeqCst);
         KEYBOARD_ENHANCED.store(false, Ordering::SeqCst);
+        KITTY_GRAPHICS.store(false, Ordering::SeqCst);
         enable_raw_mode()?;
         RAW.store(true, Ordering::SeqCst);
         Ok(Self { _private: () })
+    }
+
+    /// Records whether the active image protocol uses Kitty graphics so [`restore`] clears
+    /// cached images before leaving the alternate screen on panic (`A7-5`).
+    pub fn set_kitty_graphics(&self, kitty: bool) {
+        KITTY_GRAPHICS.store(kitty, Ordering::SeqCst);
     }
 
     /// Records whether the terminal answered `CSI ? <flags> u` during startup probing,
@@ -132,7 +252,7 @@ impl TerminalGuard {
     /// kitty keyboard protocol so Shift-Enter can be told apart from Enter.
     pub fn activate(&self) -> Result<Tui> {
         write_activation()?;
-        let out = BufWriter::with_capacity(STDOUT_BUF_BYTES, io::stdout());
+        let out = FrameWriter::with_static_gate(STDOUT_BUF_BYTES, io::stdout(), &ACTIVE);
         let mut terminal = Terminal::new(CrosstermBackend::new(out))?;
         clear(&mut terminal)?;
         Ok(terminal)
@@ -318,24 +438,34 @@ impl Drop for TerminalGuard {
     }
 }
 
+/// Emits mode-teardown escape sequences when leaving an active alternate screen.
+/// When `kitty_graphics` is true, deletes Kitty graphics right before `LeaveAlternateScreen`.
+fn restore_modes_to<W: Write>(out: &mut W, keyboard_pushed: bool, kitty_graphics: bool) {
+    // Only what was pushed is popped: one pop more would take an entry of the
+    // shell's (or of whatever runs us).
+    if keyboard_pushed {
+        let _ = queue!(out, PopKeyboardEnhancementFlags);
+    }
+    let _ = queue!(
+        out,
+        EndSynchronizedUpdate,
+        DisableFocusChange,
+        DisableBracketedPaste,
+        DisableMouseCapture
+    );
+    if kitty_graphics {
+        let _ = out.write_all(KITTY_DELETE_ALL.as_bytes());
+    }
+    let _ = execute!(out, LeaveAlternateScreen, crossterm::cursor::Show);
+}
+
 /// Idempotent; safe to call from the panic hook and from `Drop`.
 pub fn restore() {
     let mut out = io::stdout();
     if ACTIVE.swap(false, Ordering::SeqCst) {
-        // Only what was pushed is popped: one pop more would take an entry of the
-        // shell's (or of whatever runs us).
-        if KEYBOARD_PUSHED.swap(false, Ordering::SeqCst) {
-            let _ = execute!(out, PopKeyboardEnhancementFlags);
-        }
-        let _ = execute!(
-            out,
-            EndSynchronizedUpdate,
-            DisableFocusChange,
-            DisableBracketedPaste,
-            DisableMouseCapture,
-            LeaveAlternateScreen,
-            crossterm::cursor::Show
-        );
+        let keyboard_pushed = KEYBOARD_PUSHED.swap(false, Ordering::SeqCst);
+        let kitty_graphics = KITTY_GRAPHICS.load(Ordering::SeqCst);
+        restore_modes_to(&mut out, keyboard_pushed, kitty_graphics);
     }
     if TITLE_PUSHED.swap(false, Ordering::SeqCst) {
         let _ = write!(out, "{POP_TITLE}");
@@ -344,80 +474,6 @@ pub fn restore() {
     if RAW.swap(false, Ordering::SeqCst) {
         let _ = disable_raw_mode();
     }
-}
-
-/// Installed by the first [`TerminalGuard::enter`], on the thread that runs the interface:
-/// the main thread, whose `block_on` runs the app's loop (see `main`). Before it, and in
-/// `serve`, `mcp` and the other commands, which never take the terminal, the standard hook
-/// is all there is.
-fn install_panic_hook() {
-    static INSTALLED: AtomicBool = AtomicBool::new(false);
-    if INSTALLED.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    let interface = std::thread::current().id();
-    let previous = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        // Where, not what: a panic's message can quote the text it failed on. The
-        // whole message still goes to the terminal, below, for a panic that ends the app.
-        match info.location() {
-            Some(at) => tracing::error!(file = place(at.file()), line = at.line(), "panic"),
-            None => tracing::error!("panic"),
-        }
-        let on_interface = std::thread::current().id() == interface;
-        match on_panic(on_interface, on_screen()) {
-            OnPanic::HandBack => {
-                restore();
-                previous(info);
-            }
-            OnPanic::LogOnly => {}
-        }
-    }));
-}
-
-/// What the panic hook does besides the log line.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum OnPanic {
-    /// Hands the terminal back and prints the panic, as the standard hook does.
-    HandBack,
-    /// Nothing: the interface goes on, on a screen that is left as it is.
-    LogOnly,
-}
-
-/// What a panic is to the screen: `on_interface`, it is on the thread that runs the
-/// interface; `on_screen`, the app has the terminal ([`on_screen`]).
-///
-/// A panic on the interface's thread ends the app: the terminal is handed back so that
-/// the shell after it works, and the panic is printed there. One on another thread ends
-/// only its own task or thread, or is caught (tokio takes a panicking task as a failed
-/// one; `matrix::paging` catches matrix-sdk's of matrix-rust-sdk #5416, but the hook runs
-/// before any catch), and the app goes on: handing the terminal back under it, and
-/// printing over its screen, left it running on a broken terminal. When nothing of the
-/// app is on the terminal, there is nothing to break.
-fn on_panic(on_interface: bool, on_screen: bool) -> OnPanic {
-    if on_interface || !on_screen {
-        OnPanic::HandBack
-    } else {
-        OnPanic::LogOnly
-    }
-}
-
-/// Whether the app has the terminal: raw mode, or its screen (between [`release`] and
-/// [`resume`], around Ctrl-Z and the external editor, it has neither).
-fn on_screen() -> bool {
-    RAW.load(Ordering::SeqCst) || ACTIVE.load(Ordering::SeqCst)
-}
-
-/// The file a panic happened in, without the directories before it: the path of a
-/// dependency's file starts with the home directory, and so with the user's name.
-fn place(file: &str) -> &str {
-    if !file.starts_with('/') {
-        return file;
-    }
-    // `…/registry/src/<index>/<crate>-<version>/src/…`: from the crate on.
-    file.split_once("/registry/src/")
-        .and_then(|(_, rest)| rest.split_once('/'))
-        .map_or_else(|| file.rsplit('/').next().unwrap_or(file), |(_, rest)| rest)
 }
 
 /// Hands a link or a file to the desktop's program for it. Best effort; the login
@@ -433,13 +489,23 @@ fn open_in_browser(url: &str) {
 }
 
 /// Does what the app asked of the desktop. `notice_icons`: the icon files of desktop
-/// notifications.
-fn carry_out(requests: Vec<OsRequest>, notice_icons: &icon_cache::IconCache) {
+/// notifications; `crash_note_file`: `<log_dir>/last-crash.txt` cleared on request.
+/// Returns `Some(cleared)` when `OsRequest::ClearCrashNote` was handled so `App` can
+/// confirm or report deletion failure.
+fn carry_out(
+    requests: Vec<OsRequest>,
+    notice_icons: &icon_cache::IconCache,
+    crash_note_file: &std::path::Path,
+) -> Option<bool> {
+    let mut cleared_crash_note = None;
     for request in requests {
         match request {
             OsRequest::Open(target) => open_in_browser(&target),
             OsRequest::RaiseWindow(command) => crate::focus::raise_window(&command),
             OsRequest::ClearNoticeIcons => notice_icons.clear(),
+            OsRequest::ClearCrashNote => {
+                cleared_crash_note = Some(crate::crash::remove_note_file(crash_note_file).is_ok());
+            }
             // Never asked here: the terminal takes paths, writes into its download
             // folder, and has no such permission.
             OsRequest::RequestNotificationPermission
@@ -471,6 +537,7 @@ fn carry_out(requests: Vec<OsRequest>, notice_icons: &icon_cache::IconCache) {
             | OsRequest::RecordControl { .. } => {}
         }
     }
+    cleared_crash_note
 }
 
 /// Names mpv's control socket in `dir`, the private folder of sounds, before the player
@@ -700,6 +767,10 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
         guard.alternate_screen()?;
         let (graphics, term_reply) =
             crate::images::Graphics::detect_with_term(config.images, portal_scheme.is_none());
+        guard.set_kitty_graphics(matches!(
+            graphics.protocol,
+            Some(crate::images::Protocol::Kitty { .. })
+        ));
         guard.set_keyboard_enhanced(term_reply.is_some_and(|r| r.keyboard_enhanced));
         let initial_scheme = crate::portal::resolve_initial_scheme(portal_scheme, term_reply);
         let terminal = guard.activate()?;
@@ -750,11 +821,14 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     // As the terminal answered before the event stream existed: never asked again.
     app.set_keyboard_enhanced(guard.keyboard_enhanced());
     // The demo is for looking around: what is changed there is not written into the
-    // real configuration.
+    // real configuration, and any local crash note from a real run is not loaded.
     if !demo {
         app.set_config_stored(true);
         // Read when a session is up: whose list it is must be known first.
         app.set_saved_stored(true);
+        app.set_crash_note(
+            crate::crash::read_note_file(&paths.crash_note_file()).map(|note| note.format()),
+        );
     }
     app.set_startup_target(target);
     // Copies of sounds and mpv's sockets, and converted videos; what an earlier run left
@@ -818,7 +892,13 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     let outcome = async {
         while !app.should_quit() {
             // What the app asked of the desktop, as soon as it asked.
-            carry_out(app.take_os_requests(), &notify_icons);
+            if let Some(cleared) = carry_out(
+                app.take_os_requests(),
+                &notify_icons,
+                &paths.crash_note_file(),
+            ) {
+                app.finish_clear_crash_note(cleared);
+            }
             if app.suspend_requested {
                 app.suspend_requested = false;
                 // What played or recorded was told to stop: wait for them to end, and abort
@@ -1095,7 +1175,10 @@ mod tests {
     use ratatui::layout::{Position, Size};
     use ratatui::widgets::Paragraph;
 
-    use super::{EnableMouseButtons, OnPanic, POP_TITLE, PUSH_TITLE, base64, on_panic, place};
+    use super::{
+        EnableMouseButtons, FrameWriter, KITTY_DELETE_ALL, POP_TITLE, PUSH_TITLE, base64,
+        restore_modes_to,
+    };
 
     /// A terminal that cannot say where its cursor is, as while the event stream's reader
     /// thread waits: asking returns an error instead of the two-second wait.
@@ -1185,30 +1268,152 @@ mod tests {
         assert_eq!(POP_TITLE, "\x1b[23;0t");
     }
 
+    /// A7-1 (Finding #1): a panic inside `terminal.draw(...)` after queuing
+    /// `BeginSynchronizedUpdate` when the cursor is hidden MUST NOT flush `\x1b[?2026h` or
+    /// `\x1b[?25h` during `ratatui::Terminal::drop` (`show_cursor()` -> `execute!`).
     #[test]
-    fn a_panics_place_leaves_out_the_home_directory() {
-        assert_eq!(place("src/app.rs"), "src/app.rs");
-        assert_eq!(
-            place(
-                "/home/alice/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/ratatui-0.30.2/src/buffer.rs"
-            ),
-            "ratatui-0.30.2/src/buffer.rs"
+    fn frame_writer_discards_buffered_begin_sync_update_on_panic_after_restore() {
+        use std::io::{self, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        use ratatui::TerminalOptions;
+        use ratatui::Viewport;
+        use ratatui::backend::CrosstermBackend;
+
+        #[derive(Clone, Default)]
+        struct SharedSink(Arc<Mutex<Vec<u8>>>);
+        impl Write for SharedSink {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // Exercise a real `Terminal<CrosstermBackend<FrameWriter<_>>>`:
+        // 1. Render one frame without setting a cursor (so ratatui marks `hidden_cursor = true`
+        //    and its `Drop` will call `backend.show_cursor()` -> `execute!` -> `flush()`).
+        // 2. Queue `BeginSynchronizedUpdate` + `SetTitle("stale")` for the next frame.
+        // 3. Simulate the panic hook calling `restore()` (clearing `active`) right before
+        //    panicking inside `terminal.draw(...)` with `terminal` moved into `catch_unwind`.
+        let sink = SharedSink::default();
+        let active = Arc::new(AtomicBool::new(true));
+        let restore_sink = sink.clone();
+        let restore_active = Arc::clone(&active);
+        let inspect_sink = sink.clone();
+
+        let out = FrameWriter::with_active_flag(64 * 1024, sink, Arc::clone(&active));
+        let mut terminal = Terminal::with_options(
+            CrosstermBackend::new(out),
+            TerminalOptions {
+                viewport: Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 20, 4)),
+            },
+        )
+        .unwrap();
+        // Frame 1: no cursor position -> ratatui hides cursor so `Terminal::drop` will try
+        // to emit `Show` (`\x1b[?25h`) and flush `FrameWriter` when dropped.
+        terminal
+            .draw(|f| f.render_widget(Paragraph::new("frame 1"), f.area()))
+            .unwrap();
+        inspect_sink.0.lock().unwrap().clear();
+
+        let restore_end = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let record_restore_end = Arc::clone(&restore_end);
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            crossterm::queue!(
+                terminal.backend_mut(),
+                crossterm::terminal::BeginSynchronizedUpdate,
+                crossterm::terminal::SetTitle("stale")
+            )
+            .unwrap();
+            let _ = terminal.draw(|_frame| {
+                // Panic hook runs *before* stack unwinding drops `terminal`.
+                restore_active.store(false, Ordering::SeqCst);
+                let mut hook_out = restore_sink.clone();
+                restore_modes_to(&mut hook_out, false, false);
+                record_restore_end.store(restore_sink.0.lock().unwrap().len(), Ordering::SeqCst);
+                panic!("simulated ui::draw panic");
+            });
+        }));
+        assert!(caught.is_err());
+
+        let emitted = String::from_utf8(inspect_sink.0.lock().unwrap().clone()).unwrap();
+        let after_restore = restore_end.load(Ordering::SeqCst);
+        let end_sync = emitted
+            .find("\x1b[?2026l")
+            .expect("restore emitted EndSynchronizedUpdate");
+        assert!(
+            emitted.contains("\x1b[?1049l"),
+            "restore emitted LeaveAlternateScreen"
         );
-        assert_eq!(place("/home/alice/elsewhere/lib.rs"), "lib.rs");
+        assert_eq!(
+            &emitted[after_restore..],
+            "",
+            "Terminal::drop leaked bytes after restore(): {:?}",
+            &emitted[after_restore..]
+        );
+        assert!(
+            !emitted[end_sync..].contains("\x1b[?2026h"),
+            "BeginSynchronizedUpdate flushed after EndSynchronizedUpdate: {emitted:?}"
+        );
+        assert!(
+            !emitted.contains("\x1b[?2026h"),
+            "unflushed BeginSynchronizedUpdate must be discarded on drop: {emitted:?}"
+        );
+        assert!(
+            !emitted.contains("stale"),
+            "unflushed SetTitle must be discarded on drop: {emitted:?}"
+        );
+
+        // Normal complete frames flush all buffered bytes cleanly when active.
+        let ok_sink = SharedSink::default();
+        let ok_active = Arc::new(AtomicBool::new(true));
+        {
+            let mut out = FrameWriter::with_active_flag(64 * 1024, ok_sink.clone(), ok_active);
+            crossterm::queue!(out, crossterm::terminal::BeginSynchronizedUpdate).unwrap();
+            out.write_all(b"CELLS").unwrap();
+            crossterm::queue!(out, crossterm::terminal::EndSynchronizedUpdate).unwrap();
+            out.flush().unwrap();
+        }
+        let ok_text = String::from_utf8(ok_sink.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            ok_text.contains("\x1b[?2026hCELLS\x1b[?2026l"),
+            "{ok_text:?}"
+        );
     }
 
+    /// A7-5: `restore()` clears Kitty graphics right before `LeaveAlternateScreen` iff
+    /// `KITTY_GRAPHICS` is active.
     #[test]
-    fn only_a_panic_that_ends_the_app_hands_the_terminal_back() {
-        // On the interface's thread: the app ends, and the shell gets the terminal back
-        // with the panic printed on it.
-        assert_eq!(on_panic(true, true), OnPanic::HandBack);
-        assert_eq!(on_panic(true, false), OnPanic::HandBack);
-        // On another thread (a task of the Matrix worker, a picture being decoded): the
-        // app goes on, on its screen, which is left alone.
-        assert_eq!(on_panic(false, true), OnPanic::LogOnly);
-        // ...unless the app does not have the terminal (the editor has it, or the app
-        // has ended): then it is as before.
-        assert_eq!(on_panic(false, false), OnPanic::HandBack);
+    fn restore_emits_kitty_delete_all_before_leave_alt_screen_only_when_active() {
+        let mut with_kitty = Vec::new();
+        restore_modes_to(&mut with_kitty, true, true);
+        let with_kitty = String::from_utf8(with_kitty).unwrap();
+        let end_sync = with_kitty
+            .find("\x1b[?2026l")
+            .expect("EndSynchronizedUpdate");
+        let kitty_del = with_kitty
+            .find(KITTY_DELETE_ALL)
+            .expect("KITTY_DELETE_ALL when kitty graphics active");
+        let leave_alt = with_kitty
+            .find("\x1b[?1049l")
+            .expect("LeaveAlternateScreen");
+        assert!(
+            end_sync < kitty_del && kitty_del < leave_alt,
+            "expected EndSync < KittyDeleteAll < LeaveAlt: {with_kitty:?}"
+        );
+
+        let mut without_kitty = Vec::new();
+        restore_modes_to(&mut without_kitty, false, false);
+        let without_kitty = String::from_utf8(without_kitty).unwrap();
+        assert!(
+            !without_kitty.contains(KITTY_DELETE_ALL),
+            "must not emit Kitty graphics delete when inactive: {without_kitty:?}"
+        );
+        assert!(without_kitty.contains("\x1b[?1049l"));
     }
 
     #[test]
@@ -1277,8 +1482,30 @@ mod tests {
         };
         let epoch = cache.epoch();
         assert!(cache.ensure_file(&tile, epoch).is_some());
-        super::carry_out(vec![crate::app::OsRequest::ClearNoticeIcons], &cache);
+        let crash_file = root.0.join("last-crash.txt");
+        std::fs::write(&crash_file, "note").unwrap();
+        let cleared = super::carry_out(
+            vec![
+                crate::app::OsRequest::ClearNoticeIcons,
+                crate::app::OsRequest::ClearCrashNote,
+            ],
+            &cache,
+            &crash_file,
+        );
+        assert_eq!(cleared, Some(true));
         assert!(!dir.exists());
+        assert!(!crash_file.exists());
+        // Failed clear (e.g. path is a directory) reports `Some(false)`.
+        let bogus_dir = root.0.join("crash-is-dir");
+        std::fs::create_dir_all(&bogus_dir).unwrap();
+        assert_eq!(
+            super::carry_out(
+                vec![crate::app::OsRequest::ClearCrashNote],
+                &cache,
+                &bogus_dir,
+            ),
+            Some(false)
+        );
         assert_eq!(cache.ensure_file(&tile, epoch), None);
         assert!(!dir.exists());
     }

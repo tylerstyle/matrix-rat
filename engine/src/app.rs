@@ -6,6 +6,7 @@ mod code;
 pub mod collect;
 mod commands;
 mod complete;
+mod crash;
 mod details;
 mod devices;
 mod doctor;
@@ -139,6 +140,9 @@ pub enum OsRequest {
     /// The icon files written for desktop notifications go, and so does whatever is
     /// still on its way to be written: the session ended.
     ClearNoticeIcons,
+    /// Remove the persisted local crash note (`last-crash.txt` on terminal, `mr.crash_note`
+    /// in browser `localStorage`) when the user clears it in `Modal::CrashNote`.
+    ClearCrashNote,
     /// Ask the browser for notification permission (emitted from "Allow notifications"
     /// inside a user gesture; ignored by the terminal shell).
     RequestNotificationPermission,
@@ -314,6 +318,7 @@ impl std::fmt::Debug for OsRequest {
             Self::Open(_) => "Open",
             Self::RaiseWindow(_) => "RaiseWindow",
             Self::ClearNoticeIcons => "ClearNoticeIcons",
+            Self::ClearCrashNote => "ClearCrashNote",
             Self::RequestNotificationPermission => "RequestNotificationPermission",
             Self::PushSubscribe { request, .. } => {
                 return write!(f, "PushSubscribe(request {request})");
@@ -596,6 +601,10 @@ pub struct App {
     pub(crate) update_banner: UpdateBanner,
     /// Persistent browser page-level note (e.g. missing Web Locks or broken config fallback).
     pub(crate) page_note: Option<&'static str>,
+    /// Validated local crash note loaded from a previous run (`last-crash.txt` / `mr.crash_note`).
+    pub(crate) crash_note: Option<crate::crash::CrashNote>,
+    /// User dismissed the crash-note status pill for this session while keeping the note file.
+    pub(crate) crash_pill_hidden: bool,
     /// Bounded queue of `(request_id, active text target)` pairs recorded when async
     /// `OsRequest::ReadClipboard { id }` calls were issued, so late or out-of-order
     /// clipboard reads are matched by ID, never mis-paired after a dropped/hung read,
@@ -912,6 +921,7 @@ impl std::fmt::Debug for App {
             .field("preview_commit", &self.preview_commit.is_some())
             .field("update_banner", &self.update_banner)
             .field("page_note", &self.page_note.is_some())
+            .field("crash_note", &self.crash_note.is_some())
             .field("notify_mode", &self.notify_mode)
             .field("notify_auto", &self.notify_auto)
             .field("notification_permission", &self.notification_permission)
@@ -1158,6 +1168,8 @@ impl App {
             preview_commit: None,
             update_banner: UpdateBanner::None,
             page_note: None,
+            crash_note: None,
+            crash_pill_hidden: false,
             pending_pastes: std::collections::VecDeque::new(),
             next_paste_id: 1,
             rooms,
@@ -2176,6 +2188,7 @@ impl App {
                 OsRequest::Open(target) => Some(target),
                 OsRequest::RaiseWindow(_)
                 | OsRequest::ClearNoticeIcons
+                | OsRequest::ClearCrashNote
                 | OsRequest::RequestNotificationPermission
                 | OsRequest::PushSubscribe { .. }
                 | OsRequest::PushUnsubscribe { .. }
@@ -5088,6 +5101,7 @@ impl App {
             Action::UserInfo => self.open_user_info_from_selection(),
             Action::MessageDetails => self.open_message_details(),
             Action::Doctor => self.open_doctor(),
+            Action::ShowCrashNote => self.open_crash_note(),
             Action::ApplyUpdate => self.apply_update(),
             Action::OpenCall => self.open_call(),
             Action::GoToNewRoom => self.go_to_new_room(),
@@ -5268,6 +5282,7 @@ impl App {
                 | Modal::Threads(_)
                 | Modal::Identities(_)
                 | Modal::Doctor(_)
+                | Modal::CrashNote(_)
                 | Modal::Toast(_),
             ) => {
                 self.modal = None;
@@ -5568,6 +5583,7 @@ impl App {
             Some(Modal::Identities(_)) => self.on_identities_key(code, mods),
             Some(Modal::Saved(_)) => self.on_saved_key(code, mods),
             Some(Modal::Doctor(_)) => self.on_doctor_key(code, mods),
+            Some(Modal::CrashNote(_)) => self.on_crash_note_key(code, mods),
             Some(Modal::Collect(_)) => self.on_collect_key(code, mods),
             Some(Modal::Gallery(_)) => self.on_gallery_key(code, mods),
             Some(Modal::Toast(_)) => {
@@ -6566,6 +6582,7 @@ impl App {
                 | Modal::Details(_)
                 | Modal::Identities(_)
                 | Modal::Doctor(_)
+                | Modal::CrashNote(_)
                 | Modal::Saved(_)
                 | Modal::Collect(_)
                 | Modal::Toast(_) => false,
@@ -7022,6 +7039,7 @@ impl App {
                 | Modal::Details(_)
                 | Modal::Identities(_)
                 | Modal::Doctor(_)
+                | Modal::CrashNote(_)
                 | Modal::Collect(_)
                 | Modal::Gallery(_)
                 | Modal::Toast(_),
@@ -7335,6 +7353,10 @@ impl App {
                     Some(HitId::DetailsFlip) => self.flip_details(),
                     Some(HitId::DetailsCopy) => self.copy_details(),
                     Some(HitId::DoctorCopy) => self.copy_doctor(),
+                    Some(HitId::CrashNoteView) => self.open_crash_note(),
+                    Some(HitId::CrashNoteCopy) => self.copy_crash_note(),
+                    Some(HitId::CrashNoteHide) => self.hide_crash_pill(),
+                    Some(HitId::CrashNoteClear) => self.clear_crash_note(),
                     Some(HitId::PasteText) => {
                         if self.current_paste_target().is_none() {
                             match &mut self.modal {
@@ -7456,6 +7478,7 @@ impl App {
                     | Modal::Identities(_)
                     | Modal::Saved(_)
                     | Modal::Doctor(_)
+                    | Modal::CrashNote(_)
                     | Modal::Collect(_)
                     | Modal::Gallery(_)
             )
@@ -7485,6 +7508,7 @@ impl App {
                 Some(Modal::Identities(popup)) => popup.scroll_by(delta),
                 Some(Modal::Saved(_)) => self.scroll_saved(delta),
                 Some(Modal::Doctor(_)) => self.scroll_doctor(delta),
+                Some(Modal::CrashNote(_)) => self.scroll_crash_note(delta),
                 Some(Modal::Collect(_)) => self.scroll_collect(delta),
                 Some(Modal::Gallery(_)) => self.scroll_gallery(delta),
                 // Row by row: the list follows the selected row. Not while a
@@ -14291,6 +14315,15 @@ mod tests {
         shown.push(format!("{app:?} {:?}", app.text_focus()));
         app.on_event(key(KeyCode::Esc));
 
+        app.set_crash_note(Some(crate::crash::format_note(
+            crate::platform::Platform::Terminal,
+            crate::crash::CrashPart::Ui,
+            Some("717c556 (release)"),
+            Some("x86_64-unknown-linux-gnu"),
+            Some("engine/src/app.rs"),
+            Some(42),
+            Some(1_797_430_925),
+        )));
         // One popup after another; where it takes text, something is typed into it.
         for (action, takes_text) in [
             (Action::Search, true),
@@ -14308,6 +14341,7 @@ mod tests {
             (Action::React, true),
             (Action::ForwardMessage, true),
             (Action::Doctor, false),
+            (Action::ShowCrashNote, false),
             (Action::ArchiveRoom, false),
             (Action::OpenGallery, false),
         ] {

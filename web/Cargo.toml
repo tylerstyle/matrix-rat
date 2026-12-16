@@ -18,6 +18,8 @@ crate-type = ["cdylib", "rlib"]
 [features]
 # Opt-in browser picture decode/draw/scroll measurement harness (disabled in normal builds).
 bench-pictures = ["matrix-rat-engine/bench-pictures"]
+# Opt-in headless smoke hook to trigger a real Rust panic inside wasm (disabled in normal builds).
+test-crash-hook = []
 
 [dependencies]
 # The app, its drawing and its input types; for wasm32 with the browser's dependencies.

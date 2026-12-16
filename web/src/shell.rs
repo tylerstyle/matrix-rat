@@ -315,6 +315,8 @@ pub(crate) enum Work {
     Files(Vec<Picked>),
     /// A link could not be opened: the app says so.
     OpenRefused,
+    /// `OsRequest::ClearCrashNote` finished (`true` = removed from `localStorage`).
+    CrashNoteCleared(bool),
     /// The text could not be put on the clipboard: the app says so.
     CopyFailed,
     /// Text returned asynchronously by `OsRequest::ReadClipboard`: `App::on_clipboard_paste`.
@@ -613,6 +615,13 @@ impl Shell {
             app.set_config_stored(true);
             // Read when a session is up: whose list it is must be known first.
             app.set_saved_stored(true);
+            let (crash_note, remove_corrupt) = page::classify_stored_crash_note(dom::local_get(
+                matrix_rat_engine::engine::crash::STORAGE_KEY,
+            ));
+            if remove_corrupt {
+                let _ = dom::local_remove(matrix_rat_engine::engine::crash::STORAGE_KEY);
+            }
+            app.set_crash_note(crash_note);
             // Not on a page on plain http elsewhere than this machine: the login
             // screen says so.
             app.set_browser_login_offered(browser_login_offered());
@@ -1901,6 +1910,7 @@ impl Shell {
                 Work::Matrix(event) => app.on_matrix(event),
                 Work::Files(files) => app.on_files(files),
                 Work::OpenRefused => app.on_open_refused(),
+                Work::CrashNoteCleared(cleared) => app.finish_clear_crash_note(cleared),
                 Work::CopyFailed => app.on_copy_failed(),
                 Work::ClipboardPaste { id, text } => app.on_clipboard_paste(id, text),
                 Work::PasteFailed { id } => app.on_paste_failed(id),
@@ -2288,6 +2298,10 @@ impl Shell {
                 OsRequest::RaiseWindow(_) => dom::raise(),
                 // There is no cache of icon files in the browser.
                 OsRequest::ClearNoticeIcons => {}
+                OsRequest::ClearCrashNote => {
+                    let cleared = dom::local_remove(matrix_rat_engine::engine::crash::STORAGE_KEY);
+                    self.run(Work::CrashNoteCleared(cleared));
+                }
                 // "Allow notifications" in the settings: asked now, inside the key or
                 // the tap that chose it.
                 OsRequest::RequestNotificationPermission => {

@@ -74,6 +74,10 @@ pub struct Report {
 pub struct Facts {
     pub platform: Platform,
     pub version: &'static str,
+    /// Optional `<commit> (<profile>)` or browser `<meta name="build">` metadata (`A7-10`).
+    pub build: Option<String>,
+    /// Optional Rust target triple (`A7-10`).
+    pub target: Option<String>,
     /// Optional sanitized preview commit hash from the browser's `<meta name="preview">`.
     pub preview: Option<String>,
     pub term: String,
@@ -143,6 +147,9 @@ pub struct Facts {
     /// What the caches take (the in-app doctor of a session, and the browser's site
     /// storage); `None` where nothing is measured (`matrix-rat doctor` opens no store).
     pub caches: Option<Caches>,
+    /// Sanitized local crash note from a previous run (`last-crash.txt` / `mr.crash_note`),
+    /// if present and valid. Strictly read-only in `doctor`.
+    pub last_crash: Option<crate::crash::CrashNote>,
 }
 
 /// The sizes of the SDK's stores in bytes, as far as the backend can tell them: SQLite
@@ -233,9 +240,12 @@ impl Facts {
     /// `probes::NothingHere`) tells the doctor: `Platform::Browser`, not over SSH, and
     /// plain defaults for the app to fill in from what it knows.
     pub fn nothing_here() -> Self {
+        let info = crate::crash::BuildInfo::current();
         Self {
             platform: Platform::Browser,
             version: env!("CARGO_PKG_VERSION"),
+            build: Some(info.build_label()),
+            target: Some(info.target.to_owned()),
             preview: None,
             term: String::new(),
             term_program: String::new(),
@@ -276,6 +286,7 @@ impl Facts {
             ignored_settings: Vec::new(),
             config_broken: false,
             caches: None,
+            last_crash: None,
         }
     }
 }
@@ -541,6 +552,9 @@ impl Report {
             sections.push(caches(facts.platform, measured));
         }
         sections.push(keys_and_config(facts));
+        if let Some(note) = facts.last_crash.as_ref() {
+            sections.push(last_crash(note));
+        }
         Self { sections }
     }
 
@@ -587,8 +601,14 @@ fn version_value(facts: &Facts) -> String {
 }
 
 fn browser(facts: &Facts) -> Section {
-    let mut lines = vec![
-        fine("matrix-rat", version_value(facts)),
+    let mut lines = vec![fine("matrix-rat", version_value(facts))];
+    if let Some(build) = &facts.build {
+        lines.push(fine("Build", build.clone()));
+    }
+    if let Some(target) = &facts.target {
+        lines.push(fine("Target", target.clone()));
+    }
+    lines.extend([
         match facts.size {
             Some((columns, rows)) => fine("Grid size", format!("{columns} x {rows}")),
             None => with("Grid size", "not known", Level::Fine, "not drawn yet"),
@@ -609,7 +629,7 @@ fn browser(facts: &Facts) -> Section {
                 fine("Notifications", "browser (while the app is open)")
             }
         },
-    ];
+    ]);
     if let Some(push) = facts.browser_push {
         const LABEL: &str = "Notifications when closed";
         lines.push(match push.hint {
@@ -671,15 +691,21 @@ fn browser(facts: &Facts) -> Section {
 }
 
 fn terminal(facts: &Facts) -> Section {
-    let mut lines = vec![
-        fine("matrix-rat", version_value(facts)),
+    let mut lines = vec![fine("matrix-rat", version_value(facts))];
+    if let Some(build) = &facts.build {
+        lines.push(fine("Build", build.clone()));
+    }
+    if let Some(target) = &facts.target {
+        lines.push(fine("Target", target.clone()));
+    }
+    lines.extend([
         fine("TERM", shown(&facts.term)),
         fine("TERM_PROGRAM", shown(&facts.term_program)),
         match facts.size {
             Some((columns, rows)) => fine("Size", format!("{columns} x {rows}")),
             None => with("Size", "not known", Level::Fine, "not run in a terminal"),
         },
-    ];
+    ]);
     lines.push(if facts.no_color {
         with(
             "Colours",
@@ -1228,6 +1254,26 @@ fn keys_and_config(facts: &Facts) -> Section {
     }
 }
 
+fn last_crash(note: &crate::crash::CrashNote) -> Section {
+    Section {
+        title: "Last crash",
+        lines: vec![
+            fine("Version", note.version.clone()),
+            fine("Build", note.build.clone()),
+            fine("Target", note.target.clone()),
+            fine("Platform", note.platform_str()),
+            fine("Part", note.part.as_str()),
+            with(
+                "Where",
+                note.location.clone(),
+                Level::Note,
+                "saved locally only; nothing is sent automatically",
+            ),
+            fine("When", note.when.clone()),
+        ],
+    }
+}
+
 /// The doctor's popup: the report as it was when opened, and how far it is scrolled.
 #[derive(Clone)]
 pub struct Popup {
@@ -1290,6 +1336,8 @@ pub(crate) fn sample() -> Facts {
     Facts {
         platform: Platform::Terminal,
         version: "1.2.3",
+        build: None,
+        target: None,
         preview: None,
         term: "xterm-kitty".to_owned(),
         term_program: String::new(),
@@ -1336,6 +1384,7 @@ pub(crate) fn sample() -> Facts {
         ignored_settings: Vec::new(),
         config_broken: false,
         caches: None,
+        last_crash: None,
     }
 }
 

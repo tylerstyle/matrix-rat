@@ -162,6 +162,7 @@ impl App {
             selection,
             target: self.manage_target(),
             update_offer: self.update_banner == crate::app::UpdateBanner::Offer,
+            has_crash_note: self.crash_note.is_some(),
             can_open_call: self.can_open_call(),
             ringing_call: self.ringing_call.is_some(),
             identity: self
@@ -294,6 +295,7 @@ impl App {
                         | Action::OpenSettings
                         | Action::StartVerification
                         | Action::Doctor
+                        | Action::ShowCrashNote
                         | Action::Setting(_)
                         | Action::PauseAudio
                         | Action::SeekAudio(_)

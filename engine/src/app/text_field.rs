@@ -941,6 +941,7 @@ impl App {
             | Modal::Identities(_)
             | Modal::Details(_)
             | Modal::Doctor(_)
+            | Modal::CrashNote(_)
             | Modal::Collect(_)
             | Modal::Gallery(_)
             | Modal::Toast(_) => None,

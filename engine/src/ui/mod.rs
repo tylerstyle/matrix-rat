@@ -5,6 +5,7 @@ mod audio;
 mod collect;
 mod complete;
 mod composer;
+mod crash;
 mod details;
 mod devices;
 mod doctor;
@@ -2235,6 +2236,18 @@ mod tests {
                 "@bob:example.org".into(),
                 "bob".into(),
             ))),
+            Some(Modal::CrashNote(crate::modal::CrashNotePopup::new(
+                crate::crash::CrashNote::parse(&crate::crash::format_note(
+                    crate::platform::Platform::Terminal,
+                    crate::crash::CrashPart::Ui,
+                    Some("717c556 (release)"),
+                    Some("x86_64-unknown-linux-gnu"),
+                    Some("engine/src/ui/timeline.rs"),
+                    Some(412),
+                    Some(1_797_430_925),
+                ))
+                .expect("valid crash note fixture"),
+            ))),
         ];
         let every_kind = crate::modal::tests::every_popup().into_iter().map(Some);
         modals.into_iter().chain(every_kind).collect()
@@ -2317,13 +2330,26 @@ mod tests {
         let threads = std::thread::available_parallelism()
             .map_or(4, usize::from)
             .min(8);
+        let crash_note_fixture = crate::crash::format_note(
+            crate::platform::Platform::Terminal,
+            crate::crash::CrashPart::Ui,
+            Some("717c556 (release)"),
+            Some("x86_64-unknown-linux-gnu"),
+            Some("engine/src/ui/timeline.rs"),
+            Some(412),
+            Some(1_797_430_925),
+        );
         std::thread::scope(|scope| {
             for first in 0..threads {
                 let sizes = &sizes;
+                let crash_note_fixture = &crash_note_fixture;
                 scope.spawn(move || {
                     let scenes = tiny_size_scenes().into_iter().skip(first).step_by(threads);
                     for (modal, populated) in scenes {
                         let mut app = App::demo();
+                        if modal.is_none() {
+                            app.set_crash_note(Some(crash_note_fixture.clone()));
+                        }
                         app.perform(Action::ToggleHelp);
                         if populated {
                             populate(&mut app);

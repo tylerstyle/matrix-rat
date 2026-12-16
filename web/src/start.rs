@@ -1,8 +1,9 @@
 //! The module's start (docs/WEB-PHASE-2.md §2, "Start"): the panic hook, the frame
 //! check, the top bar, then the font and the shell.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use matrix_rat_engine::engine::crash;
 use matrix_rat_engine::engine::{hand_over_oauth_answer, is_oauth_answer};
 use wasm_bindgen::prelude::wasm_bindgen;
 
@@ -69,6 +70,11 @@ pub fn start() {
     });
 }
 
+/// Dedicated first-panic latch separate from [`STOPPED`] (Browser N1): a failed startup
+/// sets `STOPPED` before waiting for worker shutdown, so a panic during shutdown must
+/// still record the note and release all Web Locks.
+static PANICKED: AtomicBool = AtomicBool::new(false);
+
 /// A panic ends the module: on wasm32 there is no unwinding, so nothing catches it (not
 /// even the `catch_unwind` around matrix-sdk #5416, `matrix::paging`). The hook says
 /// where it happened, never what (its message can quote the text it failed on), and the
@@ -76,19 +82,55 @@ pub fn start() {
 /// already.
 fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
-        STOPPED.store(true, Ordering::Relaxed);
+        // First panic wins (Finding #3): a re-entrant or secondary panic cannot overwrite
+        // the original crash note, overlay, or console location line.
+        if !page::claim_first_panic(&PANICKED) {
+            return;
+        }
+        STOPPED.store(true, Ordering::SeqCst);
         // Another page (or this one, reloaded) may run the session now.
         lock::let_go_of_all();
-        match info.location() {
-            Some(at) => dom::log_kind(&format!(
+        let file = info.location().map(std::panic::Location::file);
+        let line = info.location().map(std::panic::Location::line);
+        match (file, line) {
+            (Some(file), Some(line)) => dom::log_kind(&format!(
                 "stopped by a panic at {}:{}",
-                page::place(at.file()),
-                at.line()
+                page::place(file),
+                line
             )),
-            None => dom::log_kind("stopped by a panic"),
+            _ => dom::log_kind("stopped by a panic"),
         }
-        dom::show_stopped("matrix-rat stopped.");
+        let note = page::format_crash_note(
+            dom::meta("build").as_deref(),
+            file,
+            line,
+            crash::now_utc_secs(),
+        );
+        // Quota/private-mode safe: returns `false` on `localStorage` error so the overlay
+        // tells the user the note was not saved and to copy it now (Finding #18).
+        let saved = dom::local_set(crash::STORAGE_KEY, &note);
+        dom::show_stopped_with_note("matrix-rat stopped.", &note, saved);
         // The bar does not wait for sending to end; a waiting build is still offered.
         service_worker::on_stopped();
     }));
+}
+
+/// Opt-in headless smoke hook (`--features test-crash-hook`, forbidden in release builds
+/// by `tools/check_dist.py`) to exercise the real Wasm panic hook end-to-end with a canary
+/// payload that must never appear in `#overlay-note`, `mr.crash_note`, or the console.
+#[cfg(feature = "test-crash-hook")]
+#[wasm_bindgen]
+pub fn test_crash_hook_panic() {
+    panic!("CANARY_WASM_PANIC_SECRET @alice:secret.org /home/alice/private.key");
+}
+
+/// Opt-in headless smoke hook (`--features test-crash-hook`, forbidden in release builds
+/// by `tools/check_dist.py`) that sets `STOPPED = true` while this page still holds its
+/// `mr.page`/`mr.worker` Web Locks (simulating a failed start awaiting worker shutdown),
+/// proving a subsequent panic still writes `mr.crash_note` and calls `lock::let_go_of_all()`
+/// because the hook latches on [`PANICKED`] rather than [`STOPPED`] (Browser N1 / L2).
+#[cfg(feature = "test-crash-hook")]
+#[wasm_bindgen]
+pub fn test_crash_hook_mark_stopped() {
+    STOPPED.store(true, Ordering::SeqCst);
 }

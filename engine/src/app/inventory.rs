@@ -452,6 +452,7 @@ fn modal_variant(modal: &Modal) -> &'static str {
         Modal::Keywords(_) => "Keywords",
         Modal::Identities(_) => "Identities",
         Modal::Doctor(_) => "Doctor",
+        Modal::CrashNote(_) => "CrashNote",
         Modal::Saved(_) => "Saved",
         Modal::Collect(_) => "Collect",
         Modal::Gallery(_) => "Gallery",
@@ -550,6 +551,7 @@ fn popup_state(app: &App) -> String {
                 | Modal::Threads(_)
                 | Modal::Identities(_)
                 | Modal::Doctor(_)
+                | Modal::CrashNote(_)
                 | Modal::Collect(_)
                 | Modal::Gallery(_)
                 | Modal::Toast(_) => String::new(),
@@ -1347,6 +1349,23 @@ fn fixtures() -> Vec<Fixture> {
             backdrop_ignored: false,
         },
         Fixture {
+            name: "crash note",
+            setup: |app| {
+                app.set_crash_note(Some(crate::crash::format_note(
+                    crate::platform::Platform::Terminal,
+                    crate::crash::CrashPart::Ui,
+                    Some("717c556 (release)"),
+                    Some("x86_64-unknown-linux-gnu"),
+                    Some("engine/src/ui/timeline.rs"),
+                    Some(412),
+                    Some(1_797_430_925),
+                )));
+                app.perform(Action::ShowCrashNote);
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
             name: "saved list",
             setup: |app| app.modal = Some(Modal::Saved(SavedPopup::list())),
             has_esc_footer: true,
@@ -1663,6 +1682,7 @@ fn every_popup_escape_footer_tap_and_backdrop_agree_and_fit_narrow() {
         "Collect",
         "Gallery",
         "Toast",
+        "CrashNote",
     ]
     .into();
     assert_eq!(seen, all, "every Modal variant must have a fixture");
@@ -1978,8 +1998,8 @@ fn every_popup_draws_non_empty_at_smallest_phone_sizes() {
     }
     assert_eq!(
         seen_variants.len(),
-        32,
-        "expected all 32 Modal variants tested, got {}",
+        33,
+        "expected all 33 Modal variants tested, got {}",
         seen_variants.len()
     );
 }

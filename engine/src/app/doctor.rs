@@ -77,6 +77,7 @@ impl App {
                 crate::doctor::BrowserVoice::Off
             },
             browser_push: self.push_doctor(),
+            last_crash: self.crash_note.clone(),
             ..environment
         }
     }
@@ -103,7 +104,9 @@ impl App {
             media: has_session.then_some(Measure::Pending),
             browser_origin: is_browser.then_some(Measure::Pending),
         });
-        self.open_modal(Modal::Doctor(Popup::with_generation(facts, generation)));
+        self.open_modal(Modal::Doctor(Box::new(Popup::with_generation(
+            facts, generation,
+        ))));
         if has_session {
             self.send_matrix(MatrixCmd::MeasureStores { generation });
         }
@@ -160,7 +163,7 @@ impl App {
     }
 
     pub(super) fn open_doctor_with(&mut self, facts: &Facts) {
-        self.open_modal(Modal::Doctor(Popup::new(facts)));
+        self.open_modal(Modal::Doctor(Box::new(Popup::new(facts))));
     }
 
     pub(super) fn on_doctor_key(&mut self, code: KeyCode, mods: KeyModifiers) {
@@ -678,6 +681,44 @@ mod tests {
         assert!(app.take_os_requests().is_empty());
         assert_eq!(app.doctor_generation, 0);
         assert!(!report_text(&app).contains("Caches"));
+    }
+
+    #[test]
+    fn in_app_doctor_includes_last_crash_section_and_copy_as_text_without_adding_missing() {
+        let mut app = App::demo();
+        app.perform(Action::Doctor);
+        let before = report_text(&app);
+        assert!(!before.contains("Last crash"), "{before}");
+        let missing_before = popup(&app).report.missing();
+        app.on_event(key(KeyCode::Esc));
+
+        let note = crate::crash::format_note(
+            crate::platform::Platform::Terminal,
+            crate::crash::CrashPart::Ui,
+            Some("717c556 (release)"),
+            Some("x86_64-unknown-linux-gnu"),
+            Some("engine/src/ui/timeline.rs"),
+            Some(412),
+            Some(1_797_430_925),
+        );
+        app.set_crash_note(Some(note));
+        app.perform(Action::Doctor);
+        assert_eq!(popup(&app).report.missing(), missing_before);
+        let text = report_text(&app);
+        assert!(text.contains("Last crash\n"), "{text}");
+        assert!(
+            text.contains("~ Where: engine/src/ui/timeline.rs:412"),
+            "{text}"
+        );
+        assert!(text.contains("  When: 2026-12-16T14:22:05Z"), "{text}");
+        // `c` copies the whole report including the Last crash section.
+        app.on_event(key(KeyCode::Char('c')));
+        let copied = app.pending_copy.take().unwrap().as_str().to_owned();
+        assert!(copied.contains("Last crash\n"), "{copied}");
+        assert!(copied.contains("engine/src/ui/timeline.rs:412"), "{copied}");
+        // Doctor stays strictly read-only (no ClearCrashNote emitted).
+        assert!(app.take_os_requests().is_empty());
+        assert!(app.has_crash_note());
     }
 
     /// Every screen of the doctor, scrolled a line at a time.

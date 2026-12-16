@@ -1234,3 +1234,24 @@ fn only_a_missing_login_ends_as_one() {
     assert!(!gone.is::<NeedLogin>());
     assert_eq!(gone.to_string(), End::WorkerGone.message("bot"));
 }
+
+/// Terminal N1: connection tasks spawned via `connections.spawn` inside `accept` execute
+/// inside `crash::scope_survivable_task` so a survived connection panic never latches the
+/// process's fatal crash note.
+#[tokio::test]
+async fn accepted_connections_run_inside_survivable_task_scope() {
+    assert!(!crate::crash::is_survivable_task_for_test());
+    let mut fake = Fake::start("serve-survivable", quick()).await;
+    fake.tell(MatrixEvent::Rooms(vec![room(ROOM, ROOM_NAME)]));
+    let _ = Conn::open(&fake.socket)
+        .await
+        .unwrap()
+        .rooms()
+        .await
+        .unwrap();
+    assert!(
+        fake.served.as_ref().unwrap().saw_survivable(),
+        "serve connections.spawn must wrap connection tasks in crash::scope_survivable_task"
+    );
+    fake.stop().await;
+}

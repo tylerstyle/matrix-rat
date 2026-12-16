@@ -191,6 +191,14 @@ pub enum HitId {
     DetailsCopy,
     /// "Copy as text" in the doctor's popup.
     DoctorCopy,
+    /// "Last run crashed [ View ]" pill in the status line (`Action::ShowCrashNote`).
+    CrashNoteView,
+    /// "[ Copy ]" button inside `Modal::CrashNote`.
+    CrashNoteCopy,
+    /// "[ Hide ]" button inside `Modal::CrashNote` (hides status pill for this session).
+    CrashNoteHide,
+    /// "[ Clear ]" button inside `Modal::CrashNote`.
+    CrashNoteClear,
     /// "Paste text" button in a browser modal (e.g. Recovery key): issues
     /// `OsRequest::ReadClipboard` inside the tap gesture.
     PasteText,

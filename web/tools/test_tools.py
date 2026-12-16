@@ -699,7 +699,10 @@ class PostBuildAndCheckDistTests(unittest.TestCase):
             # so sw.js and HTML SRIs stay clean and isolate the debug/path errors.
             wasm_file = stage / "matrix-rat-web-12345678_bg.wasm"
             wasm_file.write_bytes(
-                make_wasm(payload=b"\x00" * (120 * 1024) + b"smoke_download\x00/home/alice/src/lib.rs\x00")
+                make_wasm(
+                    payload=b"\x00" * (120 * 1024)
+                    + b"smoke_download\x00test_crash_hook\x00/home/alice/src/lib.rs\x00"
+                )
             )
             html_file = stage / "index.html"
             old_sri = post_build.sri(VALID_WASM)
@@ -714,6 +717,7 @@ class PostBuildAndCheckDistTests(unittest.TestCase):
             self.assertFalse(ok)
             joined = "\n".join(errors)
             self.assertIn("debug/test symbol smoke_download", joined)
+            self.assertIn("debug/test symbol test_crash_hook", joined)
             self.assertIn("leaked local path (/home/)", joined)
             # Never echo the private path itself.
             self.assertNotIn("/home/alice", joined)
@@ -1379,8 +1383,297 @@ class PrecompressTests(unittest.TestCase):
         self.assertIn("Chrome 91", wrapped)
         self.assertIn("Firefox 89", wrapped)
         # Never inject HTML or raw error text into the DOM.
-        for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML", "err.message", "String(err)"):
+        for forbidden in (
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "err.message",
+            "String(err)",
+            "err.stack",
+        ):
             self.assertNotIn(forbidden, wrapped)
+        # Pure-JS crash-note scaffold (P6) wires Copy/Clear, allowlist validation,
+        # trapNote(kind), first-note-wins, and exposes __mrCrashOverlay.
+        for required in (
+            "mr.crash_note",
+            "overlay-note",
+            "overlay-hint",
+            "overlay-actions",
+            "overlay-copy",
+            "overlay-clear",
+            "navigator.clipboard",
+            "cb.writeText",
+            "localStorage.removeItem",
+            "window.__mrCrashOverlay",
+            "isValidNote",
+            "trapNote",
+            "recordCrash",
+            "data-crash-recorded",
+            'document.getElementById("overlay-link")',
+        ):
+            self.assertIn(required, wrapped)
+
+        # Finding #20: `node --check` MUST run in the gate (never silently skipped).
+        node = shutil.which("node")
+        self.assertIsNotNone(
+            node,
+            "node must be on PATH (root shell.nix) to syntax-check the generated loader",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            loader_js = Path(td) / "loader.mjs"
+            loader_js.write_text(wrapped, encoding="utf-8")
+            res = subprocess.run(
+                [node, "--check", str(loader_js)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+
+    def test_crash_overlay_scaffold_enforces_allowlist_first_wins_unsaved_hint_and_focus(self) -> None:
+        """Findings #4, #18, #21: execute CRASH_OVERLAY_SCAFFOLD_JS in Node against a mock DOM."""
+        node = shutil.which("node")
+        self.assertIsNotNone(node, "node must be on PATH")
+
+        harness = r"""
+const assert = require("assert");
+const vm = require("vm");
+
+function runScaffold({ buildMeta = "1.7.0+717c556", failStorage = false } = {}) {
+  const attrsMap = new Map();
+  let activeElement = null;
+  const initiallyHidden = new Set([
+    "overlay", "overlay-note", "overlay-hint", "overlay-actions", "overlay-link", "overlay-button",
+  ]);
+  const makeEl = (id) => {
+    const attrs = new Map();
+    const listeners = new Map();
+    const el = {
+      id,
+      hidden: initiallyHidden.has(id),
+      textContent: "",
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      removeAttribute(k) { attrs.delete(k); },
+      addEventListener(ev, fn) { listeners.set(ev, fn); },
+      focus() { activeElement = el; },
+      click() { const fn = listeners.get("click"); if (fn) fn(); },
+    };
+    attrsMap.set(id, el);
+    return el;
+  };
+  const ids = [
+    "bar", "overlay", "overlay-text", "overlay-note", "overlay-hint",
+    "overlay-actions", "overlay-copy", "overlay-clear", "overlay-link", "overlay-button",
+  ];
+  for (const id of ids) makeEl(id);
+
+  const storage = new Map();
+  const localStorage = {
+    getItem(k) { return storage.has(k) ? storage.get(k) : null; },
+    setItem(k, v) {
+      if (failStorage) throw new Error("QuotaExceededError");
+      storage.set(k, String(v));
+    },
+    removeItem(k) { storage.delete(k); },
+  };
+  let clipboardText = null;
+  const document = {
+    getElementById(id) { return attrsMap.get(id) || null; },
+    querySelector(sel) {
+      if (sel === 'meta[name="build"]') {
+        return { getAttribute: (k) => (k === "content" ? buildMeta : null) };
+      }
+      return null;
+    },
+  };
+  const windowObj = {};
+  const ctx = {
+    window: windowObj,
+    document,
+    localStorage,
+    location: { href: "https://example.invalid/app/#frag" },
+    navigator: {
+      clipboard: {
+        writeText(v) { clipboardText = v; return Promise.resolve(); },
+      },
+    },
+  };
+  vm.runInNewContext(process.env.SCAFFOLD_JS, ctx);
+  return {
+    api: windowObj.__mrCrashOverlay,
+    byId: (id) => attrsMap.get(id),
+    storage,
+    getActive: () => activeElement,
+    getClip: () => clipboardText,
+  };
+}
+
+const validNote = [
+  "matrix-rat crash note",
+  "version: 1.7.0",
+  "build: 1.7.0+717c556",
+  "target: wasm32-unknown-unknown",
+  "platform: browser",
+  "part: web-shell",
+  "where: web/src/shell.rs:123",
+  "when: 2026-12-16T15:00:00Z",
+].join("\n") + "\n";
+
+// 1. Validator accepts canonical note and trapNote(closedKind), rejects hostile inputs.
+{
+  const { api, byId, storage } = runScaffold();
+  assert.strictEqual(Object.isFrozen(api), true);
+  assert.strictEqual(api.isValidNote(validNote), true);
+
+  const trap = api.trapNote("wasm-trap");
+  assert.strictEqual(api.isValidNote(trap), true, trap);
+  assert.ok(trap.includes("part: js-trap\n"));
+  assert.ok(trap.includes("where: wasm-trap\n"));
+  assert.ok(trap.includes("version: 1.7.0\n"));
+  assert.ok(trap.includes("build: 1.7.0+717c556\n"));
+
+  // Free text / URLs passed to trapNote MUST collapse to `where: unknown`.
+  const hostileTrap = api.trapNote("https://evil.invalid/secret?token=1");
+  assert.strictEqual(api.isValidNote(hostileTrap), true);
+  assert.ok(hostileTrap.includes("where: unknown\n"), hostileTrap);
+  assert.ok(!hostileTrap.includes("evil.invalid"));
+
+  const hostileNotes = [
+    "draft: my private composer message",
+    validNote + "draft: secret\n",
+    validNote.replace("web/src/shell.rs:123", "https://evil.invalid/a.js:1"),
+    validNote.replace("web/src/shell.rs:123", "@alice:example.org"),
+    validNote.replace("web/src/shell.rs:123", "../secret.rs:1"),
+    validNote.replace("web/src/shell.rs:123", "/home/alice/a.rs:1"),
+    validNote.replace("part: web-shell", "part: custom"),
+    validNote.replace("platform: browser", "platform: mobile"),
+    validNote.replace("2026-12-16T15:00:00Z", "2026-99-99T99:99:99Z"),
+    validNote + " ".repeat(1025),
+    validNote.replace("1.7.0", "1.7.0\u0007"),
+    validNote.replace("matrix-rat crash note", "fake header"),
+    "",
+  ];
+  for (const bad of hostileNotes) {
+    assert.strictEqual(api.isValidNote(bad), false, "should reject: " + JSON.stringify(bad));
+    assert.strictEqual(api.saveNote(bad), false);
+    assert.strictEqual(api.showNote(bad), false);
+    if (bad.length > 0) {
+      assert.strictEqual(api.showStopped("stopped", bad), false);
+    }
+    assert.strictEqual(api.recordCrash("stopped", bad), false);
+  }
+  assert.strictEqual(storage.get("mr.crash_note"), undefined);
+  assert.strictEqual(byId("overlay-note").hidden, true);
+}
+
+// 2. First crash note wins (Rust DOM marker OR earlier JS crash blocks follow-up wasm-trap).
+{
+  const { api, byId, storage, getActive } = runScaffold();
+  assert.strictEqual(api.recordCrash("matrix-rat stopped.", validNote), true);
+  assert.strictEqual(storage.get("mr.crash_note"), validNote);
+  assert.strictEqual(byId("overlay-note").textContent, validNote);
+  assert.strictEqual(byId("overlay").getAttribute("data-crash-recorded"), "1");
+  // Finding #21: Copy button focused on crash-note show.
+  assert.strictEqual(getActive().id, "overlay-copy");
+
+  // Follow-up H4 wasm-trap CANNOT overwrite the first note or storage.
+  const second = api.trapNote("wasm-trap");
+  assert.strictEqual(api.saveNote(second), false);
+  assert.strictEqual(api.showStopped("stopped again", second), false);
+  assert.strictEqual(api.recordCrash("stopped again", second), false);
+  assert.strictEqual(storage.get("mr.crash_note"), validNote);
+  assert.strictEqual(byId("overlay-note").textContent, validNote);
+
+  // Clear erases storage, hides note, and moves focus to Reload (#overlay-link) (#21).
+  byId("overlay-clear").click();
+  assert.strictEqual(storage.has("mr.crash_note"), false);
+  assert.strictEqual(byId("overlay-note").hidden, true);
+  assert.strictEqual(getActive().id, "overlay-link");
+}
+
+// 3. Rust panic setting data-crash-recorded="1" also locks out H4 JS trap overwrite.
+{
+  const { api, byId, storage } = runScaffold();
+  storage.set("mr.crash_note", validNote);
+  byId("overlay").setAttribute("data-crash-recorded", "1");
+  byId("overlay-note").textContent = validNote;
+  byId("overlay-note").hidden = false;
+  const second = api.trapNote("wasm-trap");
+  assert.strictEqual(api.saveNote(second), false);
+  assert.strictEqual(api.showStopped("stopped", second), false);
+  assert.strictEqual(storage.get("mr.crash_note"), validNote);
+  assert.strictEqual(byId("overlay-note").textContent, validNote);
+}
+
+// 4. Finding #18: failed localStorage.setItem shows honest unsaved hint ("copy it now").
+{
+  const { api, byId } = runScaffold({ failStorage: true });
+  assert.strictEqual(api.saveNote(validNote), false);
+  assert.strictEqual(api.recordCrash("matrix-rat stopped.", validNote), true);
+  assert.strictEqual(byId("overlay-note").textContent, validNote);
+  assert.strictEqual(byId("overlay-hint").hidden, false);
+  assert.ok(byId("overlay-hint").textContent.includes("Not saved locally"), byId("overlay-hint").textContent);
+  assert.ok(byId("overlay-hint").textContent.includes("copy it now"), byId("overlay-hint").textContent);
+}
+"""
+        env = dict(os.environ, SCAFFOLD_JS=post_build.CRASH_OVERLAY_SCAFFOLD_JS)
+        res = subprocess.run(
+            [node, "-e", harness],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, msg=f"stdout={res.stdout}\nstderr={res.stderr}")
+
+    def test_real_index_html_has_csp_clean_hidden_crash_note_overlay_elements_and_exact_hints(self) -> None:
+        html = (REPO_ROOT / "web" / "index.html").read_text(encoding="utf-8")
+        inspector = check_dist.IndexInspector()
+        inspector.feed(html)
+        inspector.close()
+        self.assertEqual(inspector.inline_handlers, [])
+        self.assertEqual(inspector.inline_style_attrs, [])
+        self.assertEqual(inspector.style_tags, 0)
+
+        by_id = {
+            attrs.get("id"): (tag, attrs)
+            for tag, attrs in inspector.events
+            if attrs.get("id")
+        }
+        # Finding #21: #overlay announces crashes with role="alert".
+        self.assertEqual(by_id["overlay"][0], "div")
+        self.assertEqual(by_id["overlay"][1].get("role"), "alert")
+        self.assertIn("hidden", by_id["overlay"][1])
+        self.assertEqual(by_id["overlay-note"][0], "pre")
+        self.assertIn("hidden", by_id["overlay-note"][1])
+        self.assertEqual(by_id["overlay-hint"][0], "p")
+        self.assertIn("hidden", by_id["overlay-hint"][1])
+        self.assertEqual(by_id["overlay-actions"][0], "div")
+        self.assertIn("hidden", by_id["overlay-actions"][1])
+        self.assertEqual(by_id["overlay-copy"][0], "button")
+        self.assertEqual(by_id["overlay-copy"][1].get("type"), "button")
+        self.assertEqual(by_id["overlay-clear"][0], "button")
+        self.assertEqual(by_id["overlay-clear"][1].get("type"), "button")
+
+        # Finding #22: exact single-source-of-truth match across index.html, crash.rs, and post_build.py.
+        hint_match = re.search(r'<p id="overlay-hint"[^>]*>([^<]+)</p>', html)
+        self.assertIsNotNone(hint_match, "missing <p id='overlay-hint'> in web/index.html")
+        html_hint = hint_match.group(1)
+
+        crash_rs = (REPO_ROOT / "engine" / "src" / "crash.rs").read_text(encoding="utf-8")
+        def rust_const_str(name: str) -> str:
+            m = re.search(rf'pub const {name}: &str = "((?:[^"\\]|\\.)*)"\s*;', crash_rs, re.S)
+            self.assertIsNotNone(m, f"missing Rust const {name} in engine/src/crash.rs")
+            # Evaluate Rust line-continuation `\` + newline + leading spaces.
+            return re.sub(r"\\\n[ \t]*", "", m.group(1))
+
+        rust_browser_hint = rust_const_str("BROWSER_HINT")
+        rust_unsaved_hint = rust_const_str("BROWSER_UNSAVED_HINT")
+
+        self.assertEqual(html_hint, rust_browser_hint)
+        self.assertEqual(post_build.CRASH_NOTE_SAVED_HINT, rust_browser_hint)
+        self.assertEqual(post_build.CRASH_NOTE_UNSAVED_HINT, rust_unsaved_hint)
 
     def test_check_dist_requires_simd128_in_wasm_target_features(self) -> None:
         cases = [

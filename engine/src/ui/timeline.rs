@@ -1752,6 +1752,10 @@ fn renumber_hit(id: HitId, to: usize) -> HitId {
         | HitId::DetailsFlip
         | HitId::DetailsCopy
         | HitId::DoctorCopy
+        | HitId::CrashNoteView
+        | HitId::CrashNoteCopy
+        | HitId::CrashNoteHide
+        | HitId::CrashNoteClear
         | HitId::PasteText
         | HitId::ThreadRow(_)
         | HitId::ThreadsMore

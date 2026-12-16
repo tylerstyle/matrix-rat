@@ -18,6 +18,7 @@ struct Session {
     input: DuplexStream,
     output: LineReader<DuplexStream>,
     server: tokio::task::JoinHandle<()>,
+    server_ref: Arc<Server>,
     next_id: u64,
 }
 
@@ -70,10 +71,12 @@ impl Session {
         let server = Arc::new(server);
         let (input, server_input) = tokio::io::duplex(64 * 1024);
         let (server_output, output) = tokio::io::duplex(64 * 1024);
+        let server_ref = Arc::clone(&server);
         Self {
             input,
             output: LineReader::new(output, 8 * 1024 * 1024),
             server: tokio::spawn(server.run(server_input, server_output)),
+            server_ref,
             next_id: 0,
         }
     }
@@ -2354,4 +2357,25 @@ async fn what_a_wait_left_out_after_a_short_read_is_not_handed_over_later() {
     assert_eq!(nothing, json!({ "status": "nothing new", "messages": [] }));
     session.end().await;
     world.stop().await;
+}
+
+/// Terminal N1: tool calls spawned via `calls.spawn` inside `Server::run` execute inside
+/// `crash::scope_survivable_task` so a survived tool-call panic never latches the process's
+/// fatal crash note.
+#[tokio::test]
+async fn tool_calls_run_inside_survivable_task_scope() {
+    assert!(!crate::crash::is_survivable_task_for_test());
+    let dir = Dir::new("mcp-survivable");
+    let mut session = Session::start(dir.path().join("no.sock"), None);
+    let _ = session
+        .request(
+            "tools/call",
+            json!({ "name": "no_such_tool", "arguments": {} }),
+        )
+        .await;
+    assert!(
+        session.server_ref.saw_survivable(),
+        "MCP calls.spawn must wrap tool calls in crash::scope_survivable_task"
+    );
+    session.end().await;
 }

@@ -1039,6 +1039,16 @@ There is no command that lists or removes profiles; a profile is its two folders
   libraries' lines stay out. `MATRIX_RAT_LOG` sets what goes in (for example
   `MATRIX_RAT_LOG=matrix_rat=info,matrix_sdk=warn` to look into a problem of the
   connection); what a library writes then goes in as it came, ids and all.
+- **Crash notes** are written locally only (`~/.local/state/matrix-rat/<profile>/last-crash.txt`
+  on the terminal, or `mr.crash_note` in the browser's `localStorage`) with version, build,
+  target, platform, component, sanitized `file:line`, and UTC time — never panic messages,
+  message text, ids, or local paths, and nothing is sent automatically. View or clear the
+  last note from the status bar or command palette ("View last crash note"); `matrix-rat doctor`
+  also displays it read-only.
+  For local debugging with `RUST_BACKTRACE=1`, setting `MATRIX_RAT_RAW_PANIC=1` chains
+  Rust's default panic hook after the sanitized handler; **this prints the raw panic message
+  (which may contain message text, ids, or paths) to stderr** (the saved crash note itself
+  stays redacted), so leave it unset for normal use.
 - **Something stuck?** `Ctrl-Q` quits and `Ctrl-Z` suspends to the shell, also from
   behind a popup (unless you have bound those keys to something else).
 

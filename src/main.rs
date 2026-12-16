@@ -22,8 +22,8 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use matrix_rat_engine::cli::{
-    agent, config, doctor, lock, logging, logsafe, notify, paths, push, runtime, shell, theme,
-    watch,
+    agent, config, crash, doctor, lock, logging, logsafe, notify, paths, push, runtime, shell,
+    theme, watch,
 };
 
 #[derive(Parser)]
@@ -224,6 +224,9 @@ impl fmt::Debug for Args {
     reason = "the entry point: the main thread is the runtime's"
 )]
 fn main() -> Result<std::process::ExitCode> {
+    // Unified privacy-safe panic hook from line 1: covers CLI subcommands, daemons,
+    // push-gateway, doctor, and early startup before `matrix::spawn_with` or `TerminalGuard`.
+    crash::install_panic_hook(crash::CrashPart::Cli);
     let args = Args::parse();
     if let Some(generator) = &args.print_template {
         let Some((_, template)) = theme::TEMPLATES.iter().find(|(name, _)| name == generator)
@@ -237,23 +240,44 @@ fn main() -> Result<std::process::ExitCode> {
         print!("{template}");
         return Ok(std::process::ExitCode::SUCCESS);
     }
-    // A service of its own: no profile, no folders, no lock.
+    // A service of its own: no profile, no folders, no lock, no local crash file.
     if let Some(Command::PushGateway(command)) = args.command {
+        crash::set_part(crash::CrashPart::PushGateway);
         return push_gateway(command);
     }
     let paths = paths::Paths::new(&args.profile)?;
     let serve = match args.command {
         Some(Command::Doctor) => {
-            // Before anything is made or locked: it only reads the config and asks the
-            // terminal.
-            print!("{}", doctor::command_line(&paths.config_file()));
+            crash::set_part(crash::CrashPart::Doctor);
+            // Before anything is made or locked: strictly read-only.
+            print!(
+                "{}",
+                doctor::command_line(&paths.config_file(), &paths.crash_note_file())
+            );
             return Ok(std::process::ExitCode::SUCCESS);
         }
-        Some(Command::Serve) => true,
+        Some(Command::Serve) => {
+            crash::set_part(crash::CrashPart::Serve);
+            true
+        }
         Some(Command::PushGateway(_)) => return Ok(std::process::ExitCode::from(2)),
         // The clients of a running `serve`: they make no folder, take no lock, open
         // no store and write no log. They end with their own exit codes.
         Some(command) => {
+            let part = match &command {
+                Command::Mcp { .. } => crash::CrashPart::Mcp,
+                Command::Rooms
+                | Command::Send { .. }
+                | Command::Read { .. }
+                | Command::Listen { .. }
+                | Command::Doctor
+                | Command::Serve
+                | Command::PushGateway(_) => crash::CrashPart::Cli,
+            };
+            crash::set_part(part);
+            // Pre-computes `<log_dir>/last-crash.txt` without creating any directories;
+            // on panic it succeeds only if the profile's log dir already exists.
+            crash::set_note_path(&paths);
             let env_name = std::env::var_os(agent::mcp::NAME_ENV);
             std::process::exit(i32::from(client_command(
                 command,
@@ -261,14 +285,21 @@ fn main() -> Result<std::process::ExitCode> {
                 env_name.as_deref(),
             )))
         }
-        None => false,
+        None => {
+            crash::set_part(crash::CrashPart::Ui);
+            false
+        }
     };
     if args.reload_theme {
+        crash::set_part(crash::CrashPart::Cli);
         // Works without the profile lock: the running instances hold it.
         watch::signal_running_instances(&paths);
         return Ok(std::process::ExitCode::SUCCESS);
     }
     paths.create_dirs()?;
+    if !args.demo {
+        crash::set_note_path(&paths);
+    }
     let config = config::Config::load(&paths.config_file())?;
     notify::set_app_icon(config.notification_icon);
 

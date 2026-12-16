@@ -41,16 +41,17 @@ fn is_program(file: &Path) -> bool {
         .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 
-/// `matrix-rat doctor`: the report for the config in `config_file` and this terminal,
-/// as text.
+/// `matrix-rat doctor`: the report for the config in `config_file`, optional local crash
+/// note in `crash_note_file`, and this terminal, as text.
 ///
-/// Reads the config (a file that is not TOML is reported, not an error) and, only when
-/// standard input and output are both a terminal, asks the terminal what the app asks
-/// it at start, with the same code and time limits (see
-/// `terminal::ask_for_doctor`). Takes no lock, logs nobody in, writes nothing.
-pub fn command_line(config_file: &Path) -> String {
+/// Reads the config (a file that is not TOML is reported, not an error), optionally reads
+/// a validated local crash note, and, only when standard input and output are both a
+/// terminal, asks the terminal what the app asks it at start, with the same code and time
+/// limits (see `terminal::ask_for_doctor`). Takes no lock, logs nobody in, writes nothing.
+pub fn command_line(config_file: &Path, crash_note_file: &Path) -> String {
     use std::io::IsTerminal;
     let (config, config_broken) = read_config(config_file);
+    let last_crash = crate::crash::read_note_file(crash_note_file);
     let in_terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     let asked = in_terminal
         .then(|| crate::shell::terminal::ask_for_doctor(config.images).ok())
@@ -58,7 +59,14 @@ pub fn command_line(config_file: &Path) -> String {
     let size = in_terminal
         .then(|| crossterm::terminal::size().ok())
         .flatten();
-    Report::new(&command_line_facts(&config, config_broken, asked, size)).as_text()
+    Report::new(&command_line_facts(
+        &config,
+        config_broken,
+        asked,
+        size,
+        last_crash,
+    ))
+    .as_text()
 }
 
 /// The config as the app would read it at start, and whether it is not TOML at all
@@ -77,6 +85,7 @@ fn command_line_facts(
     config_broken: bool,
     asked: Option<(bool, Graphics)>,
     size: Option<(u16, u16)>,
+    last_crash: Option<crate::crash::CrashNote>,
 ) -> Facts {
     let (keymap, problems) = Keymap::from_config(config);
     let own_theme = [
@@ -117,6 +126,7 @@ fn command_line_facts(
         summary: Summary::from_choice(&crate::catchup::choose_here(&config.summary_command)),
         // Asked at once (ffmpeg runs twice, each for at most a few seconds).
         video: Some(crate::transcode::found_here()),
+        last_crash,
         ..Facts::from_environment()
     }
 }
@@ -125,12 +135,15 @@ impl Facts {
     /// What the process's environment says, with everything else as a plain default
     /// for the caller to fill in from what it knows.
     pub fn from_environment() -> Self {
+        let info = crate::crash::BuildInfo::current();
         let text = |name: &str| std::env::var(name).unwrap_or_default();
         let set = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
         let path = std::env::var_os("PATH");
         Self {
             platform: crate::platform::Platform::Terminal,
             version: env!("CARGO_PKG_VERSION"),
+            build: Some(info.build_label()),
+            target: Some(info.target.to_owned()),
             preview: None,
             term: text("TERM"),
             term_program: text("TERM_PROGRAM"),
@@ -173,6 +186,7 @@ impl Facts {
             ignored_settings: Vec::new(),
             config_broken: false,
             caches: None,
+            last_crash: None,
         }
     }
 }
@@ -181,11 +195,12 @@ impl Facts {
 mod tests {
     use super::*;
 
-    /// What `matrix-rat doctor` prints for this config file, without asking the
-    /// terminal (the tests may well run in one).
-    fn printed(file: &Path) -> String {
+    /// What `matrix-rat doctor` prints for this config file and crash note, without asking
+    /// the terminal (the tests may well run in one).
+    fn printed(file: &Path, crash_file: &Path) -> String {
         let (config, broken) = read_config(file);
-        Report::new(&command_line_facts(&config, broken, None, None)).as_text()
+        let last_crash = crate::crash::read_note_file(crash_file);
+        Report::new(&command_line_facts(&config, broken, None, None, last_crash)).as_text()
     }
 
     #[test]
@@ -193,8 +208,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mr-doctor-cli-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let file = dir.join("config").join("config.toml");
+        let crash_file = dir.join("log").join("last-crash.txt");
         // No file: the defaults, and nothing is made.
-        let text = printed(&file);
+        let text = printed(&file, &crash_file);
+        assert!(text.contains("  Build: "), "{text}");
+        assert!(text.contains("  Target: "), "{text}");
+        assert!(!text.contains("Last crash"), "{text}");
         assert!(
             text.contains("  Settings in the config: all understood"),
             "{text}"
@@ -205,7 +224,7 @@ mod tests {
         // Values that are not understood, by name; a theme of one's own, unnamed.
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, "mouse = \"yes\"\ntheme = \"alice-own-theme\"\n").unwrap();
-        let text = printed(&file);
+        let text = printed(&file, &crash_file);
         assert!(
             text.contains("! Settings in the config: not understood: mouse"),
             "{text}"
@@ -215,11 +234,39 @@ mod tests {
         // A file that is not TOML at all is said to be so, without the reason (which
         // quotes the file and names its folder).
         std::fs::write(&file, "mouse = = 1").unwrap();
-        let text = printed(&file);
+        let text = printed(&file, &crash_file);
         assert!(text.contains("the file is not valid TOML"), "{text}");
         assert!(!text.contains(&*dir.to_string_lossy()), "{text}");
         // Only the config is there: nothing was written beside it.
-        assert_eq!(walk(&dir), vec![file]);
+        assert_eq!(walk(&dir), vec![file.clone()]);
+
+        // Valid crash note appears in `Last crash` section and stays read-only.
+        std::fs::create_dir_all(crash_file.parent().unwrap()).unwrap();
+        let note = crate::crash::format_note(
+            crate::platform::Platform::Terminal,
+            crate::crash::CrashPart::Ui,
+            Some("717c556 (release)"),
+            Some("x86_64-unknown-linux-gnu"),
+            Some("engine/src/ui/timeline.rs"),
+            Some(412),
+            Some(1_797_430_925),
+        );
+        std::fs::write(&crash_file, &note).unwrap();
+        let text = printed(&file, &crash_file);
+        assert!(text.contains("Last crash\n"), "{text}");
+        assert!(
+            text.contains("~ Where: engine/src/ui/timeline.rs:412"),
+            "{text}"
+        );
+        assert!(text.contains("  When: 2026-12-16T14:22:05Z"), "{text}");
+        assert!(crash_file.is_file(), "doctor must stay strictly read-only");
+
+        // Tampered or symlinked crash note is ignored and leaks nothing.
+        std::fs::write(&crash_file, "tampered @alice:secret.org /home/alice/x").unwrap();
+        let text = printed(&file, &crash_file);
+        assert!(!text.contains("Last crash"), "{text}");
+        assert!(!text.contains("alice"), "{text}");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
