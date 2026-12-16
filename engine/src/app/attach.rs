@@ -733,11 +733,24 @@ impl App {
                 if matches!(files[idx].source, Source::Picked(_)) {
                     let cap = next_caption.take();
                     let rep = next_reply.take();
+                    let carries_text = first_group;
                     first_group = false;
                     if let Some(id) =
                         self.queue_big_upload(&scope, &files[idx], cap, rep, last_send)
                     {
                         last_upload = Some(id);
+                        // A big file's caption stays the stored draft until its message
+                        // is in the send queue: a page closed or reloaded meanwhile loses
+                        // the file, not the text. Stored now if it is not yet, as the
+                        // upload may take minutes.
+                        if carries_text && !raw_text.trim().is_empty() {
+                            self.save_draft();
+                            self.hand_draft(
+                                super::drafts::Hand::Big(id),
+                                scope.clone(),
+                                raw_text.clone(),
+                            );
+                        }
                     }
                     idx += 1;
                 } else {

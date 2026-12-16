@@ -20,6 +20,7 @@
 
 use super::App;
 use super::attach::Scope;
+use super::drafts::Hand;
 use crate::files::{PickedFile, Source};
 use crate::format::Outgoing;
 use crate::images::human_size;
@@ -646,14 +647,20 @@ impl App {
             if let BigUploadState::Cancelled { sent } = update.state {
                 let upload = self.big_uploads.list.remove(at);
                 let finished_id = upload.id;
-                self.show_toast(if sent {
-                    format!(
+                let hand = Hand::Big(upload.id);
+                if sent {
+                    self.draft_queued(hand);
+                    self.show_toast(format!(
                         "{}: the file had finished uploading; it was sent",
                         upload.name
-                    )
+                    ));
                 } else {
-                    format!("{}: upload cancelled, nothing was sent", upload.name)
-                });
+                    // Its caption was not sent either: it comes back.
+                    let said = format!("{}: upload cancelled, nothing was sent", upload.name);
+                    if !self.give_draft_back(hand, &said) {
+                        self.show_toast(said);
+                    }
+                }
                 self.flush_deferred_after(finished_id);
                 self.pump_big_uploads();
                 self.show_big_uploads();
@@ -670,11 +677,14 @@ impl App {
             BigUploadState::Uploading { sent, total } => {
                 self.big_uploads.list[at].phase = Phase::Uploading { sent, total };
             }
-            // Its message is in the send queue, and shows as any of ours on its way.
+            // Its message is in the send queue, and shows as any of ours on its way; its
+            // caption is no draft any more.
             BigUploadState::Sent => {
                 let upload = self.big_uploads.list.remove(at);
+                self.draft_queued(Hand::Big(upload.id));
                 finished_id = Some(upload.id);
             }
+            // A failed one waits to be tried again, its caption still the stored draft.
             BigUploadState::Failed(reason) => {
                 let id = self.big_uploads.list[at].id;
                 let room_id = &self.big_uploads.list[at].scope.0;
@@ -683,6 +693,7 @@ impl App {
                 } else {
                     // The room is gone: there is no conversation to try again in.
                     let upload = self.big_uploads.list.remove(at);
+                    self.forget_hand(Hand::Big(upload.id));
                     self.show_toast(format!("{} was not sent: {reason}", upload.name));
                 }
                 finished_id = Some(id);
@@ -753,11 +764,12 @@ impl App {
             return true;
         };
         if self.big_uploads.list[at].phase == Phase::Queued {
+            // Not started yet: nothing was sent, and its caption comes back.
             let upload = self.big_uploads.list.remove(at);
-            self.show_toast(format!(
-                "{}: upload cancelled, nothing was sent",
-                upload.name
-            ));
+            let said = format!("{}: upload cancelled, nothing was sent", upload.name);
+            if !self.give_draft_back(Hand::Big(upload.id), &said) {
+                self.show_toast(said);
+            }
             self.repoint_or_flush_deferred_after(at, &upload);
             self.pump_big_uploads();
         } else if self.big_uploads.list[at].active() {
@@ -766,7 +778,12 @@ impl App {
             let id = upload.id;
             self.send_matrix(MatrixCmd::BigUpload(BigUploadCmd::Cancel { upload: id }));
         } else {
+            // A failed one is discarded: its caption comes back.
             let upload = self.big_uploads.list.remove(at);
+            self.give_draft_back(
+                Hand::Big(upload.id),
+                &format!("{}: discarded, nothing was sent", upload.name),
+            );
             self.repoint_or_flush_deferred_after(at, &upload);
             self.pump_big_uploads();
         }
@@ -813,6 +830,7 @@ impl App {
             .deferred
             .retain(|send| send.scope.0 != room_id);
         for upload in gone {
+            self.forget_hand(Hand::Big(upload.id));
             if upload.active() {
                 self.send_matrix(MatrixCmd::BigUpload(BigUploadCmd::Cancel {
                     upload: upload.id,
@@ -1143,6 +1161,72 @@ mod tests {
         assert!(stand_in(&app, 1).is_none());
         assert!(!app.sends_out());
         assert!(app.upload_progress().is_none());
+    }
+
+    /// The drafts the app asked the worker to store, as "room=text".
+    fn draft_saves(sent: &[MatrixCmd]) -> Vec<String> {
+        sent.iter()
+            .filter_map(|command| match command {
+                MatrixCmd::SaveDraft { room_id, text } => Some(format!("{room_id}={text}")),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A big file's caption is stored as the draft when it is sent, and stays so
+    /// until the file's message is in the send queue, so a page closed or reloaded
+    /// meanwhile loses the file but not the text. Cancelled or discarded, it comes back
+    /// into the composer. Before, it was removed from the store at once.
+    #[test]
+    fn a_big_files_caption_stays_the_draft_until_its_message_is_queued() {
+        let (mut app, mut receiver) = connected();
+        timeline(&mut app, vec![remote("one")]);
+        commands(&mut receiver);
+        app.on_files(vec![big("holiday.mp4")]);
+        type_text(&mut app, "our holiday");
+        key(&mut app, KeyCode::Enter);
+        assert!(app.composer.is_empty());
+        let sent = commands(&mut receiver);
+        assert_eq!(draft_saves(&sent), ["!a=our holiday"]);
+        // Typing pauses, the page hides: the stored caption stays.
+        app.save_idle_draft(std::time::Duration::ZERO);
+        app.flush_draft();
+        assert_eq!(draft_saves(&commands(&mut receiver)), Vec::<String>::new());
+        // A failure keeps it, to be tried again.
+        app.on_matrix(update(1, 1, BigUploadState::Failed("refused".to_owned())));
+        app.flush_draft();
+        assert_eq!(draft_saves(&commands(&mut receiver)), Vec::<String>::new());
+        let at = app.messages().len() - 1;
+        assert!(app.retry_big_upload_at(at));
+        commands(&mut receiver);
+        app.on_matrix(update(1, 2, BigUploadState::Sent));
+        assert_eq!(draft_saves(&commands(&mut receiver)), ["!a="]);
+
+        // Cancelled before it was sent: the caption is back in the composer.
+        app.on_files(vec![big("other.mp4")]);
+        type_text(&mut app, "the other one");
+        key(&mut app, KeyCode::Enter);
+        commands(&mut receiver);
+        let at = app.messages().len() - 1;
+        assert!(app.drop_big_upload_at(at));
+        app.on_matrix(update(2, 1, BigUploadState::Cancelled { sent: false }));
+        assert_eq!(app.composer.text(), "the other one");
+        assert!(
+            toast(&app).contains("the text is back in the composer"),
+            "{}",
+            toast(&app)
+        );
+
+        // Failed, then discarded: the same.
+        app.composer.take();
+        app.save_draft();
+        app.on_files(vec![big("third.mp4")]);
+        type_text(&mut app, "a third");
+        key(&mut app, KeyCode::Enter);
+        app.on_matrix(update(3, 1, BigUploadState::Failed("refused".to_owned())));
+        let at = app.messages().len() - 1;
+        assert!(app.drop_big_upload_at(at));
+        assert_eq!(app.composer.text(), "a third");
     }
 
     /// In a room that is not encrypted, small files go through the send queue first with

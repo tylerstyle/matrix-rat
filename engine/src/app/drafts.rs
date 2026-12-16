@@ -34,12 +34,14 @@ struct AsideDraft {
 }
 
 /// A send handed to the worker whose text was the draft of its conversation: a new
-/// message (its number is the [`MatrixCmd::Send`]'s) or the caption of files (that of
-/// the [`MatrixCmd::SendFiles`]).
+/// message (its number is the [`MatrixCmd::Send`]'s), the caption of files (that of
+/// the [`MatrixCmd::SendFiles`]) or that of a big file the browser uploads around the
+/// send queue (the upload's number, `app::big_upload`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Hand {
     Text(u64),
     Files(u64),
+    Big(u64),
 }
 
 /// What such a send took from the composer, to give it back if it never reaches the
@@ -569,6 +571,11 @@ impl App {
         }
     }
 
+    /// What `hand` took is gone with its room: nothing to give back, nor to keep.
+    pub(super) fn forget_hand(&mut self, hand: Hand) {
+        self.drafts.handed.remove(&hand);
+    }
+
     /// What `hand` sent never reached the send queue: its text goes back to its
     /// conversation, above anything written there since, and into the store. A toast
     /// says why (`reason`). Stale answers are ignored.
@@ -577,8 +584,9 @@ impl App {
         self.give_draft_back(hand, &format!("{reason}. Nothing was sent"))
     }
 
-    /// Puts the text `hand` took back, saying `said` and where it went.
-    fn give_draft_back(&mut self, hand: Hand, said: &str) -> bool {
+    /// Puts the text `hand` took back, saying `said` and where it went. False if `hand`
+    /// took no text or was answered already.
+    pub(super) fn give_draft_back(&mut self, hand: Hand, said: &str) -> bool {
         let Some(Handed { scope, text }) = self.drafts.handed.remove(&hand) else {
             return false;
         };

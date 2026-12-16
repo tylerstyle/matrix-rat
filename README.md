@@ -325,8 +325,11 @@ without showing it. A reply comes back as its text, without what it answered.
 A message you send stays stored that way until it is in the send queue, which keeps it
 across a restart too; one that could not get there (no connection, the message it answers
 could not be fetched) comes back into the composer, above anything written since, with
-the reason. Messages still waiting in the send queue from an earlier run go out once the
-app has caught up, without opening their room.
+the reason. The caption of a big file the browser uploads stays stored the same way until
+the file's message is in the send queue (a page closed meanwhile loses the file, not the
+text), and comes back if you cancel or discard the upload. Messages still waiting in the
+send queue from an earlier run go out once the app has caught up, without opening their
+room.
 To ignore or report someone, use the message menu (`m` or right-click) or Room info (`F4`, `Alt-I`);
 you can manage ignored users under **Settings → Ignored users** (`F2`). Where your room
 permissions allow, the message menu and Room info also let you pin or delete other members'
