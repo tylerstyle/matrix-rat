@@ -34,6 +34,7 @@ mod collect;
 mod complete;
 mod composer;
 mod config;
+mod crash;
 mod details;
 mod devices;
 mod doctor;
@@ -154,6 +155,17 @@ pub mod engine {
     };
     pub use crate::composer::floor_grapheme;
     pub use crate::config::Config;
+    pub mod crash {
+        pub use crate::crash::{
+            BROWSER_HINT, BuildInfo, CrashNote, CrashPart, MAX_NOTE_READ_BYTES,
+            MAX_NOTE_WRITE_BYTES, MAX_WHERE_LEN, NOTE_HEADER, STORAGE_KEY, TERMINAL_HINT,
+            format_note, format_note_with_where, now_utc_secs, place,
+        };
+        #[cfg(not(target_family = "wasm"))]
+        pub use crate::crash::{
+            read_note_file, record_worker_panic, record_worker_panic_for, remove_note_file,
+        };
+    }
     pub use crate::doctor::StorageEstimate;
     pub use crate::highlight::{MAX_SYNTAX_PACK_BYTES, SyntaxPackError, install_syntaxes};
     // The browser's page plays videos in an overlay of its own: what it is asked
@@ -244,6 +256,9 @@ pub mod cli {
     }
     pub mod config {
         pub use crate::config::Config;
+    }
+    pub mod crash {
+        pub use crate::crash::{CrashPart, install_panic_hook, set_note_path, set_part};
     }
     pub mod doctor {
         pub use crate::doctor::command_line;
