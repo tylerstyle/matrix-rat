@@ -118,6 +118,98 @@ impl Saved {
     }
 }
 
+/// Where a saved session goes when a new login is written over it: its record under
+/// `mr.previous.<n>.session` and its stores' passphrase under `mr.previous.<n>.passphrase`
+/// (n from 1 to [`PREVIOUS_MOST`]). Its stores stay with them, and can still be opened,
+/// until a logout discards them ([`remove_previous`]).
+const PREVIOUS: &str = "mr.previous";
+/// How many saved sessions are kept so: as many as the terminal keeps set-aside stores
+/// (`storage::ASIDE_MOST`).
+pub(crate) const PREVIOUS_MOST: usize = 20;
+
+fn previous_keys(n: usize) -> (String, String) {
+    (
+        format!("{PREVIOUS}.{n}.session"),
+        format!("{PREVIOUS}.{n}.passphrase"),
+    )
+}
+
+/// Why a saved session could not be set aside, so that the new login is not kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NotSetAside {
+    /// Every place for one is taken.
+    Full,
+    /// The browser refused to keep it (its storage is full, say).
+    Refused,
+}
+
+/// A new login is about to write its record over the saved session (one that could not
+/// be opened, another version's, a damaged one, another device's): the saved record and
+/// its passphrase go to the first free `mr.previous.<n>`, which keeps its stores. Which
+/// place, if there was a record to set aside. Nothing is changed when it fails.
+pub(crate) fn set_aside(kv: &dyn Kv) -> Result<Option<usize>, NotSetAside> {
+    let Some(record) = kv.get(RECORD) else {
+        // A passphrase alone names no stores: the start deleted them as unused already.
+        return Ok(None);
+    };
+    let passphrase = kv.get(PASSPHRASE).map(zeroize::Zeroizing::new);
+    let n = (1..=PREVIOUS_MOST)
+        .find(|&n| {
+            let (record, passphrase) = previous_keys(n);
+            kv.get(&record).is_none() && kv.get(&passphrase).is_none()
+        })
+        .ok_or(NotSetAside::Full)?;
+    let (record_key, passphrase_key) = previous_keys(n);
+    let written = kv
+        .set(&record_key, &record)
+        .and_then(|()| match &passphrase {
+            Some(passphrase) => kv.set(&passphrase_key, passphrase),
+            None => Ok(()),
+        });
+    if written.is_err() {
+        kv.remove(&record_key);
+        kv.remove(&passphrase_key);
+        return Err(NotSetAside::Refused);
+    }
+    Ok(Some(n))
+}
+
+/// The new login a [`set_aside`] was for was not kept: the saved session is still in
+/// its place, and the copy goes.
+pub(crate) fn unset_aside(kv: &dyn Kv, n: usize) {
+    let (record, passphrase) = previous_keys(n);
+    kv.remove(&record);
+    kv.remove(&passphrase);
+}
+
+/// Logging out: the sessions set aside go too, with their passphrases (the next start
+/// deletes their stores).
+pub(crate) fn remove_previous(kv: &dyn Kv) {
+    for n in 1..=PREVIOUS_MOST {
+        unset_aside(kv, n);
+    }
+}
+
+/// The stores of the saved session and of every session set aside: the ones a start
+/// must not delete. `None` when one of them is not known (another version's record, a
+/// damaged one): then no store is ours to delete.
+pub(crate) fn stores_kept(kv: &dyn Kv) -> Option<Vec<String>> {
+    let mut kept = Vec::new();
+    if let Some(store) = read(kv).stores_in_use()? {
+        kept.push(store.to_owned());
+    }
+    for n in 1..=PREVIOUS_MOST {
+        let (record, _) = previous_keys(n);
+        if let Some(text) = kv.get(&record) {
+            match parse(&text) {
+                Saved::Record(previous) => kept.push(previous.store),
+                Saved::None | Saved::OtherVersion | Saved::Damaged => return None,
+            }
+        }
+    }
+    Some(kept)
+}
+
 /// Reads the record.
 pub(crate) fn read(kv: &dyn Kv) -> Saved {
     kv.get(RECORD).map_or(Saved::None, |text| parse(&text))
@@ -300,7 +392,8 @@ pub(crate) fn write_new(kv: &dyn Kv, record: &Record, passphrase: &str) -> Resul
 
 /// Removes the record, the passphrase, and the notification tag key: the stores cannot
 /// be read from here on, and the next start deletes them. Leaves [`LAST_HOMESERVER`] in
-/// place so the login screen prefills the previous server URL after logout.
+/// place so the login screen prefills the previous server URL after logout, and the
+/// sessions set aside ([`remove_previous`]).
 pub(crate) fn remove(kv: &dyn Kv) {
     kv.remove(RECORD);
     kv.remove(PASSPHRASE);
@@ -464,6 +557,21 @@ pub(crate) fn stores_exist(names: &[String], store: &str) -> bool {
     names.contains(&crypto)
 }
 
+/// Whether opening a store failed because one of its databases is of a newer version
+/// than this build's (the browser's `VersionError`, anywhere in the error's chain): a
+/// newer matrix-rat wrote it. Only the name is looked for; the error's text goes
+/// nowhere.
+pub(crate) fn written_by_newer(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut next = Some(err);
+    while let Some(err) = next {
+        if err.to_string().contains("VersionError") {
+            return true;
+        }
+        next = err.source();
+    }
+    false
+}
+
 /// What a login again does with the session it was for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Relogin {
@@ -503,11 +611,12 @@ pub(crate) fn relogin(
 }
 
 /// The databases to delete at start, before any client opens one: ours that do not
-/// belong to the saved session's stores (`keep`; None when there is no session).
-pub(crate) fn unused_databases(names: &[String], keep: Option<&str>) -> Vec<String> {
+/// belong to the stores in `keep` (the saved session's and those set aside,
+/// [`stores_kept`]).
+pub(crate) fn unused_databases(names: &[String], keep: &[String]) -> Vec<String> {
     names
         .iter()
-        .filter(|name| store_of(name).is_some_and(|store| Some(store) != keep))
+        .filter(|name| store_of(name).is_some_and(|store| !keep.iter().any(|kept| kept == store)))
         .cloned()
         .collect()
 }
@@ -1201,11 +1310,13 @@ mod tests {
             format!("{OTHER}::event-cache"),
             format!("backup-{OTHER}-1764300000000"),
         ];
-        assert_eq!(unused_databases(&names, Some(STORE)), others);
+        assert_eq!(unused_databases(&names, &[STORE.to_owned()]), others);
         // No session: every store of ours goes, nothing else.
         let mut all: Vec<String> = names[..6].to_vec();
         all.extend(others.iter().cloned());
-        assert_eq!(unused_databases(&names, None), all);
+        assert_eq!(unused_databases(&names, &[]), all);
+        // Both kept: none of ours goes.
+        assert!(unused_databases(&names, &[STORE.to_owned(), OTHER.to_owned()]).is_empty());
 
         // Another version's record or a damaged one: no store is known to be unused.
         assert_eq!(Saved::OtherVersion.stores_in_use(), None);
@@ -1215,5 +1326,154 @@ mod tests {
             Saved::Record(oauth_record()).stores_in_use(),
             Some(Some(STORE))
         );
+    }
+
+    /// A store's databases, as the browser lists them.
+    fn databases_of(store: &str) -> Vec<String> {
+        vec![
+            store.to_owned(),
+            format!("{store}::matrix-sdk-crypto"),
+            format!("{store}::event-cache"),
+        ]
+    }
+
+    /// A new login over a saved session that could not be opened (another version's, a
+    /// damaged one, or one whose stores would not open) sets it aside with its
+    /// passphrase: the next start deletes none of its stores, and logging out does.
+    #[test]
+    fn a_new_login_over_a_saved_session_keeps_it_and_its_stores_until_a_logout() {
+        let mut names = databases_of(STORE);
+        names.extend(databases_of(OTHER));
+        for saved in [
+            r#"{"version":99,"store":"mr-00112233445566778899aabb"}"#.to_owned(),
+            "not json".to_owned(),
+            serde_json::to_string(&oauth_record()).unwrap(),
+        ] {
+            let local = MemoryKv::default();
+            local.set(RECORD, &saved).unwrap();
+            local.set(PASSPHRASE, "old-passphrase").unwrap();
+            // The new login: the old one set aside, then its own record written.
+            assert_eq!(set_aside(&local), Ok(Some(1)));
+            let mut new = oauth_record();
+            new.store = OTHER.to_owned();
+            new.device = "DEVICEB".to_owned();
+            write_new(&local, &new, "new-passphrase").unwrap();
+            assert_eq!(read_back(&local).store, OTHER);
+            let (record, passphrase) = previous_keys(1);
+            assert_eq!(local.get(&record).as_deref(), Some(saved.as_str()));
+            assert_eq!(local.get(&passphrase).as_deref(), Some("old-passphrase"));
+            // The next start deletes nothing of the old stores.
+            let unused = match stores_kept(&local) {
+                Some(keep) => unused_databases(&names, &keep),
+                None => Vec::new(),
+            };
+            assert!(unused.is_empty(), "{unused:?}");
+            // A second new login takes the next place.
+            assert_eq!(set_aside(&local), Ok(Some(2)));
+            // Logging out discards them all: the next start deletes every store.
+            remove(&local);
+            remove_previous(&local);
+            assert_eq!(stores_kept(&local), Some(Vec::new()));
+            assert_eq!(unused_databases(&names, &[]), names);
+        }
+    }
+
+    #[test]
+    fn a_set_aside_that_cannot_be_made_changes_nothing() {
+        // As many as the terminal keeps.
+        assert_eq!(PREVIOUS_MOST, crate::storage::ASIDE_MOST);
+        // Nothing saved: nothing to set aside.
+        let local = MemoryKv::default();
+        assert_eq!(set_aside(&local), Ok(None));
+        local.set(PASSPHRASE, "lone").unwrap();
+        assert_eq!(set_aside(&local), Ok(None));
+        // Every place taken: the login is not kept, and no place is written over.
+        let local = MemoryKv::default();
+        oauth_record().write(&local).unwrap();
+        local.set(PASSPHRASE, "old-passphrase").unwrap();
+        for n in 1..=PREVIOUS_MOST {
+            assert_eq!(set_aside(&local), Ok(Some(n)));
+        }
+        let everything = |kv: &MemoryKv| {
+            let mut names = vec![RECORD.to_owned(), PASSPHRASE.to_owned()];
+            for n in 1..=PREVIOUS_MOST + 1 {
+                let (record, passphrase) = previous_keys(n);
+                names.extend([record, passphrase]);
+            }
+            names
+                .into_iter()
+                .map(|name| kv.get(&name))
+                .collect::<Vec<_>>()
+        };
+        let before = everything(&local);
+        assert_eq!(set_aside(&local), Err(NotSetAside::Full));
+        assert_eq!(everything(&local), before);
+        // A copy whose login was not kept goes again.
+        unset_aside(&local, 3);
+        assert_eq!(set_aside(&local), Ok(Some(3)));
+        // The browser refuses to keep it: nothing half-written is left.
+        let refusing = NoPrevious::default();
+        oauth_record().write(&refusing.0).unwrap();
+        refusing.0.set(PASSPHRASE, "old-passphrase").unwrap();
+        assert_eq!(set_aside(&refusing), Err(NotSetAside::Refused));
+        let (record, passphrase) = previous_keys(1);
+        assert_eq!(refusing.get(&record), None);
+        assert_eq!(refusing.get(&passphrase), None);
+    }
+
+    /// Refuses the set-aside passphrase, as a full storage might.
+    #[derive(Default)]
+    struct NoPrevious(MemoryKv);
+
+    impl Kv for NoPrevious {
+        fn get(&self, name: &str) -> Option<String> {
+            self.0.get(name)
+        }
+        fn set(&self, name: &str, value: &str) -> Result<(), Refused> {
+            if name.starts_with(PREVIOUS) && name.ends_with(".passphrase") {
+                return Err(Refused);
+            }
+            self.0.set(name, value)
+        }
+        fn remove(&self, name: &str) {
+            self.0.remove(name);
+        }
+    }
+
+    /// An error as the SDK's IndexedDB stores give it, around the browser's exception.
+    #[derive(Debug)]
+    struct Wrapped(&'static str, Option<Box<Wrapped>>);
+
+    impl std::fmt::Display for Wrapped {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+
+    impl std::error::Error for Wrapped {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            self.1.as_deref().map(|inner| inner as _)
+        }
+    }
+
+    #[test]
+    fn stores_of_a_newer_version_are_told_from_other_failures() {
+        let direct = Wrapped(
+            "DomException VersionError (0): The requested version (1) is less than the existing version (3).",
+            None,
+        );
+        assert!(written_by_newer(&direct));
+        let nested = Wrapped(
+            "the state store failed",
+            Some(Box::new(Wrapped("DomException VersionError (0): …", None))),
+        );
+        assert!(written_by_newer(&nested));
+        for other in [
+            "DomException UnknownError (0): Connection to Indexed Database server lost.",
+            "DomException QuotaExceededError (22): …",
+            "failed to load store cipher",
+        ] {
+            assert!(!written_by_newer(&Wrapped(other, None)), "{other}");
+        }
     }
 }

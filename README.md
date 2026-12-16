@@ -630,6 +630,10 @@ There is no command that lists or removes profiles; a profile is its two folders
   copy of its `session.json`. To use it again, quit and move it back in place of
   `store` and `session.json`. A session the server ended keeps its store and key the
   same way until the next login. **Log out** deletes the set-aside stores with the rest.
+  The browser app keeps them too (in the browser's storage for the page, up to 20),
+  though it has no way yet to open one again. A session written by a newer matrix-rat
+  is left alone: the login screen offers only **Try again**, and says to use the newer
+  version.
 
 ## Good to know
 
