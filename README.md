@@ -932,7 +932,9 @@ There is no command that lists or removes profiles; a profile is its two folders
   recording then waits in the chat it was begun in. `Esc` (with no popup open, while
   still recording), logging out and quitting throw it away. At 5 minutes it stops by
   itself and is kept. One plays nothing while recording: a sound that plays (including a
-  waiting voice message) is stopped first. The sound passes from the recorder program
+  waiting voice message) is stopped first. A recorder that stops giving sound for 5
+  seconds (a microphone unplugged) ends the recording, and it is kept; so does one that
+  gives too little to fill it in time. The sound passes from the recorder program
   through matrix-rat to the encoder in memory, and is written once at the end to a file
   readable by you only, in the same temporary folder as played sounds; that file is
   removed when the voice message is sent or taken off. The room gets an Ogg/Opus file
