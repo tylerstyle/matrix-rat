@@ -2296,6 +2296,34 @@ mod tests {
         }
     }
 
+    /// The fuzz harness found `"ƹFƹ"` panicking on 1.7.0: five bytes, so the test for
+    /// `alt-` cut it after four, inside the second `ƹ`. Every spot of a modifier's name
+    /// gets a character of two, three and four bytes here, so no cut lands inside one.
+    #[test]
+    fn a_key_with_a_wide_character_where_a_modifier_ends_is_refused_without_a_panic() {
+        assert!(parse_key(Global, "ƹFƹ").is_err());
+        let mut specs = vec![
+            "ƹ-a".to_owned(),
+            "fƹ".to_owned(),
+            "Fƹ1".to_owned(),
+            "ctrl-ƹFƹ".to_owned(),
+        ];
+        for name in ["ctrl-", "alt-", "shift-"] {
+            for at in 0..=name.len() {
+                for wide in ['ƹ', '€', '𝄞'] {
+                    let (head, tail) = name.split_at(at);
+                    specs.push(format!("{head}{wide}{tail}a"));
+                    specs.push(format!("{head}{wide}"));
+                    specs.push(format!("{wide}{head}{wide}{tail}{wide}"));
+                }
+            }
+        }
+        for spec in &specs {
+            // Some of these name a key and some do not; what counts is the answer.
+            let _ = parse_key(Global, spec);
+        }
+    }
+
     /// Binding, unbinding or resetting an action that cannot have a key panicked
     /// (`expect`); the editor never offers one, and now it changes nothing.
     #[test]
