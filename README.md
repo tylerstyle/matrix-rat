@@ -318,6 +318,11 @@ from the `@` completions always does.
 
 Unsent text stays with its room or thread and is still there after a restart (it is kept
 in the encrypted session store). A reply comes back as its text, without what it answered.
+A message you send stays stored that way until it is in the send queue, which keeps it
+across a restart too; one that could not get there (no connection, the message it answers
+could not be fetched) comes back into the composer, above anything written since, with
+the reason. Messages still waiting in the send queue from an earlier run go out once the
+app has caught up, without opening their room.
 To ignore or report someone, use the message menu (`m` or right-click) or Room info (`F4`, `Alt-I`);
 you can manage ignored users under **Settings → Ignored users** (`F2`). Where your room
 permissions allow, the message menu and Room info also let you pin or delete other members'
@@ -423,7 +428,8 @@ The palette (`Ctrl-P`) offers the same while a room warns.
   shown once, in groups of four: **Copy** (`c`), **Save as .txt** (`s`: a file only you
   can read, in the download folder unless you name another place, never over an
   existing file) and **I've saved it**, the only way to close it; until then neither
-  quitting nor the browser's Reload throws it away. While the key is being made, the
+  quitting nor the browser's Reload throws it away (an update started in another tab
+  waits for it too). While the key is being made, the
   first Quit (or Reload) waits and says so, and a second one within a few seconds
   leaves anyway, without the key. If matrix-rat ends some other way before
   **I've saved it** (killed, or a phone that drops the page), its next start says so
@@ -997,7 +1003,11 @@ There is no command that lists or removes profiles; a profile is its two folders
   while it still records sends nothing. It ends and is kept when you open another room or
   thread, open `$EDITOR`, close the chat, switch to another window or press `Ctrl-Z`; the
   recording then waits in the chat it was begun in. `Esc` (with no popup open, while
-  still recording), logging out and quitting throw it away. At 5 minutes it stops by
+  still recording) and logging out throw it away. Quitting would too, so the first Quit
+  (`Ctrl-Q`) only says so, and a second one within a few seconds leaves anyway. In the
+  browser the update's **Reload** asks the same way, an update started in another tab
+  waits until the voice message is sent or taken off, and closing the tab asks first.
+  At 5 minutes it stops by
   itself and is kept. One plays nothing while recording: a sound that plays (including a
   waiting voice message) is stopped first. A recorder that stops giving sound for 5
   seconds (a microphone unplugged) ends the recording, and it is kept; so does one that
