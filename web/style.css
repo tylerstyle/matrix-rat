@@ -700,7 +700,7 @@ body {
   display: flex;
   flex-direction: column;
   align-items: center;
-  justify-content: center;
+  justify-content: safe center;
   padding: 16px;
   text-align: center;
   background: color-mix(in srgb, var(--mr-bg) 94%, transparent);
@@ -716,11 +716,61 @@ body {
   color: var(--mr-on-primary);
   background: var(--mr-primary);
   border: 0;
+  border-radius: 4px;
   padding: 6px 16px;
   cursor: pointer;
 }
 #overlay button[hidden] {
   display: none;
+}
+#overlay-note[hidden],
+#overlay-hint[hidden],
+#overlay-actions[hidden] {
+  display: none;
+}
+#overlay-note {
+  margin: 12px 0 8px;
+  padding: 10px 14px;
+  max-width: min(56ch, 100%);
+  box-sizing: border-box;
+  overflow-x: auto;
+  text-align: left;
+  white-space: pre;
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--mr-fg);
+  background: var(--mr-surface);
+  border: 1px solid var(--mr-outline);
+  border-radius: 4px;
+  -webkit-user-select: text;
+  user-select: text;
+}
+#overlay-hint {
+  margin: 4px 0 12px;
+  max-width: min(56ch, 100%);
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--mr-muted);
+}
+#overlay-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  justify-content: center;
+  margin: 0 0 8px;
+}
+#overlay-clear {
+  color: var(--mr-fg);
+  background: var(--mr-surface-high);
+  border: 1px solid var(--mr-outline);
+}
+@media (pointer: coarse) {
+  #overlay-copy,
+  #overlay-clear {
+    min-height: 44px;
+    padding: 0 16px;
+  }
 }
 .noscript {
   padding: 16px;

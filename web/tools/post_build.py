@@ -325,13 +325,143 @@ LOADER_OLD_BROWSER_MSG = (
     "(Safari 16.4, Chrome 91, or Firefox 89 or later)."
 )
 LOADER_GENERIC_ERROR_MSG = "matrix-rat could not start. Reload the page to try again."
+CRASH_NOTE_STORAGE_KEY = "mr.crash_note"
+
+# Pure-JS crash-note overlay scaffold embedded in the external SHA-384 SRI loader so
+# Copy/Clear work even when Wasm has aborted, and later JS trap handlers (`H4`) can reuse
+# `window.__mrCrashOverlay` cleanly without touching inline scripts or innerHTML.
+CRASH_OVERLAY_SCAFFOLD_JS = f"""const CRASH_NOTE_KEY = {json.dumps(CRASH_NOTE_STORAGE_KEY)};
+const crashOverlay = (() => {{
+  const byId = (id) => document.getElementById(id);
+  const hideNote = () => {{
+    const note = byId("overlay-note");
+    const hint = byId("overlay-hint");
+    const actions = byId("overlay-actions");
+    const copyBtn = byId("overlay-copy");
+    if (note) {{
+      note.textContent = "";
+      note.hidden = true;
+    }}
+    if (hint) hint.hidden = true;
+    if (actions) actions.hidden = true;
+    if (copyBtn) copyBtn.textContent = "Copy note";
+  }};
+  const showNote = (noteText) => {{
+    if (typeof noteText !== "string" || !noteText) {{
+      hideNote();
+      return;
+    }}
+    const note = byId("overlay-note");
+    const hint = byId("overlay-hint");
+    const actions = byId("overlay-actions");
+    const copyBtn = byId("overlay-copy");
+    if (note) {{
+      note.textContent = noteText;
+      note.hidden = false;
+    }}
+    if (hint) hint.hidden = false;
+    if (actions) actions.hidden = false;
+    if (copyBtn) copyBtn.textContent = "Copy note";
+  }};
+  const saveNote = (noteText) => {{
+    if (typeof noteText !== "string" || !noteText) return false;
+    try {{
+      localStorage.setItem(CRASH_NOTE_KEY, noteText);
+      return true;
+    }} catch (_) {{
+      return false;
+    }}
+  }};
+  const clearNote = () => {{
+    try {{
+      localStorage.removeItem(CRASH_NOTE_KEY);
+    }} catch (_) {{}}
+    hideNote();
+  }};
+  const showStopped = (message, noteText) => {{
+    const bar = byId("bar");
+    const text = byId("overlay-text");
+    const button = byId("overlay-button");
+    const link = byId("overlay-link");
+    const overlay = byId("overlay");
+    if (bar) bar.hidden = false;
+    if (button) button.hidden = true;
+    if (text && typeof message === "string") text.textContent = message;
+    if (link) {{
+      link.textContent = "Reload";
+      link.setAttribute("href", location.href.split("#")[0]);
+      link.hidden = false;
+    }}
+    if (typeof noteText === "string" && noteText) {{
+      showNote(noteText);
+    }} else {{
+      hideNote();
+    }}
+    if (overlay) overlay.hidden = false;
+  }};
+  const selectNote = () => {{
+    const note = byId("overlay-note");
+    if (!note || typeof window.getSelection !== "function") return;
+    try {{
+      const range = document.createRange();
+      range.selectNodeContents(note);
+      const sel = window.getSelection();
+      if (sel) {{
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }}
+    }} catch (_) {{}}
+  }};
+  const copyBtn = byId("overlay-copy");
+  if (copyBtn) {{
+    copyBtn.addEventListener("click", () => {{
+      const note = byId("overlay-note");
+      const value = note ? note.textContent || "" : "";
+      if (!value) return;
+      const onFail = () => {{
+        selectNote();
+        copyBtn.textContent = "Copy failed";
+      }};
+      try {{
+        const cb = navigator.clipboard;
+        if (!cb || typeof cb.writeText !== "function") {{
+          onFail();
+          return;
+        }}
+        Promise.resolve(cb.writeText(value)).then(
+          () => {{
+            copyBtn.textContent = "Copied";
+          }},
+          onFail,
+        );
+      }} catch (_) {{
+        onFail();
+      }}
+    }});
+  }}
+  const clearBtn = byId("overlay-clear");
+  if (clearBtn) {{
+    clearBtn.addEventListener("click", clearNote);
+  }}
+  return Object.freeze({{
+    key: CRASH_NOTE_KEY,
+    showNote,
+    hideNote,
+    saveNote,
+    clearNote,
+    showStopped,
+  }});
+}})();
+window.__mrCrashOverlay = crashOverlay;
+"""
 
 
 def wrap_loader(raw_code: str) -> str:
     """Wraps trunk's module loader body in an async try/catch so browsers that lack
     WebAssembly SIMD (or fail to load the module) show #overlay via textContent instead
-    of leaving a blank page with an unhandled rejection. Static `import` statements stay
-    at module top level as required by ES modules."""
+    of leaving a blank page with an unhandled rejection, and wires pure-JS crash-note
+    Copy/Clear controls on #overlay (working even when Wasm has aborted). Static `import`
+    statements stay at module top level as required by ES modules."""
     imports: list[str] = []
     body: list[str] = []
     in_imports = True
@@ -349,6 +479,7 @@ def wrap_loader(raw_code: str) -> str:
     parts: list[str] = []
     if imports:
         parts.append("\n".join(imports))
+    parts.append(CRASH_OVERLAY_SCAFFOLD_JS)
     parts.append(
         "(async () => {\n"
         "  try {\n"
@@ -358,10 +489,16 @@ def wrap_loader(raw_code: str) -> str:
         "    if (overlay && !overlay.hidden) return;\n"
         '    const bar = document.getElementById("bar");\n'
         '    const text = document.getElementById("overlay-text");\n'
+        '    const link = document.getElementById("overlay-link");\n'
         "    if (bar) bar.hidden = false;\n"
         "    if (text) {\n"
         '      const oldBrowser = typeof WebAssembly === "undefined" || err instanceof WebAssembly.CompileError;\n'
         f"      text.textContent = oldBrowser ? {json.dumps(LOADER_OLD_BROWSER_MSG)} : {json.dumps(LOADER_GENERIC_ERROR_MSG)};\n"
+        "    }\n"
+        "    if (link) {\n"
+        '      link.textContent = "Reload";\n'
+        '      link.setAttribute("href", location.href.split("#")[0]);\n'
+        "      link.hidden = false;\n"
         "    }\n"
         "    if (overlay) overlay.hidden = false;\n"
         "  }\n"

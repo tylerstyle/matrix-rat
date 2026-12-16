@@ -1379,8 +1379,71 @@ class PrecompressTests(unittest.TestCase):
         self.assertIn("Chrome 91", wrapped)
         self.assertIn("Firefox 89", wrapped)
         # Never inject HTML or raw error text into the DOM.
-        for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML", "err.message", "String(err)"):
+        for forbidden in (
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "err.message",
+            "String(err)",
+            "err.stack",
+        ):
             self.assertNotIn(forbidden, wrapped)
+        # Pure-JS crash-note scaffold (P6) wires Copy/Clear and exposes __mrCrashOverlay.
+        for required in (
+            "mr.crash_note",
+            "overlay-note",
+            "overlay-hint",
+            "overlay-actions",
+            "overlay-copy",
+            "overlay-clear",
+            "navigator.clipboard",
+            "cb.writeText",
+            "localStorage.removeItem",
+            "window.__mrCrashOverlay",
+            'document.getElementById("overlay-link")',
+        ):
+            self.assertIn(required, wrapped)
+
+        # Verify generated ES module syntax with `node --check` when node is installed.
+        node = shutil.which("node")
+        if node is not None:
+            with tempfile.TemporaryDirectory() as td:
+                loader_js = Path(td) / "loader.mjs"
+                loader_js.write_text(wrapped, encoding="utf-8")
+                res = subprocess.run(
+                    [node, "--check", str(loader_js)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res.returncode, 0, msg=res.stderr)
+
+    def test_real_index_html_has_csp_clean_hidden_crash_note_overlay_elements(self) -> None:
+        html = (REPO_ROOT / "web" / "index.html").read_text(encoding="utf-8")
+        inspector = check_dist.IndexInspector()
+        inspector.feed(html)
+        inspector.close()
+        self.assertEqual(inspector.inline_handlers, [])
+        self.assertEqual(inspector.inline_style_attrs, [])
+        self.assertEqual(inspector.style_tags, 0)
+
+        by_id = {
+            attrs.get("id"): (tag, attrs)
+            for tag, attrs in inspector.events
+            if attrs.get("id")
+        }
+        self.assertEqual(by_id["overlay-note"][0], "pre")
+        self.assertIn("hidden", by_id["overlay-note"][1])
+        self.assertEqual(by_id["overlay-hint"][0], "p")
+        self.assertIn("hidden", by_id["overlay-hint"][1])
+        self.assertEqual(by_id["overlay-actions"][0], "div")
+        self.assertIn("hidden", by_id["overlay-actions"][1])
+        self.assertEqual(by_id["overlay-copy"][0], "button")
+        self.assertEqual(by_id["overlay-copy"][1].get("type"), "button")
+        self.assertEqual(by_id["overlay-clear"][0], "button")
+        self.assertEqual(by_id["overlay-clear"][1].get("type"), "button")
+        self.assertIn("Saved locally in this browser only", html)
+        self.assertIn("closes the tab for memory", html)
 
     def test_check_dist_requires_simd128_in_wasm_target_features(self) -> None:
         cases = [

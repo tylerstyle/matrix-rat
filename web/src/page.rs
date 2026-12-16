@@ -2,7 +2,8 @@
 //! top bar, the address's `?demo`, which links may be opened, where the page may go,
 //! where a panic happened.
 
-use matrix_rat_engine::engine::{HeldEvents, MatrixEvent, NotificationPermission};
+use matrix_rat_engine::engine::crash::{self, CrashPart};
+use matrix_rat_engine::engine::{HeldEvents, MatrixEvent, NotificationPermission, Platform};
 
 /// The tab's title while the `window_title` setting is off (and before the app's first
 /// one): `index.html`'s.
@@ -82,22 +83,31 @@ pub fn notification_permission(answer: Option<&str>) -> NotificationPermission {
     }
 }
 
-/// The file a panic happened in, without the directories before it: the path of a
-/// dependency's file starts with the home directory of whoever built it (as the
-/// terminal's panic hook has it, `shell::terminal::place`).
+/// The file a panic happened in, without the directories before it: delegates to the
+/// engine's centralized sanitizer (`crash::place`, `A7-4`) so terminal and browser share
+/// identical stripping of registry, git checkouts, `/build/source/`, `/nix/store/<hash>-`,
+/// and home directories.
 pub fn place(file: &str) -> &str {
-    if !file.starts_with('/') {
-        return file;
-    }
-    // `…/registry/src/<index>/<crate>-<version>/src/…`: from the crate on.
-    if let Some((_, rest)) = file.split_once("/registry/src/") {
-        return rest.split_once('/').map_or(rest, |(_, rest)| rest);
-    }
-    // `…/git/checkouts/<repository>-<hash>/<revision>/src/…`: from the repository on.
-    if let Some((_, rest)) = file.split_once("/git/checkouts/") {
-        return rest;
-    }
-    file.rsplit('/').next().unwrap_or(file)
+    crash::place(file)
+}
+
+/// Formats the sanitized local crash note saved to `localStorage` (`mr.crash_note`) and
+/// shown on `#overlay` when Rust panics in the browser Wasm module.
+pub fn format_crash_note(
+    build_meta: Option<&str>,
+    file: Option<&str>,
+    line: Option<u32>,
+    unix_secs: Option<u64>,
+) -> String {
+    crash::format_note(
+        Platform::Browser,
+        CrashPart::WebShell,
+        build_meta,
+        Some("wasm32-unknown-unknown"),
+        file,
+        line,
+        unix_secs,
+    )
 }
 
 /// Minimum interval between sync nudges on return from background (`visibilitychange`,
@@ -437,7 +447,41 @@ mod tests {
             ),
             "ratzilla-7e2b124d88432e8b/2f6f7ef/src/backend/dom.rs"
         );
+        assert_eq!(place("/build/source/web/src/start.rs"), "web/src/start.rs");
+        assert_eq!(
+            place("/nix/store/012345-matrix-rat/engine/src/app.rs"),
+            "engine/src/app.rs"
+        );
         assert_eq!(place("/home/someone/elsewhere/lib.rs"), "lib.rs");
+    }
+
+    #[test]
+    fn browser_crash_note_formats_strict_allowlisted_fields() {
+        let text = format_crash_note(
+            Some("1.7.0+717c556"),
+            Some("/nix/store/012345-matrix-rat/web/src/shell.rs"),
+            Some(88),
+            Some(1_797_430_925),
+        );
+        let parsed = crash::CrashNote::parse(&text).expect("valid browser crash note");
+        assert_eq!(parsed.platform, Platform::Browser);
+        assert_eq!(parsed.part, CrashPart::WebShell);
+        assert_eq!(parsed.build, "1.7.0+717c556");
+        assert_eq!(parsed.target, "wasm32-unknown-unknown");
+        assert_eq!(parsed.location, "web/src/shell.rs:88");
+        assert_eq!(parsed.when, "2026-12-16T14:22:05Z");
+
+        // Malformed `<meta name="build">` is ignored cleanly without leaking private text.
+        let bad = format_crash_note(
+            Some("secret@alice.org/bad"),
+            Some("/home/alice/secret/foo.rs"),
+            Some(7),
+            None,
+        );
+        assert!(!bad.contains("alice"), "{bad}");
+        let parsed = crash::CrashNote::parse(&bad).expect("fallback note still valid");
+        assert_eq!(parsed.location, "foo.rs:7");
+        assert_eq!(parsed.when, "unknown");
     }
 
     #[test]

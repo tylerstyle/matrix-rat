@@ -3,6 +3,7 @@
 
 use std::sync::atomic::Ordering;
 
+use matrix_rat_engine::engine::crash;
 use matrix_rat_engine::engine::{hand_over_oauth_answer, is_oauth_answer};
 use wasm_bindgen::prelude::wasm_bindgen;
 
@@ -79,15 +80,25 @@ fn install_panic_hook() {
         STOPPED.store(true, Ordering::Relaxed);
         // Another page (or this one, reloaded) may run the session now.
         lock::let_go_of_all();
-        match info.location() {
-            Some(at) => dom::log_kind(&format!(
+        let file = info.location().map(std::panic::Location::file);
+        let line = info.location().map(std::panic::Location::line);
+        match (file, line) {
+            (Some(file), Some(line)) => dom::log_kind(&format!(
                 "stopped by a panic at {}:{}",
-                page::place(at.file()),
-                at.line()
+                page::place(file),
+                line
             )),
-            None => dom::log_kind("stopped by a panic"),
+            _ => dom::log_kind("stopped by a panic"),
         }
-        dom::show_stopped("matrix-rat stopped.");
+        let note = page::format_crash_note(
+            dom::meta("build").as_deref(),
+            file,
+            line,
+            crash::now_utc_secs(),
+        );
+        // Quota/private-mode safe: ignores any `localStorage` error so the hook never double-panics.
+        dom::local_set(crash::STORAGE_KEY, &note);
+        dom::show_stopped_with_note("matrix-rat stopped.", &note);
         // The bar does not wait for sending to end; a waiting build is still offered.
         service_worker::on_stopped();
     }));
