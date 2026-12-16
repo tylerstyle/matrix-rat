@@ -34,10 +34,6 @@ mod write {
         io::Error::from(io::ErrorKind::Unsupported)
     }
 
-    pub fn write_new(_dir: &Path, _name: &str, _bytes: &[u8]) -> io::Result<PathBuf> {
-        Err(refused())
-    }
-
     /// Never made: [`NewFile::create`] refuses.
     pub enum NewFile {}
 
@@ -67,11 +63,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub use home::{display, resolve_dir};
+pub use write::NewFile;
 #[cfg(not(target_family = "wasm"))]
 pub use write::remove_active_partials_bounded;
 #[cfg(not(target_family = "wasm"))]
 pub use write::remove_leftovers;
-pub use write::{NewFile, write_new};
+// The browser saves through its downloads only (`SaveTo::Download`).
+#[cfg(not(target_family = "wasm"))]
+pub use write::write_new;
 
 use crate::text::sanitize_line;
 
