@@ -29,7 +29,7 @@ use matrix_rat_engine::engine::{
     Platform, PlayerEvent, PlayerUpdate, PushSubscribeFailure, PushSubscription, ReadyNotices,
     RecordUpdate, SecretStoreMode, Storage, StorageEstimate, SyncStatus, TextKind, UpdateBanner,
     VideoEvent, VideoUpdate, WorkerOptions, Zeroizing, browser_login_offered, draw,
-    install_syntaxes, interval, sleep_until, spawn_with, yield_turn,
+    install_syntaxes, interval, set_browser_write_fenced, sleep_until, spawn_with, yield_turn,
 };
 use ratzilla::CellSized;
 use ratzilla::DomBackend;
@@ -2577,10 +2577,43 @@ impl Shell {
         self.stop("Closed. Reload to start again.");
     }
 
-    /// Another page of matrix-rat took over (`lock`): this one runs nothing more, and
-    /// says so (`text`), with Reload. Its worker is told to stop ([`Self::worker_stopped`]).
+    /// Arms the browser session write fence synchronously (`H1` / `M1`) so `token_saver`,
+    /// `SaveDraft`, `UnknownToken`, and session storage helpers cannot write while this
+    /// page has given up `mr.worker`.
+    pub(crate) fn arm_write_fence(&self) {
+        set_browser_write_fenced(true);
+        if let Some(worker) = &self.worker {
+            worker.arm_write_fence();
+        }
+    }
+
+    /// Disarms the browser session write fence once `mr.worker` has been cleanly re-acquired
+    /// on `resume`.
+    pub(crate) fn disarm_write_fence(&self) {
+        set_browser_write_fenced(false);
+        if let Some(worker) = &self.worker {
+            worker.disarm_write_fence();
+        }
+    }
+
+    /// Another page of matrix-rat took over while this page still held `mr.worker`
+    /// (`lock`): flushes draft & tokens cleanly, stops worker, and shows `text`.
     pub(crate) fn lose(&self, text: &str) {
-        self.stop(text);
+        self.stop_inner(text, false, true);
+    }
+
+    /// Session ownership was already lost (e.g. taken over while frozen, `H1`): arms the
+    /// write fence, abandons the worker WITHOUT saving drafts, uploads, or tokens, and
+    /// shows `text` with Reload.
+    pub(crate) fn abandon(&self, text: &str) {
+        self.stop_inner(text, true, true);
+    }
+
+    /// Invoked by the pure-JS trap guard before releasing Web Locks (`M1`): arms the
+    /// write fence and abandons the worker WITHOUT touching the crash overlay (which JS
+    /// owns for the trap note).
+    pub(crate) fn abandon_for_trap(&self) {
+        self.stop_inner("", true, false);
     }
 
     pub(crate) fn on_update_prompt(&self, banner: UpdateBanner) {
@@ -2695,9 +2728,17 @@ impl Shell {
     }
 
     fn stop(&self, text: &str) {
+        self.stop_inner(text, false, true);
+    }
+
+    fn stop_inner(&self, text: &str, abandon: bool, show_overlay: bool) {
+        if abandon {
+            self.arm_write_fence();
+        }
         if self.closed.replace(true) {
             return;
         }
+        dom::unregister_crash_stop();
         self.cancel_glide();
         self.clear_badge();
         service_worker::set_listener(None);
@@ -2742,13 +2783,23 @@ impl Shell {
         self.field.clear_on_stop();
         if let Ok(mut app) = self.app.try_borrow_mut() {
             app.set_key_bar_latch(ModifierLatch::default());
-            app.shut_down_worker();
+            if abandon {
+                app.abandon_worker();
+            } else {
+                app.shut_down_worker();
+            }
         }
         // Also if the app was busy: the worker ends all the same.
         if let Some(worker) = &self.worker {
-            worker.shut_down();
+            if abandon {
+                worker.abandon();
+            } else {
+                worker.shut_down();
+            }
         }
-        dom::show_stopped(text);
+        if show_overlay {
+            dom::show_stopped(text);
+        }
         // Nothing is sent any more: the update prompt does not wait for it.
         service_worker::on_stopped();
     }

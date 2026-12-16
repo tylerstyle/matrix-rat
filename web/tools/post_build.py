@@ -404,10 +404,17 @@ const crashOverlay = (() => {{
   const byId = (id) => document.getElementById(id);
   let runNoteLocked = false;
   let stopped = false;
+  let stopHandler = null;
   const lockReleases = new Set();
   const mediaStreams = new Set();
   const mediaElements = new Set();
 
+  const registerStop = (fn) => {{
+    stopHandler = typeof fn === "function" ? fn : null;
+  }};
+  const unregisterStop = () => {{
+    stopHandler = null;
+  }};
   const registerLock = (releaseFn) => {{
     if (typeof releaseFn === "function") lockReleases.add(releaseFn);
   }};
@@ -561,19 +568,49 @@ const crashOverlay = (() => {{
     }}
   }};
 
-  // Always-run safe teardown (A7-8, A7-9): runs BEFORE any first-note-wins early return
-  // and from Rust's panic hook so Web Locks, secrets, soft keyboard, media, mic tracks,
-  // and beforeunload prompts are cleaned up without touching dead Wasm memory.
-  const teardown = () => {{
-    stopped = true;
-    try {{
-      window.onbeforeunload = null;
-    }} catch (_) {{}}
+  const releaseAllLocks = () => {{
     for (const release of Array.from(lockReleases)) {{
       lockReleases.delete(release);
       try {{
         release();
       }} catch (_) {{}}
+    }}
+  }};
+
+  // Always-run safe teardown (A7-8, A7-9, M1): runs BEFORE any first-note-wins early
+  // return and from Rust's panic hook. When a live Rust stop callback is registered
+  // (e.g. a JS-only error/unhandledrejection where Wasm is still alive), it fences and
+  // stops the worker BEFORE releasing Web Locks so two tabs cannot share IndexedDB; if
+  // Wasm is genuinely trapped/dead (call throws) or takes too long, locks are released
+  // immediately without touching dead Wasm memory.
+  const teardown = () => {{
+    stopped = true;
+    try {{
+      window.onbeforeunload = null;
+    }} catch (_) {{}}
+    let deferredLockRelease = false;
+    if (typeof stopHandler === "function") {{
+      const fn = stopHandler;
+      stopHandler = null;
+      try {{
+        const maybePromise = fn();
+        if (maybePromise && typeof maybePromise.then === "function") {{
+          deferredLockRelease = true;
+          let released = false;
+          const finishLocks = () => {{
+            if (released) return;
+            released = true;
+            releaseAllLocks();
+          }};
+          Promise.resolve(maybePromise).then(finishLocks, finishLocks);
+          if (typeof setTimeout === "function") setTimeout(finishLocks, 3000);
+        }}
+      }} catch (_) {{
+        deferredLockRelease = false;
+      }}
+    }}
+    if (!deferredLockRelease) {{
+      releaseAllLocks();
     }}
     try {{
       const secret = byId("field-secret");
@@ -938,6 +975,8 @@ const crashOverlay = (() => {{
     recordTrap,
     recordCrashLoop,
     teardown,
+    registerStop,
+    unregisterStop,
     registerLock,
     unregisterLock,
     registerMediaStream,

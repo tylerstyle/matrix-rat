@@ -1871,6 +1871,7 @@ impl Timelines {
             | MatrixCmd::NudgeSync
             | MatrixCmd::PauseSync
             | MatrixCmd::ResumeSync
+            | MatrixCmd::Abandon
             | MatrixCmd::Shutdown
             | MatrixCmd::Verification(_)
             | MatrixCmd::Manage(_)

@@ -28,7 +28,10 @@ pub const RETRY: &str = "Retry";
 pub const CANCEL: &str = "Cancel";
 /// Said by the page that was taken over from, which runs nothing more.
 pub const TAKEN_OVER: &str = "matrix-rat was opened in another tab or window; this page \
-     stopped.";
+     stopped. Reload to use it here.";
+/// Said by a frozen tab when it resumes after another tab took over the session (`H1`).
+pub const MOVED_TO_ANOTHER_TAB: &str =
+    "This session moved to another tab; this page stopped. Reload to use it here.";
 pub const NOT_TAKEN_OVER: &str = "The session could not be taken over from the other tab \
      or window.";
 /// The browser has Web Locks, but a request failed: the page cannot tell that it is the
@@ -370,6 +373,7 @@ mod tests {
             RETRY,
             CANCEL,
             TAKEN_OVER,
+            MOVED_TO_ANOTHER_TAB,
             NOT_TAKEN_OVER,
             NO_LOCK,
             ONE_TAB,

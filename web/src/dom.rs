@@ -225,6 +225,19 @@ pub(crate) fn unregister_crash_lock(release: &Function) {
     let _ = call_crash_overlay("unregisterLock", Some(release.as_ref()));
 }
 
+/// Registers a JS-callable Rust stop callback invoked BEFORE pure-JS trap teardown
+/// releases Web Locks (`M1`), so a JS-only error/rejection fences and stops the live
+/// worker before another tab can take `mr.worker`.
+pub(crate) fn register_crash_stop(handler: &Function) {
+    let _ = call_crash_overlay("registerStop", Some(handler.as_ref()));
+}
+
+/// Clears the JS-callable Rust stop callback (e.g. on normal stop or inside Rust's panic
+/// hook so teardown never re-enters a panicking Wasm instance).
+pub(crate) fn unregister_crash_stop() {
+    let _ = call_crash_overlay("unregisterStop", None);
+}
+
 /// Registers an active microphone `MediaStream` in the pure-JS teardown registry (`A7-9`).
 pub(crate) fn register_crash_media_stream(stream: &MediaStream) {
     let _ = call_crash_overlay("registerMediaStream", Some(stream.as_ref()));

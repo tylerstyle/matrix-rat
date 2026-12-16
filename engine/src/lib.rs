@@ -207,9 +207,12 @@ pub mod engine {
         MAX_VIDEO_THUMBNAIL_BYTES, SmallVersionBox, THUMBNAIL as UPLOAD_THUMBNAIL,
         small_version_box,
     };
-    // The browser's session: the account service's answer, at the page's start.
+    // The browser's session: the account service's answer, at the page's start, and the
+    // single-tab browser write fence (`H1` / `M1`).
     #[cfg(target_family = "wasm")]
-    pub use crate::matrix::{browser_login_offered, hand_over_oauth_answer, is_oauth_answer};
+    pub use crate::matrix::{
+        browser_login_offered, hand_over_oauth_answer, is_oauth_answer, set_browser_write_fenced,
+    };
     pub use crate::notify::{
         DueReminder, NotificationFailure, NotificationPermission, NotifyIcon, NotifyMode,
         reminder_title_and_text, title_and_text,

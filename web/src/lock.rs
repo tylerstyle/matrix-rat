@@ -10,9 +10,14 @@
 //! - [`WORKER`] is held while the page's worker runs: a page that took over waits for
 //!   the one it took over from to stop its worker (whose last act saves the session's
 //!   tokens) before its own opens the stores. On Page Lifecycle `freeze`, the frozen tab
-//!   pauses sync and releases [`WORKER`] while keeping [`PAGE`], so another tab's
-//!   `"Use here"` never deadlocks (`A1-8`, `A1-9`); on `resume`, the tab verifies
-//!   [`PAGE`] was not stolen and re-acquires [`WORKER`] before resuming sync.
+//!   arms the session write fence synchronously, pauses sync, and releases [`WORKER`]
+//!   while keeping [`PAGE`], so another tab's `"Use here"` never deadlocks (`A1-8`,
+//!   `A1-9`, `H1`). Note: Chromium's desktop automatic background-tab `FreezingPolicy`
+//!   ordinarily exempts pages holding Web Locks or blocking IndexedDB locks, though
+//!   explicit freezing (CDP, `chrome://discards`, Android background suspension) can
+//!   still fire `freeze`, and the write fence is required either way. On `resume`, the
+//!   tab checks [`PAGE`] before disarming the fence; if another tab took over, it
+//!   abandons its worker without touching IndexedDB or `mr.session`.
 //! - Waiting for [`WORKER`] (`Mode::Wait`) is bounded with `AbortController` + timeout,
 //!   offering Retry / Cancel instead of hanging forever (`A1-8`).
 //!
@@ -29,7 +34,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use js_sys::{Array, Function, Object, Promise, Reflect};
-use matrix_rat_engine::engine::{Instant, MatrixHandle, sleep_until};
+use matrix_rat_engine::engine::{Instant, MatrixHandle, set_browser_write_fenced, sleep_until};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
@@ -85,8 +90,86 @@ thread_local! {
     static GRANTED: RefCell<Vec<Function>> = const { RefCell::new(Vec::new()) };
     /// Active session ownership handle for Page Lifecycle `freeze` / `resume` (`A1-8`, `A1-9`).
     static ACTIVE_SESSION: RefCell<Option<ActiveLock>> = const { RefCell::new(None) };
+    /// JS-callable stop callback registered with `__mrCrashOverlay.registerStop` (`M1`).
+    static STOP_HANDLER: RefCell<Option<Closure<dyn FnMut() -> JsValue>>> = const { RefCell::new(None) };
     /// Monotonic sequence counter for `localStorage` peer-bus frames.
     static STORAGE_SEQ: Cell<u64> = const { Cell::new(0) };
+}
+
+fn clear_trap_stop_handler() {
+    dom::unregister_crash_stop();
+    STOP_HANDLER.with(|slot| {
+        if let Ok(mut slot) = slot.try_borrow_mut() {
+            *slot = None;
+        }
+    });
+}
+
+fn install_trap_stop_handler_web_locks(here: &Rc<Here>) {
+    clear_trap_stop_handler();
+    let weak = Rc::downgrade(here);
+    let closure = Closure::<dyn FnMut() -> JsValue>::new(move || {
+        STOPPED.store(true, Ordering::SeqCst);
+        set_browser_write_fenced(true);
+        let Some(here) = weak.upgrade() else {
+            return JsValue::UNDEFINED;
+        };
+        here.lost.set(true);
+        here.lose_started.set(true);
+        here.abort_pending_wait();
+        let shell = here.shell.try_borrow_mut().ok().and_then(|mut s| s.take());
+        let Some(shell) = shell else {
+            return JsValue::UNDEFINED;
+        };
+        shell.abandon_for_trap();
+        let Some((done, resolve)) = resolvable() else {
+            return JsValue::UNDEFINED;
+        };
+        wasm_bindgen_futures::spawn_local(async move {
+            shell.worker_stopped().await;
+            let _ = resolve.call0(&JsValue::NULL);
+        });
+        done.into()
+    });
+    dom::register_crash_stop(closure.as_ref().unchecked_ref());
+    STOP_HANDLER.with(|slot| {
+        if let Ok(mut slot) = slot.try_borrow_mut() {
+            *slot = Some(closure);
+        }
+    });
+}
+
+fn install_trap_stop_handler_peer(peer: &Rc<PeerSession>) {
+    clear_trap_stop_handler();
+    let weak = Rc::downgrade(peer);
+    let closure = Closure::<dyn FnMut() -> JsValue>::new(move || {
+        STOPPED.store(true, Ordering::SeqCst);
+        set_browser_write_fenced(true);
+        let Some(peer) = weak.upgrade() else {
+            return JsValue::UNDEFINED;
+        };
+        peer.lost.set(true);
+        let shell = peer.shell.try_borrow_mut().ok().and_then(|mut s| s.take());
+        peer.transport.close();
+        let Some(shell) = shell else {
+            return JsValue::UNDEFINED;
+        };
+        shell.abandon_for_trap();
+        let Some((done, resolve)) = resolvable() else {
+            return JsValue::UNDEFINED;
+        };
+        wasm_bindgen_futures::spawn_local(async move {
+            shell.worker_stopped().await;
+            let _ = resolve.call0(&JsValue::NULL);
+        });
+        done.into()
+    });
+    dom::register_crash_stop(closure.as_ref().unchecked_ref());
+    STOP_HANDLER.with(|slot| {
+        if let Ok(mut slot) = slot.try_borrow_mut() {
+            *slot = Some(closure);
+        }
+    });
 }
 
 fn track_granted(release: &Function) {
@@ -110,6 +193,7 @@ fn untrack_granted(release: &Function) {
 /// The panic hook's: lets go of every lock this page holds, so that another page (or this
 /// one, reloaded) can run the session. The module runs nothing more after a panic.
 pub(crate) fn let_go_of_all() {
+    clear_trap_stop_handler();
     GRANTED.with(|granted| {
         if let Ok(mut granted) = granted.try_borrow_mut() {
             for release in granted.drain(..) {
@@ -397,9 +481,13 @@ impl Here {
     }
 
     /// Stops this page cleanly after [`PAGE`] was stolen (idempotent across `watch()` and
-    /// `on_resume()`). Never resumes sync or touches IndexedDB.
+    /// `on_resume()`). If this page already gave up `mr.worker` (e.g. on `freeze`), it
+    /// stays write-fenced and abandons its worker WITHOUT saving drafts or tokens (`H1`).
     async fn stop_taken_over(&self) {
         self.lost.set(true);
+        let prev_state = self.freeze.get().state();
+        let already_released_worker =
+            self.worker.borrow().is_none() || !matches!(prev_state, tab_lock::FreezeState::Running);
         let mut tracker = self.freeze.get();
         let _ = tracker.on_page_stolen();
         self.freeze.set(tracker);
@@ -407,16 +495,27 @@ impl Here {
         if self.lose_started.replace(true) {
             return;
         }
+        clear_trap_stop_handler();
+        let message = if already_released_worker {
+            set_browser_write_fenced(true);
+            page::MOVED_TO_ANOTHER_TAB
+        } else {
+            page::TAKEN_OVER
+        };
         dom::log_kind("matrix-rat was opened in another tab or window: this page stopped");
         let shell = self.shell.borrow_mut().take();
         match shell {
             Some(shell) => {
-                shell.lose(page::TAKEN_OVER);
+                if already_released_worker {
+                    shell.abandon(message);
+                } else {
+                    shell.lose(message);
+                }
                 shell.worker_stopped().await;
             }
             None => {
                 notify_dom::set_ownership_pending(false);
-                dom::show_stopped(page::TAKEN_OVER);
+                dom::show_stopped(message);
                 service_worker::on_stopped();
             }
         }
@@ -427,14 +526,16 @@ impl Here {
     }
 }
 
-/// Called synchronously from `document`'s `"freeze"` listener (`A1-8`, `A1-9`).
-/// Flushes drafts, pauses sync, and releases `mr.worker` while keeping `mr.page` so
-/// another tab's `"Use here"` can take over immediately without deadlocking.
+/// Called synchronously from `document`'s `"freeze"` listener (`A1-8`, `A1-9`, `H1`).
+/// Arms the session write fence synchronously (preventing `token_saver`, `SaveDraft`,
+/// `UnknownToken`, or shutdown from mutating shared `mr.session`/IndexedDB), pauses sync,
+/// and releases `mr.worker` while keeping `mr.page` so another tab's `"Use here"` never
+/// deadlocks. (Drafts were already flushed on `visibilitychange:hidden` before freeze.)
 pub(crate) fn on_freeze(shell: &Rc<Shell>) {
     if shell.stopped() {
         return;
     }
-    shell.run(Work::FlushDraft);
+    shell.arm_write_fence();
     shell.run(Work::PauseSync);
     let active = ACTIVE_SESSION.with(|slot| {
         slot.try_borrow().ok().and_then(|slot| {
@@ -536,6 +637,7 @@ pub(crate) fn on_resume(shell: &Rc<Shell>) {
                                     *here.worker.borrow_mut() = Some(worker);
                                 }
                                 if !shell.stopped() {
+                                    shell.disarm_write_fence();
                                     dom::log_kind(
                                         "page resumed: re-acquired worker lock and resumed sync",
                                     );
@@ -565,15 +667,17 @@ pub(crate) fn on_resume(shell: &Rc<Shell>) {
             if peer.was_stolen() {
                 let peer = peer.clone();
                 wasm_bindgen_futures::spawn_local(async move {
-                    peer.stop_taken_over(false).await;
+                    peer.stop_taken_over(false, true).await;
                 });
             } else {
+                shell.disarm_write_fence();
                 shell.run(Work::ResumeSync);
                 shell.nudge_sync();
             }
         }
         None => {
             // `?demo` or unsupported single-tab mode: safe to resume/nudge sync directly.
+            shell.disarm_write_fence();
             shell.run(Work::ResumeSync);
             shell.nudge_sync();
         }
@@ -707,6 +811,7 @@ async fn go(page: Held, fonts: Option<Promise>) {
         Ok(shell) => {
             *here.worker.borrow_mut() = Some(worker);
             *here.shell.borrow_mut() = Some(shell);
+            install_trap_stop_handler_web_locks(&here);
             ACTIVE_SESSION.with(|slot| {
                 *slot.borrow_mut() = Some(ActiveLock::WebLocks(here.clone()));
             });
@@ -890,23 +995,34 @@ impl PeerSession {
             )
     }
 
-    async fn stop_taken_over(&self, notify_stealer: bool) {
+    async fn stop_taken_over(&self, notify_stealer: bool, abandon: bool) {
         if self.lost.replace(true) {
             return;
         }
+        clear_trap_stop_handler();
         dom::log_kind("matrix-rat was opened in another tab or window: this page stopped");
         if notify_stealer {
             self.transport.send(&PeerMsg::Stopping(self.tab_id.clone()));
         }
+        let message = if abandon {
+            set_browser_write_fenced(true);
+            page::MOVED_TO_ANOTHER_TAB
+        } else {
+            page::TAKEN_OVER
+        };
         let shell = self.shell.borrow_mut().take();
         match shell {
             Some(shell) => {
-                shell.lose(page::TAKEN_OVER);
+                if abandon {
+                    shell.abandon(message);
+                } else {
+                    shell.lose(message);
+                }
                 shell.worker_stopped().await;
             }
             None => {
                 notify_dom::set_ownership_pending(false);
-                dom::show_stopped(page::TAKEN_OVER);
+                dom::show_stopped(message);
                 service_worker::on_stopped();
             }
         }
@@ -1097,7 +1213,7 @@ async fn start_peer_owner(tab_id: String, transport: PeerTransport, fonts: Optio
                 OwnerReaction::YieldToStealer => {
                     let peer = peer.clone();
                     wasm_bindgen_futures::spawn_local(async move {
-                        peer.stop_taken_over(true).await;
+                        peer.stop_taken_over(true, false).await;
                     });
                 }
             }
@@ -1112,6 +1228,7 @@ async fn start_peer_owner(tab_id: String, transport: PeerTransport, fonts: Optio
     match start_shell(false) {
         Ok(shell) => {
             *session.shell.borrow_mut() = Some(shell);
+            install_trap_stop_handler_peer(&session);
             ACTIVE_SESSION.with(|slot| {
                 *slot.borrow_mut() = Some(ActiveLock::Peer(session.clone()));
             });

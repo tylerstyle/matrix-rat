@@ -10,6 +10,7 @@
 //! code or state either.
 
 use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
@@ -109,6 +110,22 @@ const WAIT: Duration = Duration::from_secs(30);
 /// Total time budget for best-effort logout of the phase 1 test build's device at first
 /// start: short so an unreachable old homeserver never stalls startup.
 const LEFTOVER_LOGOUT_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// Process-wide write fence for single-tab browser sessions (`H1` / `M1`): once armed
+/// (on Page Lifecycle `freeze`, takeover after freeze, or a fatal JS trap before releasing
+/// `mr.worker`), this page never writes to `mr.session` or `mr.passphrase` again until
+/// explicitly disarmed after cleanly re-acquiring `mr.worker` on `resume`.
+static BROWSER_WRITE_FENCED: AtomicBool = AtomicBool::new(false);
+
+/// Arms or disarms the browser session write fence (`H1` / `M1`).
+pub fn set_browser_write_fenced(fenced: bool) {
+    BROWSER_WRITE_FENCED.store(fenced, Ordering::SeqCst);
+}
+
+/// Whether this page is currently fenced from writing `mr.session` or `mr.passphrase`.
+pub fn is_browser_write_fenced() -> bool {
+    BROWSER_WRITE_FENCED.load(Ordering::SeqCst)
+}
 
 thread_local! {
     /// The account service's answer (the page's query), from the shell, for the next
@@ -1338,6 +1355,9 @@ async fn whoami(
 /// Writes the soft-logout mark into the record: a reload still asks to log in again,
 /// keeping the device and the stores.
 pub async fn mark_soft_logout(_paths: &Paths, active: &ActiveSession) -> Result<()> {
+    if is_browser_write_fenced() {
+        return Ok(());
+    }
     let local = local()?;
     match record::read(&local) {
         Saved::Record(mut saved)
@@ -1361,6 +1381,9 @@ pub async fn save_tokens(
     _in_keyring: bool,
     _keyring_profile: Option<&str>,
 ) -> Result<()> {
+    if is_browser_write_fenced() {
+        return Ok(());
+    }
     let local = local()?;
     let (Some(meta), Some(tokens)) = (client.session_meta(), client.session_tokens()) else {
         return Ok(());
@@ -1383,6 +1406,9 @@ pub async fn save_tokens(
 /// until a login sets them aside or a logout deletes them; a login by the browser left
 /// under way goes.
 pub async fn forget(_paths: &Paths, _target: Option<&ReauthTarget>) {
+    if is_browser_write_fenced() {
+        return;
+    }
     let local = PageStorage::local();
     if let Some(local) = local.as_ref() {
         record::keep_ended(local);
@@ -1394,6 +1420,9 @@ pub async fn forget(_paths: &Paths, _target: Option<&ReauthTarget>) {
 /// page closed meanwhile keeps nothing of the session (its stores go at the next start).
 /// Nothing is set aside: it is being logged out.
 pub async fn drop_before_logout(_paths: &Paths, target: &ReauthTarget) {
+    if is_browser_write_fenced() {
+        return;
+    }
     let local = PageStorage::local();
     if let Some(local) = local.as_ref() {
         record::drop_for_logout(local, &target.user_id);
@@ -1415,6 +1444,9 @@ fn forget_under_way(local: Option<&PageStorage>) {
 /// keeps its databases open until the page goes, so the app reloads the page
 /// (`OsRequest::Reload`) and its start deletes them.
 pub async fn clear(_paths: &Paths, target: Option<&ReauthTarget>) {
+    if is_browser_write_fenced() {
+        return;
+    }
     let local = PageStorage::local();
     if let Some(local) = local.as_ref() {
         // Whose session this is: its sessions set aside go with it, those of other

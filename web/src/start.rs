@@ -82,9 +82,12 @@ static PANICKED: AtomicBool = AtomicBool::new(false);
 /// already.
 fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
-        // Always release locks and run safe DOM/media/secret teardown before any
-        // first-note-wins early return (`A7-9`, Browser N4).
+        // Always arm the write fence, unregister the JS stop callback, release locks, and
+        // run safe DOM/media/secret teardown before any first-note-wins early return
+        // (`A7-9`, `M1`, Browser N4).
         STOPPED.store(true, Ordering::SeqCst);
+        matrix_rat_engine::engine::set_browser_write_fenced(true);
+        dom::unregister_crash_stop();
         // Another page (or this one, reloaded) may run the session now.
         lock::let_go_of_all();
         dom::js_crash_teardown();
