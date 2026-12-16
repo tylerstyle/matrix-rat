@@ -286,43 +286,85 @@ mod tests {
         assert_eq!(format!("{:?}", Zone::Local), "Local");
     }
 
-    /// The browser's clippy configuration bans std's clocks, which this module replaces
-    /// there; on the terminal they are the same types, so the ban lives in a file of its
-    /// own. That file must stay the workspace's rules plus the two bans: a rule added to
-    /// clippy.toml alone would go unchecked for the browser.
-    #[test]
-    fn the_browser_clippy_rules_are_the_workspace_rules_and_the_clock_bans() {
-        fn rules(text: &str) -> Vec<&str> {
-            text.lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty() && !line.starts_with('#'))
-                .collect()
-        }
-        let workspace = rules(include_str!("../../clippy.toml"));
-        let mut browser = rules(include_str!("../../scripts/wasm32/clippy.toml"));
-        let methods = browser
+    /// The lines of a clippy configuration that say something.
+    fn rules(text: &str) -> Vec<&str> {
+        text.lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .collect()
+    }
+
+    /// The rules of `text` with each of `bans` taken out of its list of banned methods;
+    /// the error says which ban is missing from that list.
+    fn without_bans<'a>(text: &'a str, bans: &[&str]) -> Result<Vec<&'a str>, String> {
+        let mut rules = rules(text);
+        let methods = rules
             .iter()
             .position(|line| *line == "disallowed-methods = [")
-            .expect("a list of banned methods");
-        let end = methods
-            + browser
+            .ok_or("no list of banned methods")?;
+        let mut end = methods
+            + rules
                 .iter()
                 .skip(methods)
                 .position(|line| *line == "]")
-                .expect("the end of the list");
-        for clock in ["std::time::Instant::now", "std::time::SystemTime::now"] {
-            let ban = format!("{{ path = \"{clock}\",");
-            let at = browser
+                .ok_or("no end of the list")?;
+        for method in bans {
+            let ban = format!("{{ path = \"{method}\",");
+            let at = rules
                 .iter()
                 .position(|line| line.starts_with(&ban))
-                .unwrap_or_else(|| panic!("no ban of {clock}"));
-            assert!(
-                methods < at && at < end,
-                "{clock} is banned outside the methods"
-            );
-            browser.remove(at);
+                .ok_or(format!("no ban of {method}"))?;
+            if !(methods < at && at < end) {
+                return Err(format!("{method} is banned outside the methods"));
+            }
+            rules.remove(at);
+            // The list is a line shorter: a ban written after its end must not slip in.
+            end -= 1;
         }
-        assert_eq!(browser, workspace);
+        Ok(rules)
+    }
+
+    /// The browser's clippy configuration bans std's clocks (`now`, and `elapsed`, which
+    /// reads the clock too), which this module replaces there; on the terminal they are
+    /// the same types, so the bans live in a file of their own. That file must stay the
+    /// workspace's rules plus the bans: a rule added to clippy.toml alone would go
+    /// unchecked for the browser.
+    #[test]
+    fn the_browser_clippy_rules_are_the_workspace_rules_and_the_clock_bans() {
+        let workspace = rules(include_str!("../../clippy.toml"));
+        let browser = without_bans(
+            include_str!("../../scripts/wasm32/clippy.toml"),
+            &[
+                "std::time::Instant::now",
+                "std::time::SystemTime::now",
+                "std::time::Instant::elapsed",
+                "std::time::SystemTime::elapsed",
+            ],
+        );
+        assert_eq!(browser, Ok(workspace.clone()));
         assert!(!workspace.iter().any(|line| line.contains("std::time::")));
+    }
+
+    /// The end of the list was taken once: with two bans removed before it, a third
+    /// written just after the list was taken as in it (found in review).
+    #[test]
+    fn a_ban_after_the_list_of_banned_methods_does_not_count() {
+        let text = "disallowed-methods = [\n\
+                    { path = \"a\", reason = \"\" },\n\
+                    { path = \"b\", reason = \"\" },\n\
+                    ]\n\
+                    { path = \"c\", reason = \"\" },\n";
+        assert_eq!(
+            without_bans(text, &["a", "b"]),
+            Ok(vec![
+                "disallowed-methods = [",
+                "]",
+                "{ path = \"c\", reason = \"\" },"
+            ])
+        );
+        assert_eq!(
+            without_bans(text, &["a", "b", "c"]),
+            Err("c is banned outside the methods".to_owned())
+        );
     }
 }
