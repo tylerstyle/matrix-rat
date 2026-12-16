@@ -25,9 +25,12 @@
 # SMOKE_DEBUG_PORT (9233), on 127.0.0.1 only.
 # Optional: SMOKE_OAUTH_HOMESERVER=https://127.0.0.1:8448 runs the OAuth login against
 # check/oauth-servers.sh (Synapse + MAS, started separately), e.g. with SMOKE_ONLY=oauth.
+# Optional: SMOKE_DIST (default: dist) selects another built output directory, e.g. for
+# the opt-in real-panic smoke build (`check/crash-panic.sh`, `--features test-crash-hook`).
 set -euo pipefail
 cd "$(dirname "$0")/.."
-[ -f dist/index.html ] || { echo "smoke: build first (trunk build)" >&2; exit 2; }
+dist_dir="${SMOKE_DIST:-dist}"
+[ -f "$dist_dir/index.html" ] || { echo "smoke: build first (trunk build)" >&2; exit 2; }
 http_port="${SMOKE_HTTP_PORT:-8093}"
 other_port="${SMOKE_OTHER_PORT:-8094}"
 debug_port="${SMOKE_DEBUG_PORT:-9233}"
@@ -60,7 +63,7 @@ EOF
 # dist/ as GitHub Pages serves it, and the addresses of the checks (check/serve.py): the
 # frame check, a page outside the worker's files, the homeserver's stand-in, another
 # origin, and the next build.
-python3 -I check/serve.py "$PWD/dist" "$http_port" "$other_port" "$next" >/dev/null 2>&1 &
+python3 -I check/serve.py "$PWD/$dist_dir" "$http_port" "$other_port" "$next" >/dev/null 2>&1 &
 server=$!
 
 # `plain.test` is this same server under a name that is not localhost: a page on plain

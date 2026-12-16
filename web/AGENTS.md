@@ -13,6 +13,10 @@ Browser shell around `matrix-rat-engine`, compiled to `wasm32-unknown-unknown` w
 - **Release bundle**: inside `web/shell.nix`:
   `cd web && trunk build --release --cargo-profile web`
 - **Headless Chromium suite**: `web/check/smoke.sh` (`SMOKE_ONLY=<part>` for one part; syntax-check edits with `node --check web/check/smoke.mjs`).
+- **Opt-in real-Wasm panic smoke** (`test-crash-hook`, disabled in normal builds and rejected by `tools/check_dist.py`):
+  - Wasm clippy: `CLIPPY_CONF_DIR=scripts/wasm32 cargo clippy --target wasm32-unknown-unknown -p matrix-rat-engine -p matrix-rat-web --features test-crash-hook --lib -- -D warnings`
+  - Build & run (from `web/` inside `web/shell.nix`, into its own `dist-crash/`):
+    `trunk build --release --cargo-profile web --locked --features test-crash-hook --dist dist-crash && check/crash-panic.sh`
 
 ## Hard Browser Rules
 - **Exact tool & crate pins**: `wasm-bindgen` in `Cargo.lock`, `web/Cargo.toml` (`=0.2.130`), `web/Trunk.toml`, `web/shell.nix`, and `.forgejo/workflows/release.yml` must match exactly (checked by `check_versions.py`), as must `wasm_opt`.

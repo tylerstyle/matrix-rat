@@ -15320,16 +15320,24 @@ if (part("crash-note")) {
       await live.key("c", "KeyC", 67, 0, "c");
       await sleep(150);
       const modalClip = await live.eval("navigator.clipboard.readText()");
+      // Also click the modal's `[ Copy ]` button directly via pointer click (Browser #23).
+      await live.eval("navigator.clipboard.writeText('')");
+      const copyBtnPt = await live.find(" Copy ");
+      if (copyBtnPt) await live.click(copyBtnPt[0], copyBtnPt[1]);
+      await sleep(150);
+      const modalClickClip = await live.eval("navigator.clipboard.readText()");
+      const copiedToast = await live.waitText("Copied the crash note", 3000);
       await live.key("Escape", "Escape", 27);
       const modalClosed = await live.waitGone("Last crash note", 5000);
-      ok("crash-note: clicking View opens Modal::CrashNote with honest hint and 'c' copies exact note",
+      ok("crash-note: clicking View opens Modal::CrashNote with honest hint, 'c' and clicking Copy both copy exact note",
         syncedFirst && syncedAfter && pillShown && !!viewPt && modalOpened &&
         modalText.includes("web/src/shell.rs:123") &&
         modalText.includes("nothing is sent") &&
         modalText.includes("automatically.") &&
         modalText.includes("no note can be saved.") &&
-        modalClip === sampleNote && modalClosed,
-        `viewPt=${!!viewPt}, open=${modalOpened}, clipOk=${modalClip === sampleNote}, closed=${modalClosed}`);
+        modalClip === sampleNote && !!copyBtnPt && modalClickClip === sampleNote &&
+        copiedToast && modalClosed,
+        `viewPt=${!!viewPt}, open=${modalOpened}, keyClip=${modalClip === sampleNote}, clickPt=${!!copyBtnPt}, clickClip=${modalClickClip === sampleNote}, toast=${copiedToast}, closed=${modalClosed}`);
 
       // Doctor shows Last crash section and stays strictly read-only.
       await live.key("p", "KeyP", 80, 2);
@@ -15445,6 +15453,20 @@ if (only === "crash-note-panic") {
         }
       })()`);
       await sleep(150);
+      const firstStored = await page.eval("localStorage.getItem('mr.crash_note')");
+      // Finding #3 (browser): wait >1s so `when:` would advance, then trigger a SECOND
+      // Rust panic in the same tab. `PANICKED` latch must keep the first note byte-for-byte
+      // unchanged and emit zero extra panic console lines.
+      await sleep(1100);
+      const trapped2 = await page.eval(`(() => {
+        try {
+          window.wasmBindings.test_crash_hook_panic();
+          return { trapped: false, name: '' };
+        } catch (err) {
+          return { trapped: true, name: String(err?.name || 'Error') };
+        }
+      })()`);
+      await sleep(150);
       const afterPanic = await page.eval(`(() => {
         const rectOf = (id) => {
           const r = document.getElementById(id).getBoundingClientRect();
@@ -15493,10 +15515,12 @@ if (only === "crash-note-panic") {
         !afterPanic.noteText.includes("@alice") &&
         !afterPanic.noteText.includes("/home/alice");
 
-      ok("crash-note-panic: real Rust panic saves note, shows #overlay-note === mr.crash_note, locks against overwrite, Copy/Clear work with dead Wasm, and console logs only location",
-        trapped.trapped && afterPanic.overlayShown && afterPanic.overlayRole === "alert" &&
+      ok("crash-note-panic: real Rust panic saves note, double-panic keeps first note byte-for-byte & 1 log line, Copy/Clear work with dead Wasm",
+        trapped.trapped && trapped2.trapped &&
+        firstStored === afterPanic.stored && firstStored === afterPanic.noteText &&
+        afterPanic.overlayShown && afterPanic.overlayRole === "alert" &&
         afterPanic.recordedAttr === "1" && afterPanic.noteShown && afterPanic.hintShown &&
-        afterPanic.actionsShown && afterPanic.stored === afterPanic.noteText &&
+        afterPanic.actionsShown &&
         afterPanic.noteText.startsWith("matrix-rat crash note\n") &&
         afterPanic.noteText.includes("part: web-shell\n") &&
         afterPanic.noteText.includes("where: web/src/start.rs:") &&
@@ -15507,7 +15531,7 @@ if (only === "crash-note-panic") {
         afterClear.stored === null && afterClear.noteHidden && afterClear.hintHidden &&
         afterClear.actionsHidden && afterClear.activeId === "overlay-link" &&
         sanitizedLogs.length === 1,
-        `trapped=${trapped.trapped}/${trapped.name}, match=${afterPanic.stored === afterPanic.noteText}, focus=${afterPanic.activeId}->${afterClear.activeId}, copy=${afterCopy.btnText}/${afterCopy.clip === afterPanic.stored}, logs=${sanitizedLogs.length}`);
+        `trapped=${trapped.trapped}/${trapped2.trapped}, sameNote=${firstStored === afterPanic.stored}, focus=${afterPanic.activeId}->${afterClear.activeId}, copy=${afterCopy.btnText}/${afterCopy.clip === afterPanic.stored}, logs=${sanitizedLogs.length}`);
     }
   } finally {
     await page.close().catch(() => {});

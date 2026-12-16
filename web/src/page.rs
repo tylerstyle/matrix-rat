@@ -110,6 +110,14 @@ pub fn format_crash_note(
     )
 }
 
+/// Claims the first-panic latch on `flag`, returning `true` only on the first panic of a
+/// run so secondary/re-entrant panics never overwrite the original crash note, while
+/// keeping the latch separate from `STOPPED` (a failed start sets `STOPPED` before a
+/// worker-shutdown panic can happen, Browser N1).
+pub fn claim_first_panic(flag: &std::sync::atomic::AtomicBool) -> bool {
+    !flag.swap(true, std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Validates a raw `mr.crash_note` string read from `localStorage` at startup.
 /// Returns `(valid_note, should_remove)`: when a value was present in `localStorage` but
 /// failed [`crash::CrashNote::parse`], `should_remove` is `true` so corrupt or tampered
@@ -689,5 +697,17 @@ mod tests {
             classify_stored_crash_note(Some(String::new())),
             (None, true)
         );
+    }
+
+    #[test]
+    fn claim_first_panic_allows_only_first_panic_independent_of_stopped_flag() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let stopped = AtomicBool::new(true);
+        let panicked = AtomicBool::new(false);
+        // Even if `STOPPED` was already set by a failed startup, the first real panic runs.
+        assert!(stopped.load(Ordering::SeqCst));
+        assert!(claim_first_panic(&panicked));
+        // Any second panic in the same page run is ignored (first panic wins).
+        assert!(!claim_first_panic(&panicked));
     }
 }

@@ -699,7 +699,10 @@ class PostBuildAndCheckDistTests(unittest.TestCase):
             # so sw.js and HTML SRIs stay clean and isolate the debug/path errors.
             wasm_file = stage / "matrix-rat-web-12345678_bg.wasm"
             wasm_file.write_bytes(
-                make_wasm(payload=b"\x00" * (120 * 1024) + b"smoke_download\x00/home/alice/src/lib.rs\x00")
+                make_wasm(
+                    payload=b"\x00" * (120 * 1024)
+                    + b"smoke_download\x00test_crash_hook\x00/home/alice/src/lib.rs\x00"
+                )
             )
             html_file = stage / "index.html"
             old_sri = post_build.sri(VALID_WASM)
@@ -714,6 +717,7 @@ class PostBuildAndCheckDistTests(unittest.TestCase):
             self.assertFalse(ok)
             joined = "\n".join(errors)
             self.assertIn("debug/test symbol smoke_download", joined)
+            self.assertIn("debug/test symbol test_crash_hook", joined)
             self.assertIn("leaked local path (/home/)", joined)
             # Never echo the private path itself.
             self.assertNotIn("/home/alice", joined)

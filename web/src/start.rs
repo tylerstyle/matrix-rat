@@ -1,7 +1,7 @@
 //! The module's start (docs/WEB-PHASE-2.md §2, "Start"): the panic hook, the frame
 //! check, the top bar, then the font and the shell.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use matrix_rat_engine::engine::crash;
 use matrix_rat_engine::engine::{hand_over_oauth_answer, is_oauth_answer};
@@ -75,13 +75,19 @@ pub fn start() {
 /// where it happened, never what (its message can quote the text it failed on), and the
 /// page says that the app stopped and how to start it again. Drafts are in the storage
 /// already.
+/// Dedicated first-panic latch separate from [`STOPPED`] (Browser N1): a failed startup
+/// sets `STOPPED` before waiting for worker shutdown, so a panic during shutdown must
+/// still record the note and release all Web Locks.
+static PANICKED: AtomicBool = AtomicBool::new(false);
+
 fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
         // First panic wins (Finding #3): a re-entrant or secondary panic cannot overwrite
         // the original crash note, overlay, or console location line.
-        if STOPPED.swap(true, Ordering::SeqCst) {
+        if !page::claim_first_panic(&PANICKED) {
             return;
         }
+        STOPPED.store(true, Ordering::SeqCst);
         // Another page (or this one, reloaded) may run the session now.
         lock::let_go_of_all();
         let file = info.location().map(std::panic::Location::file);
