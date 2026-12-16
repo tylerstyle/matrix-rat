@@ -17,10 +17,16 @@ pub const IMAGE_ACCEPT: &str = "image/*";
 pub const REVOKE_DELAY: Duration = Duration::from_secs(60);
 
 /// Maximum cumulative byte size of completed-download `blob:` URLs retained concurrently
-/// while waiting for [`REVOKE_DELAY`]. Back-to-back large saves evict and revoke the
-/// oldest URL early so multiple 100 MB downloads cannot stay pinned in memory at once,
-/// while back-to-back small saves never prematurely revoke an unread download prompt.
+/// on phones while waiting for [`REVOKE_DELAY`]. Desktop uses [`max_pending_download_bytes`]
+/// (250 MB) matching [`matrix_rat_engine::engine::browser_download_limit`].
 pub const MAX_PENDING_DOWNLOAD_BYTES: u64 = matrix_rat_engine::engine::LARGE_FILE;
+
+/// Platform-scaled byte ceiling for pending download `blob:` URLs (`100 MB` on phones,
+/// `250 MB` on desktop, matching [`matrix_rat_engine::engine::browser_download_limit`];
+/// `downloads N4`).
+pub const fn max_pending_download_bytes(phone: bool) -> u64 {
+    matrix_rat_engine::engine::browser_download_limit(phone)
+}
 
 /// Safety ceiling on concurrent pending download URLs for many tiny files.
 pub const MAX_PENDING_DOWNLOAD_URLS: usize = 16;
@@ -44,6 +50,10 @@ impl<U> Default for PendingDownloadUrls<U> {
 }
 
 impl<U> PendingDownloadUrls<U> {
+    pub fn for_platform(phone: bool) -> Self {
+        Self::with_limits(max_pending_download_bytes(phone), MAX_PENDING_DOWNLOAD_URLS)
+    }
+
     pub fn with_limits(max_bytes: u64, max_count: usize) -> Self {
         Self {
             next_id: 1,
@@ -54,18 +64,35 @@ impl<U> PendingDownloadUrls<U> {
         }
     }
 
+    /// Updates the platform byte ceiling (e.g. when switching between phone/desktop
+    /// pointer classes) without revoking already-pending downloads prematurely.
+    pub fn set_max_bytes(&mut self, max_bytes: u64) {
+        self.max_bytes = max_bytes.max(1);
+    }
+
     /// Registers `url` (backed by a `bytes`-sized blob) and returns `(id, evicted)` where
     /// `evicted` contains any oldest URL(s) displaced past the byte or count cap that
-    /// must be revoked immediately. The newly pushed URL is always kept even if a single
-    /// desktop download exceeds `max_bytes`.
+    /// must be revoked immediately. The newly pushed URL is always kept.
+    ///
+    /// Small newcomers (`< BIG_FILE`, 20 MB) get a `BIG_FILE` headroom above `max_bytes`
+    /// so saving a small attachment never immediately revokes a recent unread big download
+    /// (e.g. a 99 MB save followed by a 2 MB save on a phone, or a 150 MB desktop save
+    /// followed by a 10 kB save), while two large saves (`>= BIG_FILE`) immediately evict
+    /// the older large blob (`downloads N4`).
     pub fn push(&mut self, url: U, bytes: u64) -> (u64, Vec<U>) {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
         self.entries.push_back((id, url, bytes));
         self.total_bytes = self.total_bytes.saturating_add(bytes);
+        let byte_limit = if bytes >= matrix_rat_engine::engine::BIG_FILE {
+            self.max_bytes
+        } else {
+            self.max_bytes
+                .saturating_add(matrix_rat_engine::engine::BIG_FILE)
+        };
         let mut evicted = Vec::new();
         while self.entries.len() > 1
-            && (self.total_bytes > self.max_bytes || self.entries.len() > self.max_count)
+            && (self.total_bytes > byte_limit || self.entries.len() > self.max_count)
         {
             if let Some((_, old, old_bytes)) = self.entries.pop_front() {
                 self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
@@ -610,5 +637,40 @@ mod tests {
         assert_eq!(pending.take(s4), None);
         assert!(pending.is_empty());
         assert_eq!(pending.total_bytes(), 0);
+    }
+
+    /// Discriminates `downloads N4`:
+    /// - desktop 150 MB save followed by 10 kB save keeps the 150 MB URL alive;
+    /// - phone 99 MB save followed by 2 MB save keeps the 99 MB URL alive;
+    /// - two large saves (`>= BIG_FILE`) still evict the older one immediately.
+    #[test]
+    fn pending_download_urls_scales_with_platform_and_protects_recent_big_downloads() {
+        // Desktop (250 MB cap): 150 MB video + 10 kB PDF keeps both alive.
+        let mut desktop: PendingDownloadUrls<&'static str> =
+            PendingDownloadUrls::for_platform(false);
+        assert_eq!(max_pending_download_bytes(false), 250_000_000);
+        let (d_big, ev) = desktop.push("blob:desk-150mb", 150_000_000);
+        assert!(ev.is_empty());
+        let (d_small, ev) = desktop.push("blob:desk-10kb", 10_000);
+        assert!(ev.is_empty(), "10 kB save must not revoke 150 MB desktop URL");
+        assert_eq!(desktop.len(), 2);
+        // A second large desktop download (150 MB) pushes past 250 MB and evicts the first.
+        let (_d_big2, ev) = desktop.push("blob:desk-150mb-2", 150_000_000);
+        assert_eq!(ev, vec!["blob:desk-150mb"]);
+        assert_eq!(desktop.take(d_big), None);
+        assert_eq!(desktop.take(d_small), Some("blob:desk-10kb"));
+
+        // Phone (100 MB cap): 99 MB video + 2 MB attachment keeps the 99 MB URL alive.
+        let mut phone: PendingDownloadUrls<&'static str> = PendingDownloadUrls::for_platform(true);
+        assert_eq!(max_pending_download_bytes(true), 100_000_000);
+        let (p_big, ev) = phone.push("blob:phone-99mb", 99_000_000);
+        assert!(ev.is_empty());
+        let (_p_small, ev) = phone.push("blob:phone-2mb", 2_000_000);
+        assert!(ev.is_empty(), "2 MB save must not revoke 99 MB phone URL");
+        assert_eq!(phone.len(), 2);
+        // A second large 100 MB save evicts the older large URL immediately.
+        let (_p_big2, ev) = phone.push("blob:phone-100mb", 100_000_000);
+        assert_eq!(ev, vec!["blob:phone-99mb", "blob:phone-2mb"]);
+        assert_eq!(phone.take(p_big), None);
     }
 }

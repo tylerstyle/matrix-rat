@@ -246,6 +246,8 @@ impl fmt::Debug for Formats {
 pub enum FetchError {
     /// Actual file size exceeded the active `max_bytes` limit.
     TooLarge,
+    /// Actual file size exceeded what the sender declared in `info.size`.
+    LargerThanDeclared,
     /// Network failure, decryption error, or missing local send-queue entry.
     Failed,
     /// Download hit the worker timeout.

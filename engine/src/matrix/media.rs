@@ -76,22 +76,20 @@ const LOCAL_SEND_QUEUE_SERVER: &str = "send-queue.localhost";
 #[cfg(any(target_family = "wasm", test))]
 const BROWSER_INFLIGHT_BUDGET_MIB: u32 = 128;
 
-/// Budget reservation and transfer cap for thumbnail fetches (`ServerThumbnail` /
+/// Budget reservation and transfer cap for un-sized thumbnail fetches (`ServerThumbnail` /
 /// `SenderThumbnail`) before any fallback to the full picture.
 const THUMBNAIL_BUDGET: u64 = 2 * 1024 * 1024;
 
-/// Maximum media size downloaded into memory when forwarding across encryption domains.
-/// Browser send-queue uploads hold ~5× in memory so cross-boundary forwards cap at
-/// [`files::BIG_FILE`]; native caps at [`files::LARGE_FILE`].
-pub(super) const FORWARD_MAX_BYTES: u64 = if cfg!(target_family = "wasm") {
-    files::BIG_FILE
-} else {
-    files::LARGE_FILE
-};
+/// Maximum media size downloaded into memory when forwarding across encryption domains
+/// in the browser (`files::BIG_FILE`, because browser send-queue uploads hold ~5× in wasm
+/// memory). Native terminals stay unbounded as before (`downloads N2`).
+pub(super) const BROWSER_FORWARD_MAX_BYTES: u64 = files::BIG_FILE;
 
 /// Buffer capacity past which [`grow_bounded`] switches from doubling to fixed linear
-/// steps (`+LINEAR_GROW_STEP`) so chunked downloads without `Content-Length` do not
-/// trigger a 64 MiB -> 96 MiB allocate-copy-free transient (~1.6× peak in wasm).
+/// steps (`+LINEAR_GROW_STEP`). Rust's wasm `dlmalloc` has no `remap`, so growing still
+/// allocates, copies, and frees, but linear steps cut fragmentation and worst-case peak
+/// compared to doubling when `Content-Length` is absent; declared-size pre-reservation
+/// (`size_hint`) is the primary 1× protection.
 const LINEAR_GROW_THRESHOLD: usize = 16 * 1024 * 1024;
 const LINEAR_GROW_STEP: usize = 8 * 1024 * 1024;
 
@@ -142,23 +140,51 @@ impl ByteBudget {
 /// Computes `(reserve_bytes, effective_limit)` for a transfer with optional sender-declared
 /// size and hard upper ceiling `cap`.
 ///
-/// When a declared size is present, reserves only what the transfer claims (rounded up to
-/// whole MiB permits with a 1 MiB floor in [`ByteBudget::permits_for`]) and enforces that
-/// same MiB-rounded ceiling (clamped to `cap`) as the download cap so an under-declared
-/// file fails with [`Refused::TooLarge`] instead of exceeding its reservation. When no
-/// size is declared, falls back to `cap`.
+/// When a declared size is present, adds a small slack (`max(1 MiB, declared / 8)`, clamped
+/// to `cap`) and uses that same value for both reservation and transfer limit so exact-MiB
+/// files and slightly off bridge metadata still download while genuinely under-declared
+/// files fail cleanly with [`Refused::LargerThanDeclared`] without exceeding their
+/// reservation. When no size is declared, falls back to `cap`.
 fn budget_reservation(declared: Option<u64>, cap: u64) -> (u64, u64) {
     match declared {
         Some(size) => {
             let clamped = size.min(cap);
-            let rounded = clamped
-                .div_ceil(ByteBudget::MIB)
-                .max(1)
-                .saturating_mul(ByteBudget::MIB)
-                .min(cap);
-            (clamped, rounded)
+            let slack = (clamped / 8).max(ByteBudget::MIB);
+            let effective = clamped.saturating_add(slack).min(cap);
+            (effective, effective)
         }
         None => (cap, cap),
+    }
+}
+
+/// Extra budget reservation for downloads that may be cloned into the browser's SDK media
+/// store (`cache == true`, which only writes entries up to `media_store::SMALL` = 1 MiB).
+fn cache_copy_allowance(cache: bool, limit: u64) -> u64 {
+    if cache {
+        limit.min(super::media_store::SMALL as u64)
+    } else {
+        0
+    }
+}
+
+/// Distinguishes an under-declared transfer (`effective_limit < hard_cap` and actual size
+/// within `hard_cap`) from a transfer that exceeded the hard platform/app cap (`downloads N3`).
+fn classify_refused(
+    refused: Refused,
+    declared: Option<u64>,
+    effective_limit: u64,
+    hard_cap: u64,
+) -> Refused {
+    match refused {
+        Refused::TooLarge(actual)
+            if effective_limit < hard_cap && actual.is_none_or(|size| size <= hard_cap) =>
+        {
+            match declared {
+                Some(declared) => Refused::LargerThanDeclared { actual, declared },
+                None => Refused::TooLarge(actual),
+            }
+        }
+        other => other,
     }
 }
 
@@ -509,21 +535,42 @@ impl Media {
                                         false,
                                     )
                                     .await
-                                    .map_err(|refused| match refused {
-                                        Refused::TooLarge(Some(size)) => {
-                                            crate::upload::too_large_for_limit(&clean, size, limit)
+                                    .map_err(|refused| {
+                                        match classify_refused(
+                                            refused,
+                                            file.size,
+                                            effective_limit,
+                                            limit,
+                                        ) {
+                                            Refused::LargerThanDeclared {
+                                                actual: Some(size),
+                                                ..
+                                            } => format!(
+                                                "{clean} is larger than its sender declared ({})",
+                                                human_size_up(size)
+                                            ),
+                                            Refused::LargerThanDeclared { actual: None, .. } => {
+                                                format!(
+                                                    "{clean} is larger than its sender declared"
+                                                )
+                                            }
+                                            Refused::TooLarge(Some(size)) => {
+                                                crate::upload::too_large_for_limit(
+                                                    &clean, size, limit,
+                                                )
                                                 .unwrap_or_else(|| {
                                                     format!(
                                                         "{clean} is too large: the browser takes up to {}",
                                                         human_size_down(limit)
                                                     )
                                                 })
+                                            }
+                                            Refused::TooLarge(None) => format!(
+                                                "{clean} is too large: the browser takes up to {}",
+                                                human_size_down(limit)
+                                            ),
+                                            Refused::Failed => "the download failed".to_owned(),
                                         }
-                                        Refused::TooLarge(None) => format!(
-                                            "{clean} is too large: the browser takes up to {}",
-                                            human_size_down(limit)
-                                        ),
-                                        Refused::Failed => "the download failed".to_owned(),
                                     })?;
                                     let hint = file
                                         .audio
@@ -599,6 +646,8 @@ impl Media {
                     } else {
                         let (reserve, effective_limit) =
                             budget_reservation(file.size, audio::MAX_FILE);
+                        let reserve =
+                            reserve.saturating_add(cache_copy_allowance(true, effective_limit));
                         // Wait for shared byte budget outside the transfer timeout.
                         match acquire_budget(inflight_budget.as_ref(), reserve).await {
                             Err(()) => Err("the download failed".to_owned()),
@@ -641,7 +690,8 @@ impl Media {
                 match acquire_budget(inflight_budget.as_ref(), reserve).await {
                     Err(()) => Err(crate::video::FetchError::Failed),
                     Ok(_budget) => {
-                        let work = load_video_bytes_capped(&client, &file, effective_limit);
+                        let work =
+                            load_video_bytes_capped(&client, &file, effective_limit, max_bytes);
                         match rt::timeout(VIDEO_TIMEOUT, work).await {
                             Ok(result) => result,
                             Err(_) => Err(crate::video::FetchError::TimedOut),
@@ -659,44 +709,82 @@ impl Media {
     }
 }
 
-/// The bytes of a video message (decrypted), at most `max_bytes`, without storing the
-/// downloaded copy back into the SDK's cache.
+/// The bytes of a video message (decrypted), at most `effective_limit` (under platform
+/// `hard_cap`), without storing the downloaded copy back into the SDK's cache.
 async fn load_video_bytes_capped(
     client: &Client,
     file: &Attachment,
-    max_bytes: u64,
+    effective_limit: u64,
+    hard_cap: u64,
 ) -> Result<Vec<u8>, crate::video::FetchError> {
-    if file.size.is_some_and(|size| size > max_bytes) {
+    if file.size.is_some_and(|size| size > hard_cap) {
         return Err(crate::video::FetchError::TooLarge);
     }
-    get_with_cache_hint(client, &file.source, None, max_bytes, file.size, false)
-        .await
-        .map_err(|refused| match refused {
+    get_with_cache_hint(
+        client,
+        &file.source,
+        None,
+        effective_limit,
+        file.size,
+        false,
+    )
+    .await
+    .map_err(|refused| {
+        match classify_refused(refused, file.size, effective_limit, hard_cap) {
+            Refused::LargerThanDeclared { .. } => crate::video::FetchError::LargerThanDeclared,
             Refused::TooLarge(_) => crate::video::FetchError::TooLarge,
             Refused::Failed => crate::video::FetchError::Failed,
-        })
+        }
+    })
 }
 
 /// Bounded download (streaming + in-place decrypt + shared browser byte budget) for
 /// cross-boundary media forwarding (`matrix::moderation::forward_media_reupload`).
+///
+/// When `max_bytes` is `Some(cap)` (browser), enforces `cap` and acquires the shared
+/// `ByteBudget`. When `None` (native terminal), keeps native forwards unbounded (never
+/// rejecting on declared size alone) while still counting real received bytes and
+/// decrypting in place (`downloads N2`).
 pub(super) async fn download_for_forward(
     client: &Client,
     source: &MediaSource,
     declared_size: Option<u64>,
-    max_bytes: u64,
+    max_bytes: Option<u64>,
     timeout: Duration,
     budget: Option<&ByteBudget>,
 ) -> Result<Vec<u8>, Refused> {
-    if let Some(size) = declared_size.filter(|size| *size > max_bytes) {
-        return Err(Refused::TooLarge(Some(size)));
-    }
-    let (reserve, effective_limit) = budget_reservation(declared_size, max_bytes);
-    let _permit = acquire_budget(budget, reserve)
-        .await
-        .map_err(|()| Refused::Failed)?;
-    let work = get_with_cache_hint(client, source, None, effective_limit, declared_size, false);
+    let (reserve, effective_limit, hard_cap, size_hint) = match max_bytes {
+        Some(cap) => {
+            if let Some(size) = declared_size.filter(|size| *size > cap) {
+                return Err(Refused::TooLarge(Some(size)));
+            }
+            let (reserve, effective_limit) = budget_reservation(declared_size, cap);
+            (reserve, effective_limit, cap, declared_size)
+        }
+        None => {
+            // Cap soft pre-reserve when native forwards have no ceiling so a hostile
+            // multi-GB `info.size` cannot trigger a huge upfront allocation without
+            // Content-Length.
+            let hint = declared_size.map(|size| size.min(files::LARGE_FILE));
+            (0, u64::MAX, u64::MAX, hint)
+        }
+    };
+    let _permit = if max_bytes.is_some() {
+        acquire_budget(budget, reserve)
+            .await
+            .map_err(|()| Refused::Failed)?
+    } else {
+        None
+    };
+    let work = get_with_cache_hint(client, source, None, effective_limit, size_hint, false);
     match rt::timeout(timeout, work).await {
-        Ok(result) => result,
+        Ok(Ok(bytes)) => Ok(bytes),
+        Ok(Err(refused)) => Err(classify_refused(
+            refused,
+            declared_size,
+            effective_limit,
+            hard_cap,
+        )),
         Err(_) => Err(Refused::Failed),
     }
 }
@@ -747,12 +835,20 @@ async fn load_audio_bytes_capped(
     let limit = limit.min(audio::MAX_FILE);
     get_with_cache_hint(client, &file.source, None, limit, file.size, true)
         .await
-        .map_err(|refused| match refused {
-            Refused::TooLarge(_) => format!(
-                "too large to play here (over {})",
-                human_size_down(audio::MAX_FILE)
-            ),
-            Refused::Failed => "the download failed".to_owned(),
+        .map_err(|refused| {
+            match classify_refused(refused, file.size, limit, audio::MAX_FILE) {
+                Refused::LargerThanDeclared {
+                    actual: Some(size), ..
+                } => format!("larger than its sender declared ({})", human_size_up(size)),
+                Refused::LargerThanDeclared { actual: None, .. } => {
+                    "larger than its sender declared".to_owned()
+                }
+                Refused::TooLarge(_) => format!(
+                    "too large to play here (over {})",
+                    human_size_down(audio::MAX_FILE)
+                ),
+                Refused::Failed => "the download failed".to_owned(),
+            }
         })
 }
 
@@ -856,11 +952,27 @@ async fn load(
     full: bool,
     budget: Option<&ByteBudget>,
 ) -> Result<Decoded, String> {
-    let bytes = download_for_budgeted(client, media, size, full, false, None, budget).await?;
+    let mut deadline = TimeoutBudget::new(TIMEOUT);
+    let bytes = download_for_budgeted(
+        client,
+        media,
+        size,
+        full,
+        false,
+        None,
+        budget,
+        &mut deadline,
+    )
+    .await?;
     let max = pixel_limit(false, full);
-    // Decoding is CPU work and must not hold up the async threads.
-    tokio::task::spawn_blocking(move || images::decode(&bytes, max))
+    // Decoding is CPU work and must not hold up the async threads; it shares the single
+    // picture deadline with the fetch steps (`downloads N1`).
+    deadline
+        .run(tokio::task::spawn_blocking(move || {
+            images::decode(&bytes, max)
+        }))
         .await
+        .map_err(|()| "took too long to load".to_owned())?
         .map_err(|err| {
             tracing::warn!(why = %crate::logsafe::kind(&err), "image decoder crashed");
             FAILED.to_owned()
@@ -884,7 +996,18 @@ async fn load_browser(
     max_pixels: Option<(u32, u32)>,
     budget: Option<&ByteBudget>,
 ) -> Result<BrowserImagePayload, String> {
-    let bytes = download_for_budgeted(client, media, size, full, true, max_pixels, budget).await?;
+    let mut deadline = TimeoutBudget::new(TIMEOUT);
+    let bytes = download_for_budgeted(
+        client,
+        media,
+        size,
+        full,
+        true,
+        max_pixels,
+        budget,
+        &mut deadline,
+    )
+    .await?;
     let header = images::check_browser_bitmap_header(&bytes)?;
     let ceiling = max_pixels.unwrap_or_else(|| images::browser_bitmap_target(full));
     let target = images::fit_within(header.oriented_dimensions, ceiling);
@@ -923,7 +1046,9 @@ async fn download_avatar_bytes(client: &Client, url: &str) -> Result<Vec<u8>, St
     match get(client, &source, thumb, AVATAR_DOWNLOAD).await {
         Ok(bytes) => Ok(bytes),
         // A thumbnail over the limit means the file is too: no second try.
-        Err(refused @ Refused::TooLarge(_)) => Err(refused.reason()),
+        Err(refused @ (Refused::TooLarge(_) | Refused::LargerThanDeclared { .. })) => {
+            Err(refused.reason())
+        }
         Err(Refused::Failed) => get(client, &source, None, AVATAR_DOWNLOAD)
             .await
             .map_err(|refused| refused.reason()),
@@ -955,7 +1080,9 @@ async fn load_emote(client: &Client, url: &str) -> Result<Decoded, String> {
     let thumb = Some(Thumb::scale(EMOTE_PIXELS));
     let bytes = match get(client, &source, thumb, EMOTE_DOWNLOAD).await {
         Ok(bytes) => bytes,
-        Err(refused @ Refused::TooLarge(_)) => return Err(refused.reason()),
+        Err(refused @ (Refused::TooLarge(_) | Refused::LargerThanDeclared { .. })) => {
+            return Err(refused.reason());
+        }
         Err(Refused::Failed) => get(client, &source, None, EMOTE_DOWNLOAD)
             .await
             .map_err(|refused| refused.reason())?,
@@ -968,8 +1095,11 @@ async fn load_emote(client: &Client, url: &str) -> Result<Decoded, String> {
 /// Why a download was given up.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Refused {
-    /// More bytes than allowed; the size if the server stated one.
+    /// More bytes than allowed by the hard cap; the size if the server stated one.
     TooLarge(Option<u64>),
+    /// More bytes than the sender declared in `info.size` (plus slack), while below the
+    /// hard cap; `actual` if the server stated `Content-Length`, and `declared`.
+    LargerThanDeclared { actual: Option<u64>, declared: u64 },
     Failed,
 }
 
@@ -982,6 +1112,12 @@ impl Refused {
             }
             Self::TooLarge(None) => {
                 format!("too large to show (over {})", human_size_down(MAX_DOWNLOAD))
+            }
+            Self::LargerThanDeclared {
+                actual: Some(size), ..
+            } => format!("larger than its sender declared ({})", human_size_up(*size)),
+            Self::LargerThanDeclared { actual: None, .. } => {
+                "larger than its sender declared".to_owned()
             }
             Self::Failed => FAILED.to_owned(),
         }
@@ -1042,8 +1178,10 @@ async fn bounded_get(
 
 /// Grows `buf` so it can hold `additional` more bytes without exceeding `limit` in
 /// either length or reserved capacity. Doubles while small (`< 16 MiB`), then steps
-/// linearly by `8 MiB` (`LINEAR_GROW_STEP`) so chunked downloads without `Content-Length`
-/// avoid a 64 MiB -> 96 MiB allocate-copy-free spike (~1.6× peak in wasm linear memory).
+/// linearly by `8 MiB` (`LINEAR_GROW_STEP`). Because wasm `dlmalloc` has no `remap`,
+/// growing still allocates, copies, and frees, but linear steps reduce fragmentation and
+/// peak overhead compared to doubling when `Content-Length` is omitted (declared-size
+/// `size_hint` pre-reservation is the primary 1× protection).
 fn grow_bounded(buf: &mut Vec<u8>, additional: usize, limit: u64) -> Result<(), Refused> {
     let Some(needed) = buf.len().checked_add(additional) else {
         return Err(Refused::TooLarge(None));
@@ -1664,7 +1802,49 @@ async fn download_for(
     browser: bool,
     browser_target: Option<(u32, u32)>,
 ) -> Result<Vec<u8>, String> {
-    download_for_budgeted(client, media, size, full, browser, browser_target, None).await
+    let mut deadline = TimeoutBudget::new(TIMEOUT);
+    download_for_budgeted(
+        client,
+        media,
+        size,
+        full,
+        browser,
+        browser_target,
+        None,
+        &mut deadline,
+    )
+    .await
+}
+
+/// Single remaining-time budget shared across all picture fallback steps and native
+/// decode (`downloads N1`), excluding time spent waiting on [`ByteBudget`] (`M-1`).
+///
+/// Uses Tokio's clock on native (so `tokio::time::pause()` drives it deterministically)
+/// and `crate::time::Instant` (`performance.now()`) on wasm32.
+struct TimeoutBudget {
+    remaining: Duration,
+}
+
+impl TimeoutBudget {
+    fn new(total: Duration) -> Self {
+        Self { remaining: total }
+    }
+
+    async fn run<F, T>(&mut self, future: F) -> Result<T, ()>
+    where
+        F: std::future::Future<Output = T>,
+    {
+        if self.remaining.is_zero() {
+            return Err(());
+        }
+        #[cfg(not(target_family = "wasm"))]
+        let start = tokio::time::Instant::now();
+        #[cfg(target_family = "wasm")]
+        let start = crate::time::Instant::now();
+        let result = rt::timeout(self.remaining, future).await;
+        self.remaining = self.remaining.saturating_sub(start.elapsed());
+        result.map_err(|_| ())
+    }
 }
 
 enum TimedGet {
@@ -1673,9 +1853,39 @@ enum TimedGet {
     TimedOut,
 }
 
-/// Acquires `reserve` from `budget` *outside* [`TIMEOUT`], then runs a single bounded
-/// `get_with_cache_hint` under [`TIMEOUT`]. Dropping the permit on return guarantees no
-/// fallback step ever holds one permit while waiting for another.
+/// Computes `(reserve, limit)` for a sender-provided thumbnail fetch (`downloads N5`, `N6`).
+///
+/// On budgeted (browser) transfers, honors a declared `thumbnail_info.size <= MAX_DOWNLOAD`
+/// (with slack) so a 3 MiB sender thumbnail is not dropped only to fall back to a 15 MiB
+/// full file, and returns `None` when the declared thumbnail itself exceeds `MAX_DOWNLOAD`.
+fn sender_thumb_limits(declared: Option<u64>, budgeted: bool) -> Option<(u64, u64)> {
+    if !budgeted {
+        return Some((MAX_DOWNLOAD, MAX_DOWNLOAD));
+    }
+    match declared {
+        Some(size) if size > MAX_DOWNLOAD => None,
+        Some(size) => {
+            let (reserve, limit) = budget_reservation(Some(size), MAX_DOWNLOAD);
+            Some((
+                reserve.saturating_add(cache_copy_allowance(true, limit)),
+                limit,
+            ))
+        }
+        None => Some((
+            THUMBNAIL_BUDGET.saturating_add(cache_copy_allowance(true, THUMBNAIL_BUDGET)),
+            THUMBNAIL_BUDGET,
+        )),
+    }
+}
+
+/// Acquires `reserve` from `budget` *outside* `deadline`, then runs a single bounded
+/// `get_with_cache_hint` charging only transfer/decrypt time against `deadline` (`M-1`,
+/// `downloads N1`). Dropping the permit on return guarantees no fallback step ever holds
+/// one permit while waiting for another.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal picture step helper sharing budget and single deadline"
+)]
 async fn get_timed_budgeted(
     client: &Client,
     source: &MediaSource,
@@ -1684,18 +1894,23 @@ async fn get_timed_budgeted(
     size_hint: Option<u64>,
     reserve: u64,
     budget: Option<&ByteBudget>,
+    deadline: &mut TimeoutBudget,
 ) -> TimedGet {
     let Ok(_permit) = acquire_budget(budget, reserve).await else {
         return TimedGet::Refused(Refused::Failed);
     };
     let work = get_with_cache_hint(client, source, thumbnail, limit, size_hint, true);
-    match rt::timeout(TIMEOUT, work).await {
+    match deadline.run(work).await {
         Ok(Ok(bytes)) => TimedGet::Ok(bytes),
         Ok(Err(refused)) => TimedGet::Refused(refused),
-        Err(_) => TimedGet::TimedOut,
+        Err(()) => TimedGet::TimedOut,
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal picture loader sharing budget and single deadline across steps"
+)]
 async fn download_for_budgeted(
     client: &Client,
     media: &MediaRef,
@@ -1704,16 +1919,24 @@ async fn download_for_budgeted(
     browser: bool,
     browser_target: Option<(u32, u32)>,
     budget: Option<&ByteBudget>,
+    deadline: &mut TimeoutBudget,
 ) -> Result<Vec<u8>, String> {
     if fetch_small_file_directly(browser, size, full) {
+        let (reserve, effective_limit) = if budget.is_some() {
+            let (res, lim) = budget_reservation(size, SMALL_FILE_LIMIT);
+            (res.saturating_add(cache_copy_allowance(true, lim)), lim)
+        } else {
+            (SMALL_FILE_LIMIT, SMALL_FILE_LIMIT)
+        };
         match get_timed_budgeted(
             client,
             &media.full,
             None,
-            SMALL_FILE_LIMIT,
+            effective_limit,
             size,
-            size.unwrap_or(SMALL_FILE_LIMIT).min(SMALL_FILE_LIMIT),
+            reserve,
             budget,
+            deadline,
         )
         .await
         {
@@ -1723,11 +1946,14 @@ async fn download_for_budgeted(
         }
     }
     let encrypted = matches!(media.full, MediaSource::Encrypted(_));
-    let thumb_limit = if budget.is_some() {
+    let budgeted = budget.is_some();
+    let server_thumb_limit = if budgeted {
         THUMBNAIL_BUDGET
     } else {
         MAX_DOWNLOAD
     };
+    let server_thumb_reserve =
+        THUMBNAIL_BUDGET.saturating_add(cache_copy_allowance(true, THUMBNAIL_BUDGET));
     match thumbnail_plan(
         browser,
         full,
@@ -1736,15 +1962,19 @@ async fn download_for_budgeted(
         browser_target,
     ) {
         ThumbnailPlan::SenderThumbnail => {
-            if let Some((thumbnail, _)) = &media.thumbnail {
+            if let Some((thumbnail, thumb_size)) = &media.thumbnail
+                && let Some((thumb_reserve, thumb_limit)) =
+                    sender_thumb_limits(*thumb_size, budgeted)
+            {
                 match get_timed_budgeted(
                     client,
                     thumbnail,
                     None,
                     thumb_limit,
-                    None,
-                    THUMBNAIL_BUDGET,
+                    *thumb_size,
+                    thumb_reserve,
                     budget,
+                    deadline,
                 )
                 .await
                 {
@@ -1761,10 +1991,11 @@ async fn download_for_budgeted(
                     client,
                     &media.full,
                     pixels,
-                    thumb_limit,
+                    server_thumb_limit,
                     None,
-                    SMALL_FILE_LIMIT,
+                    server_thumb_reserve,
                     budget,
+                    deadline,
                 )
                 .await
                 {
@@ -1780,10 +2011,11 @@ async fn download_for_budgeted(
                 client,
                 &media.full,
                 pixels,
-                thumb_limit,
+                server_thumb_limit,
                 None,
-                SMALL_FILE_LIMIT,
+                server_thumb_reserve,
                 budget,
+                deadline,
             )
             .await
             {
@@ -1792,16 +2024,19 @@ async fn download_for_budgeted(
                 TimedGet::Refused(_) => {}
             }
             if (!full || browser)
-                && let Some((thumbnail, _)) = &media.thumbnail
+                && let Some((thumbnail, thumb_size)) = &media.thumbnail
+                && let Some((thumb_reserve, thumb_limit)) =
+                    sender_thumb_limits(*thumb_size, budgeted)
             {
                 match get_timed_budgeted(
                     client,
                     thumbnail,
                     None,
                     thumb_limit,
-                    None,
-                    THUMBNAIL_BUDGET,
+                    *thumb_size,
+                    thumb_reserve,
                     budget,
+                    deadline,
                 )
                 .await
                 {
@@ -1817,8 +2052,9 @@ async fn download_for_budgeted(
     if let Some(size) = size.filter(|size| *size > MAX_DOWNLOAD) {
         return Err(Refused::TooLarge(Some(size)).reason());
     }
-    let (reserve, effective_limit) = if budget.is_some() {
-        budget_reservation(size, MAX_DOWNLOAD)
+    let (reserve, effective_limit) = if budgeted {
+        let (res, lim) = budget_reservation(size, MAX_DOWNLOAD);
+        (res.saturating_add(cache_copy_allowance(true, lim)), lim)
     } else {
         (MAX_DOWNLOAD, MAX_DOWNLOAD)
     };
@@ -1830,11 +2066,14 @@ async fn download_for_budgeted(
         size,
         reserve,
         budget,
+        deadline,
     )
     .await
     {
         TimedGet::Ok(bytes) => Ok(bytes),
-        TimedGet::Refused(refused) => Err(refused.reason()),
+        TimedGet::Refused(refused) => {
+            Err(classify_refused(refused, size, effective_limit, MAX_DOWNLOAD).reason())
+        }
         TimedGet::TimedOut => Err("took too long to load".to_owned()),
     }
 }
@@ -2283,18 +2522,23 @@ mod tests {
     }
 
     #[test]
-    fn budget_reservation_uses_declared_size_with_mib_ceiling_and_cap_fallback() {
+    fn budget_reservation_uses_declared_size_with_slack_and_cap_fallback() {
         let mib = ByteBudget::MIB;
-        // 15 KiB voice note reserves 15 KiB (1 MiB permit) and caps transfer at 1 MiB.
+        // 15 KiB voice note reserves declared + 1 MiB slack (2 MiB permits) identically as
+        // both reservation and transfer ceiling.
         assert_eq!(
             budget_reservation(Some(15_000), audio::MAX_FILE),
-            (15_000, mib)
+            (15_000 + mib, 15_000 + mib)
         );
-        // 3.2 MiB photo reserves 3.2 MiB (4 MiB permits) and caps transfer at 4 MiB.
-        let photo = 3 * mib + 200_000;
+        // Exact MiB multiple gets a full 1 MiB of slack (downloads N3).
         assert_eq!(
-            budget_reservation(Some(photo), MAX_DOWNLOAD),
-            (photo, 4 * mib)
+            budget_reservation(Some(mib), audio::MAX_FILE),
+            (2 * mib, 2 * mib)
+        );
+        // 16 MiB file gets declared / 8 = 2 MiB of slack.
+        assert_eq!(
+            budget_reservation(Some(16 * mib), audio::MAX_FILE),
+            (18 * mib, 18 * mib)
         );
         // Declared larger than cap clamps to cap.
         assert_eq!(
@@ -2319,14 +2563,16 @@ mod tests {
         for _ in 0..4 {
             photos.push(budget.acquire(MAX_DOWNLOAD).await.unwrap());
         }
-        // 80 MiB held by 4 max-size pictures; a 15 KiB voice note reserves only 1 MiB.
-        let (voice_reserve, _) = budget_reservation(Some(15_000), audio::MAX_FILE);
-        assert_eq!(budget.permits_for(voice_reserve), 1);
+        // 80 MiB held by 4 max-size pictures; a 15 KiB voice note reserves only 2 MiB (+1 MiB
+        // cache copy = 3 MiB), well below audio::MAX_FILE (96 MiB).
+        let (voice_reserve, voice_limit) = budget_reservation(Some(15_000), audio::MAX_FILE);
+        let voice_reserve = voice_reserve + cache_copy_allowance(true, voice_limit);
+        assert_eq!(budget.permits_for(voice_reserve), 3);
         let voice = tokio::time::timeout(Duration::from_secs(1), budget.acquire(voice_reserve))
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(budget.available_permits(), 128 - 80 - 1);
+        assert_eq!(budget.available_permits(), 128 - 80 - 3);
         drop(voice);
         drop(photos);
         assert_eq!(budget.available_permits(), 128);
@@ -2386,7 +2632,7 @@ mod tests {
                 &fwd_client,
                 &fwd_src,
                 Some(png_len),
-                files::BIG_FILE,
+                Some(files::BIG_FILE),
                 Duration::from_secs(5),
                 fwd_budget.as_ref(),
             )
@@ -2406,8 +2652,7 @@ mod tests {
             "forward bypassed the shared ByteBudget"
         );
 
-        // Release the budget: every queued transfer must now succeed cleanly (M-1:
-        // waiting on the budget did not fail or trip a timeout).
+        // Release the budget: every queued transfer must now succeed cleanly.
         drop(exclusive);
 
         let mut saw_pic = false;
@@ -2444,13 +2689,149 @@ mod tests {
         assert_eq!(budget.available_permits(), 128);
     }
 
+    /// Discriminates `M-2`: holds 124 of 128 permits (leaving only 4 MiB free) and proves
+    /// every transfer path (`fetch_audio`, `fetch_video`, `save`, `download_for_forward`,
+    /// native `fetch`, and browser `download_for_budgeted`) actually reserves its small
+    /// declared reservation (2-3 MiB <= 4 MiB) rather than its full cap (20-96 MiB, which
+    /// would block and fail).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn all_download_paths_reserve_declared_size_not_full_cap() {
+        use matrix_sdk::ruma::mxc_uri;
+
+        let png = tiny_png_bytes();
+        let client = serve_with(Arc::default(), png.clone()).await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let budget = ByteBudget::new(BROWSER_INFLIGHT_BUDGET_MIB);
+        let media = Media::with_budget_for_test(client.clone(), tx, budget.clone());
+
+        // Hold 124 of 128 permits, leaving only 4 MiB available.
+        let _held = budget.acquire(124 * ByteBudget::MIB).await.unwrap();
+        assert_eq!(budget.available_permits(), 4);
+
+        let src = MediaSource::Plain(mxc_uri!("mxc://example.org/secret").to_owned());
+        let att = |key: &str| Attachment {
+            key: key.to_owned(),
+            name: "voice.ogg".to_owned(),
+            kind: crate::model::MediaKind::File,
+            source: Box::new(src.clone()),
+            size: Some(15_000),
+            mime: Some("audio/ogg".to_owned()),
+            audio: None,
+        };
+
+        // 1. fetch_audio (would need 96 MiB if reserving audio::MAX_FILE).
+        media.fetch_audio(1, att("a1"), None);
+        let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("fetch_audio blocked — reserved cap instead of declared size")
+            .unwrap();
+        assert!(matches!(
+            ev,
+            MatrixEvent::AudioFetched {
+                id: 1,
+                result: Ok(_)
+            }
+        ));
+
+        // 2. fetch_video (would need 96 MiB if reserving LARGE_FILE).
+        media.fetch_video(2, att("v1"), files::LARGE_FILE);
+        let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("fetch_video blocked — reserved cap instead of declared size")
+            .unwrap();
+        assert!(matches!(
+            ev,
+            MatrixEvent::VideoFetched {
+                id: 2,
+                result: Ok(_)
+            }
+        ));
+
+        // 3. save (would need 96 MiB if reserving LARGE_FILE).
+        media.save(att("s1"), SaveTo::Download, false, Some(files::LARGE_FILE));
+        let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("save blocked — reserved cap instead of declared size")
+            .unwrap();
+        assert!(matches!(
+            ev,
+            MatrixEvent::FileSaved {
+                result: Ok(_),
+                ..
+            }
+        ));
+
+        // 4. download_for_forward (would need 20 MiB if reserving BIG_FILE).
+        let fwd = tokio::time::timeout(
+            Duration::from_secs(2),
+            download_for_forward(
+                &client,
+                &src,
+                Some(15_000),
+                Some(files::BIG_FILE),
+                Duration::from_secs(5),
+                media.budget_handle().as_ref(),
+            ),
+        )
+        .await
+        .expect("download_for_forward blocked — reserved cap instead of declared size")
+        .unwrap();
+        assert_eq!(fwd, png);
+
+        // 5. picture full fetch (would need 20 MiB if reserving MAX_DOWNLOAD).
+        media.fetch(
+            "pic-full".to_owned(),
+            MediaRef {
+                full: src.clone(),
+                thumbnail: None,
+            },
+            Some(15_000),
+            true,
+            None,
+        );
+        let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("picture full fetch blocked — reserved cap instead of declared size")
+            .unwrap();
+        assert!(matches!(
+            ev,
+            MatrixEvent::Image {
+                result: Ok(_),
+                ..
+            }
+        ));
+
+        // 6. browser picture full fetch with explicit budget (N5: server thumb reserves 3 MiB <= 4 MiB).
+        let mut deadline = TimeoutBudget::new(TIMEOUT);
+        let got = tokio::time::timeout(
+            Duration::from_secs(2),
+            download_for_budgeted(
+                &client,
+                &MediaRef {
+                    full: src,
+                    thumbnail: None,
+                },
+                Some(15_000),
+                true,
+                true,
+                None,
+                Some(&budget),
+                &mut deadline,
+            ),
+        )
+        .await
+        .expect("browser picture full fetch blocked")
+        .unwrap();
+        assert_eq!(got, png);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn declared_oversize_and_under_declared_transfers_are_enforced_against_budget() {
         use matrix_sdk::ruma::mxc_uri;
 
         // Serve a 2 MiB body on /secret.
         let two_mib = vec![0x5Au8; 2 * 1024 * 1024];
-        let client = serve_with(Arc::default(), two_mib).await;
+        let client = serve_with(Arc::default(), two_mib.clone()).await;
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let budget = ByteBudget::new(BROWSER_INFLIGHT_BUDGET_MIB);
         let media = Media::with_budget_for_test(client.clone(), tx, budget.clone());
@@ -2481,7 +2862,7 @@ mod tests {
                 &client,
                 &src,
                 Some(files::BIG_FILE + 1),
-                files::BIG_FILE,
+                Some(files::BIG_FILE),
                 Duration::from_secs(5),
                 media.budget_handle().as_ref(),
             )
@@ -2508,8 +2889,24 @@ mod tests {
         }
         drop(exclusive);
 
-        // 2. Under-declared transfer (sender claims 15 KiB -> reserves 1 MiB, but server
-        //    actually sends 2 MiB) is refused with TooLarge instead of exceeding reservation.
+        // 2. Exact MiB declared size (1 MiB declared, 2 MiB actual) fits within the 1 MiB
+        //    slack (`downloads N3`) and succeeds.
+        let exact_mib_plus_slack = download_for_forward(
+            &client,
+            &src,
+            Some(ByteBudget::MIB),
+            Some(files::BIG_FILE),
+            Duration::from_secs(5),
+            media.budget_handle().as_ref(),
+        )
+        .await
+        .expect("1 MiB declared + 1 MiB slack must accept a 2 MiB body");
+        assert_eq!(exact_mib_plus_slack.len(), two_mib.len());
+
+        // 3. Under-declared transfer (sender claims 15 KiB -> effective limit 15 KiB + 1 MiB,
+        //    but server actually sends 2 MiB) fails with an honest "larger than its sender
+        //    declared" reason — never lying "up to 100 MB" / "over 100 MB" / "up to 20 MB"
+        //    (`downloads N3`).
         let liar = |key: &str| Attachment {
             key: key.to_owned(),
             name: "liar.ogg".to_owned(),
@@ -2527,18 +2924,46 @@ mod tests {
         );
         media.fetch_audio(20, liar("a-liar"), None);
         media.fetch_video(21, liar("v-liar"), files::LARGE_FILE);
-        assert!(matches!(
-            download_for_forward(
+        let fwd_err = download_for_forward(
+            &client,
+            &src,
+            Some(15_000),
+            Some(files::BIG_FILE),
+            Duration::from_secs(5),
+            media.budget_handle().as_ref(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            fwd_err,
+            Refused::LargerThanDeclared {
+                actual: Some(two_mib.len() as u64),
+                declared: 15_000,
+            }
+        );
+        let pic_err = {
+            let mut deadline = TimeoutBudget::new(TIMEOUT);
+            download_for_budgeted(
                 &client,
-                &src,
+                &MediaRef {
+                    full: src.clone(),
+                    thumbnail: None,
+                },
                 Some(15_000),
-                files::BIG_FILE,
-                Duration::from_secs(5),
-                media.budget_handle().as_ref(),
+                true,
+                true,
+                None,
+                Some(&budget),
+                &mut deadline,
             )
-            .await,
-            Err(Refused::TooLarge(_))
-        ));
+            .await
+            .unwrap_err()
+        };
+        assert!(
+            pic_err.contains("larger than its sender declared") && !pic_err.contains("20 MB"),
+            "unexpected picture err: {pic_err}"
+        );
+
         for _ in 0..3 {
             let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
                 .await
@@ -2548,15 +2973,25 @@ mod tests {
                 MatrixEvent::FileSaved {
                     result: Err(msg), ..
                 } => {
-                    assert!(msg.contains("too large"), "unexpected save err: {msg}");
+                    assert!(
+                        msg.contains("larger than its sender declared")
+                            && !msg.contains("up to 100 MB")
+                            && !msg.contains("up to 20 MB"),
+                        "unexpected save err: {msg}"
+                    );
                 }
                 MatrixEvent::AudioFetched {
                     result: Err(msg), ..
                 } => {
-                    assert!(msg.contains("too large"), "unexpected audio err: {msg}");
+                    assert!(
+                        msg.contains("larger than its sender declared")
+                            && !msg.contains("over 100 MB")
+                            && !msg.contains("up to 100 MB"),
+                        "unexpected audio err: {msg}"
+                    );
                 }
                 MatrixEvent::VideoFetched {
-                    result: Err(crate::video::FetchError::TooLarge),
+                    result: Err(crate::video::FetchError::LargerThanDeclared),
                     ..
                 } => {}
                 other => panic!(
@@ -2565,6 +3000,299 @@ mod tests {
                 ),
             }
         }
+    }
+
+    /// Discriminates `M-1` and `downloads N1` with paused Tokio time:
+    /// (a) holding `ByteBudget` for 90 s (`> TIMEOUT = 60 s`) still succeeds once released;
+    /// (b) 4 slow picture fallback steps (each taking 22 s -> 502) hit the single 60 s
+    ///     deadline rather than taking 88+ s.
+    #[tokio::test(start_paused = true)]
+    async fn picture_budget_wait_is_outside_deadline_and_multi_step_shares_one_deadline() {
+        use matrix_sdk::ruma::mxc_uri;
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let png = tiny_png_bytes();
+        let slow_hits = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_png = png.clone();
+        let server_hits = Arc::clone(&slow_hits);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let body = server_png.clone();
+                let hits = Arc::clone(&server_hits);
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match sock.read(&mut chunk).await {
+                            Ok(n) if n > 0 => req.extend_from_slice(&chunk[..n]),
+                            _ => return,
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&req);
+                    let path = text.split(' ').nth(1).unwrap_or("");
+                    if path.contains("/slow") {
+                        hits.fetch_add(1, Ordering::Relaxed);
+                        tokio::time::sleep(Duration::from_secs(22)).await;
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else {
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(head.as_bytes()).await;
+                        let _ = sock.write_all(&body).await;
+                    }
+                });
+            }
+        });
+        let client = Client::builder()
+            .homeserver_url(format!("http://{addr}"))
+            .build()
+            .await
+            .unwrap();
+
+        // (a) M-1: Hold the entire ByteBudget for 90 s (> TIMEOUT = 60 s). Waiting on the
+        //     budget must NOT expire the 60 s transfer timeout.
+        let budget = ByteBudget::new(BROWSER_INFLIGHT_BUDGET_MIB);
+        let exclusive = budget.acquire(250_000_000).await.unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(90)).await;
+            drop(exclusive);
+        });
+        let start = tokio::time::Instant::now();
+        let ok = load(
+            &client,
+            &MediaRef {
+                full: MediaSource::Plain(mxc_uri!("mxc://example.org/fast").to_owned()),
+                thumbnail: None,
+            },
+            Some(png.len() as u64),
+            true,
+            Some(&budget),
+        )
+        .await;
+        assert!(ok.is_ok(), "M-1 violated: budget wait tripped timeout: {:?}", ok.err());
+        assert!(
+            start.elapsed() >= Duration::from_secs(90),
+            "expected simulated 90 s budget wait, got {:?}",
+            start.elapsed()
+        );
+
+        // (b) N1: 4 native fallback steps (small direct -> sender thumb -> server thumb -> full),
+        //     each sleeping 22 s before 502, must hit the single 60 s overall deadline during
+        //     step 3 (total elapsed ~60 s, <= 3 hits, never reaching step 4 at 88 s).
+        let slow_start = tokio::time::Instant::now();
+        let slow_media = MediaRef {
+            full: MediaSource::Plain(mxc_uri!("mxc://example.org/slow-full").to_owned()),
+            thumbnail: Some((
+                MediaSource::Plain(mxc_uri!("mxc://example.org/slow-thumb").to_owned()),
+                Some(4096),
+            )),
+        };
+        let err = load(&client, &slow_media, Some(1024), false, None)
+            .await
+            .unwrap_err();
+        let elapsed = slow_start.elapsed();
+        assert_eq!(err, "took too long to load");
+        assert!(
+            elapsed >= TIMEOUT && elapsed < Duration::from_secs(70),
+            "expected single ~60 s overall deadline across steps, took {elapsed:?}"
+        );
+        assert!(
+            slow_hits.load(Ordering::Relaxed) <= 3,
+            "step 4 should never start after single 60 s deadline expired (hits={})",
+            slow_hits.load(Ordering::Relaxed)
+        );
+    }
+
+    /// Discriminates `downloads N6`: a 3 MiB browser sender thumbnail with `thumbnail_info.size`
+    /// declared downloads directly instead of being capped at 2 MiB and falling back to a
+    /// much larger full file.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn browser_sender_thumbnail_uses_declared_size_up_to_max_download() {
+        use matrix_sdk::ruma::mxc_uri;
+        use std::sync::atomic::AtomicBool;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let thumb_bytes = vec![0x33u8; 3 * 1024 * 1024];
+        let full_hit = Arc::new(AtomicBool::new(false));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_thumb = thumb_bytes.clone();
+        let server_full_hit = Arc::clone(&full_hit);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let body = server_thumb.clone();
+                let hit = Arc::clone(&server_full_hit);
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match sock.read(&mut chunk).await {
+                            Ok(n) if n > 0 => req.extend_from_slice(&chunk[..n]),
+                            _ => return,
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&req);
+                    let path = text.split(' ').nth(1).unwrap_or("");
+                    if path.contains("/thumbnail/") {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else if path.contains("/sender-thumb") {
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(head.as_bytes()).await;
+                        let _ = sock.write_all(&body).await;
+                    } else {
+                        hit.store(true, Ordering::Relaxed);
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 500 Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                });
+            }
+        });
+        let client = Client::builder()
+            .homeserver_url(format!("http://{addr}"))
+            .build()
+            .await
+            .unwrap();
+        let budget = ByteBudget::new(BROWSER_INFLIGHT_BUDGET_MIB);
+        let media = MediaRef {
+            full: MediaSource::Plain(mxc_uri!("mxc://example.org/huge-full").to_owned()),
+            thumbnail: Some((
+                MediaSource::Plain(mxc_uri!("mxc://example.org/sender-thumb").to_owned()),
+                Some(thumb_bytes.len() as u64),
+            )),
+        };
+        let mut deadline = TimeoutBudget::new(TIMEOUT);
+        let got = download_for_budgeted(
+            &client,
+            &media,
+            Some(15 * 1024 * 1024),
+            false,
+            true,
+            None,
+            Some(&budget),
+            &mut deadline,
+        )
+        .await
+        .expect("3 MiB declared sender thumbnail must succeed in browser mode");
+        assert_eq!(got.len(), thumb_bytes.len());
+        assert!(
+            !full_hit.load(Ordering::Relaxed),
+            "must not fall back to 15 MiB full file when 3 MiB sender thumb is declared"
+        );
+    }
+
+    /// Discriminates `L-2` / `downloads N7`: a chunked HTTP response with NO `Content-Length`
+    /// pre-reserves `size_hint` exactly so no doubling/regrowth occurs.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn chunked_download_without_content_length_prereserves_declared_size_hint() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Non-power-of-two size so doubling from 8 KiB chunks would leave capacity 262_144
+        // instead of exact 200_000 if `size_hint` pre-reservation were removed.
+        const BODY_LEN: usize = 200_000;
+        let payload = vec![0x42u8; BODY_LEN];
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_payload = payload.clone();
+        tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut req = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                match sock.read(&mut chunk).await {
+                    Ok(n) if n > 0 => req.extend_from_slice(&chunk[..n]),
+                    _ => return,
+                }
+            }
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            for piece in server_payload.chunks(8 * 1024) {
+                let hdr = format!("{:x}\r\n", piece.len());
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.write_all(piece).await;
+                let _ = sock.write_all(b"\r\n").await;
+            }
+            let _ = sock.write_all(b"0\r\n\r\n").await;
+        });
+        let client = Client::builder()
+            .homeserver_url(format!("http://{addr}"))
+            .build()
+            .await
+            .unwrap();
+        let url = Url::parse(&format!("http://{addr}/chunked")).unwrap();
+        let got = bounded_get(&client, url, false, files::LARGE_FILE, Some(BODY_LEN as u64))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.len(), BODY_LEN);
+        assert_eq!(
+            got.capacity(),
+            BODY_LEN,
+            "read_body must pre-reserve declared size_hint without regrowth"
+        );
+    }
+
+    /// Discriminates `downloads N2`: native `download_for_forward` (`max_bytes = None`)
+    /// accepts a transfer whose declared size exceeds 100 MB and whose real body exceeds
+    /// `BIG_FILE` (20 MB), counting real bytes without applying the browser cap.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn native_download_for_forward_is_unbounded_and_counts_real_bytes() {
+        use matrix_sdk::ruma::mxc_uri;
+
+        let over_big = vec![0x7Eu8; (files::BIG_FILE as usize) + 1024];
+        let client = serve_with(Arc::default(), over_big.clone()).await;
+        let src = MediaSource::Plain(mxc_uri!("mxc://example.org/secret").to_owned());
+
+        // Native (max_bytes = None): declared 150 MB (> LARGE_FILE) and actual > BIG_FILE succeeds.
+        let got = download_for_forward(
+            &client,
+            &src,
+            Some(150_000_000),
+            None,
+            Duration::from_secs(10),
+            None,
+        )
+        .await
+        .expect("native cross-boundary forward must remain unbounded");
+        assert_eq!(got.len(), over_big.len());
+
+        // Browser (max_bytes = Some(BIG_FILE)): rejects actual > BIG_FILE even when undeclared.
+        let budget = ByteBudget::new(BROWSER_INFLIGHT_BUDGET_MIB);
+        assert_eq!(
+            download_for_forward(
+                &client,
+                &src,
+                None,
+                Some(files::BIG_FILE),
+                Duration::from_secs(10),
+                Some(&budget),
+            )
+            .await,
+            Err(Refused::TooLarge(Some(over_big.len() as u64)))
+        );
     }
 
     fn tiny_png_bytes() -> Vec<u8> {

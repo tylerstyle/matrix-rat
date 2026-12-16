@@ -186,7 +186,7 @@ pub mod engine {
     // and none whole larger than `BIG_FILE` (the page holds those: `PickedFile`).
     pub use crate::files::{
         BIG_FILE, BROWSER_SEND_LIMIT, BrowserThumbnail, LARGE_FILE, Picked, PickedFile, Source,
-        VideoMeta,
+        VideoMeta, browser_download_limit,
     };
     #[cfg(feature = "bench-pictures")]
     pub use crate::images::bench as bench_pictures;
