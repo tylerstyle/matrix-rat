@@ -9921,55 +9921,83 @@ if (sessionUrl && part("avatars")) {
     await avPage.cmd("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 2, mobile: false });
     await sleep(250);
 
-    // Oversized (600x600 > 512) un-thumbnailed avatar fallback exercises the full
-    // OsRequest::DownscaleAvatar -> AvatarDownscaleQueue -> downscale_avatar_bytes ->
-    // static 96x96 PNG <img> pipeline end-to-end in Chromium (H1/M3/L5).
-    const bigAvPng = makePng(600, 600, [48, 200, 96, 255], [240, 240, 48, 255]);
-    const bigAvMxc = await csUpload(bobToken, "big-avatar.png", bigAvPng);
-    const bigAvId = bigAvMxc ? bigAvMxc.split("/").pop() : "";
+    // Oversized (600x600 > 512) un-thumbnailed avatar fallbacks exercise the full
+    // OsRequest::DownscaleAvatar -> AvatarDownscaleQueue (concurrency = 1) ->
+    // downscale_avatar_blob -> static 96x96 PNG <img> pipeline end-to-end in Chromium
+    // (H1/M3/L5/N1). Three distinct 600x600 rooms match the same "Big Av" sidebar filter
+    // simultaneously while `window.createImageBitmap` is instrumented with a 60 ms hold so
+    // any concurrent downscales (as on f3a0c4d) deterministically report maxConcurrent > 1.
+    const bigAvDefs = [
+      { name: "Big Av1", px: [48, 200, 96, 255] },
+      { name: "Big Av2", px: [48, 200, 196, 255] },
+      { name: "Big Av3", px: [128, 220, 48, 255] },
+    ];
+    const bigAvIds = [];
+    const bigAvMxcs = [];
+    for (const def of bigAvDefs) {
+      const png = makePng(600, 600, def.px, [240, 240, 48, 255]);
+      const mxc = await csUpload(bobToken, `${def.name.replace(/\s+/g, "-")}.png`, png);
+      if (mxc) {
+        bigAvMxcs.push({ ...def, mxc });
+        bigAvIds.push(mxc.split("/").pop());
+      }
+    }
     let scaledAvOk = false;
+    let scaledAvConcOk = false;
     let scaledAvInfo = "setup failed";
-    if (bigAvMxc && bigAvId) {
+    if (bigAvMxcs.length === 3 && bigAvIds.length === 3) {
       await avPage.eval(`(() => {
         const origFetch = window.fetch.bind(window);
-        const target = ${JSON.stringify(bigAvId)};
+        const targets = ${JSON.stringify(bigAvIds)};
         window.fetch = function (input, init) {
           const url = typeof input === "string" ? input : (input && input.url) || "";
-          if (url.includes("/thumbnail/") && url.includes(target)) {
+          if (url.includes("/thumbnail/") && targets.some((t) => url.includes(t))) {
             return Promise.resolve(new Response("", { status: 404 }));
           }
           return origFetch(input, init);
         };
+        window.__avOrigCreateBitmap = window.createImageBitmap.bind(window);
+        window.__avBitmapStats = { active: 0, maxConcurrent: 0, calls: 0 };
+        window.createImageBitmap = function (...args) {
+          const st = window.__avBitmapStats;
+          st.calls++;
+          st.active++;
+          if (st.active > st.maxConcurrent) st.maxConcurrent = st.active;
+          return window.__avOrigCreateBitmap(...args).then(
+            (bmp) => new Promise((resolve) => setTimeout(() => { st.active--; resolve(bmp); }, 60)),
+            (err) => { st.active--; throw err; },
+          );
+        };
         return true;
       })()`);
-      const scaledRoom = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
-        name: "Big Av",
-        preset: "private_chat",
-        initial_state: [{ type: "m.room.avatar", state_key: "", content: { url: bigAvMxc } }],
-      });
-      if (scaledRoom.json?.room_id) {
-        createdRooms.push(scaledRoom.json.room_id);
+      let roomsCreated = 0;
+      for (const def of bigAvMxcs) {
+        const created = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
+          name: def.name,
+          preset: "private_chat",
+          initial_state: [{ type: "m.room.avatar", state_key: "", content: { url: def.mxc } }],
+        });
+        if (created.json?.room_id) {
+          createdRooms.push(created.json.room_id);
+          roomsCreated++;
+        }
+      }
+      if (roomsCreated === 3) {
         await avPage.key("k", "KeyK", 75, 2);
         await avPage.type("Big Av");
         const foundScaled = await avPage.waitFor(
-          (t) => t.split("\n").slice(2).some((l) => l.includes("Big Av")),
-          "Big Av room in sidebar",
-          15000,
+          (t) => {
+            const body = t.split("\n").slice(2);
+            return body.some((l) => l.includes("Big Av1")) &&
+              body.some((l) => l.includes("Big Av2")) &&
+              body.some((l) => l.includes("Big Av3"));
+          },
+          "all 3 Big Av rooms in sidebar",
+          20000,
         );
         if (foundScaled) {
-          await avPage.key("Enter", "Enter", 13);
-          for (let i = 0; i < 60 && !scaledAvOk; i++) {
+          for (let i = 0; i < 100 && !scaledAvOk; i++) {
             await sleep(150);
-            const snap = await avPage.eval(`(() => {
-              const imgs = [...document.querySelectorAll('#avatars .mr-avatar-room img.mr-avatar-img')];
-              return imgs.map((img) => ({
-                complete: img.complete,
-                nw: img.naturalWidth,
-                nh: img.naturalHeight,
-                src: img.getAttribute('src') || '',
-              }));
-            })()`);
-            // Check green interior pixel on any 96x96 room avatar img (600x600 downscaled to 96x96).
             const probe = await avPage.eval(`(() => {
               const imgs = [...document.querySelectorAll('#avatars .mr-avatar-room img.mr-avatar-img')];
               const out = [];
@@ -9985,15 +10013,27 @@ if (sessionUrl && part("avatars")) {
               }
               return out;
             })()`);
-            const match = (probe || []).find((p) => p.nw === 96 && p.nh === 96 && p.px[1] > 170 && p.px[0] < 90);
-            scaledAvInfo = JSON.stringify({ snapLen: (snap || []).length, probe });
-            if (match) scaledAvOk = true;
+            const stats = await avPage.eval("window.__avBitmapStats");
+            const matches96 = (probe || []).filter((p) => p.nw === 96 && p.nh === 96 && p.px[1] > 170);
+            scaledAvInfo = JSON.stringify({ matches96: matches96.length, stats, probe });
+            if (matches96.length >= 3) {
+              scaledAvOk = true;
+              scaledAvConcOk = !!stats && stats.calls >= 3 && stats.maxConcurrent === 1;
+            }
           }
+          await avPage.key("Enter", "Enter", 13);
         }
       }
+      await avPage.eval(`(() => {
+        if (window.__avOrigCreateBitmap) {
+          window.createImageBitmap = window.__avOrigCreateBitmap;
+          delete window.__avOrigCreateBitmap;
+        }
+        return true;
+      })()`).catch(() => {});
     }
-    ok("avatars: oversized 600x600 un-thumbnailed avatar downscales through DownscaleAvatar to a 96x96 PNG img",
-      scaledAvOk, scaledAvInfo);
+    ok("avatars: three concurrent 600x600 un-thumbnailed avatars serialize through DownscaleAvatar (maxConcurrent=1) to 96x96 PNG imgs",
+      scaledAvOk && scaledAvConcOk, scaledAvInfo);
 
     // Logout: reload returns to the login screen with ZERO avatar elements left AND every
     // created avatar blob: URL explicitly revoked before reload.
@@ -12348,7 +12388,9 @@ if (sessionUrl && part("send-memory")) {
 
     // A1-2 / H3-1 / H3-2 browser check: picking three 11 MB files (33 MB total, each <= 20 MB)
     // in one batch reads ONLY the first whole into wasm (`File.prototype.arrayBuffer` called
-    // once) and spills the 2nd and 3rd to `Source::Picked`, then sends all three in exact pick order.
+    // once), spills the 2nd and 3rd to `Source::Picked`, uploads the spilled files strictly
+    // one at a time (`maxConcurrentUploads === 1`; fails on f3a0c4d which ran both spilled
+    // big uploads concurrently), and delivers all three in exact pick order.
     const SPILL_SIZE = 11_000_000;
     for (const name of ["spill1.bin", "spill2.bin", "spill3.bin"]) {
       writeFileSync(join(dir, name), Buffer.alloc(SPILL_SIZE, 0x41));
@@ -12357,6 +12399,23 @@ if (sessionUrl && part("send-memory")) {
       window.__spillReads = 0;
       const origRead = File.prototype.arrayBuffer;
       File.prototype.arrayBuffer = function () { window.__spillReads++; return origRead.apply(this, arguments); };
+      window.__spillXhr = { active: 0, maxConcurrent: 0, total: 0 };
+      window.__spillOrigXhrOpen = XMLHttpRequest.prototype.open;
+      window.__spillOrigXhrSend = XMLHttpRequest.prototype.send;
+      XMLHttpRequest.prototype.open = function (method, url, ...rest) {
+        this.__spillIsUpload = typeof url === "string" && url.includes("/upload");
+        return window.__spillOrigXhrOpen.call(this, method, url, ...rest);
+      };
+      XMLHttpRequest.prototype.send = function (...args) {
+        if (this.__spillIsUpload) {
+          const st = window.__spillXhr;
+          st.total++;
+          st.active++;
+          if (st.active > st.maxConcurrent) st.maxConcurrent = st.active;
+          this.addEventListener("loadend", () => { st.active--; }, { once: true });
+        }
+        return window.__spillOrigXhrSend.apply(this, args);
+      };
       return true;
     })()`);
     const sentBeforeSpill = (await counts().catch(() => ({}))).sent ?? 0;
@@ -12389,9 +12448,21 @@ if (sessionUrl && part("send-memory")) {
       "spill1/spill2/spill3 landed in pick order",
       30000,
     ));
-    ok("send-memory: three 11 MB files spill past 20 MB after 1 whole read and arrive in exact pick order (A1-2/H3-1/H3-2)",
-      spillAttached && spillReads === 1 && spillSent && spillOrderOk,
-      `attached=${spillAttached} reads=${spillReads} sent=${spillSent} order=${spillOrderOk}`);
+    const spillXhr = await page.eval(`(() => {
+      if (window.__spillOrigXhrOpen) {
+        XMLHttpRequest.prototype.open = window.__spillOrigXhrOpen;
+        delete window.__spillOrigXhrOpen;
+      }
+      if (window.__spillOrigXhrSend) {
+        XMLHttpRequest.prototype.send = window.__spillOrigXhrSend;
+        delete window.__spillOrigXhrSend;
+      }
+      return window.__spillXhr;
+    })()`).catch(() => null);
+    const spillSerialOk = !!spillXhr && spillXhr.total === 2 && spillXhr.maxConcurrent === 1;
+    ok("send-memory: three 11 MB files spill past 20 MB after 1 whole read, upload serially (maxConcurrent=1), and arrive in exact pick order (A1-2/H3-1/H3-2)",
+      spillAttached && spillReads === 1 && spillSent && spillOrderOk && spillSerialOk,
+      `attached=${spillAttached} reads=${spillReads} sent=${spillSent} order=${spillOrderOk} xhr=${JSON.stringify(spillXhr)}`);
 
     // On a touch screen (a coarse pointer, as the video player's phone cap) the browser
     // sends up to 100 MiB of one file as a computer does (1.5: 64 MB): a 70 MB pick is
