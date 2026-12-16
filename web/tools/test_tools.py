@@ -1038,7 +1038,13 @@ def scan_engine_ui_non_ascii_glyphs() -> set[str]:
     glyphs: set[str] = set()
     for path in paths:
         src = path.read_text(encoding="utf-8")
-        test_mod = re.search(r"^\s*#\[cfg\(test\)\]\s*\n\s*mod\s+tests\b", src, re.MULTILINE)
+        # The test module may be visible to the crate (`pub(crate) mod tests`: its fixtures
+        # serve other modules' tests).
+        test_mod = re.search(
+            r"^\s*#\[cfg\(test\)\]\s*\n\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+tests\b",
+            src,
+            re.MULTILINE,
+        )
         if test_mod:
             src = src[: test_mod.start()]
         for tok in _RUST_TOKEN_RE.finditer(src):

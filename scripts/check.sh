@@ -20,7 +20,9 @@ cargo clippy --workspace --all-targets -- -D warnings  # clippy.toml: no blockin
 # (docs/WEB-PHASE-2.md): their libraries only, the command line is the terminal's.
 # nixpkgs' rustc has the browser's standard library, and clippy needs no linker.
 # `-D warnings` after `--` leaves RUSTFLAGS alone so dependencies are not rebuilt.
-cargo clippy --target wasm32-unknown-unknown -p matrix-rat-engine -p matrix-rat-web --lib -- -D warnings
+# Its clippy.toml (scripts/wasm32/) adds the ban on std's clocks, which panic there.
+CLIPPY_CONF_DIR="$PWD/scripts/wasm32" \
+  cargo clippy --target wasm32-unknown-unknown -p matrix-rat-engine -p matrix-rat-web --lib -- -D warnings
 cargo test --workspace  # server-backed tests are extra — run against BOTH Continuwuity (`scripts/dev-homeserver.sh`) and Tuwunel (`scripts/dev-homeserver.sh tuwunel`) before each release: cargo test matrix:: -- --ignored --test-threads=1 --skip measure_
 python3 -I -B web/tools/test_tools.py
 python3 -I -B .forgejo/test_release.py

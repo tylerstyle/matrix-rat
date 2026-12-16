@@ -1,17 +1,45 @@
 //! Width-aware text helpers.
 
-use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
+use std::borrow::Cow;
 
+use ratatui::buffer::CellWidth;
+use ratatui::text::Line;
+use unicode_segmentation::UnicodeSegmentation;
+
+/// The columns `s` takes when ratatui draws it (`Buffer::set_stringn`): each character
+/// as the reader sees it (a grapheme) on its own, those holding a control character not
+/// at all. Measured as one string, unicode-width joins some neighbours into one column
+/// (Arabic lam-alef, letters with a joiner between them) that are drawn in two, so rows
+/// measured that way were wider than they seemed and lost their end to the clipping.
+/// The browser's grid draws ratatui's cells, so it agrees too.
 pub fn width(s: &str) -> usize {
-    UnicodeWidthStr::width(s)
+    if s.is_ascii() {
+        return s.bytes().filter(|byte| !byte.is_ascii_control()).count();
+    }
+    s.graphemes(true)
+        .filter(|grapheme| !grapheme.contains(char::is_control))
+        .map(|grapheme| usize::from(grapheme.cell_width()))
+        .sum()
 }
 
+/// The columns `line` takes when drawn: the [`width`] of each of its spans. (ratatui's
+/// own `Line::width` measures each span as one string; see [`width`].)
+pub fn line_width(line: &Line<'_>) -> usize {
+    line.spans.iter().map(|span| width(&span.content)).sum()
+}
+
+/// The characters kept on one character as it is drawn (a grapheme): combining marks,
+/// joiners, variation selectors. Real text and emoji stack a few; "zalgo" text stacks
+/// thousands on one letter, which fill one cell and are sent to the terminal again on
+/// every redraw.
+pub(crate) const MAX_JOINED: usize = 16;
+
 /// Makes text from outside safe to put on the screen: control characters (which could
-/// carry terminal escape sequences) are removed, tabs become spaces. Newlines stay.
+/// carry terminal escape sequences) are removed, tabs become spaces, and a character
+/// keeps at most [`MAX_JOINED`] marks. Newlines stay.
 pub fn sanitize(text: &str) -> String {
     if !text.contains(|c: char| unsafe_char(c) && c != '\n') {
-        return text.to_owned();
+        return cap_marks(text).into_owned();
     }
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
@@ -22,7 +50,49 @@ pub fn sanitize(text: &str) -> String {
             c => out.push(c),
         }
     }
+    // Capped after what is removed is gone: a control character between two marks
+    // made each of them a character of its own, and removing it joined them again.
+    if let Cow::Owned(capped) = cap_marks(&out) {
+        return capped;
+    }
     out
+}
+
+/// `text` with at most [`MAX_JOINED`] marks on each character (see [`sanitize`], which
+/// does this too). For text that is put together from pieces each made safe on its own:
+/// the marks of two pieces can join on one character.
+pub fn cap_marks(text: &str) -> Cow<'_, str> {
+    // ASCII stacks nothing: a combining mark is never ASCII.
+    if text.is_ascii()
+        || !text
+            .graphemes(true)
+            .any(|grapheme| grapheme.chars().nth(MAX_JOINED + 1).is_some())
+    {
+        return Cow::Borrowed(text);
+    }
+    // Each character is weighed against what is kept so far, not against the text it
+    // came from: once marks are dropped, what follows could join the character before
+    // it (a joiner kept, the emoji after it), and capping the text again would change
+    // it again.
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    let mut kept = 0;
+    let mut probe = String::new();
+    for c in text.chars() {
+        probe.clear();
+        probe.push_str(out.get(last..).unwrap_or_default());
+        probe.push(c);
+        let joins = !out.is_empty() && probe.graphemes(true).nth(1).is_none();
+        if !joins {
+            last = out.len();
+            kept = 0;
+        } else if kept > MAX_JOINED {
+            continue;
+        }
+        out.push(c);
+        kept += 1;
+    }
+    Cow::Owned(out)
 }
 
 /// Like [`sanitize`], for text that must stay on one line (names, reaction keys).
@@ -228,7 +298,9 @@ pub fn first_line(text: &str, max: usize) -> String {
         .map(str::trim)
         .find(|line| !is_blank(line) && !line.starts_with('>'))
         .unwrap_or_default();
-    sanitize_line(&truncate(line, max)).trim().to_owned()
+    // Made safe before it is cut: a tab becomes four spaces, which a cut made before
+    // would not have counted.
+    truncate(sanitize_line(line).trim(), max)
 }
 
 /// Cuts `s` to at most `max` columns, ending with `…` when something was removed.
@@ -359,6 +431,184 @@ mod tests {
         assert_eq!(sanitize_line("a\nb\tc"), "a b    c");
     }
 
+    /// Text was measured as one string, where unicode-width joins lam-alef (and letters
+    /// with a joiner between them) into one column; ratatui draws them in two. Rows of
+    /// such text were wider than measured, and their end was cut off.
+    #[test]
+    fn widths_are_the_columns_ratatui_draws() {
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::Rect;
+        use ratatui::style::Style;
+        let drawn = |s: &str| {
+            let mut buffer = Buffer::empty(Rect::new(0, 0, 200, 1));
+            let (end, _) = buffer.set_stringn(0, 0, s, 200, Style::default());
+            usize::from(end)
+        };
+        for s in [
+            "plain",
+            "لا",
+            "سلام لا لا",
+            "א\u{200d}ל",
+            "日本語",
+            "e\u{0301}",
+            "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}",
+            "\u{1f1e9}\u{1f1ea}",
+            "\u{ff76}\u{ff9e}",
+            "a\u{200b}b",
+            "tab\there\r\n",
+            "",
+        ] {
+            assert_eq!(width(s), drawn(s), "{s:?}");
+        }
+        assert_eq!(width("لا"), 2);
+        let line = Line::from(vec!["ab".into(), "لا".into()]);
+        assert_eq!(line_width(&line), 4);
+    }
+
+    /// Wrapped to a row of 20 cells, each row of Arabic text is drawn whole on it.
+    #[test]
+    fn wrapped_arabic_text_is_drawn_whole() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        use ratatui::widgets::Paragraph;
+        let text = "لا ".repeat(50);
+        let rows = wrap(&text, 20);
+        let mut terminal = Terminal::new(TestBackend::new(20, rows.len() as u16)).unwrap();
+        terminal
+            .draw(|frame| {
+                let lines: Vec<Line> = rows.iter().map(|row| Line::from(row.as_str())).collect();
+                frame.render_widget(Paragraph::new(lines), frame.area());
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let mut shown = String::new();
+        for (y, row) in rows.iter().enumerate() {
+            let drawn: String = (0..20)
+                .map(|x| buffer[(x, y as u16)].symbol())
+                .collect::<String>();
+            assert_eq!(drawn.trim_end(), row.trim_end(), "row {y}");
+            shown.push_str(drawn.trim_end());
+            shown.push(' ');
+        }
+        assert_eq!(shown, text);
+    }
+
+    /// Marks stacked on one letter were all kept: one cell held any number of them, sent
+    /// to the terminal again on every redraw.
+    #[test]
+    fn a_character_keeps_at_most_sixteen_marks() {
+        let acute = |n: usize| "\u{0301}".repeat(n);
+        assert_eq!(
+            sanitize(&format!("a{}b", acute(1000))),
+            format!("a{}b", acute(MAX_JOINED))
+        );
+        // Removed in the same pass as the controls around it.
+        assert_eq!(
+            sanitize(&format!("\u{1b}[1mx{}\ty", acute(40))),
+            format!("[1mx{}    y", acute(MAX_JOINED))
+        );
+        assert_eq!(
+            sanitize_line(&format!("ü{}\nz", acute(17))),
+            format!("ü{} z", acute(MAX_JOINED))
+        );
+        // Real text and emoji keep all of theirs.
+        let flag = "\u{1f3f4}\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}";
+        let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}\u{200d}\u{1f466}";
+        for kept in [
+            format!("e{}", acute(MAX_JOINED)),
+            flag.to_owned(),
+            family.to_owned(),
+            "नमस्ते".to_owned(),
+            "e\u{0301}\u{0323} ạ́".repeat(100),
+        ] {
+            assert_eq!(sanitize(&kept), kept);
+        }
+    }
+
+    /// The cap came before the removing: a control or direction character between two
+    /// marks made each of them a character of its own, so all of them were kept, and
+    /// joined on one letter once the characters between them were gone (found in review).
+    #[test]
+    fn characters_removed_between_marks_do_not_lift_the_cap() {
+        let acute = |n| "\u{0301}".repeat(n);
+        let capped = format!("a{}", acute(MAX_JOINED));
+        assert_eq!(sanitize(&format!("a{}", "\0\u{0301}".repeat(5000))), capped);
+        let overridden = format!("\u{202e}{}", acute(MAX_JOINED)).repeat(500);
+        assert_eq!(sanitize(&format!("a{overridden}")), capped);
+        assert_eq!(
+            sanitize(&format!("a{}", "\u{2066}\u{0301}\r".repeat(100))),
+            capped
+        );
+        assert_eq!(
+            sanitize_line(&format!("a{}\nb", "\u{1b}\u{0301}".repeat(40))),
+            format!("{capped} b")
+        );
+    }
+
+    /// Text made safe once stays as it is when made safe again, and no character in it
+    /// holds more than its marks. Letters, each followed by a run of marks, joiners,
+    /// emoji, Hangul parts, flag halves and characters that are removed, in random order.
+    #[test]
+    fn text_made_safe_is_left_alone_when_made_safe_again() {
+        let starters = [
+            'a',
+            'क',
+            '\u{1f600}',
+            '\u{1100}',
+            '\u{1f1e6}',
+            '\u{0600}',
+            '\n',
+            ' ',
+        ];
+        let joining = [
+            '\u{0301}',
+            '\u{0323}',
+            '\u{0301}',
+            '\u{0301}',
+            '\u{200d}',
+            '\u{fe0f}',
+            '\u{094d}',
+            'क',
+            '\u{1f600}',
+            '\u{1161}',
+            '\u{11a8}',
+            '\u{1f1e6}',
+            '\0',
+            '\r',
+            '\t',
+            '\u{1b}',
+            '\u{202e}',
+            '\u{200e}',
+        ];
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = move |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % below as u64) as usize
+        };
+        for _ in 0..2000 {
+            let mut text = String::new();
+            for _ in 0..next(6) {
+                text.push(starters[next(starters.len())]);
+                for _ in 0..next(48) {
+                    text.push(joining[next(joining.len())]);
+                }
+            }
+            let once = sanitize(&text);
+            assert_eq!(sanitize(&once), once, "{text:?}");
+            assert!(
+                once.graphemes(true)
+                    .all(|grapheme| grapheme.chars().count() <= MAX_JOINED + 1),
+                "{text:?}"
+            );
+            assert!(
+                !once.contains(|c: char| unsafe_char(c) && c != '\n'),
+                "{text:?}"
+            );
+        }
+    }
+
     #[test]
     fn the_first_line_skips_quotes_and_blank_lines_and_is_made_safe() {
         assert_eq!(
@@ -369,6 +619,29 @@ mod tests {
         assert_eq!(first_line("a long first line", 6), "a lon…");
         assert_eq!(first_line("> only a quote", 40), "");
         assert_eq!(first_line("", 40), "");
+    }
+
+    /// The line was cut first and made safe after: a tab, which takes no column until it
+    /// is four spaces, let `"[\ta"` come out three columns wider than asked (found by the
+    /// fuzz harness).
+    #[test]
+    fn the_first_line_is_never_wider_than_asked() {
+        for text in [
+            "[\ta",
+            "\t\t\tx",
+            "a\tb\tc",
+            "x\u{1b}[31m\ty",
+            "\u{4f60}\t\u{4f60}",
+        ] {
+            for max in 0..=12 {
+                let line = first_line(text, max);
+                assert!(width(&line) <= max, "{text:?} at {max}: {line:?}");
+            }
+        }
+        assert_eq!(first_line("[\ta", 0), "");
+        assert_eq!(first_line("[\ta", 1), "…");
+        assert_eq!(first_line("[\ta", 3), "[ …");
+        assert_eq!(first_line("[\ta", 6), "[    a");
     }
 
     #[test]

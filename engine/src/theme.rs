@@ -280,6 +280,10 @@ impl Theme {
         BUILTIN.iter().map(|(name, _)| (*name).to_owned()).collect()
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "the built-in themes are compiled in, and tests parse every one"
+    )]
     pub fn builtin(name: &str) -> Option<Theme> {
         let (_, source) = BUILTIN.iter().find(|(n, _)| *n == name)?;
         Some(Self::parse(source, name).expect("built-in themes are valid"))

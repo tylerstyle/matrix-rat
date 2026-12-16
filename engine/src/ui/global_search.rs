@@ -77,7 +77,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, state: &mut GlobalSear
             Span::raw(view.text),
         ])
     };
-    frame.render_widget(search_line, search);
+    crate::ui::draw_line(frame.buffer_mut(), search, &search_line);
     frame.set_cursor_position(Position::new(
         (search.x + 2 + view.cursor_col as u16).min(search.right().saturating_sub(1)),
         search.y,
@@ -98,12 +98,13 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, state: &mut GlobalSear
         let status_w = width(&status);
         if !status.is_empty() && rule_rect.width as usize >= status_w + 6 {
             let line_w = rule_rect.width as usize - status_w;
-            frame.render_widget(
-                Line::from(vec![
+            crate::ui::draw_line(
+                frame.buffer_mut(),
+                rule_rect,
+                &Line::from(vec![
                     Span::styled("─".repeat(line_w), theme.style(Role::Border)),
                     Span::styled(status, theme.style(Role::Muted)),
                 ]),
-                rule_rect,
             );
         } else {
             frame.render_widget(
@@ -258,7 +259,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, state: &mut GlobalSear
             head_spans.push(Span::raw(" ".repeat(gap)));
             head_spans.push(Span::styled(date_str, theme.style(Role::Muted)));
         }
-        frame.render_widget(Line::from(head_spans), head_rect);
+        crate::ui::draw_line(frame.buffer_mut(), head_rect, &Line::from(head_spans));
 
         if card_rows == 2 {
             let snip_rect = row(inner, top_y + 1);
@@ -266,7 +267,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, state: &mut GlobalSear
             let (window, highlight) = snippet_window(&hit.snippet, &query, snip_avail);
             let mut snip_spans = vec![Span::raw("  ")];
             push_highlighted_snippet(&mut snip_spans, &window, highlight, theme);
-            frame.render_widget(Line::from(snip_spans), snip_rect);
+            crate::ui::draw_line(frame.buffer_mut(), snip_rect, &Line::from(snip_spans));
         }
 
         if selected {

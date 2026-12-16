@@ -19,6 +19,7 @@ use tokio::sync::watch;
 use super::MatrixEvent;
 use super::left::LeftRooms;
 use super::safety::{IgnoredSet, is_ignored_in};
+use crate::locks::lock_or_recover;
 use crate::rt;
 use crate::text::{sanitize_line, truncate};
 use crate::time::{SystemTime, UNIX_EPOCH};
@@ -71,14 +72,14 @@ impl Watch {
     /// The first room list is in. Invitations count as news once the session has
     /// settled after this, however long the start took.
     pub fn arm(&self) {
-        let mut state = self.0.lock().expect("not poisoned");
+        let mut state = lock_or_recover(&self.0);
         state.armed.get_or_insert_with(crate::time::Instant::now);
     }
 }
 
 impl Drop for Watch {
     fn drop(&mut self) {
-        self.0.lock().expect("not poisoned").events.take();
+        lock_or_recover(&self.0).events.take();
     }
 }
 
@@ -101,7 +102,7 @@ pub async fn watch(
                 RawAnySyncOrStrippedTimelineEvent::Stripped(_)
             );
             let events = {
-                let mut state = state.lock().expect("not poisoned");
+                let mut state = lock_or_recover(&state);
                 let settled = state.armed.is_some_and(|at| at.elapsed() >= SETTLE);
                 // An invitation is announced once per room, and only as news.
                 if invitation && !(settled && state.invited.insert(room.room_id().to_string())) {
@@ -737,6 +738,24 @@ mod tests {
             .into_iter()
             .map(|event| event.event_id().unwrap().to_string())
             .collect()
+    }
+
+    /// A panic while the watch's lock was held used to poison it for good: the next
+    /// notification panicked, and dropping the watch while that panic unwound aborted
+    /// the whole program.
+    #[test]
+    fn a_watch_whose_lock_was_poisoned_still_arms_and_lets_go_of_the_channel() {
+        let (events, _answers) = tokio::sync::mpsc::unbounded_channel();
+        let state = std::sync::Arc::new(std::sync::Mutex::new(WatchState {
+            events: Some(events),
+            ..WatchState::default()
+        }));
+        let watch = Watch(state.clone());
+        crate::locks::poison(&state);
+        watch.arm();
+        assert!(lock_or_recover(&state).armed.is_some());
+        drop(watch);
+        assert!(lock_or_recover(&state).events.is_none());
     }
 
     /// Of what the SDK counts as unread (after the receipt, or after our newest

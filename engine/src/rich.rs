@@ -4,9 +4,15 @@
 //! This is a display parser, not a browser: unknown tags are ignored (their text is
 //! kept), and nothing from the input is ever interpreted beyond styling.
 
+// Text here comes from others: it is cut with `get`, `split_once` and the like, which
+// cannot panic inside a letter, not sliced; a slice that is sure to fit says why.
+#![cfg_attr(not(test), warn(clippy::string_slice))]
+
+use std::borrow::Cow;
+
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::text::{is_blank, sanitize, sanitize_line, truncate, unsafe_char, width};
+use crate::text::{cap_marks, is_blank, sanitize, sanitize_line, truncate, unsafe_char, width};
 
 /// Stands in for a custom emoji whose name is not known.
 pub const EMOTICON_PLACEHOLDER: &str = ":?:";
@@ -26,10 +32,12 @@ pub(crate) fn is_emoticon(attributes: &str) -> bool {
             attribute(attributes, attr).is_some_and(|raw| {
                 let name = decode_entities(raw);
                 let name = name.trim();
-                name.len() > 2
-                    && name.starts_with(':')
-                    && name.ends_with(':')
-                    && !name[1..name.len() - 1].contains(|c: char| c == ':' || c.is_whitespace())
+                name.strip_prefix(':')
+                    .and_then(|name| name.strip_suffix(':'))
+                    .is_some_and(|inner| {
+                        !inner.is_empty()
+                            && !inner.contains(|c: char| c == ':' || c.is_whitespace())
+                    })
             })
         })
 }
@@ -291,25 +299,28 @@ impl Rich {
         for line in text.split('\n') {
             let mut segments = Vec::new();
             let mut rest = line;
-            while let Some((start, scheme_len)) = find_plain_link(rest) {
-                let tail = &rest[start..];
-                let end = tail.find(char::is_whitespace).unwrap_or(tail.len());
+            while let Some((start, scheme_len)) = find_plain_link(rest)
+                && let Some((before, tail)) = rest.split_at_checked(start)
+            {
+                let word = tail.split(char::is_whitespace).next().unwrap_or(tail);
                 // Punctuation that ends the sentence is not part of the address.
-                let url =
-                    tail[..end].trim_end_matches(['.', ',', ';', ':', '!', '?', ')', '\'', '"']);
+                let url = word.trim_end_matches(LINK_TRAILERS);
                 if url.len() <= scheme_len {
                     // Just the scheme: not a link.
-                    let cut = start + end.max(1);
+                    let Some((text, after)) = rest.split_at_checked(start + word.len().max(1))
+                    else {
+                        break;
+                    };
                     segments.push(Segment {
-                        text: rest[..cut].to_owned(),
+                        text: text.to_owned(),
                         format: Format::default(),
                     });
-                    rest = &rest[cut..];
+                    rest = after;
                     continue;
                 }
-                if start > 0 {
+                if !before.is_empty() {
                     segments.push(Segment {
-                        text: rest[..start].to_owned(),
+                        text: before.to_owned(),
                         format: Format::default(),
                     });
                 }
@@ -321,7 +332,8 @@ impl Rich {
                     },
                 });
                 rich.links.push(url.to_owned());
-                rest = &tail[url.len()..];
+                // The address is where `tail` starts, so its end is a character's.
+                rest = tail.get(url.len()..).unwrap_or_default();
             }
             if !rest.is_empty() || segments.is_empty() {
                 segments.push(Segment {
@@ -360,9 +372,20 @@ impl Rich {
     }
 }
 
+/// What ends a sentence after an address in plain text, and so is not part of it.
+const LINK_TRAILERS: [char; 9] = ['.', ',', ';', ':', '!', '?', ')', '\'', '"'];
+
+/// The longest `geo:` address taken. Real ones (coordinates and a few parameters) are far
+/// shorter; a longer one is refused before it is read, so a plain body of `geo:;geo:;…`
+/// costs one pass over its text, not a pass per `geo:` in it.
+const GEO_MAX: usize = 256;
+
 /// Checks an RFC 5870 `geo:` URI so only safe, syntactically valid coordinates
 /// with no whitespace, control characters, or shell-special markup become links.
 pub fn safe_geo_uri(s: &str) -> bool {
+    if s.len() > GEO_MAX {
+        return false;
+    }
     let Some(rest) = s.strip_prefix("geo:") else {
         return false;
     };
@@ -430,36 +453,58 @@ pub fn safe_geo_uri(s: &str) -> bool {
     true
 }
 
+/// Where the first address in `rest` starts, and the length of its scheme, in one pass
+/// forward: a body with many addresses, or many `geo:` that are none, is not read again
+/// from its start for each of them. `matrix:` and `geo:` start only at the start of a
+/// word; web addresses anywhere.
 fn find_plain_link(rest: &str) -> Option<(usize, usize)> {
-    let web = ["https://", "http://"]
-        .into_iter()
-        .filter_map(|scheme| rest.find(scheme).map(|pos| (pos, scheme.len())))
-        .min_by_key(|&(pos, _)| pos);
-    let is_boundary = |pos: usize| {
-        pos == 0
-            || !rest[..pos].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == ':')
-    };
-    let matrix = rest
-        .match_indices("matrix:")
-        .find(|&(pos, _)| is_boundary(pos))
-        .map(|(pos, s)| (pos, s.len()));
-    let geo = rest
-        .match_indices("geo:")
-        .find(|&(pos, _)| {
-            if !is_boundary(pos) {
-                return false;
+    // The word (up to whitespace) the last `geo:` was in: where it ends, and where the
+    // punctuation at its end starts. Every `geo:` in one word ends there.
+    let mut word: Option<(usize, usize)> = None;
+    for (pos, byte) in rest.bytes().enumerate() {
+        if !matches!(byte, b'h' | b'm' | b'g') {
+            continue;
+        }
+        // An ASCII byte always starts a character: `pos` is a boundary.
+        let Some(tail) = rest.get(pos..) else {
+            continue;
+        };
+        if let Some(scheme) = ["https://", "http://"]
+            .into_iter()
+            .find(|scheme| tail.starts_with(scheme))
+        {
+            return Some((pos, scheme.len()));
+        }
+        let starts_word = rest
+            .get(..pos)
+            .and_then(|head| head.chars().next_back())
+            .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_' || c == ':'));
+        if !starts_word {
+            continue;
+        }
+        if tail.starts_with("matrix:") {
+            return Some((pos, "matrix:".len()));
+        }
+        if !tail.starts_with("geo:") {
+            continue;
+        }
+        let trimmed = match word {
+            Some((end, trimmed)) if pos < end => trimmed,
+            _ => {
+                let end = pos + tail.find(char::is_whitespace).unwrap_or(tail.len());
+                let trimmed = rest
+                    .get(..end)
+                    .map_or(end, |text| text.trim_end_matches(LINK_TRAILERS).len());
+                word = Some((end, trimmed));
+                trimmed
             }
-            let tail = &rest[pos..];
-            let end = tail.find(char::is_whitespace).unwrap_or(tail.len());
-            let candidate =
-                tail[..end].trim_end_matches(['.', ',', ';', ':', '!', '?', ')', '\'', '"']);
-            safe_geo_uri(candidate)
-        })
-        .map(|(pos, s)| (pos, s.len()));
-    [web, matrix, geo]
-        .into_iter()
-        .flatten()
-        .min_by_key(|&(pos, _)| pos)
+        };
+        // `safe_geo_uri` refuses a long one at once, by its length.
+        if rest.get(pos..trimmed).is_some_and(safe_geo_uri) {
+            return Some((pos, "geo:".len()));
+        }
+    }
+    None
 }
 
 #[derive(PartialEq)]
@@ -484,24 +529,22 @@ fn tokenize(html: &str) -> Vec<Token<'_>> {
     let mut tokens = Vec::new();
     let mut rest = html;
     while !rest.is_empty() {
-        let Some(start) = rest.find('<') else {
+        let Some((text, after)) = rest.split_once('<') else {
             tokens.push(Token::Text(rest));
             break;
         };
         // A `<` that does not start a tag is text.
-        let after = &rest[start + 1..];
         let is_tag = after.starts_with(|c: char| c.is_ascii_alphabetic() || c == '/' || c == '!');
-        let Some(end) = after.find('>').filter(|_| is_tag) else {
-            let cut = start + 1;
-            tokens.push(Token::Text(&rest[..cut]));
-            rest = &rest[cut..];
+        let Some((inside, behind)) = after.split_once('>').filter(|_| is_tag) else {
+            // The text with its `<`, which is one byte.
+            tokens.push(Token::Text(rest.get(..=text.len()).unwrap_or(rest)));
+            rest = after;
             continue;
         };
-        if start > 0 {
-            tokens.push(Token::Text(&rest[..start]));
+        if !text.is_empty() {
+            tokens.push(Token::Text(text));
         }
-        let inside = &after[..end];
-        rest = &after[end + 1..];
+        rest = behind;
         if inside.starts_with('!') {
             continue;
         }
@@ -510,10 +553,10 @@ fn tokenize(html: &str) -> Vec<Token<'_>> {
             continue;
         }
         let inside = inside.trim_end_matches('/');
-        let (name, attributes) = match inside.find(char::is_whitespace) {
-            Some(at) => (&inside[..at], &inside[at..]),
-            None => (inside, ""),
-        };
+        let (name, attributes) = inside
+            .find(char::is_whitespace)
+            .and_then(|at| inside.split_at_checked(at))
+            .unwrap_or((inside, ""));
         tokens.push(Token::Open(name.to_ascii_lowercase(), attributes));
     }
     tokens
@@ -530,23 +573,21 @@ pub(crate) fn attribute<'a>(attributes: &'a str, name: &str) -> Option<&'a str> 
         let key_end = rest
             .find(|c: char| c == '=' || c.is_whitespace())
             .unwrap_or(rest.len());
-        let key = &rest[..key_end];
-        rest = rest[key_end..].trim_start();
+        let (key, after_key) = rest.split_at_checked(key_end)?;
+        rest = after_key.trim_start();
         let value = if let Some(after) = rest.strip_prefix('=') {
             let after = after.trim_start();
-            match after.chars().next() {
+            // Up to the closing quote, or to the next space; the loop's `trim_start` takes
+            // what is left of the spaces.
+            let (value, behind) = match after.chars().next() {
                 Some(quote @ ('"' | '\'')) => {
-                    let body = &after[1..];
-                    let end = body.find(quote).unwrap_or(body.len());
-                    rest = body.get(end + 1..).unwrap_or("");
-                    &body[..end]
+                    let body = after.strip_prefix(quote).unwrap_or(after);
+                    body.split_once(quote).unwrap_or((body, ""))
                 }
-                _ => {
-                    let end = after.find(char::is_whitespace).unwrap_or(after.len());
-                    rest = &after[end..];
-                    &after[..end]
-                }
-            }
+                _ => after.split_once(char::is_whitespace).unwrap_or((after, "")),
+            };
+            rest = behind;
+            value
         } else {
             ""
         };
@@ -562,12 +603,12 @@ pub fn decode_entities(text: &str) -> String {
     }
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(at) = rest.find('&') {
-        out.push_str(&rest[..at]);
-        rest = &rest[at..];
-        let end = rest[1..].find(';').map(|e| e + 1).filter(|e| *e <= 10);
+    while let Some((before, after)) = rest.split_once('&') {
+        out.push_str(before);
+        // `after` starts behind the `&`; a name is at most nine bytes before its `;`.
+        let end = after.find(';').filter(|e| *e < 10);
         let decoded = end.and_then(|end| {
-            let name = &rest[1..end];
+            let name = after.get(..end)?;
             let ch = match name {
                 "amp" => '&',
                 "lt" => '<',
@@ -588,11 +629,11 @@ pub fn decode_entities(text: &str) -> String {
         match decoded {
             Some((ch, end)) => {
                 out.push(ch);
-                rest = &rest[end + 1..];
+                rest = after.get(end + 1..).unwrap_or_default();
             }
             None => {
                 out.push('&');
-                rest = &rest[1..];
+                rest = after;
             }
         }
     }
@@ -608,6 +649,10 @@ fn parse_color(value: &str) -> Option<(u8, u8, u8)> {
     let part = |i: usize| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok();
     Some((part(0)?, part(2)?, part(4)?))
 }
+
+/// The highest number an ordered list starts at: `<ol start>` is the sender's, and one
+/// item past `u32::MAX` would overflow.
+const LIST_START_MAX: u32 = 1_000_000_000;
 
 #[derive(Debug)]
 enum ListKind {
@@ -669,7 +714,29 @@ fn push_segment(segments: &mut Vec<Segment>, text: &str, format: &Format) {
         return;
     }
     match segments.last_mut() {
-        Some(last) if last.format == *format => last.text.push_str(text),
+        Some(last) if last.format == *format => {
+            // Each piece was made safe on its own; joined, the marks at the start of
+            // this one stack on the last character of the one before (a `<span>`
+            // around every sixteen marks rebuilt thousands on one letter). Only that
+            // last character can change, so only it is capped again with this piece.
+            let joint = last
+                .text
+                .grapheme_indices(true)
+                .next_back()
+                .map_or(0, |(at, _)| at);
+            last.text.push_str(text);
+            let capped = last
+                .text
+                .get(joint..)
+                .and_then(|joined| match cap_marks(joined) {
+                    Cow::Owned(capped) => Some(capped),
+                    Cow::Borrowed(_) => None,
+                });
+            if let Some(capped) = capped {
+                last.text.truncate(joint);
+                last.text.push_str(&capped);
+            }
+        }
         _ => segments.push(Segment {
             text: text.to_owned(),
             format: format.clone(),
@@ -736,7 +803,7 @@ impl CellBuilder {
             (text, false)
         } else {
             let cut = text.floor_char_boundary(remaining);
-            (&text[..cut], true)
+            (text.get(..cut).unwrap_or_default(), true)
         };
         if let Some(line) = self.lines.last_mut() {
             if !piece.is_empty() {
@@ -1359,9 +1426,11 @@ impl Builder {
                     }
                 } else {
                     self.block_break();
+                    // The sender's number, kept below where counting on could overflow.
                     let start = attribute(attributes, "start")
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(1);
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .unwrap_or(1)
+                        .min(LIST_START_MAX);
                     self.lists.push(ListKind::Numbered(start));
                 }
             }
@@ -1376,7 +1445,7 @@ impl Builder {
                     self.marker = Some(match self.lists.last_mut() {
                         Some(ListKind::Numbered(n)) => {
                             let marker = format!("{n}. ");
-                            *n += 1;
+                            *n = n.saturating_add(1);
                             marker
                         }
                         _ => "• ".to_owned(),
@@ -2440,6 +2509,22 @@ mod tests {
         );
     }
 
+    /// The sender's `start` was counted on from as it was: one item past `u32::MAX`
+    /// overflowed (a panic in debug builds and under the fuzzer, "0." in release).
+    #[test]
+    fn an_ordered_list_starting_at_the_largest_number_counts_on_without_overflow() {
+        assert_eq!(
+            texts(&from_html(
+                "<ol start=\"4294967295\"><li>a</li><li>b</li></ol>"
+            )),
+            ["1000000000. a", "1000000001. b"]
+        );
+        assert_eq!(
+            texts(&from_html("<ol start=\"99999999999\"><li>a</li></ol>")),
+            ["1. a"]
+        );
+    }
+
     #[test]
     fn code_blocks_keep_their_layout() {
         let rich = from_html(
@@ -2608,6 +2693,36 @@ mod tests {
         }
     }
 
+    /// Each piece of text between tags is made safe on its own, and pieces of one format
+    /// are joined: a `<span>` around every sixteen marks put 3,200 on one letter, in a
+    /// paragraph, a code block and a table cell alike (found in review).
+    #[test]
+    fn marks_split_by_tags_are_capped_where_the_pieces_join() {
+        let marks = format!("<span>{}</span>", "\u{0301}".repeat(16)).repeat(200);
+        let capped = format!("a{}", "\u{0301}".repeat(crate::text::MAX_JOINED));
+        for html in [
+            format!("a{marks}"),
+            format!("<p>x a{marks} b</p>"),
+            format!("<pre>a{marks}</pre>"),
+            format!("<table><tr><td>a{marks}</td></tr></table>"),
+            format!("<table><tr><td><b>x</b> a{marks}</td></tr></table>"),
+        ] {
+            let rich = from_html(&html);
+            let mut letters = 0;
+            for segment in rich.all_segments() {
+                for grapheme in segment.text.graphemes(true) {
+                    assert!(
+                        grapheme.chars().count() <= crate::text::MAX_JOINED + 1,
+                        "{html:.40}: {} marks",
+                        grapheme.chars().count()
+                    );
+                    letters += usize::from(grapheme == capped);
+                }
+            }
+            assert_eq!(letters, 1, "{html:.40}");
+        }
+    }
+
     #[test]
     fn plain_text_passes_through() {
         let rich = Rich::plain("a <b> &amp;\nsecond");
@@ -2704,6 +2819,41 @@ mod tests {
         let html =
             from_html("<a href=\"geo:48.8566,2.3522\">Paris</a> <a href=\"geo:999,0\">Nowhere</a>");
         assert_eq!(html.links, ["geo:48.8566,2.3522"]);
+    }
+
+    /// Each `geo:` of a word was read to the word's end (and checked from there), and
+    /// each link found read the rest of the line again for every scheme: a body of 1 MB
+    /// took minutes, room after room, and froze the browser's tab.
+    #[test]
+    fn plain_bodies_full_of_addresses_or_geo_are_read_in_one_pass() {
+        let started = crate::time::Instant::now();
+        let geo = Rich::plain(&"geo:;".repeat(200_000));
+        assert!(geo.links.is_empty());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+
+        let started = crate::time::Instant::now();
+        let web = Rich::plain(&"http://a ".repeat(100_000));
+        assert_eq!(web.links.len(), 100_000);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+
+        // After a long word of candidates, a real one is still found.
+        let after = format!("{} geo:1,2", "geo:;".repeat(1000));
+        assert_eq!(Rich::plain(&after).links, ["geo:1,2"]);
+        // The end of a sentence is cut off once for all candidates of a word.
+        let trailing = format!("geo:1,2{}", ";".repeat(10_000));
+        assert_eq!(Rich::plain(&trailing).links, ["geo:1,2"]);
+        // Longer than any real one: no link, in plain text, in HTML, or as a location.
+        let long = format!("geo:1,2;x={}", "a".repeat(GEO_MAX));
+        assert!(!safe_geo_uri(&long));
+        assert!(Rich::plain(&long).links.is_empty());
     }
 
     #[test]

@@ -247,7 +247,7 @@ fn chooser(frame: &mut Frame, app: &mut App, area: Rect, form: &NewPopup) {
             } else {
                 Line::from(vec![Span::raw(prefix), Span::styled(part, style)])
             };
-            frame.render_widget(line, r);
+            crate::ui::draw_line(frame.buffer_mut(), r, &line);
             app.hits.add(r, hit(Click::Stage(stage)));
             y += 1;
         }
@@ -715,7 +715,7 @@ fn browse(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
             spans.push(Span::raw(" ".repeat(gap)));
         }
         spans.push(Span::styled(members_str, theme.style(Role::Muted)));
-        frame.render_widget(Line::from(spans), r1);
+        crate::ui::draw_line(frame.buffer_mut(), r1, &Line::from(spans));
 
         if r2.height > 0 {
             let clean_topic = entry
@@ -776,7 +776,7 @@ fn address_row(
         Span::raw(" "),
         Span::styled(title, theme.style(Role::TitleFocused)),
     ]);
-    frame.render_widget(line, r1);
+    crate::ui::draw_line(frame.buffer_mut(), r1, &line);
     if !busy {
         app.hits.add(r1, hit(Click::BrowseAddress));
     }
@@ -875,7 +875,7 @@ fn preview(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
         if let Some((badge, role)) = membership_badge {
             head.push(Span::styled(badge, theme.style(role)));
         }
-        frame.render_widget(Line::from(head), row(inner, y));
+        crate::ui::draw_line(frame.buffer_mut(), row(inner, y), &Line::from(head));
         y += 2;
 
         if let Some(topic) = &p.topic {
@@ -925,12 +925,13 @@ fn preview(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
             }
             let r = row(inner, y);
             let shown = truncate(&value, (r.width as usize).saturating_sub(LABEL_W));
-            frame.render_widget(
-                Line::from(vec![
+            crate::ui::draw_line(
+                frame.buffer_mut(),
+                r,
+                &Line::from(vec![
                     Span::styled(format!("{label:<LABEL_W$}"), theme.style(Role::Muted)),
                     Span::styled(shown, theme.style(role)),
                 ]),
-                r,
             );
             y += 1;
         }
@@ -1084,7 +1085,7 @@ fn user_search_rows(
                 spans.push(Span::styled(truncate(&clean_id, avail), text_style));
             }
         }
-        frame.render_widget(Line::from(spans), r);
+        crate::ui::draw_line(frame.buffer_mut(), r, &Line::from(spans));
         app.hits.add(r, HitId::UserSearchRow(i));
         if show_info {
             let info_rect = Rect::new(r.right().saturating_sub(6), r.y, 6, 1);
@@ -1123,7 +1124,7 @@ fn switch(
     };
     let mut spans = vec![Span::styled(format!("{label:<13}"), label_style)];
     spans.extend(value);
-    frame.render_widget(Line::from(spans), rect);
+    crate::ui::draw_line(frame.buffer_mut(), rect, &Line::from(spans));
 }
 
 fn create(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
@@ -1215,14 +1216,15 @@ fn create(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
                 theme.style(Role::Muted)
             };
             let underline = "_".repeat(room.saturating_sub(width(&view.text)));
-            frame.render_widget(
-                Line::from(vec![
+            crate::ui::draw_line(
+                frame.buffer_mut(),
+                extra,
+                &Line::from(vec![
                     Span::styled(format!("{:<LABEL$}", "Address"), label_style),
                     Span::raw("#"),
                     Span::raw(view.text),
                     Span::styled(underline, theme.style(Role::Border)),
                 ]),
-                extra,
             );
             if is_focused {
                 let x =
@@ -1722,7 +1724,7 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
     for (n, entry) in entries.iter().skip(info.scroll).take(page).enumerate() {
         let rect = Rect::new(inner.x, inner.y + n as u16, inner.width, 1);
         match entry {
-            Entry::Text(line) => frame.render_widget(line, rect),
+            Entry::Text(line) => crate::ui::draw_line(frame.buffer_mut(), rect, line),
             Entry::Members => {
                 let mut spans = vec![
                     Span::styled("Members", theme.style(Role::SidebarSection)),
@@ -1761,7 +1763,7 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
                     }
                 };
                 spans.push(Span::styled(note, theme.style(Role::Muted)));
-                frame.render_widget(Line::from(spans), rect);
+                crate::ui::draw_line(frame.buffer_mut(), rect, &Line::from(spans));
                 if !busy && info.editing.is_none() {
                     app.hits.add(
                         Rect::new(rect.x, rect.y, 11.min(rect.width), 1),
@@ -1820,12 +1822,13 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
             let rect = row(inner, top + idx as u16);
             if idx == last {
                 let space = room.saturating_sub(more_w);
-                frame.render_widget(
-                    Line::from(vec![
+                crate::ui::draw_line(
+                    frame.buffer_mut(),
+                    rect,
+                    &Line::from(vec![
                         Span::styled(fit(line, space), theme.style(hint_role)),
                         Span::styled(more, theme.style(Role::Muted)),
                     ]),
-                    rect,
                 );
             } else {
                 frame.render_widget(
@@ -2241,7 +2244,7 @@ fn info_row(
         theme.style(Role::Text)
     };
     let finish = |frame: &mut Frame, spans: Vec<Span<'static>>| {
-        frame.render_widget(Line::from(spans), rect);
+        crate::ui::draw_line(frame.buffer_mut(), rect, &Line::from(spans));
     };
 
     if let Some(req) = info.knock_request(row) {
@@ -2751,7 +2754,7 @@ fn child_row(
         Span::raw(" ".repeat(pad)),
         Span::styled(tag, theme.style(role)),
     ];
-    frame.render_widget(Line::from(spans), rect);
+    crate::ui::draw_line(frame.buffer_mut(), rect, &Line::from(spans));
     draw_pill_buttons(frame, app, theme, rect, buttons_width, &buttons);
 }
 
@@ -2860,7 +2863,7 @@ fn member_row(
     let pad = (rect.width as usize).saturating_sub(used + width(&tag) + buttons_width);
     spans.push(Span::raw(" ".repeat(pad)));
     spans.push(Span::styled(tag, theme.style(role)));
-    frame.render_widget(Line::from(spans), rect);
+    crate::ui::draw_line(frame.buffer_mut(), rect, &Line::from(spans));
     draw_pill_buttons(frame, app, theme, rect, buttons_width, &buttons);
 }
 
@@ -2926,7 +2929,7 @@ fn knock_row(
     if pad > 0 {
         spans.push(Span::raw(" ".repeat(pad)));
     }
-    frame.render_widget(Line::from(spans), rect);
+    crate::ui::draw_line(frame.buffer_mut(), rect, &Line::from(spans));
     draw_pill_buttons(frame, app, theme, rect, buttons_width, &buttons);
 }
 
@@ -3005,7 +3008,11 @@ pub(super) fn draw_ban_prompt(
             Span::styled(view.text, theme.style(Role::Text)),
         ])
     };
-    frame.render_widget(field_text, Rect::new(inner.x, input_y, field_w, 1));
+    crate::ui::draw_line(
+        frame.buffer_mut(),
+        Rect::new(inner.x, input_y, field_w, 1),
+        &field_text,
+    );
     // The heading and the "› " mark are the field's label.
     if label_y < limit {
         app.hits.add(
@@ -3613,8 +3620,10 @@ fn draw_picture_subview(
     } else {
         format!("{} · No picture set", sanitize_line(&info.name))
     };
-    frame.render_widget(
-        Line::from(vec![
+    crate::ui::draw_line(
+        frame.buffer_mut(),
+        header_rect,
+        &Line::from(vec![
             avatar_tile(theme, &info.room_id, &info.name),
             Span::raw(" "),
             Span::styled(
@@ -3622,7 +3631,6 @@ fn draw_picture_subview(
                 theme.style(Role::Text),
             ),
         ]),
-        header_rect,
     );
     if let Some(url) = avatar_url.as_deref()
         && tile_rect.width >= 2
@@ -3727,8 +3735,10 @@ fn draw_addresses_subview(
         .canonical_alias
         .as_deref()
         .map_or_else(|| "none".to_owned(), sanitize_line);
-    frame.render_widget(
-        Line::from(vec![
+    crate::ui::draw_line(
+        frame.buffer_mut(),
+        row(inner, 0),
+        &Line::from(vec![
             Span::styled("Main address: ", theme.style(Role::Muted)),
             Span::styled(
                 truncate(&main_text, room.saturating_sub(14)),
@@ -3739,7 +3749,6 @@ fn draw_addresses_subview(
                 }),
             ),
         ]),
-        row(inner, 0),
     );
     let mut y = 1u16;
     if let Some(err) = &details.local_aliases_error {
@@ -3868,13 +3877,14 @@ fn draw_addresses_subview(
                 theme.style(Role::Text)
             };
             let marker = if is_sel { "› " } else { "  " };
-            frame.render_widget(
-                Line::from(vec![
+            crate::ui::draw_line(
+                frame.buffer_mut(),
+                r,
+                &Line::from(vec![
                     Span::styled(marker, theme.style(Role::TitleFocused)),
                     Span::styled(truncate(&entry.alias, alias_room), line_style),
                     Span::styled(tag_text, theme.style(Role::Muted)),
                 ]),
-                r,
             );
             if !busy {
                 app.hits.add(r, row_hit);
@@ -3970,8 +3980,10 @@ fn draw_permissions_subview(
         let mut x = r.x;
         let marker = if is_sel { "› " } else { "  " };
         let label = format!("{:<17}", action.label());
-        frame.render_widget(
-            Line::from(vec![
+        crate::ui::draw_line(
+            frame.buffer_mut(),
+            Rect::new(x, r.y, r.width.min(19), 1),
+            &Line::from(vec![
                 Span::styled(marker, theme.style(Role::TitleFocused)),
                 Span::styled(
                     label,
@@ -3982,7 +3994,6 @@ fn draw_permissions_subview(
                     }),
                 ),
             ]),
-            Rect::new(x, r.y, r.width.min(19), 1),
         );
         x += 19;
         for &(level, level_label) in &PermAction::LEVELS {

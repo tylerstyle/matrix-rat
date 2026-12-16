@@ -112,7 +112,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         });
         Line::from(vec![Span::styled(" / ", key_style), Span::raw(view.text)])
     };
-    frame.render_widget(&filter, filter_text_area);
+    crate::ui::draw_line(frame.buffer_mut(), filter_text_area, &filter);
     if let Some(badge) = narrow_badge {
         frame.render_widget(
             Line::from(Span::styled(badge, app.theme.style(Role::StatusKey))),
@@ -187,7 +187,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
             " no rooms yet"
         };
         let line = Line::from(Span::styled(text, app.theme.style(Role::Muted)));
-        frame.render_widget(&line, list);
+        crate::ui::draw_line(frame.buffer_mut(), list, &line);
         return;
     }
 
@@ -207,7 +207,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
                     format!(" {}", kind.title()),
                     theme.style(Role::SidebarSection),
                 ));
-                frame.render_widget(&line, rect);
+                crate::ui::draw_line(frame.buffer_mut(), rect, &line);
             }
             SideRow::Room(index) => {
                 let room = &app.rooms[*index];
@@ -277,7 +277,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
                     ));
                 }
                 let line = Line::from(spans);
-                frame.render_widget(&line, rect);
+                crate::ui::draw_line(frame.buffer_mut(), rect, &line);
                 // The room's picture goes over the tile where the terminal can show one.
                 // With two lines per room it is drawn with the second line, unless that
                 // one is below the edge: then its upper half goes here.
@@ -303,7 +303,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
                         Rect::new(rect.right() - badge_width - 1, rect.y, badge_width, 1);
                     let line =
                         Line::from(Span::styled(badge, theme.style(badge_role(room.mention))));
-                    frame.render_widget(&line, badge_rect);
+                    crate::ui::draw_line(frame.buffer_mut(), badge_rect, &line);
                 }
                 app.hits.add(rect, HitId::Room(*index));
             }
@@ -364,7 +364,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
                     Span::raw(" "),
                     Span::styled(truncate(text, text_width), muted),
                 ]);
-                frame.render_widget(&line, rect);
+                crate::ui::draw_line(frame.buffer_mut(), rect, &line);
                 // The picture covers the tile on both lines; if the room's first line is
                 // scrolled out above, its lower half is drawn here.
                 if rect.width > tile_cols + 1
@@ -486,7 +486,7 @@ fn draw_filter_chips(frame: &mut Frame, app: &mut App, area: Rect) {
         app.hits.add(rect, HitId::Do(action));
         x += chip_w;
     }
-    frame.render_widget(Line::from(spans), area);
+    crate::ui::draw_line(frame.buffer_mut(), area, &Line::from(spans));
 }
 
 fn draw_space_header(frame: &mut Frame, app: &mut App, area: Rect) {
@@ -550,7 +550,7 @@ fn draw_space_header(frame: &mut Frame, app: &mut App, area: Rect) {
     if let Some((text, badge)) = other_badge {
         spans.push(Span::styled(text, theme.style(badge)));
     }
-    frame.render_widget(Line::from(spans), area);
+    crate::ui::draw_line(frame.buffer_mut(), area, &Line::from(spans));
     app.hits
         .add(area, HitId::Do(crate::action::Action::SpaceNext));
     app.hits.add(

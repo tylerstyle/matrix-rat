@@ -87,7 +87,7 @@ fn entry(frame: &mut Frame, theme: &Theme, rect: Rect, item: &Item, selected: bo
         Span::raw(" ".repeat(gap)),
         Span::styled(meta, theme.style(Role::Muted)),
     ]);
-    frame.render_widget(line, rect);
+    crate::ui::draw_line(frame.buffer_mut(), rect, &line);
 }
 
 /// The last row: how far back the list goes, and whether Enter goes further.
@@ -108,5 +108,5 @@ fn walk_row(frame: &mut Frame, theme: &Theme, rect: Rect, list: &GalleryPopup, s
         Span::styled(marker, theme.style(Role::TitleFocused)),
         Span::styled(text, theme.style(role)),
     ]);
-    frame.render_widget(line, rect);
+    crate::ui::draw_line(frame.buffer_mut(), rect, &line);
 }

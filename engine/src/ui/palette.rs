@@ -51,7 +51,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, palette: &mut Palette)
             Span::raw(view.text),
         ])
     };
-    frame.render_widget(search_line, search);
+    crate::ui::draw_line(frame.buffer_mut(), search, &search_line);
     frame.set_cursor_position(Position::new(
         (search.x + 2 + view.cursor_col as u16).min(search.right().saturating_sub(1)),
         search.y,
@@ -80,23 +80,25 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, palette: &mut Palette)
                 .width
                 .saturating_sub((width(prefix) + width(&preview) + count_w) as u16)
                 as usize;
-            frame.render_widget(
-                Line::from(vec![
+            crate::ui::draw_line(
+                frame.buffer_mut(),
+                rule_rect,
+                &Line::from(vec![
                     Span::styled(prefix, theme.style(Role::Muted)),
                     Span::styled(preview, theme.style(Role::Text)),
                     Span::raw(" ".repeat(pad)),
                     Span::styled(count, theme.style(Role::Muted)),
                 ]),
-                rule_rect,
             );
         } else if rule_rect.width as usize >= count_w + 6 {
             let line_w = rule_rect.width as usize - count_w;
-            frame.render_widget(
-                Line::from(vec![
+            crate::ui::draw_line(
+                frame.buffer_mut(),
+                rule_rect,
+                &Line::from(vec![
                     Span::styled("─".repeat(line_w), theme.style(Role::Border)),
                     Span::styled(count, theme.style(Role::Muted)),
                 ]),
-                rule_rect,
             );
         } else {
             frame.render_widget(
@@ -242,7 +244,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, palette: &mut Palette)
             spans.push(Span::styled(shown_hint, theme.style(hint_role)));
         }
 
-        frame.render_widget(Line::from(spans), rect);
+        crate::ui::draw_line(frame.buffer_mut(), rect, &Line::from(spans));
         if selected {
             let bg = if entry.enabled {
                 Role::MessageSelected

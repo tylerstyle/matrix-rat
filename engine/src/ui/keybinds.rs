@@ -62,7 +62,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, editor: &mut Editor) {
                 spans.push(Span::styled(badge, theme.style(Role::StatusKey)));
             }
         }
-        frame.render_widget(Line::from(spans), preset_row);
+        crate::ui::draw_line(frame.buffer_mut(), preset_row, &Line::from(spans));
     }
 
     // Reserve bottom status + buttons rows cleanly when height permits.
@@ -177,7 +177,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, editor: &mut Editor) {
                         spans.push(Span::styled("*", theme.style(Role::StatusKey)));
                     }
                     spans.push(Span::styled(key_shown, key_style));
-                    frame.render_widget(Line::from(spans), rect);
+                    crate::ui::draw_line(frame.buffer_mut(), rect, &Line::from(spans));
 
                     app.hits.add(rect, HitId::KeybindRow(idx));
                 }

@@ -520,7 +520,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
                     Some(Line::from(spans))
                 })
                 .unwrap_or_else(|| Line::from(Span::styled(full[ls..le].to_owned(), style)));
-            frame.render_widget(rendered, rect);
+            crate::ui::draw_line(frame.buffer_mut(), rect, &rendered);
         }
     }
     app.hits.add(text_area, HitId::ComposerText);
@@ -574,7 +574,7 @@ fn draw_own_badge(frame: &mut Frame, app: &mut App, area: Rect, title: &str) {
         Span::styled(short_name, theme.style(Role::Title)),
         Span::raw(" "),
     ]);
-    frame.render_widget(line, pill_rect);
+    crate::ui::draw_line(frame.buffer_mut(), pill_rect, &line);
     app.hits.add(pill_rect, HitId::Button(Button::OwnProfile));
     if let Some(url) = app.own_profile.as_ref().and_then(|p| p.avatar.as_deref()) {
         let cells = Rect::new(pill_x + 1, area.y, 2, 1);

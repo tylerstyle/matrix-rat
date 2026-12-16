@@ -6,6 +6,11 @@
 //! Must run in raw mode, before mouse and focus reporting are on (their reports would
 //! arrive in between) and before anything else reads the terminal's input.
 
+// The reply is the terminal's, mixed with whatever was typed or pasted meanwhile: it is
+// read with `get`, never cut inside a letter, and an index or slice that cannot fail
+// says why where it is.
+#![cfg_attr(not(test), warn(clippy::indexing_slicing, clippy::string_slice))]
+
 use std::os::fd::RawFd;
 use std::time::Duration;
 
@@ -101,12 +106,15 @@ fn parse_osc_rgb(color: &str) -> Option<(f64, f64, f64)> {
         let b = parse_hex_channel(parts.next()?)?;
         return Some((r, g, b));
     }
+    // Six bytes are not six digits: the reply may hold any text (`#aéaaa`), and a slice
+    // that ends inside a letter panics.
     if let Some(hex) = lower.strip_prefix('#')
         && hex.len() == 6
+        && hex.is_ascii()
     {
-        let r = parse_hex_channel(&hex[0..2])?;
-        let g = parse_hex_channel(&hex[2..4])?;
-        let b = parse_hex_channel(&hex[4..6])?;
+        let r = parse_hex_channel(hex.get(0..2)?)?;
+        let g = parse_hex_channel(hex.get(2..4)?)?;
+        let b = parse_hex_channel(hex.get(4..6)?)?;
         return Some((r, g, b));
     }
     None
@@ -145,10 +153,11 @@ pub fn scheme_from_colorfgbg(value: &str) -> Option<ColorScheme> {
                 215.0 / 255.0,
                 1.0,
             ];
-            let idx = (bg - 16) as usize;
-            let r = CUBE[idx / 36];
-            let g = CUBE[(idx / 6) % 6];
-            let b = CUBE[idx % 6];
+            // 216 colours, six levels per channel: each index below is under six.
+            let idx = usize::from(bg - 16);
+            let r = *CUBE.get(idx / 36)?;
+            let g = *CUBE.get((idx / 6) % 6)?;
+            let b = *CUBE.get(idx % 6)?;
             Some(scheme_from_rgb(r, g, b))
         }
         232..=255 => {
@@ -183,7 +192,9 @@ pub fn parse(bytes: &[u8]) -> Reply {
         ..Reply::default()
     };
     for (at, _) in text.match_indices("\x1b[") {
-        let body = &text[at + 2..];
+        let Some(body) = text.get(at + 2..) else {
+            continue;
+        };
         let end = body
             .find(|c: char| !(c.is_ascii_digit() || c == ';' || c == '?'))
             .unwrap_or(body.len());
@@ -221,7 +232,9 @@ pub fn parse(bytes: &[u8]) -> Reply {
         }
     }
     for (at, _) in text.match_indices("\x1b]") {
-        let body = &text[at + 2..];
+        let Some(body) = text.get(at + 2..) else {
+            continue;
+        };
         let st = body.find("\x1b\\");
         let bel = body.find('\x07');
         let end = match (st, bel) {
@@ -229,7 +242,8 @@ pub fn parse(bytes: &[u8]) -> Reply {
             (a, b) => a.or(b),
         };
         if let Some(end) = end
-            && let Some(scheme) = parse_osc11_payload(&body.as_bytes()[..end])
+            && let Some(payload) = body.as_bytes().get(..end)
+            && let Some(scheme) = parse_osc11_payload(payload)
         {
             reply.background_scheme = Some(scheme);
         }
@@ -281,7 +295,9 @@ pub fn query_appearance(input: RawFd, output: RawFd, timeout: Duration) -> Reply
 fn query_bytes(input: RawFd, output: RawFd, request: &[u8], timeout: Duration) -> Reply {
     let mut written = 0;
     while written < request.len() {
-        let rest = &request[written..];
+        let Some(rest) = request.get(written..) else {
+            return Reply::default();
+        };
         // SAFETY: the pointer and length describe `rest`.
         let n = unsafe { libc::write(output, rest.as_ptr().cast(), rest.len()) };
         if n > 0 {
@@ -326,7 +342,10 @@ fn query_bytes(input: RawFd, output: RawFd, request: &[u8], timeout: Duration) -
         if n <= 0 {
             break;
         }
-        bytes.extend_from_slice(&chunk[..n as usize]);
+        let Some(read) = chunk.get(..n as usize) else {
+            break;
+        };
+        bytes.extend_from_slice(read);
         reply = parse(&bytes);
     }
     reply
@@ -579,6 +598,19 @@ mod tests {
             Some(ColorScheme::Dark)
         );
         assert_eq!(parse_osc11_payload(b"11;garbage"), None);
+    }
+
+    /// A `#` colour of six bytes was sliced into three pairs, which panicked at start
+    /// when a pair ended inside a letter (a reply mixed with typed or pasted text).
+    #[test]
+    fn an_osc_11_colour_with_letters_beyond_ascii_is_no_colour_and_no_panic() {
+        assert_eq!(parse_osc11_payload("11;#aéaaa".as_bytes()), None);
+        assert_eq!(parse_osc11_payload("11;#ééé".as_bytes()), None);
+        assert_eq!(parse_osc11_payload("11;rgb:é/f/f".as_bytes()), None);
+        assert_eq!(
+            parse("\x1b]11;#aéaaa\x07\x1b[?62;c".as_bytes()).background_scheme,
+            None
+        );
     }
 
     #[test]

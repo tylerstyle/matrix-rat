@@ -10,6 +10,10 @@
 //! [`detect`]; the cache, with what the terminal is sent (ratatui-image's encodings,
 //! made on a thread of their own for the viewer), is in [`store`].
 
+// The bytes come from a file of someone else's: they are read with `get` and the like,
+// and an index or slice that cannot fail says why.
+#![cfg_attr(not(test), warn(clippy::indexing_slicing))]
+
 #[cfg(feature = "bench-pictures")]
 pub mod bench;
 #[cfg(not(target_family = "wasm"))]
@@ -257,23 +261,23 @@ pub(crate) struct JpegHeader {
 /// [`JpegHeader`] of `bytes`, its segment framing checked up to `SOS` (see
 /// [`jpeg_header_exif_swaps`]).
 pub(crate) fn jpeg_header(bytes: &[u8]) -> Result<JpegHeader, String> {
-    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
-        return Err("the file is damaged".to_owned());
+    let damaged = || "the file is damaged".to_owned();
+    if bytes.len() < 4 || !bytes.starts_with(&[0xFF, 0xD8]) {
+        return Err(damaged());
     }
     let mut pos = 2usize;
     let mut swaps = false;
     let mut stored = None;
     while pos < bytes.len() {
-        while pos < bytes.len() && bytes[pos] != 0xFF {
+        while bytes.get(pos).is_some_and(|&byte| byte != 0xFF) {
             pos += 1;
         }
-        while pos < bytes.len() && bytes[pos] == 0xFF {
+        while bytes.get(pos) == Some(&0xFF) {
             pos += 1;
         }
-        if pos >= bytes.len() {
+        let Some(&marker) = bytes.get(pos) else {
             break;
-        }
-        let marker = bytes[pos];
+        };
         pos += 1;
         // Stuffed zero byte, TEM, or RST0..RST7 carry no length field.
         if marker == 0x00 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
@@ -283,28 +287,33 @@ pub(crate) fn jpeg_header(bytes: &[u8]) -> Result<JpegHeader, String> {
         if marker == 0xDA || marker == 0xD9 {
             break;
         }
-        if pos + 2 > bytes.len() {
-            return Err("the file is damaged".to_owned());
-        }
-        let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
-        if seg_len < 2 || pos + seg_len > bytes.len() {
-            return Err("the file is damaged".to_owned());
-        }
-        if marker == 0xE1 && seg_len > 8 {
-            let payload = &bytes[pos + 2..pos + seg_len];
-            if let Some(orientation) = parse_exif_orientation(payload) {
-                swaps = matches!(orientation, 5..=8);
-            }
+        // A segment: its length (two bytes, counting themselves), then its data.
+        let Some(&[high, low]) = bytes.get(pos..pos.saturating_add(2)) else {
+            return Err(damaged());
+        };
+        let seg_len = usize::from(u16::from_be_bytes([high, low]));
+        let Some(segment) = pos
+            .checked_add(seg_len)
+            .and_then(|end| bytes.get(pos..end))
+            .filter(|_| seg_len >= 2)
+        else {
+            return Err(damaged());
+        };
+        if marker == 0xE1
+            && seg_len > 8
+            && let Some(orientation) = segment.get(2..).and_then(parse_exif_orientation)
+        {
+            swaps = matches!(orientation, 5..=8);
         }
         // A frame header (`SOF0`..`SOF15`; `C4`, `C8` and `CC` are other segments):
         // length, precision, then height and width.
         if (0xC0..=0xCF).contains(&marker)
             && !matches!(marker, 0xC4 | 0xC8 | 0xCC)
             && stored.is_none()
-            && seg_len >= 7
+            && let Some(&[h_high, h_low, w_high, w_low]) = segment.get(3..7)
         {
-            let height = u16::from_be_bytes([bytes[pos + 3], bytes[pos + 4]]);
-            let width = u16::from_be_bytes([bytes[pos + 5], bytes[pos + 6]]);
+            let height = u16::from_be_bytes([h_high, h_low]);
+            let width = u16::from_be_bytes([w_high, w_low]);
             stored = Some((u32::from(width), u32::from(height)));
         }
         pos += seg_len;
@@ -316,47 +325,51 @@ pub(crate) fn jpeg_header(bytes: &[u8]) -> Result<JpegHeader, String> {
 /// (Orientation) with zero allocations.
 fn parse_exif_orientation(payload: &[u8]) -> Option<u16> {
     let tiff = payload.strip_prefix(b"Exif\0\0")?;
-    if tiff.len() < 8 {
-        return None;
-    }
-    let le = match &tiff[0..4] {
+    let le = match tiff.get(0..4)? {
         b"II\x2a\x00" => true,
         b"MM\x00\x2a" => false,
         _ => return None,
     };
-    let read_u16 = |offset: usize| -> Option<u16> {
-        let slice = tiff.get(offset..offset + 2)?;
-        let arr = [slice[0], slice[1]];
-        Some(if le {
-            u16::from_le_bytes(arr)
-        } else {
-            u16::from_be_bytes(arr)
-        })
-    };
-    let read_u32 = |offset: usize| -> Option<u32> {
-        let slice = tiff.get(offset..offset + 4)?;
-        let arr = [slice[0], slice[1], slice[2], slice[3]];
-        Some(if le {
-            u32::from_le_bytes(arr)
-        } else {
-            u32::from_be_bytes(arr)
-        })
-    };
-    let ifd0 = usize::try_from(read_u32(4)?).ok()?;
-    let count = usize::from(read_u16(ifd0)?).min(256);
+    let ifd0 = usize::try_from(exif_u32(tiff, le, 4)?).ok()?;
+    let count = usize::from(exif_u16(tiff, le, ifd0)?).min(256);
     for i in 0..count {
         let entry = ifd0.checked_add(2 + i * 12)?;
-        let tag = read_u16(entry)?;
+        let tag = exif_u16(tiff, le, entry)?;
         if tag == 0x0112 {
-            let kind = read_u16(entry + 2)?;
-            let val_count = read_u32(entry + 4)?;
+            let kind = exif_u16(tiff, le, entry.checked_add(2)?)?;
+            let val_count = exif_u32(tiff, le, entry.checked_add(4)?)?;
             if kind == 3 && val_count == 1 {
-                return read_u16(entry + 8);
+                return exif_u16(tiff, le, entry.checked_add(8)?);
             }
             return None;
         }
     }
     None
+}
+
+/// The `N` bytes of `tiff` at `offset`, if they are all there. The end is added with a
+/// check: offsets come from the file as `u32`, and on wasm32 that is as wide as `usize`,
+/// so `offset + N` could overflow.
+fn exif_bytes<const N: usize>(tiff: &[u8], offset: usize) -> Option<[u8; N]> {
+    tiff.get(offset..offset.checked_add(N)?)?.try_into().ok()
+}
+
+fn exif_u16(tiff: &[u8], le: bool, offset: usize) -> Option<u16> {
+    let bytes = exif_bytes(tiff, offset)?;
+    Some(if le {
+        u16::from_le_bytes(bytes)
+    } else {
+        u16::from_be_bytes(bytes)
+    })
+}
+
+fn exif_u32(tiff: &[u8], le: bool, offset: usize) -> Option<u32> {
+    let bytes = exif_bytes(tiff, offset)?;
+    Some(if le {
+        u32::from_le_bytes(bytes)
+    } else {
+        u32::from_be_bytes(bytes)
+    })
 }
 
 /// Returns the user-facing refusal reason (`"too large to show here"`) when `platform`
@@ -829,12 +842,13 @@ pub fn human_size(bytes: u64) -> String {
         value /= 1000.0;
         unit += 1;
     }
-    if unit == 0 {
-        format!("{bytes} B")
-    } else if value < 10.0 {
-        format!("{value:.1} {}", UNITS[unit])
+    let Some(name) = UNITS.get(unit).filter(|_| unit > 0) else {
+        return format!("{bytes} B");
+    };
+    if value < 10.0 {
+        format!("{value:.1} {name}")
     } else {
-        format!("{value:.0} {}", UNITS[unit])
+        format!("{value:.0} {name}")
     }
 }
 
@@ -935,6 +949,22 @@ pub mod testing {
 mod tests {
     use super::*;
     use testing::gif_with_frame;
+
+    /// An offset at the very end of the address space was read with `offset + 2`, an
+    /// overflow (a panic in debug builds) on wasm32, where a `u32` from the file reaches
+    /// `usize::MAX`. Natively the same is pinned with `usize::MAX` itself.
+    #[test]
+    fn exif_offsets_at_the_end_of_the_address_space_read_nothing() {
+        let tiff = b"II\x2a\x00\x08\x00\x00\x00";
+        assert_eq!(exif_u16(tiff, true, usize::MAX), None);
+        assert_eq!(exif_u16(tiff, true, usize::MAX - 1), None);
+        assert_eq!(exif_u32(tiff, true, usize::MAX - 3), None);
+        assert_eq!(exif_u32(tiff, true, 4), Some(8));
+        assert_eq!(exif_u16(tiff, false, 0), Some(0x4949));
+        // IFD0 placed as far away as a `u32` goes: no orientation, no panic.
+        let far = b"Exif\0\0II\x2a\x00\xff\xff\xff\xff";
+        assert_eq!(parse_exif_orientation(far), None);
+    }
 
     #[test]
     fn pictures_fit_their_box_and_keep_their_shape() {

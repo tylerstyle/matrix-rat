@@ -104,10 +104,11 @@ jobs:
         run: sh .forgejo/as-builder.sh cargo deny --all-features --workspace check
 
       # The engine's library and the browser's shell (web/): the command line (src/main.rs)
-      # is the terminal's. Clippy needs no linker.
+      # is the terminal's. Clippy needs no linker. Its clippy.toml (scripts/wasm32/, relative
+      # to the workspace, where cargo runs clippy) adds the ban on std's clocks.
       - name: cargo clippy for wasm32-unknown-unknown
         if: github.event_name != 'schedule'
         run: >-
-          sh .forgejo/as-builder.sh cargo clippy --target wasm32-unknown-unknown
+          sh .forgejo/as-builder.sh CLIPPY_CONF_DIR=scripts/wasm32 cargo clippy --target wasm32-unknown-unknown
           -p matrix-rat-engine -p matrix-rat-web --lib --locked -- -D warnings
 

@@ -148,7 +148,7 @@ pub fn draw(
             secondary_style,
             inner.width as usize,
         );
-        frame.render_widget(line, row_rect);
+        crate::ui::draw_line(frame.buffer_mut(), row_rect, &line);
         app.hits.add(row_rect, HitId::Complete(idx));
     }
 

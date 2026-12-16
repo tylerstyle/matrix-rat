@@ -1,6 +1,10 @@
 //! Composer completions (`@` mentions, `:emoji:`, `#` rooms, `/` commands) and
 //! resolution of accepted mentions and room links into Matrix HTML + `m.mentions`.
 
+// Text here comes from others: it is cut with `get`, `split_once` and the like, which
+// cannot panic inside a letter, not sliced; a slice that is sure to fit says why.
+#![cfg_attr(not(test), warn(clippy::string_slice))]
+
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::ops::Range;
@@ -395,7 +399,7 @@ pub fn find(text: &str, cursor: usize, ctx: &Context<'_>) -> Option<Completion> 
     if cursor == 0 {
         return None;
     }
-    let prefix = &text[..cursor];
+    let prefix = text.get(..cursor)?;
     let mask = code_mask(prefix, true);
     if *mask.last()? {
         return None;
@@ -422,7 +426,7 @@ pub fn find(text: &str, cursor: usize, ctx: &Context<'_>) -> Option<Completion> 
 /// The kind of completion being typed at `cursor`, whether or not anything matches.
 pub fn trigger(text: &str, cursor: usize) -> Option<Kind> {
     let cursor = clamp_boundary(text, cursor);
-    let prefix = &text[..cursor];
+    let prefix = text.get(..cursor)?;
     let mask = code_mask(prefix, true);
     if mask.last().is_none_or(|&code| code) {
         return None;
@@ -440,11 +444,11 @@ fn clamp_boundary(text: &str, mut index: usize) -> usize {
 
 fn detect_trigger<'a>(prefix: &'a str, mask: &[bool]) -> Option<(Kind, Range<usize>, &'a str)> {
     // `/commands`: strictly at the start of the message (single slash, no whitespace yet).
-    if prefix.starts_with('/')
-        && !prefix.starts_with("//")
-        && !prefix[1..].contains(char::is_whitespace)
+    if let Some(command) = prefix.strip_prefix('/')
+        && !command.starts_with('/')
+        && !command.contains(char::is_whitespace)
     {
-        return Some((Kind::Command, 0..prefix.len(), &prefix[1..]));
+        return Some((Kind::Command, 0..prefix.len(), command));
     }
 
     // Scan the current whitespace-delimited token ending at the cursor.
@@ -453,7 +457,7 @@ fn detect_trigger<'a>(prefix: &'a str, mask: &[bool]) -> Option<(Kind, Range<usi
         .rev()
         .find(|(_, ch)| ch.is_whitespace())
         .map_or(0, |(i, ch)| i + ch.len_utf8());
-    let token = &prefix[token_start..];
+    let token = prefix.get(token_start..)?;
     if token.is_empty() {
         return None;
     }
@@ -464,11 +468,14 @@ fn detect_trigger<'a>(prefix: &'a str, mask: &[bool]) -> Option<(Kind, Range<usi
         if mask.get(abs_idx).copied().unwrap_or(false) {
             continue;
         }
-        let before = prefix[..abs_idx].chars().next_back();
-        if !is_trigger_boundary(before) {
+        let (Some(head), Some(query)) =
+            (prefix.get(..abs_idx), prefix.get(abs_idx + ch.len_utf8()..))
+        else {
+            continue;
+        };
+        if !is_trigger_boundary(head.chars().next_back()) {
             continue;
         }
-        let query = &prefix[abs_idx + ch.len_utf8()..];
         match ch {
             '@' => {
                 return Some((Kind::Mention, abs_idx..prefix.len(), query));
@@ -480,7 +487,9 @@ fn detect_trigger<'a>(prefix: &'a str, mask: &[bool]) -> Option<(Kind, Range<usi
             // or colons within words (already guarded by `is_trigger_boundary`, and reject
             // nested colons or scheme slashes inside the token).
             ':' if !query.contains(':')
-                && !token[..rel_idx].contains("://")
+                && !token
+                    .get(..rel_idx)
+                    .is_some_and(|head| head.contains("://"))
                 && query.chars().count() >= 2 =>
             {
                 return Some((Kind::Emoji, abs_idx..prefix.len(), query));
@@ -532,7 +541,7 @@ fn match_commands(query: &str, platform: Platform) -> Vec<Candidate> {
             .enumerate()
             .filter(|&(_, &(cmd, _))| command_available(cmd, platform))
             .filter_map(|(idx, pair)| {
-                let name = &pair.0[1..];
+                let name = pair.0.strip_prefix('/').unwrap_or(pair.0);
                 let score = pattern.score(Utf32Str::new(name, &mut buf), &mut matcher)?;
                 let boost = if name.starts_with(&lowered) {
                     10_000
@@ -1031,7 +1040,7 @@ fn opening_fence(line: &str) -> Option<(u8, usize)> {
     if len < 3 {
         return None;
     }
-    let info = &trimmed[len..];
+    let info = trimmed.get(len..)?;
     if first == b'`' && info.contains('`') {
         return None;
     }
@@ -1041,12 +1050,15 @@ fn opening_fence(line: &str) -> Option<(u8, usize)> {
 fn is_closing_fence(line: &str, fence_ch: u8, min_len: usize) -> bool {
     let trimmed = strip_up_to_3_spaces(line);
     let len = trimmed.bytes().take_while(|&b| b == fence_ch).count();
-    len >= min_len && trimmed[len..].trim().is_empty()
+    len >= min_len
+        && trimmed
+            .get(len..)
+            .is_some_and(|rest| rest.trim().is_empty())
 }
 
 fn strip_up_to_3_spaces(s: &str) -> &str {
     let spaces = s.bytes().take(3).take_while(|&b| b == b' ').count();
-    &s[spaces..]
+    s.get(spaces..).unwrap_or(s)
 }
 
 fn mark_inline_code(line: &str, mask: &mut [bool], treat_unclosed_as_code: bool) {
@@ -1094,6 +1106,11 @@ fn mark_inline_code(line: &str, mask: &mut [bool], treat_unclosed_as_code: bool)
 /// Each accepted mark produces at most one mention: first at its recorded byte offset (`mark.at`),
 /// or failing that at the first unused boundary-valid occurrence left to right.
 /// Plain-text body stays `text`; Markdown link replacement is intended solely for HTML rendering.
+#[expect(
+    clippy::string_slice,
+    reason = "the ranges are those `match_marks` found: each starts and ends at a character \
+              boundary of `text`, and none overlaps another"
+)]
 pub fn resolve_marks(text: &str, marks: &[MentionMark]) -> (String, Mentions) {
     if marks.is_empty() || text.is_empty() {
         return (text.to_owned(), Mentions::new());
@@ -1198,7 +1215,7 @@ fn match_marks(text: &str, marks: &[MentionMark]) -> Vec<Option<usize>> {
         if end > text.len()
             || !text.is_char_boundary(pos)
             || !text.is_char_boundary(end)
-            || !text[pos..].starts_with(needle)
+            || !text.get(pos..).is_some_and(|rest| rest.starts_with(needle))
             || occupied[pos..end].iter().any(|&b| b)
             || !mark_fits(text, pos, end, mark)
         {
@@ -1221,7 +1238,7 @@ fn match_marks(text: &str, marks: &[MentionMark]) -> Vec<Option<usize>> {
             if matched[idx].is_some() {
                 continue;
             }
-            if !text[pos..].starts_with(needle) {
+            if !text.get(pos..).is_some_and(|rest| rest.starts_with(needle)) {
                 continue;
             }
             let end = pos + needle.len();
@@ -1258,14 +1275,16 @@ fn emote_placeholder(index: usize) -> String {
 }
 
 fn next_char_len(text: &str, pos: usize) -> usize {
-    text[pos..].chars().next().map_or(1, char::len_utf8)
+    text.get(pos..)
+        .and_then(|rest| rest.chars().next())
+        .map_or(1, char::len_utf8)
 }
 
 /// Whether `mark` may stand at `text[start..end]`. A custom emoji also needs to start a
 /// word as its completion did (or follow another one): after a `/` it would be part of
 /// an address.
 fn mark_fits(text: &str, start: usize, end: usize, mark: &MentionMark) -> bool {
-    let before = text[..start].chars().next_back();
+    let before = text.get(..start).and_then(|head| head.chars().next_back());
     is_mark_boundary(text, start, end)
         && (!matches!(mark.kind, MentionKind::Emoticon { .. })
             || is_trigger_boundary(before)
@@ -1273,8 +1292,9 @@ fn mark_fits(text: &str, start: usize, end: usize, mark: &MentionMark) -> bool {
 }
 
 fn is_mark_boundary(text: &str, start: usize, end: usize) -> bool {
-    let prev = text[..start].chars().next_back();
-    let next = text[end..].chars().next();
+    let prev = text.get(..start).and_then(|head| head.chars().next_back());
+    let tail = text.get(end..).unwrap_or_default();
+    let next = tail.chars().next();
     let left_ok = match prev {
         None => true,
         Some('[') => false,
@@ -1282,7 +1302,7 @@ fn is_mark_boundary(text: &str, start: usize, end: usize) -> bool {
     };
     let right_ok = match next {
         None => true,
-        Some(']') if text[end..].starts_with("](") => false,
+        Some(']') if tail.starts_with("](") => false,
         Some(ch) => !ch.is_alphanumeric() && ch != '_',
     };
     left_ok && right_ok
@@ -1357,23 +1377,22 @@ fn extract_matrix_to_links(html: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut rest = stripped;
 
-    while let Some(open) = rest.find('<') {
-        let tag_tail = &rest[open + 1..];
-        let Some(tag_end) = tag_tail.find('>') else {
+    while let Some((_, tag_tail)) = rest.split_once('<') {
+        let Some((tag, after_open)) = tag_tail.split_once('>') else {
             break;
         };
-        let tag = tag_tail[..tag_end].trim();
-        let after_open = &tag_tail[tag_end + 1..];
+        let tag = tag.trim();
 
         if is_tag(tag, "a")
             && let Some(close_rel) = find_close_tag(after_open, "a")
+            && let Some((inner, after)) = after_open.split_at_checked(close_rel)
             && let Some(href) = extract_href(tag)
             && is_safe_matrix_to(&href)
         {
-            let inner = strip_tags(&after_open[..close_rel]);
+            let inner = strip_tags(inner);
             let label = decode_entities(inner.trim());
             out.push((href, label));
-            rest = &after_open[close_rel..];
+            rest = after;
             continue;
         }
         rest = after_open;
@@ -1386,17 +1405,15 @@ fn extract_matrix_to_links(html: &str) -> Vec<(String, String)> {
 fn extract_emoticons(html: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut rest = strip_mx_reply(html);
-    while let Some(open) = rest.find('<') {
-        let tail = &rest[open + 1..];
-        let Some(end) = tail.find('>') else {
+    while let Some((_, tail)) = rest.split_once('<') {
+        let Some((tag, after)) = tail.split_once('>') else {
             break;
         };
-        let tag = tail[..end].trim().trim_end_matches('/');
-        rest = &tail[end + 1..];
-        if !is_tag(tag, "img") {
+        let tag = tag.trim().trim_end_matches('/');
+        rest = after;
+        let Some(attributes) = tag.get(3..).filter(|_| is_tag(tag, "img")) else {
             continue;
-        }
-        let attributes = &tag[3..];
+        };
         if !crate::rich::is_emoticon(attributes) {
             continue;
         }
@@ -1419,12 +1436,14 @@ fn extract_emoticons(html: &str) -> Vec<(String, String)> {
 }
 
 fn strip_mx_reply(html: &str) -> &str {
+    // Lowercasing ASCII keeps every byte where it was, so an offset in `lower` is one in
+    // `html`.
     let lower = html.to_ascii_lowercase();
-    if let Some(start) = lower.find("<mx-reply")
-        && let Some(end) = lower[start..].find("</mx-reply>")
-        && start == 0
+    if lower.starts_with("<mx-reply")
+        && let Some(end) = lower.find("</mx-reply>")
+        && let Some(rest) = html.get(end + "</mx-reply>".len()..)
     {
-        return &html[start + end + "</mx-reply>".len()..];
+        return rest;
     }
     html
 }
@@ -1433,10 +1452,9 @@ fn is_tag(tag: &str, name: &str) -> bool {
     // `get`: a tag of the sender's may start with a character wider than one byte.
     tag.get(..name.len())
         .is_some_and(|head| head.eq_ignore_ascii_case(name))
-        && tag[name.len()..]
-            .chars()
-            .next()
-            .is_none_or(char::is_whitespace)
+        && tag
+            .get(name.len()..)
+            .is_some_and(|rest| rest.chars().next().is_none_or(char::is_whitespace))
 }
 
 fn find_close_tag(s: &str, name: &str) -> Option<usize> {
@@ -1481,21 +1499,30 @@ fn parse_matrix_to_user(uri: &str) -> Option<String> {
     UserId::parse(&decoded).ok().map(|u| u.to_string())
 }
 
+/// Decodes `%xx` escapes byte by byte. The two digits are read as bytes, never as a slice
+/// of the text: after a `%` may come a letter of two or more bytes (`%aé`), and a slice
+/// that ends inside it panics.
 fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let Ok(byte) = u8::from_str_radix(&s[i + 1..i + 3], 16)
+    fn hex(byte: Option<&u8>) -> Option<u8> {
+        match *byte? {
+            digit @ b'0'..=b'9' => Some(digit - b'0'),
+            letter @ b'a'..=b'f' => Some(letter - b'a' + 10),
+            letter @ b'A'..=b'F' => Some(letter - b'A' + 10),
+            _ => None,
+        }
+    }
+    let mut out = Vec::with_capacity(s.len());
+    let mut bytes = s.as_bytes();
+    while let Some((&first, rest)) = bytes.split_first() {
+        if first == b'%'
+            && let (Some(high), Some(low)) = (hex(rest.first()), hex(rest.get(1)))
         {
-            out.push(byte);
-            i += 3;
+            out.push((high << 4) | low);
+            bytes = rest.get(2..).unwrap_or_default();
             continue;
         }
-        out.push(bytes[i]);
-        i += 1;
+        out.push(first);
+        bytes = rest;
     }
     String::from_utf8_lossy(&out).into_owned()
 }
@@ -1735,6 +1762,28 @@ mod tests {
                 MentionMark::user("Alice", "@alice:hs"),
                 MentionMark::room_link("#rust:hs", "https://matrix.to/#/%23rust:hs"),
             ]
+        );
+    }
+
+    /// The two digits after a `%` were sliced out of the text, which panicked where the
+    /// second one was the start of a letter of more than one byte (an edit of a message
+    /// with such a link, written by another client or a bridge).
+    #[test]
+    fn a_matrix_to_link_with_a_broken_escape_is_no_user_and_no_panic() {
+        assert_eq!(parse_matrix_to_user("https://matrix.to/#/%aé"), None);
+        assert_eq!(parse_matrix_to_user("https://matrix.to/#/%é"), None);
+        assert_eq!(parse_matrix_to_user("https://matrix.to/#/%"), None);
+        assert_eq!(
+            parse_matrix_to_user("https://matrix.to/#/%40alice%3ahs"),
+            Some("@alice:hs".to_owned())
+        );
+        assert_eq!(percent_decode("%4"), "%4");
+        assert_eq!(percent_decode("a%zzb%41"), "a%zzbA");
+        assert_eq!(percent_decode("%C3%A9%aé"), "é%aé");
+        let html = "<a href=\"https://matrix.to/#/%aé\">x</a>";
+        assert_eq!(
+            marks_from_message(Some(html), None),
+            vec![MentionMark::room_link("x", "https://matrix.to/#/%aé")]
         );
     }
 

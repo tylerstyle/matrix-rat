@@ -10,6 +10,10 @@
 //! The document is written message by message to whatever takes it (a file, see
 //! `crate::files::NewFile`); nothing of it is kept here.
 
+// Text here comes from others: it is cut with `get`, `split_once` and the like, which
+// cannot panic inside a letter, not sliced; a slice that is sure to fit says why.
+#![cfg_attr(not(test), warn(clippy::string_slice))]
+
 use std::io::{self, Write};
 
 use jiff::{Timestamp, ZonedDateTime, civil};
@@ -117,7 +121,7 @@ enum Piece<'a> {
 fn fence(line: &str) -> Option<(usize, &str)> {
     let line = line.trim_start();
     let ticks = line.chars().take_while(|c| *c == '`').count();
-    (ticks >= 3).then(|| (ticks, line[ticks..].trim()))
+    (ticks >= 3).then(|| (ticks, line.trim_start_matches('`').trim()))
 }
 
 /// The text of a message as lines and fenced code blocks. A fence that is never

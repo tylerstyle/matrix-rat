@@ -94,31 +94,36 @@ impl HalfblockGrid {
         let cols_usize = usize::from(cols);
         let rows_usize = usize::from(rows);
         let mut cells = Vec::with_capacity(cols_usize * rows_usize);
-        let raw = scaled.as_raw();
-        let row_stride = cols_usize * 4;
+        // RGBA pixels, `cols` to a row; the scaled picture has all `2 * rows` rows, and a
+        // pixel it had not would read as transparent.
+        let pixels = scaled.as_raw().as_chunks::<4>().0;
+        let pixel = |row: usize, col: usize| {
+            pixels
+                .get(row * cols_usize + col)
+                .copied()
+                .unwrap_or_default()
+        };
 
         for row in 0..rows_usize {
-            let upper_off = (row * 2) * row_stride;
-            let lower_off = (row * 2 + 1) * row_stride;
             for col in 0..cols_usize {
-                let u = upper_off + col * 4;
-                let l = lower_off + col * 4;
-                let upper_opaque = raw[u + 3] >= ALPHA_CUTOFF;
-                let lower_opaque = raw[l + 3] >= ALPHA_CUTOFF;
+                let [ur, ug, ub, ua] = pixel(row * 2, col);
+                let [lr, lg, lb, la] = pixel(row * 2 + 1, col);
+                let upper_opaque = ua >= ALPHA_CUTOFF;
+                let lower_opaque = la >= ALPHA_CUTOFF;
                 let cell = match (upper_opaque, lower_opaque) {
                     (true, true) => HalfblockCell {
                         glyph: Glyph::Upper,
-                        fg: Some([raw[u], raw[u + 1], raw[u + 2]]),
-                        bg: Some([raw[l], raw[l + 1], raw[l + 2]]),
+                        fg: Some([ur, ug, ub]),
+                        bg: Some([lr, lg, lb]),
                     },
                     (true, false) => HalfblockCell {
                         glyph: Glyph::Upper,
-                        fg: Some([raw[u], raw[u + 1], raw[u + 2]]),
+                        fg: Some([ur, ug, ub]),
                         bg: None,
                     },
                     (false, true) => HalfblockCell {
                         glyph: Glyph::Lower,
-                        fg: Some([raw[l], raw[l + 1], raw[l + 2]]),
+                        fg: Some([lr, lg, lb]),
                         bg: None,
                     },
                     (false, false) => HalfblockCell {
@@ -165,7 +170,9 @@ impl HalfblockGrid {
             let row_start = src_row * cols_usize;
             let dst_y = area.y + dy;
             for dx in 0..visible_cols {
-                let hb = self.cells[row_start + usize::from(dx)];
+                let Some(&hb) = self.cells.get(row_start + usize::from(dx)) else {
+                    break;
+                };
                 let Some(cell) = buffer.cell_mut((area.x + dx, dst_y)) else {
                     continue;
                 };

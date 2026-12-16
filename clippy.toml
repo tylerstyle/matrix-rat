@@ -30,3 +30,9 @@ disallowed-methods = [
     # `cached_display_name`, racing sync's `update_for_rooms` and overwriting `Named` with `Empty`.
     { path = "matrix_sdk_base::Room::display_name", reason = "races sync display-name updates and can overwrite Named with Empty; use `matrix::room_display_name`" },
 ]
+
+# A `watch::Ref` is a read lock on the channel's value: held across an `.await`, it stops
+# every sender (and a `send_modify` on the same task waits for ever).
+await-holding-invalid-types = [
+    { path = "tokio::sync::watch::Ref", reason = "a read lock on the value; clone what is needed before the await" },
+]

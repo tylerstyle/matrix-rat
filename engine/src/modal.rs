@@ -2599,7 +2599,7 @@ impl std::fmt::Debug for Modal {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -2693,15 +2693,19 @@ mod tests {
 
     /// Every kind of popup, each holding recognisable private things (typed text, ids,
     /// names, paths, messages): none of them shows in `Debug`.
-    #[test]
-    fn no_popup_shows_what_it_holds_in_debug() {
+    /// Strings the popups of [`every_popup`] hold that no `Debug` output may show.
+    const PRIVATE: &[&str] = &[
+        "secret", "Secret", "alice", "Alice", "hunter2", "DEVHUSH", "/home/", "mxc:", "🐙",
+    ];
+
+    /// One popup of every kind, each holding what it would hold in use (names, ids,
+    /// typed text, paths: see [`PRIVATE`]); for the privacy test and the test that
+    /// draws every popup at every small size (`ui::tests`).
+    pub(crate) fn every_popup() -> Vec<Modal> {
         use std::path::Path;
 
         use crate::model::{Message, PollAnswer, PollInfo, RoomKind, ThreadInfo};
 
-        const PRIVATE: &[&str] = &[
-            "secret", "Secret", "alice", "Alice", "hunter2", "DEVHUSH", "/home/", "mxc:", "🐙",
-        ];
         let typed = |text: &str| LineEdit::from(text);
         let secret = |text: &str| {
             let mut field = LineEdit::secret();
@@ -2989,8 +2993,111 @@ mod tests {
             Modal::Threads(threads),
             Modal::Keywords(keywords),
             Modal::Identities(crate::identity::IdentitiesPopup::new()),
+            Modal::Doctor(crate::doctor::Popup::new(&crate::doctor::sample())),
+            Modal::Collect(crate::app::collect::Popup::Archive(
+                crate::app::collect::ArchivePopup {
+                    room_id: "!secret-room:example.org".into(),
+                    room_name: "Secret Room".into(),
+                    held: Some(12),
+                    selected: 0,
+                    dir: "/home/alice/secret-archives".into(),
+                    file_name: "Secret Room 2026-12-16.md".into(),
+                    stage: crate::app::collect::ArchiveStage::Asking,
+                },
+            )),
+            Modal::Collect(crate::app::collect::Popup::CatchUp(
+                crate::app::collect::CatchUpPopup {
+                    room_name: "Secret Room".into(),
+                    program: "secret-summariser".into(),
+                    last: None,
+                    stage: crate::app::collect::CatchUpStage::Done {
+                        summary: "Alice told the secret plans.\nThen nothing.".into(),
+                        messages: 2,
+                        cut: false,
+                        of: crate::app::collect::Of::Unread,
+                    },
+                    scroll: 0,
+                    page: 0,
+                },
+            )),
+            Modal::Gallery(Box::new(crate::gallery::GalleryPopup::new(
+                "!secret-room:example.org".into(),
+                "Secret Room".into(),
+                [
+                    ("$secret-picture:example.org", crate::gallery::Kind::Picture),
+                    ("$secret-file:example.org", crate::gallery::Kind::File),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(at, (id, kind))| crate::gallery::Item {
+                    id: id.into(),
+                    kind,
+                    name: "the secret plans.png".into(),
+                    size: Some(123_456),
+                    sender: "Alice Secret".into(),
+                    sent_at: Some(1_800_000_000_000 + at as u64),
+                    when: "12:00".into(),
+                    image: None,
+                    file: None,
+                })
+                .collect(),
+                crate::gallery::Walk::Start,
+            ))),
+            Modal::Toast(ToastPopup {
+                text: "alice said a secret thing that did not fit on one row".into(),
+            }),
         ];
-        for popup in &popups {
+        // A new kind of popup is added above: the names here are all there are.
+        let kinds: std::collections::BTreeSet<&str> = popups.iter().map(kind).collect();
+        assert_eq!(kinds.len(), KINDS, "a kind of popup is missing");
+        popups.into()
+    }
+
+    /// How many kinds of popup [`kind`] names.
+    const KINDS: usize = 32;
+
+    /// The kind of `modal`, matched without a wildcard: a new kind breaks the build here
+    /// until [`every_popup`] has one of it (and [`KINDS`] counts it).
+    fn kind(modal: &Modal) -> &'static str {
+        match modal {
+            Modal::Login(_) => "Login",
+            Modal::Recovery(_) => "Recovery",
+            Modal::Emoji(_) => "Emoji",
+            Modal::Settings(_) => "Settings",
+            Modal::Verify(_) => "Verify",
+            Modal::Search(_) => "Search",
+            Modal::Palette(_) => "Palette",
+            Modal::GlobalSearch(_) => "GlobalSearch",
+            Modal::New(_) => "New",
+            Modal::RoomInfo(_) => "RoomInfo",
+            Modal::UserInfo(_) => "UserInfo",
+            Modal::OwnProfile(_) => "OwnProfile",
+            Modal::Menu(_) => "Menu",
+            Modal::Keybinds(_) => "Keybinds",
+            Modal::IgnoredUsers(_) => "IgnoredUsers",
+            Modal::Report(_) => "Report",
+            Modal::Pinned(_) => "Pinned",
+            Modal::ReasonConfirm(_) => "ReasonConfirm",
+            Modal::Sessions(_) => "Sessions",
+            Modal::Keys(_) => "Keys",
+            Modal::PollForm(_) => "PollForm",
+            Modal::PollVote(_) => "PollVote",
+            Modal::Stickers(_) => "Stickers",
+            Modal::Details(_) => "Details",
+            Modal::Threads(_) => "Threads",
+            Modal::Keywords(_) => "Keywords",
+            Modal::Identities(_) => "Identities",
+            Modal::Doctor(_) => "Doctor",
+            Modal::Saved(_) => "Saved",
+            Modal::Collect(_) => "Collect",
+            Modal::Gallery(_) => "Gallery",
+            Modal::Toast(_) => "Toast",
+        }
+    }
+
+    #[test]
+    fn no_popup_shows_what_it_holds_in_debug() {
+        for popup in &every_popup() {
             let shown = format!("{popup:?}");
             for private in PRIVATE {
                 assert!(!shown.contains(private), "{private} in {shown}");

@@ -1,5 +1,9 @@
 //! Key bindings, presets, config loading/validation, and the key-bindings editor state.
 
+// Text here comes from others: it is cut with `get`, `split_once` and the like, which
+// cannot panic inside a letter, not sliced; a slice that is sure to fit says why.
+#![cfg_attr(not(test), warn(clippy::string_slice))]
+
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 
@@ -270,6 +274,9 @@ const NONE: KeyModifiers = KeyModifiers::NONE;
 const CTRL: KeyModifiers = KeyModifiers::CONTROL;
 const ALT: KeyModifiers = KeyModifiers::ALT;
 const SHIFT: KeyModifiers = KeyModifiers::SHIFT;
+
+/// The editor shows only actions that can be bound; this is the answer for another.
+const NOT_BINDABLE: &str = "This action cannot have a key";
 
 const fn bind(
     context: Context,
@@ -1096,6 +1103,15 @@ pub fn validate_binding(context: Context, code: KeyCode, mods: KeyModifiers) -> 
     Ok(())
 }
 
+/// What follows `name` and a dash at the start of `spec` (in any case), if a key follows.
+/// Not by slicing at the modifier's length: in `"alt-ü"` the fifth byte, where `"ctrl-"`
+/// would end, lies inside the `ü`.
+fn after_modifier<'a>(spec: &'a str, name: &str) -> Option<&'a str> {
+    let head = spec.get(..name.len())?;
+    let rest = spec.get(name.len()..)?.strip_prefix('-')?;
+    (head.eq_ignore_ascii_case(name) && !rest.is_empty()).then_some(rest)
+}
+
 /// Parses a key spec such as `"ctrl-q"`, `"alt-left"`, `"shift-enter"`, `"f5"`, or `"R"`.
 pub fn parse_key(context: Context, spec: &str) -> Result<(KeyCode, KeyModifiers), String> {
     let mut rest = spec.trim();
@@ -1104,23 +1120,17 @@ pub fn parse_key(context: Context, spec: &str) -> Result<(KeyCode, KeyModifiers)
     }
     let mut mods = KeyModifiers::NONE;
     loop {
-        let matched = if rest.len() > 5 && rest[..5].eq_ignore_ascii_case("ctrl-") {
-            Some((CTRL, "ctrl", 5))
-        } else if rest.len() > 4 && rest[..4].eq_ignore_ascii_case("alt-") {
-            Some((ALT, "alt", 4))
-        } else if rest.len() > 6 && rest[..6].eq_ignore_ascii_case("shift-") {
-            Some((SHIFT, "shift", 6))
-        } else {
-            None
-        };
-        let Some((flag, name, len)) = matched else {
+        let matched = [(CTRL, "ctrl"), (ALT, "alt"), (SHIFT, "shift")]
+            .into_iter()
+            .find_map(|(flag, name)| Some((flag, name, after_modifier(rest, name)?)));
+        let Some((flag, name, after)) = matched else {
             break;
         };
         if mods.contains(flag) {
             return Err(format!("duplicate modifier \"{name}\" in \"{spec}\""));
         }
         mods |= flag;
-        rest = &rest[len..];
+        rest = after;
     }
     if rest.is_empty() {
         return Err(format!("missing key name in \"{spec}\""));
@@ -1145,13 +1155,14 @@ pub fn parse_key(context: Context, spec: &str) -> Result<(KeyCode, KeyModifiers)
         "left" | "←" => KeyCode::Left,
         "right" | "→" => KeyCode::Right,
         other
-            if other.starts_with('f')
-                && other.len() >= 2
-                && other[1..].bytes().all(|b| b.is_ascii_digit()) =>
+            if other
+                .strip_prefix('f')
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) =>
         {
-            let n: u8 = other[1..]
-                .parse()
-                .map_err(|_| format!("invalid function key \"{rest}\""))?;
+            let n: u8 = other
+                .strip_prefix('f')
+                .and_then(|n| n.parse().ok())
+                .ok_or_else(|| format!("invalid function key \"{rest}\""))?;
             if !(1..=12).contains(&n) {
                 return Err(format!("function key F{n} out of supported range F1..F12"));
             }
@@ -1840,7 +1851,8 @@ impl Keymap {
                 b.context == context && b.code == code && b.mods == mods && b.action != target
             })
             .map(|b| b.action);
-        let spec = action_spec(target).expect("only bindable actions appear in editor");
+        // Only actions that can be bound appear in the editor; another one changes nothing.
+        let spec = action_spec(target)?;
         self.replace_action_bindings(context, spec, &[(code, mods)], None);
         displaced
     }
@@ -1850,7 +1862,7 @@ impl Keymap {
         if action == Action::Quit && self.quit_count_excluding(context, action, None) == 0 {
             return Err("Quit must keep at least one key binding".to_owned());
         }
-        let spec = action_spec(action).expect("only bindable actions appear in editor");
+        let spec = action_spec(action).ok_or_else(|| NOT_BINDABLE.to_owned())?;
         self.replace_action_bindings(context, spec, &[], None);
         Ok(())
     }
@@ -1876,7 +1888,7 @@ impl Keymap {
                 displaced.push(other);
             }
         }
-        let spec = action_spec(action).expect("only bindable actions appear in editor");
+        let spec = action_spec(action).ok_or_else(|| NOT_BINDABLE.to_owned())?;
         self.replace_action_bindings(context, spec, &base_keys, None);
         let mut touched = vec![action];
         touched.extend(displaced);
@@ -2261,6 +2273,70 @@ mod tests {
             parse_key(Global, "shift-tab").unwrap(),
             (KeyCode::BackTab, NONE)
         );
+    }
+
+    /// A modifier was told by slicing the spec at its length, which panicked (at every
+    /// start, from `[keys]`) where that length fell inside a letter of a German keyboard.
+    #[test]
+    fn keys_with_letters_beyond_ascii_parse_or_are_refused_without_a_panic() {
+        assert_eq!(parse_key(Global, "alt-ü").unwrap(), (Char('ü'), ALT));
+        assert_eq!(parse_key(Global, "ALT-é").unwrap(), (Char('é'), ALT));
+        assert_eq!(parse_key(Global, "ctrl-ß").unwrap(), (Char('ß'), CTRL));
+        assert_eq!(parse_key(Global, "ö").unwrap(), (Char('ö'), NONE));
+        for bad in [
+            "strg-ö",
+            "shiftö",
+            "ctrlü-q",
+            "äöü",
+            "f\u{0661}",
+            "alt-",
+            "alt",
+        ] {
+            assert!(parse_key(Global, bad).is_err(), "{bad}");
+        }
+    }
+
+    /// The fuzz harness found `"ƹFƹ"` panicking on 1.7.0: five bytes, so the test for
+    /// `alt-` cut it after four, inside the second `ƹ`. Every spot of a modifier's name
+    /// gets a character of two, three and four bytes here, so no cut lands inside one.
+    #[test]
+    fn a_key_with_a_wide_character_where_a_modifier_ends_is_refused_without_a_panic() {
+        assert!(parse_key(Global, "ƹFƹ").is_err());
+        let mut specs = vec![
+            "ƹ-a".to_owned(),
+            "fƹ".to_owned(),
+            "Fƹ1".to_owned(),
+            "ctrl-ƹFƹ".to_owned(),
+        ];
+        for name in ["ctrl-", "alt-", "shift-"] {
+            for at in 0..=name.len() {
+                for wide in ['ƹ', '€', '𝄞'] {
+                    let (head, tail) = name.split_at(at);
+                    specs.push(format!("{head}{wide}{tail}a"));
+                    specs.push(format!("{head}{wide}"));
+                    specs.push(format!("{wide}{head}{wide}{tail}{wide}"));
+                }
+            }
+        }
+        for spec in &specs {
+            // Some of these name a key and some do not; what counts is the answer.
+            let _ = parse_key(Global, spec);
+        }
+    }
+
+    /// Binding, unbinding or resetting an action that cannot have a key panicked
+    /// (`expect`); the editor never offers one, and now it changes nothing.
+    #[test]
+    fn an_action_that_cannot_have_a_key_changes_nothing_and_does_not_panic() {
+        let mut keymap = Keymap::default();
+        let before = keymap.bindings.clone();
+        assert_eq!(
+            keymap.apply_rebind(Global, Action::LoginSubmit, Char('x'), CTRL),
+            None
+        );
+        assert!(keymap.unbind_action(Global, Action::LoginSubmit).is_err());
+        assert!(keymap.reset_action(Global, Action::LoginSubmit).is_err());
+        assert_eq!(keymap.bindings, before);
     }
 
     #[test]

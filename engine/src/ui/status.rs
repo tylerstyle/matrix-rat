@@ -848,7 +848,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         }
     }
     let left = Rect::new(area.x, area.y, right - area.x, 1);
-    frame.render_widget(Line::from(spans), left);
+    crate::ui::draw_line(frame.buffer_mut(), left, &Line::from(spans));
 }
 
 fn button_width(label: &str, text: &str) -> u16 {
@@ -876,7 +876,7 @@ fn draw_button(
     }
     spans.push(Span::styled(format!(" {text} "), theme.style(Role::Status)));
     let line = Line::from(spans);
-    frame.render_widget(&line, rect);
+    crate::ui::draw_line(frame.buffer_mut(), rect, &line);
     hits.add(rect, HitId::Button(button));
 }
 
@@ -922,7 +922,7 @@ fn render_full_width_toast(frame: &mut Frame, app: &mut App, area: Rect, layout:
                 app.hits.add(Rect::new(pill_x, y, pill_w, 1), HitId::Toast);
             }
         }
-        frame.render_widget(Line::from(spans), row_rect);
+        crate::ui::draw_line(frame.buffer_mut(), row_rect, &Line::from(spans));
     }
 }
 
@@ -954,7 +954,7 @@ fn render_full_row_update(
             app.hits
                 .add(Rect::new(pill_x, area.y, pill_w, 1), HitId::UpdateReload);
         }
-        frame.render_widget(Line::from(spans), row_rect);
+        crate::ui::draw_line(frame.buffer_mut(), row_rect, &Line::from(spans));
         return;
     }
     let pad = area.width >= 3;
@@ -971,7 +971,7 @@ fn render_full_row_update(
         if !line.is_empty() {
             spans.push(Span::styled(line.clone(), banner_style));
         }
-        frame.render_widget(Line::from(spans), row_rect);
+        crate::ui::draw_line(frame.buffer_mut(), row_rect, &Line::from(spans));
     }
 }
 
@@ -1013,7 +1013,7 @@ fn render_wrapped_notice(
         } else if !line.is_empty() {
             spans.push(Span::styled(line.clone(), text_style));
         }
-        frame.render_widget(Line::from(spans), row_rect);
+        crate::ui::draw_line(frame.buffer_mut(), row_rect, &Line::from(spans));
         if let Some(hit_id) = hit
             && line_w > 0
         {
@@ -1174,7 +1174,7 @@ fn render_packed_items(
             app.hits.add(Rect::new(hx, y, hw, 1), hit_id);
         }
     }
-    frame.render_widget(Line::from(spans), rect);
+    crate::ui::draw_line(frame.buffer_mut(), rect, &Line::from(spans));
 }
 
 fn segs_width(segs: &[(String, Role)]) -> usize {
@@ -1693,7 +1693,7 @@ fn draw_browser_phone(frame: &mut Frame, app: &mut App, area: Rect) {
             (total_w as u16).min(area.right().saturating_sub(start_x)),
             1,
         );
-        frame.render_widget(Line::from(spans), rect);
+        crate::ui::draw_line(frame.buffer_mut(), rect, &Line::from(spans));
         return;
     }
 
@@ -1745,7 +1745,7 @@ fn draw_browser_phone(frame: &mut Frame, app: &mut App, area: Rect) {
                         (total_w as u16).min(area.right().saturating_sub(start_x)),
                         1,
                     );
-                    frame.render_widget(Line::from(spans), rect);
+                    crate::ui::draw_line(frame.buffer_mut(), rect, &Line::from(spans));
                 }
             }
             UpdateBanner::AfterSending => {
@@ -1869,7 +1869,7 @@ fn draw_browser_monitor(frame: &mut Frame, app: &mut App, area: Rect) {
                     .add(Rect::new(pill_x, area.y, pill_w, 1), HitId::Toast);
             }
         }
-        frame.render_widget(Line::from(spans), left_area);
+        crate::ui::draw_line(frame.buffer_mut(), left_area, &Line::from(spans));
         return;
     }
 
@@ -1901,7 +1901,7 @@ fn draw_browser_monitor(frame: &mut Frame, app: &mut App, area: Rect) {
                 spans.push(Span::styled(UPDATE_UPDATING, theme.style(Role::Banner)));
             }
         }
-        frame.render_widget(Line::from(spans), left_area);
+        crate::ui::draw_line(frame.buffer_mut(), left_area, &Line::from(spans));
         return;
     }
 

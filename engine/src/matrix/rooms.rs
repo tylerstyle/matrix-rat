@@ -28,6 +28,7 @@ use super::paging::{self, PageError, Paging};
 use super::safety::{IgnoredSet, is_ignored_in};
 use super::{BigUploadCmd, DetachedTimeline, MatrixCmd, MatrixEvent, SdkResult, drafts, threads};
 use crate::format::Outgoing;
+use crate::locks::lock_or_recover;
 use crate::logsafe;
 use crate::model::ItemRef;
 use crate::rt::{self, JoinHandle};
@@ -403,12 +404,13 @@ impl Timelines {
                 .filter(|cached| !threads::is_thread(&cached.key))
                 .count()
         };
-        while rooms(&self.cache) > KEEP_TIMELINES {
-            let oldest = self
+        while rooms(&self.cache) > KEEP_TIMELINES
+            && let Some(oldest) = self
                 .cache
                 .iter()
-                .position(|cached| !threads::is_thread(&cached.key));
-            self.cache.remove(oldest.expect("there are rooms"));
+                .position(|cached| !threads::is_thread(&cached.key))
+        {
+            self.cache.remove(oldest);
         }
         Ok(timeline)
     }
@@ -416,7 +418,7 @@ impl Timelines {
     /// The cached timeline named `key` (see `threads::key`), now the most recently used.
     fn cached(&mut self, key: &str) -> Option<Arc<Timeline>> {
         let at = self.cache.iter().position(|cached| cached.key == key)?;
-        let mut cached = self.cache.remove(at).expect("position is valid");
+        let mut cached = self.cache.remove(at)?;
         cached.last_used = Instant::now();
         let timeline = cached.timeline.clone();
         self.cache.push_back(cached);
@@ -2011,10 +2013,7 @@ impl Timelines {
                         timeline.room().send_queue().set_enabled(true);
                     }
                     if let ItemRef::Event(id) = item {
-                        cache
-                            .lock()
-                            .expect("pinned cache poisoned")
-                            .invalidate_room_event(&rid, &id);
+                        lock_or_recover(&cache).invalidate_room_event(&rid, &id);
                     }
                     Ok(())
                 })

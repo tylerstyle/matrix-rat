@@ -4,7 +4,9 @@ Browser shell around `matrix-rat-engine`, compiled to `wasm32-unknown-unknown` w
 
 ## Build & Checks
 - **Wasm clippy** (part of `scripts/check.sh`):
-  `cargo clippy --target wasm32-unknown-unknown -p matrix-rat-engine -p matrix-rat-web --lib -- -D warnings`
+  `CLIPPY_CONF_DIR=scripts/wasm32 cargo clippy --target wasm32-unknown-unknown -p matrix-rat-engine -p matrix-rat-web --lib -- -D warnings`
+  (`scripts/wasm32/clippy.toml` is the workspace's clippy.toml plus a ban on `std::time::Instant::now` and
+  `SystemTime::now`, which panic in the browser; use `crate::time`).
 - **Pure native tests** (`rlib` crate type; DOM code is gated behind `cfg(target_family = "wasm")`):
   `cargo test -p matrix-rat-web`
 - **Build tool & pin checks**: `scripts/check.sh` runs the tools' tests (`python3 -I -B web/tools/test_tools.py`); `.forgejo/workflows/release.yml` runs `python3 -I -B web/tools/check_versions.py` against the shell's pinned versions.

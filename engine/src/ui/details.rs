@@ -64,7 +64,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, details: &mut DetailsP
     {
         let row = Rect::new(inner.x, inner.y + n as u16, inner.width, 1);
         match entry {
-            Entry::Text(line) => frame.render_widget(line, row),
+            Entry::Text(line) => crate::ui::draw_line(frame.buffer_mut(), row, &line),
             Entry::Buttons => buttons(frame, app, &theme, details, row),
         }
     }

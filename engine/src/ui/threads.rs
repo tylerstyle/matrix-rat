@@ -246,15 +246,20 @@ fn thread_card(frame: &mut Frame, theme: &Theme, rect: Rect, thread: &ThreadInfo
         spans.push(Span::raw(" ".repeat(gap)));
         spans.push(Span::styled(latest, theme.style(Role::Muted)));
     }
-    frame.render_widget(Line::from(spans), Rect::new(rect.x, rect.y, rect.width, 1));
+    crate::ui::draw_line(
+        frame.buffer_mut(),
+        Rect::new(rect.x, rect.y, rect.width, 1),
+        &Line::from(spans),
+    );
     if rect.height >= 2 {
         let text = truncate(&sanitize_line(&thread.text), room.saturating_sub(4));
-        frame.render_widget(
-            Line::from(vec![
+        crate::ui::draw_line(
+            frame.buffer_mut(),
+            Rect::new(rect.x, rect.y + 1, rect.width, 1),
+            &Line::from(vec![
                 Span::raw("    "),
                 Span::styled(text, theme.style(Role::Text)),
             ]),
-            Rect::new(rect.x, rect.y + 1, rect.width, 1),
         );
     }
 }

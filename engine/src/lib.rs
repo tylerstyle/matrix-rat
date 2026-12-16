@@ -7,6 +7,10 @@
 // or the test-only allow below.
 #![warn(clippy::wildcard_enum_match_arm)]
 #![cfg_attr(test, allow(clippy::wildcard_enum_match_arm))]
+// No `unwrap` or `expect` outside tests: what can fail is handled, and a place that
+// cannot fail says why with `#[expect(clippy::expect_used, reason = "…")]`.
+#![warn(clippy::unwrap_used, clippy::expect_used)]
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 // Public are only the names the command line uses (`cli`) and what a shell drives
 // (`engine`); the documentation is read with `cargo doc --document-private-items`, where
 // their links to the crate's own items lead somewhere, as they did when the binary was
@@ -46,6 +50,7 @@ mod keybar;
 mod keymap;
 mod keywords;
 mod lineedit;
+mod locks;
 mod logsafe;
 mod manage;
 mod matrix;

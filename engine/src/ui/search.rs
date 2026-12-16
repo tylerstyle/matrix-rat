@@ -59,7 +59,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, bar: &mut SearchBar) {
         Span::raw(" ".repeat(gap)),
         Span::styled(status, theme.style(Role::Muted)),
     ]);
-    frame.render_widget(line, inner);
+    crate::ui::draw_line(frame.buffer_mut(), inner, &line);
     frame.set_cursor_position(Position::new(
         (inner.x + 3 + view.cursor_col as u16).min(inner.right().saturating_sub(1)),
         inner.y,

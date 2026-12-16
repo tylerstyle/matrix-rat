@@ -147,15 +147,16 @@ fn draw_list(
         } else {
             theme.style(Role::Text)
         };
-        frame.render_widget(
-            Line::from(vec![
+        crate::ui::draw_line(
+            frame.buffer_mut(),
+            at,
+            &Line::from(vec![
                 Span::styled(
                     if selected { "› " } else { "  " },
                     theme.style(Role::TitleFocused),
                 ),
                 Span::styled(truncate(&sanitize_line(keyword), room), style),
             ]),
-            at,
         );
         app.hits.add(at, HitId::KeywordRow(index));
         if shows_mark {

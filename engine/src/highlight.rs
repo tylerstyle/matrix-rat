@@ -2,11 +2,13 @@
 //! as keywords, strings, comments and so on. The theme turns those marks into colours.
 //!
 //! The code comes from other people, so the work is bounded: blocks over a size are left
-//! plain, a block that takes too long is left plain, and a grammar that gives up on a
-//! line (its matcher has a step limit) leaves the block plain. Outcomes are remembered,
-//! so a block is looked at once however often the timeline is laid out again. A block
-//! left because its message's time ran out before it was looked at is not remembered:
-//! the next layout may colour it, so [`colour`] says when that happened.
+//! plain, and a block that takes too long by itself is left plain. Only the time stops a
+//! slow line: a grammar whose matcher gives up on a line (fancy-regex's backtrack limit)
+//! does not leave the block plain, as syntect takes that for "no match" and goes on, so
+//! the time is looked at after each line. Outcomes are remembered, so a block is looked
+//! at once however often the timeline is laid out again. A block left because its
+//! message's time ran out before or while it was looked at is not remembered: the next
+//! layout may colour it, so [`colour`] says when that happened.
 
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -43,8 +45,10 @@ const MAX_LINES: usize = 600;
 const MAX_BYTES: usize = 48 * 1024;
 /// A line longer than this (minified code) makes the block stay plain.
 const MAX_LINE_BYTES: usize = 2000;
-/// The blocks of one message may take this long together, then the rest stays plain.
-/// Generous, because the first block in a language also prepares that language's grammar.
+/// The blocks of one message may take this long together, then the rest waits for the
+/// next layout; one block that takes this long by itself stays plain (and counts towards
+/// [`MAX_OVERRUNS`]). Generous, because the first block in a language also prepares that
+/// language's grammar.
 #[cfg(not(test))]
 const BUDGET: Duration = Duration::from_millis(200);
 /// Unoptimised and on a busy machine, the tests must not depend on speed.
@@ -730,14 +734,26 @@ fn remembered(
     if spent(started) {
         return Err(Late);
     }
-    let marks = marks(syntaxes, lang, lines, started).map(Arc::new);
+    let marks = marks(syntaxes, lang, lines, started)?.map(Arc::new);
     memory.insert(key, marks.clone());
     Ok(marks)
 }
 
-/// The marks for every line, or `None` when the block stays plain.
-fn marks(syntaxes: &SyntaxSet, lang: &str, lines: &[String], started: Instant) -> Option<Marks> {
-    let syntax = syntax_for(syntaxes, lang)?;
+/// The marks for every line, or `None` when the block stays plain; [`Late`] when the time
+/// of its message (which `started` then) ran out while it was looked at. Only a block
+/// that takes longer than [`BUDGET`] by itself counts as one that ran out of time: the
+/// time the blocks before it in the message took is not its doing, and a message of many
+/// small blocks switched colours off for the session after three such messages.
+fn marks(
+    syntaxes: &SyntaxSet,
+    lang: &str,
+    lines: &[String],
+    started: Instant,
+) -> Result<Option<Marks>, Late> {
+    let Some(syntax) = syntax_for(syntaxes, lang) else {
+        return Ok(None);
+    };
+    let block_started = Instant::now();
     let mut state = ParseState::new(syntax);
     let mut stack = ScopeStack::new();
     let mut all = Vec::with_capacity(lines.len());
@@ -745,13 +761,17 @@ fn marks(syntaxes: &SyntaxSet, lang: &str, lines: &[String], started: Instant) -
     for line in lines {
         let with_end = format!("{line}\n");
         let ops = state.parse_line(&with_end, syntaxes);
-        // Looked at after the line, so that one slow line (or one the matcher gave up
-        // on after a long time) counts as well.
-        if started.elapsed() > BUDGET {
+        // Looked at after the line, so that one slow line counts as well.
+        if block_started.elapsed() > BUDGET {
             OVERRUNS.fetch_add(1, Ordering::Relaxed);
-            return None;
+            return Ok(None);
         }
-        let ops = ops.ok()?;
+        if spent(started) {
+            return Err(Late);
+        }
+        let Ok(ops) = ops else {
+            return Ok(None);
+        };
         let mut pieces: Vec<(usize, Syntax)> = Vec::new();
         let mut at = 0;
         let mut push = |from: usize, to: usize, stack: &ScopeStack| {
@@ -769,17 +789,19 @@ fn marks(syntaxes: &SyntaxSet, lang: &str, lines: &[String], started: Instant) -
         for (offset, op) in ops {
             push(at, offset, &stack);
             at = at.max(offset.min(line.len()));
-            stack.apply(&op).ok()?;
+            if stack.apply(&op).is_err() {
+                return Ok(None);
+            }
         }
         push(at, line.len(), &stack);
         if pieces.iter().map(|(len, _)| len).sum::<usize>() != line.len() {
             // A piece fell on something that is not a character boundary: no colours.
-            return None;
+            return Ok(None);
         }
         marked |= pieces.iter().any(|(_, kind)| *kind != Syntax::Plain);
         all.push(pieces);
     }
-    marked.then_some(all)
+    Ok(marked.then_some(all))
 }
 
 /// The innermost scope that means something decides.
@@ -940,6 +962,30 @@ mod tests {
         assert!(!colour(&mut from_html(
             "<pre><code>fn main() {}\n</code></pre>"
         )));
+    }
+
+    /// The time of a block was measured from its message's start: a block that ran on
+    /// past the message's time because the blocks before it had taken most of it counted
+    /// as one that took too long, and three such messages switched colours off for good.
+    #[test]
+    fn a_block_late_for_its_message_is_not_counted_as_too_slow() {
+        let Some(syntaxes) = loaded_syntaxes() else {
+            panic!("the terminal has its grammars built in");
+        };
+        let lines = vec!["fn late_for_its_message() {}".to_owned()];
+        let overruns = OVERRUNS.load(Ordering::Relaxed);
+        // The message's time spent, as when the blocks before took it; not a start
+        // long ago, which a clock that began less than the budget ago cannot give.
+        let late = OutOfTime::start();
+        assert!(matches!(
+            marks(syntaxes, "rust", &lines, Instant::now()),
+            Err(Late)
+        ));
+        drop(late);
+        assert_eq!(OVERRUNS.load(Ordering::Relaxed), overruns);
+        // In time, the same block is coloured.
+        let marked = marks(syntaxes, "rust", &lines, Instant::now());
+        assert!(matches!(marked, Ok(Some(_))));
     }
 
     #[test]

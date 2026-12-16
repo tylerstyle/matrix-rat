@@ -60,7 +60,11 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, doctor: &mut Popup) {
     }
     let rows = inner.height.saturating_sub(2) as usize;
     for (n, line) in lines.into_iter().skip(doctor.scroll).take(rows).enumerate() {
-        frame.render_widget(line, Rect::new(inner.x, inner.y + n as u16, inner.width, 1));
+        crate::ui::draw_line(
+            frame.buffer_mut(),
+            Rect::new(inner.x, inner.y + n as u16, inner.width, 1),
+            &line,
+        );
     }
     let buttons_row = Rect::new(inner.x, inner.bottom() - 1, inner.width, 1);
     buttons(frame, app, &theme, doctor, buttons_row);

@@ -33,6 +33,6 @@ pub use backend::{
     cell_sized::CellSized,
     cursor::CursorShape,
     dom::DomBackend,
-    utils::{CssPropertyDiff, CssValue, DomCellStyle, TextDecoration},
+    utils::{covered_followers, CssPropertyDiff, CssValue, DomCellStyle, TextDecoration},
 };
 pub use render::{WebEventHandler, WebRenderer};

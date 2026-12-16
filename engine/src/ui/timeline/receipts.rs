@@ -18,7 +18,7 @@ use ratatui::text::{Line, Span};
 use super::{Free, INDENT, Row};
 use crate::images::EMOTE_CELLS;
 use crate::model::{ReadBy, fit_name};
-use crate::text::width;
+use crate::text::{line_width, width};
 use crate::theme::{Role, Theme};
 use crate::ui::sidebar::initial;
 
@@ -67,7 +67,7 @@ pub(super) fn mark(row: &mut Row, read_by: &ReadBy, direct: bool, max_width: usi
     // the row's end, if anything is, and the gap to it.
     let (text, end) = match row.free {
         Free::Before { text, at } => (usize::from(text), usize::from(at).saturating_sub(GAP)),
-        Free::End | Free::Nowhere => (row.line.width(), max_width),
+        Free::End | Free::Nowhere => (line_width(&row.line), max_width),
     };
     // A picture is painted over its rows: its width counts as taken.
     let taken = match row.image {
@@ -115,7 +115,7 @@ pub(super) fn mark(row: &mut Row, read_by: &ReadBy, direct: bool, max_width: usi
             .find(|col| *col < at && col + usize::from(EMOTE_CELLS.0) > at)
             .unwrap_or(at);
         cut(&mut row.line, from);
-        let said = row.line.width();
+        let said = line_width(&row.line);
         // An emoji's picture cut into is not drawn over the marker, and what could be
         // clicked there (a link, the thread line) ends before it.
         row.emotes

@@ -505,6 +505,46 @@ pub(super) fn wrap_choice(mark: &str, text: &str, room: usize) -> Vec<(String, S
         .collect()
 }
 
+/// Draws `line` on the first row of `area`, each span starting where the one before it
+/// ended on the screen. ratatui's own drawing of a `Line` moves on by `Span::width`,
+/// which takes some neighbours as one column that are drawn in two (Arabic lam-alef,
+/// letters with a joiner between them; see [`crate::text::width`]): the next span
+/// covered the end of the one before, and sat left of where its clicks were taken.
+/// Lines aligned to the centre or the right that do not fit are left to ratatui, which
+/// cuts them from the left.
+pub(crate) fn draw_line(buffer: &mut ratatui::buffer::Buffer, area: Rect, line: &Line<'_>) {
+    use ratatui::layout::Alignment;
+    use ratatui::widgets::Widget;
+    let area = area.intersection(buffer.area);
+    if area.is_empty() {
+        return;
+    }
+    let area = Rect { height: 1, ..area };
+    let width = crate::text::line_width(line);
+    if width == 0 {
+        return;
+    }
+    let room = usize::from(area.width);
+    let indent = match line.alignment {
+        Some(Alignment::Left) | None => 0,
+        _ if width > room => {
+            line.render(area, buffer);
+            return;
+        }
+        Some(Alignment::Center) => (room - width) / 2,
+        Some(Alignment::Right) => room - width,
+    };
+    // As ratatui does: the line's own style under all of the row, then each span's.
+    buffer.set_style(area, line.style);
+    let indent = u16::try_from(indent).unwrap_or(area.width);
+    buffer.set_line(
+        area.x.saturating_add(indent),
+        area.y,
+        line,
+        area.width.saturating_sub(indent),
+    );
+}
+
 /// The bordered frame of a pane. The digit in the title is its `Alt-<n>` shortcut.
 fn pane_block(app: &App, pane: Pane, title: &str) -> Block<'static> {
     let focused = app.focus == pane;
@@ -535,6 +575,62 @@ mod tests {
     use crate::action::{Action, Pane};
     use crate::app::App;
     use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
+
+    /// The sidebar drew a room's row with ratatui's `Line`, which counts "لا" as one
+    /// column though it takes two cells: the call mark after the name began early and
+    /// covered the end of the name (found in review).
+    #[test]
+    fn a_mark_after_an_arabic_room_name_in_the_sidebar_leaves_the_name_whole() {
+        let mut app = App::demo();
+        let open = app.open_index().expect("a room is open");
+        app.rooms[open].name = "لا لا".into();
+        app.rooms[open].call_participants = 1;
+        let (width, height) = (120, 30);
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let rows: Vec<String> = (0..height)
+            .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
+            .collect();
+        assert!(
+            rows.iter().any(|row| row.contains("لا لا ● call")),
+            "{rows:#?}"
+        );
+    }
+
+    /// Each span starts where the one before it ended on the screen, also after "لا",
+    /// which ratatui's `Line` counts as one column; the line's style is under all of the
+    /// row, and a centred line is centred by the columns it takes.
+    #[test]
+    fn a_line_is_drawn_span_after_span_by_the_cells_they_take() {
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::Rect;
+        use ratatui::style::{Color, Style};
+        use ratatui::text::{Line, Span};
+        let cells = |buffer: &Buffer| -> Vec<String> {
+            buffer
+                .content()
+                .iter()
+                .map(|cell| cell.symbol().to_owned())
+                .collect()
+        };
+        let area = Rect::new(0, 0, 6, 1);
+        let line =
+            Line::from(vec![Span::raw("لا"), Span::raw("x")]).style(Style::new().bg(Color::Red));
+        let mut buffer = Buffer::empty(area);
+        super::draw_line(&mut buffer, area, &line);
+        assert_eq!(cells(&buffer), ["ل", "ا", "x", " ", " ", " "]);
+        assert!(buffer.content().iter().all(|cell| cell.bg == Color::Red));
+        let mut buffer = Buffer::empty(area);
+        super::draw_line(&mut buffer, area, &line.clone().centered());
+        assert_eq!(cells(&buffer), [" ", "ل", "ا", "x", " ", " "]);
+        // Cut where the buffer ends; an area outside it draws nothing.
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 2, 1));
+        super::draw_line(&mut buffer, Rect::new(0, 0, 9, 3), &line);
+        assert_eq!(cells(&buffer), ["ل", "ا"]);
+        super::draw_line(&mut buffer, Rect::new(5, 5, 9, 3), &line);
+        assert_eq!(cells(&buffer), ["ل", "ا"]);
+    }
 
     fn key(code: KeyCode) -> InputEvent {
         key_mod(code, KeyModifiers::NONE)
@@ -2033,8 +2129,9 @@ mod tests {
         Some(crate::modal::Modal::Menu(menu))
     }
 
-    #[test]
-    fn tiny_sizes_do_not_panic() {
+    /// The popups `tiny_sizes_do_not_panic` draws: some in states of their own, then one
+    /// of every kind (`modal::tests::every_popup`).
+    fn tiny_size_modals() -> Vec<Option<crate::modal::Modal>> {
         use crate::modal::{EmojiPicker, LoginForm, Modal, RecoveryForm, SettingsMenu};
         let mut with_palette = App::demo();
         with_palette.perform(Action::OpenPalette);
@@ -2139,42 +2236,116 @@ mod tests {
                 "bob".into(),
             ))),
         ];
-        for modal in modals {
-            let mut app = App::demo();
-            app.perform(Action::ToggleHelp);
-            app.modal = modal;
-            for (w, h) in [
-                (1, 1),
-                (3, 2),
-                (10, 4),
-                (20, 3),
-                (25, 7),
-                (61, 5),
-                (200, 2),
-                (80, 24),
-            ] {
-                render(&mut app, w, h);
-                if app.modal.is_none() {
-                    app.perform(Action::FocusNext);
-                }
-            }
+        let every_kind = crate::modal::tests::every_popup().into_iter().map(Some);
+        modals.into_iter().chain(every_kind).collect()
+    }
+
+    /// The popups of [`tiny_size_modals`] over the demo, each `false`; and, `true`, the
+    /// popups whose rows come from the app, over an app that has some (see [`populate`]).
+    fn tiny_size_scenes() -> Vec<(Option<crate::modal::Modal>, bool)> {
+        use crate::modal::Modal;
+        tiny_size_modals()
+            .into_iter()
+            .map(|modal| (modal, false))
+            .chain(
+                [
+                    Modal::Identities(crate::identity::IdentitiesPopup::new()),
+                    Modal::Saved(crate::saved::SavedPopup::list()),
+                    Modal::Verify(crate::verify::VerifyPopup::flow()),
+                ]
+                .map(|modal| (Some(modal), true)),
+            )
+            .collect()
+    }
+
+    /// Gives the demo what some popups list: people whose identity changed, saved
+    /// messages, and a verification at the comparing of its emoji.
+    fn populate(app: &mut App) {
+        use crate::identity::{ChangedPerson, Warning};
+        use crate::matrix::{SasEmoji, VerifyStage, VerifyUpdate};
+        let open = app.open_index().expect("a room is open");
+        let watch = app.identities.watch(app.rooms[open].id.clone());
+        let people = [
+            ("@bob:example.org", "Bob", Warning::Changed),
+            (
+                "@carol:example.org",
+                "Carol with a name too long for any row",
+                Warning::Changed,
+            ),
+            ("@dave:example.org", "Dave", Warning::VerifiedChanged),
+        ]
+        .map(|(id, name, warning)| ChangedPerson::new(id.into(), Some(name), false, warning));
+        app.identities.listed(watch, people.into(), 5);
+        for index in 0..app.rooms[open].messages.len().min(4) {
+            app.timeline.selected = Some(index);
+            app.perform(Action::SaveForLater);
         }
+        app.timeline.selected = None;
+        assert!(app.bookmarks.store.len() > 1 && app.identities.people.len() == 3);
+        let emoji = ["🐶", "🔑", "🎸", "☂️", "🚀", "🌵", "📕"].map(|symbol| SasEmoji {
+            symbol: symbol.into(),
+            name: "Umbrella with a long name".into(),
+        });
+        app.verify.flow = Some(VerifyUpdate {
+            flow: 1,
+            peer: "a phone with a long device name".into(),
+            own: true,
+            this_device: true,
+            peer_verified: false,
+            stage: VerifyStage::Compare {
+                emoji: emoji.into(),
+                decimals: (1234, 5678, 9012),
+            },
+        });
+    }
+
+    #[test]
+    fn tiny_sizes_do_not_panic() {
+        // Every size up to 30 by 12 (a layout subtraction that goes below zero shows at
+        // one of them), then a few wide or flat ones.
+        let sizes: Vec<(u16, u16)> = (0..=30)
+            .flat_map(|w| (0..=12).map(move |h| (w, h)))
+            .chain([(61, 5), (200, 2), (80, 24)])
+            .collect();
+        // Drawn only: the test backend cannot print a screen without columns.
+        let draw = |app: &mut App, width: u16, height: u16| {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal.draw(|frame| super::draw(frame, app)).unwrap();
+        };
+        // Some 20,000 screens: the popups are shared out to a few threads, each making
+        // its own (a panic in one fails the test when the scope ends).
+        let threads = std::thread::available_parallelism()
+            .map_or(4, usize::from)
+            .min(8);
+        std::thread::scope(|scope| {
+            for first in 0..threads {
+                let sizes = &sizes;
+                scope.spawn(move || {
+                    let scenes = tiny_size_scenes().into_iter().skip(first).step_by(threads);
+                    for (modal, populated) in scenes {
+                        let mut app = App::demo();
+                        app.perform(Action::ToggleHelp);
+                        if populated {
+                            populate(&mut app);
+                        }
+                        app.modal = modal;
+                        for &(w, h) in sizes {
+                            draw(&mut app, w, h);
+                            if app.modal.is_none() {
+                                app.perform(Action::FocusNext);
+                            }
+                        }
+                    }
+                });
+            }
+        });
         // Also exercise the completion popup across all tiny sizes.
         let mut completed = App::demo();
         for c in "@".chars() {
             completed.on_event(key(KeyCode::Char(c)));
         }
-        for (w, h) in [
-            (1, 1),
-            (3, 2),
-            (10, 4),
-            (20, 3),
-            (25, 7),
-            (61, 5),
-            (200, 2),
-            (80, 24),
-        ] {
-            render(&mut completed, w, h);
+        for &(w, h) in &sizes {
+            draw(&mut completed, w, h);
         }
     }
 

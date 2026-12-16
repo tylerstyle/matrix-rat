@@ -22,7 +22,7 @@ use crate::matrix::{EmoteCatalog, is_valid_mxc};
 use crate::model::{Message, MsgKind, Room, RoomKind, SendState, Shield, ThreadSummary};
 use crate::previews::{Preview, PreviewStore};
 use crate::rich::{self, Format, Rich, Segment};
-use crate::text::{truncate, width, wrap};
+use crate::text::{line_width, truncate, width, wrap};
 use crate::theme::{Role, Theme};
 
 /// One screen row of the timeline.
@@ -82,7 +82,7 @@ struct AudioPart {
 impl std::fmt::Debug for Row {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Row")
-            .field("width", &self.line.width())
+            .field("width", &line_width(&self.line))
             .field("msg", &self.msg)
             .field("source", &self.source)
             .field("hits", &self.hits)
@@ -2021,7 +2021,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
         frame.render_widget(block, area);
         app.hits.add(area, HitId::Pane(Pane::Timeline));
         let line = Line::from(Span::styled(" No rooms yet.", app.theme.style(Role::Muted)));
-        frame.render_widget(line, inner);
+        crate::ui::draw_line(frame.buffer_mut(), inner, &line);
         return;
     };
     let prefix = if room.direct { "@" } else { "#" };
@@ -2130,7 +2130,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
             )
         };
         let line = Line::from(Span::styled(prompt, theme.style(Role::Muted)));
-        frame.render_widget(line, inner);
+        crate::ui::draw_line(frame.buffer_mut(), inner, &line);
         if inner.height > 2 {
             let mut x = inner.x + 1;
             for &(label, action) in actions {
@@ -2381,7 +2381,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
             });
         match &sounding {
             Some((line, _)) => {
-                frame.render_widget(&row.line, rect);
+                super::draw_line(frame.buffer_mut(), rect, &row.line);
                 // What the row said is gone from under the sound, with its underlines
                 // (a link in a file name); the row's colours stay.
                 let buffer = frame.buffer_mut();
@@ -2392,12 +2392,16 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
                     }
                 }
                 // Over all of what the row said, and no further than its marker.
-                let pad = usize::from(left).saturating_sub(line.width());
+                let pad = usize::from(left).saturating_sub(line_width(line));
                 let mut over = line.clone();
                 over.spans.push(Span::raw(" ".repeat(pad)));
-                frame.render_widget(&over, Rect::new(rect.x, rect.y, left, 1));
+                super::draw_line(
+                    frame.buffer_mut(),
+                    Rect::new(rect.x, rect.y, left, 1),
+                    &over,
+                );
             }
-            None => frame.render_widget(&row.line, rect),
+            None => super::draw_line(frame.buffer_mut(), rect, &row.line),
         }
         for (start, end, id) in &row.hits {
             // Under a sound only the marker's part of the row is still what was laid
@@ -2445,7 +2449,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
             && part.first
         {
             let start = (INDENT.len() as u16).min(rect.width);
-            let end = (line.width() as u16).clamp(start, rect.width);
+            let end = (line_width(line) as u16).clamp(start, rect.width);
             app.hits.add(
                 Rect::new(rect.x + start, rect.y, end - start, 1),
                 HitId::PlayMedia(row.source),
@@ -4280,6 +4284,39 @@ mod tests {
         (from..to)
             .map(|x| buffer.cell((x, y)).unwrap().symbol().to_owned())
             .collect()
+    }
+
+    /// A row's spans were drawn by ratatui's `Line`, which moves on by `Span::width`:
+    /// after "لا" (two cells drawn, one column by that count) a link began a column
+    /// early, over the space before it and left of where its clicks were taken (found
+    /// in review).
+    #[test]
+    fn a_link_after_arabic_text_is_drawn_where_it_is_clicked() {
+        let mut app = crate::app::App::demo();
+        let open = app.open_index().expect("a room is open");
+        let messages = &mut app.rooms[open].messages;
+        messages.push(by(
+            "@alice:example.org",
+            "alice",
+            "لا لا https://example.com/x and on",
+        ));
+        let msg = messages.len() - 1;
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        let link = app
+            .hits
+            .rect_of(HitId::Link(msg, 0))
+            .expect("the link's place");
+        let buffer = terminal.backend().buffer().clone();
+        assert_eq!(
+            row_text(&buffer, link.y, link.x, link.x + link.width),
+            "https://example.com/x"
+        );
+        let before = row_text(&buffer, link.y, 0, link.x);
+        assert!(before.ends_with("لا لا "), "{before:?}");
+        let after = row_text(&buffer, link.y, link.x + link.width, 80);
+        assert!(after.starts_with(" and on"), "{after:?}");
     }
 
     /// Both banners at the top of the chat, the room's first, each on its own row and

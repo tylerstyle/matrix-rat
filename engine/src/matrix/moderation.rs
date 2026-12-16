@@ -27,6 +27,7 @@ use super::convert::day_label;
 use super::manage;
 use super::safety::IgnoredSet;
 use super::search;
+use crate::locks::lock_or_recover;
 use crate::model::PinnedMessage;
 use crate::rt;
 use crate::text::{sanitize_line, truncate};
@@ -115,10 +116,7 @@ pub(super) async fn pin(
             .await
             .map_err(|err| manage::failed("unpin that message", &err))?;
     }
-    cache
-        .lock()
-        .expect("pinned cache poisoned")
-        .invalidate_room_event(room.room_id().as_str(), event_id);
+    lock_or_recover(cache).invalidate_room_event(room.room_id().as_str(), event_id);
     let existing = match room.pinned_event_ids() {
         Some(ids) => ids,
         None => room
@@ -319,32 +317,19 @@ async fn load_event(
         }
         let parsed = build_cached_pinned(&ev, &edits);
         if !parsed.undecryptable {
-            cache.lock().expect("pinned cache poisoned").insert(
-                room_id.to_owned(),
-                eid_str,
-                parsed.clone(),
-            );
+            lock_or_recover(cache).insert(room_id.to_owned(), eid_str, parsed.clone());
         }
         return Some(parsed);
     }
 
-    if let Some(hit) = cache
-        .lock()
-        .expect("pinned cache poisoned")
-        .get(room_id, &eid_str)
-        .cloned()
-    {
+    if let Some(hit) = lock_or_recover(cache).get(room_id, &eid_str).cloned() {
         return Some(hit);
     }
 
     let ev = room.load_or_fetch_event(eid, None).await.ok()?;
     let parsed = build_cached_pinned(&ev, &[]);
     if !parsed.undecryptable {
-        cache.lock().expect("pinned cache poisoned").insert(
-            room_id.to_owned(),
-            eid_str,
-            parsed.clone(),
-        );
+        lock_or_recover(cache).insert(room_id.to_owned(), eid_str, parsed.clone());
     }
     Some(parsed)
 }

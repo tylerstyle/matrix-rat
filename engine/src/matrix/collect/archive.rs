@@ -22,6 +22,10 @@
 //! sync fetches, progress paints, and `Esc` cancellation stay responsive without hidden-tab
 //! throttling stalls.
 
+// Text here comes from others: it is cut with `get`, `split_once` and the like, which
+// cannot panic inside a letter, not sliced; a slice that is sure to fit says why.
+#![cfg_attr(not(test), warn(clippy::string_slice))]
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::Arc;

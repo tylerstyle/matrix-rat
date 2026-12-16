@@ -29,6 +29,9 @@
 // As in the engine: every match on one of our own enums names its variants.
 #![warn(clippy::wildcard_enum_match_arm)]
 #![cfg_attr(test, allow(clippy::wildcard_enum_match_arm))]
+// As in the engine: no `unwrap` or `expect` outside tests.
+#![warn(clippy::unwrap_used, clippy::expect_used)]
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod audio;
 pub mod avatars;
@@ -93,7 +96,7 @@ mod ratzilla_tests {
         buffer::Cell,
         style::{Color, Modifier},
     };
-    use ratzilla::{CssPropertyDiff, CssValue, DomCellStyle, TextDecoration};
+    use ratzilla::{CssPropertyDiff, CssValue, DomCellStyle, TextDecoration, covered_followers};
 
     const DARK_FG: (u8, u8, u8) = (0xdc, 0xd7, 0xba);
     const DARK_BG: (u8, u8, u8) = (0x16, 0x16, 0x1d);
@@ -106,6 +109,36 @@ mod ratzilla_tests {
         cell.bg = bg;
         cell.modifier = modifier;
         cell
+    }
+
+    /// The grid blanked the cell after a glyph only when unicode-width gave it two
+    /// columns, while ratatui's diff leaves out as many as its `CellWidth` says (halfwidth
+    /// sound marks count there): the browser showed stale text where the terminal had none.
+    #[test]
+    fn the_grid_blanks_the_cells_ratatui_leaves_out_after_a_glyph() {
+        use ratzilla::ratatui::buffer::Buffer;
+        use ratzilla::ratatui::layout::Rect;
+        use ratzilla::ratatui::style::Style;
+        for glyph in [
+            "a",
+            "\u{0644}",
+            "\u{4f60}",
+            "\u{1f468}\u{200d}\u{1f469}",
+            "\u{ff76}\u{ff9e}",
+        ] {
+            let mut before = Buffer::empty(Rect::new(0, 0, 12, 1));
+            before.set_string(0, 0, "QQQQQQQQQQQQ", Style::default());
+            let mut after = before.clone();
+            after.set_string(0, 0, format!("{glyph}RRRRRRRR"), Style::default());
+            // What ratatui hands the backend: the glyph, then the first cell after what it
+            // covers; the cells between are never handed over.
+            let written: Vec<u16> = before.diff(&after).iter().map(|(x, _, _)| *x).collect();
+            assert_eq!(written.first(), Some(&0), "{glyph:?}");
+            let left_out = written[1] - 1;
+            assert_eq!(covered_followers(&after[(0, 0)]), left_out, "{glyph:?}");
+        }
+        assert_eq!(covered_followers(&Cell::new("\u{4f60}")), 1);
+        assert_eq!(covered_followers(&Cell::EMPTY), 0);
     }
 
     #[test]

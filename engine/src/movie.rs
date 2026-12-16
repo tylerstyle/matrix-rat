@@ -20,6 +20,10 @@
 //! HEVC everywhere. A file on disk is read by seeking ([`Movie::read_from`]): only its
 //! `ftyp` and `moov` boxes, never the media data, which is nearly all of it.
 
+// The bytes come from a file of someone else's: they are read with `get` and the like,
+// and an index or slice that cannot fail says why.
+#![cfg_attr(not(test), warn(clippy::indexing_slicing))]
+
 // Files on disk are read only by the terminal (`transcode`); the browser hands bytes.
 #[cfg(any(not(target_family = "wasm"), test))]
 use std::io::{Read, Seek, SeekFrom};
@@ -164,14 +168,19 @@ pub fn quicktime_to_mp4(data: &mut [u8]) -> bool {
     let Some((kind, header, size)) = box_at(data, 0) else {
         return false;
     };
-    // The brands: the major one, the minor version, then the compatible ones.
-    if kind != *b"ftyp" || size < header + 8 || data[header..header + 4] != *b"qt  " {
+    if kind != *b"ftyp" {
         return false;
     }
-    let body = &mut data[header..size];
-    body[..4].copy_from_slice(b"mp42");
-    body[4..8].copy_from_slice(&0u32.to_be_bytes());
-    for brand in body[8..].as_chunks_mut::<4>().0 {
+    // The brands: the major one, the minor version, then the compatible ones.
+    let Some((major_and_minor, compatible)) = data
+        .get_mut(header..size)
+        .and_then(|body| body.split_first_chunk_mut::<8>())
+        .filter(|(major_and_minor, _)| major_and_minor.starts_with(b"qt  "))
+    else {
+        return false;
+    };
+    *major_and_minor = *b"mp42\0\0\0\0";
+    for brand in compatible.as_chunks_mut::<4>().0 {
         if brand == b"qt  " {
             *brand = *b"isom";
         }
@@ -202,7 +211,7 @@ fn boxes(data: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
     let mut at = 0;
     std::iter::from_fn(move || {
         let (kind, header, size) = box_at(data, at)?;
-        let body = &data[at + header..at + size];
+        let body = data.get(at + header..at + size)?;
         at += size;
         Some((kind, body))
     })
@@ -361,13 +370,13 @@ fn header_at(file: &mut (impl Read + Seek), at: u64, end: u64) -> Option<([u8; 4
     file.seek(SeekFrom::Start(at)).ok()?;
     file.read_exact(head.get_mut(..8)?).ok()?;
     // A 64-bit size follows the type.
-    let read = if head[..4] == 1u32.to_be_bytes() {
+    let read = if head.starts_with(&1u32.to_be_bytes()) {
         file.read_exact(head.get_mut(8..)?).ok()?;
         16
     } else {
         8
     };
-    header(&head[..read], rest)
+    header(head.get(..read)?, rest)
 }
 
 /// The box whose header `head` begins with (its first 8 bytes, or 16 where a 64-bit

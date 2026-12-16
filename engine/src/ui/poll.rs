@@ -133,15 +133,16 @@ pub(super) fn draw_form(frame: &mut Frame, app: &mut App, area: Rect, form: &mut
                 } else {
                     theme.style(Role::StatusKey)
                 };
-                frame.render_widget(
-                    Line::from(vec![
+                crate::ui::draw_line(
+                    frame.buffer_mut(),
+                    r,
+                    &Line::from(vec![
                         Span::raw(" ".repeat(FIELD_LABEL.min(r.width as usize))),
                         Span::styled(
                             truncate(&label, r.width.saturating_sub(FIELD_LABEL as u16) as usize),
                             style,
                         ),
                     ]),
-                    r,
                 );
             }
             PollFormSlot::Kind => {
@@ -162,12 +163,13 @@ pub(super) fn draw_form(frame: &mut Frame, app: &mut App, area: Rect, form: &mut
                     theme.style(Role::Text)
                 };
                 let avail = r.width.saturating_sub(FIELD_LABEL as u16) as usize;
-                frame.render_widget(
-                    Line::from(vec![
+                crate::ui::draw_line(
+                    frame.buffer_mut(),
+                    r,
+                    &Line::from(vec![
                         Span::styled(format!("{:<FIELD_LABEL$}", "Kind"), label_style),
                         Span::styled(truncate(value, avail), val_style),
                     ]),
-                    r,
                 );
             }
             PollFormSlot::MaxSelections => {

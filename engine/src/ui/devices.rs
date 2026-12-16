@@ -166,7 +166,7 @@ fn draw_dialog(frame: &mut Frame, app: &mut App, area: Rect, dialog: Dialog) {
         if y >= note_limit {
             break;
         }
-        frame.render_widget(line, row(inner, y));
+        crate::ui::draw_line(frame.buffer_mut(), row(inner, y), &line);
         y += 1;
     }
     if paste_rows == 1 && inner.height > 1 {
@@ -373,7 +373,7 @@ fn sessions_list(frame: &mut Frame, app: &mut App, area: Rect, state: &mut Sessi
     );
     let mut y = 0u16;
     for line in head {
-        frame.render_widget(line, row(inner, y));
+        crate::ui::draw_line(frame.buffer_mut(), row(inner, y), &line);
         y += 1;
     }
     y += 1;
@@ -435,7 +435,7 @@ fn sessions_list(frame: &mut Frame, app: &mut App, area: Rect, state: &mut Sessi
                 theme.style(Role::Muted),
             ),
         ];
-        frame.render_widget(Line::from(spans), at);
+        crate::ui::draw_line(frame.buffer_mut(), at, &Line::from(spans));
         app.hits.add(at, click);
         if state.show_addresses {
             let below = row(inner, y + (offset * per) as u16 + 1);
@@ -948,18 +948,19 @@ fn draw_key(frame: &mut Frame, app: &mut App, area: Rect, shown: &mut ShownKey) 
     let mut y = u16::from(inner_height > fixed + 1);
     let gap = !intro.is_empty();
     for line in intro {
-        frame.render_widget(line, row(inner, y));
+        crate::ui::draw_line(frame.buffer_mut(), row(inner, y), &line);
         y += 1;
     }
     y += u16::from(gap);
     for part in rows {
         let at = row(inner, y);
-        frame.render_widget(
-            Line::from(vec![
+        crate::ui::draw_line(
+            frame.buffer_mut(),
+            at,
+            &Line::from(vec![
                 Span::raw("  "),
                 Span::styled(part, theme.style(Role::StatusKey)),
             ]),
-            at,
         );
         y += 1;
     }
@@ -1004,7 +1005,7 @@ fn draw_key(frame: &mut Frame, app: &mut App, area: Rect, shown: &mut ShownKey) 
         if y >= inner.height {
             break;
         }
-        frame.render_widget(line, row(inner, y));
+        crate::ui::draw_line(frame.buffer_mut(), row(inner, y), &line);
         y += 1;
     }
     if let Some(cursor) = cursor {

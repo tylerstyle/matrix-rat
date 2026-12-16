@@ -3,6 +3,10 @@
 //! Matrix carries formatting as HTML next to a plain-text body; bridges translate that
 //! HTML into each network's own formatting.
 
+// Text here comes from others: it is cut with `get`, `split_once` and the like, which
+// cannot panic inside a letter, not sliced; a slice that is sure to fit says why.
+#![cfg_attr(not(test), warn(clippy::string_slice))]
+
 use comrak::Options;
 use matrix_sdk::ruma::events::Mentions;
 
@@ -308,13 +312,13 @@ fn markdown_message(text: &str, marks: &[MentionMark], preserve_empty: bool) -> 
 /// The run of three or more backticks a line starts with (after up to three spaces),
 /// and what follows it.
 fn fence_start(line: &str) -> Option<(usize, &str)> {
-    let indent = line.len() - line.trim_start_matches(' ').len();
-    if indent > 3 {
+    let rest = line.trim_start_matches(' ');
+    if line.len() - rest.len() > 3 {
         return None;
     }
-    let rest = &line[indent..];
-    let ticks = rest.len() - rest.trim_start_matches('`').len();
-    (ticks >= 3).then(|| (ticks, &rest[ticks..]))
+    let after = rest.trim_start_matches('`');
+    let ticks = rest.len() - after.len();
+    (ticks >= 3).then_some((ticks, after))
 }
 
 /// What people type when they mean a code block is often all on one line:
@@ -339,14 +343,15 @@ fn tidy_fences(text: &str) -> std::borrow::Cow<'_, str> {
             out.push('\n');
         }
         if open.is_none() {
-            let indent = line.len() - line.trim_start_matches(' ').len();
-            let after = &line[indent..];
-            let run = after.len() - after.trim_start_matches('~').len();
+            let after = line.trim_start_matches(' ');
+            let indent = line.len() - after.len();
+            let behind = after.trim_start_matches('~');
+            let run = after.len() - behind.len();
             let fence = indent <= 3 && run >= 3;
             match tildes {
                 // Ended only by a bare run that is long enough, as with backticks.
                 Some(opened) => {
-                    if fence && run >= opened && after[run..].trim().is_empty() {
+                    if fence && run >= opened && behind.trim().is_empty() {
                         tildes = None;
                     }
                     out.push_str(line);
@@ -372,12 +377,14 @@ fn tidy_fences(text: &str) -> std::borrow::Cow<'_, str> {
             out.push_str(line);
             continue;
         }
-        let fence = &line[..line.len() - rest.len()];
+        // `rest` is the end of `line`: what comes before it is the fence.
+        let fence = line.strip_suffix(rest).unwrap_or_default();
         let label = rest.trim();
         // Closed on the same line?
-        let closing = label.len() - label.trim_end_matches('`').len();
+        let unclosed = label.trim_end_matches('`');
+        let closing = label.len() - unclosed.len();
         let (inner, closed) = if closing >= ticks {
-            (label[..label.len() - closing].trim(), true)
+            (unclosed.trim(), true)
         } else {
             (label, false)
         };
@@ -421,14 +428,17 @@ fn tidy_fences(text: &str) -> std::borrow::Cow<'_, str> {
 fn code_message(argument: &str, preserve_empty: bool) -> Outgoing {
     // After the language: spaces up to the code on the same line, or one line break.
     // What the code's first line is indented by is the code's.
-    let (first, more) = match argument.find(char::is_whitespace) {
-        Some(at) => {
-            let more = argument[at..].trim_start_matches([' ', '\t']);
+    let (first, more) = match argument
+        .find(char::is_whitespace)
+        .and_then(|at| argument.split_at_checked(at))
+    {
+        Some((first, more)) => {
+            let more = more.trim_start_matches([' ', '\t']);
             let more = more
                 .strip_prefix("\r\n")
                 .or_else(|| more.strip_prefix('\n'))
                 .unwrap_or(more);
-            (&argument[..at], more)
+            (first, more)
         }
         None => (argument, ""),
     };
@@ -464,27 +474,32 @@ fn tighten_spoilers(text: &str) -> std::borrow::Cow<'_, str> {
     let code = crate::complete::code_mask(text, false);
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     // Lines of a table: every line of a block that has a delimiter row (|---|---|).
-    let content = |line: &str| -> String { line.trim().trim_start_matches(['>', ' ']).to_owned() };
+    fn content(line: &str) -> &str {
+        line.trim().trim_start_matches(['>', ' '])
+    }
     let is_delimiter_row = |line: &str| {
         let row = content(line);
         row.contains('-')
             && row.contains('|')
             && row.chars().all(|c| matches!(c, '|' | '-' | ':' | ' '))
     };
+    // One pass over the blocks (runs of lines that are not blank): walking out to the
+    // edges of its block from every delimiter row was quadratic in a block of them.
     let mut in_table = vec![false; lines.len()];
+    let mut block = 0;
+    let mut table = false;
     for (n, line) in lines.iter().enumerate() {
-        if is_delimiter_row(line) {
-            let blank = |i: usize| content(lines[i]).is_empty();
-            let mut first = n;
-            while first > 0 && !blank(first - 1) {
-                first -= 1;
+        if content(line).is_empty() {
+            if table && let Some(rows) = in_table.get_mut(block..n) {
+                rows.fill(true);
             }
-            let mut last = n;
-            while last + 1 < lines.len() && !blank(last + 1) {
-                last += 1;
-            }
-            in_table[first..=last].fill(true);
+            (block, table) = (n + 1, false);
+        } else {
+            table |= is_delimiter_row(line);
         }
+    }
+    if table && let Some(rows) = in_table.get_mut(block..) {
+        rows.fill(true);
     }
 
     let mut out = String::with_capacity(text.len());
@@ -539,21 +554,22 @@ fn tighten_spoilers(text: &str) -> std::borrow::Cow<'_, str> {
             let (open, close) = (marks[k], marks[k + 1]);
             // An opening pair starts a word: bars that end one (an address, `a||`)
             // open nothing.
-            let opens = line[..open]
-                .chars()
-                .next_back()
+            // Every cut is at a `||` that `match_indices` found: ASCII, so between letters.
+            let opens = line
+                .get(..open)
+                .and_then(|head| head.chars().next_back())
                 .is_none_or(|c| c.is_whitespace() || "([{\"'".contains(c));
-            let hidden = line[open + 2..close].trim();
+            let hidden = line.get(open + 2..close).unwrap_or_default().trim();
             if !opens || hidden.is_empty() {
                 k += 1;
                 continue;
             }
-            out.push_str(&line[copied..open + 2]);
+            out.push_str(line.get(copied..open + 2).unwrap_or_default());
             out.push_str(hidden);
             copied = close;
             k += 2;
         }
-        out.push_str(&line[copied..]);
+        out.push_str(line.get(copied..).unwrap_or_default());
     }
     out.into()
 }
@@ -604,7 +620,7 @@ fn fill_emotes(html: &str, marks: &[MentionMark]) -> String {
                     "<img data-mx-emoticon src=\"{url}\" alt=\"{code}\" title=\"{code}\" height=\"32\">"
                 ));
             }
-            rest = &rest[len..];
+            rest = rest.get(len..).unwrap_or_default();
             continue;
         }
         match c {
@@ -613,7 +629,7 @@ fn fill_emotes(html: &str, marks: &[MentionMark]) -> String {
             _ => {}
         }
         out.push(c);
-        rest = &rest[c.len_utf8()..];
+        rest = rest.get(c.len_utf8()..).unwrap_or_default();
     }
     out
 }
@@ -622,8 +638,9 @@ fn fill_emotes(html: &str, marks: &[MentionMark]) -> String {
 /// the placeholder's length in bytes.
 fn placeholder_at<'m>(text: &str, marks: &'m [MentionMark]) -> Option<(&'m str, &'m str, usize)> {
     let inner = text.strip_prefix(EMOTE_OPEN)?;
-    let end = inner.find(EMOTE_CLOSE)?;
-    let index: usize = inner[..end].parse().ok()?;
+    let (index, _) = inner.split_once(EMOTE_CLOSE)?;
+    let end = index.len();
+    let index: usize = index.parse().ok()?;
     let MentionKind::Emoticon { code, url } = &marks.get(index)?.kind else {
         return None;
     };
@@ -692,18 +709,20 @@ fn escape(text: &str) -> String {
 fn strip_tags(html: &str) -> String {
     let mut out = String::new();
     let mut rest = html;
-    while let Some(start) = rest.find('<') {
-        out.push_str(&rest[..start]);
-        let Some(end) = rest[start..].find('>') else {
-            rest = &rest[start..];
+    while let Some((text, after)) = rest.split_once('<') {
+        out.push_str(text);
+        let Some((tag, behind)) = after.split_once('>') else {
+            // Not a tag: the `<` and the rest stay text.
+            out.push('<');
+            rest = after;
             break;
         };
         // Line and paragraph ends become newlines so words do not run together.
-        let tag = rest[start + 1..start + end].trim().to_ascii_lowercase();
+        let tag = tag.trim().to_ascii_lowercase();
         if tag.starts_with("br") || tag == "/p" || tag == "/div" || tag == "/li" {
             out.push('\n');
         }
-        rest = &rest[start + end + 1..];
+        rest = behind;
     }
     out.push_str(rest);
     out.replace("&lt;", "<")
@@ -857,6 +876,25 @@ mod tests {
         assert!(
             html.contains("<table>") && html.contains("<th>Key</th>"),
             "{html}"
+        );
+    }
+
+    /// Every delimiter row walked out to both edges of its block, so a block of them
+    /// (`|-|` lines, pasted or sent by an agent) took quadratic time on send.
+    #[test]
+    fn spoilers_after_a_block_of_many_delimiter_rows_are_tightened_in_one_pass() {
+        let rows = "|-|\n".repeat(200_000);
+        let started = crate::time::Instant::now();
+        let after = format!("{rows}\n|| x ||");
+        assert_eq!(tighten_spoilers(&after), format!("{rows}\n||x||"));
+        let inside = format!("{rows}|| x ||");
+        assert_eq!(tighten_spoilers(&inside), inside);
+        let elapsed = started.elapsed();
+        assert!(elapsed < std::time::Duration::from_secs(2), "{elapsed:?}");
+        // A table is the whole block around its delimiter row, not more.
+        assert_eq!(
+            tighten_spoilers("|| a ||\n\n|| b ||\n|-|\n|| c ||\n\n|| d ||"),
+            "||a||\n\n|| b ||\n|-|\n|| c ||\n\n||d||"
         );
     }
 

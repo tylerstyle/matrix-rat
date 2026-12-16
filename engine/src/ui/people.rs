@@ -215,7 +215,7 @@ pub fn draw_user_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut U
                     truncate(name, name_avail),
                     theme.style(Role::TitleFocused).add_modifier(Modifier::BOLD),
                 ));
-                frame.render_widget(Line::from(spans), r);
+                crate::ui::draw_line(frame.buffer_mut(), r, &Line::from(spans));
                 if r.width > 4
                     && let Some(url) = avatar
                 {
@@ -248,7 +248,7 @@ pub fn draw_user_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut U
                     );
                 }
             }
-            Entry::Text(line) => frame.render_widget(line, r),
+            Entry::Text(line) => crate::ui::draw_line(frame.buffer_mut(), r, line),
             Entry::Row(index, item) => {
                 let selected = *index == info.selected;
                 let marker = Span::styled(
@@ -303,7 +303,7 @@ pub fn draw_user_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut U
                         }
                     }
                 }
-                frame.render_widget(Line::from(spans), r);
+                crate::ui::draw_line(frame.buffer_mut(), r, &Line::from(spans));
                 if !busy {
                     app.hits.add(r, HitId::UserInfoRow(*index));
                 }
@@ -352,13 +352,14 @@ pub fn draw_user_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut U
         let (text, role) = user_status_text(info, current, &ctx);
         let left = truncate(&text, room.saturating_sub(width(more)));
         let gap = room.saturating_sub(width(&left) + width(more));
-        frame.render_widget(
-            Line::from(vec![
+        crate::ui::draw_line(
+            frame.buffer_mut(),
+            status_rect,
+            &Line::from(vec![
                 Span::styled(left, theme.style(role)),
                 Span::raw(" ".repeat(gap)),
                 Span::styled(more, theme.style(Role::Muted)),
             ]),
-            status_rect,
         );
     }
 
@@ -468,7 +469,7 @@ pub fn draw_own_profile(frame: &mut Frame, app: &mut App, area: Rect, form: &mut
                 ));
             }
         }
-        frame.render_widget(Line::from(spans), r0);
+        crate::ui::draw_line(frame.buffer_mut(), r0, &Line::from(spans));
         if r0.width > 4
             && let Some(url) = &form.current_avatar
         {

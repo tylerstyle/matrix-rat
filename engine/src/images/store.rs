@@ -971,7 +971,7 @@ impl ImageStore {
     /// The current frame of the loading indicator; calling this means it is on screen.
     pub fn spinner(&mut self) -> &'static str {
         self.animating = true;
-        SPINNER[self.spinner]
+        SPINNER.get(self.spinner).copied().unwrap_or_default()
     }
 
     /// Makes sure the picture is in the cache or on its way. Called for every picture
@@ -1274,8 +1274,8 @@ impl ImageStore {
             encoded.push(encode_avatar(pixels, graphics, id, cells)?);
         }
         let at = encoded.iter().position(|e| e.size == cells)?;
-        encoded[at].drawn = frame;
-        encoded[at..].rotate_left(1);
+        encoded.get_mut(at)?.drawn = frame;
+        encoded.get_mut(at..)?.rotate_left(1);
         // Over the limit, the sizes drawn at longest ago make room, but none drawn in
         // this frame: that one is on the screen, and deleting it would blank it. Nor
         // one drawn in the frame before, which this frame may not have come to yet:
@@ -1283,7 +1283,11 @@ impl ImageStore {
         // delete them again each time. As they are in the order drawn, once the first
         // must stay all must; then the picture keeps more, until two frames in a row
         // draw fewer of them.
-        while encoded.len() > AVATAR_SIZES && encoded[0].drawn + 1 < frame {
+        while encoded.len() > AVATAR_SIZES
+            && encoded
+                .first()
+                .is_some_and(|oldest| oldest.drawn + 1 < frame)
+        {
             Self::discard(&mut self.garbage, Some(encoded.remove(0)));
         }
         encoded
@@ -2620,7 +2624,9 @@ impl ImageStore {
             return;
         };
         if kept {
-            encoded[at].shown = true;
+            if let Some(encoded) = encoded.get_mut(at) {
+                encoded.shown = true;
+            }
         } else {
             Self::discard(garbage, Some(encoded.remove(at)));
         }

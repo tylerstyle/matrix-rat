@@ -439,18 +439,17 @@ impl App {
     /// Worker response for [`MatrixCmd::FetchVideo`]. Late responses for closed or replaced
     /// attempts are ignored.
     pub(super) fn on_video_fetched(&mut self, id: u64, result: Result<Vec<u8>, FetchError>) {
-        if !self
+        let Some(current) = self
             .video
             .current
-            .as_ref()
-            .is_some_and(|c| c.id == id && matches!(c.stage, Stage::Fetching))
-        {
+            .as_mut()
+            .filter(|c| c.id == id && matches!(c.stage, Stage::Fetching))
+        else {
             return;
-        }
+        };
         self.dirty = true;
         match result {
             Err(FetchError::TooLarge) => {
-                let current = self.video.current.as_mut().expect("checked above");
                 current.stage = Stage::Failed {
                     reason: too_large_message(
                         &current.file.name,
@@ -463,7 +462,6 @@ impl App {
                 self.os_requests.push(OsRequest::ReleaseVideo);
             }
             Err(FetchError::TimedOut) => {
-                let current = self.video.current.as_mut().expect("checked above");
                 current.stage = Stage::Failed {
                     reason:
                         "The video download took too long. Use Download original to try saving it."
@@ -473,7 +471,6 @@ impl App {
                 self.os_requests.push(OsRequest::ReleaseVideo);
             }
             Err(FetchError::Failed) => {
-                let current = self.video.current.as_mut().expect("checked above");
                 current.stage = Stage::Failed {
                     reason:
                         "Could not download or decrypt this video. Use Download original to try saving it."
@@ -492,7 +489,6 @@ impl App {
                     self.show_toast(NO_BROWSER_VIDEO_TOAST);
                     return;
                 };
-                let current = self.video.current.as_mut().expect("checked above");
                 if bytes.len() as u64 > current.max_bytes {
                     current.stage = Stage::Failed {
                         reason: too_large_message(

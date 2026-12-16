@@ -7,6 +7,10 @@
 // or the test-only allow below.
 #![warn(clippy::wildcard_enum_match_arm)]
 #![cfg_attr(test, allow(clippy::wildcard_enum_match_arm))]
+// No `unwrap` or `expect` outside tests: what can fail is handled, and a place that
+// cannot fail says why with `#[expect(clippy::expect_used, reason = "…")]`.
+#![warn(clippy::unwrap_used, clippy::expect_used)]
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 //! matrix-rat — a mouse-friendly Matrix client for the terminal: the command line. The
 //! client itself is the library `matrix_rat_engine` (`engine/`); what this uses of it is
 //! `matrix_rat_engine::cli`.

@@ -84,13 +84,14 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, picker: &mut St
         } else {
             Role::StatusKey
         };
-        frame.render_widget(
-            Line::from(vec![
+        crate::ui::draw_line(
+            frame.buffer_mut(),
+            r1,
+            &Line::from(vec![
                 Span::styled(count_shown, theme.style(Role::Muted)),
                 Span::raw(" ".repeat(pad)),
                 Span::styled(toggle, theme.style(toggle_role)),
             ]),
-            r1,
         );
         let toggle_rect = Rect::new(r1.right() - toggle_w as u16, r1.y, toggle_w as u16, 1);
         app.hits.add(toggle_rect, HitId::StickerPackGlobal);
@@ -153,13 +154,14 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, picker: &mut St
             } else {
                 String::new()
             };
-            frame.render_widget(
-                Line::from(vec![
+            crate::ui::draw_line(
+                frame.buffer_mut(),
+                rect,
+                &Line::from(vec![
                     Span::styled(marker, theme.style(Role::TitleFocused)),
                     Span::styled(name, style),
                     Span::styled(pack, theme.style(Role::Muted)),
                 ]),
-                rect,
             );
             app.hits.add(rect, HitId::StickerRow(index));
         }
