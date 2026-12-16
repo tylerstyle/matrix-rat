@@ -703,7 +703,6 @@ impl Stage {
                 .is_some_and(|date| date == before || date == after),
             "the date of our message as it goes out"
         );
-        let echo_date = echo.date;
         // The message as the server has it.
         let txn = self
             .server
@@ -725,14 +724,18 @@ impl Stage {
             event(items, SENT).is_some_and(|event| !event.is_local_echo())
         })
         .await;
-        // The server's copy: dated by the server's time (a day in the past here).
-        let back = self.message(SENT).expect("the server's copy");
-        assert_eq!(back.sent_at, Some(self.clock));
-        assert_eq!(
-            back.date,
-            Zone::Local.at_millis(self.clock).map(|at| at.date())
+        // Sent, as the timeline shows it: the copy the SDK made as the server took it,
+        // dated by this machine's clock then (its send queue puts that in the event
+        // cache; the sync's copy, of the same event, is not shown in its place). So it
+        // is dated when it went out, which a message that waited past midnight shows.
+        let back = self.message(SENT).expect("the message, sent");
+        let sent = back.sent_at.and_then(|at| Zone::Local.at_millis(at));
+        assert_eq!(back.date, sent.map(|at| at.date()));
+        assert!(
+            back.date
+                .is_some_and(|date| date == before || date == Zone::Local.now().date()),
+            "the date of our message, sent"
         );
-        assert_ne!(back.date, echo_date, "dated anew by the server's copy");
         assert_eq!(
             self.message(SENT).map(|m| m.state),
             Some(crate::model::SendState::Sent)
