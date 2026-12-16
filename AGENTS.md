@@ -7,7 +7,7 @@
 - `engine/` — `matrix-rat-engine`: TUI, Matrix worker, audio/media, and `engine/src/agent/` (`serve`, `mcp`, `send`/`read`/`listen`)
 - `web/` — `matrix-rat-web`: browser shell around the engine (see `web/AGENTS.md` for browser rules; not a default workspace member)
 - `docs/` — Design docs (`PLAN.md` §3–4 for architecture & workflow, `REVIEW-LOG.md`, `reviews/`, `screenshots/`)
-- `scripts/check.sh` — Milestone gate (`fmt`, `deny`, `clippy` native + wasm32, `test`, tool tests, `build`)
+- `scripts/check.sh` — Milestone gate (`Cargo.lock` up to date, `fmt`, `deny`, `clippy` native + wasm32, `test`, tool tests, `build`)
 - `default.nix`, `shell.nix` — Nix package & matching Rust toolchain dev shell
 
 ## Architecture & Invariants (see `docs/PLAN.md` §3–4)
@@ -21,6 +21,7 @@ Run inside `nix-shell` so `rustc`, `clippy`, and `rustfmt` match:
 ```bash
 nix-shell --run scripts/check.sh
 # Or individually inside nix-shell:
+cargo metadata --locked --format-version 1 >/dev/null  # Cargo.lock matches every manifest
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
