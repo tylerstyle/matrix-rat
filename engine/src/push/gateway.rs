@@ -86,8 +86,8 @@ const RETRY_MAX: Duration = Duration::from_secs(5);
 /// How long the requests that are open get to finish once the gateway is told to stop.
 const DRAIN_TIME: Duration = Duration::from_secs(15);
 
-/// How long the gateway pauses when it could not take a connection (out of file
-/// descriptors, say), so that it does not spin.
+/// How long the gateway pauses when it could not take a connection for a moment (out
+/// of file descriptors, say), so that it does not spin.
 const ACCEPT_PAUSE: Duration = Duration::from_millis(200);
 
 /// The most a connection buffers of what comes in: the headers of a homeserver's
@@ -277,11 +277,16 @@ async fn accept(
         while connections.try_join_next().is_some() {}
         let stream = match accepted {
             Ok((stream, _)) => stream,
-            Err(err) => {
+            Err(err) if passing(&err) => {
                 tracing::warn!(why = %logsafe::Why::Io(err.kind()), "push gateway: could not take a connection");
-                tokio::time::sleep(ACCEPT_PAUSE).await;
-                continue;
+                tokio::select! {
+                    () = tokio::time::sleep(ACCEPT_PAUSE) => continue,
+                    () = &mut stop => break,
+                }
             }
+            // The listener itself has failed: the gateway ends with the error, and
+            // its service manager starts it anew.
+            Err(err) => return Err(err),
         };
         let Ok(place) = Arc::clone(&places).try_acquire_owned() else {
             if !full {
@@ -323,6 +328,40 @@ async fn accept(
     let _ = closing.send(true);
     while connections.join_next().await.is_some() {}
     Ok(())
+}
+
+/// Whether taking a connection failed for a moment, and taking the next one may work:
+/// the connection went before it was taken (Linux hands on its network errors too),
+/// or the process or the system is short of file descriptors or memory. Anything else
+/// is a failure of the listener itself.
+fn passing(err: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        err.kind(),
+        ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::Interrupted
+            | ErrorKind::WouldBlock
+            | ErrorKind::TimedOut
+            | ErrorKind::OutOfMemory
+    ) || err.raw_os_error().is_some_and(|code| {
+        [
+            libc::EMFILE,
+            libc::ENFILE,
+            libc::ENOBUFS,
+            libc::ENOMEM,
+            libc::EPROTO,
+            libc::EPERM,
+            libc::ENETDOWN,
+            libc::ENOPROTOOPT,
+            libc::EHOSTDOWN,
+            libc::ENONET,
+            libc::EHOSTUNREACH,
+            libc::EOPNOTSUPP,
+            libc::ENETUNREACH,
+        ]
+        .contains(&code)
+    })
 }
 
 /// Waits until the gateway is stopping (or whoever would say so is gone).

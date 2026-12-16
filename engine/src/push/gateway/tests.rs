@@ -897,6 +897,37 @@ async fn slow_bodies_hold_no_turn_of_a_notification() {
     drop(trickling);
 }
 
+/// Taking a connection that fails for a moment (it went before it was taken, too
+/// many files are open) is tried again; a failure of the listener itself ends the
+/// gateway, so that its service manager starts it anew.
+#[test]
+fn a_failing_listener_ends_the_gateway_and_a_passing_trouble_does_not() {
+    use std::io::{Error, ErrorKind};
+    for passing_trouble in [
+        Error::from(ErrorKind::ConnectionAborted),
+        Error::from(ErrorKind::ConnectionReset),
+        Error::from(ErrorKind::Interrupted),
+        Error::from_raw_os_error(libc::EMFILE),
+        Error::from_raw_os_error(libc::ENFILE),
+        Error::from_raw_os_error(libc::ENOBUFS),
+        Error::from_raw_os_error(libc::ENOMEM),
+        Error::from_raw_os_error(libc::ECONNABORTED),
+        Error::from_raw_os_error(libc::EPROTO),
+        Error::from_raw_os_error(libc::ENETUNREACH),
+    ] {
+        assert!(passing(&passing_trouble), "{passing_trouble:?}");
+    }
+    for failure in [
+        Error::from_raw_os_error(libc::EBADF),
+        Error::from_raw_os_error(libc::EINVAL),
+        Error::from_raw_os_error(libc::ENOTSOCK),
+        Error::from_raw_os_error(libc::EFAULT),
+        Error::other("the listener broke"),
+    ] {
+        assert!(!passing(&failure), "{failure:?}");
+    }
+}
+
 /// A server that fails ends `run` with an error, so that the service manager starts the
 /// gateway again; one that ends because it was told to is a clean stop, also when
 /// requests were still open.
