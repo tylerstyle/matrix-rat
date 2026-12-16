@@ -1851,7 +1851,7 @@ impl Shell {
         let mut logged_in = false;
         let mut reconnected = false;
         let mut room_changed = false;
-        let mut worker_crashed = false;
+        let mut worker_stop_reason: Option<&'static str> = None;
         let effects = {
             let mut app = self.app.borrow_mut();
             let _ = page::apply_matrix_batch(
@@ -1860,9 +1860,16 @@ impl Shell {
                 page::MATRIX_BATCH_BUDGET_MS,
                 |event| {
                     // Defensive on wasm32 (`panic = abort` normally stops via the page hook
-                    // before any supervisor runs), kept in sync with native `WorkerCrashed`.
+                    // before any supervisor runs), kept in sync with native `WorkerCrashed`
+                    // and `WorkerNeedsRestart` (A4-4 IndexedDB drop fence timeout, `L4`).
                     if matches!(event, MatrixEvent::WorkerCrashed) {
-                        worker_crashed = true;
+                        worker_stop_reason = Some("matrix-rat stopped unexpectedly.");
+                        return true;
+                    }
+                    if matches!(event, MatrixEvent::WorkerNeedsRestart) {
+                        worker_stop_reason = Some(
+                            "Previous connection did not finish shutting down; please reload.",
+                        );
                         return true;
                     }
                     if matches!(event, MatrixEvent::LoggedIn { .. }) {
@@ -1880,9 +1887,9 @@ impl Shell {
             );
             self.take_effects(&mut app)
         };
-        if worker_crashed {
+        if let Some(reason) = worker_stop_reason {
             self.busy.set(false);
-            self.stop("matrix-rat stopped unexpectedly.");
+            self.stop(reason);
             return false;
         }
         if room_changed {

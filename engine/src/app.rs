@@ -6533,6 +6533,9 @@ impl App {
                 }
             }
             MatrixEvent::WorkerCrashed => self.on_worker_crashed(false),
+            MatrixEvent::WorkerNeedsRestart => self.on_worker_stopped_with(
+                "Previous connection did not finish shutting down; please restart matrix-rat.",
+            ),
             MatrixEvent::SessionRestarting => {
                 self.session_restarting = true;
                 self.clear_in_flight_for_restart();

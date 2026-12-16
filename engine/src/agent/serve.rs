@@ -581,7 +581,7 @@ impl Hub {
                 ));
                 return Some(End::Held(hold));
             }
-            MatrixEvent::WorkerCrashed => {
+            MatrixEvent::WorkerCrashed | MatrixEvent::WorkerNeedsRestart => {
                 self.session_over(&Refusal::new(Code::Stopping, "the Matrix side has stopped"));
                 return Some(End::WorkerGone);
             }

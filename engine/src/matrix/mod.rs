@@ -1543,6 +1543,10 @@ pub enum MatrixEvent {
     /// so a second `Client` is never opened while the previous `Client` and its SQLite
     /// stores are still shutting down (`H2`).
     WorkerCrashed,
+    /// The worker refused to open a second `Client` after a session error because the
+    /// previous `Client` did not drop within the drop fence (`H2`, `N-a`). The shell
+    /// transitions directly to `Stopped` with a single consistent manual-restart message.
+    WorkerNeedsRestart,
     /// `run_session` failed and entered its 5-second retry backoff; the worker cannot
     /// accept room mutations until the next [`Self::LoggedIn`] arrives (`A4-4`).
     SessionRestarting,
@@ -1596,6 +1600,7 @@ impl MatrixEvent {
             Self::EarlierStores(count) => ("EarlierStores", vec![Some(count.to_string())]),
             Self::LoggedOut => ("LoggedOut", vec![]),
             Self::WorkerCrashed => ("WorkerCrashed", vec![]),
+            Self::WorkerNeedsRestart => ("WorkerNeedsRestart", vec![]),
             Self::SessionRestarting => ("SessionRestarting", vec![]),
             Self::Sync(status) => ("Sync", vec![Some(format!("{status:?}"))]),
             Self::SyncTrouble(trouble) => ("SyncTrouble", vec![Some(format!("{trouble:?}"))]),
@@ -2688,6 +2693,12 @@ impl Worker {
                 *pending = Some(PendingAuth::Fresh { reason });
             }
             Err(err) => {
+                let target = active.target.clone();
+                // Track a weak handle to the outgoing `Client` on BOTH native and wasm32
+                // (`Pass A L4`), so the A4-4 retry path never opens a second `Client` over
+                // the same SQLite/IndexedDB stores while a stuck `SyncService` task still
+                // holds a strong clone.
+                let weak_client = active.client.downgrade();
                 tracing::error!(why = %crate::logsafe::kind_any(&err), "session failed");
                 self.emit(MatrixEvent::SessionRestarting);
                 self.emit(MatrixEvent::Error(format!("{err:#}")));
@@ -2709,22 +2720,49 @@ impl Worker {
                 {
                     ErrorRetryAction::Retry => {
                         end_session(&self.paths, active).await;
-                        // Never open a second `Client` on the same SingleProcess SQLite
-                        // stores if an old background task still holds a strong clone (`H2`).
-                        #[cfg(not(target_family = "wasm"))]
-                        if !self
-                            .client_slot
-                            .wait_until_dropped(Duration::from_secs(3))
-                            .await
+                        // Never open a second `Client` on the same SingleProcess SQLite /
+                        // IndexedDB stores if an old background task still holds a strong
+                        // clone (`H2`, `L4`). Keep polling commands during the fence so
+                        // `Shutdown`/`Logout` take effect immediately (`L5`).
+                        match wait_client_drop_fence(
+                            || weak_client.get().is_some(),
+                            &mut self.commands,
+                            &mut self.options.search_history,
+                            &self.events,
+                            Duration::from_secs(3),
+                        )
+                        .await
                         {
-                            tracing::error!(
-                                "previous Client still alive after session error; refusing to open a second Client on the same stores"
-                            );
-                            self.emit(MatrixEvent::Error(
-                                "Previous connection did not finish shutting down; please restart matrix-rat."
-                                    .to_owned(),
-                            ));
-                            return false;
+                            FenceOutcome::Dropped => {}
+                            FenceOutcome::Shutdown => return false,
+                            FenceOutcome::Logout => {
+                                // Closed already, but not for good: its search index goes
+                                // with the last hold on the client, so that is waited for
+                                // (as long as the fence would have) before the folders go.
+                                if !wait_weak_client_dropped(
+                                    || weak_client.get().is_some(),
+                                    Duration::from_secs(3),
+                                )
+                                .await
+                                {
+                                    tracing::warn!(
+                                        "the client of a session that ended was still held at logout"
+                                    );
+                                }
+                                session::clear(&self.paths, Some(&target)).await;
+                                keep_note_over_reload(auth::LOGGED_OUT_UNTOLD);
+                                self.emit(MatrixEvent::LoggedOut);
+                                *pending = Some(PendingAuth::Fresh {
+                                    reason: Some(auth::LOGGED_OUT_UNTOLD.to_owned()),
+                                });
+                            }
+                            FenceOutcome::TimedOut => {
+                                tracing::error!(
+                                    "previous Client still alive after session error; refusing to open a second Client on the same stores"
+                                );
+                                self.emit(MatrixEvent::WorkerNeedsRestart);
+                                return false;
+                            }
                         }
                     }
                     ErrorRetryAction::Shutdown => {
@@ -2736,7 +2774,6 @@ impl Worker {
                         return false;
                     }
                     ErrorRetryAction::Logout => {
-                        let target = active.target.clone();
                         end_session_for_good(&self.paths, active).await;
                         session::clear(&self.paths, Some(&target)).await;
                         keep_note_over_reload(auth::LOGGED_OUT_UNTOLD);
@@ -2767,6 +2804,8 @@ impl Worker {
             options,
             commands,
             events,
+            #[cfg(not(target_family = "wasm"))]
+            client_slot,
             ..
         } = self;
         loop {
@@ -3028,7 +3067,11 @@ impl Worker {
                 }
             };
             match result {
-                Some(Ok((active, notice))) => return Some(LoginNext::Session(active, notice)),
+                Some(Ok((active, notice))) => {
+                    #[cfg(not(target_family = "wasm"))]
+                    client_slot.set(&active.client);
+                    return Some(LoginNext::Session(active, notice));
+                }
                 Some(Err(err)) => {
                     tracing::warn!(why = %crate::logsafe::kind_any(&err), "login failed");
                     let _ = events.send(MatrixEvent::LoginFailed(format!("{err:#}")));
@@ -4213,8 +4256,341 @@ enum ErrorRetryAction {
     Logout,
 }
 
+/// Answers a command that reached the worker during A4-4 session-error backoff or the
+/// `Client` drop fence so no user-intent command or in-flight request is dropped silently
+/// (`Pass A M2`, `L5`). Idempotent/background commands that `LoggedIn` re-issues anyway
+/// are skipped quietly without spamming toasts.
+fn refuse_command_during_restart(command: MatrixCmd, events: &crate::matrix::MatrixEventTx) {
+    const MSG: &str = "Not connected; connection is restarting";
+    match command {
+        MatrixCmd::InThread { command, .. } => refuse_command_during_restart(*command, events),
+        MatrixCmd::SendFiles { send, .. } => {
+            let _ = events.send(MatrixEvent::FilesNotSent {
+                send,
+                reason: "Connection is restarting".to_owned(),
+            });
+        }
+        MatrixCmd::BigUpload(BigUploadCmd::Start {
+            upload, attempt, ..
+        }) => {
+            let _ = events.send(MatrixEvent::BigUpload(BigUploadUpdate {
+                upload,
+                attempt,
+                state: BigUploadState::Failed("Connection is restarting".to_owned()),
+            }));
+        }
+        MatrixCmd::BigUpload(BigUploadCmd::Cancel { upload }) => {
+            let _ = events.send(MatrixEvent::BigUpload(BigUploadUpdate {
+                upload,
+                attempt: 0,
+                state: BigUploadState::Cancelled { sent: false },
+            }));
+        }
+        // What the app notes of big uploads and the files waiting behind them is said
+        // again in full once a session is back (`App::renote_big_uploads`).
+        MatrixCmd::BigUpload(
+            BigUploadCmd::Waiting { .. }
+            | BigUploadCmd::Forget { .. }
+            | BigUploadCmd::Told
+            | BigUploadCmd::Keep { .. },
+        ) => {}
+        MatrixCmd::SaveFile { file, open, .. } => {
+            let _ = events.send(MatrixEvent::FileSaved {
+                key: file.key,
+                open,
+                result: Err("Connection is restarting".to_owned()),
+            });
+        }
+        MatrixCmd::Recover { .. } => {
+            let _ = events.send(MatrixEvent::RecoverResult(Err(
+                "Connection is restarting".to_owned()
+            )));
+        }
+        MatrixCmd::RetryDecryption { room_id, event_id } => {
+            let _ = events.send(MatrixEvent::DecryptionRetried {
+                room_id,
+                event_id,
+                result: Err("Connection is restarting".to_owned()),
+            });
+        }
+        MatrixCmd::EventByTimestamp {
+            request, room_id, ..
+        } => {
+            let _ = events.send(MatrixEvent::DateEvent {
+                request,
+                room_id,
+                result: Err(DateJumpError::Failed),
+            });
+        }
+        MatrixCmd::FetchSource { request, .. } => {
+            let _ = events.send(MatrixEvent::Source {
+                request,
+                result: Err("Connection is restarting".to_owned()),
+            });
+        }
+        MatrixCmd::FetchEditHistory { request, .. } => {
+            let _ = events.send(MatrixEvent::EditHistory {
+                request,
+                result: Err("Connection is restarting".to_owned()),
+            });
+        }
+        MatrixCmd::FetchUserProfile { request, .. } => {
+            let _ = events.send(MatrixEvent::UserProfile {
+                request,
+                result: Err("Connection is restarting".to_owned()),
+            });
+        }
+        MatrixCmd::ListThreads {
+            room_id,
+            generation,
+            ..
+        } => {
+            let _ = events.send(MatrixEvent::ThreadsFailed {
+                room_id,
+                generation,
+            });
+        }
+        MatrixCmd::Paginate { generation, .. } => {
+            let _ = events.send(MatrixEvent::Paginated {
+                generation,
+                reached_start: false,
+            });
+        }
+        MatrixCmd::PaginateForwards { generation, .. } => {
+            let _ = events.send(MatrixEvent::PaginatedForwards {
+                generation,
+                reached_end: false,
+            });
+        }
+        MatrixCmd::OpenEvent { generation, .. } => {
+            let _ = events.send(MatrixEvent::JumpFailed {
+                generation,
+                reason: "Connection is restarting".to_owned(),
+            });
+        }
+        MatrixCmd::SearchMessages { generation, .. } => {
+            let _ = events.send(MatrixEvent::SearchResults {
+                generation,
+                hits: Vec::new(),
+                done: true,
+                note: Some("Connection is restarting".to_owned()),
+            });
+        }
+        MatrixCmd::SearchUsers { generation, .. } => {
+            let _ = events.send(MatrixEvent::UserSearchResults {
+                generation,
+                results: Vec::new(),
+            });
+        }
+        MatrixCmd::SearchDirectory { generation, .. }
+        | MatrixCmd::DirectoryNextPage { generation } => {
+            let _ = events.send(MatrixEvent::DirectoryError {
+                generation,
+                message: "Connection is restarting".to_owned(),
+            });
+        }
+        MatrixCmd::MeasureStores { generation } => {
+            let _ = events.send(MatrixEvent::DoctorStoreSizes {
+                generation,
+                sizes: None,
+            });
+            let _ = events.send(MatrixEvent::DoctorMediaMetrics {
+                generation,
+                metrics: None,
+            });
+        }
+        MatrixCmd::SetImagePackEnabledGlobally {
+            room_id,
+            state_key,
+            enabled,
+        } => {
+            let _ = events.send(MatrixEvent::ImagePackGlobalResult {
+                room_id,
+                state_key,
+                enabled,
+                result: Err("Connection is restarting".to_owned()),
+            });
+        }
+        MatrixCmd::SetOwnDisplayName { .. } => {
+            let _ = events.send(MatrixEvent::OwnProfileResult {
+                what: OwnProfileAction::DisplayName,
+                result: Err("Connection is restarting".to_owned()),
+            });
+        }
+        MatrixCmd::SetOwnAvatar { .. } => {
+            let _ = events.send(MatrixEvent::OwnProfileResult {
+                what: OwnProfileAction::Avatar,
+                result: Err("Connection is restarting".to_owned()),
+            });
+        }
+        MatrixCmd::RemoveOwnAvatar => {
+            let _ = events.send(MatrixEvent::OwnProfileResult {
+                what: OwnProfileAction::RemoveAvatar,
+                result: Err("Connection is restarting".to_owned()),
+            });
+        }
+        MatrixCmd::ReportContent { .. } => {
+            let _ = events.send(MatrixEvent::ReportResult(Err(
+                "Connection is restarting".to_owned()
+            )));
+        }
+        MatrixCmd::IgnoreUser { user_id } => {
+            let _ = events.send(MatrixEvent::IgnoreResult {
+                user_id,
+                ignored: true,
+                result: Err("Connection is restarting".to_owned()),
+            });
+        }
+        MatrixCmd::UnignoreUser { user_id } => {
+            let _ = events.send(MatrixEvent::IgnoreResult {
+                user_id,
+                ignored: false,
+                result: Err("Connection is restarting".to_owned()),
+            });
+        }
+        MatrixCmd::Forward { to_room_id, .. } => {
+            let _ = events.send(MatrixEvent::ForwardResult {
+                to_room_id,
+                to_room_name: String::new(),
+                result: Err("Connection is restarting".to_owned()),
+            });
+        }
+        MatrixCmd::DeclineCall { room_id, event_id } => {
+            let _ = events.send(MatrixEvent::CallDeclineResult {
+                room_id,
+                event_id,
+                result: Err("Connection is restarting".to_owned()),
+            });
+        }
+        MatrixCmd::OpenCallLink { room_id } => {
+            let _ = events.send(MatrixEvent::CallLink {
+                room_id,
+                result: Err("Connection is restarting".to_owned()),
+            });
+        }
+        MatrixCmd::FetchPinned { room_id } => {
+            let _ = events.send(MatrixEvent::PinnedList {
+                room_id,
+                items: Vec::new(),
+                error: Some("Connection is restarting".to_owned()),
+            });
+        }
+        MatrixCmd::FetchAudio { id, .. } => {
+            let _ = events.send(MatrixEvent::AudioFetched {
+                id,
+                result: Err("Connection is restarting".to_owned()),
+            });
+        }
+        MatrixCmd::FetchVideo { id, .. } => {
+            let _ = events.send(MatrixEvent::VideoFetched {
+                id,
+                result: Err(crate::video::FetchError::Failed),
+            });
+        }
+        MatrixCmd::FetchSpeech { id, .. } => {
+            let _ = events.send(MatrixEvent::SpeechFetched {
+                id,
+                result: Err("Connection is restarting".to_owned()),
+            });
+        }
+        #[cfg(not(target_family = "wasm"))]
+        MatrixCmd::Agent(agent_cmd) => match agent_cmd {
+            AgentCmd::Send { request, .. } => {
+                let _ = events.send(MatrixEvent::Agent(AgentEvent::Sent {
+                    request,
+                    result: Err("reconnecting to the server".to_owned()),
+                }));
+            }
+            AgentCmd::Read { request, .. } => {
+                let _ = events.send(MatrixEvent::Agent(AgentEvent::Read {
+                    request,
+                    result: Err("reconnecting to the server".to_owned()),
+                }));
+            }
+            AgentCmd::Watch { room_id } => {
+                let _ = events.send(MatrixEvent::Agent(AgentEvent::WatchEnded {
+                    room_id,
+                    reason: "reconnecting to the server".to_owned(),
+                }));
+            }
+            AgentCmd::Unwatch { .. } => {}
+        },
+        // A message goes back to its conversation (`App::draft_not_sent`).
+        MatrixCmd::Send { send, .. } => {
+            let _ = events.send(MatrixEvent::TextNotSent {
+                send,
+                reason: NOT_CONNECTED.to_owned(),
+            });
+        }
+        MatrixCmd::Edit { .. }
+        | MatrixCmd::Redact { .. }
+        | MatrixCmd::ToggleReaction { .. }
+        | MatrixCmd::Retry { .. }
+        | MatrixCmd::Discard { .. }
+        | MatrixCmd::Pin { .. }
+        | MatrixCmd::SendSticker { .. }
+        | MatrixCmd::SendPoll { .. }
+        | MatrixCmd::EditPoll { .. }
+        | MatrixCmd::VotePoll { .. }
+        | MatrixCmd::EndPoll { .. }
+        | MatrixCmd::Join { .. }
+        | MatrixCmd::Leave { .. }
+        | MatrixCmd::MarkRead { .. }
+        | MatrixCmd::SetUnread { .. }
+        | MatrixCmd::MarkRoomsRead { .. }
+        | MatrixCmd::Devices(_)
+        | MatrixCmd::Manage(_)
+        | MatrixCmd::Verification(_)
+        | MatrixCmd::Keywords(_)
+        | MatrixCmd::Identity(_)
+        | MatrixCmd::Collect(_)
+        | MatrixCmd::Push(_)
+        | MatrixCmd::Saved(_) => {
+            let _ = events.send(MatrixEvent::ActionFailed(MSG.to_owned()));
+        }
+        // Idempotent / background / lifecycle commands re-issued automatically on `LoggedIn`
+        // (or already handled by callers).
+        MatrixCmd::LoginPassword { .. }
+        | MatrixCmd::LoginBrowser { .. }
+        | MatrixCmd::ReauthPassword { .. }
+        | MatrixCmd::ReauthBrowser
+        | MatrixCmd::CancelLogin
+        | MatrixCmd::RetryRestore
+        | MatrixCmd::Logout
+        | MatrixCmd::Shutdown
+        | MatrixCmd::SearchHistory { .. }
+        | MatrixCmd::OpenRoom { .. }
+        | MatrixCmd::OpenThread { .. }
+        | MatrixCmd::CloseRoom
+        | MatrixCmd::CancelOpenEvent { .. }
+        | MatrixCmd::Typing { .. }
+        | MatrixCmd::Previews(_)
+        | MatrixCmd::NudgeSync
+        | MatrixCmd::FetchImage { .. }
+        | MatrixCmd::FetchAvatar { .. }
+        | MatrixCmd::FetchEmotePicture { .. }
+        | MatrixCmd::LinkPreview { .. }
+        | MatrixCmd::EnsureEmotePacks { .. }
+        | MatrixCmd::FetchMembers { .. }
+        | MatrixCmd::SaveDraft { .. }
+        | MatrixCmd::ForgetDrafts { .. }
+        | MatrixCmd::CancelSearch
+        | MatrixCmd::CancelUserSearch
+        | MatrixCmd::CancelDirectorySearch
+        | MatrixCmd::CancelAudio
+        | MatrixCmd::CancelVideo
+        | MatrixCmd::CancelSpeech { .. }
+        // The browser's freeze and its end: no session runs to pause, and the write fence
+        // the page arms holds for the next one (`Worker::is_fenced`).
+        | MatrixCmd::PauseSync
+        | MatrixCmd::ResumeSync
+        | MatrixCmd::Abandon => {}
+    }
+}
+
 /// Waits `delay` before retrying a failed session while still honoring `Shutdown`,
-/// `Logout`, and `SearchHistory` updates immediately (`A4-4`).
+/// `Logout`, and `SearchHistory` updates immediately and refusing any other queued
+/// user-intent command visibly instead of dropping it silently (`A4-4`, `Pass A M2`).
 async fn wait_session_error_retry(
     commands: &mut UnboundedReceiver<MatrixCmd>,
     search_history: &mut bool,
@@ -4235,11 +4611,71 @@ async fn wait_session_error_retry(
                 Some(MatrixCmd::SearchHistory { enabled }) => {
                     *search_history = enabled;
                 }
-                // A message or files have no session to go in: answered at once as not
-                // sent, so that they go back to their conversation.
-                Some(command) => {
-                    refuse_send(events, &command, NOT_CONNECTED);
+                Some(other) => refuse_command_during_restart(other, events),
+            },
+        }
+    }
+}
+
+/// Waits up to `timeout` until `is_alive` says no strong `Client` is left: whether none
+/// is. For a logout during the drop fence, which takes no more commands.
+async fn wait_weak_client_dropped(is_alive: impl Fn() -> bool, timeout: Duration) -> bool {
+    let deadline = crate::time::Instant::now() + timeout;
+    loop {
+        if !is_alive() {
+            return true;
+        }
+        let now = crate::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        rt::sleep(Duration::from_millis(25).min(deadline.saturating_duration_since(now))).await;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FenceOutcome {
+    Dropped,
+    TimedOut,
+    Shutdown,
+    Logout,
+}
+
+/// Waits up to `timeout` for the previous `Client` (`is_alive`) to drop while continuing
+/// to honor `Shutdown`, `Logout`, and `SearchHistory` immediately and refusing queued
+/// user-intent commands cleanly (`H2`, `Pass A L4`, `L5`).
+async fn wait_client_drop_fence(
+    is_alive: impl Fn() -> bool,
+    commands: &mut UnboundedReceiver<MatrixCmd>,
+    search_history: &mut bool,
+    events: &crate::matrix::MatrixEventTx,
+    timeout: Duration,
+) -> FenceOutcome {
+    let deadline = crate::time::Instant::now() + timeout;
+    loop {
+        if !is_alive() {
+            return FenceOutcome::Dropped;
+        }
+        let now = crate::time::Instant::now();
+        if now >= deadline {
+            return FenceOutcome::TimedOut;
+        }
+        let step = Duration::from_millis(25).min(deadline.saturating_duration_since(now));
+        tokio::select! {
+            biased;
+            // The browser's page gave the worker up: it stops, writing nothing, as at a
+            // shutdown here.
+            () = wait_panic_abandon() => return FenceOutcome::Shutdown,
+            _ = rt::sleep(step) => {}
+            command = commands.recv() => match command {
+                Some(MatrixCmd::Shutdown | MatrixCmd::Abandon) | None => {
+                    return FenceOutcome::Shutdown;
                 }
+                Some(MatrixCmd::Logout) => return FenceOutcome::Logout,
+                Some(MatrixCmd::SearchHistory { enabled }) => {
+                    *search_history = enabled;
+                }
+                Some(other) => refuse_command_during_restart(other, events),
             },
         }
     }
@@ -5998,21 +6434,46 @@ mod tests {
         assert_eq!(retry.next_due(), None);
     }
 
-    /// A4-4: `MatrixCmd::Logout` sent during the 5 s session-error backoff is handled
-    /// immediately rather than discarded by the backoff loop.
+    /// A4-4 + Pass A M2: `MatrixCmd::Logout` preempts the 5 s backoff immediately, AND
+    /// user-intent commands (`Send`, `SendFiles`, `Recover`, `SaveFile`, `InThread(Send)`)
+    /// arriving during backoff receive explicit failure events instead of being dropped.
     #[tokio::test]
-    async fn error_backoff_handles_logout_instead_of_discarding() {
+    async fn error_backoff_handles_logout_and_refuses_queued_commands() {
         let (tx, mut rx) = unbounded_channel::<MatrixCmd>();
+        let (events_tx, mut events_rx) = crate::matrix::matrix_event_channel();
         let mut search_history = false;
         tx.send(MatrixCmd::SearchHistory { enabled: true }).unwrap();
+        tx.send(MatrixCmd::Send {
+            room_id: "!a:x".to_owned(),
+            message: crate::format::Outgoing::Text {
+                plain: "hi".to_owned(),
+                html: None,
+                mentions: None,
+            },
+            reply_to: None,
+            send: 3,
+        })
+        .unwrap();
+        tx.send(MatrixCmd::SendFiles {
+            send: 9,
+            room_id: "!a:x".to_owned(),
+            files: Vec::new(),
+            caption: None,
+            reply_to: None,
+            noted: Vec::new(),
+        })
+        .unwrap();
+        tx.send(MatrixCmd::Recover {
+            key: zeroize::Zeroizing::new("secret-key".to_owned()),
+        })
+        .unwrap();
         tx.send(MatrixCmd::Logout).unwrap();
 
         let started = crate::time::Instant::now();
-        let (events, _answers) = crate::matrix::matrix_event_channel();
         let action = wait_session_error_retry(
             &mut rx,
             &mut search_history,
-            &events,
+            &events_tx,
             Duration::from_secs(5),
         )
         .await;
@@ -6021,6 +6482,30 @@ mod tests {
         assert!(
             started.elapsed() < Duration::from_secs(1),
             "Logout must preempt the 5 s retry delay immediately"
+        );
+
+        let mut refused_send = false;
+        let mut refused_files = false;
+        let mut refused_recover = false;
+        while let Ok(ev) = events_rx.try_recv() {
+            match ev {
+                MatrixEvent::TextNotSent { send: 3, .. } => refused_send = true,
+                MatrixEvent::FilesNotSent { send: 9, .. } => refused_files = true,
+                MatrixEvent::RecoverResult(Err(_)) => refused_recover = true,
+                _ => {}
+            }
+        }
+        assert!(
+            refused_send,
+            "Send during backoff must emit TextNotSent, so its text goes back"
+        );
+        assert!(
+            refused_files,
+            "SendFiles during backoff must emit FilesNotSent"
+        );
+        assert!(
+            refused_recover,
+            "Recover during backoff must emit RecoverResult(Err)"
         );
     }
 
@@ -9612,14 +10097,18 @@ mod tests {
         );
     }
 
-    /// Session H2: unwinding a task that started a REAL `SyncService` drops `SyncStopGuard`,
-    /// which stops `SyncService`'s background sliding-sync and encryption-sync loops so the
-    /// `Client` (and its SingleProcess SQLite stores) actually drops before any respawn.
-    /// Fails on `6043d10d` (where dropping `Arc<SyncService>` without `stop()` left the
-    /// supervisor and `Client` alive forever).
+    /// Session H2 + Test Note T1: unwinding a task that started a REAL `SyncService`
+    /// genuinely held in `State::Running` (sliding-sync request held open by the stand-in
+    /// server) drops `SyncStopGuard`, which stops `SyncService` so the `Client` drops
+    /// before any respawn. Without `SyncStopGuard`, `SyncService` stays running forever.
     #[tokio::test]
     async fn worker_unwind_with_real_sync_service_stops_sync_and_drops_client() {
-        let client = left::testing::Server::default().client().await;
+        let client = left::testing::Server {
+            hold_sliding_sync: true,
+            ..Default::default()
+        }
+        .client()
+        .await;
         let slot = ActiveClientSlot::default();
         slot.set(&client);
         assert!(slot.is_alive());
@@ -9633,9 +10122,15 @@ mod tests {
                     .expect("build real SyncService against stand-in server"),
             );
             let _sync_guard = SyncStopGuard::new(sync.clone());
+            let state = sync.state();
             sync.start().await;
-            // Give the supervisor a moment to enter its running loop before panicking.
-            rt::sleep(Duration::from_millis(25)).await;
+            // Verify sliding-sync is genuinely held in State::Running (never fell into
+            // State::Error due to invalid sliding-sync body!).
+            rt::sleep(Duration::from_millis(50)).await;
+            assert!(
+                matches!(state.get(), State::Running),
+                "SyncService must still be genuinely Running right before unwind (T1)"
+            );
             // Drop `client` local and unwind without calling normal `sync.stop()`.
             drop(client);
             panic!("simulated worker panic with running SyncService");
@@ -9647,6 +10142,172 @@ mod tests {
             slot.wait_until_dropped(Duration::from_secs(4)).await,
             "SyncStopGuard must stop SyncService on unwind so Client drops before respawn"
         );
+    }
+
+    /// Test Note T2: cancelling/dropping `Worker::run_session` itself mid-session against
+    /// a running sliding-sync stand-in drops `SyncStopGuard` and every handler/manager so
+    /// the `Client` drops cleanly and `events` closes.
+    #[tokio::test]
+    async fn run_session_unwind_drops_client_and_closes_events() {
+        let client = left::testing::Server {
+            hold_sliding_sync: true,
+            ..Default::default()
+        }
+        .client()
+        .await;
+        let slot = ActiveClientSlot::default();
+        slot.set(&client);
+        let (_cmd_tx, cmd_rx) = unbounded_channel();
+        let (events_tx, mut events_rx) = crate::matrix::matrix_event_channel();
+        let dir = std::env::temp_dir().join(format!(
+            "matrix-rat-run-session-unwind-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut worker = Worker {
+            paths: Paths {
+                config_dir: dir.join("config"),
+                data_dir: dir.join("data"),
+                log_dir: dir.join("log"),
+                runtime_dir: dir.join("run"),
+                profile: "test-run-session-unwind".into(),
+            },
+            options: WorkerOptions::app(SecretStoreMode::File, false),
+            commands: cmd_rx,
+            events: events_tx,
+            fenced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fence_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+            client_slot: slot.clone(),
+        };
+        let active = session::ActiveSession {
+            client,
+            target: ReauthTarget {
+                homeserver: "http://127.0.0.1:1".to_owned(),
+                user_id: left::testing::ME.to_owned(),
+                device_id: "STANDIN".to_owned(),
+                kind: ReauthKind::Password,
+                client_id: None,
+            },
+            passphrase: String::new(),
+            in_keyring: false,
+            keyring_profile: None,
+        };
+        let left = left::LeftRooms::default();
+
+        let handle = rt::spawn(async move {
+            let _ = worker.run_session(&active, None, &left).await;
+            drop(active);
+            drop(worker);
+        });
+
+        // Wait until `run_session` completes setup (SyncService::build + all_rooms + LoggedIn).
+        let logged_in = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = events_rx.recv().await {
+                if matches!(ev, MatrixEvent::LoggedIn { .. }) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .expect("run_session must emit LoggedIn");
+        assert!(logged_in);
+        assert!(slot.is_alive());
+
+        // Abort `run_session` directly (dropping every guard/manager on its stack).
+        handle.abort();
+        let _ = handle.await;
+
+        assert!(
+            slot.wait_until_dropped(Duration::from_secs(4)).await,
+            "dropping run_session mid-flight must stop SyncService and drop Client"
+        );
+        // Event channel closes once worker's event sender drops with run_session.
+        let closed = tokio::time::timeout(Duration::from_secs(2), async {
+            while events_rx.recv().await.is_some() {}
+        })
+        .await;
+        assert!(
+            closed.is_ok(),
+            "events channel must close when worker drops"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Pass A L5 + Test Note T2: `wait_client_drop_fence` honors `Shutdown` and `Logout`
+    /// immediately while waiting on a stuck `Client`, refuses non-control commands visibly,
+    /// and returns `FenceOutcome::TimedOut` when the `Client` stays alive past the bound.
+    #[tokio::test]
+    async fn worker_side_a4_4_fence_honors_shutdown_logout_and_times_out() {
+        let (events_tx, mut events_rx) = crate::matrix::matrix_event_channel();
+        let mut search_history = false;
+
+        // 1. Shutdown preempts the 3 s fence immediately while refusing a queued Send first.
+        let (tx, mut rx) = unbounded_channel::<MatrixCmd>();
+        tx.send(MatrixCmd::Send {
+            room_id: "!a:x".to_owned(),
+            message: crate::format::Outgoing::Text {
+                plain: "during fence".to_owned(),
+                html: None,
+                mentions: None,
+            },
+            reply_to: None,
+            send: 7,
+        })
+        .unwrap();
+        tx.send(MatrixCmd::Shutdown).unwrap();
+        let started = crate::time::Instant::now();
+        let out = wait_client_drop_fence(
+            || true,
+            &mut rx,
+            &mut search_history,
+            &events_tx,
+            Duration::from_secs(3),
+        )
+        .await;
+        assert_eq!(out, FenceOutcome::Shutdown);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        // Answered as not sent, so that its text goes back to its conversation.
+        assert!(matches!(
+            events_rx.try_recv(),
+            Ok(MatrixEvent::TextNotSent { send: 7, .. })
+        ));
+
+        // 2. Logout preempts the fence immediately.
+        let (tx, mut rx) = unbounded_channel::<MatrixCmd>();
+        tx.send(MatrixCmd::Logout).unwrap();
+        let out = wait_client_drop_fence(
+            || true,
+            &mut rx,
+            &mut search_history,
+            &events_tx,
+            Duration::from_secs(3),
+        )
+        .await;
+        assert_eq!(out, FenceOutcome::Logout);
+
+        // 3. Client staying alive past timeout returns TimedOut.
+        let (_tx, mut rx) = unbounded_channel::<MatrixCmd>();
+        let out = wait_client_drop_fence(
+            || true,
+            &mut rx,
+            &mut search_history,
+            &events_tx,
+            Duration::from_millis(60),
+        )
+        .await;
+        assert_eq!(out, FenceOutcome::TimedOut);
+
+        // 4. Dropped Client returns Dropped immediately.
+        let out = wait_client_drop_fence(
+            || false,
+            &mut rx,
+            &mut search_history,
+            &events_tx,
+            Duration::from_secs(3),
+        )
+        .await;
+        assert_eq!(out, FenceOutcome::Dropped);
     }
 
     /// Pass 1 L7 / A4-4: `run_session` emits `LoggedIn` only after `SyncService::build()`

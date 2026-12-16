@@ -521,6 +521,9 @@ pub(super) mod testing {
         pub server_joined: Vec<&'static str>,
         /// What a request for a single event gets.
         pub event: Option<Value>,
+        /// Hold MSC3575/MSC4186 sliding-sync requests open until the client closes the
+        /// connection so a real `SyncService` stays genuinely `State::Running` (`T1`).
+        pub hold_sliding_sync: bool,
         /// The paths asked for, in order.
         pub seen: Arc<Mutex<Vec<String>>>,
     }
@@ -593,6 +596,12 @@ pub(super) mod testing {
             let path = path.split('?').next().unwrap_or(path);
             if let Ok(mut seen) = self.seen.lock() {
                 seen.push(path.to_owned());
+            }
+            if self.hold_sliding_sync && path.ends_with("/sync") && path.contains("msc3575") {
+                // Keep the long-poll open until the client drops the connection.
+                let mut sink = [0u8; 64];
+                while matches!(stream.read(&mut sink).await, Ok(n) if n > 0) {}
+                return;
             }
             let body = self.body_for(path).to_string();
             let response = format!(

@@ -760,17 +760,25 @@ mod input {
 }
 
 /// Drains already-queued worker events through [`external_editor::HeldEvents`] snapshot
-/// coalescing (reusing the exact `Rooms`/`Spaces`/`Timeline`/`Typing`/`DetachedNew` rules)
-/// before handing coalesced events to `app` within [`DRAIN_BUDGET`].
+/// Why `drain_matrix_events` stopped early so the shell can run crash or fence handling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkerDrainStop {
+    Continue,
+    Crashed,
+    NeedsRestart,
+}
+
+/// Drains and applies a coalesced batch of Matrix events from `events` (and any `$EDITOR`-
+/// held events) with a single-pass `HeldEvents` deduplication within [`DRAIN_BUDGET`].
 ///
-/// Returns `true` if [`MatrixEvent::WorkerCrashed`] was encountered, stopping the drain
-/// immediately so the shell can run its bounded worker-restart handler (`A4-1`).
+/// Stops immediately on [`MatrixEvent::WorkerCrashed`] or [`MatrixEvent::WorkerNeedsRestart`]
+/// so the shell can run its bounded restart or manual-restart handler (`A4-1`, `N-a`).
 fn drain_matrix_events(
     first: MatrixEvent,
     held: &mut external_editor::HeldEvents,
     events: Option<&mut crate::matrix::MatrixEventRx>,
     app: &mut App,
-) -> bool {
+) -> WorkerDrainStop {
     drain_matrix_events_with(first, held, events, app, DRAIN_MAX_MATRIX, DRAIN_BUDGET)
 }
 
@@ -781,9 +789,12 @@ fn drain_matrix_events_with(
     app: &mut App,
     max_events: usize,
     budget: Duration,
-) -> bool {
+) -> WorkerDrainStop {
     if matches!(first, MatrixEvent::WorkerCrashed) {
-        return true;
+        return WorkerDrainStop::Crashed;
+    }
+    if matches!(first, MatrixEvent::WorkerNeedsRestart) {
+        return WorkerDrainStop::NeedsRestart;
     }
     let started = Instant::now();
     let mut applied = 0usize;
@@ -813,12 +824,15 @@ fn drain_matrix_events_with(
             break;
         };
         if matches!(event, MatrixEvent::WorkerCrashed) {
-            return true;
+            return WorkerDrainStop::Crashed;
+        }
+        if matches!(event, MatrixEvent::WorkerNeedsRestart) {
+            return WorkerDrainStop::NeedsRestart;
         }
         app.on_matrix(event);
         applied += 1;
     }
-    false
+    WorkerDrainStop::Continue
 }
 
 /// Sliding-window restart budget for unexpected Matrix worker exits (`A4-1`): at most 3
@@ -906,6 +920,27 @@ impl WorkerLoopState {
                 app.on_worker_crashed(false);
             }
         }
+    }
+
+    /// Handles [`MatrixEvent::WorkerNeedsRestart`] without scheduling an auto-restart or
+    /// flashing a contradictory `"restarting…"` toast (`Pass A N-a`).
+    fn on_needs_restart(&mut self, app: &mut App) {
+        let prev_slot = self.matrix.take().map(|handle| handle.client_slot());
+        if self
+            .dying_client
+            .as_ref()
+            .is_none_or(|slot| !slot.is_alive())
+        {
+            self.dying_client = prev_slot;
+        }
+        self.events = None;
+        self.alive = false;
+        self.held = external_editor::HeldEvents::default();
+        self.restart_at = None;
+        self.fence_deadline = None;
+        app.on_worker_stopped_with(
+            "Previous connection did not finish shutting down; please restart matrix-rat.",
+        );
     }
 
     fn try_respawn(
@@ -1461,16 +1496,20 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                     &mut worker.held,
                     worker.events.as_mut(),
                 ), if worker.alive => match event {
-                    Some(event) => {
-                        if drain_matrix_events(
-                            event,
-                            &mut worker.held,
-                            worker.events.as_mut(),
-                            &mut app,
-                        ) {
+                    Some(event) => match drain_matrix_events(
+                        event,
+                        &mut worker.held,
+                        worker.events.as_mut(),
+                        &mut app,
+                    ) {
+                        WorkerDrainStop::Continue => {}
+                        WorkerDrainStop::Crashed => {
                             worker.on_crash(paths, &mut app, Instant::now());
                         }
-                    }
+                        WorkerDrainStop::NeedsRestart => {
+                            worker.on_needs_restart(&mut app);
+                        }
+                    },
                     None => worker.on_crash(paths, &mut app, Instant::now()),
                 },
                 () = wait_deadline(worker.restart_at), if !demo => {
@@ -1554,13 +1593,20 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     }
     // Let the worker finish handing any queued files to the send queue and stop
     // syncing cleanly, while `app` stays alive so temporary voice and picture files
-    // stay on disk until the worker has read them.
+    // stay on disk until the worker has read them. Also wait (bounded) for any dying
+    // crashed `Client` slot (`Pass A L6`) so `runtime.shutdown_timeout` never cuts a
+    // SQLite store write mid-flight.
+    let wait = if app.sends_out() {
+        Duration::from_secs(7)
+    } else {
+        Duration::from_secs(3)
+    };
+    let mut final_slot = worker.dying_client.take();
     if let (Some(matrix), Some(mut events)) = (worker.matrix, worker.events) {
-        let wait = if app.sends_out() {
-            Duration::from_secs(7)
-        } else {
-            Duration::from_secs(3)
-        };
+        let live_slot = matrix.client_slot();
+        if final_slot.as_ref().is_none_or(|slot| !slot.is_alive()) {
+            final_slot = Some(live_slot);
+        }
         wait_for_text_answers(&mut app, &mut worker.held, &mut events, TEXT_ANSWER_WAIT).await;
         // The worker takes commands in order: the draft is written before it stops.
         app.shut_down_worker();
@@ -1571,6 +1617,11 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
             drain_at_close(&mut app, &mut worker.held, &mut events),
         )
         .await;
+    }
+    if let Some(slot) = final_slot
+        && slot.is_alive()
+    {
+        let _ = slot.wait_until_dropped(wait).await;
     }
     drop(app);
     crate::audio::remove_leftovers(&paths.audio_dir());
@@ -2868,22 +2919,39 @@ mod tests {
         let mut held = super::external_editor::HeldEvents::default();
         let (tx, mut rx) = crate::matrix::matrix_event_channel();
 
-        // Direct WorkerCrashed returns true immediately.
-        assert!(super::drain_matrix_events(
-            MatrixEvent::WorkerCrashed,
-            &mut held,
-            Some(&mut rx),
-            &mut app,
-        ));
+        // Direct WorkerCrashed returns Crashed immediately.
+        assert_eq!(
+            super::drain_matrix_events(
+                MatrixEvent::WorkerCrashed,
+                &mut held,
+                Some(&mut rx),
+                &mut app,
+            ),
+            super::WorkerDrainStop::Crashed
+        );
 
-        // Queued WorkerCrashed behind another event applies earlier events then returns true.
+        // Direct WorkerNeedsRestart returns NeedsRestart immediately (Pass A N-a).
+        assert_eq!(
+            super::drain_matrix_events(
+                MatrixEvent::WorkerNeedsRestart,
+                &mut held,
+                Some(&mut rx),
+                &mut app,
+            ),
+            super::WorkerDrainStop::NeedsRestart
+        );
+
+        // Queued WorkerCrashed behind another event applies earlier events then returns Crashed.
         tx.send(MatrixEvent::WorkerCrashed).unwrap();
-        assert!(super::drain_matrix_events(
-            MatrixEvent::Sync(crate::matrix::SyncStatus::Offline),
-            &mut held,
-            Some(&mut rx),
-            &mut app,
-        ));
+        assert_eq!(
+            super::drain_matrix_events(
+                MatrixEvent::Sync(crate::matrix::SyncStatus::Offline),
+                &mut held,
+                Some(&mut rx),
+                &mut app,
+            ),
+            super::WorkerDrainStop::Crashed
+        );
         assert_eq!(app.sync, Some(crate::matrix::SyncStatus::Offline));
     }
 
