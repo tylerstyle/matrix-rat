@@ -548,7 +548,7 @@ impl App {
                     self.show_toast("The demo has no account to log out of");
                     return;
                 }
-                if self.matrix.is_none() {
+                if !self.worker_live() {
                     self.show_toast("Not connected; restart the connection before logging out");
                     return;
                 }

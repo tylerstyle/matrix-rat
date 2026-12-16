@@ -1100,4 +1100,577 @@ mod tests {
             "mid-run crash must not say 'Last run crashed': {row_now:?}"
         );
     }
+
+    /// Pass A finding A: quitting while the live worker is down persists both the open
+    /// composer draft AND drafts edited in other rooms during the outage to a private
+    /// (`0600`) profile file, and the next start restores and flushes them to the store.
+    #[test]
+    fn quitting_while_worker_down_persists_drafts_0600_and_restores_on_next_start() {
+        use crate::action::Action;
+        use crate::config::Config;
+        use crate::matrix::{MatrixCmd, MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
+
+        let dir =
+            std::env::temp_dir().join(format!("matrix-rat-pending-drafts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("pending-drafts.json");
+
+        let make_rooms = || {
+            vec![
+                RoomSummary {
+                    id: "!a:x".to_owned(),
+                    name: "Room A".to_owned(),
+                    category: RoomCategory::Room,
+                    notifications: 0,
+                    preview: None,
+                    server_notifications: 0,
+                    mention: false,
+                    mentions: 0,
+                    unread: false,
+                    marked_unread: false,
+                    avatar: None,
+                    alias: None,
+                    direct: false,
+                    muted: false,
+                    encrypted: true,
+                    call_participants: 0,
+                    lineage: Default::default(),
+                },
+                RoomSummary {
+                    id: "!b:x".to_owned(),
+                    name: "Room B".to_owned(),
+                    category: RoomCategory::Room,
+                    notifications: 0,
+                    preview: None,
+                    server_notifications: 0,
+                    mention: false,
+                    mentions: 0,
+                    unread: false,
+                    marked_unread: false,
+                    avatar: None,
+                    alias: None,
+                    direct: false,
+                    muted: false,
+                    encrypted: true,
+                    call_participants: 0,
+                    lineage: Default::default(),
+                },
+            ]
+        };
+
+        let (handle, _cmds) = MatrixHandle::for_test();
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(handle),
+            crate::theme::ColorScheme::Dark,
+        );
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        app.on_matrix(MatrixEvent::Rooms(make_rooms()));
+
+        // Worker crashes into Stopped (e.g. fence/budget exhausted).
+        app.on_worker_crashed(false);
+        assert!(!app.worker_live());
+
+        // Type in Room A and press Enter -> kept.
+        app.composer.set_text("secret paragraph in room A");
+        app.perform(Action::Send);
+        assert_eq!(app.composer.text(), "secret paragraph in room A");
+
+        // Switch to Room B during the outage and write a second draft.
+        app.show_room(1);
+        app.composer.set_text("second draft in room B");
+
+        // Quit while worker is down -> collect & persist privately (0600).
+        let unsaved = app.take_unsaved_drafts_for_quit();
+        assert_eq!(unsaved.len(), 2, "must capture both rooms' offline drafts");
+        let dbg = format!("{unsaved:?}");
+        assert!(
+            !dbg.contains("secret paragraph") && !dbg.contains("!a:x"),
+            "PendingDraft Debug must never leak text or room IDs: {dbg}"
+        );
+        crate::app::write_pending_drafts(&file, &unsaved);
+        assert!(file.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "pending-drafts.json must be owner-only 0600");
+        }
+
+        // Next start reads & removes the file, restores drafts, and flushes to the store.
+        let loaded = crate::app::read_and_remove_pending_drafts(&file);
+        assert!(!file.exists(), "file must be removed once loaded");
+        assert_eq!(loaded.len(), 2);
+
+        let (handle2, mut cmds2) = MatrixHandle::for_test();
+        let mut app2 = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(handle2),
+            crate::theme::ColorScheme::Dark,
+        );
+        app2.restore_pending_drafts(loaded);
+        app2.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        app2.on_matrix(MatrixEvent::Rooms(make_rooms()));
+
+        let mut saved_cmds = Vec::new();
+        while let Ok(cmd) = cmds2.try_recv() {
+            if let MatrixCmd::SaveDraft { room_id, text } = cmd {
+                saved_cmds.push((room_id, text));
+            }
+        }
+        assert!(
+            saved_cmds.contains(&("!a:x".to_owned(), "secret paragraph in room A".to_owned())),
+            "Room A draft must flush to worker store on next start: {saved_cmds:?}"
+        );
+        assert!(
+            saved_cmds.contains(&("!b:x".to_owned(), "second draft in room B".to_owned())),
+            "Room B draft must flush to worker store on next start: {saved_cmds:?}"
+        );
+        assert_eq!(app2.composer.text(), "secret paragraph in room A");
+        app2.show_room(1);
+        assert_eq!(app2.composer.text(), "second draft in room B");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Pass A finding B: after `attach_worker`, the worker remains `Restarting` (not live)
+    /// until `LoggedIn`, so commands in the startup window are cleanly refused without being
+    /// lost or duplicated on `LoggedIn`; and `LoggedIn` does not re-clear in-flight work.
+    #[test]
+    fn attach_worker_stays_not_live_until_logged_in_and_does_not_duplicate_files() {
+        use crate::action::Action;
+        use crate::config::Config;
+        use crate::matrix::{MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
+        use crate::upload::{Chosen, Source};
+
+        let (handle1, _cmds1) = MatrixHandle::for_test();
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(handle1),
+            crate::theme::ColorScheme::Dark,
+        );
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        app.on_matrix(MatrixEvent::Rooms(vec![RoomSummary {
+            id: "!a:x".to_owned(),
+            name: "Room A".to_owned(),
+            category: RoomCategory::Room,
+            notifications: 0,
+            preview: None,
+            server_notifications: 0,
+            mention: false,
+            mentions: 0,
+            unread: false,
+            marked_unread: false,
+            avatar: None,
+            alias: None,
+            direct: false,
+            muted: false,
+            encrypted: true,
+            call_participants: 0,
+            lineage: Default::default(),
+        }]));
+
+        // Worker crashes -> shell respawns and calls `attach_worker`.
+        app.on_worker_crashed(true);
+        let (handle2, mut cmds2) = MatrixHandle::for_test();
+        app.attach_worker(handle2);
+        assert!(
+            !app.worker_live(),
+            "respawned worker must NOT count as live before LoggedIn"
+        );
+        assert!(app.worker_restarting());
+
+        // Attempt to send a file with caption before LoggedIn arrives -> refused, nothing sent,
+        // attachment & caption kept cleanly.
+        app.composer.set_text("caption before login");
+        app.attach_files(vec![Chosen {
+            source: Source::Bytes {
+                name: "pic.png".to_owned(),
+                mime: "image/png".to_owned(),
+                data: vec![1, 2, 3].into(),
+                small: None,
+                video: None,
+            },
+            name: "pic.png".to_owned(),
+            size: 3,
+        }]);
+        assert!(app.send_attachments());
+        assert!(
+            cmds2.try_recv().is_err(),
+            "must NOT send SendFiles while respawned worker has not emitted LoggedIn"
+        );
+        assert_eq!(app.attachments().len(), 1);
+        assert_eq!(app.composer.text(), "caption before login");
+
+        // Now LoggedIn arrives -> worker becomes live, single attachment remains (no duplication).
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        assert!(app.worker_live());
+        assert_eq!(app.attachments().len(), 1);
+        assert_eq!(app.composer.text(), "caption before login");
+
+        // Now Enter actually sends it once.
+        app.perform(Action::Send);
+        assert!(app.attachments().is_empty());
+        assert!(app.composer.is_empty());
+    }
+
+    /// Pass A finding C + L1, L2, L3: while the live worker is down, polls (vote/end/edit),
+    /// stickers, read markers, invites, and modal submits (Sessions sign-out, Keys export/
+    /// import, Recovery, Verify SetUp) are all refused cleanly without local mutation or
+    /// consuming typed passwords/passphrases/recovery keys.
+    #[test]
+    fn worker_down_guards_polls_stickers_read_markers_and_preserves_modal_secrets() {
+        use crate::action::Action;
+        use crate::config::Config;
+        use crate::devices::{Click, ExportForm, ImportForm, KeysStage, SessionStage, SignOut};
+        use crate::matrix::{MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
+        use crate::modal::{Modal, PollFormPopup, PollVotePopup, RecoveryForm, StickerPicker};
+        use crate::model::{ItemRef, Message, PollAnswer, PollInfo, SendState};
+        use crate::verify::{Button, VerifyPopup};
+
+        let (handle, _cmds) = MatrixHandle::for_test();
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(handle),
+            crate::theme::ColorScheme::Dark,
+        );
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        app.on_matrix(MatrixEvent::Rooms(vec![RoomSummary {
+            id: "!a:x".to_owned(),
+            name: "Room A".to_owned(),
+            category: RoomCategory::Room,
+            notifications: 3,
+            preview: None,
+            server_notifications: 3,
+            mention: false,
+            mentions: 0,
+            unread: true,
+            marked_unread: false,
+            avatar: None,
+            alias: None,
+            direct: false,
+            muted: false,
+            encrypted: true,
+            call_participants: 0,
+            lineage: Default::default(),
+        }]));
+        app.rooms[0].unread = 3;
+        app.rooms[0].messages.push(Message {
+            id: "$poll1".to_owned(),
+            item: Some(ItemRef::Event("$poll1".to_owned())),
+            sender: "Alice".to_owned(),
+            own: true,
+            state: SendState::Sent,
+            body: "📊 Lunch?".to_owned(),
+            poll: Some(PollInfo {
+                question: "Lunch?".to_owned(),
+                disclosed: true,
+                max_selections: 1,
+                answers: vec![
+                    PollAnswer {
+                        id: "a1".to_owned(),
+                        text: "Pizza".to_owned(),
+                        votes: 0,
+                        own: false,
+                    },
+                    PollAnswer {
+                        id: "a2".to_owned(),
+                        text: "Sushi".to_owned(),
+                        votes: 0,
+                        own: false,
+                    },
+                ],
+                total_voters: 0,
+                ended: false,
+                editable: true,
+            }),
+            ..Message::default()
+        });
+
+        // Crash worker.
+        app.on_worker_crashed(true);
+        assert!(!app.worker_live());
+
+        // C: Poll vote (direct click and modal), end poll, and edit poll are all refused with
+        // zero local mutation.
+        app.click_timeline_poll_answer(0, 0);
+        let poll = app.rooms[0].messages[0].poll.as_ref().unwrap();
+        assert_eq!(poll.total_voters, 0, "vote count must stay unchanged");
+        assert!(!poll.answers[0].own);
+
+        app.open_modal(Modal::PollVote(PollVotePopup::from_poll(
+            "!a:x".to_owned(),
+            "$poll1".to_owned(),
+            poll,
+        )));
+        app.submit_poll_vote();
+        assert!(
+            matches!(app.modal, Some(Modal::PollVote(_))),
+            "PollVote modal must stay open when refused"
+        );
+
+        app.end_poll(0);
+        assert!(
+            !app.rooms[0].messages[0].poll.as_ref().unwrap().ended,
+            "end_poll must not mark poll ended locally while down"
+        );
+
+        let mut edit_form = PollFormPopup::edit(
+            "!a:x".to_owned(),
+            ItemRef::Event("$poll1".to_owned()),
+            app.rooms[0].messages[0].poll.as_ref().unwrap(),
+        );
+        edit_form.question.set("Dinner?");
+        app.open_modal(Modal::PollForm(edit_form));
+        app.submit_poll_form();
+        assert!(
+            matches!(app.modal, Some(Modal::PollForm(ref f)) if f.error.is_some()),
+            "EditPoll form must stay open with error when worker is down"
+        );
+        assert_eq!(
+            app.rooms[0].messages[0].poll.as_ref().unwrap().question,
+            "Lunch?"
+        );
+
+        // L1: Sticker send keeps picker open with toast.
+        let catalog = crate::matrix::EmoteCatalog {
+            packs: vec![crate::matrix::EmotePack {
+                id: "p1".to_owned(),
+                name: "Pack".to_owned(),
+                room_id: Some("!a:x".to_owned()),
+                state_key: Some(String::new()),
+                is_enabled_globally: false,
+                emojis: Vec::new(),
+                stickers: vec![crate::matrix::StickerItem {
+                    shortcode: "wave".to_owned(),
+                    name: "wave".to_owned(),
+                    url: "mxc://x/wave".to_owned(),
+                    pack_name: "Pack".to_owned(),
+                    dimensions: None,
+                    size: None,
+                    mime: None,
+                }],
+            }],
+        };
+        let picker = StickerPicker::new("!a:x".to_owned(), "", &catalog, false);
+        app.open_modal(Modal::Stickers(picker));
+        app.send_sticker_at(0);
+        assert!(
+            matches!(app.modal, Some(Modal::Stickers(_))),
+            "sticker picker must stay open when worker is down"
+        );
+
+        // L2: Read markers refuse without clearing local unread counts.
+        assert!(!app.mark_room_read(0));
+        assert_eq!(app.rooms[0].unread, 3);
+        assert!(!app.mark_room_unread(0));
+        assert!(!app.rooms[0].marked_unread);
+        app.mark_all_read();
+        assert_eq!(app.rooms[0].unread, 3);
+
+        // L3: Modal submits preserve typed passwords, passphrases, and recovery keys!
+        // 1. Sessions SignOut
+        let mut sessions = crate::devices::SessionsPopup::default();
+        let mut so = SignOut {
+            device_id: "DEV2".to_owned(),
+            label: "Phone".to_owned(),
+            password: Some(crate::lineedit::LineEdit::secret()),
+            web: None,
+            on_confirm: true,
+            request: None,
+            error: None,
+        };
+        so.password.as_mut().unwrap().insert("hunter2-secret");
+        sessions.stage = SessionStage::SignOut(so);
+        app.open_modal(Modal::Sessions(Box::new(sessions)));
+        app.devices_click(Click::Confirm);
+        if let Some(Modal::Sessions(p)) = &app.modal
+            && let SessionStage::SignOut(so) = &p.stage
+        {
+            assert!(so.request.is_none());
+            assert!(so.error.is_some());
+            assert_eq!(
+                so.password.as_ref().unwrap().as_str(),
+                "hunter2-secret",
+                "SignOut password must NOT be consumed when worker is down"
+            );
+        } else {
+            panic!("expected Sessions SignOut modal");
+        }
+
+        // 2. Keys Export & Import
+        let mut keys = crate::devices::KeysPopup::default();
+        let mut exp = ExportForm::new(std::path::Path::new("/tmp/keys.txt"));
+        exp.passphrase.insert("export-pass");
+        exp.again.insert("export-pass");
+        keys.stage = KeysStage::Export(exp);
+        app.open_modal(Modal::Keys(Box::new(keys)));
+        app.keys_click(Click::Confirm);
+        if let Some(Modal::Keys(p)) = &app.modal
+            && let KeysStage::Export(form) = &p.stage
+        {
+            assert!(form.request.is_none());
+            assert!(form.error.is_some());
+            assert_eq!(form.passphrase.as_str(), "export-pass");
+        } else {
+            panic!("expected Keys Export modal");
+        }
+
+        let mut keys = crate::devices::KeysPopup::default();
+        let mut imp = ImportForm::new();
+        imp.path.set("/tmp/keys.txt");
+        imp.passphrase.insert("import-pass");
+        keys.stage = KeysStage::Import(imp);
+        app.open_modal(Modal::Keys(Box::new(keys)));
+        app.keys_click(Click::Confirm);
+        if let Some(Modal::Keys(p)) = &app.modal
+            && let KeysStage::Import(form) = &p.stage
+        {
+            assert!(form.request.is_none());
+            assert!(form.error.is_some());
+            assert_eq!(form.passphrase.as_str(), "import-pass");
+        } else {
+            panic!("expected Keys Import modal");
+        }
+
+        // 3. RecoveryForm
+        let mut rec = RecoveryForm::default();
+        rec.key.insert("EsTc-recovery-key");
+        // Arm the form immediately.
+        rec.armed_at = None;
+        app.open_modal(Modal::Recovery(rec));
+        app.perform(Action::RecoverySubmit);
+        if let Some(Modal::Recovery(form)) = &app.modal {
+            assert!(!form.busy);
+            assert!(form.error.is_some());
+            assert_eq!(
+                form.key.as_str(),
+                "EsTc-recovery-key",
+                "Recovery key must NOT be consumed when worker is down"
+            );
+        } else {
+            panic!("expected Recovery modal");
+        }
+
+        // 4. Verify SetUp password preserved
+        let mut vpop = VerifyPopup::flow();
+        let mut pw = crate::lineedit::LineEdit::secret();
+        pw.insert("verify-setup-pw");
+        vpop.password = Some(pw);
+        app.open_modal(Modal::Verify(vpop));
+        app.verify_button_for_test(Button::SetUp);
+        if let Some(Modal::Verify(popup)) = &app.modal {
+            assert!(!app.verify.setting_up);
+            assert!(popup.password_error.is_some());
+            assert_eq!(
+                popup.password.as_ref().unwrap().as_str(),
+                "verify-setup-pw",
+                "Verify SetUp password must NOT be consumed when worker is down"
+            );
+        } else {
+            panic!("expected Verify modal");
+        }
+    }
+
+    /// Pass A finding L8: an unacknowledged text send in flight when the worker crashes is
+    /// restored into the composer; once echoed in the timeline it is cleared and never
+    /// spuriously reappears on a later crash.
+    #[test]
+    fn mid_send_worker_crash_restores_unacknowledged_text_only_until_echoed() {
+        use crate::action::Action;
+        use crate::config::Config;
+        use crate::matrix::{MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
+        use crate::model::{ItemRef, Message, SendState};
+
+        let (handle, _cmds) = MatrixHandle::for_test();
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(handle),
+            crate::theme::ColorScheme::Dark,
+        );
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        app.on_matrix(MatrixEvent::Rooms(vec![RoomSummary {
+            id: "!a:x".to_owned(),
+            name: "Room A".to_owned(),
+            category: RoomCategory::Room,
+            notifications: 0,
+            preview: None,
+            server_notifications: 0,
+            mention: false,
+            mentions: 0,
+            unread: false,
+            marked_unread: false,
+            avatar: None,
+            alias: None,
+            direct: false,
+            muted: false,
+            encrypted: true,
+            call_participants: 0,
+            lineage: Default::default(),
+        }]));
+
+        // 1. Send message -> worker crashes before any timeline echo -> text returns to composer.
+        app.composer.set_text("message sent right before panic");
+        app.perform(Action::Send);
+        assert!(app.composer.is_empty());
+        app.on_worker_crashed(true);
+        assert_eq!(
+            app.composer.text(),
+            "message sent right before panic",
+            "unacknowledged text send must return to composer on worker crash"
+        );
+
+        // 2. Reconnect, send again, receive timeline echo -> crash later does NOT re-add it.
+        let (handle2, _cmds2) = MatrixHandle::for_test();
+        app.attach_worker(handle2);
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        app.composer.set_text("echoed message");
+        app.perform(Action::Send);
+        assert!(app.composer.is_empty());
+        let timeline_gen = app.generation;
+        app.on_matrix(MatrixEvent::Timeline {
+            room_id: "!a:x".to_owned(),
+            generation: timeline_gen,
+            messages: vec![Message {
+                id: "$m1".to_owned(),
+                item: Some(ItemRef::Event("$m1".to_owned())),
+                sender: "Alice".to_owned(),
+                own: true,
+                state: SendState::Sent,
+                body: "echoed message".to_owned(),
+                ..Message::default()
+            }],
+            reached_start: true,
+            detached: None,
+        });
+        app.on_worker_crashed(true);
+        assert!(
+            app.composer.is_empty(),
+            "echoed message must NOT spuriously return to composer on a later crash"
+        );
+    }
 }

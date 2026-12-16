@@ -59,6 +59,8 @@ mod voice;
 pub use attach::AttachState;
 pub(crate) use attach::Scope;
 #[cfg(not(target_family = "wasm"))]
+pub use drafts::{read_and_remove_pending_drafts, write_pending_drafts};
+#[cfg(not(target_family = "wasm"))]
 pub use fs_query::{FS_QUERY_TIMEOUT, FsKindKey, FsQuery, FsReply};
 pub(crate) use media::ViewerNav;
 pub use playback::{AudioState, AudioView};
@@ -122,6 +124,17 @@ enum KeyFrom {
     /// ([`crate::input::ShellCommand::Enter`]).
     BarEnter,
 }
+
+/// An unacknowledged text send kept briefly so a mid-send worker crash restores the
+/// message into the composer just like `attach.handed` does for files (`Pass A L8`).
+struct PendingTextSend {
+    raw: String,
+    body: String,
+    at: Instant,
+}
+
+/// How long an unacknowledged text send stays eligible for crash restoration (`Pass A L8`).
+const PENDING_TEXT_SEND_TTL: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComposeMode {
@@ -689,6 +702,8 @@ pub struct App {
     worker_restarted: bool,
     /// Set when the user clicks `[ Restart ]` or invokes `Action::RestartWorker`.
     worker_restart_requested: bool,
+    /// Last unacknowledged text send per scope, cleared once echoed or expired (`Pass A L8`).
+    pending_text_sends: std::collections::HashMap<attach::Scope, PendingTextSend>,
     /// Cancellable background filesystem queries (`/upload`, key export/import stat checks).
     fs_queries: fs_query::FsQueryState,
     /// Monotonic generation bumped whenever a modal opens, closes, or is replaced so late
@@ -1036,6 +1051,7 @@ impl std::fmt::Debug for App {
             .field("is_demo", &self.is_demo())
             .field("session_restarting", &self.session_restarting)
             .field("worker_state", &self.worker_state)
+            .field("pending_text_sends", &self.pending_text_sends.len())
             .field("fs_queries", &self.fs_queries)
             .field("notify_mode", &self.notify_mode)
             .field("notify_auto", &self.notify_auto)
@@ -1296,6 +1312,7 @@ impl App {
             worker_state: WorkerState::Running,
             worker_restarted: false,
             worker_restart_requested: false,
+            pending_text_sends: std::collections::HashMap::new(),
             fs_queries: fs_query::FsQueryState::default(),
             modal_gen: 0,
             pending_pastes: std::collections::VecDeque::new(),
@@ -3043,7 +3060,7 @@ impl App {
                     self.show_toast("The demo has no account to log out of");
                     return;
                 }
-                if self.matrix.is_none() {
+                if !self.worker_live() {
                     self.show_toast("Not connected; restart the connection before logging out");
                     return;
                 }
@@ -3458,12 +3475,14 @@ impl App {
     }
 
     /// Attaches a newly spawned background Matrix worker after a crash or manual restart.
+    /// Keeps `worker_state = WorkerState::Restarting` until `MatrixEvent::LoggedIn` arrives
+    /// so commands are held/refused cleanly during worker startup and never duplicated (`B`).
     /// Does not disturb demo mode (`--demo` never calls this).
     pub fn attach_worker(&mut self, handle: MatrixHandle) {
         self.is_demo = false;
         self.matrix = Some(handle);
         self.session_restarting = false;
-        self.worker_state = WorkerState::Running;
+        self.worker_state = WorkerState::Restarting;
         self.worker_restart_requested = false;
         self.sync = Some(SyncStatus::Connecting);
         self.dirty = true;
@@ -3505,6 +3524,11 @@ impl App {
         self.pending_date_jump = None;
         if self.return_handed_files_on_restart() {
             self.show_toast("Connection restarted; attached files were returned to the composer");
+        }
+        if self.restore_pending_text_sends_on_restart() {
+            self.show_toast(
+                "Connection restarted; your unsent message was returned to the composer",
+            );
         }
         if self.big_uploads.fail_running_on_restart() {
             self.timeline_rev += 1;
@@ -3662,6 +3686,7 @@ impl App {
             }
         }
         self.save_draft();
+        self.flush_offline_drafts();
         let user_info_args = match &self.modal {
             Some(Modal::UserInfo(popup)) => Some((popup.user_id.clone(), popup.room_id.clone())),
             _ => None,
@@ -3723,6 +3748,7 @@ impl App {
         self.room_history.clear();
         self.timeline = TimelineState::default();
         self.composer.take();
+        self.pending_text_sends.clear();
         self.compose_mode = ComposeMode::Normal;
         self.edit_stash = None;
         self.typing_sent = None;
@@ -4285,6 +4311,27 @@ impl App {
             // Numbered, so that the answer finds its text: until the send queue holds
             // the message, the text stays the stored draft (`Self::draft_queued`).
             let send = self.drafts.next_send();
+            let is_edit = matches!(self.compose_mode, ComposeMode::Edit(_));
+            let pending_send_record = if !is_edit {
+                let body = match &outgoing {
+                    Outgoing::Text { plain, .. }
+                    | Outgoing::Emote { plain, .. }
+                    | Outgoing::Notice { plain, .. } => plain.clone(),
+                    Outgoing::Rejected(_) => String::new(),
+                };
+                self.attach_scope().map(|scope| {
+                    (
+                        scope,
+                        PendingTextSend {
+                            raw: self.composer.text().to_owned(),
+                            body,
+                            at: Instant::now(),
+                        },
+                    )
+                })
+            } else {
+                None
+            };
             let command = match self.compose_mode {
                 ComposeMode::Normal => MatrixCmd::Send {
                     send,
@@ -4339,6 +4386,9 @@ impl App {
                 self.save_draft();
             }
             self.send_matrix(command);
+            if let Some((scope, pending)) = pending_send_record {
+                self.pending_text_sends.insert(scope, pending);
+            }
             // Whoever writes in a room has read it.
             if let Some(open) = self.open_index() {
                 self.clear_marked_unread(open);
@@ -5706,6 +5756,10 @@ impl App {
             Action::AcceptInvite | Action::DeclineInvite => {
                 let invited = self.room().filter(|room| room.kind == RoomKind::Invite);
                 if let Some(room_id) = invited.map(|room| room.id.clone()) {
+                    if !self.is_demo() && !self.worker_live() {
+                        self.show_toast("Not connected; try again once reconnected");
+                        return;
+                    }
                     self.send_matrix(if action == Action::AcceptInvite {
                         MatrixCmd::Join { room_id }
                     } else {
@@ -5716,6 +5770,10 @@ impl App {
             Action::WithdrawKnock => {
                 let knocked = self.room().filter(|room| room.kind == RoomKind::Knock);
                 if let Some(room_id) = knocked.map(|room| room.id.clone()) {
+                    if !self.is_demo() && !self.worker_live() {
+                        self.show_toast("Not connected; try again once reconnected");
+                        return;
+                    }
                     self.send_matrix(MatrixCmd::Leave { room_id });
                 }
             }
@@ -5987,11 +6045,17 @@ impl App {
     }
 
     fn submit_recovery(&mut self) {
+        let connected = self.worker_live();
+        let offline_reason = self.offline_or_demo_reason();
         let Some(Modal::Recovery(form)) = &mut self.modal else {
             return;
         };
         // Not in the first moment of a popup that opened by itself.
         if form.busy || !form.armed() || form.key.trim().is_empty() {
+            return;
+        }
+        if !connected {
+            form.error = Some(offline_reason.to_owned());
             return;
         }
         form.busy = true;
@@ -6478,10 +6542,14 @@ impl App {
             MatrixEvent::LoggedIn { user_id } => {
                 let first_login = self.user_id.is_none();
                 let restarted = !first_login || self.worker_restarted || self.session_restarting;
+                // Only clear in-flight work here if neither `on_worker_crashed` nor
+                // `SessionRestarting` already ran it (prevents duplicating handed files
+                // or falsely failing running work, `Pass A finding B`).
+                let already_cleared = self.worker_restarted || self.session_restarting;
                 self.worker_restarted = false;
                 self.session_restarting = false;
                 self.worker_state = WorkerState::Running;
-                if restarted {
+                if restarted && !already_cleared {
                     self.clear_in_flight_for_restart();
                 }
                 if matches!(self.modal, Some(Modal::Login(_))) {
@@ -6503,6 +6571,7 @@ impl App {
                 self.session_started = Some(Instant::now());
                 self.unread.session_begins();
                 self.discover_push();
+                self.flush_offline_drafts();
                 if restarted {
                     self.resume_after_restart();
                 }
@@ -6521,6 +6590,7 @@ impl App {
             MatrixEvent::Rooms(rooms) => {
                 self.rooms_received = true;
                 self.apply_rooms(rooms);
+                self.apply_pending_restored_drafts();
                 self.saved_rooms_arrived();
                 // A room that was just joined or created is opened when it is listed.
                 self.open_pending_room();
@@ -6574,6 +6644,7 @@ impl App {
                     let messages = self.place_unread_line(messages, detached.is_some());
                     let messages = self.thread_snapshot(messages, reached_start);
                     let messages = self.with_big_uploads(messages, detached.is_some());
+                    self.acknowledge_pending_text_send(&messages);
                     let same_timeline = self.timeline.generation == Some(generation);
                     self.apply_timeline(messages, same_timeline);
                     self.timeline.generation = Some(generation);
@@ -6687,7 +6758,14 @@ impl App {
                     room.typing = (!names.is_empty()).then(|| names.join(", "));
                 }
             }
-            MatrixEvent::ActionFailed(error) => self.show_toast(error),
+            MatrixEvent::ActionFailed(error) => {
+                if error.starts_with("Could not send")
+                    && let Some(scope) = self.attach_scope()
+                {
+                    self.pending_text_sends.remove(&scope);
+                }
+                self.show_toast(error);
+            }
             MatrixEvent::Error(error) => {
                 self.sync = Some(SyncStatus::Error(error.clone()));
                 self.show_toast(error);
@@ -8643,6 +8721,8 @@ impl App {
     pub fn on_tick(&mut self) {
         self.date_tick();
         self.tick_fs_queries();
+        self.pending_text_sends
+            .retain(|_, pending| pending.at.elapsed() < PENDING_TEXT_SEND_TTL);
         self.verify_tick();
         // Also after a window closed by itself (`on_event` sees the others close).
         self.gallery_back();
@@ -8699,6 +8779,73 @@ impl App {
             self.today = today;
             self.dirty = true;
         }
+    }
+
+    /// Clears a recently sent text message from `pending_text_sends` once its local echo
+    /// or sent event appears in the timeline (`Pass A L8`).
+    fn acknowledge_pending_text_send(&mut self, messages: &[Message]) {
+        let Some(scope) = self.attach_scope() else {
+            return;
+        };
+        let Some(pending) = self.pending_text_sends.get(&scope) else {
+            return;
+        };
+        let echoed = messages.iter().rev().take(32).any(|msg| {
+            msg.own
+                && (msg.state == SendState::Sending
+                    || (!pending.body.is_empty() && msg.body == pending.body))
+        });
+        if echoed {
+            self.pending_text_sends.remove(&scope);
+        }
+    }
+
+    /// Restores any recent unacknowledged text sends back into the composer or room/thread
+    /// draft on a worker crash/restart (`Pass A L8`). Returns `true` if any text returned.
+    fn restore_pending_text_sends_on_restart(&mut self) -> bool {
+        let pending: Vec<(attach::Scope, PendingTextSend)> = self
+            .pending_text_sends
+            .drain()
+            .filter(|(_, entry)| entry.at.elapsed() < PENDING_TEXT_SEND_TTL)
+            .collect();
+        if pending.is_empty() {
+            return false;
+        }
+        let open_scope = self.attach_scope();
+        let mut restored = false;
+        for (scope, entry) in pending {
+            if entry.raw.trim().is_empty() || !self.rooms.iter().any(|r| r.id == scope.0) {
+                continue;
+            }
+            if open_scope.as_ref() == Some(&scope) {
+                if self.composer.is_empty() && self.compose_mode == ComposeMode::Normal {
+                    self.composer.set_text(&entry.raw);
+                } else {
+                    self.merge_saved_draft(&scope, &entry.raw, false);
+                }
+                restored = true;
+            } else if let Some(thread_key) = scope.1 {
+                let slot = self
+                    .threads
+                    .drafts
+                    .entry((scope.0, thread_key))
+                    .or_default();
+                if slot.trim().is_empty() {
+                    *slot = entry.raw;
+                } else {
+                    *slot = format!("{}\n\n{slot}", entry.raw);
+                }
+                restored = true;
+            } else if let Some(room) = self.rooms.iter_mut().find(|r| r.id == scope.0) {
+                if room.draft.trim().is_empty() {
+                    room.draft = entry.raw;
+                } else {
+                    room.draft = format!("{}\n\n{}", entry.raw, room.draft);
+                }
+                restored = true;
+            }
+        }
+        restored
     }
 }
 

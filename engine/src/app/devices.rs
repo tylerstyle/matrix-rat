@@ -204,6 +204,9 @@ impl App {
                 self.verify.deferred = false;
                 self.open_modal(Modal::Verify(VerifyPopup::flow()));
             }
+            _ if !self.worker_live() => {
+                self.show_toast(self.offline_or_demo_reason());
+            }
             _ => {
                 self.modal = None;
                 self.verify.dismissed = None;
@@ -215,6 +218,8 @@ impl App {
     }
 
     fn submit_rename(&mut self) {
+        let connected = self.worker_live();
+        let offline_reason = self.offline_or_demo_reason();
         let request = self.devices.next_request + 1;
         let Some(Modal::Sessions(popup)) = &mut self.modal else {
             return;
@@ -228,6 +233,10 @@ impl App {
         let name = rename.name.as_str().trim().to_owned();
         if name.is_empty() {
             rename.error = Some("Enter a name.".to_owned());
+            return;
+        }
+        if !connected {
+            rename.error = Some(offline_reason.to_owned());
             return;
         }
         rename.request = Some(request);
@@ -245,6 +254,8 @@ impl App {
     /// says what it wants), after that with the password that was typed. The password
     /// leaves the popup as it is sent.
     fn submit_sign_out(&mut self) {
+        let connected = self.worker_live();
+        let offline_reason = self.offline_or_demo_reason();
         let request = self.devices.next_request + 1;
         let Some(Modal::Sessions(popup)) = &mut self.modal else {
             return;
@@ -253,6 +264,10 @@ impl App {
             return;
         };
         if sign_out.request.is_some() || sign_out.web.is_some() {
+            return;
+        }
+        if !connected {
+            sign_out.error = Some(offline_reason.to_owned());
             return;
         }
         let password = match &mut sign_out.password {
@@ -471,6 +486,8 @@ impl App {
         if self.fs_queries.export_stat.is_some() {
             return;
         }
+        let connected = self.worker_live();
+        let offline_reason = self.offline_or_demo_reason();
         let download_dir = self.download_dir();
         let Some(Modal::Keys(popup)) = &mut self.modal else {
             return;
@@ -479,6 +496,10 @@ impl App {
             return;
         };
         if form.request.is_some() {
+            return;
+        }
+        if !connected {
+            form.error = Some(offline_reason.to_owned());
             return;
         }
         let Some(path) = key_file_path(form.path.as_str(), &download_dir) else {
@@ -516,6 +537,8 @@ impl App {
             return;
         }
         let expected_path = pending.path;
+        let connected = self.worker_live();
+        let offline_reason = self.offline_or_demo_reason();
         let download_dir = self.download_dir();
         let request = self.devices.next_request + 1;
         let Some(Modal::Keys(popup)) = &mut self.modal else {
@@ -563,6 +586,11 @@ impl App {
             self.dirty = true;
             return;
         }
+        if !connected {
+            form.error = Some(offline_reason.to_owned());
+            self.dirty = true;
+            return;
+        }
         let passphrase = form.passphrase.take_secret();
         drop(form.again.take_secret());
         form.request = Some(request);
@@ -580,6 +608,8 @@ impl App {
         if self.fs_queries.import_stat.is_some() {
             return;
         }
+        let connected = self.worker_live();
+        let offline_reason = self.offline_or_demo_reason();
         let download_dir = self.download_dir();
         let Some(Modal::Keys(popup)) = &mut self.modal else {
             return;
@@ -588,6 +618,10 @@ impl App {
             return;
         };
         if form.request.is_some() {
+            return;
+        }
+        if !connected {
+            form.error = Some(offline_reason.to_owned());
             return;
         }
         let Some(path) = key_file_path(form.path.as_str(), &download_dir) else {
@@ -629,6 +663,8 @@ impl App {
             return;
         }
         let expected_path = pending.path;
+        let connected = self.worker_live();
+        let offline_reason = self.offline_or_demo_reason();
         let download_dir = self.download_dir();
         let request = self.devices.next_request + 1;
         let Some(Modal::Keys(popup)) = &mut self.modal else {
@@ -670,6 +706,11 @@ impl App {
         if form.passphrase.is_empty() {
             form.error = Some("Enter the passphrase the file was exported with.".to_owned());
             form.focus = 1;
+            self.dirty = true;
+            return;
+        }
+        if !connected {
+            form.error = Some(offline_reason.to_owned());
             self.dirty = true;
             return;
         }

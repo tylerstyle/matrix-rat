@@ -1096,6 +1096,10 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     // The demo keeps no notes in a file, as it writes no settings.
     if !demo {
         app.keep_notes_stored(paths.audio_dir());
+        let pending = crate::app::read_and_remove_pending_drafts(&paths.pending_drafts_file());
+        if !pending.is_empty() {
+            app.restore_pending_drafts(pending);
+        }
     }
     if demo {
         app.add_demo_space();
@@ -1540,6 +1544,14 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     drop(conversions);
     // A summary command that still runs is killed as its task is dropped.
     drop(summaries);
+    // If the user quits while the live worker is down or still reconnecting, persist
+    // unsent drafts to a private (0600) profile file so the next start restores them (`A`).
+    if !demo {
+        let unsaved = app.take_unsaved_drafts_for_quit();
+        if !unsaved.is_empty() {
+            crate::app::write_pending_drafts(&paths.pending_drafts_file(), &unsaved);
+        }
+    }
     // Let the worker finish handing any queued files to the send queue and stop
     // syncing cleanly, while `app` stays alive so temporary voice and picture files
     // stay on disk until the worker has read them.
@@ -2967,6 +2979,12 @@ mod tests {
         assert!(spawned, "respawn must succeed once previous Client drops");
         assert_eq!(spawns, 1);
         assert!(worker.alive);
+        // Finding B: worker counts as Restarting (not live) until LoggedIn arrives!
+        assert!(app.worker_restarting());
+        assert!(!app.worker_live());
+        app.on_matrix(crate::matrix::MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
         assert!(app.worker_live());
 
         // Crash 3 more times inside 5 minutes (4 total) -> budget exhausts into Stopped.

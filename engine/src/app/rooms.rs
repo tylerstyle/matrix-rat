@@ -976,6 +976,13 @@ impl App {
                     .find(|r| r.id == room_id && r.kind == RoomKind::Knock)
                     .map(|r| r.id.clone())
                 {
+                    if !self.worker_live() {
+                        let reason = self.offline_or_demo_reason();
+                        if let Some(Modal::New(popup)) = &mut self.modal {
+                            popup.error = Some(reason.to_owned());
+                        }
+                        return;
+                    }
                     self.close_manage();
                     self.send_matrix(MatrixCmd::Leave { room_id });
                     return;

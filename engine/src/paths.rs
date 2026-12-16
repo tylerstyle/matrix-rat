@@ -154,6 +154,13 @@ impl Paths {
     pub fn is_demo(&self) -> bool {
         self.profile == DEMO_PROFILE
     }
+
+    /// Private (`0600`) fallback file storing unsent drafts if the user quits while the
+    /// background Matrix worker is down (`A4-1`, Pass A finding A). Loaded and removed on
+    /// the next start.
+    pub fn pending_drafts_file(&self) -> PathBuf {
+        self.data_dir.join("pending-drafts.json")
+    }
 }
 
 /// Profiles become directory names, so keep them to a safe character set.

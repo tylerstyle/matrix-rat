@@ -682,6 +682,14 @@ impl App {
                         }
                     }
                     UserAction::Verify => {
+                        if !self.worker_live() {
+                            let reason = self.offline_or_demo_reason();
+                            if let Some(Modal::UserInfo(popup)) = &mut self.modal {
+                                popup.clear_subprompts();
+                                popup.error = Some(reason.to_owned());
+                            }
+                            return;
+                        }
                         if self.verify.active().is_some() {
                             if let Some(Modal::UserInfo(popup)) = &mut self.modal {
                                 popup.clear_subprompts();

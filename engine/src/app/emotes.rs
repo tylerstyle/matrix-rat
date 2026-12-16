@@ -188,6 +188,10 @@ impl App {
 
     /// Sends the sticker on row `index` of the picker's list and closes the picker.
     pub(super) fn send_sticker_at(&mut self, index: usize) {
+        if !self.is_demo() && !self.worker_live() {
+            self.show_toast("Not connected; cannot send sticker right now");
+            return;
+        }
         let Some(Modal::Stickers(picker)) = &self.modal else {
             return;
         };

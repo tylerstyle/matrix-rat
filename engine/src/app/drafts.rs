@@ -7,7 +7,11 @@
 //! for it is), and a reply is stored as plain text: what it answered is not restored.
 
 use std::collections::{HashMap, VecDeque};
+#[cfg(not(target_family = "wasm"))]
+use std::path::Path;
 use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
 
 use super::attach::Scope;
 use super::{App, ComposeMode};
@@ -17,6 +21,32 @@ use crate::model::ItemRef;
 #[cfg(test)]
 use crate::model::RoomKind;
 use crate::time::Instant;
+
+/// Maximum bytes read from `pending-drafts.json` at startup (`A4-1`, hostile disk bound).
+#[cfg(not(target_family = "wasm"))]
+const PENDING_DRAFTS_MAX_BYTES: usize = 1024 * 1024;
+/// Maximum number of conversations restored from `pending-drafts.json`.
+#[cfg(not(target_family = "wasm"))]
+const PENDING_DRAFTS_MAX_ENTRIES: usize = 256;
+
+/// One unsaved conversation draft persisted locally if the user quits while the worker
+/// is down (`Pass A finding A`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingDraft {
+    pub room_id: String,
+    pub thread: Option<String>,
+    pub text: String,
+}
+
+/// Hand-written: never print room IDs, thread IDs, or draft text in logs/`Debug`.
+impl std::fmt::Debug for PendingDraft {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingDraft")
+            .field("in_thread", &self.thread.is_some())
+            .field("bytes", &self.text.len())
+            .finish()
+    }
+}
 
 /// How long nothing must be typed before the draft is saved, so that a crash, a kill
 /// or a closed tab loses little: at most what was typed in the last second. (A write
@@ -106,6 +136,12 @@ pub struct Drafts {
     /// Messages not sent that were discarded lately (their text put back), until the
     /// timeline shows them gone: another Del on one puts nothing back again.
     discarded: VecDeque<ItemRef>,
+    /// Drafts edited while the worker was down (not yet written to the SDK store).
+    /// Flushed to the worker on reconnect (`resume_after_restart` / `LoggedIn`), or
+    /// written to `pending-drafts.json` if the user quits before reconnecting (`A`).
+    dirty_offline: HashMap<Scope, String>,
+    /// Drafts loaded from `pending-drafts.json` at startup, applied once `Rooms` arrive.
+    pending_restore: HashMap<Scope, String>,
 }
 
 /// Hand-written: drafts are what was typed, kept under the ids of rooms and threads.
@@ -125,6 +161,8 @@ impl std::fmt::Debug for Drafts {
             .field("refusals", &self.refusals.len())
             .field("told_unsaved", &self.told_unsaved.is_some())
             .field("discarded", &self.discarded.len())
+            .field("dirty_offline", &self.dirty_offline.len())
+            .field("pending_restore", &self.pending_restore.len())
             .finish()
     }
 }
@@ -229,9 +267,12 @@ pub(super) fn starts_with_slash(text: &str) -> bool {
 
 impl App {
     /// The conversation whose draft is kept: the open room or thread, with an account
-    /// (the demo stores nothing). Nothing is written "to" an invitation.
+    /// (the demo stores nothing). Works even while the live worker is restarting/stopped
+    /// so edits made during an outage are tracked for reconnect or quit persistence (`A`).
     fn draft_scope(&self) -> Option<Scope> {
-        self.matrix.as_ref()?;
+        if self.is_demo() || self.logged_out {
+            return None;
+        }
         if self.room()?.is_pending() {
             return None;
         }
@@ -582,12 +623,15 @@ impl App {
             return;
         }
         if !self.is_demo() && !self.worker_live() {
-            // Keep the draft marked dirty so `resume_after_restart` flushes it as soon as
-            // the worker reconnects (`H1` / §7.3). One the store refused stays marked so.
+            // Track every room/thread draft modified while the worker is down so
+            // reconnect flushes all of them and quitting writes them to disk (`A`). One
+            // the store refused stays marked so.
+            self.drafts.dirty_offline.insert(scope, text);
             self.drafts.touched = true;
             return;
         }
         self.drafts.unsaved.remove(&scope);
+        self.drafts.dirty_offline.remove(&scope);
         // Addressed to the open thread by `send_matrix`, like the scope says.
         self.send_matrix(MatrixCmd::SaveDraft {
             room_id: scope.0.clone(),
@@ -797,6 +841,133 @@ impl App {
         self.typing_from = None;
     }
 
+    /// Flushes every draft modified while offline (or loaded from `pending-drafts.json`)
+    /// to the live worker's store (`A`).
+    pub(super) fn flush_offline_drafts(&mut self) {
+        if !self.worker_live() || self.drafts.dirty_offline.is_empty() {
+            return;
+        }
+        let dirty: Vec<(Scope, String)> = self.drafts.dirty_offline.drain().collect();
+        for (scope, text) in dirty {
+            let cmd = MatrixCmd::SaveDraft {
+                room_id: scope.0.clone(),
+                text: text.clone(),
+            };
+            let wrapped = match &scope.1 {
+                Some(root) => MatrixCmd::InThread {
+                    root: root.clone(),
+                    command: Box::new(cmd),
+                },
+                None => cmd,
+            };
+            if let Some(matrix) = &self.matrix {
+                matrix.send(wrapped);
+            }
+            self.drafts.stored.insert(scope, text);
+        }
+    }
+
+    /// Loads drafts saved to disk when a previous run quit while the worker was down (`A`).
+    /// Queues them both for store flush on `LoggedIn` and for composer/room restoration
+    /// once `Rooms` arrives.
+    pub fn restore_pending_drafts(&mut self, drafts: Vec<PendingDraft>) {
+        if self.is_demo() {
+            return;
+        }
+        for draft in drafts {
+            if draft.room_id.is_empty() {
+                continue;
+            }
+            let scope = (draft.room_id, draft.thread);
+            self.drafts
+                .dirty_offline
+                .insert(scope.clone(), draft.text.clone());
+            self.drafts.pending_restore.insert(scope, draft.text);
+        }
+    }
+
+    /// Applies any startup-restored drafts into `self.rooms`, `self.threads.drafts`, and
+    /// the open composer once `MatrixEvent::Rooms` arrives (`A`).
+    pub(super) fn apply_pending_restored_drafts(&mut self) {
+        if self.drafts.pending_restore.is_empty() {
+            return;
+        }
+        let open_scope = self.attach_scope();
+        let pending: Vec<(Scope, String)> = self.drafts.pending_restore.drain().collect();
+        let mut remaining = HashMap::new();
+        for (scope, text) in pending {
+            if !self.rooms.iter().any(|room| room.id == scope.0) {
+                remaining.insert(scope, text);
+                continue;
+            }
+            if open_scope.as_ref() == Some(&scope) {
+                if self.composer.text().trim().is_empty()
+                    && matches!(
+                        self.compose_mode,
+                        ComposeMode::Normal | ComposeMode::Reply(_)
+                    )
+                {
+                    self.composer.set_text(&text);
+                    self.clear_completion_marks();
+                    self.sync_completion();
+                } else if !text.is_empty() {
+                    self.merge_saved_draft(&scope, &text, false);
+                }
+                self.drafts.seen = Some((scope, self.composer.text().to_owned()));
+            } else if let Some(thread_key) = scope.1 {
+                if text.is_empty() {
+                    self.threads.drafts.remove(&(scope.0, thread_key));
+                } else {
+                    self.threads.drafts.insert((scope.0, thread_key), text);
+                }
+            } else if let Some(room) = self.rooms.iter_mut().find(|r| r.id == scope.0) {
+                room.draft = text;
+            }
+        }
+        self.drafts.pending_restore = remaining;
+    }
+
+    /// Collects every unsent draft that could not be handed to the Matrix worker when
+    /// quitting while `!worker_live()` (`A`), including both the open composer and any
+    /// other rooms/threads edited during the outage. Returns empty in demo mode, when
+    /// logged out, or when the worker is live (where `shut_down_worker` saves normally).
+    pub fn take_unsaved_drafts_for_quit(&mut self) -> Vec<PendingDraft> {
+        if self.is_demo() || self.logged_out || self.worker_live() {
+            return Vec::new();
+        }
+        // Snapshot the currently open conversation's composer text too.
+        self.save_draft();
+        let mut combined = std::mem::take(&mut self.drafts.pending_restore);
+        for (scope, text) in std::mem::take(&mut self.drafts.dirty_offline) {
+            combined.insert(scope, text);
+        }
+        // Also capture any non-empty open draft that hasn't been touched since before the
+        // crash if it was never confirmed stored.
+        if let Some(scope) = self.draft_scope() {
+            let text = self.draft_text(&scope);
+            if !text.is_empty()
+                && !combined.contains_key(&scope)
+                && self.drafts.stored.get(&scope).map(String::as_str) != Some(text.as_str())
+            {
+                combined.insert(scope, text);
+            }
+        }
+        let mut out: Vec<PendingDraft> = combined
+            .into_iter()
+            .map(|((room_id, thread), text)| PendingDraft {
+                room_id,
+                thread,
+                text,
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            a.room_id
+                .cmp(&b.room_id)
+                .then_with(|| a.thread.cmp(&b.thread))
+        });
+        out
+    }
+
     /// Every tick: saves the draft once nothing was typed for `wait`.
     pub(super) fn save_idle_draft(&mut self, wait: Duration) {
         self.note_draft();
@@ -972,6 +1143,12 @@ impl App {
         // send from there is queued (`waiting_draft` knows the room no more).
         self.drafts.unsaved.retain(|(room, _), _| room != room_id);
         self.drafts.refusals.retain(|(room, _), _| room != room_id);
+        self.drafts
+            .dirty_offline
+            .retain(|(room, _), _| room != room_id);
+        self.drafts
+            .pending_restore
+            .retain(|(room, _), _| room != room_id);
         if matches!(&self.drafts.carried, Some((room, _)) if room == room_id) {
             self.drafts.carried = None;
         }
@@ -993,6 +1170,84 @@ impl App {
             room_id: room_id.to_owned(),
             threads,
         });
+    }
+}
+
+/// Atomically writes `drafts` to `path` with owner-only (`0600`) permissions (`A`).
+/// Removes `path` when `drafts` is empty. Never logs file paths or draft contents.
+#[cfg(not(target_family = "wasm"))]
+pub fn write_pending_drafts(path: &Path, drafts: &[PendingDraft]) {
+    use std::io::Write;
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
+
+    if drafts.is_empty() {
+        let _ = std::fs::remove_file(path);
+        return;
+    }
+    let Ok(bytes) = serde_json::to_vec(drafts) else {
+        tracing::warn!("could not serialize pending offline drafts");
+        return;
+    };
+    if let Some(parent) = path.parent()
+        && let Err(err) = std::fs::create_dir_all(parent)
+    {
+        tracing::warn!(
+            why = %crate::logsafe::kind(&err),
+            "could not create directory for pending offline drafts"
+        );
+        return;
+    }
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let write_res = opts.open(&tmp).and_then(|mut file| {
+        file.write_all(&bytes)?;
+        file.sync_all()
+    });
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        tracing::warn!(
+            why = %crate::logsafe::kind(&err),
+            "could not write pending offline drafts"
+        );
+        return;
+    }
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        tracing::warn!(
+            why = %crate::logsafe::kind(&err),
+            "could not commit pending offline drafts"
+        );
+    }
+}
+
+/// Reads and deletes any pending offline drafts written by a previous run that quit
+/// while the worker was down (`A`). Bounded in size and count; never logs contents.
+#[cfg(not(target_family = "wasm"))]
+pub fn read_and_remove_pending_drafts(path: &Path) -> Vec<PendingDraft> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => {
+            let _ = std::fs::remove_file(path);
+            bytes
+        }
+        Err(_) => return Vec::new(),
+    };
+    if bytes.len() > PENDING_DRAFTS_MAX_BYTES {
+        tracing::warn!("pending offline drafts file exceeded size bound; ignored");
+        return Vec::new();
+    }
+    match serde_json::from_slice::<Vec<PendingDraft>>(&bytes) {
+        Ok(mut drafts) => {
+            drafts.truncate(PENDING_DRAFTS_MAX_ENTRIES);
+            drafts
+        }
+        Err(_) => {
+            tracing::warn!("could not parse pending offline drafts file");
+            Vec::new()
+        }
     }
 }
 

@@ -21,7 +21,7 @@ pub struct Threads {
     /// The thread shown in the messages pane, if any.
     pub open: Option<ThreadView>,
     /// Unsent text per thread (room id and thread), kept while the thread is closed.
-    drafts: HashMap<(String, String), String>,
+    pub(super) drafts: HashMap<(String, String), String>,
     /// Counts the listings of the threads popup, to tell their answers apart.
     pub(super) list_gen: u64,
 }

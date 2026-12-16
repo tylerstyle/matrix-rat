@@ -89,11 +89,24 @@ impl App {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn verify_button_for_test(&mut self, button: Button) {
+        self.press(button);
+    }
+
     fn press(&mut self, button: Button) {
+        let connected = self.worker_live();
+        let offline_reason = self.offline_or_demo_reason();
         let flow = self.verify.active().map(|f| f.flow);
         let answer =
             |answer| flow.map(|flow| MatrixCmd::Verification(VerifyCmd::Answer { flow, answer }));
         let send = match button {
+            Button::Accept | Button::Start | Button::Match | Button::Mismatch | Button::Retry
+                if !connected =>
+            {
+                self.show_toast(offline_reason);
+                None
+            }
             Button::Accept => answer(Answer::Accept),
             Button::Start => answer(Answer::Start),
             Button::Match => answer(Answer::Match),
@@ -124,10 +137,15 @@ impl App {
             Button::SetUp => self.submit_set_up(),
             // This device lacks the signing keys: a new verification brings them.
             Button::VerifyAgain => {
-                self.forget_finished_flow();
-                self.close_verify_popup();
-                self.verify.dismissed = None;
-                Some(MatrixCmd::Verification(VerifyCmd::Request))
+                if !connected {
+                    self.show_toast(offline_reason);
+                    None
+                } else {
+                    self.forget_finished_flow();
+                    self.close_verify_popup();
+                    self.verify.dismissed = None;
+                    Some(MatrixCmd::Verification(VerifyCmd::Request))
+                }
             }
             // So does the recovery key.
             Button::RecoveryKey => {
@@ -145,6 +163,17 @@ impl App {
     /// leaves the popup as it is sent.
     fn submit_set_up(&mut self) -> Option<MatrixCmd> {
         if self.verify.setting_up {
+            return None;
+        }
+        if !self.worker_live() {
+            let reason = self.offline_or_demo_reason();
+            if let Some(Modal::Verify(popup)) = &mut self.modal
+                && popup.password.is_some()
+            {
+                popup.password_error = Some(reason);
+            } else {
+                self.show_toast(reason);
+            }
             return None;
         }
         let Some(Modal::Verify(popup)) = &mut self.modal else {

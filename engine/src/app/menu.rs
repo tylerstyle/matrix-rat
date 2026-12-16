@@ -538,8 +538,12 @@ impl App {
                 };
                 match run {
                     Run::OpenRoom => self.perform(Action::OpenRoom(index)),
-                    Run::MarkRead => self.mark_room_read(index),
-                    Run::MarkUnread => self.mark_room_unread(index),
+                    Run::MarkRead => {
+                        self.mark_room_read(index);
+                    }
+                    Run::MarkUnread => {
+                        self.mark_room_unread(index);
+                    }
                     Run::Notifications => self.open_info(Some(index), Some(InfoRow::Notify)),
                     Run::Do(action) => self.perform_for_room(at, action),
                     Run::CopyPermalink
@@ -634,14 +638,18 @@ impl App {
     }
 
     /// Tells the server that everything in that room has been read. The room need
-    /// not be the open one.
-    pub(super) fn mark_room_read(&mut self, index: usize) {
+    /// not be the open one. Returns `false` if refused while the live worker is down.
+    pub(super) fn mark_room_read(&mut self, index: usize) -> bool {
+        if !self.is_demo() && !self.worker_live() {
+            self.show_toast("Not connected; cannot mark as read right now");
+            return false;
+        }
         let public = self.read_receipts;
         // The worker takes the mark back along with the receipt.
         self.unmark_unread(index);
         self.no_unread_line_after_marking_read(index);
         let Some(room) = self.rooms.get_mut(index) else {
-            return;
+            return false;
         };
         // Shown at once; the next room list from the server has the last word.
         room.unread = 0;
@@ -655,6 +663,7 @@ impl App {
                 public,
             });
         }
+        true
     }
 
     fn copy_permalink(&mut self, index: usize) {
