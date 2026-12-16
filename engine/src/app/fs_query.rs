@@ -2,21 +2,75 @@
 //! (NFS, SSHFS, FUSE) never freeze the terminal UI event loop (`A4-9`, `S-8`).
 //!
 //! When [`App::set_async_fs_queries`] is enabled (live terminal shell), queries are queued
-//! via [`App::take_fs_queries`] and executed on `tokio::task::spawn_blocking`, returning
-//! replies through [`App::on_fs_reply`] where stale generation/ID replies are dropped
-//! silently. When disabled (headless unit tests), [`App::dispatch_fs_query`] runs the exact
-//! same [`FsQuery::run`] + [`App::on_fs_reply`] pipeline inline so every test exercises the
-//! identical reply path.
+//! via [`App::take_fs_queries`] and executed on dedicated detached `std::thread`s capped
+//! globally by [`crate::shell::terminal::fs_runner::FsRunner`] (never on Tokio's blocking
+//! pool, so a stale NFS mount cannot starve SQLite, `$EDITOR`, or runtime shutdown).
+//! Replies return through [`App::on_fs_reply`], where stale ID/generation/snapshot replies
+//! are dropped silently; pending queries expire after [`FS_QUERY_TIMEOUT`] with a visible
+//! busy state beforehand and a truthful error on timeout.
+//!
+//! When async mode is disabled (headless unit tests and the browser), [`App::dispatch_fs_query`]
+//! runs the exact same [`FsQuery::run`] + [`App::on_fs_reply`] pipeline inline so every test
+//! exercises the identical reply path.
 
 use std::fmt;
 use std::path::PathBuf;
+use std::time::Duration;
 
-use super::App;
+use super::{App, ComposeMode};
+use crate::action::Pane;
+use crate::devices::KeysStage;
 use crate::format::Outgoing;
+use crate::manage::SettingSubview;
+use crate::modal::Modal;
+use crate::model::Attachment;
+use crate::time::Instant;
 use crate::upload::{self, Chosen, Completion};
+
+/// Maximum time the UI waits for a single background filesystem query before abandoning
+/// the pending slot and showing a truthful error (`fs M3`).
+pub const FS_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Scope key identifying a room or thread's attachment list (`(room_id, thread_root)`).
 pub(super) type AttachScope = (String, Option<String>);
+
+/// Coalescing lane for [`FsQuery`] in the terminal shell's detached-thread runner (`fs H1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    target_family = "wasm",
+    expect(
+        dead_code,
+        reason = "the browser runs FsQuery inline without the terminal thread runner"
+    )
+)]
+pub enum FsKindKey {
+    UploadComplete,
+    UploadCommand,
+    SendAttachmentsCheck,
+    DefaultExportPath,
+    ExportStat,
+    ImportStat,
+    PathFieldComplete,
+    AvatarPrepare,
+    DropSingleFile,
+    PastePaths,
+    CheckSavedFile,
+}
+
+/// Which modal single-file path input requested Tab completion or avatar validation (`S-8`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PathFieldTarget {
+    OwnAvatar,
+    RoomPicture,
+}
+
+/// Which modal field received a terminal paste that looks like a file path (`fs L1`/`M4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DropFileTarget {
+    OwnProfile,
+    RoomPicture,
+    KeysImport,
+}
 
 /// Result of stating an import key file path on disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,7 +85,7 @@ pub(super) enum ImportStatOutcome {
     Missing,
 }
 
-/// One filesystem query queued for off-thread execution on `spawn_blocking`.
+/// One filesystem query queued for off-thread execution.
 pub struct FsQuery {
     pub id: u64,
     pub(super) kind: FsQueryKind,
@@ -71,6 +125,27 @@ pub(super) enum FsQueryKind {
     ImportStat {
         path: PathBuf,
     },
+    PathFieldComplete {
+        target: PathFieldTarget,
+        current: String,
+    },
+    AvatarPrepare {
+        target: PathFieldTarget,
+        raw: String,
+        limit: Option<u64>,
+    },
+    DropSingleFile {
+        target: DropFileTarget,
+        full_text: String,
+        first_line: String,
+    },
+    PastePaths {
+        text: String,
+        first_line: String,
+    },
+    CheckSavedFile {
+        path: PathBuf,
+    },
 }
 
 impl FsQueryKind {
@@ -82,11 +157,36 @@ impl FsQueryKind {
             Self::DefaultExportPath { .. } => "DefaultExportPath",
             Self::ExportStat { .. } => "ExportStat",
             Self::ImportStat { .. } => "ImportStat",
+            Self::PathFieldComplete { .. } => "PathFieldComplete",
+            Self::AvatarPrepare { .. } => "AvatarPrepare",
+            Self::DropSingleFile { .. } => "DropSingleFile",
+            Self::PastePaths { .. } => "PastePaths",
+            Self::CheckSavedFile { .. } => "CheckSavedFile",
+        }
+    }
+
+    #[cfg_attr(
+        target_family = "wasm",
+        expect(dead_code, reason = "only used by the native detached-thread runner")
+    )]
+    const fn kind_key(&self) -> FsKindKey {
+        match self {
+            Self::UploadComplete { .. } => FsKindKey::UploadComplete,
+            Self::UploadCommand { .. } => FsKindKey::UploadCommand,
+            Self::SendAttachmentsCheck { .. } => FsKindKey::SendAttachmentsCheck,
+            Self::DefaultExportPath { .. } => FsKindKey::DefaultExportPath,
+            Self::ExportStat { .. } => FsKindKey::ExportStat,
+            Self::ImportStat { .. } => FsKindKey::ImportStat,
+            Self::PathFieldComplete { .. } => FsKindKey::PathFieldComplete,
+            Self::AvatarPrepare { .. } => FsKindKey::AvatarPrepare,
+            Self::DropSingleFile { .. } => FsKindKey::DropSingleFile,
+            Self::PastePaths { .. } => FsKindKey::PastePaths,
+            Self::CheckSavedFile { .. } => FsKindKey::CheckSavedFile,
         }
     }
 }
 
-/// Result returned from `spawn_blocking` to [`App::on_fs_reply`].
+/// Result returned from a background filesystem thread to [`App::on_fs_reply`].
 pub struct FsReply {
     pub id: u64,
     pub(super) kind: FsReplyKind,
@@ -126,15 +226,47 @@ pub(super) enum FsReplyKind {
     ImportStat {
         outcome: ImportStatOutcome,
     },
-    /// Blocking worker panicked before producing a result; clears any matching pending slot.
+    PathFieldComplete {
+        target: PathFieldTarget,
+        current: String,
+        completion: Option<Completion>,
+    },
+    AvatarPrepare {
+        target: PathFieldTarget,
+        raw: String,
+        result: Result<PathBuf, String>,
+    },
+    DropSingleFile {
+        target: DropFileTarget,
+        first_line: String,
+        result: Result<Option<PathBuf>, &'static str>,
+    },
+    PastePaths {
+        text: String,
+        first_line: String,
+        dropped: Option<Vec<Result<Chosen, String>>>,
+    },
+    CheckSavedFile {
+        exists: bool,
+    },
+    /// Background thread panicked or could not be spawned; clears any matching pending slot.
     #[cfg_attr(
         target_family = "wasm",
         expect(
             dead_code,
-            reason = "only constructed by native spawn_blocking panic fallback"
+            reason = "only constructed by native detached-thread panic fallback"
         )
     )]
     Failed,
+    /// All detached filesystem threads are currently occupied (e.g. hung mounts).
+    #[cfg_attr(
+        target_family = "wasm",
+        expect(
+            dead_code,
+            reason = "only constructed by native detached-thread saturation fallback"
+        )
+    )]
+    Busy,
 }
 
 impl FsReplyKind {
@@ -146,13 +278,19 @@ impl FsReplyKind {
             Self::DefaultExportPath { .. } => "DefaultExportPath",
             Self::ExportStat { .. } => "ExportStat",
             Self::ImportStat { .. } => "ImportStat",
+            Self::PathFieldComplete { .. } => "PathFieldComplete",
+            Self::AvatarPrepare { .. } => "AvatarPrepare",
+            Self::DropSingleFile { .. } => "DropSingleFile",
+            Self::PastePaths { .. } => "PastePaths",
+            Self::CheckSavedFile { .. } => "CheckSavedFile",
             Self::Failed => "Failed",
+            Self::Busy => "Busy",
         }
     }
 }
 
 impl FsReply {
-    /// Fallback reply sent by the shell if the `spawn_blocking` task panics.
+    /// Fallback reply sent by the shell if the background thread panics or cannot spawn.
     #[cfg(not(target_family = "wasm"))]
     pub fn failed(id: u64) -> Self {
         Self {
@@ -160,11 +298,31 @@ impl FsReply {
             kind: FsReplyKind::Failed,
         }
     }
+
+    /// Immediate reply sent by the shell when every detached FS thread slot is occupied.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn busy(id: u64) -> Self {
+        Self {
+            id,
+            kind: FsReplyKind::Busy,
+        }
+    }
+
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(crate) fn is_busy(&self) -> bool {
+        matches!(self.kind, FsReplyKind::Busy)
+    }
 }
 
 impl FsQuery {
-    /// Executes the filesystem query synchronously. Called inside `spawn_blocking` by the
-    /// terminal shell, or inline in headless unit tests.
+    /// Coalescing lane key for the terminal shell's detached-thread runner.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn kind_key(&self) -> FsKindKey {
+        self.kind.kind_key()
+    }
+
+    /// Executes the filesystem query synchronously. Called on a detached OS thread by the
+    /// terminal shell, or inline in headless unit tests and the browser.
     pub fn run(self) -> FsReply {
         let id = self.id;
         let kind = match self.kind {
@@ -222,20 +380,143 @@ impl FsQuery {
                 };
                 FsReplyKind::ImportStat { outcome }
             }
+            FsQueryKind::PathFieldComplete { target, current } => {
+                let completion = upload::complete(&current);
+                FsReplyKind::PathFieldComplete {
+                    target,
+                    current,
+                    completion,
+                }
+            }
+            FsQueryKind::AvatarPrepare { target, raw, limit } => FsReplyKind::AvatarPrepare {
+                target,
+                result: super::validate_avatar_path(&raw, limit),
+                raw,
+            },
+            FsQueryKind::DropSingleFile {
+                target,
+                full_text,
+                first_line,
+            } => {
+                let result = match upload::dropped_files(&full_text) {
+                    None => Ok(None),
+                    Some(paths) if paths.len() > 1 => Err("Drop one image file."),
+                    Some(mut paths) => Ok(paths.pop()),
+                };
+                FsReplyKind::DropSingleFile {
+                    target,
+                    first_line,
+                    result,
+                }
+            }
+            FsQueryKind::PastePaths { text, first_line } => {
+                let dropped = upload::dropped_files(&text)
+                    .map(|paths| paths.iter().map(|path| upload::check(path)).collect());
+                FsReplyKind::PastePaths {
+                    text,
+                    first_line,
+                    dropped,
+                }
+            }
+            FsQueryKind::CheckSavedFile { path } => {
+                #[cfg(not(target_family = "wasm"))]
+                let exists = path.exists();
+                #[cfg(target_family = "wasm")]
+                let exists = {
+                    let _ = &path;
+                    false
+                };
+                FsReplyKind::CheckSavedFile { exists }
+            }
         };
         FsReply { id, kind }
     }
 }
 
+pub(super) struct PendingUploadComplete {
+    pub id: u64,
+    pub started_at: Instant,
+    pub snapshot: String,
+}
+
+pub(super) struct PendingUploadCommand {
+    pub id: u64,
+    pub started_at: Instant,
+    pub composer_snapshot: String,
+    pub scope: AttachScope,
+}
+
 /// Pending attachment-send state held while `Source::Path` files are re-statted off-thread.
 pub(super) struct PendingSendAttachments {
     pub id: u64,
+    pub started_at: Instant,
     pub room_id: String,
     pub scope: AttachScope,
     pub files: Vec<Chosen>,
     pub text: String,
     pub caption: Option<Outgoing>,
     pub reply_to: Option<String>,
+    /// Exact composer text at Enter (`fs M1`): if edited while the check ran, abort send.
+    pub composer_snapshot: String,
+    /// Exact compose mode at Enter (`fs M1`): if switched (e.g. Up to edit), abort send.
+    pub compose_mode: ComposeMode,
+}
+
+pub(super) struct PendingDefaultExport {
+    pub id: u64,
+    pub started_at: Instant,
+    pub modal_gen: u64,
+}
+
+pub(super) struct PendingKeysStat {
+    pub id: u64,
+    pub started_at: Instant,
+    pub modal_gen: u64,
+    pub path: PathBuf,
+}
+
+pub(super) struct PendingPathComplete {
+    pub id: u64,
+    pub started_at: Instant,
+    pub modal_gen: u64,
+    pub target: PathFieldTarget,
+    pub current: String,
+}
+
+pub(super) struct PendingAvatarPrepare {
+    pub id: u64,
+    pub started_at: Instant,
+    pub modal_gen: u64,
+    pub target: PathFieldTarget,
+    pub room_id: Option<String>,
+    pub raw: String,
+}
+
+pub(super) struct PendingDropFile {
+    pub id: u64,
+    pub started_at: Instant,
+    pub modal_gen: u64,
+    pub target: DropFileTarget,
+    pub focus: usize,
+    pub field_snapshot: String,
+}
+
+pub(super) struct PendingPastePaths {
+    pub id: u64,
+    pub started_at: Instant,
+    pub focus: Pane,
+    pub scope: Option<AttachScope>,
+    pub composer_snapshot: String,
+    pub sidebar_filter_snapshot: String,
+    pub compose_mode: ComposeMode,
+}
+
+pub(super) struct PendingSavedFile {
+    pub id: u64,
+    pub started_at: Instant,
+    pub path: PathBuf,
+    pub file: Attachment,
+    pub again: String,
 }
 
 /// In-flight query IDs and outbox owned by [`App`].
@@ -244,12 +525,17 @@ pub(super) struct FsQueryState {
     async_mode: bool,
     next_id: u64,
     outbox: Vec<FsQuery>,
-    pub upload_complete_id: Option<u64>,
-    pub upload_command_id: Option<u64>,
+    pub upload_complete: Option<PendingUploadComplete>,
+    pub upload_command: Option<PendingUploadCommand>,
     pub pending_send: Option<PendingSendAttachments>,
-    pub default_export_id: Option<u64>,
-    pub export_stat: Option<(u64, PathBuf)>,
-    pub import_stat: Option<(u64, PathBuf)>,
+    pub default_export: Option<PendingDefaultExport>,
+    pub export_stat: Option<PendingKeysStat>,
+    pub import_stat: Option<PendingKeysStat>,
+    pub path_complete: Option<PendingPathComplete>,
+    pub avatar_prepare: Option<PendingAvatarPrepare>,
+    pub drop_single_file: Option<PendingDropFile>,
+    pub paste_paths: Option<PendingPastePaths>,
+    pub saved_file: Option<PendingSavedFile>,
 }
 
 /// Hand-written: never print paths, room IDs, or captions in `Debug`.
@@ -258,12 +544,17 @@ impl fmt::Debug for FsQueryState {
         f.debug_struct("FsQueryState")
             .field("async_mode", &self.async_mode)
             .field("outbox", &self.outbox.len())
-            .field("upload_complete", &self.upload_complete_id.is_some())
-            .field("upload_command", &self.upload_command_id.is_some())
+            .field("upload_complete", &self.upload_complete.is_some())
+            .field("upload_command", &self.upload_command.is_some())
             .field("pending_send", &self.pending_send.is_some())
-            .field("default_export", &self.default_export_id.is_some())
+            .field("default_export", &self.default_export.is_some())
             .field("export_stat", &self.export_stat.is_some())
             .field("import_stat", &self.import_stat.is_some())
+            .field("path_complete", &self.path_complete.is_some())
+            .field("avatar_prepare", &self.avatar_prepare.is_some())
+            .field("drop_single_file", &self.drop_single_file.is_some())
+            .field("paste_paths", &self.paste_paths.is_some())
+            .field("saved_file", &self.saved_file.is_some())
             .finish()
     }
 }
@@ -274,18 +565,68 @@ impl FsQueryState {
         self.next_id
     }
 
+    pub fn drop_single_file_is(&self, target: DropFileTarget) -> bool {
+        self.drop_single_file
+            .as_ref()
+            .is_some_and(|pending| pending.target == target)
+    }
+
     pub fn clear_keys(&mut self) {
-        self.default_export_id = None;
+        self.default_export = None;
         self.export_stat = None;
         self.import_stat = None;
+        if self.drop_single_file_is(DropFileTarget::KeysImport) {
+            self.drop_single_file = None;
+        }
+    }
+
+    pub fn clear_avatar_and_drops(&mut self) {
+        self.path_complete = None;
+        self.avatar_prepare = None;
+        if self
+            .drop_single_file
+            .as_ref()
+            .is_some_and(|p| p.target != DropFileTarget::KeysImport)
+        {
+            self.drop_single_file = None;
+        }
+    }
+
+    pub fn clear_modal(&mut self) {
+        self.clear_keys();
+        self.clear_avatar_and_drops();
+        self.drop_single_file = None;
     }
 
     pub fn clear_all(&mut self) {
         self.outbox.clear();
-        self.upload_complete_id = None;
-        self.upload_command_id = None;
+        self.upload_complete = None;
+        self.upload_command = None;
         self.pending_send = None;
-        self.clear_keys();
+        self.paste_paths = None;
+        self.saved_file = None;
+        self.clear_modal();
+    }
+
+    pub fn earliest_deadline(&self) -> Option<Instant> {
+        let starts = [
+            self.upload_complete.as_ref().map(|p| p.started_at),
+            self.upload_command.as_ref().map(|p| p.started_at),
+            self.pending_send.as_ref().map(|p| p.started_at),
+            self.default_export.as_ref().map(|p| p.started_at),
+            self.export_stat.as_ref().map(|p| p.started_at),
+            self.import_stat.as_ref().map(|p| p.started_at),
+            self.path_complete.as_ref().map(|p| p.started_at),
+            self.avatar_prepare.as_ref().map(|p| p.started_at),
+            self.drop_single_file.as_ref().map(|p| p.started_at),
+            self.paste_paths.as_ref().map(|p| p.started_at),
+            self.saved_file.as_ref().map(|p| p.started_at),
+        ];
+        starts
+            .into_iter()
+            .flatten()
+            .min()
+            .map(|started| started + FS_QUERY_TIMEOUT)
     }
 }
 
@@ -296,17 +637,215 @@ impl App {
         self.fs_queries.async_mode = enabled;
     }
 
-    /// Drains pending filesystem queries to execute on `tokio::task::spawn_blocking`.
+    /// Drains pending filesystem queries to run on the terminal shell's detached threads.
     pub fn take_fs_queries(&mut self) -> Vec<FsQuery> {
         std::mem::take(&mut self.fs_queries.outbox)
+    }
+
+    /// Earliest timeout deadline among all pending background filesystem queries.
+    pub fn fs_query_deadline(&self) -> Option<Instant> {
+        self.fs_queries.earliest_deadline()
+    }
+
+    /// Visible status-bar hint while a non-modal background filesystem query is pending (`fs M3`).
+    pub(crate) fn fs_busy_hint(&self) -> Option<&'static str> {
+        if self.fs_queries.pending_send.is_some() {
+            Some("Checking attached files…")
+        } else if self.fs_queries.upload_command.is_some() {
+            Some("Checking file…")
+        } else if self.fs_queries.upload_complete.is_some() {
+            Some("Looking…")
+        } else if self.fs_queries.paste_paths.is_some() {
+            Some("Checking pasted path…")
+        } else if self.fs_queries.saved_file.is_some() {
+            Some("Checking saved file…")
+        } else {
+            None
+        }
+    }
+
+    /// Whether the Keys popup is currently waiting on a background filesystem check.
+    pub(crate) fn keys_fs_checking_default_export(&self) -> bool {
+        self.fs_queries.default_export.is_some()
+    }
+
+    /// Whether the Keys Export form is waiting on a background path stat check.
+    pub(crate) fn keys_fs_checking_export(&self) -> bool {
+        self.fs_queries.export_stat.is_some()
+    }
+
+    /// Whether the Keys Import form is waiting on a background file stat check.
+    pub(crate) fn keys_fs_checking_import(&self) -> bool {
+        self.fs_queries.import_stat.is_some()
+    }
+
+    /// Whether the Keys Import form is waiting on a dropped-path lookup.
+    pub(crate) fn keys_fs_checking_import_drop(&self) -> bool {
+        self.fs_queries
+            .drop_single_file_is(DropFileTarget::KeysImport)
     }
 
     pub(super) fn dispatch_fs_query(&mut self, query: FsQuery) {
         if self.fs_queries.async_mode {
             self.fs_queries.outbox.push(query);
+            self.dirty = true;
         } else {
             let reply = query.run();
             self.on_fs_reply(reply);
+        }
+    }
+
+    /// Expires any background filesystem query that has outlived [`FS_QUERY_TIMEOUT`] and
+    /// surfaces a truthful error so hung network mounts never leave a frozen-looking UI.
+    pub fn tick_fs_queries(&mut self) {
+        self.tick_fs_queries_at(Instant::now());
+    }
+
+    pub(super) fn tick_fs_queries_at(&mut self, now: Instant) {
+        let expired = |started: Instant| now.saturating_duration_since(started) >= FS_QUERY_TIMEOUT;
+
+        if self
+            .fs_queries
+            .upload_complete
+            .as_ref()
+            .is_some_and(|p| expired(p.started_at))
+            && let Some(pending) = self.fs_queries.upload_complete.take()
+        {
+            if self.composer.text() == pending.snapshot {
+                self.show_toast("That folder does not answer (a network mount?)");
+            }
+            self.dirty = true;
+        }
+        if self
+            .fs_queries
+            .upload_command
+            .as_ref()
+            .is_some_and(|p| expired(p.started_at))
+            && let Some(pending) = self.fs_queries.upload_command.take()
+        {
+            if self.composer.text() == pending.composer_snapshot
+                && self.attach_scope().as_ref() == Some(&pending.scope)
+            {
+                self.show_toast("That folder does not answer (a network mount?)");
+            }
+            self.dirty = true;
+        }
+        if self
+            .fs_queries
+            .pending_send
+            .as_ref()
+            .is_some_and(|p| expired(p.started_at))
+            && self.fs_queries.pending_send.take().is_some()
+        {
+            self.show_toast("The disk with these files does not answer");
+            self.dirty = true;
+        }
+        if self
+            .fs_queries
+            .default_export
+            .as_ref()
+            .is_some_and(|p| expired(p.started_at))
+            && let Some(pending) = self.fs_queries.default_export.take()
+        {
+            if self.modal_gen == pending.modal_gen && matches!(self.modal, Some(Modal::Keys(_))) {
+                self.show_toast("The download folder does not answer (a network mount?)");
+            }
+            self.dirty = true;
+        }
+        if self
+            .fs_queries
+            .export_stat
+            .as_ref()
+            .is_some_and(|p| expired(p.started_at))
+            && let Some(pending) = self.fs_queries.export_stat.take()
+        {
+            if self.modal_gen == pending.modal_gen
+                && let Some(Modal::Keys(popup)) = &mut self.modal
+                && let KeysStage::Export(form) = &mut popup.stage
+            {
+                form.error = Some("That folder does not answer (a network mount?).".to_owned());
+            }
+            self.dirty = true;
+        }
+        if self
+            .fs_queries
+            .import_stat
+            .as_ref()
+            .is_some_and(|p| expired(p.started_at))
+            && let Some(pending) = self.fs_queries.import_stat.take()
+        {
+            if self.modal_gen == pending.modal_gen
+                && let Some(Modal::Keys(popup)) = &mut self.modal
+                && let KeysStage::Import(form) = &mut popup.stage
+            {
+                form.error =
+                    Some("The disk with that file does not answer (a network mount?).".to_owned());
+            }
+            self.dirty = true;
+        }
+        if self
+            .fs_queries
+            .path_complete
+            .as_ref()
+            .is_some_and(|p| expired(p.started_at))
+            && let Some(pending) = self.fs_queries.path_complete.take()
+        {
+            self.report_path_field_error(
+                pending.modal_gen,
+                pending.target,
+                "That folder does not answer (a network mount?).",
+            );
+            self.dirty = true;
+        }
+        if self
+            .fs_queries
+            .avatar_prepare
+            .as_ref()
+            .is_some_and(|p| expired(p.started_at))
+            && let Some(pending) = self.fs_queries.avatar_prepare.take()
+        {
+            self.report_avatar_prepare_error(
+                pending.modal_gen,
+                pending.target,
+                "The disk with that picture does not answer (a network mount?).",
+            );
+            self.dirty = true;
+        }
+        if self
+            .fs_queries
+            .drop_single_file
+            .as_ref()
+            .is_some_and(|p| expired(p.started_at))
+            && let Some(pending) = self.fs_queries.drop_single_file.take()
+        {
+            self.report_drop_file_error(
+                pending.modal_gen,
+                pending.target,
+                "That path did not answer (a network mount?).",
+            );
+            self.dirty = true;
+        }
+        if self
+            .fs_queries
+            .paste_paths
+            .as_ref()
+            .is_some_and(|p| expired(p.started_at))
+            && let Some(pending) = self.fs_queries.paste_paths.take()
+        {
+            if self.attach_scope() == pending.scope {
+                self.show_toast("That path did not answer (a network mount?)");
+            }
+            self.dirty = true;
+        }
+        if self
+            .fs_queries
+            .saved_file
+            .as_ref()
+            .is_some_and(|p| expired(p.started_at))
+            && self.fs_queries.saved_file.take().is_some()
+        {
+            self.show_toast("The download folder does not answer (a network mount?)");
+            self.dirty = true;
         }
     }
 
@@ -336,17 +875,252 @@ impl App {
             FsReplyKind::ImportStat { outcome } => {
                 self.finish_import_stat(reply.id, outcome);
             }
-            FsReplyKind::Failed => self.handle_failed_fs_query(reply.id),
+            FsReplyKind::PathFieldComplete {
+                target,
+                current,
+                completion,
+            } => self.finish_path_field_complete(reply.id, target, &current, completion),
+            FsReplyKind::AvatarPrepare {
+                target,
+                raw,
+                result,
+            } => self.finish_avatar_prepare(reply.id, target, &raw, result),
+            FsReplyKind::DropSingleFile {
+                target,
+                first_line,
+                result,
+            } => self.finish_drop_single_file(reply.id, target, &first_line, result),
+            FsReplyKind::PastePaths {
+                text,
+                first_line,
+                dropped,
+            } => self.finish_paste_paths(reply.id, &text, &first_line, dropped),
+            FsReplyKind::CheckSavedFile { exists } => {
+                self.finish_check_saved_file(reply.id, exists);
+            }
+            FsReplyKind::Failed => self.handle_failed_fs_query(reply.id, false),
+            FsReplyKind::Busy => self.handle_failed_fs_query(reply.id, true),
         }
     }
 
-    fn handle_failed_fs_query(&mut self, id: u64) {
-        if self.fs_queries.upload_complete_id == Some(id) {
-            self.fs_queries.upload_complete_id = None;
+    fn finish_path_field_complete(
+        &mut self,
+        id: u64,
+        target: PathFieldTarget,
+        current: &str,
+        completion: Option<Completion>,
+    ) {
+        let Some(pending) = self.fs_queries.path_complete.as_ref() else {
+            return;
+        };
+        if pending.id != id || pending.target != target || pending.current != current {
+            return;
         }
-        if self.fs_queries.upload_command_id == Some(id) {
-            self.fs_queries.upload_command_id = None;
-            self.show_toast("Could not inspect that file");
+        let Some(pending) = self.fs_queries.path_complete.take() else {
+            return;
+        };
+        if self.modal_gen != pending.modal_gen {
+            return;
+        }
+        match target {
+            PathFieldTarget::OwnAvatar => {
+                self.finish_own_avatar_complete(current, completion);
+            }
+            PathFieldTarget::RoomPicture => {
+                self.finish_room_avatar_complete(current, completion);
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn finish_avatar_prepare(
+        &mut self,
+        id: u64,
+        target: PathFieldTarget,
+        raw: &str,
+        result: Result<PathBuf, String>,
+    ) {
+        let Some(pending) = self.fs_queries.avatar_prepare.as_ref() else {
+            return;
+        };
+        if pending.id != id || pending.target != target || pending.raw != raw {
+            return;
+        }
+        let Some(pending) = self.fs_queries.avatar_prepare.take() else {
+            return;
+        };
+        if self.modal_gen != pending.modal_gen {
+            return;
+        }
+        match target {
+            PathFieldTarget::OwnAvatar => self.finish_own_avatar_prepare(result),
+            PathFieldTarget::RoomPicture => {
+                if let Some(room_id) = pending.room_id {
+                    self.finish_room_avatar_prepare(room_id, result);
+                }
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn finish_drop_single_file(
+        &mut self,
+        id: u64,
+        target: DropFileTarget,
+        first_line: &str,
+        result: Result<Option<PathBuf>, &'static str>,
+    ) {
+        let Some(pending) = self.fs_queries.drop_single_file.as_ref() else {
+            return;
+        };
+        if pending.id != id || pending.target != target {
+            return;
+        }
+        let Some(pending) = self.fs_queries.drop_single_file.take() else {
+            return;
+        };
+        if self.modal_gen != pending.modal_gen {
+            return;
+        }
+        match target {
+            DropFileTarget::OwnProfile => self.finish_own_profile_drop(
+                pending.focus,
+                &pending.field_snapshot,
+                first_line,
+                result,
+            ),
+            DropFileTarget::RoomPicture => self.finish_room_picture_drop(
+                pending.focus,
+                &pending.field_snapshot,
+                first_line,
+                result,
+            ),
+            DropFileTarget::KeysImport => self.finish_keys_import_drop(
+                pending.focus,
+                &pending.field_snapshot,
+                first_line,
+                result,
+            ),
+        }
+        self.dirty = true;
+    }
+
+    fn report_path_field_error(&mut self, modal_gen: u64, target: PathFieldTarget, message: &str) {
+        if self.modal_gen != modal_gen {
+            return;
+        }
+        match target {
+            PathFieldTarget::OwnAvatar => {
+                if let Some(Modal::OwnProfile(form)) = &mut self.modal {
+                    form.notice = None;
+                    form.error = Some(message.to_owned());
+                }
+            }
+            PathFieldTarget::RoomPicture => {
+                if let Some(Modal::RoomInfo(info)) = &mut self.modal
+                    && let Some(SettingSubview::Picture { error, notice, .. }) =
+                        &mut info.setting_view
+                {
+                    *notice = None;
+                    *error = Some(message.to_owned());
+                }
+            }
+        }
+    }
+
+    fn report_avatar_prepare_error(
+        &mut self,
+        modal_gen: u64,
+        target: PathFieldTarget,
+        message: &str,
+    ) {
+        if self.modal_gen != modal_gen {
+            return;
+        }
+        match target {
+            PathFieldTarget::OwnAvatar => {
+                if let Some(Modal::OwnProfile(form)) = &mut self.modal
+                    && form.pending.is_none()
+                {
+                    form.busy = None;
+                    form.error = Some(message.to_owned());
+                }
+            }
+            PathFieldTarget::RoomPicture => {
+                if let Some(Modal::RoomInfo(info)) = &mut self.modal
+                    && info.pending.is_none()
+                {
+                    info.busy = None;
+                    if let Some(SettingSubview::Picture { error, notice, .. }) =
+                        &mut info.setting_view
+                    {
+                        *notice = None;
+                        *error = Some(message.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    fn report_drop_file_error(&mut self, modal_gen: u64, target: DropFileTarget, message: &str) {
+        if self.modal_gen != modal_gen {
+            return;
+        }
+        match target {
+            DropFileTarget::OwnProfile => {
+                if let Some(Modal::OwnProfile(form)) = &mut self.modal {
+                    form.notice = None;
+                    form.error = Some(message.to_owned());
+                }
+            }
+            DropFileTarget::RoomPicture => {
+                if let Some(Modal::RoomInfo(info)) = &mut self.modal
+                    && let Some(SettingSubview::Picture { error, notice, .. }) =
+                        &mut info.setting_view
+                {
+                    *notice = None;
+                    *error = Some(message.to_owned());
+                }
+            }
+            DropFileTarget::KeysImport => {
+                if let Some(Modal::Keys(popup)) = &mut self.modal
+                    && let KeysStage::Import(form) = &mut popup.stage
+                {
+                    form.error = Some(message.to_owned());
+                }
+            }
+        }
+    }
+
+    fn handle_failed_fs_query(&mut self, id: u64, busy: bool) {
+        const BUSY_TOAST: &str = "Too many slow disk checks are waiting; try again shortly";
+        const BUSY_MODAL: &str = "Too many slow disk checks are waiting; try again shortly.";
+
+        if self
+            .fs_queries
+            .upload_complete
+            .as_ref()
+            .is_some_and(|p| p.id == id)
+        {
+            self.fs_queries.upload_complete = None;
+            if busy {
+                self.show_toast(BUSY_TOAST);
+            }
+            self.dirty = true;
+        }
+        if self
+            .fs_queries
+            .upload_command
+            .as_ref()
+            .is_some_and(|p| p.id == id)
+        {
+            self.fs_queries.upload_command = None;
+            self.show_toast(if busy {
+                BUSY_TOAST
+            } else {
+                "Could not inspect that file"
+            });
+            self.dirty = true;
         }
         if self
             .fs_queries
@@ -355,29 +1129,164 @@ impl App {
             .is_some_and(|pending| pending.id == id)
         {
             self.fs_queries.pending_send = None;
-            self.show_toast("Could not check the attached files");
+            self.show_toast(if busy {
+                BUSY_TOAST
+            } else {
+                "Could not check the attached files"
+            });
+            self.dirty = true;
         }
-        if self.fs_queries.default_export_id == Some(id) {
-            self.fs_queries.default_export_id = None;
-            self.show_toast("Could not check the download folder");
+        if self
+            .fs_queries
+            .default_export
+            .as_ref()
+            .is_some_and(|p| p.id == id)
+        {
+            self.fs_queries.default_export = None;
+            self.show_toast(if busy {
+                BUSY_TOAST
+            } else {
+                "Could not check the download folder"
+            });
+            self.dirty = true;
         }
         if self
             .fs_queries
             .export_stat
             .as_ref()
-            .is_some_and(|(qid, _)| *qid == id)
+            .is_some_and(|p| p.id == id)
+            && let Some(pending) = self.fs_queries.export_stat.take()
         {
-            self.fs_queries.export_stat = None;
-            self.show_toast("Could not check the export path");
+            if self.modal_gen == pending.modal_gen
+                && let Some(Modal::Keys(popup)) = &mut self.modal
+                && let KeysStage::Export(form) = &mut popup.stage
+            {
+                form.error = Some(
+                    if busy {
+                        BUSY_MODAL
+                    } else {
+                        "Could not check the export path."
+                    }
+                    .to_owned(),
+                );
+            } else {
+                self.show_toast(if busy {
+                    BUSY_TOAST
+                } else {
+                    "Could not check the export path"
+                });
+            }
+            self.dirty = true;
         }
         if self
             .fs_queries
             .import_stat
             .as_ref()
-            .is_some_and(|(qid, _)| *qid == id)
+            .is_some_and(|p| p.id == id)
+            && let Some(pending) = self.fs_queries.import_stat.take()
         {
-            self.fs_queries.import_stat = None;
-            self.show_toast("Could not check the import file");
+            if self.modal_gen == pending.modal_gen
+                && let Some(Modal::Keys(popup)) = &mut self.modal
+                && let KeysStage::Import(form) = &mut popup.stage
+            {
+                form.error = Some(
+                    if busy {
+                        BUSY_MODAL
+                    } else {
+                        "Could not check the import file."
+                    }
+                    .to_owned(),
+                );
+            } else {
+                self.show_toast(if busy {
+                    BUSY_TOAST
+                } else {
+                    "Could not check the import file"
+                });
+            }
+            self.dirty = true;
+        }
+        if self
+            .fs_queries
+            .path_complete
+            .as_ref()
+            .is_some_and(|p| p.id == id)
+            && let Some(pending) = self.fs_queries.path_complete.take()
+        {
+            self.report_path_field_error(
+                pending.modal_gen,
+                pending.target,
+                if busy {
+                    BUSY_MODAL
+                } else {
+                    "Could not check that folder."
+                },
+            );
+            self.dirty = true;
+        }
+        if self
+            .fs_queries
+            .avatar_prepare
+            .as_ref()
+            .is_some_and(|p| p.id == id)
+            && let Some(pending) = self.fs_queries.avatar_prepare.take()
+        {
+            self.report_avatar_prepare_error(
+                pending.modal_gen,
+                pending.target,
+                if busy {
+                    BUSY_MODAL
+                } else {
+                    "Could not inspect that picture."
+                },
+            );
+            self.dirty = true;
+        }
+        if self
+            .fs_queries
+            .drop_single_file
+            .as_ref()
+            .is_some_and(|p| p.id == id)
+            && let Some(pending) = self.fs_queries.drop_single_file.take()
+        {
+            self.report_drop_file_error(
+                pending.modal_gen,
+                pending.target,
+                if busy {
+                    BUSY_MODAL
+                } else {
+                    "Could not inspect that path."
+                },
+            );
+            self.dirty = true;
+        }
+        if self
+            .fs_queries
+            .paste_paths
+            .as_ref()
+            .is_some_and(|p| p.id == id)
+        {
+            self.fs_queries.paste_paths = None;
+            self.show_toast(if busy {
+                BUSY_TOAST
+            } else {
+                "Could not inspect the pasted path"
+            });
+            self.dirty = true;
+        }
+        if self
+            .fs_queries
+            .saved_file
+            .as_ref()
+            .is_some_and(|p| p.id == id)
+        {
+            self.fs_queries.saved_file = None;
+            self.show_toast(if busy {
+                BUSY_TOAST
+            } else {
+                "Could not check the saved file"
+            });
+            self.dirty = true;
         }
     }
 }
@@ -388,10 +1297,12 @@ mod tests {
     use crate::config::Config;
     use crate::devices::KeysStage;
     use crate::input::{KeyCode, KeyModifiers};
+    use crate::manage::SettingSubview;
     use crate::matrix::{
-        DevicesCmd, MatrixCmd, MatrixEvent, MatrixHandle, RoomCategory, RoomSummary,
+        DevicesCmd, ManageCmd, MatrixCmd, MatrixEvent, MatrixHandle, RoomCategory, RoomSummary,
     };
     use crate::modal::Modal;
+    use crate::people::OwnProfilePopup;
 
     fn live_app() -> (App, tokio::sync::mpsc::UnboundedReceiver<MatrixCmd>) {
         let (handle, cmds) = MatrixHandle::for_test();
@@ -406,25 +1317,46 @@ mod tests {
         app.on_matrix(MatrixEvent::LoggedIn {
             user_id: "@alice:x".to_owned(),
         });
-        app.on_matrix(MatrixEvent::Rooms(vec![RoomSummary {
-            id: "!a:x".to_owned(),
-            name: "Room A".to_owned(),
-            category: RoomCategory::Room,
-            notifications: 0,
-            preview: None,
-            server_notifications: 0,
-            mention: false,
-            mentions: 0,
-            unread: false,
-            marked_unread: false,
-            avatar: None,
-            alias: None,
-            direct: false,
-            muted: false,
-            encrypted: true,
-            call_participants: 0,
-            lineage: Default::default(),
-        }]));
+        app.on_matrix(MatrixEvent::Rooms(vec![
+            RoomSummary {
+                id: "!a:x".to_owned(),
+                name: "Room A".to_owned(),
+                category: RoomCategory::Room,
+                notifications: 0,
+                preview: None,
+                server_notifications: 0,
+                mention: false,
+                mentions: 0,
+                unread: false,
+                marked_unread: false,
+                avatar: None,
+                alias: None,
+                direct: false,
+                muted: false,
+                encrypted: true,
+                call_participants: 0,
+                lineage: Default::default(),
+            },
+            RoomSummary {
+                id: "!b:x".to_owned(),
+                name: "Room B".to_owned(),
+                category: RoomCategory::Room,
+                notifications: 0,
+                preview: None,
+                server_notifications: 0,
+                mention: false,
+                mentions: 0,
+                unread: false,
+                marked_unread: false,
+                avatar: None,
+                alias: None,
+                direct: false,
+                muted: false,
+                encrypted: true,
+                call_participants: 0,
+                lineage: Default::default(),
+            },
+        ]));
         (app, cmds)
     }
 
@@ -439,6 +1371,15 @@ mod tests {
         dir
     }
 
+    fn tiny_png_bytes() -> Vec<u8> {
+        // Minimal valid 1x1 RGB PNG.
+        let mut out = Vec::new();
+        let img = image::RgbImage::from_pixel(1, 1, image::Rgb([10, 20, 30]));
+        img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .unwrap();
+        out
+    }
+
     /// With `async_fs_queries` enabled, `/upload` Tab completion, `/upload <file>` Enter,
     /// and `send_attachments` queue `FsQuery` work off the UI thread and drop stale replies
     /// if the user keeps typing before a reply returns (`A4-9`, `S-8`).
@@ -451,7 +1392,8 @@ mod tests {
         let (mut app, mut cmds) = live_app();
         while cmds.try_recv().is_ok() {}
 
-        // 1. Tab completion emits FsQuery without mutating composer synchronously.
+        // 1. Tab completion emits FsQuery without mutating composer synchronously, and shows
+        // a visible "Looking…" busy hint (`fs M3`).
         let prefix = format!("/upload {}/not", dir.display());
         app.composer.set_text(&prefix);
         assert!(app.attach_key(KeyCode::Tab, KeyModifiers::NONE));
@@ -460,6 +1402,7 @@ mod tests {
             prefix,
             "must not complete synchronously"
         );
+        assert_eq!(app.fs_busy_hint(), Some("Looking…"));
         let queries = app.take_fs_queries();
         assert_eq!(queries.len(), 1);
         let stale_query = queries.into_iter().next().unwrap();
@@ -490,6 +1433,7 @@ mod tests {
             "fresh completion reply must complete path, got {:?}",
             app.composer.text()
         );
+        assert_eq!(app.fs_busy_hint(), None);
 
         // 2. Enter on `/upload <path>` queues UploadCommand off-thread and attaches on reply.
         assert!(app.upload_command());
@@ -497,6 +1441,7 @@ mod tests {
             app.attachments().is_empty(),
             "upload_command must not stat synchronously when async_fs_queries is on"
         );
+        assert_eq!(app.fs_busy_hint(), Some("Checking file…"));
         let query = app.take_fs_queries().into_iter().next().unwrap();
         let reply = tokio::task::spawn_blocking(move || query.run())
             .await
@@ -506,6 +1451,7 @@ mod tests {
 
         // 3. Sending attached path file queues SendAttachmentsCheck off-thread and sends on reply.
         assert!(app.send_attachments());
+        assert_eq!(app.fs_busy_hint(), Some("Checking attached files…"));
         assert!(
             cmds.try_recv().is_err(),
             "send_attachments must wait for off-thread stat reply before sending"
@@ -529,11 +1475,110 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Key export/import filesystem stat checks queue `FsQuery` work off-thread and drop
-    /// stale replies if the user closes or edits the Keys modal before the stat returns.
+    /// fs M1: Typing into the composer (or switching compose mode) while `SendAttachmentsCheck`
+    /// runs MUST abort the send, keep the newly typed text intact, and show a toast asking the
+    /// user to press Enter again.
     #[tokio::test]
-    async fn keys_export_and_import_stat_checks_run_off_ui_thread_and_drop_stale_replies() {
-        let dir = temp_dir("keys");
+    async fn send_attachments_aborts_and_keeps_composer_if_text_changed_mid_check() {
+        let dir = temp_dir("m1-caption");
+        let file_path = dir.join("doc.txt");
+        std::fs::write(&file_path, b"payload").unwrap();
+
+        let (mut app, mut cmds) = live_app();
+        app.attach_files(vec![upload::check(&file_path).unwrap()]);
+        app.composer.set_text("look");
+        while cmds.try_recv().is_ok() {}
+
+        assert!(app.send_attachments());
+        let q = app.take_fs_queries().into_iter().next().unwrap();
+
+        // User keeps typing before the off-thread stat finishes.
+        app.composer.insert(" and this one is older");
+        let reply = tokio::task::spawn_blocking(move || q.run()).await.unwrap();
+        app.on_fs_reply(reply);
+
+        assert!(
+            cmds.try_recv().is_err(),
+            "SendFiles MUST NOT fire when composer changed mid-check"
+        );
+        assert_eq!(
+            app.composer.text(),
+            "look and this one is older",
+            "newly typed text MUST NOT be wiped"
+        );
+        assert_eq!(
+            app.attachments().len(),
+            1,
+            "attachment must remain attached"
+        );
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|(t, _)| t.contains("Press Enter again")),
+            "expected retry toast, got {:?}",
+            app.toast
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// fs M2: A hung `pending_send` check clears on removing the attachment, switching rooms,
+    /// or hitting `FS_QUERY_TIMEOUT` (2 s), so sending in any room is never wedged.
+    #[test]
+    fn pending_send_clears_on_attachment_removal_room_switch_and_timeout() {
+        let dir = temp_dir("m2-clear");
+        let file_a = dir.join("a.txt");
+        let file_b = dir.join("b.txt");
+        std::fs::write(&file_a, b"a").unwrap();
+        std::fs::write(&file_b, b"b").unwrap();
+
+        let (mut app, _cmds) = live_app();
+        app.attach_files(vec![upload::check(&file_a).unwrap()]);
+        assert!(app.send_attachments());
+        assert!(app.fs_queries.pending_send.is_some());
+        let _ = app.take_fs_queries();
+
+        // 1. Removing the attachment clears pending_send immediately.
+        app.remove_attachment(0);
+        assert!(app.fs_queries.pending_send.is_none());
+        assert_eq!(app.fs_busy_hint(), None);
+
+        // 2. Switching rooms clears pending_send immediately.
+        app.attach_files(vec![upload::check(&file_a).unwrap()]);
+        assert!(app.send_attachments());
+        assert!(app.fs_queries.pending_send.is_some());
+        let _ = app.take_fs_queries();
+        app.show_room(1);
+        assert!(
+            app.fs_queries.pending_send.is_none(),
+            "switching rooms must clear pending_send"
+        );
+
+        // 3. Timeout (2 s) clears pending_send with a truthful toast, allowing a retry.
+        app.attach_files(vec![upload::check(&file_b).unwrap()]);
+        assert!(app.send_attachments());
+        assert!(app.fs_queries.pending_send.is_some());
+        let started = app.fs_queries.pending_send.as_ref().unwrap().started_at;
+        let _ = app.take_fs_queries();
+        app.tick_fs_queries_at(started + FS_QUERY_TIMEOUT);
+        assert!(app.fs_queries.pending_send.is_none());
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|(t, _)| t.contains("does not answer")),
+            "expected timeout toast, got {:?}",
+            app.toast
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// fs L2 + fs M3: Closing Keys from `Status` cancels an in-flight `DefaultExportPath`, so
+    /// reopening Keys and receiving the late reply keeps the popup in `Status`. Also verifies
+    /// Keys busy states (`Checking path…`) and 2 s timeout errors on hung mounts.
+    #[tokio::test]
+    async fn keys_close_from_status_cancels_default_export_and_timeout_reports_error() {
+        let dir = temp_dir("keys-l2-m3");
         let existing_file = dir.join("backup.txt");
         std::fs::write(&existing_file, b"key data").unwrap();
 
@@ -542,24 +1587,34 @@ mod tests {
         app.open_modal(Modal::Keys(Box::default()));
         while cmds.try_recv().is_ok() {}
 
-        // 1. Entering Export stage queues DefaultExportPath off-thread.
+        // 1. Export -> Esc from Status -> reopen Keys -> late DefaultExportPath reply MUST NOT
+        // jump into Export!
         app.keys_click(crate::devices::Click::Export);
+        assert!(app.keys_fs_checking_default_export());
+        let late_q = app.take_fs_queries().into_iter().next().unwrap();
+        app.keys_click(crate::devices::Click::Cancel); // closes Keys from Status
+        assert!(app.modal.is_none());
+        assert!(!app.keys_fs_checking_default_export());
+        app.open_modal(Modal::Keys(Box::default()));
+        let late_reply = tokio::task::spawn_blocking(move || late_q.run())
+            .await
+            .unwrap();
+        app.on_fs_reply(late_reply);
         assert!(
             matches!(
                 &app.modal,
                 Some(Modal::Keys(p)) if matches!(p.stage, KeysStage::Status)
             ),
-            "Keys modal must stay in Status until DefaultExportPath reply arrives"
+            "late DefaultExportPath after closing from Status and reopening must stay in Status"
         );
-        let q1 = app.take_fs_queries().into_iter().next().unwrap();
-        let r1 = tokio::task::spawn_blocking(move || q1.run()).await.unwrap();
-        app.on_fs_reply(r1);
-        assert!(matches!(
-            &app.modal,
-            Some(Modal::Keys(p)) if matches!(p.stage, KeysStage::Export(_))
-        ));
 
-        // 2. Submitting export queues ExportStat; cancelling before reply drops stale reply.
+        // 2. Normal Export open -> submit Export -> ExportStat hangs -> 2 s timeout shows error.
+        app.keys_click(crate::devices::Click::Export);
+        let q_def = app.take_fs_queries().into_iter().next().unwrap();
+        let r_def = tokio::task::spawn_blocking(move || q_def.run())
+            .await
+            .unwrap();
+        app.on_fs_reply(r_def);
         if let Some(Modal::Keys(p)) = &mut app.modal
             && let KeysStage::Export(form) = &mut p.stage
         {
@@ -570,19 +1625,30 @@ mod tests {
             form.again.insert("correct-horse-battery");
         }
         app.keys_click(crate::devices::Click::Confirm);
-        assert!(cmds.try_recv().is_err());
-        let stale_export = app.take_fs_queries().into_iter().next().unwrap();
-        app.keys_click(crate::devices::Click::Cancel);
-        let stale_reply = tokio::task::spawn_blocking(move || stale_export.run())
-            .await
-            .unwrap();
-        app.on_fs_reply(stale_reply);
+        assert!(app.keys_fs_checking_export());
+        // Pressing Confirm again while checking must NOT queue a second query.
+        let qs = app.take_fs_queries();
+        assert_eq!(qs.len(), 1);
+        app.keys_click(crate::devices::Click::Confirm);
+        assert!(app.take_fs_queries().is_empty());
+        let started = app.fs_queries.export_stat.as_ref().unwrap().started_at;
+        app.tick_fs_queries_at(started + FS_QUERY_TIMEOUT);
+        assert!(!app.keys_fs_checking_export());
+        let err = match &app.modal {
+            Some(Modal::Keys(p)) => match &p.stage {
+                KeysStage::Export(form) => form.error.clone(),
+                _ => None,
+            },
+            _ => None,
+        };
         assert!(
-            cmds.try_recv().is_err(),
-            "stale ExportStat reply after Cancel must not dispatch ExportKeys"
+            err.as_deref()
+                .is_some_and(|e| e.contains("does not answer")),
+            "expected timeout error on Export form, got {err:?}"
         );
 
-        // 3. Submitting import on an existing file runs ImportStat off-thread then sends ImportKeys.
+        // 3. Normal Import succeeds after off-thread ImportStat.
+        app.keys_click(crate::devices::Click::Cancel);
         app.keys_click(crate::devices::Click::Import);
         if let Some(Modal::Keys(p)) = &mut app.modal
             && let KeysStage::Import(form) = &mut p.stage
@@ -592,7 +1658,7 @@ mod tests {
             form.passphrase.insert("passphrase");
         }
         app.keys_click(crate::devices::Click::Confirm);
-        assert!(cmds.try_recv().is_err());
+        assert!(app.keys_fs_checking_import());
         let q_import = app.take_fs_queries().into_iter().next().unwrap();
         let r_import = tokio::task::spawn_blocking(move || q_import.run())
             .await
@@ -604,21 +1670,268 @@ mod tests {
                 imported = true;
             }
         }
+        assert!(imported, "ImportKeys must fire after ImportStat succeeds");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// fs M4 (S-8): OwnProfile avatar field and RoomInfo Picture subview complete paths and
+    /// validate/decode avatars off the UI thread, drop stale replies, and time out cleanly.
+    #[tokio::test]
+    async fn own_profile_and_room_picture_path_fields_run_off_ui_thread() {
+        let dir = temp_dir("m4-avatar");
+        let png = dir.join("face.png");
+        std::fs::write(&png, tiny_png_bytes()).unwrap();
+
+        let (mut app, mut cmds) = live_app();
+        while cmds.try_recv().is_ok() {}
+
+        // 1. OwnProfile Tab completion runs off-thread with "Looking…" notice.
+        let mut popup = OwnProfilePopup::new(Some("@alice:x".to_owned()), None);
+        let prefix = format!("{}/fac", dir.display());
+        popup.avatar_path.set(&prefix);
+        popup.set_focus(OwnProfilePopup::AVATAR_PATH);
+        app.open_modal(Modal::OwnProfile(popup));
+
+        app.on_own_profile_key(KeyCode::Tab, KeyModifiers::NONE);
+        if let Some(Modal::OwnProfile(form)) = &app.modal {
+            assert_eq!(form.avatar_path.as_str(), prefix);
+            assert_eq!(form.notice.as_deref(), Some("Looking…"));
+        } else {
+            panic!("expected OwnProfile modal");
+        }
+        let q = app.take_fs_queries().into_iter().next().unwrap();
+        let r = tokio::task::spawn_blocking(move || q.run()).await.unwrap();
+        app.on_fs_reply(r);
+        if let Some(Modal::OwnProfile(form)) = &app.modal {
+            assert!(
+                form.avatar_path.as_str().ends_with("face.png"),
+                "expected completed path, got {:?}",
+                form.avatar_path.as_str()
+            );
+        }
+
+        // 2. OwnProfile submit runs validate_avatar_path/prepare off-thread with busy notice.
+        app.click_own_profile_slot(OwnProfilePopup::SET_AVATAR);
         assert!(
-            imported,
-            "ImportKeys must fire after ImportStat confirms regular file"
+            cmds.try_recv().is_err(),
+            "must not upload before off-thread prepare"
+        );
+        if let Some(Modal::OwnProfile(form)) = &app.modal {
+            assert_eq!(form.busy, Some("Checking picture…"));
+        }
+        let q = app.take_fs_queries().into_iter().next().unwrap();
+        let r = tokio::task::spawn_blocking(move || q.run()).await.unwrap();
+        app.on_fs_reply(r);
+        let mut set_own = false;
+        while let Ok(cmd) = cmds.try_recv() {
+            if matches!(cmd, MatrixCmd::SetOwnAvatar { .. }) {
+                set_own = true;
+            }
+        }
+        assert!(
+            set_own,
+            "SetOwnAvatar must fire after AvatarPrepare succeeds"
         );
 
-        // 4. Privacy check: Debug output of FsQueryState never prints paths or room IDs.
-        let dbg = format!("{:?}", app.fs_queries);
+        // 3. RoomInfo Picture subview Tab completion + submit run off-thread.
+        let mut info =
+            crate::manage::InfoPopup::new("!a:x", "Room A", crate::model::RoomKind::Room);
+        info.details = Some(crate::matrix::RoomDetails {
+            name: "Room A".to_owned(),
+            settings_power: crate::matrix::RoomSettingsPower {
+                can_avatar: true,
+                ..Default::default()
+            },
+            ..crate::matrix::RoomDetails::default()
+        });
+        info.setting_view = Some(SettingSubview::Picture {
+            path: crate::lineedit::LineEdit::from(prefix.clone()),
+            focus: 0,
+            error: None,
+            notice: None,
+            picked: None,
+        });
+        app.open_modal(Modal::RoomInfo(Box::new(info)));
+        app.on_manage_key(KeyCode::Tab, KeyModifiers::NONE);
+        let q = app.take_fs_queries().into_iter().next().unwrap();
+        let r = tokio::task::spawn_blocking(move || q.run()).await.unwrap();
+        app.on_fs_reply(r);
+        if let Some(Modal::RoomInfo(info)) = &app.modal
+            && let Some(SettingSubview::Picture { path, .. }) = &info.setting_view
+        {
+            assert!(path.as_str().ends_with("face.png"));
+        } else {
+            panic!("expected RoomInfo Picture subview");
+        }
+
+        // Submit room picture -> queues AvatarPrepare -> emits SetRoomAvatar.
+        app.on_manage_key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(cmds.try_recv().is_err());
+        let q = app.take_fs_queries().into_iter().next().unwrap();
+        let r = tokio::task::spawn_blocking(move || q.run()).await.unwrap();
+        app.on_fs_reply(r);
+        let mut set_room = false;
+        while let Ok(cmd) = cmds.try_recv() {
+            if matches!(cmd, MatrixCmd::Manage(ManageCmd::SetRoomAvatar { .. })) {
+                set_room = true;
+            }
+        }
         assert!(
-            !dbg.contains("backup.txt"),
-            "FsQueryState Debug leaked filename: {dbg}"
+            set_room,
+            "SetRoomAvatar must fire after AvatarPrepare succeeds"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// fs L1: Pasting path-like text into the composer and opening an already-saved file both
+    /// run off the UI thread (while plain text pastes stay instant and synchronous).
+    #[tokio::test]
+    async fn paste_paths_and_open_saved_file_run_off_ui_thread() {
+        let dir = temp_dir("l1-paste-open");
+        let file_path = dir.join("report.pdf");
+        std::fs::write(&file_path, b"%PDF-1.4").unwrap();
+
+        let (mut app, mut cmds) = live_app();
+        while cmds.try_recv().is_ok() {}
+
+        // 1. Plain text paste never spawns an FsQuery.
+        app.on_event(crate::input::InputEvent::Paste("hello world".to_owned()));
+        assert!(app.take_fs_queries().is_empty());
+        assert_eq!(app.composer.text(), "hello world");
+        app.composer.take();
+
+        // 2. Path-like paste of an existing file queues PastePaths and attaches on reply.
+        let pasted = file_path.display().to_string();
+        app.on_event(crate::input::InputEvent::Paste(pasted.clone()));
+        assert!(app.attachments().is_empty(), "must not stat synchronously");
+        assert!(app.composer.is_empty());
+        let q = app.take_fs_queries().into_iter().next().unwrap();
+        let r = tokio::task::spawn_blocking(move || q.run()).await.unwrap();
+        app.on_fs_reply(r);
+        assert_eq!(app.attachments().len(), 1);
+
+        // 3. Path-like paste of a non-existent path falls back to inserting text on reply.
+        let missing = format!("{}/does-not-exist.txt", dir.display());
+        app.on_event(crate::input::InputEvent::Paste(missing.clone()));
+        assert!(app.composer.is_empty());
+        let q = app.take_fs_queries().into_iter().next().unwrap();
+        let r = tokio::task::spawn_blocking(move || q.run()).await.unwrap();
+        app.on_fs_reply(r);
+        assert_eq!(app.composer.text(), missing);
+
+        // 4. Opening a previously saved file stats `path.exists()` off-thread via CheckSavedFile.
+        let att = Attachment {
+            key: "mxc://x/abc".to_owned(),
+            kind: crate::model::MediaKind::File,
+            source: Box::new(matrix_sdk::ruma::events::room::MediaSource::Plain(
+                matrix_sdk::ruma::OwnedMxcUri::from("mxc://x/abc"),
+            )),
+            name: "report.pdf".to_owned(),
+            size: Some(8),
+            audio: None,
+            mime: Some("application/pdf".to_owned()),
+        };
+        app.saved.insert(att.key.clone(), file_path.clone());
+        app.save_file_for(att, true, "o");
+        assert!(
+            app.take_os_requests().is_empty(),
+            "must not call path.exists() synchronously on the UI thread"
+        );
+        let q = app.take_fs_queries().into_iter().next().unwrap();
+        let r = tokio::task::spawn_blocking(move || q.run()).await.unwrap();
+        app.on_fs_reply(r);
+        let reqs = app.take_os_requests();
+        assert!(
+            reqs.iter().any(
+                |req| matches!(req, crate::app::OsRequest::Open(p) if p.ends_with("report.pdf"))
+            ),
+            "existing saved file must open after CheckSavedFile reply, got {reqs:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// fs L3: Non-vacuous privacy check while `FsQueryState` slots (`export_stat`, `pending_send`
+    /// with secret room ID and caption, `path_complete`, `avatar_prepare`, `saved_file`) AND the
+    /// `outbox` hold real sensitive paths/captions/IDs, plus `handle_failed_fs_query` coverage for
+    /// both `Failed` and `Busy`.
+    #[test]
+    fn privacy_debug_redacts_populated_slots_and_failed_or_busy_clears_every_slot() {
+        let dir = temp_dir("l3-privacy-failed");
+        let secret_file = dir.join("top-secret-payroll-2026.txt");
+        std::fs::write(&secret_file, b"secret").unwrap();
+
+        let (mut app, _cmds) = live_app();
+        app.attach_files(vec![upload::check(&secret_file).unwrap()]);
+        app.composer.set_text("confidential-salary-caption");
+        assert!(app.send_attachments());
+
+        app.open_modal(Modal::Keys(Box::default()));
+        app.keys_click(crate::devices::Click::Export);
+        // Populate export_stat directly in Export stage as well.
+        app.fs_queries.export_stat = Some(PendingKeysStat {
+            id: 777,
+            started_at: Instant::now(),
+            modal_gen: app.modal_gen,
+            path: secret_file.clone(),
+        });
+
+        // Format Debug WHILE slots and outbox are populated with real secret paths/captions/IDs!
+        let state_dbg = format!("{:?}", app.fs_queries);
+        let outbox_dbg = format!("{:?}", app.fs_queries.outbox);
+        for (label, dbg) in [("FsQueryState", &state_dbg), ("outbox", &outbox_dbg)] {
+            assert!(
+                !dbg.contains("top-secret-payroll-2026"),
+                "{label} Debug leaked secret path: {dbg}"
+            );
+            assert!(
+                !dbg.contains("confidential-salary-caption"),
+                "{label} Debug leaked secret caption: {dbg}"
+            );
+            assert!(!dbg.contains("!a:x"), "{label} Debug leaked room ID: {dbg}");
+        }
+        assert!(
+            state_dbg.contains("pending_send: true"),
+            "sanity: pending_send must actually be populated during privacy assertion: {state_dbg}"
         );
         assert!(
-            !dbg.contains("!a:x"),
-            "FsQueryState Debug leaked room ID: {dbg}"
+            state_dbg.contains("export_stat: true"),
+            "sanity: export_stat must actually be populated during privacy assertion: {state_dbg}"
         );
+        assert!(
+            !app.fs_queries.outbox.is_empty(),
+            "sanity: outbox must actually be populated during privacy assertion"
+        );
+
+        // `Failed` reply clears matching slot and shows truthful toast.
+        let send_id = app.fs_queries.pending_send.as_ref().unwrap().id;
+        app.on_fs_reply(FsReply::failed(send_id));
+        assert!(app.fs_queries.pending_send.is_none());
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|(t, _)| t.contains("Could not check the attached files")),
+            "got {:?}",
+            app.toast
+        );
+
+        // `Busy` reply clears matching slot and shows truthful busy toast.
+        let def_id = app.fs_queries.default_export.as_ref().unwrap().id;
+        app.on_fs_reply(FsReply::busy(def_id));
+        assert!(app.fs_queries.default_export.is_none());
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|(t, _)| t.contains("Too many slow disk checks")),
+            "got {:?}",
+            app.toast
+        );
+
+        // `Failed` on export_stat clears slot and notifies.
+        app.on_fs_reply(FsReply::failed(777));
+        assert!(app.fs_queries.export_stat.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -380,7 +380,11 @@ impl App {
             return;
         };
         match (&mut popup.stage, click) {
-            (KeysStage::Status, Click::Cancel) => self.modal = None,
+            (KeysStage::Status, Click::Cancel) => {
+                self.modal = None;
+                self.bump_modal_gen();
+                self.fs_queries.clear_keys();
+            }
             (KeysStage::Status, Click::RecoveryKey) => {
                 if wants_recovery_key(self.verify.security) {
                     self.open_modal(Modal::Recovery(RecoveryForm::default()));
@@ -394,13 +398,20 @@ impl App {
                 self.show_toast(crate::platform::BROWSER_KEYS_UNAVAILABLE);
             }
             (KeysStage::Status, Click::Export) => {
+                if self.fs_queries.default_export.is_some() {
+                    return;
+                }
                 let download_dir = download_dir.unwrap_or_default();
                 let date = crate::time::Zone::Local
                     .now()
                     .strftime("%Y-%m-%d")
                     .to_string();
                 let id = self.fs_queries.alloc_id();
-                self.fs_queries.default_export_id = Some(id);
+                self.fs_queries.default_export = Some(super::fs_query::PendingDefaultExport {
+                    id,
+                    started_at: crate::time::Instant::now(),
+                    modal_gen: self.modal_gen,
+                });
                 self.dispatch_fs_query(super::fs_query::FsQuery {
                     id,
                     kind: super::fs_query::FsQueryKind::DefaultExportPath { download_dir, date },
@@ -418,18 +429,34 @@ impl App {
             }
             (KeysStage::Export(_), Click::Confirm) => self.submit_export(),
             (KeysStage::Import(_), Click::Confirm) => self.submit_import(),
-            (KeysStage::Status, Click::SetUpRecovery) => self.recovery_start(false),
-            (KeysStage::Status, Click::ResetRecoveryKey) => self.recovery_start(true),
+            (KeysStage::Status, Click::SetUpRecovery) => {
+                self.fs_queries.clear_keys();
+                self.recovery_start(false);
+            }
+            (KeysStage::Status, Click::ResetRecoveryKey) => {
+                self.fs_queries.clear_keys();
+                self.recovery_start(true);
+            }
             (KeysStage::SetUp(_) | KeysStage::Key(_), _) => self.recovery_click(click),
             _ => {}
         }
     }
 
     pub(super) fn finish_default_export_path(&mut self, id: u64, path: &std::path::Path) {
-        if self.fs_queries.default_export_id != Some(id) {
+        if self
+            .fs_queries
+            .default_export
+            .as_ref()
+            .is_none_or(|pending| pending.id != id)
+        {
             return;
         }
-        self.fs_queries.default_export_id = None;
+        let Some(pending) = self.fs_queries.default_export.take() else {
+            return;
+        };
+        if self.modal_gen != pending.modal_gen {
+            return;
+        }
         if let Some(Modal::Keys(popup)) = &mut self.modal
             && matches!(popup.stage, KeysStage::Status)
         {
@@ -441,6 +468,9 @@ impl App {
     /// Checks what was typed and has the worker write the key file. The passphrase
     /// leaves the form as it is sent.
     fn submit_export(&mut self) {
+        if self.fs_queries.export_stat.is_some() {
+            return;
+        }
         let download_dir = self.download_dir();
         let Some(Modal::Keys(popup)) = &mut self.modal else {
             return;
@@ -456,8 +486,14 @@ impl App {
             form.focus = 0;
             return;
         };
+        form.error = None;
         let id = self.fs_queries.alloc_id();
-        self.fs_queries.export_stat = Some((id, path.clone()));
+        self.fs_queries.export_stat = Some(super::fs_query::PendingKeysStat {
+            id,
+            started_at: crate::time::Instant::now(),
+            modal_gen: self.modal_gen,
+            path: path.clone(),
+        });
         self.dispatch_fs_query(super::fs_query::FsQuery {
             id,
             kind: super::fs_query::FsQueryKind::ExportStat { path },
@@ -465,14 +501,21 @@ impl App {
     }
 
     pub(super) fn finish_export_stat(&mut self, id: u64, is_dir: bool, exists: bool) {
-        let Some((pending_id, expected_path)) = self.fs_queries.export_stat.as_ref() else {
-            return;
-        };
-        if *pending_id != id {
+        if self
+            .fs_queries
+            .export_stat
+            .as_ref()
+            .is_none_or(|pending| pending.id != id)
+        {
             return;
         }
-        let expected_path = expected_path.clone();
-        self.fs_queries.export_stat = None;
+        let Some(pending) = self.fs_queries.export_stat.take() else {
+            return;
+        };
+        if self.modal_gen != pending.modal_gen {
+            return;
+        }
+        let expected_path = pending.path;
         let download_dir = self.download_dir();
         let request = self.devices.next_request + 1;
         let Some(Modal::Keys(popup)) = &mut self.modal else {
@@ -534,6 +577,9 @@ impl App {
     }
 
     fn submit_import(&mut self) {
+        if self.fs_queries.import_stat.is_some() {
+            return;
+        }
         let download_dir = self.download_dir();
         let Some(Modal::Keys(popup)) = &mut self.modal else {
             return;
@@ -549,8 +595,14 @@ impl App {
             form.focus = 0;
             return;
         };
+        form.error = None;
         let id = self.fs_queries.alloc_id();
-        self.fs_queries.import_stat = Some((id, path.clone()));
+        self.fs_queries.import_stat = Some(super::fs_query::PendingKeysStat {
+            id,
+            started_at: crate::time::Instant::now(),
+            modal_gen: self.modal_gen,
+            path: path.clone(),
+        });
         self.dispatch_fs_query(super::fs_query::FsQuery {
             id,
             kind: super::fs_query::FsQueryKind::ImportStat { path },
@@ -562,14 +614,21 @@ impl App {
         id: u64,
         outcome: super::fs_query::ImportStatOutcome,
     ) {
-        let Some((pending_id, expected_path)) = self.fs_queries.import_stat.as_ref() else {
-            return;
-        };
-        if *pending_id != id {
+        if self
+            .fs_queries
+            .import_stat
+            .as_ref()
+            .is_none_or(|pending| pending.id != id)
+        {
             return;
         }
-        let expected_path = expected_path.clone();
-        self.fs_queries.import_stat = None;
+        let Some(pending) = self.fs_queries.import_stat.take() else {
+            return;
+        };
+        if self.modal_gen != pending.modal_gen {
+            return;
+        }
+        let expected_path = pending.path;
         let download_dir = self.download_dir();
         let request = self.devices.next_request + 1;
         let Some(Modal::Keys(popup)) = &mut self.modal else {
@@ -668,13 +727,13 @@ impl App {
                 &mut form.focus,
                 ExportForm::SLOTS,
                 ExportForm::FIELDS,
-                form.request.is_some(),
+                form.request.is_some() || self.fs_queries.export_stat.is_some(),
             ),
             KeysStage::Import(form) => (
                 &mut form.focus,
                 ImportForm::SLOTS,
                 ImportForm::FIELDS,
-                form.request.is_some(),
+                form.request.is_some() || self.fs_queries.import_stat.is_some(),
             ),
         };
         let step = |focus: &mut usize, delta: isize| {
@@ -753,7 +812,9 @@ impl App {
                 SessionStage::List | SessionStage::Rename(_) | SessionStage::SignOut(_) => {}
             },
             Some(Modal::Keys(popup)) => match &mut popup.stage {
-                KeysStage::Export(form) if form.request.is_none() => {
+                KeysStage::Export(form)
+                    if form.request.is_none() && self.fs_queries.export_stat.is_none() =>
+                {
                     if let Some(field) = form.field_mut(slot) {
                         if let Some(col) = rel_col {
                             field.place(col, slot > 0);
@@ -761,7 +822,9 @@ impl App {
                         form.focus = slot;
                     }
                 }
-                KeysStage::Import(form) if form.request.is_none() => {
+                KeysStage::Import(form)
+                    if form.request.is_none() && self.fs_queries.import_stat.is_none() =>
+                {
                     if let Some(field) = form.field_mut(slot) {
                         if let Some(col) = rel_col {
                             field.place(col, slot > 0);
@@ -813,12 +876,20 @@ impl App {
                 SessionStage::List | SessionStage::Rename(_) | SessionStage::SignOut(_) => None,
             },
             Some(Modal::Keys(popup)) => match &mut popup.stage {
-                KeysStage::Export(form) if form.request.is_none() && form.focus > 0 => {
+                KeysStage::Export(form)
+                    if form.request.is_none()
+                        && self.fs_queries.export_stat.is_none()
+                        && form.focus > 0 =>
+                {
                     form.error = None;
                     let slot = form.focus;
                     form.field_mut(slot)
                 }
-                KeysStage::Import(form) if form.request.is_none() && form.focus == 1 => {
+                KeysStage::Import(form)
+                    if form.request.is_none()
+                        && self.fs_queries.import_stat.is_none()
+                        && form.focus == 1 =>
+                {
                     form.error = None;
                     Some(&mut form.passphrase)
                 }
@@ -859,21 +930,44 @@ impl App {
                 SessionStage::List | SessionStage::Rename(_) | SessionStage::SignOut(_) => {}
             },
             Some(Modal::Keys(popup)) => match &mut popup.stage {
-                KeysStage::Export(form) if form.request.is_none() && form.focus == 0 => {
+                KeysStage::Export(form)
+                    if form.request.is_none()
+                        && self.fs_queries.export_stat.is_none()
+                        && form.focus == 0 =>
+                {
                     form.path.paste(first_line);
                     form.error = None;
                 }
-                KeysStage::Import(form) if form.request.is_none() && form.focus == 0 => {
-                    let dropped = crate::upload::dropped_files(text)
-                        .filter(|files| files.len() == 1)
-                        .and_then(|mut files| files.pop());
-                    if let Some(file) = dropped {
-                        form.path.set(crate::files::display(&file));
-                        form.focus = 1;
+                KeysStage::Import(form)
+                    if form.request.is_none()
+                        && self.fs_queries.import_stat.is_none()
+                        && form.focus == 0 =>
+                {
+                    if !self.platform.is_browser() && crate::upload::looks_like_dropped_paths(text)
+                    {
+                        let snapshot = form.path.as_str().to_owned();
+                        form.error = None;
+                        let id = self.fs_queries.alloc_id();
+                        self.fs_queries.drop_single_file = Some(super::fs_query::PendingDropFile {
+                            id,
+                            started_at: crate::time::Instant::now(),
+                            modal_gen: self.modal_gen,
+                            target: super::fs_query::DropFileTarget::KeysImport,
+                            focus: 0,
+                            field_snapshot: snapshot,
+                        });
+                        self.dispatch_fs_query(super::fs_query::FsQuery {
+                            id,
+                            kind: super::fs_query::FsQueryKind::DropSingleFile {
+                                target: super::fs_query::DropFileTarget::KeysImport,
+                                full_text: text.to_owned(),
+                                first_line: first_line.to_owned(),
+                            },
+                        });
                     } else {
                         form.path.paste(first_line);
+                        form.error = None;
                     }
-                    form.error = None;
                 }
                 KeysStage::Key(shown) => {
                     if let Some(save) = &mut shown.save
@@ -891,6 +985,37 @@ impl App {
             },
             _ => {}
         }
+    }
+
+    pub(super) fn finish_keys_import_drop(
+        &mut self,
+        focus: usize,
+        field_snapshot: &str,
+        first_line: &str,
+        result: Result<Option<std::path::PathBuf>, &'static str>,
+    ) {
+        if self.fs_queries.import_stat.is_some() {
+            return;
+        }
+        let Some(Modal::Keys(popup)) = &mut self.modal else {
+            return;
+        };
+        let KeysStage::Import(form) = &mut popup.stage else {
+            return;
+        };
+        if form.request.is_some() || form.focus != focus || form.path.as_str() != field_snapshot {
+            return;
+        }
+        match result {
+            Ok(Some(file)) => {
+                form.path.set(crate::files::display(&file));
+                form.focus = 1;
+            }
+            Ok(None) | Err(_) => {
+                form.path.paste(first_line);
+            }
+        }
+        form.error = None;
     }
 
     // ----- worker events --------------------------------------------------------------

@@ -978,6 +978,14 @@ impl App {
         if matches!(&self.drafts.seen, Some(((room, _), _)) if room == room_id) {
             self.drafts.seen = None;
         }
+        if self
+            .fs_queries
+            .pending_send
+            .as_ref()
+            .is_some_and(|pending| pending.room_id == room_id)
+        {
+            self.fs_queries.pending_send = None;
+        }
         self.forget_big_uploads(room_id);
         self.attach.forget_room_with(room_id, &self.big_uploads);
         self.forget_room_marks(room_id);

@@ -103,6 +103,34 @@ fn existing_files<'a>(words: impl Iterator<Item = &'a str>) -> Option<Vec<PathBu
     (!paths.is_empty()).then_some(paths)
 }
 
+/// Pure syntactic pre-check for [`dropped_files`]: returns `true` only when `text` could
+/// possibly parse as one or more absolute / `~/` / `file:` paths, without touching the
+/// filesystem (`fs L1`). Normal text pastes skip off-thread statting completely.
+pub fn looks_like_dropped_paths(text: &str) -> bool {
+    let text = text.trim();
+    if text.is_empty() || text.len() > MAX_DROP_TEXT || text.contains('\0') {
+        return false;
+    }
+    let all_paths = |words: &[&str]| {
+        !words.is_empty()
+            && words.len() <= MAX_DROP_FILES
+            && words.iter().all(|w| dropped_path(w).is_some())
+    };
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if all_paths(&lines) {
+        return true;
+    }
+    let Some(words) = shell_words(text) else {
+        return false;
+    };
+    let word_refs: Vec<&str> = words.iter().map(String::as_str).collect();
+    all_paths(&word_refs)
+}
+
 /// The files a paste stands for, if it consists of nothing but the paths of existing
 /// files: what a terminal types when files are dropped on it (one per line or
 /// separated by spaces, plain, quoted, backslash-escaped or as `file://` addresses).

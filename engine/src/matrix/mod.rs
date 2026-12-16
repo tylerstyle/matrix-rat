@@ -3807,7 +3807,7 @@ impl Worker {
                             self.emit(MatrixEvent::CaughtUp);
                         }
                     }
-                    report = history.next() => history.on_report(report).await,
+                    report = history.next() => history.on_report(report),
                     Some(_) = recovery_states.next() => {
                         self.emit(MatrixEvent::Recovery(verify::recovery_here(client).await));
                     }
@@ -3957,6 +3957,9 @@ impl Worker {
                         break SessionEnd::LoggedOut;
                     }
                     Some(MatrixCmd::NudgeSync) => {
+                        // Browser refocus / nudge: flush any held timeline snapshot at
+                        // once instead of waiting on a clamped background timer (`Pass 2 nit`).
+                        timelines.flush_open_timeline();
                         if !sync_paused {
                             let current = sync.state().get();
                             // A start that waits for its pause comes now; what failed

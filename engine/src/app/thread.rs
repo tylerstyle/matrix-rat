@@ -260,6 +260,7 @@ impl App {
         // A recording begun in the room ends and waits there, at once; a waiting note
         // previewing in the room composer stops too (timeline playback stays on).
         self.close_timeline_viewer();
+        self.fs_queries.pending_send = None;
         self.stop_recording();
         self.stop_draft_audio();
         // The room's unsent text goes to the store while it still is the open draft.
@@ -326,6 +327,7 @@ impl App {
             return;
         }
         self.close_timeline_viewer();
+        self.fs_queries.pending_send = None;
         self.stop_recording();
         self.stop_draft_audio();
         self.save_draft();
@@ -398,6 +400,7 @@ impl App {
         let Some(view) = self.threads.open.take() else {
             return false;
         };
+        self.fs_queries.pending_send = None;
         self.cancel_pending_jump();
         self.repaint = true;
         self.cancel_compose();

@@ -102,9 +102,57 @@ impl App {
         if !self.platform.is_browser()
             && open
             && let Some(path) = self.saved.get(&file.key).cloned()
-            && path.exists()
         {
-            self.open_saved(&path);
+            let id = self.fs_queries.alloc_id();
+            self.fs_queries.saved_file = Some(super::fs_query::PendingSavedFile {
+                id,
+                started_at: crate::time::Instant::now(),
+                path: path.clone(),
+                file,
+                again: again.to_owned(),
+            });
+            self.dispatch_fs_query(super::fs_query::FsQuery {
+                id,
+                kind: super::fs_query::FsQueryKind::CheckSavedFile { path },
+            });
+            return;
+        }
+        self.continue_save_file_for(file, open, again);
+    }
+
+    pub(super) fn finish_check_saved_file(&mut self, id: u64, exists: bool) {
+        if self
+            .fs_queries
+            .saved_file
+            .as_ref()
+            .is_none_or(|pending| pending.id != id)
+        {
+            return;
+        }
+        let Some(pending) = self.fs_queries.saved_file.take() else {
+            return;
+        };
+        if self.logged_out {
+            return;
+        }
+        if exists {
+            self.open_saved(&pending.path);
+        } else {
+            if self.saved.get(&pending.file.key) == Some(&pending.path) {
+                self.saved.remove(&pending.file.key);
+            }
+            self.continue_save_file_for(pending.file, true, &pending.again);
+        }
+        self.dirty = true;
+    }
+
+    fn continue_save_file_for(&mut self, file: Attachment, open: bool, again: &str) {
+        if self.is_demo() {
+            self.show_toast("Not connected to an account");
+            return;
+        }
+        if !self.worker_live() {
+            self.show_toast("Not connected; try again once reconnected");
             return;
         }
         if self.saving.contains(&file.key) {

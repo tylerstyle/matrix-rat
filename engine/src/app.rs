@@ -59,7 +59,7 @@ mod voice;
 pub use attach::AttachState;
 pub(crate) use attach::Scope;
 #[cfg(not(target_family = "wasm"))]
-pub use fs_query::FsReply;
+pub use fs_query::{FS_QUERY_TIMEOUT, FsKindKey, FsQuery, FsReply};
 pub(crate) use media::ViewerNav;
 pub use playback::{AudioState, AudioView};
 pub use text_field::{EnterHint, TextFocus, TextKind};
@@ -691,6 +691,9 @@ pub struct App {
     worker_restart_requested: bool,
     /// Cancellable background filesystem queries (`/upload`, key export/import stat checks).
     fs_queries: fs_query::FsQueryState,
+    /// Monotonic generation bumped whenever a modal opens, closes, or is replaced so late
+    /// modal-scoped background filesystem replies never apply to a reopened modal (`fs L2`).
+    modal_gen: u64,
     /// Bounded queue of `(request_id, active text target)` pairs recorded when async
     /// `OsRequest::ReadClipboard { id }` calls were issued, so late or out-of-order
     /// clipboard reads are matched by ID, never mis-paired after a dropped/hung read,
@@ -1294,6 +1297,7 @@ impl App {
             worker_restarted: false,
             worker_restart_requested: false,
             fs_queries: fs_query::FsQueryState::default(),
+            modal_gen: 0,
             pending_pastes: std::collections::VecDeque::new(),
             next_paste_id: 1,
             rooms,
@@ -3923,6 +3927,7 @@ impl App {
     /// for another room or for none: the typing notice is taken back, the unsent text
     /// goes to the store and waits with the room, an edit is given up.
     fn leave_open_room(&mut self) {
+        self.fs_queries.pending_send = None;
         // What plays belongs to the room (a video played from the gallery is the
         // gallery's). A recording ends here and waits in the conversation it was
         // begun in.
@@ -5884,8 +5889,14 @@ impl App {
         }
         self.composer.set_selection(None);
         self.help_open = false;
+        self.bump_modal_gen();
+        self.fs_queries.clear_modal();
         self.modal = Some(modal);
         self.prune_pending_pastes();
+    }
+
+    pub(super) fn bump_modal_gen(&mut self) {
+        self.modal_gen = self.modal_gen.wrapping_add(1);
     }
 
     fn send_matrix(&self, command: MatrixCmd) {
@@ -5998,6 +6009,7 @@ impl App {
     /// running login, and an idle re-authenticate form offers to log out instead (or takes
     /// the offer back).
     fn close_modal(&mut self) {
+        let had_modal = self.modal.is_some();
         match &mut self.modal {
             // Opening the saved session again cannot be stopped (the worker is not
             // waiting for a login then): what comes of it replaces the form.
@@ -6060,6 +6072,10 @@ impl App {
             Some(Modal::Keywords(_)) => self.keywords_escape(),
             Some(Modal::Saved(_)) => self.saved_escape(),
             None => {}
+        }
+        if had_modal && self.modal.is_none() {
+            self.bump_modal_gen();
+            self.fs_queries.clear_modal();
         }
         self.prune_pending_pastes();
     }
@@ -7897,7 +7913,7 @@ impl App {
         }
         self.cancel_pending_jump();
         // Files dropped on the terminal arrive as a paste of their paths.
-        if self.attach_pasted(&text) {
+        if self.attach_pasted(&text, first_line) {
             return;
         }
         match self.focus {
@@ -8626,6 +8642,7 @@ impl App {
 
     pub fn on_tick(&mut self) {
         self.date_tick();
+        self.tick_fs_queries();
         self.verify_tick();
         // Also after a window closed by itself (`on_event` sees the others close).
         self.gallery_back();
@@ -8698,54 +8715,6 @@ pub(super) fn format_completion_options(options: &[String]) -> Option<String> {
         choices.push_str(&format!("  … and {} more", options.len() - shown));
     }
     Some(choices)
-}
-
-/// Outcome of Tab-completing a single-file [`LineEdit`] path field.
-pub(super) enum PathCompleteResult {
-    /// Empty input: caller falls through to normal Tab navigation.
-    Empty,
-    /// Matched one or more candidates (updates `field` when `changed` is true).
-    Handled {
-        notice: Option<String>,
-        changed: bool,
-        has_options: bool,
-    },
-    /// Nothing on disk matched.
-    NoMatch,
-}
-
-/// Tab-completes a single-file path input via [`crate::upload::complete`].
-pub(super) fn complete_path_field(field: &mut LineEdit) -> PathCompleteResult {
-    let current = field.as_str().to_owned();
-    if current.is_empty() {
-        return PathCompleteResult::Empty;
-    }
-    match crate::upload::complete(&current) {
-        Some(completion) => {
-            let changed = completion.text != current;
-            let has_options = !completion.options.is_empty();
-            if changed {
-                field.set(&completion.text);
-            }
-            PathCompleteResult::Handled {
-                notice: format_completion_options(&completion.options),
-                changed,
-                has_options,
-            }
-        }
-        None => PathCompleteResult::NoMatch,
-    }
-}
-
-/// Extracts a single dropped image file path from a terminal paste, if any.
-pub(super) fn dropped_single_image_path(full_text: &str) -> Result<Option<String>, &'static str> {
-    let Some(paths) = crate::upload::dropped_files(full_text) else {
-        return Ok(None);
-    };
-    if paths.len() > 1 {
-        return Err("Drop one image file.");
-    }
-    Ok(paths.into_iter().next().map(|p| p.display().to_string()))
 }
 
 /// Validates a typed or dropped path as a single supported image within the server limit.

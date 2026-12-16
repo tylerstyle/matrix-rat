@@ -1019,50 +1019,127 @@ impl App {
     }
 
     pub(super) fn escape_own_profile(&mut self) {
-        if let Some(Modal::OwnProfile(form)) = &self.modal
-            && form.busy.is_some()
-        {
-            return;
+        if let Some(Modal::OwnProfile(form)) = &mut self.modal {
+            if form.pending.is_some() {
+                return;
+            }
+            if form.busy.is_some() && self.fs_queries.avatar_prepare.is_some() {
+                form.busy = None;
+                self.fs_queries.clear_avatar_and_drops();
+                return;
+            }
+            if form.busy.is_some() {
+                return;
+            }
         }
         self.modal = None;
+        self.bump_modal_gen();
+        self.fs_queries.clear_avatar_and_drops();
     }
 
     pub(super) fn on_own_profile_paste(&mut self, full_text: &str, first_line: &str) {
+        let browser = self.platform.is_browser();
+        let (focus, snapshot) = match &mut self.modal {
+            Some(Modal::OwnProfile(form)) => {
+                if form.busy.is_some() {
+                    return;
+                }
+                form.error = None;
+                form.notice = None;
+                let snapshot = match form.focus {
+                    OwnProfilePopup::NAME_INPUT => form.display_name.as_str().to_owned(),
+                    _ => form.avatar_path.as_str().to_owned(),
+                };
+                (form.focus, snapshot)
+            }
+            _ => return,
+        };
+        // In the browser no pasted text names a file, and the avatar field shows the
+        // name of the picture picked: files come through `on_files`.
+        if !browser && crate::upload::looks_like_dropped_paths(full_text) {
+            if let Some(Modal::OwnProfile(form)) = &mut self.modal {
+                form.notice = Some("Looking…".to_owned());
+            }
+            let id = self.fs_queries.alloc_id();
+            self.fs_queries.drop_single_file = Some(super::fs_query::PendingDropFile {
+                id,
+                started_at: crate::time::Instant::now(),
+                modal_gen: self.modal_gen,
+                target: super::fs_query::DropFileTarget::OwnProfile,
+                focus,
+                field_snapshot: snapshot,
+            });
+            self.dispatch_fs_query(super::fs_query::FsQuery {
+                id,
+                kind: super::fs_query::FsQueryKind::DropSingleFile {
+                    target: super::fs_query::DropFileTarget::OwnProfile,
+                    full_text: full_text.to_owned(),
+                    first_line: first_line.to_owned(),
+                },
+            });
+            return;
+        }
+        if let Some(Modal::OwnProfile(form)) = &mut self.modal {
+            match form.focus {
+                OwnProfilePopup::NAME_INPUT => {
+                    if form.display_name.paste(first_line).changed() {
+                        form.dirty_name = true;
+                    }
+                }
+                OwnProfilePopup::AVATAR_PATH if !browser => {
+                    form.avatar_path.paste(first_line);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(super) fn finish_own_profile_drop(
+        &mut self,
+        focus: usize,
+        field_snapshot: &str,
+        first_line: &str,
+        result: Result<Option<std::path::PathBuf>, &'static str>,
+    ) {
+        let browser = self.platform.is_browser();
         let Some(Modal::OwnProfile(form)) = &mut self.modal else {
             return;
         };
         if form.busy.is_some() {
             return;
         }
-        form.error = None;
-        form.notice = None;
-        // In the browser no pasted text names a file, and the avatar field shows the
-        // name of the picture picked: files come through `on_files`.
-        let browser = self.platform.is_browser();
-        if !browser {
-            match super::dropped_single_image_path(full_text) {
-                Ok(Some(path)) => {
-                    form.avatar_path.set(&path);
-                    form.set_focus(OwnProfilePopup::SET_AVATAR);
-                    return;
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    form.error = Some(err.to_owned());
-                    return;
-                }
-            }
+        if form.notice.as_deref() == Some("Looking…") {
+            form.notice = None;
         }
-        match form.focus {
-            OwnProfilePopup::NAME_INPUT => {
-                if form.display_name.paste(first_line).changed() {
-                    form.dirty_name = true;
+        match result {
+            Ok(Some(path)) => {
+                form.avatar_path.set(&path.display().to_string());
+                form.set_focus(OwnProfilePopup::SET_AVATAR);
+                form.error = None;
+                form.notice = None;
+            }
+            Err(err) => {
+                form.error = Some(err.to_owned());
+                form.notice = None;
+            }
+            Ok(None) => {
+                if form.focus != focus {
+                    return;
+                }
+                match form.focus {
+                    OwnProfilePopup::NAME_INPUT if form.display_name.as_str() == field_snapshot => {
+                        if form.display_name.paste(first_line).changed() {
+                            form.dirty_name = true;
+                        }
+                    }
+                    OwnProfilePopup::AVATAR_PATH
+                        if !browser && form.avatar_path.as_str() == field_snapshot =>
+                    {
+                        form.avatar_path.paste(first_line);
+                    }
+                    _ => {}
                 }
             }
-            OwnProfilePopup::AVATAR_PATH if !browser => {
-                form.avatar_path.paste(first_line);
-            }
-            _ => {}
         }
     }
 
@@ -1189,24 +1266,70 @@ impl App {
     }
 
     fn complete_own_avatar_path(&mut self) -> bool {
-        let Some(Modal::OwnProfile(form)) = &mut self.modal else {
-            return false;
-        };
-        match super::complete_path_field(&mut form.avatar_path) {
-            super::PathCompleteResult::Empty => false,
-            super::PathCompleteResult::Handled {
-                notice,
-                changed,
-                has_options,
-            } => {
-                form.error = None;
-                form.notice = notice;
-                changed || has_options
+        let current = match &mut self.modal {
+            Some(Modal::OwnProfile(form)) => {
+                let current = form.avatar_path.as_str().to_owned();
+                if current.is_empty() {
+                    return false;
+                }
+                current
             }
-            super::PathCompleteResult::NoMatch => {
+            _ => return false,
+        };
+        if self.fs_queries.path_complete.as_ref().is_some_and(|p| {
+            p.target == super::fs_query::PathFieldTarget::OwnAvatar && p.current == current
+        }) {
+            return true;
+        }
+        if let Some(Modal::OwnProfile(form)) = &mut self.modal {
+            form.error = None;
+            form.notice = Some("Looking…".to_owned());
+        }
+        let id = self.fs_queries.alloc_id();
+        self.fs_queries.path_complete = Some(super::fs_query::PendingPathComplete {
+            id,
+            started_at: crate::time::Instant::now(),
+            modal_gen: self.modal_gen,
+            target: super::fs_query::PathFieldTarget::OwnAvatar,
+            current: current.clone(),
+        });
+        self.dispatch_fs_query(super::fs_query::FsQuery {
+            id,
+            kind: super::fs_query::FsQueryKind::PathFieldComplete {
+                target: super::fs_query::PathFieldTarget::OwnAvatar,
+                current,
+            },
+        });
+        true
+    }
+
+    pub(super) fn finish_own_avatar_complete(
+        &mut self,
+        current: &str,
+        completion: Option<crate::upload::Completion>,
+    ) {
+        let Some(Modal::OwnProfile(form)) = &mut self.modal else {
+            return;
+        };
+        if form.busy.is_some() || form.avatar_path.as_str() != current {
+            return;
+        }
+        match completion {
+            Some(completion) => {
+                let changed = completion.text != current;
+                let has_options = !completion.options.is_empty();
+                if changed {
+                    form.avatar_path.set(&completion.text);
+                }
+                form.error = None;
+                form.notice = super::format_completion_options(&completion.options);
+                if !changed && !has_options && form.focus == OwnProfilePopup::AVATAR_PATH {
+                    form.step(1);
+                }
+            }
+            None => {
                 form.notice = None;
                 form.error = Some("No file or folder matches.".to_owned());
-                true
             }
         }
     }
@@ -1252,6 +1375,9 @@ impl App {
         let browser = self.platform.is_browser();
         let (raw, picked) = match &mut self.modal {
             Some(Modal::OwnProfile(form)) => {
+                if form.busy.is_some() {
+                    return;
+                }
                 form.error = None;
                 form.notice = None;
                 (
@@ -1261,40 +1387,97 @@ impl App {
             }
             _ => return,
         };
-        let checked = if browser {
+        if browser {
             // Nothing picked yet: Set avatar (or Enter) opens the picker for one.
             let Some(source) = picked else {
                 self.pick_files(true, false);
                 return;
             };
-            super::validate_avatar_source(&source, limit).map(|()| source)
-        } else {
-            super::validate_avatar_path(&raw, limit).map(Source::Path)
-        };
-        let source = match checked {
-            Ok(source) => source,
-            Err(err) => {
+            let source = match super::validate_avatar_source(&source, limit).map(|()| source) {
+                Ok(source) => source,
+                Err(err) => {
+                    if let Some(Modal::OwnProfile(form)) = &mut self.modal {
+                        form.error = Some(err);
+                    }
+                    return;
+                }
+            };
+            if !connected || !signed_in {
                 if let Some(Modal::OwnProfile(form)) = &mut self.modal {
-                    form.error = Some(err);
+                    form.error = Some(if !signed_in {
+                        "Sign in to update your avatar.".to_owned()
+                    } else {
+                        offline_reason.to_owned()
+                    });
                 }
                 return;
             }
-        };
-        if !connected || !signed_in {
             if let Some(Modal::OwnProfile(form)) = &mut self.modal {
-                form.error = Some(if !signed_in {
-                    "Sign in to update your avatar.".to_owned()
-                } else {
-                    offline_reason.to_owned()
-                });
+                form.busy = Some("Uploading avatar…");
+                form.pending = Some(OwnProfileAction::Avatar);
+            }
+            self.send_matrix(MatrixCmd::SetOwnAvatar { source });
+            return;
+        }
+        if raw.is_empty() {
+            if let Some(Modal::OwnProfile(form)) = &mut self.modal {
+                form.error = Some("Enter an image file path first.".to_owned());
             }
             return;
         }
         if let Some(Modal::OwnProfile(form)) = &mut self.modal {
-            form.busy = Some("Uploading avatar…");
-            form.pending = Some(OwnProfileAction::Avatar);
+            form.busy = Some("Checking picture…");
         }
-        self.send_matrix(MatrixCmd::SetOwnAvatar { source });
+        let id = self.fs_queries.alloc_id();
+        self.fs_queries.avatar_prepare = Some(super::fs_query::PendingAvatarPrepare {
+            id,
+            started_at: crate::time::Instant::now(),
+            modal_gen: self.modal_gen,
+            target: super::fs_query::PathFieldTarget::OwnAvatar,
+            room_id: None,
+            raw: raw.clone(),
+        });
+        self.dispatch_fs_query(super::fs_query::FsQuery {
+            id,
+            kind: super::fs_query::FsQueryKind::AvatarPrepare {
+                target: super::fs_query::PathFieldTarget::OwnAvatar,
+                raw,
+                limit,
+            },
+        });
+    }
+
+    pub(super) fn finish_own_avatar_prepare(&mut self, result: Result<std::path::PathBuf, String>) {
+        let connected = self.worker_live();
+        let offline_reason = self.offline_or_demo_reason();
+        let signed_in = self.user_id.is_some();
+        let Some(Modal::OwnProfile(form)) = &mut self.modal else {
+            return;
+        };
+        if form.pending.is_some() {
+            return;
+        }
+        form.busy = None;
+        let path = match result {
+            Ok(path) => path,
+            Err(err) => {
+                form.error = Some(err);
+                return;
+            }
+        };
+        if !connected || !signed_in {
+            form.error = Some(if !signed_in {
+                "Sign in to update your avatar.".to_owned()
+            } else {
+                offline_reason.to_owned()
+            });
+            return;
+        }
+        form.busy = Some("Uploading avatar…");
+        form.pending = Some(OwnProfileAction::Avatar);
+        self.send_matrix(MatrixCmd::SetOwnAvatar {
+            source: Source::Path(path),
+        });
     }
 
     fn submit_remove_avatar(&mut self) {

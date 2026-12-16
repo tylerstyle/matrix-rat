@@ -4,8 +4,7 @@
 use std::time::Duration;
 
 use super::{
-    App, PathCompleteResult, bump_search_gen, complete_path_field, dropped_single_image_path,
-    search_debounce_deadline, take_due_search_debounce, validate_avatar_path,
+    App, bump_search_gen, search_debounce_deadline, take_due_search_debounce,
     validate_avatar_source,
 };
 use crate::action::{Action, Pane};
@@ -1081,11 +1080,22 @@ impl App {
         }
         if matches!(self.modal, Some(Modal::New(_) | Modal::RoomInfo(_))) {
             self.modal = None;
+            self.bump_modal_gen();
+            self.fs_queries.clear_avatar_and_drops();
         }
     }
 
     /// Esc: one step back.
     pub(super) fn manage_escape(&mut self) {
+        if let Some(Modal::RoomInfo(info)) = &mut self.modal
+            && info.pending.is_none()
+            && info.busy.is_some()
+            && self.fs_queries.avatar_prepare.is_some()
+        {
+            info.busy = None;
+            self.fs_queries.clear_avatar_and_drops();
+            return;
+        }
         if let Some(Modal::New(popup)) = &mut self.modal
             && popup.busy.is_none()
             && popup.stage == Stage::Preview
@@ -1116,12 +1126,17 @@ impl App {
                 {
                     return;
                 }
+                let left_subview = info.setting_view.is_some();
                 if info.ban_prompt.take().is_some()
                     || info.role_chooser.take().is_some()
                     || info.editing.take().is_some()
                     || info.setting_view.take().is_some()
                     || info.confirm.take().is_some()
                 {
+                    if left_subview && info.setting_view.is_none() {
+                        self.bump_modal_gen();
+                        self.fs_queries.clear_avatar_and_drops();
+                    }
                     // Stepped back from typing, choosing a role, room setting, or the question.
                 } else if !info.filter.is_empty() {
                     info.set_filter(String::new());
@@ -1175,25 +1190,35 @@ impl App {
                             error,
                             notice,
                             ..
-                        } => match dropped_single_image_path(full_text) {
-                            Ok(Some(dropped)) => {
-                                path.set(dropped);
-                                *focus = 0;
+                        } => {
+                            if crate::upload::looks_like_dropped_paths(full_text) {
+                                let snapshot = path.as_str().to_owned();
+                                let cur_focus = *focus;
                                 *error = None;
-                                *notice =
-                                    Some("Image file ready — press Enter to upload.".to_owned());
-                            }
-                            Ok(None) => {
-                                if *focus == 0 && path.paste(first_line).changed() {
-                                    *error = None;
-                                    *notice = None;
-                                }
-                            }
-                            Err(msg) => {
-                                *error = Some(msg.to_owned());
+                                *notice = Some("Looking…".to_owned());
+                                let id = self.fs_queries.alloc_id();
+                                self.fs_queries.drop_single_file =
+                                    Some(super::fs_query::PendingDropFile {
+                                        id,
+                                        started_at: Instant::now(),
+                                        modal_gen: self.modal_gen,
+                                        target: super::fs_query::DropFileTarget::RoomPicture,
+                                        focus: cur_focus,
+                                        field_snapshot: snapshot,
+                                    });
+                                self.dispatch_fs_query(super::fs_query::FsQuery {
+                                    id,
+                                    kind: super::fs_query::FsQueryKind::DropSingleFile {
+                                        target: super::fs_query::DropFileTarget::RoomPicture,
+                                        full_text: full_text.to_owned(),
+                                        first_line: first_line.to_owned(),
+                                    },
+                                });
+                            } else if *focus == 0 && path.paste(first_line).changed() {
+                                *error = None;
                                 *notice = None;
                             }
-                        },
+                        }
                         SettingSubview::Addresses {
                             input,
                             focus,
@@ -3236,7 +3261,11 @@ impl App {
             Some(SettingSubview::Picture { .. }) => match slot {
                 1 => self.submit_room_avatar(),
                 2 => self.submit_remove_room_avatar(),
-                3 => info.setting_view = None,
+                3 => {
+                    info.setting_view = None;
+                    self.bump_modal_gen();
+                    self.fs_queries.clear_avatar_and_drops();
+                }
                 _ => {}
             },
             Some(SettingSubview::Addresses { .. }) => match slot {
@@ -3314,10 +3343,116 @@ impl App {
         );
     }
 
-    fn complete_room_avatar_path(&mut self) {
+    pub(super) fn finish_room_picture_drop(
+        &mut self,
+        focus: usize,
+        field_snapshot: &str,
+        first_line: &str,
+        result: Result<Option<std::path::PathBuf>, &'static str>,
+    ) {
         let Some(Modal::RoomInfo(info)) = &mut self.modal else {
             return;
         };
+        if info.busy.is_some() {
+            return;
+        }
+        let Some(SettingSubview::Picture {
+            path,
+            focus: cur_focus,
+            error,
+            notice,
+            ..
+        }) = &mut info.setting_view
+        else {
+            return;
+        };
+        if notice.as_deref() == Some("Looking…") {
+            *notice = None;
+        }
+        match result {
+            Ok(Some(dropped)) => {
+                path.set(dropped.display().to_string());
+                *cur_focus = 0;
+                *error = None;
+                *notice = Some("Image file ready — press Enter to upload.".to_owned());
+            }
+            Ok(None) => {
+                if *cur_focus == 0
+                    && focus == 0
+                    && path.as_str() == field_snapshot
+                    && path.paste(first_line).changed()
+                {
+                    *error = None;
+                    *notice = None;
+                }
+            }
+            Err(msg) => {
+                *error = Some(msg.to_owned());
+                *notice = None;
+            }
+        }
+    }
+
+    fn complete_room_avatar_path(&mut self) {
+        let current = match &mut self.modal {
+            Some(Modal::RoomInfo(info)) => match &mut info.setting_view {
+                Some(SettingSubview::Picture {
+                    path,
+                    error,
+                    notice,
+                    ..
+                }) => {
+                    let current = path.as_str().to_owned();
+                    if current.is_empty() {
+                        *error = Some("Type the beginning of a file path first.".to_owned());
+                        *notice = None;
+                        return;
+                    }
+                    current
+                }
+                _ => return,
+            },
+            _ => return,
+        };
+        if self.fs_queries.path_complete.as_ref().is_some_and(|p| {
+            p.target == super::fs_query::PathFieldTarget::RoomPicture && p.current == current
+        }) {
+            return;
+        }
+        if let Some(Modal::RoomInfo(info)) = &mut self.modal
+            && let Some(SettingSubview::Picture { error, notice, .. }) = &mut info.setting_view
+        {
+            *error = None;
+            *notice = Some("Looking…".to_owned());
+        }
+        let id = self.fs_queries.alloc_id();
+        self.fs_queries.path_complete = Some(super::fs_query::PendingPathComplete {
+            id,
+            started_at: Instant::now(),
+            modal_gen: self.modal_gen,
+            target: super::fs_query::PathFieldTarget::RoomPicture,
+            current: current.clone(),
+        });
+        self.dispatch_fs_query(super::fs_query::FsQuery {
+            id,
+            kind: super::fs_query::FsQueryKind::PathFieldComplete {
+                target: super::fs_query::PathFieldTarget::RoomPicture,
+                current,
+            },
+        });
+    }
+
+    pub(super) fn finish_room_avatar_complete(
+        &mut self,
+        current: &str,
+        completion: Option<crate::upload::Completion>,
+    ) {
+        let Some(Modal::RoomInfo(info)) = &mut self.modal else {
+            return;
+        };
+        if info.busy.is_some() {
+            return;
+        }
         let Some(SettingSubview::Picture {
             path,
             error,
@@ -3327,25 +3462,25 @@ impl App {
         else {
             return;
         };
-        match complete_path_field(path) {
-            PathCompleteResult::Empty => {
-                *error = Some("Type the beginning of a file path first.".to_owned());
-                *notice = None;
-            }
-            PathCompleteResult::Handled {
-                notice: msg,
-                changed,
-                has_options,
-            } => {
+        if path.as_str() != current {
+            return;
+        }
+        match completion {
+            Some(completion) => {
+                let changed = completion.text != current;
+                let has_options = !completion.options.is_empty();
+                if changed {
+                    path.set(&completion.text);
+                }
                 if changed || has_options {
                     *error = None;
-                    *notice = msg;
+                    *notice = super::format_completion_options(&completion.options);
                 } else {
                     *error = Some("No file or folder starts with that path.".to_owned());
                     *notice = None;
                 }
             }
-            PathCompleteResult::NoMatch => {
+            None => {
                 *error = Some("No file or folder starts with that path.".to_owned());
                 *notice = None;
             }
@@ -3355,32 +3490,99 @@ impl App {
     fn submit_room_avatar(&mut self) {
         let limit = self.attach.limit;
         let browser = self.platform.is_browser();
-        let Some(Modal::RoomInfo(info)) = &self.modal else {
-            return;
-        };
-        if !info.setting_editable(RoomSetting::Picture) {
-            self.setting_view_error("You do not have permission to change the room picture.");
-            return;
-        }
-        let room_id = info.room_id.clone();
-        let (raw, picked) = match &info.setting_view {
-            Some(SettingSubview::Picture { path, picked, .. }) => {
-                (path.as_str().to_owned(), picked.clone())
+        let (room_id, raw, picked) = match &self.modal {
+            Some(Modal::RoomInfo(info)) => {
+                if info.busy.is_some() {
+                    return;
+                }
+                if !info.setting_editable(RoomSetting::Picture) {
+                    self.setting_view_error(
+                        "You do not have permission to change the room picture.",
+                    );
+                    return;
+                }
+                match &info.setting_view {
+                    Some(SettingSubview::Picture { path, picked, .. }) => (
+                        info.room_id.clone(),
+                        path.as_str().to_owned(),
+                        picked.clone(),
+                    ),
+                    _ => return,
+                }
             }
             _ => return,
         };
-        let checked = if browser {
+        if browser {
             // Nothing picked yet: Set picture (or Enter) opens the picker for one.
             let Some(source) = picked else {
                 self.pick_files(true, false);
                 return;
             };
-            validate_avatar_source(&source, limit).map(|()| source)
-        } else {
-            validate_avatar_path(&raw, limit).map(Source::Path)
+            let source = match validate_avatar_source(&source, limit).map(|()| source) {
+                Ok(source) => source,
+                Err(err) => {
+                    self.setting_view_error(err);
+                    return;
+                }
+            };
+            self.send_room_setting(
+                Change::RoomAvatar,
+                ManageCmd::SetRoomAvatar { room_id, source },
+                "Uploading picture…",
+            );
+            return;
+        }
+        if raw.trim().is_empty() {
+            self.setting_view_error("Enter an image file path first.");
+            return;
+        }
+        if let Some(Modal::RoomInfo(info)) = &mut self.modal {
+            info.busy = Some("Checking picture…");
+            if let Some(SettingSubview::Picture { error, notice, .. }) = &mut info.setting_view {
+                *error = None;
+                *notice = None;
+            }
+        }
+        let id = self.fs_queries.alloc_id();
+        self.fs_queries.avatar_prepare = Some(super::fs_query::PendingAvatarPrepare {
+            id,
+            started_at: Instant::now(),
+            modal_gen: self.modal_gen,
+            target: super::fs_query::PathFieldTarget::RoomPicture,
+            room_id: Some(room_id),
+            raw: raw.clone(),
+        });
+        self.dispatch_fs_query(super::fs_query::FsQuery {
+            id,
+            kind: super::fs_query::FsQueryKind::AvatarPrepare {
+                target: super::fs_query::PathFieldTarget::RoomPicture,
+                raw,
+                limit,
+            },
+        });
+    }
+
+    pub(super) fn finish_room_avatar_prepare(
+        &mut self,
+        room_id: String,
+        result: Result<std::path::PathBuf, String>,
+    ) {
+        let matches = match &mut self.modal {
+            Some(Modal::RoomInfo(info))
+                if info.room_id == room_id
+                    && info.pending.is_none()
+                    && matches!(info.setting_view, Some(SettingSubview::Picture { .. })) =>
+            {
+                info.busy = None;
+                true
+            }
+            _ => false,
         };
-        let source = match checked {
-            Ok(source) => source,
+        if !matches {
+            return;
+        }
+        let path = match result {
+            Ok(path) => path,
             Err(err) => {
                 self.setting_view_error(err);
                 return;
@@ -3388,7 +3590,10 @@ impl App {
         };
         self.send_room_setting(
             Change::RoomAvatar,
-            ManageCmd::SetRoomAvatar { room_id, source },
+            ManageCmd::SetRoomAvatar {
+                room_id,
+                source: Source::Path(path),
+            },
             "Uploading picture…",
         );
     }

@@ -527,18 +527,22 @@ pub fn draw_keys(frame: &mut Frame, app: &mut App, area: Rect, state: &mut KeysP
                 .zip(labels)
                 .map(|(click, text)| (text, *click, *click == focused))
                 .collect();
-            let note = if order[0] == Click::RecoveryKey && !wants_recovery_key(security) {
-                Some(no_recovery_key_reason(security))
+            let checking_export = app.keys_fs_checking_default_export();
+            let note = if checking_export {
+                Some(("Looking for download folder…".to_owned(), Role::Muted))
+            } else if order[0] == Click::RecoveryKey && !wants_recovery_key(security) {
+                Some((no_recovery_key_reason(security).to_owned(), Role::Muted))
             } else {
-                refusal.map(Refusal::long)
-            }
-            .map(|text| (text.to_owned(), Role::Muted));
+                refusal.map(|r| (r.long().to_owned(), Role::Muted))
+            };
             let mut disabled = Vec::new();
             if refusal.is_some() {
                 disabled.push(order[0]);
             }
             if !key_files {
                 disabled.extend([Click::Export, Click::Import]);
+            } else if checking_export {
+                disabled.push(Click::Export);
             }
             let footer = if key_files {
                 format!("{first_key} · e export · i import · Esc close")
@@ -560,13 +564,16 @@ pub fn draw_keys(frame: &mut Frame, app: &mut App, area: Rect, state: &mut KeysP
         KeysStage::SetUp(form) => draw_set_up(frame, app, area, form),
         KeysStage::Key(shown) => draw_key(frame, app, area, shown),
         KeysStage::Export(form) => {
-            let busy = form.request.is_some();
+            let checking = app.keys_fs_checking_export();
+            let busy = form.request.is_some() || checking;
             let focus = form.focus;
-            let note = if busy {
+            let note = if form.request.is_some() {
                 Some((
                     "Exporting… (protecting the file takes a moment)".to_owned(),
                     Role::Muted,
                 ))
+            } else if checking {
+                Some(("Checking path…".to_owned(), Role::Muted))
             } else {
                 form.error.clone().map(|error| (error, Role::Error))
             };
@@ -630,10 +637,16 @@ pub fn draw_keys(frame: &mut Frame, app: &mut App, area: Rect, state: &mut KeysP
             draw_dialog(frame, app, area, dialog);
         }
         KeysStage::Import(form) => {
-            let busy = form.request.is_some();
+            let checking = app.keys_fs_checking_import();
+            let dropping = app.keys_fs_checking_import_drop();
+            let busy = form.request.is_some() || checking;
             let focus = form.focus;
-            let note = if busy {
+            let note = if form.request.is_some() {
                 Some(("Importing…".to_owned(), Role::Muted))
+            } else if checking {
+                Some(("Checking file…".to_owned(), Role::Muted))
+            } else if dropping {
+                Some(("Looking…".to_owned(), Role::Muted))
             } else {
                 form.error.clone().map(|error| (error, Role::Error))
             };

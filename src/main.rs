@@ -326,6 +326,9 @@ fn main() -> Result<std::process::ExitCode> {
             args.target,
         ))
     };
+    // Belt-and-suspenders (`fs H1`): never let a hung blocking thread (e.g. stale NFS
+    // mount) keep the process alive past quit while holding `ProfileLock`.
+    runtime.shutdown_timeout(std::time::Duration::from_secs(3));
     if let Err(err) = &result {
         tracing::error!(why = %logsafe::kind_any(err), "exited with error");
         // A missing login has an exit code of its own (a restart does not mend it), and

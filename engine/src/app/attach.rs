@@ -406,14 +406,16 @@ impl App {
             self.show_toast(reason);
         }
         if taken > 0 {
+            self.fs_queries.pending_send = None;
             self.set_focus(Pane::Composer);
         }
         taken
     }
 
     /// A paste that is nothing but the paths of existing files (what a terminal types
-    /// when files are dropped on it) attaches them. False: it is text.
-    pub(super) fn attach_pasted(&mut self, text: &str) -> bool {
+    /// when files are dropped on it) attaches them. False: it is plain text (or handled
+    /// synchronously without touching the filesystem).
+    pub(super) fn attach_pasted(&mut self, text: &str, first_line: &str) -> bool {
         // In the browser no pasted text names a file: files come through `on_files`.
         if self.platform.is_browser() {
             return false;
@@ -423,23 +425,106 @@ impl App {
         if pending || matches!(self.compose_mode, ComposeMode::Edit(_)) {
             return false;
         }
-        let Some(paths) = upload::dropped_files(text) else {
+        // Fast syntactic check (zero filesystem I/O): ordinary prose/URLs paste immediately.
+        if !upload::looks_like_dropped_paths(text) {
             return false;
+        }
+        let id = self.fs_queries.alloc_id();
+        self.fs_queries.paste_paths = Some(super::fs_query::PendingPastePaths {
+            id,
+            started_at: crate::time::Instant::now(),
+            focus: self.focus,
+            scope: self.attach_scope(),
+            composer_snapshot: self.composer.text().to_owned(),
+            sidebar_filter_snapshot: self.sidebar.filter.as_str().to_owned(),
+            compose_mode: self.compose_mode,
+        });
+        self.dispatch_fs_query(super::fs_query::FsQuery {
+            id,
+            kind: super::fs_query::FsQueryKind::PastePaths {
+                text: text.to_owned(),
+                first_line: first_line.to_owned(),
+            },
+        });
+        true
+    }
+
+    pub(super) fn finish_paste_paths(
+        &mut self,
+        id: u64,
+        text: &str,
+        first_line: &str,
+        dropped: Option<Vec<Result<Chosen, String>>>,
+    ) {
+        if self
+            .fs_queries
+            .paste_paths
+            .as_ref()
+            .is_none_or(|pending| pending.id != id)
+        {
+            return;
+        }
+        let Some(pending) = self.fs_queries.paste_paths.take() else {
+            return;
         };
-        let mut files = Vec::new();
-        for path in paths {
-            match upload::check(&path) {
-                Ok(file) => files.push(file),
-                // It is a file, so it is not typed out as text either.
-                Err(reason) => self.show_toast(reason),
+        match dropped {
+            Some(results) => {
+                let room_pending = self.room().is_none_or(|room| room.is_pending());
+                if room_pending
+                    || matches!(self.compose_mode, ComposeMode::Edit(_))
+                    || self.attach_scope() != pending.scope
+                {
+                    return;
+                }
+                let mut files = Vec::new();
+                for result in results {
+                    match result {
+                        Ok(file) => files.push(file),
+                        // It is a file, so it is not typed out as text either.
+                        Err(reason) => self.show_toast(reason),
+                    }
+                }
+                // A drop answers an `/upload` command that was being typed.
+                if self.attach_files(files) > 0
+                    && upload::command_argument(self.composer.text()).is_some()
+                {
+                    self.restore_draft();
+                }
+            }
+            None => {
+                // Looked like a path syntactically, but did not name existing files: fall
+                // back to pasting plain text if the user has not moved away or edited since.
+                if self.modal.is_some()
+                    || self.help_open
+                    || self.images.viewer_open()
+                    || self.video_open()
+                {
+                    return;
+                }
+                match pending.focus {
+                    Pane::Sidebar => {
+                        if self.focus == Pane::Sidebar
+                            && self.sidebar.filter.as_str() == pending.sidebar_filter_snapshot
+                            && self.sidebar.filter.paste(first_line).changed()
+                        {
+                            self.sidebar.cursor = 0;
+                            self.sidebar.reveal_cursor = true;
+                        }
+                    }
+                    Pane::Timeline | Pane::Composer => {
+                        if self.attach_scope() == pending.scope
+                            && self.composer.text() == pending.composer_snapshot
+                            && self.compose_mode == pending.compose_mode
+                        {
+                            self.set_focus(Pane::Composer);
+                            self.insert_composer_text(text);
+                            self.allow_text_edit_reopen_completion();
+                        }
+                    }
+                }
             }
         }
-        // A drop answers an `/upload` command that was being typed.
-        if self.attach_files(files) > 0 && upload::command_argument(self.composer.text()).is_some()
-        {
-            self.restore_draft();
-        }
-        true
+        self.dirty = true;
     }
 
     pub(super) fn remove_attachment(&mut self, index: usize) {
@@ -448,6 +533,7 @@ impl App {
             && index < waiting.len()
         {
             let removed = waiting.remove(index);
+            self.fs_queries.pending_send = None;
             self.stop_draft_audio_for(&super::voice::DraftKey::from_source(&removed.source));
             self.sweep_attachments();
         }
@@ -466,6 +552,7 @@ impl App {
             .remove(&scope)
             .is_some_and(|waiting| !waiting.is_empty());
         if had_files {
+            self.fs_queries.pending_send = None;
             self.stop_draft_audio();
         }
         self.sweep_attachments();
@@ -558,8 +645,21 @@ impl App {
         let Some(scope) = self.attach_scope() else {
             return true;
         };
+        if self
+            .fs_queries
+            .upload_command
+            .as_ref()
+            .is_some_and(|pending| pending.composer_snapshot == text && pending.scope == scope)
+        {
+            return true;
+        }
         let id = self.fs_queries.alloc_id();
-        self.fs_queries.upload_command_id = Some(id);
+        self.fs_queries.upload_command = Some(super::fs_query::PendingUploadCommand {
+            id,
+            started_at: crate::time::Instant::now(),
+            composer_snapshot: text.clone(),
+            scope: scope.clone(),
+        });
         self.dispatch_fs_query(super::fs_query::FsQuery {
             id,
             kind: super::fs_query::FsQueryKind::UploadCommand {
@@ -578,10 +678,15 @@ impl App {
         scope: &Scope,
         result: Result<Vec<Chosen>, String>,
     ) {
-        if self.fs_queries.upload_command_id != Some(id) {
+        if self
+            .fs_queries
+            .upload_command
+            .as_ref()
+            .is_none_or(|pending| pending.id != id)
+        {
             return;
         }
-        self.fs_queries.upload_command_id = None;
+        self.fs_queries.upload_command = None;
         if self.composer.text() != composer_snapshot
             || self.attach_scope().as_ref() != Some(scope)
             || !self.can_attach()
@@ -644,8 +749,21 @@ impl App {
             self.composer.set_text(&format!("{command} "));
             return true;
         }
+        if self
+            .fs_queries
+            .upload_complete
+            .as_ref()
+            .is_some_and(|pending| pending.snapshot == text)
+        {
+            // Keep the existing in-flight query and its 2 s timeout deadline.
+            return true;
+        }
         let id = self.fs_queries.alloc_id();
-        self.fs_queries.upload_complete_id = Some(id);
+        self.fs_queries.upload_complete = Some(super::fs_query::PendingUploadComplete {
+            id,
+            started_at: crate::time::Instant::now(),
+            snapshot: text.clone(),
+        });
         self.dispatch_fs_query(super::fs_query::FsQuery {
             id,
             kind: super::fs_query::FsQueryKind::UploadComplete {
@@ -664,10 +782,15 @@ impl App {
         composer_snapshot: &str,
         completion: Option<upload::Completion>,
     ) {
-        if self.fs_queries.upload_complete_id != Some(id) {
+        if self
+            .fs_queries
+            .upload_complete
+            .as_ref()
+            .is_none_or(|pending| pending.id != id)
+        {
             return;
         }
-        self.fs_queries.upload_complete_id = None;
+        self.fs_queries.upload_complete = None;
         if self.composer.text() != composer_snapshot {
             return;
         }
@@ -771,18 +894,24 @@ impl App {
             self.deliver_attachments(room_id, scope, files, text, caption, reply_to);
             return true;
         }
-        if self.fs_queries.pending_send.is_some() {
-            return true;
+        if let Some(pending) = &self.fs_queries.pending_send {
+            if pending.scope == scope && pending.files == files {
+                return true;
+            }
+            self.fs_queries.pending_send = None;
         }
         let id = self.fs_queries.alloc_id();
         self.fs_queries.pending_send = Some(super::fs_query::PendingSendAttachments {
             id,
+            started_at: crate::time::Instant::now(),
             room_id,
             scope,
             files,
             text,
             caption,
             reply_to,
+            composer_snapshot: self.composer.text().to_owned(),
+            compose_mode: self.compose_mode,
         });
         self.dispatch_fs_query(super::fs_query::FsQuery {
             id,
@@ -812,6 +941,15 @@ impl App {
             || self.conversion_refuses_send()
             || self.attach.hidden
         {
+            return;
+        }
+        // fs M1: if the user kept typing or switched compose mode (e.g. Up to edit) while
+        // the file stat ran, never send a stale caption or wipe what they typed since.
+        if self.composer.text() != pending.composer_snapshot
+            || self.compose_mode != pending.compose_mode
+        {
+            self.show_toast("Press Enter again to send the files");
+            self.dirty = true;
             return;
         }
         let mut results_iter = results.into_iter();

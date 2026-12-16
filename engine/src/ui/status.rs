@@ -800,6 +800,8 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
                 spans.push(Span::styled(UPDATE_UPDATING, theme.style(Role::Banner)));
             }
         }
+    } else if let Some(hint) = app.fs_busy_hint() {
+        spans.push(Span::styled(format!(" {hint} "), theme.style(Role::Banner)));
     } else if !notice_full_row {
         use Action as A;
         let mut hints: Vec<(String, &str, Option<Action>)> = Vec::new();

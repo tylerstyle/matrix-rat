@@ -27,6 +27,10 @@ mod disk {
         None
     }
 
+    pub fn looks_like_dropped_paths(_text: &str) -> bool {
+        false
+    }
+
     pub fn command_files(_argument: &str) -> Result<Vec<Chosen>, String> {
         Err(NO_DISK.to_owned())
     }
@@ -60,7 +64,9 @@ use crate::images::{MAX_DECODE_ALLOC, MAX_DECODE_SIDE, human_size_down, human_si
 use crate::movie::Movie;
 use crate::text::sanitize_line;
 
-pub use disk::{check, command_files, complete, dropped_files, prepare, prepare_as};
+pub use disk::{
+    check, command_files, complete, dropped_files, looks_like_dropped_paths, prepare, prepare_as,
+};
 
 /// What is accepted when the server's own limit could not be asked for: the whole file
 /// passes through memory.

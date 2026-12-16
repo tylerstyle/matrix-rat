@@ -16,6 +16,7 @@
 //! panic hook). With the setting off the title is never touched, not even saved.
 
 pub mod external_editor;
+pub(crate) mod fs_runner;
 pub mod icon_cache;
 pub mod termquery;
 
@@ -1137,9 +1138,11 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     // Temporary WAV files created off-thread for audio transcription (`A4-9`).
     let (wav_news, mut wav_back) = tokio::sync::mpsc::unbounded_channel();
     let mut wav_tasks = rt::JoinSet::new();
-    // Background filesystem queries (`/upload` completion/stat, key file stat checks).
+    // Background filesystem queries (`/upload`, avatar fields, key file stat checks) run on
+    // dedicated detached `std::thread`s capped globally so a stale NFS/SSHFS mount cannot
+    // starve Tokio's blocking pool (SQLite / `$EDITOR` / image decoding) or runtime shutdown.
     let (fs_news, mut fs_back) = tokio::sync::mpsc::unbounded_channel();
-    let mut fs_tasks = rt::JoinSet::new();
+    let fs_runner = fs_runner::FsRunner::new(fs_news);
     // Worker handle, event receiver, `$EDITOR`-held events, and bounded restart budget.
     let mut worker = WorkerLoopState {
         alive: matrix_events.is_some(),
@@ -1335,16 +1338,8 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
             }
             reap_shell_join_set("shell::wav_temp", &mut wav_tasks);
             for query in app.take_fs_queries() {
-                let back = fs_news.clone();
-                let id = query.id;
-                fs_tasks.spawn(async move {
-                    let reply = tokio::task::spawn_blocking(move || query.run())
-                        .await
-                        .unwrap_or_else(|_| crate::app::FsReply::failed(id));
-                    let _ = back.send(reply);
-                });
+                fs_runner.submit(query);
             }
-            reap_shell_join_set("shell::fs_query", &mut fs_tasks);
             for request in app.take_note_starts() {
                 let id = request.id;
                 let news = note_news.clone();
@@ -1500,6 +1495,7 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                 // Progressive image-encode budget (or overwritten emoji) requested another
                 // frame: yield briefly to input events, then paint without waiting 250 ms.
                 () = rt::sleep(PROGRESSIVE_DRAW_WAIT), if app.dirty => {}
+                _ = wait_deadline(app.fs_query_deadline()) => app.tick_fs_queries(),
                 _ = wait_deadline(app.search_debounce_deadline()) => app.tick_global_search(),
                 _ = wait_deadline(app.user_search_debounce_deadline()) => app.tick_user_search(),
                 _ = wait_deadline(app.dir_search_debounce_deadline()) => app.tick_dir_search(),

@@ -276,6 +276,13 @@ pub(super) struct SearchHistory {
     settle: Duration,
     /// The run going is at its work: past its delay, not yet through.
     going: Arc<AtomicBool>,
+    /// In-flight background `INDEXING` mark write from [`Self::stop_in_background`],
+    /// awaited by the next run so a quick off->on toggle never races `has(INDEXING)` (`fs N2`).
+    #[cfg(not(target_family = "wasm"))]
+    pending_indexing: Option<tokio::task::JoinHandle<()>>,
+    /// True when `stop_in_background` scheduled an `INDEXING` mark that the next run
+    /// should take ownership of even before reading disk (`fs N2`).
+    indexing_mark_pending: bool,
 }
 
 impl SearchHistory {
@@ -303,6 +310,9 @@ impl SearchHistory {
             start_delay: START_DELAY,
             settle: SETTLE,
             going: Arc::new(AtomicBool::new(false)),
+            #[cfg(not(target_family = "wasm"))]
+            pending_indexing: None,
+            indexing_mark_pending: false,
         };
         // The browser keeps no index and has no queue: nothing to fetch for.
         history.apply(Input::Setting(enabled && cfg!(not(target_family = "wasm"))));
@@ -337,7 +347,7 @@ impl SearchHistory {
         }
     }
 
-    pub(super) async fn on_report(&mut self, report: Report) {
+    pub(super) fn on_report(&mut self, report: Report) {
         match report {
             Report::Begun { run, back_to } if run == self.run && self.rules.running => {
                 // It looked before it said so.
@@ -354,9 +364,10 @@ impl SearchHistory {
                 // end of the session cancels (see `Marks`).
                 self.apply(Input::Ended { finished });
                 // The profile's run went through: every room as far as it goes, and no
-                // outage on the way (the rules say done only then). An empty file, once.
+                // outage on the way (the rules say done only then). Written off-thread so
+                // `run_session`'s `select!` never awaits a blocking write (`fs N2`).
                 if clean && self.rules.done {
-                    Marks::new(self.index_dir.clone()).put(DONE).await;
+                    Marks::new(self.index_dir.clone()).put_background(DONE);
                 }
             }
             // Of a run that was stopped.
@@ -383,6 +394,13 @@ impl SearchHistory {
         if let Some(task) = self.task.take() {
             task.abort();
             if self.going.swap(false, Ordering::Relaxed) {
+                self.indexing_mark_pending = true;
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    self.pending_indexing =
+                        Marks::new(self.index_dir.clone()).put_background_handle(INDEXING);
+                }
+                #[cfg(target_family = "wasm")]
                 Marks::new(self.index_dir.clone()).put_background(INDEXING);
             }
         }
@@ -425,6 +443,9 @@ impl SearchHistory {
                     leftovers: !self.looked_for_leftovers,
                     settle: self.settle,
                     going: self.going.clone(),
+                    #[cfg(not(target_family = "wasm"))]
+                    prev_indexing: self.pending_indexing.take(),
+                    start_with_indexing: std::mem::take(&mut self.indexing_mark_pending),
                 };
                 let marks = Marks::new(self.index_dir.clone());
                 self.task = Some(rt::spawn(run(self.client.clone(), how, marks, ended)));
@@ -479,6 +500,9 @@ struct How {
     leftovers: bool,
     settle: Duration,
     going: Arc<AtomicBool>,
+    #[cfg(not(target_family = "wasm"))]
+    prev_indexing: Option<tokio::task::JoinHandle<()>>,
+    start_with_indexing: bool,
 }
 
 /// Small files of ours in the search index's folder, beside the SDK's `reindexed-v1`
@@ -551,16 +575,33 @@ impl Marks {
         let _ = (&self.dir, name);
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    fn put_background_handle(&self, name: &'static str) -> Option<tokio::task::JoinHandle<()>> {
+        let dir = self.dir.clone()?;
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            Some(handle.spawn_blocking(move || Self::put_file_sync(&dir, name)))
+        } else {
+            Self::put_file_sync(&dir, name);
+            None
+        }
+    }
+
     fn put_background(&self, name: &'static str) {
         #[cfg(not(target_family = "wasm"))]
-        if let Some(dir) = self.dir.clone() {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                drop(handle.spawn_blocking(move || Self::put_file_sync(&dir, name)));
-            } else {
-                Self::put_file_sync(&dir, name);
-            }
-        }
+        drop(self.put_background_handle(name));
+        #[cfg(target_family = "wasm")]
         let _ = (&self.dir, name);
+    }
+
+    #[cfg(all(test, not(target_family = "wasm")))]
+    async fn put_recording_thread(&self, name: &'static str) -> Option<std::thread::ThreadId> {
+        let dir = self.dir.clone()?;
+        tokio::task::spawn_blocking(move || {
+            Self::put_file_sync(&dir, name);
+            std::thread::current().id()
+        })
+        .await
+        .ok()
     }
 
     fn put_sync(&self, name: &'static str) {
@@ -630,12 +671,16 @@ async fn run(client: Client, how: How, mut marks: Marks, mut ended: EndReport) {
         tracing::warn!("search history: the client has no back-pagination queue");
         return;
     }
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(prev) = how.prev_indexing {
+        let _ = prev.await;
+    }
     if how.leftovers {
         marks.catch_up_on_leftovers().await;
     }
     // A mark of this session's last run, stopped before the index settled: this run takes
-    // it over, and removes it once it has settled in turn.
-    marks.indexing = marks.has(INDEXING).await;
+    // it over, and removes it once it has settled in turn (`fs N2`).
+    marks.indexing = how.start_with_indexing || marks.has(INDEXING).await;
     let sweep = plan(marks.has(DONE).await, !marks.has(REINDEXED).await);
     let rooms = client.joined_rooms().len();
     tracing::info!(rooms, sweep = sweep.is_some(), "search history started");
@@ -1126,7 +1171,7 @@ mod tests {
             let wait = async {
                 loop {
                     tokio::select! {
-                        report = history.next() => history.on_report(report).await,
+                        report = history.next() => history.on_report(report),
                         Some(event) = events.recv() => {
                             let MatrixEvent::SearchHistory(run) = event else { continue };
                             let end = last(&run);
@@ -1611,7 +1656,13 @@ mod tests {
                 matches!(run, HistoryRun::Done { .. })
             })
             .await;
-            assert!(dir.join(DONE).exists(), "the catch-up did not count");
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !dir.join(DONE).exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the catch-up did not count");
             let _ = std::fs::remove_dir_all(root);
         }
 
@@ -2743,7 +2794,9 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    /// A4-9 / fs L3: `Marks` runs disk reads/writes on a Tokio blocking thread (different
+    /// `ThreadId` from a single-threaded async runtime), not inline on the async worker.
+    #[tokio::test(flavor = "current_thread")]
     async fn marks_async_offload_reads_writes_and_cleans_leftovers() {
         let dir = std::env::temp_dir().join(format!(
             "matrix-rat-marks-async-{}-{}",
@@ -2752,7 +2805,19 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
 
+        let async_thread = std::thread::current().id();
         let mut marks = Marks::new(Some(dir.clone()));
+        let blocking_thread = marks
+            .put_recording_thread(DONE)
+            .await
+            .expect("Marks write must run");
+        assert_ne!(
+            blocking_thread, async_thread,
+            "Marks filesystem I/O must run on a blocking thread, not the async worker thread"
+        );
+        assert!(marks.has(DONE).await);
+        marks.remove(DONE).await;
+
         assert!(!marks.has(INDEXING).await);
         marks.fetching().await;
         assert!(marks.has(INDEXING).await);
