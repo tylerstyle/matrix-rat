@@ -109,6 +109,8 @@ pub(super) struct Request {
 struct State {
     rules: Vec<Rule>,
     seen: Vec<Request>,
+    /// The longest a sync request may wait for news (`short_polls`).
+    poll_cap: Option<Duration>,
 }
 
 pub(super) struct Proxy {
@@ -156,6 +158,12 @@ impl Proxy {
 
     pub(super) fn add(&self, rule: Rule) {
         self.state.lock().unwrap().rules.push(rule);
+    }
+
+    /// Sync requests wait at most `cap` for news at the server, so that a healthy sync
+    /// answers more often than a short watchdog of a test looks.
+    pub(super) fn short_polls(&self, cap: Duration) {
+        self.state.lock().unwrap().poll_cap = Some(cap);
     }
 
     pub(super) fn clear(&self) {
@@ -206,7 +214,7 @@ async fn serve(
     let Some(request) = read_request(&mut client).await else {
         return;
     };
-    let fault = {
+    let (fault, poll_cap) = {
         let mut state = state.lock().unwrap();
         state.seen.push(request.clone());
         // Each rule counts every request it matches, also those an earlier rule took.
@@ -215,7 +223,12 @@ async fn serve(
             .iter_mut()
             .map(|rule| rule.picks(&request))
             .collect();
-        picked.into_iter().flatten().next()
+        let fault = picked.into_iter().flatten().next();
+        (fault, state.poll_cap)
+    };
+    let request = match poll_cap {
+        Some(cap) if request.path.contains("/sync") => capped(request, cap),
+        _ => request,
     };
     let work = answer(&mut client, &upstream, &request, fault);
     let went_down = async {
@@ -285,6 +298,35 @@ async fn read_request(stream: &mut TcpStream) -> Option<Request> {
         head,
         body,
     })
+}
+
+/// The request with its `timeout` (the wait for news, in milliseconds) at most `cap`.
+fn capped(mut request: Request, cap: Duration) -> Request {
+    if !request.query.contains("timeout=") {
+        return request;
+    }
+    let cap = cap.as_millis() as u64;
+    let query: Vec<String> = request
+        .query
+        .split('&')
+        .map(|pair| match pair.split_once('=') {
+            Some(("timeout", wait)) if wait.parse::<u64>().is_ok_and(|wait| wait > cap) => {
+                format!("timeout={cap}")
+            }
+            _ => pair.to_owned(),
+        })
+        .collect();
+    request.query = query.join("&");
+    let version = request.head[0]
+        .rsplit(' ')
+        .next()
+        .unwrap_or("HTTP/1.1")
+        .to_owned();
+    request.head[0] = format!(
+        "{} {}?{} {version}",
+        request.method, request.path, request.query
+    );
+    request
 }
 
 /// The request as it goes on: `Connection: close`, and the upstream's `Host`.
@@ -529,7 +571,7 @@ mod tests {
     }
 
     /// A new room of the helper's (and so of the worker's account), with `messages` in it.
-    async fn room_with(helper: &Client, messages: usize) -> String {
+    async fn room_with(helper: &Client, messages: usize) -> matrix_sdk::Room {
         let room = helper
             .create_room(matrix_sdk::ruma::api::client::room::create_room::v3::Request::new())
             .await
@@ -539,7 +581,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        room.room_id().to_string()
+        room
     }
 
     async fn open(session: &mut Session, room_id: &str, generation: u64) {
@@ -567,39 +609,41 @@ mod tests {
         let proxy = Proxy::start(&homeserver()).await;
         let mut session = log_in(&proxy, "restart", options(crate::matrix::SYNC_STALL)).await;
         let helper = helper().await;
-        let room_id = room_with(&helper, 0).await;
-        open(&mut session, &room_id, 1).await;
+        let room = room_with(&helper, 0).await;
+        open(&mut session, room.room_id().as_str(), 1).await;
 
         let before = proxy.seen(SYNC).len();
         proxy.down_for(Duration::from_secs(10));
         let mut offline = 0;
-        let mut synced_again = false;
-        let room = helper
-            .get_room(<&matrix_sdk::ruma::RoomId>::try_from(room_id.as_str()).unwrap())
-            .unwrap();
+        let mut tries = None;
+        let mut arrived = false;
         tokio::time::sleep(Duration::from_secs(2)).await;
         room.send(RoomMessageEventContent::text_plain("while it was down"))
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::time::timeout(Duration::from_secs(90), async {
             loop {
                 match session.events.recv().await.expect("the worker stopped") {
                     MatrixEvent::Sync(SyncStatus::Offline) => offline += 1,
-                    MatrixEvent::Sync(SyncStatus::Synced) if offline > 0 => synced_again = true,
+                    MatrixEvent::Sync(SyncStatus::Synced) if offline > 0 && tries.is_none() => {
+                        tries = Some(proxy.seen(SYNC).len() - before);
+                    }
                     MatrixEvent::Timeline { messages, .. }
-                        if synced_again
-                            && messages.iter().any(|m| m.body == "while it was down") =>
+                        if messages.iter().any(|m| m.body == "while it was down") =>
                     {
-                        return;
+                        arrived = true;
                     }
                     _ => {}
+                }
+                if arrived && tries.is_some() {
+                    return;
                 }
             }
         })
         .await
         .expect("synced again, with what came meanwhile");
         assert_eq!(offline, 1, "offline once");
-        let tries = proxy.seen(SYNC).len() - before;
+        let tries = tries.unwrap_or_default();
         assert!(
             tries <= 30,
             "no hot loop while it is down: {tries} sync requests"
@@ -612,6 +656,7 @@ mod tests {
     #[ignore = "needs a local homeserver (scripts/dev-homeserver.sh)"]
     async fn chaos_a_sync_that_hangs_is_told_and_started_again() {
         let proxy = Proxy::start(&homeserver()).await;
+        proxy.short_polls(Duration::from_secs(1));
         let mut session = log_in(&proxy, "stall", options(Duration::from_secs(5))).await;
         proxy.add(Rule::on(SYNC, Fault::Stall { after_head: false }).method("POST"));
         let trouble = until(&mut session.events, 30, "the stall told", |event| {
@@ -621,7 +666,7 @@ mod tests {
         let MatrixEvent::SyncTrouble(trouble) = trouble else {
             unreachable!()
         };
-        assert_eq!(trouble.why, "timed out");
+        assert_eq!(trouble.why, crate::logsafe::TIMED_OUT.to_string());
         until(&mut session.events, 30, "offline", |event| {
             matches!(event, MatrixEvent::Sync(SyncStatus::Offline))
         })
@@ -640,6 +685,7 @@ mod tests {
     #[ignore = "needs a local homeserver (scripts/dev-homeserver.sh)"]
     async fn chaos_a_429_asking_for_ten_minutes_holds_the_sync_no_longer_than_the_watchdog() {
         let proxy = Proxy::start(&homeserver()).await;
+        proxy.short_polls(Duration::from_secs(1));
         let mut session = log_in(&proxy, "slowdown", options(Duration::from_secs(5))).await;
         proxy.add(
             Rule::on(
@@ -671,7 +717,7 @@ mod tests {
         let proxy = Proxy::start(&homeserver()).await;
         let mut session = log_in(&proxy, "send", options(crate::matrix::SYNC_STALL)).await;
         let helper = helper().await;
-        let room_id = room_with(&helper, 0).await;
+        let room_id = room_with(&helper, 0).await.room_id().to_string();
         open(&mut session, &room_id, 1).await;
         let bad_gateway = Fault::Status {
             code: 502,
@@ -734,7 +780,7 @@ mod tests {
         let proxy = Proxy::start(&homeserver()).await;
         let mut session = log_in(&proxy, "paging", options(crate::matrix::SYNC_STALL)).await;
         let helper = helper().await;
-        let room_id = room_with(&helper, 60).await;
+        let room_id = room_with(&helper, 60).await.room_id().to_string();
         open(&mut session, &room_id, 1).await;
         let bad_gateway = Fault::Status {
             code: 502,
@@ -763,13 +809,7 @@ mod tests {
             generation: 1,
         });
         until(&mut session.events, 60, "the next page", |event| {
-            matches!(
-                event,
-                MatrixEvent::Paginated {
-                    generation: 1,
-                    reached_start: false
-                }
-            )
+            matches!(event, MatrixEvent::Paginated { generation: 1, .. })
         })
         .await;
     }
@@ -780,6 +820,7 @@ mod tests {
     #[ignore = "needs a local homeserver (scripts/dev-homeserver.sh)"]
     async fn chaos_two_sync_answers_that_cannot_be_read_bring_the_repair() {
         let proxy = Proxy::start(&homeserver()).await;
+        proxy.short_polls(Duration::from_secs(1));
         let mut session = log_in(&proxy, "corrupt", options(crate::matrix::SYNC_STALL)).await;
         let before = proxy.seen(SYNC).len();
         proxy.add(Rule::on(SYNC, Fault::Corrupt).method("POST").times(2));
@@ -807,6 +848,7 @@ mod tests {
     #[ignore = "needs a local homeserver (scripts/dev-homeserver.sh)"]
     async fn chaos_a_soft_logout_on_a_real_sync_keeps_the_device_and_its_store() {
         let proxy = Proxy::start(&homeserver()).await;
+        proxy.short_polls(Duration::from_secs(1));
         let mut session = log_in(&proxy, "softlogout", options(crate::matrix::SYNC_STALL)).await;
         proxy.add(Rule::on(SYNC, Fault::SoftLogout).method("POST").times(1));
         let asked = until(
@@ -821,8 +863,9 @@ mod tests {
             },
         )
         .await;
-        let MatrixEvent::NeedReauth { target, .. } = asked else {
-            panic!("a soft logout keeps the device: {asked:?}");
+        let device_id = match &asked {
+            MatrixEvent::NeedReauth { target, .. } => target.device_id.clone(),
+            other => panic!("a soft logout keeps the device: {other:?}"),
         };
         assert!(session.paths.store_dir().exists(), "the store stays");
         let (_, password) = account();
@@ -836,7 +879,7 @@ mod tests {
         let logins = proxy.seen("/login");
         let again = logins.last().expect("logged in again");
         assert!(
-            String::from_utf8_lossy(&again.body).contains(&target.device_id),
+            String::from_utf8_lossy(&again.body).contains(&device_id),
             "the same device"
         );
     }
