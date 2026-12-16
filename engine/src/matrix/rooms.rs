@@ -80,6 +80,22 @@ pub(super) enum TimelineBackground {
 }
 
 pub(super) enum OpenedTimeline {
+    Live {
+        room_id: String,
+        thread: Option<String>,
+        generation: u64,
+        timeline: Arc<Timeline>,
+        need_page: bool,
+    },
+    LiveFailed {
+        generation: u64,
+        reason: String,
+    },
+    Cached {
+        room_id: String,
+        thread: Option<String>,
+        timeline: Arc<Timeline>,
+    },
     Detached {
         room_id: String,
         thread: Option<String>,
@@ -91,6 +107,14 @@ pub(super) enum OpenedTimeline {
         generation: u64,
         reason: String,
     },
+}
+
+/// An in-flight off-loop `OpenRoom` / `OpenThread` cache-miss timeline build (`A4-8`).
+struct PendingOpenRoom {
+    room_id: String,
+    thread: Option<String>,
+    generation: u64,
+    paginate: bool,
 }
 
 /// What the forwarder is streaming to the UI: a live room/thread timeline, or a
@@ -153,6 +177,10 @@ pub struct Timelines {
     /// Background `/context` request for `OpenEvent`, so slow servers never block sync.
     event_opener: Option<JoinHandle<()>>,
     pending_open_event_gen: Option<u64>,
+    /// Background timeline build for cache-miss `OpenRoom`/`OpenThread`, so SQLite
+    /// contention on one room never stalls `Shutdown`/`Send`/`OpenRoom` (`A4-8`).
+    room_opener: Option<JoinHandle<()>>,
+    pending_open_room: Option<PendingOpenRoom>,
     open_tx: UnboundedSender<OpenedTimeline>,
     open_rx: UnboundedReceiver<OpenedTimeline>,
     media: super::media::Media,
@@ -224,6 +252,8 @@ impl Timelines {
             before_jump: None,
             event_opener: None,
             pending_open_event_gen: None,
+            room_opener: None,
+            pending_open_room: None,
             open_tx,
             open_rx,
             thread: None,
@@ -349,6 +379,17 @@ impl Timelines {
         self.open_rx.recv().await
     }
 
+    #[cfg(test)]
+    pub(super) async fn settle_open(&mut self) {
+        while self.room_opener.is_some() {
+            if let Some(opened) = self.next_opened().await {
+                self.on_opened(opened).await;
+            } else {
+                break;
+            }
+        }
+    }
+
     fn cancel_open_event(&mut self) {
         if let Some(task) = self.event_opener.take() {
             task.abort();
@@ -356,8 +397,16 @@ impl Timelines {
         self.pending_open_event_gen = None;
     }
 
+    fn cancel_open_room(&mut self) {
+        if let Some(task) = self.room_opener.take() {
+            task.abort();
+        }
+        self.pending_open_room = None;
+    }
+
     pub fn close(&mut self) {
         self.cancel_open_event();
+        self.cancel_open_room();
         self.active = None;
         self.before_jump = None;
         self.forwarder_restarts = 0;
@@ -478,15 +527,26 @@ impl Timelines {
             return Ok(timeline);
         }
         let room = self.room(room_id)?;
-        if let Some(root) = &self.thread {
-            #[cfg_attr(
-                target_family = "wasm",
-                expect(
-                    clippy::arc_with_non_send_sync,
-                    reason = "the browser runs on one thread; the SDK's timeline holds JS handles that are not Send, while natively the Arc is shared between tasks"
-                )
-            )]
-            let timeline = Arc::new(threads::open(&room, root).await?);
+        let thread = self.thread.clone();
+        let timeline = build_timeline(&room, thread.as_deref()).await?;
+        self.cache_timeline(&room, room_id, thread.as_deref(), timeline.clone());
+        Ok(timeline)
+    }
+
+    /// Inserts a newly built timeline into [`Self::cache`], preserving eviction rules and
+    /// triggering member loading for room-level timelines.
+    fn cache_timeline(
+        &mut self,
+        room: &Room,
+        room_id: &str,
+        thread: Option<&str>,
+        timeline: Arc<Timeline>,
+    ) {
+        let key = threads::key(room_id, thread);
+        if self.cached(&key).is_some() {
+            return;
+        }
+        if thread.is_some() {
             // One thread at a time stays alive besides the one shown; rooms keep their
             // places. The thread shown is not this one when the UI has not yet heard
             // that a jump took it to another thread: what it sends meanwhile for the
@@ -495,23 +555,15 @@ impl Timelines {
             let shown = &self.shown;
             self.cache
                 .retain(|cached| !threads::is_thread(&cached.key) || shown.contains(&cached.key));
-            self.keep(key, timeline.clone());
-            return Ok(timeline);
+            self.keep(key, timeline);
+            return;
         }
-        #[cfg_attr(
-            target_family = "wasm",
-            expect(
-                clippy::arc_with_non_send_sync,
-                reason = "the browser runs on one thread; the SDK's timeline holds JS handles that are not Send, while natively the Arc is shared between tasks"
-            )
-        )]
-        let timeline = Arc::new(room_timeline(&room).await?);
         // Sync only delivers the members it thinks are needed, which leaves many
         // senders (bridged users above all) without a name. Fetch the member list once;
         // the timeline then fills in the names of what is already shown.
         // Skipped when the list is already complete, and stopped with the session.
-        self.spawn_members_if_needed(&room, &timeline);
-        self.keep(key, timeline.clone());
+        self.spawn_members_if_needed(room, &timeline);
+        self.keep(key, timeline);
         // The open thread's timeline does not take a room's place.
         let rooms = |cache: &VecDeque<Cached>| {
             cache
@@ -527,7 +579,45 @@ impl Timelines {
         {
             self.cache.remove(oldest);
         }
-        Ok(timeline)
+    }
+
+    /// Starts streaming `timeline` as the active live view for `(room_id, thread)`.
+    fn start_live_forwarder(
+        &mut self,
+        room: Room,
+        timeline: Arc<Timeline>,
+        room_id: String,
+        thread: Option<String>,
+        generation: u64,
+        need_page: bool,
+    ) {
+        self.show(&room_id, thread.as_deref());
+        self.active = Some(ActiveStream {
+            room_id: room_id.clone(),
+            thread: thread.clone(),
+            generation,
+            kind: StreamKind::Live,
+        });
+        self.request_bridge(&room_id);
+        self.forwarder = Some(rt::spawn(forward(
+            room,
+            timeline.clone(),
+            room_id,
+            generation,
+            self.events.clone(),
+            thread,
+            self.read_marks.clone(),
+            None,
+            self.ignored.clone(),
+            self.own_refresh.clone(),
+            self.own_room_names.clone(),
+            self.bridges.clone(),
+            self.bridge_fetcher.clone(),
+            self.left.clone(),
+        )));
+        if need_page {
+            self.spawn_paginate(timeline, None, generation);
+        }
     }
 
     /// The cached timeline named `key` (see `threads::key`), now the most recently used.
@@ -677,27 +767,35 @@ impl Timelines {
     }
 
     /// Tells the UI the stored draft of a room (or of the thread a command is being
-    /// handled for) when it is opened for the first time. After that the UI has the
-    /// newer text, so it is told only once.
-    async fn tell_draft(&mut self, room: &Room, room_id: &str) {
+    /// handled for) when it is opened for the first time. Runs off the worker loop so
+    /// SQLite draft reads never stall commands (`A4-8`).
+    fn tell_draft(&mut self, room: &Room, room_id: &str) {
         let thread = self.thread.clone();
-        self.tell_draft_for(room, room_id, thread.as_deref()).await;
+        self.tell_draft_for(room, room_id, thread.as_deref());
     }
 
-    async fn tell_draft_for(&mut self, room: &Room, room_id: &str, thread: Option<&str>) {
+    fn tell_draft_for(&mut self, room: &Room, room_id: &str, thread: Option<&str>) {
         if !self.drafts_told.insert(threads::key(room_id, thread)) {
             return;
         }
-        match drafts::load(room, thread).await {
-            Ok(text) => {
-                let _ = self.events.send(MatrixEvent::Draft {
-                    room_id: room_id.to_owned(),
-                    thread: thread.map(str::to_owned),
-                    text,
-                });
+        let room = room.clone();
+        let room_id = room_id.to_owned();
+        let thread = thread.map(str::to_owned);
+        let events = self.events.clone();
+        self.spawn_lookup(async move {
+            match drafts::load(&room, thread.as_deref()).await {
+                Ok(text) => {
+                    let _ = events.send(MatrixEvent::Draft {
+                        room_id,
+                        thread,
+                        text,
+                    });
+                }
+                Err(err) => {
+                    tracing::warn!(why = %logsafe::kind_any(&err), "could not load the draft")
+                }
             }
-            Err(err) => tracing::warn!(why = %logsafe::kind_any(&err), "could not load the draft"),
-        }
+        });
     }
 
     /// Tells the user what went wrong, in full; the log only gets what kind of error
@@ -753,16 +851,34 @@ impl Timelines {
         });
     }
 
-    /// Looks up the room's live timeline, then runs `work` with it in the background.
+    /// Looks up the room's live timeline (building off-loop on cache miss so SQLite
+    /// contention never blocks the worker loop), then runs `work` with it in the background.
     async fn with_timeline<F, Fut>(&mut self, room_id: &str, what: &'static str, work: F)
     where
-        F: FnOnce(Arc<Timeline>) -> Fut,
+        F: FnOnce(Arc<Timeline>) -> Fut + SendOutsideWasm + 'static,
         Fut: Future<Output = Result<()>> + SendOutsideWasm + 'static,
     {
-        match self.timeline(room_id).await {
-            Ok(timeline) => self.spawn(what, work(timeline)),
-            Err(err) => self.fail(what, err),
+        let key = threads::key(room_id, self.thread.as_deref());
+        if let Some(timeline) = self.cached(&key) {
+            self.spawn(what, work(timeline));
+            return;
         }
+        let room = match self.room(room_id) {
+            Ok(room) => room,
+            Err(err) => return self.fail(what, err),
+        };
+        let room_id = room_id.to_owned();
+        let thread = self.thread.clone();
+        let open_tx = self.open_tx.clone();
+        self.spawn(what, async move {
+            let timeline = build_timeline(&room, thread.as_deref()).await?;
+            let _ = open_tx.send(OpenedTimeline::Cached {
+                room_id,
+                thread,
+                timeline: timeline.clone(),
+            });
+            work(timeline).await
+        });
     }
 
     /// Returns the detached timeline when viewing it for `(room_id, self.thread)`,
@@ -791,16 +907,26 @@ impl Timelines {
     }
 
     /// Runs `work` against whichever timeline (detached or live) the user currently has
-    /// open for `(room_id, self.thread)`.
+    /// open for `(room_id, self.thread)`, building off-loop on cache miss (`A4-8`).
     async fn with_active_timeline<F, Fut>(&mut self, room_id: &str, what: &'static str, work: F)
     where
-        F: FnOnce(Arc<Timeline>) -> Fut,
+        F: FnOnce(Arc<Timeline>) -> Fut + SendOutsideWasm + 'static,
         Fut: Future<Output = Result<()>> + SendOutsideWasm + 'static,
     {
-        match self.active_timeline(room_id).await {
-            Ok((timeline, _)) => self.spawn(what, work(timeline)),
-            Err(err) => self.fail(what, err),
+        if let Some(ActiveStream {
+            room_id: active_room,
+            thread,
+            kind: StreamKind::Detached { timeline, .. },
+            ..
+        }) = &self.active
+            && active_room == room_id
+            && *thread == self.thread
+        {
+            let timeline = timeline.clone();
+            self.spawn(what, work(timeline));
+            return;
         }
+        self.with_timeline(room_id, what, work).await;
     }
 
     async fn open_event(
@@ -860,8 +986,7 @@ impl Timelines {
                     generation,
                     kind: StreamKind::Live,
                 });
-                self.tell_draft_for(&room, &room_id, thread_root.as_deref())
-                    .await;
+                self.tell_draft_for(&room, &room_id, thread_root.as_deref());
                 self.request_bridge(&room_id);
                 self.forwarder = Some(rt::spawn(forward(
                     room,
@@ -992,6 +1117,59 @@ impl Timelines {
 
     pub(super) async fn on_opened(&mut self, opened: OpenedTimeline) {
         match opened {
+            OpenedTimeline::LiveFailed { generation, reason } => {
+                if self
+                    .pending_open_room
+                    .as_ref()
+                    .is_none_or(|pending| pending.generation != generation)
+                {
+                    return;
+                }
+                self.pending_open_room = None;
+                self.room_opener = None;
+                self.fail("Could not open the room", anyhow!("{reason}"));
+            }
+            OpenedTimeline::Live {
+                room_id,
+                thread,
+                generation,
+                timeline,
+                need_page,
+            } => {
+                let Some(pending) = self
+                    .pending_open_room
+                    .take_if(|pending| pending.generation == generation)
+                else {
+                    return;
+                };
+                self.room_opener = None;
+                let Ok(room) = self.room(&room_id) else {
+                    return;
+                };
+                if room.state() != matrix_sdk::RoomState::Joined {
+                    return;
+                }
+                self.cache_timeline(&room, &room_id, thread.as_deref(), timeline.clone());
+                self.start_live_forwarder(
+                    room,
+                    timeline,
+                    room_id,
+                    thread,
+                    generation,
+                    need_page || pending.paginate,
+                );
+            }
+            OpenedTimeline::Cached {
+                room_id,
+                thread,
+                timeline,
+            } => {
+                if let Ok(room) = self.room(&room_id)
+                    && room.state() == matrix_sdk::RoomState::Joined
+                {
+                    self.cache_timeline(&room, &room_id, thread.as_deref(), timeline);
+                }
+            }
             OpenedTimeline::Failed { generation, reason } => {
                 if self.pending_open_event_gen != Some(generation) {
                     return;
@@ -1058,8 +1236,7 @@ impl Timelines {
                     },
                 });
                 self.spawn_members_if_needed(&room, &timeline);
-                self.tell_draft_for(&room, &room_id, thread.as_deref())
-                    .await;
+                self.tell_draft_for(&room, &room_id, thread.as_deref());
                 self.request_bridge(&room_id);
                 self.forwarder = Some(rt::spawn(forward(
                     room,
@@ -1213,7 +1390,15 @@ impl Timelines {
         }
     }
 
-    pub async fn handle(&mut self, command: MatrixCmd) {
+    /// Test convenience wrapper around [`Self::handle_in_session`] that also settles any
+    /// off-loop cache-miss `OpenRoom`/`OpenThread` task via `next_opened` + `on_opened`.
+    #[cfg(test)]
+    pub(super) async fn handle(&mut self, command: MatrixCmd) {
+        self.handle_in_session(command).await;
+        self.settle_open().await;
+    }
+
+    pub async fn handle_in_session(&mut self, command: MatrixCmd) {
         match command {
             // Polls and stickers have a function of their own, on the heap: the SDK calls
             // in them are large, and everything in this function adds to the stack it
@@ -1252,51 +1437,52 @@ impl Timelines {
                 if room.state() != matrix_sdk::RoomState::Joined {
                     return;
                 }
-                self.tell_draft(&room, &room_id).await;
-                match self.timeline(&room_id).await {
-                    Ok(timeline) => {
-                        // A freshly created `TimelineFocus::Thread` starts from an empty
-                        // `ThreadEventCache` unless sync happened to carry the root while
-                        // the cache already existed; its root is only loaded once a
-                        // backwards page reaches the start of `/relations`. Starting that
-                        // first page here (through `self.paginator`, so a matching
-                        // `MatrixCmd::Paginate` from the UI coalesces into it) ensures
-                        // `OpenThread` never stays empty.
-                        let need_page = match &self.thread {
-                            Some(root) => thread_needs_page(&timeline.items().await, root),
-                            None => false,
-                        };
-                        let thread = self.thread.clone();
-                        self.show(&room_id, thread.as_deref());
-                        self.active = Some(ActiveStream {
-                            room_id: room_id.clone(),
-                            thread: thread.clone(),
-                            generation,
-                            kind: StreamKind::Live,
-                        });
-                        self.request_bridge(&room_id);
-                        self.forwarder = Some(rt::spawn(forward(
-                            room,
-                            timeline.clone(),
-                            room_id,
-                            generation,
-                            self.events.clone(),
-                            self.thread.clone(),
-                            self.read_marks.clone(),
-                            None,
-                            self.ignored.clone(),
-                            self.own_refresh.clone(),
-                            self.own_room_names.clone(),
-                            self.bridges.clone(),
-                            self.bridge_fetcher.clone(),
-                            self.left.clone(),
-                        )));
-                        if need_page {
-                            self.spawn_paginate(timeline, None, generation);
+                self.tell_draft(&room, &room_id);
+                let thread = self.thread.clone();
+                let key = threads::key(&room_id, thread.as_deref());
+                if let Some(timeline) = self.cached(&key) {
+                    let need_page = match &thread {
+                        Some(root) => thread_needs_page(&timeline.items().await, root),
+                        None => false,
+                    };
+                    self.start_live_forwarder(
+                        room, timeline, room_id, thread, generation, need_page,
+                    );
+                    return;
+                }
+                // Cache miss: build the SDK timeline off the worker command loop so
+                // SQLite contention on one room cannot stall `Shutdown`/`Send`/room
+                // switches (`A4-8`).
+                self.pending_open_room = Some(PendingOpenRoom {
+                    room_id: room_id.clone(),
+                    thread: thread.clone(),
+                    generation,
+                    paginate: false,
+                });
+                let open_tx = self.open_tx.clone();
+                self.room_opener = Some(rt::spawn(async move {
+                    match build_timeline(&room, thread.as_deref()).await {
+                        Ok(timeline) => {
+                            let need_page = match &thread {
+                                Some(root) => thread_needs_page(&timeline.items().await, root),
+                                None => false,
+                            };
+                            let _ = open_tx.send(OpenedTimeline::Live {
+                                room_id,
+                                thread,
+                                generation,
+                                timeline,
+                                need_page,
+                            });
+                        }
+                        Err(err) => {
+                            let _ = open_tx.send(OpenedTimeline::LiveFailed {
+                                generation,
+                                reason: format!("{err:#}"),
+                            });
                         }
                     }
-                    Err(err) => self.fail("Could not open the room", err),
-                }
+                }));
             }
             // No room is shown any more: nothing is forwarded, loaded or looked up
             // for one. The timelines stay cached for the next time they are opened.
@@ -1338,6 +1524,16 @@ impl Timelines {
                     .is_some_and(|saved| saved.jump_generation == generation)
                 {
                     self.before_jump = None;
+                }
+                // If this room's cache-miss timeline build is still running off-loop,
+                // remember to start the page as soon as `OpenedTimeline::Live` arrives.
+                if let Some(pending) = self.pending_open_room.as_mut()
+                    && pending.room_id == room_id
+                    && pending.thread == self.thread
+                    && pending.generation == generation
+                {
+                    pending.paginate = true;
+                    return;
                 }
                 // Asked for a view that is not the one shown (the UI had not yet heard
                 // that it changed): nothing is loaded for it, and it is answered at
@@ -1456,13 +1652,14 @@ impl Timelines {
                 message,
                 reply_to,
             } => {
-                // Answered either way, also when the session stops it half-way: until
-                // the send queue holds the message, its text is still the draft of its
-                // conversation (`App::draft_not_sent`).
-                let timeline = match self.timeline(&room_id).await {
-                    Ok(timeline) => timeline,
-                    Err(err) => return self.text_not_sent(send, &err),
-                };
+                // Answered either way, also when the session stops it half-way, or its
+                // timeline cannot be had (the work is then dropped unrun, and a toast
+                // says why): until the send queue holds the message, its text is still
+                // the draft of its conversation (`App::draft_not_sent`). The timeline is
+                // built off the session loop if it is not at hand.
+                if let Err(err) = self.room(&room_id) {
+                    return self.text_not_sent(send, &err);
+                }
                 let answer = super::Owed::new(
                     self.events.clone(),
                     MatrixEvent::TextNotSent {
@@ -1470,7 +1667,7 @@ impl Timelines {
                         reason: super::STOPPED.to_owned(),
                     },
                 );
-                self.spawn_action(async move {
+                self.with_timeline(&room_id, "Could not send", move |timeline| async move {
                     let queued = async {
                         match reply_to {
                             Some(event_id) => {
@@ -1497,14 +1694,16 @@ impl Timelines {
                             }
                         }
                     });
-                });
+                    Ok(())
+                })
+                .await;
             }
             MatrixCmd::Edit {
                 room_id,
                 item,
                 message,
             } => {
-                self.with_active_timeline(&room_id, "Could not edit", |timeline| async move {
+                self.with_active_timeline(&room_id, "Could not edit", move |timeline| async move {
                     let content = EditedContent::RoomMessage(content_without_relation(&message)?);
                     timeline.edit(&item_id(&item)?, content).await.sdk()?;
                     Ok(())
@@ -1967,12 +2166,12 @@ impl Timelines {
                     generation,
                 };
                 self.thread = Some(root);
-                Box::pin(self.handle(open)).await;
+                Box::pin(self.handle_in_session(open)).await;
                 self.thread = None;
             }
             MatrixCmd::InThread { root, command } => {
                 self.thread = Some(root);
-                Box::pin(self.handle(*command)).await;
+                Box::pin(self.handle_in_session(*command)).await;
                 self.thread = None;
             }
             MatrixCmd::FetchMembers { room_id } => {
@@ -2167,65 +2366,77 @@ impl Timelines {
                     .as_deref()
                     .map(crate::text::sanitize)
                     .filter(|s| !crate::text::is_blank(s));
-                self.with_active_timeline(&room_id, "Could not delete", |timeline| async move {
-                    let target = item_id(&item)?;
-                    let failed = matches!(item, ItemRef::Transaction(_))
-                        && find_event(&timeline, &target).await.is_some_and(|event| {
-                            matches!(
-                                event.send_state(),
-                                Some(EventSendState::SendingFailed { .. })
-                            )
-                        });
-                    timeline
-                        .redact(&target, clean_reason.as_deref())
-                        .await
-                        .sdk()?;
-                    if failed {
-                        // A message that failed with an error taken as passing left the
-                        // room's queue stopped: aborting it only wakes the queue, and what
-                        // was held up behind it would wait for ever.
-                        timeline.room().send_queue().set_enabled(true);
-                    }
-                    if let ItemRef::Event(id) = item {
-                        lock_or_recover(&cache).invalidate_room_event(&rid, &id);
-                    }
-                    Ok(())
-                })
+                self.with_active_timeline(
+                    &room_id,
+                    "Could not delete",
+                    move |timeline| async move {
+                        let target = item_id(&item)?;
+                        let failed = matches!(item, ItemRef::Transaction(_))
+                            && find_event(&timeline, &target).await.is_some_and(|event| {
+                                matches!(
+                                    event.send_state(),
+                                    Some(EventSendState::SendingFailed { .. })
+                                )
+                            });
+                        timeline
+                            .redact(&target, clean_reason.as_deref())
+                            .await
+                            .sdk()?;
+                        if failed {
+                            // A message that failed with an error taken as passing left the
+                            // room's queue stopped: aborting it only wakes the queue, and what
+                            // was held up behind it would wait for ever.
+                            timeline.room().send_queue().set_enabled(true);
+                        }
+                        if let ItemRef::Event(id) = item {
+                            lock_or_recover(&cache).invalidate_room_event(&rid, &id);
+                        }
+                        Ok(())
+                    },
+                )
                 .await;
             }
             MatrixCmd::Retry { room_id, item } => {
-                self.with_active_timeline(&room_id, "Could not retry", |timeline| async move {
-                    let wanted = item_id(&item)?;
-                    let mut tried = false;
-                    for target in failed_parts(&timeline, &wanted, true).await {
-                        tried |= timeline.retry_send(&wanted, target).await.sdk()?;
-                    }
-                    if !tried {
-                        bail!(NOTHING_WAITS);
-                    }
-                    // The SDK stops a room's queue after a failure it takes as
-                    // passing, such as a network error (since 0.20.0 no longer after
-                    // the others); nothing would be tried again without this.
-                    timeline.room().send_queue().set_enabled(true);
-                    Ok(())
-                })
+                self.with_active_timeline(
+                    &room_id,
+                    "Could not retry",
+                    move |timeline| async move {
+                        let wanted = item_id(&item)?;
+                        let mut tried = false;
+                        for target in failed_parts(&timeline, &wanted, true).await {
+                            tried |= timeline.retry_send(&wanted, target).await.sdk()?;
+                        }
+                        if !tried {
+                            bail!(NOTHING_WAITS);
+                        }
+                        // The SDK stops a room's queue after a failure it takes as
+                        // passing, such as a network error (since 0.20.0 no longer after
+                        // the others); nothing would be tried again without this.
+                        timeline.room().send_queue().set_enabled(true);
+                        Ok(())
+                    },
+                )
                 .await;
             }
             MatrixCmd::Discard { room_id, item } => {
-                self.with_active_timeline(&room_id, "Could not discard", |timeline| async move {
-                    let wanted = item_id(&item)?;
-                    let mut dropped = false;
-                    for target in failed_parts(&timeline, &wanted, false).await {
-                        dropped |= timeline.abort_send(&wanted, target).await.sdk()?;
-                    }
-                    if !dropped {
-                        bail!(NOTHING_WAITS);
-                    }
-                    // Aborting only wakes the room's queue: after a failure taken as
-                    // passing it is stopped, and what waits behind would stay there.
-                    timeline.room().send_queue().set_enabled(true);
-                    Ok(())
-                })
+                self.with_active_timeline(
+                    &room_id,
+                    "Could not discard",
+                    move |timeline| async move {
+                        let wanted = item_id(&item)?;
+                        let mut dropped = false;
+                        for target in failed_parts(&timeline, &wanted, false).await {
+                            dropped |= timeline.abort_send(&wanted, target).await.sdk()?;
+                        }
+                        if !dropped {
+                            bail!(NOTHING_WAITS);
+                        }
+                        // Aborting only wakes the room's queue: after a failure taken as
+                        // passing it is stopped, and what waits behind would stay there.
+                        timeline.room().send_queue().set_enabled(true);
+                        Ok(())
+                    },
+                )
                 .await;
             }
             _ => {}
@@ -2321,11 +2532,15 @@ impl Timelines {
                 size,
                 mime,
             } => {
-                self.with_timeline(&room_id, "Could not send sticker", |timeline| async move {
-                    let content = sticker_content(&name, url, dimensions, size, mime)?;
-                    timeline.send(content.into()).await.sdk()?;
-                    Ok(())
-                })
+                self.with_timeline(
+                    &room_id,
+                    "Could not send sticker",
+                    move |timeline| async move {
+                        let content = sticker_content(&name, url, dimensions, size, mime)?;
+                        timeline.send(content.into()).await.sdk()?;
+                        Ok(())
+                    },
+                )
                 .await;
             }
             MatrixCmd::SendPoll {
@@ -2335,7 +2550,7 @@ impl Timelines {
                 disclosed,
                 max_selections,
             } => {
-                self.with_timeline(&room_id, "Could not start poll", |timeline| async move {
+                self.with_timeline(&room_id, "Could not start poll", move |timeline| async move {
                     let (block, fallback) =
                         poll_start_block(&question, &answers, disclosed, max_selections)?;
                     let content = matrix_sdk::ruma::events::poll::unstable_start::UnstablePollStartEventContent::New(
@@ -2356,16 +2571,20 @@ impl Timelines {
                 disclosed,
                 max_selections,
             } => {
-                self.with_active_timeline(&room_id, "Could not edit poll", |timeline| async move {
-                    let (block, fallback) =
-                        poll_start_block(&question, &answers, disclosed, max_selections)?;
-                    let edited = EditedContent::PollStart {
-                        fallback_text: fallback,
-                        new_content: block,
-                    };
-                    timeline.edit(&item_id(&item)?, edited).await.sdk()?;
-                    Ok(())
-                })
+                self.with_active_timeline(
+                    &room_id,
+                    "Could not edit poll",
+                    move |timeline| async move {
+                        let (block, fallback) =
+                            poll_start_block(&question, &answers, disclosed, max_selections)?;
+                        let edited = EditedContent::PollStart {
+                            fallback_text: fallback,
+                            new_content: block,
+                        };
+                        timeline.edit(&item_id(&item)?, edited).await.sdk()?;
+                        Ok(())
+                    },
+                )
                 .await;
             }
             MatrixCmd::VotePoll {
@@ -2373,7 +2592,7 @@ impl Timelines {
                 poll_event_id,
                 answers,
             } => {
-                self.with_active_timeline(&room_id, "Could not vote", |timeline| async move {
+                self.with_active_timeline(&room_id, "Could not vote", move |timeline| async move {
                     let poll_id = EventId::parse(&poll_event_id)
                         .map_err(|_| anyhow!("invalid poll event id"))?;
                     let content = matrix_sdk::ruma::events::poll::unstable_response::UnstablePollResponseEventContent::new(
@@ -2388,7 +2607,7 @@ impl Timelines {
                 room_id,
                 poll_event_id,
             } => {
-                self.with_active_timeline(&room_id, "Could not end poll", |timeline| async move {
+                self.with_active_timeline(&room_id, "Could not end poll", move |timeline| async move {
                     let poll_id = EventId::parse(&poll_event_id)
                         .map_err(|_| anyhow!("invalid poll event id"))?;
                     let fallback = end_poll_fallback(&timeline, &poll_id).await;
@@ -2742,6 +2961,22 @@ fn apply_mentions(
 
 fn content_without_relation(message: &Outgoing) -> Result<RoomMessageEventContentWithoutRelation> {
     Ok(content(message)?.into())
+}
+
+/// Builds either a room's live timeline or a thread's timeline off the worker loop.
+async fn build_timeline(room: &Room, thread: Option<&str>) -> Result<Arc<Timeline>> {
+    let timeline = match thread {
+        Some(root) => threads::open(room, root).await?,
+        None => room_timeline(room).await?,
+    };
+    #[cfg_attr(
+        target_family = "wasm",
+        expect(
+            clippy::arc_with_non_send_sync,
+            reason = "the browser runs on one thread; the SDK's timeline holds JS handles that are not Send, while natively the Arc is shared between tasks"
+        )
+    )]
+    Ok(Arc::new(timeline))
 }
 
 /// The timeline of a room as the app shows it.
@@ -4307,7 +4542,7 @@ mod tests {
         let (mut timelines, _events) =
             timelines_of(client, &crate::matrix::left::LeftRooms::default());
 
-        let handle = timelines.handle(MatrixCmd::InThread {
+        let handle = timelines.handle_in_session(MatrixCmd::InThread {
             root: "$root:localhost".into(),
             command: Box::new(MatrixCmd::CloseRoom),
         });
@@ -4325,6 +4560,80 @@ mod tests {
                 "the future of Timelines::{what} is {size} bytes, over {TIMELINE}: is the SDK's build on the heap?"
             );
         }
+    }
+
+    /// A4-8: On a cache miss, `OpenRoom` starts building the SDK timeline off the worker
+    /// loop (`room_opener`) and returns immediately; `CloseRoom` cancels an in-flight open,
+    /// and a subsequent `OpenRoom` for the now-cached room hits cache synchronously.
+    #[tokio::test]
+    async fn open_room_cache_miss_runs_off_loop_and_cancels_on_close() {
+        use crate::matrix::MatrixCmd;
+        use crate::matrix::left::{LeftRooms, testing::Server};
+        use matrix_sdk::ruma::room_id;
+
+        let room = room_id!("!offloop:localhost");
+        let client = Server {
+            joined: vec![room.as_str()],
+            ..Server::default()
+        }
+        .client()
+        .await;
+        let left = LeftRooms::default();
+        let (mut timelines, _events) = timelines_of(client, &left);
+
+        // 1. Cache miss returns immediately with `room_opener` in flight and `active` still None.
+        timelines
+            .handle_in_session(MatrixCmd::OpenRoom {
+                room_id: room.to_string(),
+                generation: 1,
+            })
+            .await;
+        assert!(
+            timelines.room_opener.is_some(),
+            "cache-miss OpenRoom must offload timeline build to room_opener"
+        );
+        assert!(timelines.active.is_none());
+
+        // 2. Cancelling with CloseRoom clears `room_opener` and drops any stale reply.
+        timelines.handle_in_session(MatrixCmd::CloseRoom).await;
+        assert!(timelines.room_opener.is_none());
+        assert!(timelines.pending_open_room.is_none());
+
+        // 3. Re-opening and settling caches the timeline and starts the live forwarder.
+        timelines
+            .handle_in_session(MatrixCmd::OpenRoom {
+                room_id: room.to_string(),
+                generation: 2,
+            })
+            .await;
+        assert!(timelines.room_opener.is_some());
+        timelines.settle_open().await;
+        assert!(timelines.room_opener.is_none());
+        assert!(
+            timelines
+                .active
+                .as_ref()
+                .is_some_and(|a| a.room_id == room.as_str() && a.generation == 2)
+        );
+        assert!(timelines.forwarder.is_some());
+
+        // 4. Second open for the same room hits the cache synchronously without `room_opener`.
+        timelines
+            .handle_in_session(MatrixCmd::OpenRoom {
+                room_id: room.to_string(),
+                generation: 3,
+            })
+            .await;
+        assert!(
+            timelines.room_opener.is_none(),
+            "cache-hit OpenRoom must start synchronously without spawning room_opener"
+        );
+        assert!(
+            timelines
+                .active
+                .as_ref()
+                .is_some_and(|a| a.room_id == room.as_str() && a.generation == 3)
+        );
     }
 
     #[tokio::test]

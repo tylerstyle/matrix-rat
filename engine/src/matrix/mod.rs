@@ -2936,11 +2936,21 @@ impl Worker {
         // answers `/versions`, as often as it fails (`sync_retry`; on the iPhone it failed in
         // the event cache each time, see `event_cache_failed`). The sync ends with an
         // error instead, and the loop below starts it again when `sync_retry` says.
-        let sync = SyncService::builder(client.clone())
-            .with_room_list_timeline_limit(20)
-            .build()
-            .await
-            .sdk_context("could not set up sync")?;
+        #[cfg_attr(
+            target_family = "wasm",
+            expect(
+                clippy::arc_with_non_send_sync,
+                reason = "the browser runs on one thread; SyncService holds JS handles that are not Send, while natively the Arc is shared with the cancellable sync-op task"
+            )
+        )]
+        let sync = std::sync::Arc::new(
+            SyncService::builder(client.clone())
+                .with_room_list_timeline_limit(20)
+                .build()
+                .await
+                .sdk_context("could not set up sync")?,
+        );
+        let mut sync_ops = SyncOpRunner::default();
         let mut searcher = search::Searcher::new(
             client.clone(),
             self.events.clone(),
@@ -3269,6 +3279,8 @@ impl Worker {
             // pause sync and disable the send queue before polling anything else.
             if self.is_fenced() && !sync_paused {
                 sync_paused = true;
+                // A start or send-queue enable still on its way would write after the fence.
+                sync_ops.cancel();
                 client.send_queue().set_enabled(false).await;
                 sync.stop().await;
             }
@@ -3294,6 +3306,7 @@ impl Worker {
                         () = self.fence_notify.notified(), if !sync_paused => {
                             if self.is_fenced() {
                                 sync_paused = true;
+                                sync_ops.cancel();
                                 client.send_queue().set_enabled(false).await;
                                 sync.stop().await;
                             }
@@ -3417,7 +3430,12 @@ impl Worker {
                         let due = retry.due(crate::time::Instant::now());
                         if due.start {
                             retry.started();
-                            sync.start().await;
+                            let sync = sync.clone();
+                            sync_ops.replace(async move {
+                                if rt::timeout(SYNC_START_TIMEOUT, sync.start()).await.is_err() {
+                                    tracing::warn!("sync.start timed out");
+                                }
+                            });
                             last_sync_response = crate::time::Instant::now();
                         }
                         if due.went_offline {
@@ -3425,7 +3443,15 @@ impl Worker {
                         }
                         if due.came_back {
                             tracing::info!("the sync is through again");
-                            back_online(client, &mut history).await;
+                            history.online();
+                            let client = client.clone();
+                            sync_ops.replace(async move {
+                                let _ = rt::timeout(
+                                    SYNC_START_TIMEOUT,
+                                    client.send_queue().set_enabled(true),
+                                )
+                                .await;
+                            });
                             // A failure that came with this timer is the next branch's to
                             // tell (through `retry`), never as "sync error".
                             let state = sync.state().get();
@@ -3482,19 +3508,46 @@ impl Worker {
                             };
                             self.emit(MatrixEvent::SyncTrouble(now.clone()));
                             trouble = Some(now);
-                            if failed.repair {
-                                if event_cache_failed(err) {
-                                    let cleared = paging::clear_caches(client.clone()).await;
-                                    tracing::info!(cleared, "starting the event cache anew");
-                                } else {
-                                    tracing::info!("starting the sync sessions anew");
-                                    sync.expire_sessions().await;
-                                }
-                            }
-                            if failed.pause.is_zero() {
+                            let clear_cache = failed.repair && event_cache_failed(err);
+                            let expire = failed.repair && !clear_cache;
+                            let start_now = failed.pause.is_zero();
+                            if start_now {
                                 retry.started();
-                                sync.start().await;
                                 last_sync_response = crate::time::Instant::now();
+                            }
+                            if clear_cache || expire || start_now {
+                                let sync = sync.clone();
+                                let client = client.clone();
+                                sync_ops.replace(async move {
+                                    if clear_cache {
+                                        match rt::timeout(
+                                            SYNC_REPAIR_TIMEOUT,
+                                            paging::clear_caches(client),
+                                        )
+                                        .await
+                                        {
+                                            Ok(cleared) => {
+                                                tracing::info!(cleared, "starting the event cache anew");
+                                            }
+                                            Err(_) => {
+                                                tracing::warn!("clearing the event cache timed out");
+                                            }
+                                        }
+                                    } else if expire {
+                                        tracing::info!("starting the sync sessions anew");
+                                        if rt::timeout(SYNC_REPAIR_TIMEOUT, sync.expire_sessions())
+                                            .await
+                                            .is_err()
+                                        {
+                                            tracing::warn!("sync.expire_sessions timed out");
+                                        }
+                                    }
+                                    if start_now
+                                        && rt::timeout(SYNC_START_TIMEOUT, sync.start()).await.is_err()
+                                    {
+                                        tracing::warn!("sync.start timed out");
+                                    }
+                                });
                             }
                         } else if !retry.down() {
                             // While it fails, the bar says what `retry` says: the state says
@@ -3548,6 +3601,8 @@ impl Worker {
                     Some(MatrixCmd::PauseSync) => {
                         if !sync_paused {
                             sync_paused = true;
+                            // A start or send-queue enable still on its way would undo the pause.
+                            sync_ops.cancel();
                             client.send_queue().set_enabled(false).await;
                             sync.stop().await;
                         }
@@ -3556,12 +3611,29 @@ impl Worker {
                         if !self.is_fenced() {
                             let was_paused = std::mem::replace(&mut sync_paused, false);
                             let current = sync.state().get();
-                            if was_paused || retry.nudged() || !matches!(current, State::Running) {
+                            // Off the loop like a nudge (`A4-8`): a stalled start must not
+                            // hold up `Shutdown` or the commands buffered while paused. A
+                            // fence that comes meanwhile cancels it before it stops the sync.
+                            let start =
+                                was_paused || retry.nudged() || !matches!(current, State::Running);
+                            if start {
                                 retry.started();
-                                sync.start().await;
                                 last_sync_response = crate::time::Instant::now();
                             }
-                            client.send_queue().set_enabled(true).await;
+                            let sync = sync.clone();
+                            let client = client.clone();
+                            sync_ops.replace(async move {
+                                if start
+                                    && rt::timeout(SYNC_START_TIMEOUT, sync.start()).await.is_err()
+                                {
+                                    tracing::warn!("sync.start timed out on resume");
+                                }
+                                let _ = rt::timeout(
+                                    SYNC_START_TIMEOUT,
+                                    client.send_queue().set_enabled(true),
+                                )
+                                .await;
+                            });
                         }
                     }
                     // While fenced or paused during a freeze, buffer commands (bounded) so a
@@ -3623,29 +3695,77 @@ impl Worker {
                         });
                     }
                     Some(MatrixCmd::Logout) => {
-                        // While the session can still say so: this device's pusher goes.
-                        pusher.before_logout().await;
+                        // While the session can still say so: this device's pusher goes
+                        // (bounded to `LOGOUT_TIME` and still preempted by `Shutdown`).
+                        sync_ops.cancel();
+                        let logout_push = pusher.before_logout();
+                        tokio::pin!(logout_push);
+                        let shutting_down = loop {
+                            tokio::select! {
+                                () = &mut logout_push => break false,
+                                next = self.commands.recv() => {
+                                    if matches!(next, Some(MatrixCmd::Shutdown) | None) {
+                                        break true;
+                                    }
+                                }
+                            }
+                        };
+                        if shutting_down {
+                            break SessionEnd::Shutdown;
+                        }
                         break SessionEnd::LoggedOut;
                     }
                     Some(MatrixCmd::NudgeSync) => {
                         if !sync_paused {
                             let current = sync.state().get();
                             // A start that waits for its pause comes now; what failed
-                            // before still counts (see `Retry::nudged`).
+                            // before still counts (see `Retry::nudged`). Run off the session
+                            // loop in a single-slot cancellable task with per-step timeouts so
+                            // a stalled `sync.stop()`/`start()` never blocks `Shutdown` or
+                            // user commands (`A4-8`).
                             if retry.nudged() || !matches!(current, State::Running) {
                                 retry.started();
-                                sync.start().await;
                                 last_sync_response = crate::time::Instant::now();
+                                let sync = sync.clone();
+                                let client = client.clone();
+                                sync_ops.replace(async move {
+                                    if rt::timeout(SYNC_START_TIMEOUT, sync.start()).await.is_err() {
+                                        tracing::warn!("sync.start timed out during nudge");
+                                    }
+                                    let _ = rt::timeout(
+                                        SYNC_START_TIMEOUT,
+                                        client.send_queue().set_enabled(true),
+                                    )
+                                    .await;
+                                });
                             } else if should_restart_running_sync(
                                 last_sync_response.elapsed(),
                                 SYNC_NUDGE_STALE,
                             ) {
                                 retry.started();
-                                sync.stop().await;
-                                sync.start().await;
                                 last_sync_response = crate::time::Instant::now();
+                                let sync = sync.clone();
+                                let client = client.clone();
+                                sync_ops.replace(async move {
+                                    run_nudge_restart(
+                                        sync.stop(),
+                                        sync.start(),
+                                        client.send_queue().set_enabled(true),
+                                        SYNC_STOP_TIMEOUT,
+                                        SYNC_START_TIMEOUT,
+                                    )
+                                    .await;
+                                });
+                            } else {
+                                let client = client.clone();
+                                sync_ops.replace(async move {
+                                    let _ = rt::timeout(
+                                        SYNC_START_TIMEOUT,
+                                        client.send_queue().set_enabled(true),
+                                    )
+                                    .await;
+                                });
                             }
-                            client.send_queue().set_enabled(true).await;
                         }
                     }
                     Some(MatrixCmd::Previews(wanted)) => {
@@ -3774,10 +3894,11 @@ impl Worker {
                     Some(MatrixCmd::OpenCallLink { room_id }) => {
                         calls.open_call_link(room_id);
                     }
-                    Some(command) => timelines.handle(command).await,
+                    Some(command) => timelines.handle_in_session(command).await,
                 }
             }
         };
+        sync_ops.cancel();
         // On `Abandoned` (lost `mr.worker` on freeze takeover, JS trap, or panic), stop the
         // token saver, send queue, and active sync FIRST before tearing down local state.
         if matches!(end, SessionEnd::Abandoned) {
@@ -3852,6 +3973,63 @@ impl Worker {
         }
         Ok(end)
     }
+}
+
+/// Timeout budgets for off-loop `SyncService` control operations (`A4-8`).
+const SYNC_STOP_TIMEOUT: Duration = Duration::from_secs(2);
+const SYNC_START_TIMEOUT: Duration = Duration::from_secs(5);
+const SYNC_REPAIR_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Single-slot cancellable runner for `SyncService` control operations (`start`, `stop`,
+/// `expire_sessions`, `clear_caches`, send-queue re-enable) so a stalled SDK lock or
+/// `NudgeSync` never blocks `Shutdown`, `Logout`, or user commands on the worker loop.
+#[derive(Default)]
+struct SyncOpRunner {
+    task: Option<rt::JoinHandle<()>>,
+}
+
+impl SyncOpRunner {
+    fn replace<F>(&mut self, work: F)
+    where
+        F: std::future::Future<Output = ()> + matrix_sdk::SendOutsideWasm + 'static,
+    {
+        self.cancel();
+        self.task = Some(rt::spawn(work));
+    }
+
+    fn cancel(&mut self) {
+        if let Some(old) = self.task.take() {
+            old.abort();
+        }
+    }
+}
+
+impl Drop for SyncOpRunner {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+/// Runs a stale-sync restart (`stop` -> `start` -> `enable_send_queue`) with explicit
+/// timeouts on every step so a stalled `sync.stop()` cannot hang the worker (`A4-8`).
+async fn run_nudge_restart<Stop, Start, Enable>(
+    stop: Stop,
+    start: Start,
+    enable_send_queue: Enable,
+    stop_timeout: Duration,
+    start_timeout: Duration,
+) where
+    Stop: std::future::Future<Output = ()>,
+    Start: std::future::Future<Output = ()>,
+    Enable: std::future::Future<Output = ()>,
+{
+    if rt::timeout(stop_timeout, stop).await.is_err() {
+        tracing::warn!("sync.stop timed out during nudge");
+    }
+    if rt::timeout(start_timeout, start).await.is_err() {
+        tracing::warn!("sync.start timed out during nudge");
+    }
+    let _ = rt::timeout(start_timeout, enable_send_queue).await;
 }
 
 /// How often a failed save of refreshed tokens is tried again.
@@ -4160,6 +4338,7 @@ const PAUSED_FULL: &str = "Could not send: this tab is paused";
 /// queue is turned on again: a failure the SDK takes as passing (a network error) stops
 /// a room's queue, and what waits in it then goes out by itself; a failure the server
 /// refused waits for the user.
+#[cfg(test)]
 async fn back_online(client: &matrix_sdk::Client, history: &mut search_history::SearchHistory) {
     history.online();
     client.send_queue().set_enabled(true).await;
@@ -5304,6 +5483,102 @@ mod tests {
         .expect("respawned token_saver must handle subsequent refreshes");
 
         sup.shutdown().await;
+    }
+
+    /// A4-8: A stalled `sync.stop()` triggered by `MatrixCmd::NudgeSync` runs in a
+    /// cancellable single-slot task so `MatrixCmd::Shutdown` finishes promptly and aborts
+    /// the stalled stop; without `Shutdown`, `run_nudge_restart` times out `stop` and still
+    /// runs `start` + `enable_send_queue`.
+    #[tokio::test]
+    async fn nudge_sync_stalled_stop_does_not_block_shutdown() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (cmd_tx, mut cmd_rx) = unbounded_channel::<MatrixCmd>();
+        let stop_entered = Arc::new(tokio::sync::Notify::new());
+        let stop_dropped = Arc::new(AtomicBool::new(false));
+
+        let entered_c = Arc::clone(&stop_entered);
+        let dropped_c = Arc::clone(&stop_dropped);
+        let worker_loop = tokio::spawn(async move {
+            let mut sync_ops = SyncOpRunner::default();
+            while let Some(cmd) = cmd_rx.recv().await {
+                match cmd {
+                    MatrixCmd::NudgeSync => {
+                        let entered = Arc::clone(&entered_c);
+                        let dropped = Arc::clone(&dropped_c);
+                        sync_ops.replace(async move {
+                            let stalled_stop = async move {
+                                let _guard = crate::reply_guard::ReplyOnDrop::new(move || {
+                                    dropped.store(true, Ordering::SeqCst);
+                                });
+                                entered.notify_one();
+                                std::future::pending::<()>().await;
+                            };
+                            run_nudge_restart(
+                                stalled_stop,
+                                async {},
+                                async {},
+                                SYNC_STOP_TIMEOUT,
+                                SYNC_START_TIMEOUT,
+                            )
+                            .await;
+                        });
+                    }
+                    MatrixCmd::Shutdown => {
+                        sync_ops.cancel();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        cmd_tx.send(MatrixCmd::NudgeSync).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), stop_entered.notified())
+            .await
+            .expect("stalled sync.stop should have started");
+
+        // Shutdown must complete immediately even though sync.stop() is hung forever.
+        let started = crate::time::Instant::now();
+        cmd_tx.send(MatrixCmd::Shutdown).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), worker_loop)
+            .await
+            .expect("Shutdown must not block on stalled NudgeSync / sync.stop()")
+            .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "Shutdown took too long: {:?}",
+            started.elapsed()
+        );
+        // Yield briefly for the aborted task to run its drop guard.
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !stop_dropped.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("cancelling SyncOpRunner must abort the stalled sync.stop task");
+
+        // Without Shutdown, run_nudge_restart bounds the stalled stop and proceeds to start.
+        let started_sync = Arc::new(AtomicBool::new(false));
+        let enabled_queue = Arc::new(AtomicBool::new(false));
+        let s = Arc::clone(&started_sync);
+        let q = Arc::clone(&enabled_queue);
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            run_nudge_restart(
+                std::future::pending::<()>(),
+                async move { s.store(true, Ordering::SeqCst) },
+                async move { q.store(true, Ordering::SeqCst) },
+                Duration::from_millis(20),
+                Duration::from_millis(50),
+            ),
+        )
+        .await
+        .expect("run_nudge_restart must time out stalled stop");
+        assert!(started_sync.load(Ordering::SeqCst));
+        assert!(enabled_queue.load(Ordering::SeqCst));
     }
 
     #[test]
