@@ -1863,6 +1863,7 @@ impl Timelines {
             | MatrixCmd::ReauthPassword { .. }
             | MatrixCmd::ReauthBrowser
             | MatrixCmd::CancelLogin
+            | MatrixCmd::RetryRestore
             | MatrixCmd::Recover { .. }
             | MatrixCmd::Logout
             | MatrixCmd::Previews(_)

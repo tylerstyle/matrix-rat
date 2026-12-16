@@ -60,7 +60,7 @@ use stores::measure_stores;
 
 #[cfg(not(target_family = "wasm"))]
 pub use agent::{AgentCmd, AgentEvent, MAX_WATCHED as AGENT_MAX_WATCHED};
-pub use auth::SecretStoreMode;
+pub use auth::{Hold, SecretStoreMode};
 // For the app's tests: the longest note the login screen gets after a logout.
 #[cfg(test)]
 pub(crate) use auth::LOGGED_OUT_EXPIRED;
@@ -177,6 +177,9 @@ pub enum MatrixCmd {
         homeserver: String,
     },
     CancelLogin,
+    /// "Try again" on the login screen of a start that could not open the saved
+    /// session ([`MatrixEvent::Blocked`]): the restore runs again.
+    RetryRestore,
     Recover {
         key: Secret,
     },
@@ -651,6 +654,7 @@ impl MatrixCmd {
             ),
             Self::LoginBrowser { homeserver } => ("LoginBrowser", vec![id(homeserver)]),
             Self::CancelLogin => ("CancelLogin", vec![]),
+            Self::RetryRestore => ("RetryRestore", vec![]),
             Self::Recover { .. } => ("Recover", vec![]),
             Self::OpenRoom { room_id, .. } => ("OpenRoom", vec![id(room_id)]),
             Self::CloseRoom => ("CloseRoom", vec![]),
@@ -1082,6 +1086,14 @@ pub enum MatrixEvent {
     NeedLogin {
         reason: Option<String>,
     },
+    /// The saved session is there but could not be opened at this start (`hold` says
+    /// why, `reason` what the login screen says). It has not ended: nothing of it is
+    /// tidied away, and the login screen offers "Try again" ([`MatrixCmd::RetryRestore`])
+    /// first; a login (none for [`Hold::Newer`]) makes a new device.
+    Blocked {
+        hold: Hold,
+        reason: String,
+    },
     LoginFailed(String),
     /// The page the user has to open to continue a browser login.
     BrowserLoginUrl(String),
@@ -1473,6 +1485,9 @@ impl MatrixEvent {
                     format!("reason: {}", reason.is_some())
                 })],
             ),
+            Self::Blocked { hold, reason } => {
+                ("Blocked", vec![Some(format!("{hold:?}")), text(reason)])
+            }
             Self::LoginFailed(error) => ("LoginFailed", vec![text(error)]),
             Self::BrowserLoginUrl(_) => ("BrowserLoginUrl", vec![]),
             Self::BrowserLoginBack { homeserver, again } => (
@@ -1957,6 +1972,18 @@ async fn before_logout(paths: &Paths, target: &ReauthTarget) {
 #[cfg(not(target_family = "wasm"))]
 async fn before_logout(_paths: &Paths, _target: &ReauthTarget) {}
 
+/// What came of waiting on the login screen.
+enum LoginNext {
+    /// A login: its session, and a note for the user if there is one.
+    Session(session::ActiveSession, Option<String>),
+    /// "Try again" after a start that could not open the saved session.
+    Retry,
+}
+
+/// Said when a login is asked for on a start blocked by a newer matrix-rat's session.
+const NEWER_NO_LOGIN: &str = "This profile was last used by a newer matrix-rat: use that \
+     version (or a newer one). This one changes nothing here.";
+
 enum SessionEnd {
     Shutdown,
     /// The server no longer accepts our token.
@@ -2001,6 +2028,8 @@ enum PendingAuth {
     Fresh {
         reason: Option<String>,
     },
+    /// The saved session could not be opened: the login screen offers to try again.
+    Blocked(auth::Blocked),
     Reauth {
         target: ReauthTarget,
         passphrase: String,
@@ -2056,8 +2085,12 @@ impl Worker {
                         in_keyring,
                         reason: reason.unwrap_or_else(|| "Your previous session expired. Log in again to keep this device and its verification.".to_owned()),
                     }),
-                    session::RestoreOutcome::Blocked(reason) => {
-                        Some(PendingAuth::Fresh { reason: Some(reason) })
+                    session::RestoreOutcome::Blocked(blocked) => {
+                        Some(PendingAuth::Blocked(blocked))
+                    }
+                    #[cfg(target_family = "wasm")]
+                    session::RestoreOutcome::Note(note) => {
+                        Some(PendingAuth::Fresh { reason: Some(note) })
                     }
                 },
             };
@@ -2066,10 +2099,25 @@ impl Worker {
                 Some(PendingAuth::Fresh { reason }) => {
                     self.emit(MatrixEvent::NeedLogin { reason });
                     let first = browser_login_back(&self.events, false);
-                    let Some(pair) = self.wait_for_login(None, first).await else {
-                        return;
-                    };
-                    pair
+                    match self.wait_for_login(None, None, first).await {
+                        None => return,
+                        Some(LoginNext::Session(active, notice)) => (active, notice),
+                        Some(LoginNext::Retry) => continue,
+                    }
+                }
+                Some(PendingAuth::Blocked(blocked)) => {
+                    let hold = blocked.hold;
+                    self.emit(MatrixEvent::Blocked {
+                        hold,
+                        reason: blocked.reason,
+                    });
+                    let first = browser_login_back(&self.events, false);
+                    match self.wait_for_login(None, Some(hold), first).await {
+                        None => return,
+                        Some(LoginNext::Session(active, notice)) => (active, notice),
+                        // The restore again, from the start.
+                        Some(LoginNext::Retry) => continue,
+                    }
                 }
                 Some(PendingAuth::Reauth {
                     target,
@@ -2082,13 +2130,14 @@ impl Worker {
                         reason,
                     });
                     let first = browser_login_back(&self.events, true);
-                    let Some(pair) = self
-                        .wait_for_login(Some((target, passphrase, in_keyring)), first)
+                    match self
+                        .wait_for_login(Some((target, passphrase, in_keyring)), None, first)
                         .await
-                    else {
-                        return;
-                    };
-                    pair
+                    {
+                        None => return,
+                        Some(LoginNext::Session(active, notice)) => (active, notice),
+                        Some(LoginNext::Retry) => continue,
+                    }
                 }
                 None => unreachable!(),
             };
@@ -2194,12 +2243,15 @@ impl Worker {
 
     /// Handles login (and soft-logout re-authentication) commands until one succeeds,
     /// starting with `first` if given (the browser's login started again by itself).
-    /// Returns the active session and any non-fatal warning notice (`None` means shut down).
+    /// Returns the active session and any non-fatal warning notice, or (after a start
+    /// that was `blocked`) the user's "Try again"; `None` means shut down. A start
+    /// blocked by a newer matrix-rat's session takes no login: it would set that aside.
     async fn wait_for_login(
         &mut self,
         mut reauth: Option<(ReauthTarget, String, bool)>,
+        blocked: Option<Hold>,
         mut first: Option<MatrixCmd>,
-    ) -> Option<(session::ActiveSession, Option<String>)> {
+    ) -> Option<LoginNext> {
         let Worker {
             paths,
             options,
@@ -2216,6 +2268,16 @@ impl Worker {
                 // The setting holds for the next session.
                 MatrixCmd::SearchHistory { enabled } => {
                     options.search_history = enabled;
+                    continue;
+                }
+                MatrixCmd::RetryRestore if blocked.is_some() => return Some(LoginNext::Retry),
+                MatrixCmd::LoginPassword { .. }
+                | MatrixCmd::LoginBrowser { .. }
+                | MatrixCmd::ReauthPassword { .. }
+                | MatrixCmd::ReauthBrowser
+                    if blocked == Some(Hold::Newer) =>
+                {
+                    let _ = events.send(MatrixEvent::LoginFailed(NEWER_NO_LOGIN.to_owned()));
                     continue;
                 }
                 request @ (MatrixCmd::LoginPassword { .. }
@@ -2238,6 +2300,7 @@ impl Worker {
                 }
                 // Anything else was meant for a session that has ended.
                 MatrixCmd::CancelLogin
+                | MatrixCmd::RetryRestore
                 | MatrixCmd::Recover { .. }
                 | MatrixCmd::OpenRoom { .. }
                 | MatrixCmd::CloseRoom
@@ -2408,7 +2471,7 @@ impl Worker {
                 }
             };
             match result {
-                Some(Ok(ok)) => return Some(ok),
+                Some(Ok((active, notice))) => return Some(LoginNext::Session(active, notice)),
                 Some(Err(err)) => {
                     tracing::warn!(why = %crate::logsafe::kind_any(&err), "login failed");
                     let _ = events.send(MatrixEvent::LoginFailed(format!("{err:#}")));
@@ -4944,10 +5007,20 @@ mod tests {
             MatrixEvent::LoggedIn {
                 user_id: "@alice:example.org".into(),
             },
+            MatrixEvent::Blocked {
+                hold: Hold::Unreadable,
+                reason: failed.into(),
+            },
         ] {
             let text = format!("{event:?}");
             assert!(!text.contains("example.org"), "{text}");
         }
+        let blocked = MatrixEvent::Blocked {
+            hold: Hold::Keyring,
+            reason: failed.into(),
+        };
+        assert_eq!(format!("{blocked:?}"), "Blocked(Keyring)");
+        assert_eq!(format!("{:?}", MatrixCmd::RetryRestore), "RetryRestore");
         assert_eq!(
             MatrixEvent::ActionFailed(failed.into()).describe(),
             format!("ActionFailed({failed})")
@@ -5925,6 +5998,75 @@ mod tests {
         client.encryption().ed25519_key().await.unwrap_or_default()
     }
 
+    /// A start that could not open the saved session tidies nothing away and waits:
+    /// "Try again" restores again, from the start; a login is refused only when a newer
+    /// matrix-rat wrote the session.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn try_again_after_a_blocked_start_restores_again() {
+        let root = std::env::temp_dir().join(format!("matrix-rat-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            log_dir: root.join("log"),
+            runtime_dir: root.join("run"),
+            profile: "retrytest".into(),
+        };
+        paths.create_dirs().unwrap();
+        std::fs::write(paths.session_file(), b"not a session").unwrap();
+        std::fs::create_dir_all(paths.store_dir()).unwrap();
+        std::fs::write(paths.store_dir().join("db"), b"keys").unwrap();
+
+        let (handle, mut events) =
+            spawn_with(paths.clone(), WorkerOptions::agent(SecretStoreMode::File));
+        let first = tokio::time::timeout(Duration::from_secs(10), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(
+                first,
+                MatrixEvent::Blocked {
+                    hold: Hold::Unusable,
+                    ..
+                }
+            ),
+            "{first:?}"
+        );
+        // Nothing was tidied away.
+        assert_eq!(
+            std::fs::read(paths.session_file()).unwrap(),
+            b"not a session"
+        );
+        assert_eq!(
+            std::fs::read(paths.store_dir().join("db")).unwrap(),
+            b"keys"
+        );
+        assert!(events.try_recv().is_err());
+
+        // Mended meanwhile (here: the damaged file moved away by hand): Try again.
+        std::fs::remove_file(paths.session_file()).unwrap();
+        handle.send(MatrixCmd::RetryRestore);
+        let again = tokio::time::timeout(Duration::from_secs(10), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(again, MatrixEvent::NeedLogin { .. }), "{again:?}");
+        // On a login screen that is not after a blocked start, it is nothing.
+        handle.send(MatrixCmd::RetryRestore);
+        handle.send(MatrixCmd::Shutdown);
+        while let Some(event) = events.recv().await {
+            assert!(
+                !matches!(
+                    event,
+                    MatrixEvent::NeedLogin { .. } | MatrixEvent::Blocked { .. }
+                ),
+                "{event:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// The sync keeps failing in the app (on an iPhone, 2026-12-03, the event cache held what
     /// its store never got; here the server sends what the app cannot read). The SDK's
     /// offline mode started the sync again at once each time, about once a second, and the
@@ -6136,7 +6278,7 @@ mod tests {
         assert_eq!(reauth_target.user_id, "@alice:localhost");
         assert_eq!(reauth_target.device_id, "SOFTDEV1");
         assert!(paths.store_dir().exists());
-        assert!(!paths.data_dir.join("store.previous").exists());
+        assert!(!paths.data_dir.join("store.previous.1").exists());
 
         // Shutdown before inspecting the encrypted store directly so SQLite locks close,
         // then start a fresh worker to also verify soft_logout survives restart.
@@ -6174,7 +6316,7 @@ mod tests {
         })
         .await
         .expect("timed out waiting for re-auth sync");
-        assert!(!paths.data_dir.join("store.previous").exists());
+        assert!(!paths.data_dir.join("store.previous.1").exists());
 
         // Shutdown and verify the encrypted Olm identity key survived intact.
         handle.send(MatrixCmd::Shutdown);
@@ -6188,8 +6330,8 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn worker_hard_logout_deletes_session_and_device_mismatch_starts_fresh() {
-        // Part 1: hard logout (soft_logout = false) forgets session.json and emits NeedLogin.
+    async fn worker_hard_logout_ends_the_session_and_device_mismatch_sets_the_store_aside() {
+        // Part 1: hard logout (soft_logout = false) marks session.json ended and emits NeedLogin.
         let server = MockMatrixServer::start(false).await;
         let root = std::env::temp_dir().join(format!("matrix-rat-hard-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -6242,7 +6384,12 @@ mod tests {
         })
         .await
         .unwrap();
-        assert!(!paths.session_file().exists());
+        // The session file stays, marked ended, with the passphrase of the store it
+        // opens: the next login sets both aside together.
+        let ended: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(paths.session_file()).unwrap()).unwrap();
+        assert_eq!(ended["auth"]["kind"], "ended");
+        assert!(ended["passphrase"].as_str().is_some_and(|p| !p.is_empty()));
         handle.send(MatrixCmd::Shutdown);
         while events.recv().await.is_some() {}
         let _ = std::fs::remove_dir_all(&root);
@@ -6311,7 +6458,13 @@ mod tests {
         })
         .await
         .unwrap();
-        assert!(paths2.data_dir.join("store.previous").exists());
+        assert!(paths2.data_dir.join("store.previous.1/store").exists());
+        assert!(
+            paths2
+                .data_dir
+                .join("store.previous.1/session.json")
+                .exists()
+        );
         handle2.send(MatrixCmd::Shutdown);
         while events2.recv().await.is_some() {}
         let _ = std::fs::remove_dir_all(&root2);
@@ -6412,7 +6565,7 @@ mod tests {
         .unwrap();
         assert!(reauth.kept_device);
         assert_eq!(reauth.session.target.device_id, orig_device);
-        assert!(!paths.data_dir.join("store.previous").exists());
+        assert!(!paths.data_dir.join("store.previous.1").exists());
         let reauth_key = reauth
             .session
             .client

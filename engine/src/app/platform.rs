@@ -2409,3 +2409,99 @@ fn the_browsers_key_bindings_editor_names_no_mpv() {
     );
     assert!(!shown.contains("mpv"), "{shown}");
 }
+
+/// A start that could not open the saved session (a locked keyring, say) is not its
+/// end: the login screen offers "Try again" first, with the focus on it, and says that
+/// a login makes a new device. Enter, or a tap on it, has the worker restore again.
+#[test]
+fn a_blocked_start_offers_try_again_first_and_says_a_login_makes_a_new_device() {
+    use crate::matrix::{Hold, MatrixCmd, MatrixEvent};
+    for platform in [Platform::Terminal, Platform::Browser] {
+        let mut app = App::demo();
+        app.set_platform(platform);
+        let (handle, mut commands) = MatrixHandle::for_test();
+        app.matrix = Some(handle);
+        app.on_matrix(MatrixEvent::Blocked {
+            hold: Hold::Keyring,
+            reason: "System keyring is locked: no unlock. Unlock it, then try again.".into(),
+        });
+        let Some(Modal::Login(form)) = &app.modal else {
+            panic!("no login screen");
+        };
+        assert_eq!(form.focus, LoginForm::TRY_AGAIN_BUTTON);
+        let (_, screen) = render(&mut app, 80, 24);
+        assert!(screen.contains("Try again"), "{screen}");
+        assert!(screen.contains("Unlock it"), "{screen}");
+        assert!(screen.contains("new device"), "{screen}");
+        // A login is still there, after it.
+        assert!(screen.contains("Username"), "{screen}");
+        assert!(app.hits.rect_of(HitId::Do(Action::LoginRetry)).is_some());
+        key(&mut app, KeyCode::Enter);
+        assert!(matches!(commands.try_recv(), Ok(MatrixCmd::RetryRestore)));
+        let Some(Modal::Login(form)) = &app.modal else {
+            panic!("no login screen");
+        };
+        assert_eq!(form.busy.as_deref(), Some("Trying again…"));
+        // Once more is nothing while it runs.
+        app.perform(Action::LoginRetry);
+        assert!(commands.try_recv().is_err());
+        // Tab reaches the login after it, and back.
+        app.on_matrix(MatrixEvent::Blocked {
+            hold: Hold::Unreadable,
+            reason: "Could not open local encrypted store.".into(),
+        });
+        key(&mut app, KeyCode::Tab);
+        let Some(Modal::Login(form)) = &app.modal else {
+            panic!("no login screen");
+        };
+        assert_eq!(form.focus, 0);
+    }
+    // A login screen that is not after a blocked start has no "Try again".
+    let mut app = App::demo();
+    let (handle, mut commands) = MatrixHandle::for_test();
+    app.matrix = Some(handle);
+    app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+    let (_, screen) = render(&mut app, 80, 24);
+    assert!(!screen.contains("Try again"), "{screen}");
+    app.perform(Action::LoginRetry);
+    assert!(commands.try_recv().is_err());
+}
+
+/// A profile a newer matrix-rat wrote: no login is offered (it would set that session
+/// aside), only "Try again", and what to start instead.
+#[test]
+fn a_profile_of_a_newer_matrix_rat_offers_no_login() {
+    use crate::matrix::{Hold, MatrixCmd, MatrixEvent};
+    let mut app = App::demo();
+    let (handle, mut commands) = MatrixHandle::for_test();
+    app.matrix = Some(handle);
+    app.on_matrix(MatrixEvent::Blocked {
+        hold: Hold::Newer,
+        reason: "This profile was last used by matrix-rat 9.0.0.".into(),
+    });
+    let (_, screen) = render(&mut app, 80, 24);
+    assert!(screen.contains("Try again"), "{screen}");
+    assert!(screen.contains("at least as new"), "{screen}");
+    assert!(!screen.contains("Username"), "{screen}");
+    assert!(!screen.contains("Log in with browser"), "{screen}");
+    assert!(app.hits.rect_of(HitId::Do(Action::LoginSubmit)).is_none());
+    for step in [KeyCode::Tab, KeyCode::BackTab] {
+        key(&mut app, step);
+        let Some(Modal::Login(form)) = &app.modal else {
+            panic!("no login screen");
+        };
+        assert_eq!(form.focus, LoginForm::TRY_AGAIN_BUTTON);
+    }
+    app.perform(Action::LoginSubmit);
+    app.perform(Action::LoginBrowser);
+    assert!(commands.try_recv().is_err());
+    key(&mut app, KeyCode::Enter);
+    assert!(matches!(commands.try_recv(), Ok(MatrixCmd::RetryRestore)));
+    // Small screens too.
+    app.on_matrix(MatrixEvent::Blocked {
+        hold: Hold::Newer,
+        reason: "This profile was last used by matrix-rat 9.0.0.".into(),
+    });
+    let (_, screen) = render(&mut app, 41, 8);
+    assert!(screen.contains("Try again"), "{screen}");
+}

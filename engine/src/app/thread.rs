@@ -535,6 +535,7 @@ impl App {
                 MatrixCmd::LoginPassword { .. }
                 | MatrixCmd::LoginBrowser { .. }
                 | MatrixCmd::CancelLogin
+                | MatrixCmd::RetryRestore
                 | MatrixCmd::Recover { .. }
                 | MatrixCmd::OpenRoom { .. }
                 | MatrixCmd::CloseRoom

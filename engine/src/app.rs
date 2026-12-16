@@ -5008,6 +5008,7 @@ impl App {
             Action::LoginSubmit => self.submit_login(false),
             Action::LoginBrowser => self.submit_login(true),
             Action::LoginLogout => self.logout_from_login(),
+            Action::LoginRetry => self.retry_restore(),
             Action::RecoverySubmit => self.submit_recovery(),
             Action::CloseModal => self.close_modal(),
             Action::OpenSettings => {
@@ -5241,6 +5242,20 @@ impl App {
         self.forget_what_the_account_kept();
     }
 
+    /// "Try again" after a start that could not open the saved session: the worker
+    /// restores it again (and says again what is in the way, if something still is).
+    fn retry_restore(&mut self) {
+        let Some(Modal::Login(form)) = &mut self.modal else {
+            return;
+        };
+        if form.busy.is_some() || !form.can_try_again() {
+            return;
+        }
+        form.error = None;
+        form.busy = Some("Trying again…".to_owned());
+        self.send_matrix(MatrixCmd::RetryRestore);
+    }
+
     fn submit_recovery(&mut self) {
         let Some(Modal::Recovery(form)) = &mut self.modal else {
             return;
@@ -5433,6 +5448,7 @@ impl App {
                     KeyCode::Tab | KeyCode::Down => form.next(),
                     KeyCode::BackTab | KeyCode::Up => form.previous(),
                     KeyCode::Enter => match form.focus {
+                        LoginForm::TRY_AGAIN_BUTTON => self.retry_restore(),
                         LoginForm::BROWSER_BUTTON => self.submit_login(true),
                         LoginForm::PASSWORD_BUTTON => self.submit_login(false),
                         LoginForm::LOGOUT_BUTTON => self.logout_from_login(),
@@ -5640,6 +5656,14 @@ impl App {
                 // The session ended for good: a login again is a new device.
                 self.forget_push();
                 let form = LoginForm::new(reason).browser_login(self.browser_login);
+                self.open_modal(Modal::Login(form));
+            }
+            MatrixEvent::Blocked { hold, reason } => {
+                // Not the session's end: what it keeps here (the notes on disk, push)
+                // stays for when it opens again.
+                self.composer.set_selection(None);
+                self.reset_session();
+                let form = LoginForm::blocked(hold, reason).browser_login(self.browser_login);
                 self.open_modal(Modal::Login(form));
             }
             MatrixEvent::NeedReauth { target, reason } => {

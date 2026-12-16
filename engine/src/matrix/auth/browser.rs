@@ -36,7 +36,9 @@ use super::oauth::{
 };
 use super::page;
 use super::record::{self, Login, Record, Relogin, Saved, Tokens};
-pub use super::{ActiveSession, ReauthKind, ReauthOutcome, ReauthTarget, RestoreOutcome};
+pub use super::{
+    ActiveSession, Blocked, Hold, ReauthKind, ReauthOutcome, ReauthTarget, RestoreOutcome,
+};
 use crate::logsafe::Why;
 use crate::matrix::media_store::LeanMediaStore;
 use crate::matrix::{MatrixCmd, MatrixEvent, WorkerOptions};
@@ -208,6 +210,12 @@ fn join(first: Option<String>, then: &str) -> String {
         Some(first) => format!("{first} {then}"),
         None => then.to_owned(),
     }
+}
+
+/// A start that could not open the saved session: `hold` says why, `note` (what came
+/// before) and `then` what the login screen says.
+fn blocked(hold: Hold, note: Option<String>, then: &str) -> RestoreOutcome {
+    RestoreOutcome::Blocked(Blocked::new(hold, join(note, then)))
 }
 
 /// Where the tokens of a login that is not kept are given back.
@@ -632,7 +640,7 @@ async fn restore_here(options: &WorkerOptions) -> RestoreOutcome {
             leftovers::remove_session_keys(session);
         }
         page::log_kind("no localStorage here: no session can be kept");
-        return RestoreOutcome::Blocked(NO_STORAGE.to_owned());
+        return RestoreOutcome::Note(NO_STORAGE.to_owned());
     };
     let databases = page::database_names().await;
     // Clean up any leftovers of the phase 1 test build (`mrw.*` and `mrw-*`), before any
@@ -691,14 +699,14 @@ async fn restore_here(options: &WorkerOptions) -> RestoreOutcome {
     };
 
     match record::read(&local) {
-        Saved::None => note.map_or(RestoreOutcome::NoSession, RestoreOutcome::Blocked),
+        Saved::None => note.map_or(RestoreOutcome::NoSession, RestoreOutcome::Note),
         Saved::OtherVersion => {
             page::log_kind("the saved session is of another version: kept");
-            RestoreOutcome::Blocked(join(note, OTHER_VERSION))
+            blocked(Hold::Unusable, note, OTHER_VERSION)
         }
         Saved::Damaged => {
             page::log_kind("the saved session could not be read: kept");
-            RestoreOutcome::Blocked(join(note, DAMAGED))
+            blocked(Hold::Unusable, note, DAMAGED)
         }
         Saved::Record(saved) => restore_record(&local, saved, note, databases, options).await,
     }
@@ -714,14 +722,14 @@ async fn restore_record(
 ) -> RestoreOutcome {
     let Some(passphrase) = local.get(record::PASSPHRASE) else {
         page::log_kind("the stores' passphrase is missing");
-        return RestoreOutcome::Blocked(join(note, NO_PASSPHRASE));
+        return blocked(Hold::Unusable, note, NO_PASSPHRASE);
     };
     // Opening stores that are gone would make them anew: an empty crypto store, new
     // keys for an old device. (A login again would do the same.)
     match databases {
         Some(names) if !record::stores_exist(&names, &saved.store) => {
             page::log_kind("the saved session's stores are gone");
-            return RestoreOutcome::Blocked(join(note, STORES_GONE));
+            return blocked(Hold::Unusable, note, STORES_GONE);
         }
         Some(_) => {}
         None => page::log_kind("the databases could not be listed: the stores are taken as there"),
@@ -737,7 +745,7 @@ async fn restore_record(
         };
     }
     let Some(session) = saved.auth_session() else {
-        return RestoreOutcome::Blocked(join(note, DAMAGED));
+        return blocked(Hold::Unusable, note, DAMAGED);
     };
     let client = match store_client(
         &saved.homeserver,
@@ -748,11 +756,11 @@ async fn restore_record(
     .await
     {
         Ok(client) => client,
-        Err(_) => return RestoreOutcome::Blocked(join(note, NO_STORES)),
+        Err(_) => return blocked(Hold::Unreadable, note, NO_STORES),
     };
     if client.restore_session(session).await.is_err() {
         page::log_kind("the saved session could not be restored");
-        return RestoreOutcome::Blocked(join(note, NOT_RESTORED));
+        return blocked(Hold::Unreadable, note, NOT_RESTORED);
     }
     page::log_kind("session restored");
     let session = ActiveSession {

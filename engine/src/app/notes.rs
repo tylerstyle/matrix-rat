@@ -1959,6 +1959,37 @@ mod tests {
     }
 
     #[test]
+    fn a_start_that_could_not_open_the_session_keeps_the_notes_file() {
+        let dir = Dir::new("notes-blocked");
+        let file = dir.0.join("notes.json");
+        let owner = "@alice:example.org";
+        let (mut app, _commands) = app_with(vec![text("u", "zwei")], &dir, true);
+        app.notes.keep = true;
+        app.set_note_paths(dir.0.clone(), file.clone());
+        app.load_notes(owner);
+        select(&mut app, 0);
+        app.perform(Action::Translate);
+        let request = app.take_note_starts().remove(0);
+        wrote(&mut app, request.id, "two");
+        assert!(file.exists());
+        // The keyring was locked at this start: the session has not ended, and its
+        // kept notes stay for when it opens.
+        app.on_matrix(MatrixEvent::Blocked {
+            hold: crate::matrix::Hold::Keyring,
+            reason: "System keyring is locked.".into(),
+        });
+        assert!(app.notes().is_empty());
+        assert!(file.exists(), "a blocked start keeps notes.json");
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: owner.into(),
+        });
+        assert_eq!(
+            note(&app, "$u", NoteKind::Translation),
+            Some(NoteState::Done("two".into()))
+        );
+    }
+
+    #[test]
     fn a_deleted_message_loses_its_notes_here_and_in_the_file() {
         let dir = Dir::new("notes-deleted");
         let file = dir.0.join("notes.json");

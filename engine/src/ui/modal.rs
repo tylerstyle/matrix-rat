@@ -1210,6 +1210,10 @@ fn logout_button(frame: &mut Frame, app: &mut App, buttons: Rect, x: u16, form: 
     );
 }
 
+/// The label of "Try again" on the login screen of a start that could not open the
+/// saved session.
+const TRY_AGAIN: &str = " Try again ";
+
 fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
     let mut urgent_lines = match (&form.browser_url, &form.busy) {
         (Some(url), _) => vec![(
@@ -1226,7 +1230,9 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
         },
     };
     let mut note_lines = Vec::new();
-    if urgent_lines.is_empty()
+    // After a start that could not open the saved session, what a login would do stays
+    // said under whatever else is.
+    if (urgent_lines.is_empty() || form.can_try_again())
         && let Some(note) = &form.note
     {
         note_lines.push((sanitize(note), Role::Muted));
@@ -1248,6 +1254,7 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
     }
     let msg_start_est: u16 = match &form.reauth {
         Some(reauth) if matches!(reauth.kind, ReauthKind::Browser) => 7,
+        _ if !form.offers_login() => 3,
         _ => 9,
     };
     let box_w = 64u16.min(area.width.saturating_sub(2));
@@ -1268,6 +1275,7 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
         u16::try_from(wrapped_urgent.len().saturating_add(wrapped_notes.len())).unwrap_or(u16::MAX);
     let show_paste = app.platform.is_browser()
         && form.busy.is_none()
+        && form.offers_login()
         && !matches!(&form.reauth, Some(r) if r.kind == ReauthKind::Browser);
     let paste_rows = u16::from(show_paste);
     let desired_h = msg_start_est
@@ -1310,6 +1318,8 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
     };
     let title = if form.is_reauth() {
         "Re-authenticate session"
+    } else if form.can_try_again() {
+        "Your session did not open"
     } else {
         "Log in to Matrix"
     };
@@ -1382,6 +1392,18 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
                 7
             }
         }
+    } else if !form.offers_login() {
+        // A newer matrix-rat's profile: trying again is all there is.
+        login_button(
+            frame,
+            app,
+            row(inner, 1),
+            TRY_AGAIN,
+            LoginForm::TRY_AGAIN_BUTTON,
+            Action::LoginRetry,
+            form,
+        );
+        3
     } else {
         let fields = [
             (0usize, "Homeserver", &mut form.homeserver, false),
@@ -1417,6 +1439,18 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
             ),
         ];
         let mut x = buttons.x;
+        // First: the saved session may open now.
+        if form.can_try_again() {
+            x = login_button(
+                frame,
+                app,
+                buttons,
+                TRY_AGAIN,
+                LoginForm::TRY_AGAIN_BUTTON,
+                Action::LoginRetry,
+                form,
+            );
+        }
         let offered = if form.no_browser.is_some() { 1 } else { 2 };
         for (label, slot, action) in labels.into_iter().take(offered) {
             let slice = Rect::new(
@@ -1491,9 +1525,25 @@ fn login_short(
     let busy = form.busy.is_some();
     let show_paste = app.platform.is_browser()
         && !busy
+        && form.offers_login()
         && !matches!(&form.reauth, Some(r) if r.kind == ReauthKind::Browser);
+    let try_again: LoginBtn = (TRY_AGAIN, LoginForm::TRY_AGAIN_BUTTON, Action::LoginRetry);
     let (fields, primary, secondary): (Vec<FieldSlot>, LoginBtn, Option<LoginBtn>) =
-        if let Some(reauth) = &form.reauth {
+        if !form.offers_login() {
+            (Vec::new(), try_again, None)
+        } else if form.can_try_again() {
+            // Trying again first; the login by password after it (the browser's has
+            // no room here).
+            (
+                vec![
+                    FieldSlot::HomeserverEdit,
+                    FieldSlot::UsernameEdit,
+                    FieldSlot::PasswordEdit,
+                ],
+                try_again,
+                Some((" Log in ", LoginForm::PASSWORD_BUTTON, Action::LoginSubmit)),
+            )
+        } else if let Some(reauth) = &form.reauth {
             match reauth.kind {
                 ReauthKind::Password => (
                     vec![

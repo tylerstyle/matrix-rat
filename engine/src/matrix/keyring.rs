@@ -131,16 +131,16 @@ impl ResolvePassphraseError {
         };
         match self {
             Self::KeyringLocked(detail) => format!(
-                "System keyring is locked{ssh_hint}: {detail}.{store_note} Unlock it and restart, or log in as a new session."
+                "System keyring is locked{ssh_hint}: {detail}.{store_note} Unlock it, then try again."
             ),
             Self::KeyringUnavailable(detail) => format!(
-                "System keyring is unavailable{ssh_hint}: {detail}.{store_note} Restore keyring access and restart, set secret_store = \"file\", or log in as a new session."
+                "System keyring is unavailable{ssh_hint}: {detail}.{store_note} Restore keyring access, then try again."
             ),
             Self::KeyringFailed(detail) => {
                 format!("Could not read passphrase from system keyring: {detail}.{store_note}")
             }
             Self::MissingFromKeyring => format!(
-                "Saved session requires its passphrase from the system keyring, but no entry was found.{store_note} Restore the keyring entry or log in as a new session."
+                "Saved session requires its passphrase from the system keyring, but no entry was found.{store_note} Restore the keyring entry, then try again."
             ),
             Self::FileStore(detail) => {
                 format!("Could not update session file: {detail}.{store_note}")

@@ -81,6 +81,9 @@ pub enum Action {
     LoginBrowser,
     /// "Log out" on the re-authenticate form (asked once, then confirmed).
     LoginLogout,
+    /// "Try again" on the login screen of a start that could not open the saved
+    /// session: the restore runs again.
+    LoginRetry,
     RecoverySubmit,
     /// Esc on a popup.
     CloseModal,
@@ -348,6 +351,7 @@ impl Action {
             | Action::LoginSubmit
             | Action::LoginBrowser
             | Action::LoginLogout
+            | Action::LoginRetry
             | Action::RecoverySubmit
             | Action::CloseModal
             | Action::OpenSettings

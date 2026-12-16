@@ -498,7 +498,9 @@ impl Hub {
 
     fn on_event(&mut self, event: MatrixEvent) -> Option<End> {
         match event {
-            MatrixEvent::NeedLogin { .. } | MatrixEvent::NeedReauth { .. } => {
+            MatrixEvent::NeedLogin { .. }
+            | MatrixEvent::Blocked { .. }
+            | MatrixEvent::NeedReauth { .. } => {
                 self.session_over(&Refusal::new(
                     Code::Stopping,
                     "the account's session has ended",

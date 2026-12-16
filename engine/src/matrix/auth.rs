@@ -108,9 +108,14 @@ pub enum RestoreOutcome {
         in_keyring: bool,
         reason: Option<String>,
     },
-    /// The saved session cannot be opened safely right now, or there is something to say
-    /// on the login screen; the saved session and its stores have been kept untouched.
-    Blocked(String),
+    /// The saved session cannot be opened safely right now; the saved session and its
+    /// stores have been kept untouched. This is not the session's end: nothing of it is
+    /// tidied away, and the login screen offers to try again first.
+    Blocked(Blocked),
+    /// The browser's: no saved session to open, and something to say on the login screen
+    /// (a login by the browser that did not come back, a logout's note, no storage).
+    #[cfg(target_family = "wasm")]
+    Note(String),
     /// The browser's: a session to run at once, with `notice` for the user when there is
     /// one. The answer to a login by the browser came back and the login is done (a new
     /// device's note, as after `reauth_browser` natively), or a saved session was restored
@@ -120,6 +125,66 @@ pub enum RestoreOutcome {
         session: ActiveSession,
         notice: Option<String>,
     },
+}
+
+/// Why a saved session could not be opened, as far as what comes next goes: what the
+/// login screen offers, and how `serve` ends ([`Hold::passing`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hold {
+    /// The keyring is locked, cannot be reached, or holds no entry for the session:
+    /// unlocking it (or starting again later) may be all it takes.
+    Keyring,
+    /// A file or the stores could not be read just now (the disk, the browser's storage).
+    Unreadable,
+    /// The saved session cannot be used as it is (damaged, or its stores are gone): a
+    /// login, as a new device, is the way on.
+    Unusable,
+    /// Written by a newer matrix-rat: this build changes nothing of it, and offers no
+    /// login (which would set it aside).
+    Newer,
+}
+
+impl Hold {
+    /// Whether it may pass by itself (a keyring unlocked after boot, a disk that comes
+    /// back): `serve` then ends as a temporary failure, to be started again.
+    pub fn passing(self) -> bool {
+        matches!(self, Self::Keyring | Self::Unreadable)
+    }
+
+    /// What `serve` says of it: fixed words, which name no file, account or error text.
+    pub fn cause(self) -> &'static str {
+        match self {
+            Self::Keyring => "the system keyring is locked or cannot be reached",
+            Self::Unreadable => "the saved session or the local stores could not be read",
+            Self::Unusable => "the saved session cannot be used (damaged, or its stores are gone)",
+            Self::Newer => "the saved session was written by a newer matrix-rat",
+        }
+    }
+}
+
+/// A restore that could not open the saved session: why (for what comes next), and what
+/// the login screen says.
+pub struct Blocked {
+    pub hold: Hold,
+    pub reason: String,
+}
+
+impl Blocked {
+    pub fn new(hold: Hold, reason: impl Into<String>) -> Self {
+        Self {
+            hold,
+            reason: reason.into(),
+        }
+    }
+}
+
+/// Hand-written: the reason can quote an error's text.
+impl std::fmt::Debug for Blocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Blocked")
+            .field("hold", &self.hold)
+            .finish_non_exhaustive()
+    }
 }
 
 pub struct ReauthOutcome {

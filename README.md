@@ -622,6 +622,14 @@ There is no command that lists or removes profiles; a profile is its two folders
   `rm -r ~/.local/share/matrix-rat/work ~/.local/state/matrix-rat/work`. Deleting the
   folders without logging out removes the same, but leaves the session listed on your
   account and, with `secret_store = "keyring"`, the profile's entry in the keyring.
+- **A session that does not open is kept.** When a start cannot open the saved session
+  (the keyring is locked, the store cannot be read), the login screen says why and
+  offers **Try again** first: mend the cause, then press it. Logging in instead makes a
+  new device. The earlier login's store is not deleted then: it is set aside, with its
+  key, in `store.previous.1` (then `.2`, up to 20) of the profile's folder, beside a
+  copy of its `session.json`. To use it again, quit and move it back in place of
+  `store` and `session.json`. A session the server ended keeps its store and key the
+  same way until the next login. **Log out** deletes the set-aside stores with the rest.
 
 ## Good to know
 
