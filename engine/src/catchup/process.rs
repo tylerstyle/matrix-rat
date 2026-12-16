@@ -7,12 +7,12 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 
 use super::{Command, Done, Failure, NoCommand, OUTPUT_MAX, Outcome, Request, TIME_LIMIT, clean};
-use crate::audio::Group;
+use crate::audio::{Group, READ_GRACE, read_bounded};
 
 /// The command for a `summary_command` setting: a command line split into words as a
 /// shell would (no shell runs it). Its program is looked up on `path` (the `PATH`
@@ -98,11 +98,17 @@ impl Running {
     }
 
     /// Gives the command its text, takes what it says, and waits for its end; all of
-    /// it within [`TIME_LIMIT`], and only until `stop` says so. Whatever happens, the
-    /// command and what it started are gone and waited for afterwards.
+    /// it within [`TIME_LIMIT`], and only until `stop` says so. The end of the command
+    /// counts, not the end of its output: something it started and left behind can
+    /// hold the output open for as long as it likes, and the summary is there all the
+    /// same. Whatever happens, the command and what it started are gone and waited for
+    /// afterwards.
     async fn talk(&mut self, input: &[u8], stop: &mut oneshot::Receiver<()>) -> Outcome {
         let stdin = self.group.take_stdin();
-        let stdout = self.group.take_stdout();
+        let Some(mut stdout) = self.group.take_stdout() else {
+            self.group.put_down().await;
+            return Outcome::Failed(Failure::Start);
+        };
         let group = &mut self.group;
         let work = async {
             let write = async {
@@ -112,31 +118,40 @@ impl Running {
                     let _ = stdin.shutdown().await;
                 }
             };
-            let read = async {
-                let mut said = Vec::new();
-                if let Some(stdout) = stdout {
-                    let _ = stdout
-                        .take(OUTPUT_MAX as u64 + 1)
-                        .read_to_end(&mut said)
-                        .await;
+            let mut said = Vec::new();
+            let mut status = None;
+            let too_much = {
+                let read = read_bounded(&mut stdout, &mut said, OUTPUT_MAX);
+                // What it says decides: once that has ended (or is too much) the rest
+                // of the text is not waited for. A command that echoes more than is
+                // taken would otherwise stand still on its full pipe, and we on ours.
+                tokio::pin!(write, read);
+                let mut written = false;
+                loop {
+                    tokio::select! {
+                        () = &mut write, if !written => written = true,
+                        more = &mut read => break more,
+                        // Waited for, what it left behind in its group is killed, so
+                        // the output ends; what is still in the pipe is read. Something
+                        // that left the group and holds the output is not waited for
+                        // beyond this.
+                        ended = group.wait() => {
+                            status = Some(ended);
+                            break tokio::time::timeout(READ_GRACE, &mut read)
+                                .await
+                                .unwrap_or(false);
+                        }
+                    }
                 }
-                said
             };
-            // What it says decides: once that has ended (or is too much) the rest of
-            // the text is not waited for. A command that echoes more than is taken
-            // would otherwise stand still on its full pipe, and we on ours.
-            tokio::pin!(write, read);
-            let mut written = false;
-            let said = loop {
-                tokio::select! {
-                    () = &mut write, if !written => written = true,
-                    said = &mut read => break said,
-                }
-            };
-            if said.len() > OUTPUT_MAX {
+            if too_much {
                 return Outcome::Failed(Failure::TooMuch);
             }
-            match group.wait().await {
+            let status = match status {
+                Some(status) => status,
+                None => group.wait().await,
+            };
+            match status {
                 Ok(status) if status.success() => {
                     clean(&said).map_or(Outcome::Failed(Failure::Empty), Outcome::Summary)
                 }
@@ -332,6 +347,29 @@ mod tests {
         assert_eq!(outcome, Outcome::Failed(Failure::TooMuch));
         let pid = number(&dir.0.join("pid")).await;
         assert!(reaped(pid));
+    }
+
+    /// A6-12: the command ends, but something it started keeps its output open. Its
+    /// summary counts, at once; before, it was read to the end of the output, which
+    /// came only with the time limit (three minutes), and the summary was thrown away.
+    #[tokio::test]
+    async fn a_command_that_leaves_something_holding_its_output_still_brings_its_summary() {
+        let dir = Dir::new("left-open");
+        let child = dir.0.join("child");
+        let body = format!(
+            "cat > /dev/null\nsleep 600 &\necho $! > '{}'\necho 'the summary'",
+            child.display()
+        );
+        let started = crate::time::Instant::now();
+        let outcome = tokio::time::timeout(WAIT, outcome_of(fake(&dir, &body), "text\n"))
+            .await
+            .expect("not held up by what it left behind");
+        assert_eq!(outcome, Outcome::Summary("the summary".to_owned()));
+        assert!(started.elapsed() < WAIT);
+        let left = number(&child).await;
+        assert!(stops_running(left).await, "what it left behind is gone");
+        let pid = number(&dir.0.join("pid")).await;
+        assert!(reaped(pid), "the command was waited for");
     }
 
     #[tokio::test]
