@@ -39,6 +39,9 @@ impl ProfileLock {
             .with_context(|| format!("could not open {}", path.display()))?;
         match file.try_lock() {
             Ok(()) => {}
+            Err(TryLockError::WouldBlock) if paths.is_demo() => {
+                bail!("the matrix-rat demo is already running")
+            }
             Err(TryLockError::WouldBlock) => bail!(
                 "matrix-rat is already running with profile {:?}; \
                  use --profile <name> to start a second account",
@@ -164,6 +167,23 @@ mod tests {
         let again = ProfileLock::acquire(&paths);
         assert!(again.is_ok());
         drop(again);
+        let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn the_demo_starts_beside_a_running_profile_but_not_beside_another_demo() {
+        let paths = temp_paths("lock-demo");
+        let running = ProfileLock::acquire(&paths).unwrap();
+        let demo_paths = paths.for_demo();
+        demo_paths.create_dirs().unwrap();
+        let demo = ProfileLock::acquire(&demo_paths).unwrap();
+        // The profile's pid file is still the running instance's.
+        assert!(paths.pid_file().exists() && demo_paths.pid_file().exists());
+        assert_ne!(paths.pid_file(), demo_paths.pid_file());
+        let second = ProfileLock::acquire(&demo_paths).unwrap_err();
+        assert_eq!(second.to_string(), "the matrix-rat demo is already running");
+        drop(demo);
+        drop(running);
         let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
     }
 
