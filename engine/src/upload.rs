@@ -905,10 +905,7 @@ pub fn probe_small_version_box(bytes: &[u8], full_file_len: u64) -> SmallVersion
                 return SmallVersionProbe::Unsupported;
             }
             Ok(hdr)
-                if hdr
-                    .oriented_dimensions
-                    .0
-                    .max(hdr.oriented_dimensions.1)
+                if hdr.oriented_dimensions.0.max(hdr.oriented_dimensions.1)
                     <= THUMBNAIL.0.min(THUMBNAIL.1) =>
             {
                 // Fits in the thumbnail box under any EXIF rotation.

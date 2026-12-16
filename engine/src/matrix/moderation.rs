@@ -823,7 +823,7 @@ mod tests {
     ///   `> BIG_FILE` bytes) and uploads all received bytes.
     #[tokio::test(flavor = "multi_thread")]
     async fn forward_media_reupload_enforces_browser_budget_honest_errors_and_keeps_native_unbounded()
-    {
+     {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -923,8 +923,14 @@ mod tests {
                         let _ = sock
                             .write_all(&write_json(json!({ "m.upload.size": 500_000_000u64 })))
                             .await;
-                    } else if path_only.ends_with("/upload") {
+                    } else if path_only.contains("/upload") {
                         up.store(body_read, Ordering::Relaxed);
+                        let _ = sock
+                            .write_all(&write_json(
+                                json!({ "content_uri": "mxc://localhost/uploaded" }),
+                            ))
+                            .await;
+                    } else if path_only.ends_with("/create") {
                         let _ = sock
                             .write_all(&write_json(
                                 json!({ "content_uri": "mxc://localhost/uploaded" }),
@@ -943,13 +949,20 @@ mod tests {
                     } else if path_only.ends_with("/overbig") {
                         let _ = sock.write_all(&write_bytes(&over)).await;
                         let _ = sock.write_all(&over).await;
+                    } else if path_only.contains("/state/m.room.encryption")
+                        || path_only.contains("/media/")
+                    {
+                        let body = r#"{"errcode":"M_NOT_FOUND","error":"not found"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
                     } else {
-                        let _ = sock
-                            .write_all(
-                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                            )
-                            .await;
+                        let _ = sock.write_all(&write_json(json!({}))).await;
                     }
+                    let _ = sock.flush().await;
+                    let _ = sock.shutdown().await;
                 });
             }
         });
@@ -976,9 +989,7 @@ mod tests {
         let to_room = client.get_room(room_id!("!dst:localhost")).unwrap();
 
         let make_media = |id: &str, declared: Option<u64>| super::MediaForward {
-            source: super::MediaSource::Plain(
-                format!("mxc://localhost/{id}").try_into().unwrap(),
-            ),
+            source: super::MediaSource::Plain(format!("mxc://localhost/{id}").try_into().unwrap()),
             filename: "clip.bin".to_owned(),
             body: "clip.bin".to_owned(),
             formatted: None,

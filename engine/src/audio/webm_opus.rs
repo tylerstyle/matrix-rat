@@ -2609,11 +2609,8 @@ a3100000528200f000789c52f77d1ee385d4a6929d1573ca39982d31ca153ee7d6877e170face4ec
                 let prefix = &webm[..cut];
                 let expected = remux_salvage_bounded(prefix, DEFAULT_MAX_OUTPUT);
                 for chunk_size in [1usize, 17, prefix.len().max(1)] {
-                    let mut stream = WebmOpusStream::new(
-                        DEFAULT_MAX_OUTPUT,
-                        DEFAULT_MAX_OUTPUT,
-                        prefix.len(),
-                    );
+                    let mut stream =
+                        WebmOpusStream::new(DEFAULT_MAX_OUTPUT, DEFAULT_MAX_OUTPUT, prefix.len());
                     let mut push_err = None;
                     for chunk in prefix.chunks(chunk_size) {
                         if let Err(err) = stream.push(chunk) {

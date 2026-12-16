@@ -583,7 +583,10 @@ mod tests {
             let out = remuxer.finish(salvage).map_err(map_remux_error)?;
             finish_remuxed(out, lim, &meter, false)
         };
-        assert_eq!(run_stream(&[], limits, false).unwrap_err(), RecordFailure::TooShort);
+        assert_eq!(
+            run_stream(&[], limits, false).unwrap_err(),
+            RecordFailure::TooShort
+        );
         assert_eq!(
             run_stream(&[b"not webm"], limits, false).unwrap_err(),
             RecordFailure::Encoder

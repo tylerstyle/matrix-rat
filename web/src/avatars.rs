@@ -1148,7 +1148,10 @@ mod tests {
             fn avatar_placements(&self) -> &[AvatarPlacement] {
                 &self.placements
             }
-            fn browser_avatar_bytes(&self, _id: u64) -> Option<(&[u8], &'static str)> {
+            fn has_avatar(&self, _id: u64) -> bool {
+                true
+            }
+            fn avatar_bytes(&self, _id: u64) -> Option<(&[u8], &'static str)> {
                 Some((b"bad-image-payload", "image/png"))
             }
             fn on_browser_avatar_failed(&mut self, id: u64) {
@@ -1217,7 +1220,10 @@ mod tests {
             wait2 >= Duration::from_millis(1700),
             "expected doubled ~2 s backoff from store, got wait1={wait1:?} wait2={wait2:?}"
         );
-        assert!(wait2 > wait1, "store backoff did not grow: {wait1:?} -> {wait2:?}");
+        assert!(
+            wait2 > wait1,
+            "store backoff did not grow: {wait1:?} -> {wait2:?}"
+        );
 
         // Once a retry actually fires `load`, host clears store retry state so any future
         // failure restarts at ~1 s.

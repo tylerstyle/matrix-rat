@@ -204,8 +204,8 @@ pub mod engine {
     };
     pub use crate::shell::held_events::HeldEvents;
     pub use crate::upload::{
-        MAX_VIDEO_THUMBNAIL_BYTES, SmallVersionBox, SmallVersionProbe, THUMBNAIL as UPLOAD_THUMBNAIL,
-        probe_small_version_box, small_version_box,
+        MAX_VIDEO_THUMBNAIL_BYTES, SmallVersionBox, SmallVersionProbe,
+        THUMBNAIL as UPLOAD_THUMBNAIL, probe_small_version_box, small_version_box,
     };
     // The browser's session: the account service's answer, at the page's start, and the
     // single-tab browser write/panic fences.

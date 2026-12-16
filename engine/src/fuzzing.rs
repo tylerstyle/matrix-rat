@@ -555,7 +555,7 @@ pub fn webm_opus(data: &[u8]) {
         }
     };
 
-    let max_input = payload.len().max(1).min(DEFAULT_MAX_OUTPUT);
+    let max_input = payload.len().clamp(1, DEFAULT_MAX_OUTPUT);
     let max_output = DEFAULT_MAX_OUTPUT;
 
     let run_stream = |salvage: bool| {
@@ -587,7 +587,10 @@ pub fn webm_opus(data: &[u8]) {
     let strict_slice = remux_bounded(payload, max_output);
     let strict_stream = run_stream(false);
     if let (Ok(expected), Ok(got)) = (&strict_slice, &strict_stream) {
-        assert_eq!(got.ogg, expected.ogg, "strict streaming Ogg differed from slice remux");
+        assert_eq!(
+            got.ogg, expected.ogg,
+            "strict streaming Ogg differed from slice remux"
+        );
         assert_eq!(got.duration, expected.duration);
         assert_eq!(got.channels, expected.channels);
         assert_eq!(got.pre_skip, expected.pre_skip);

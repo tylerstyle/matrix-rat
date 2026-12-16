@@ -988,16 +988,20 @@ mod tests {
 
     /// The stand-in shown for `upload`, if it is shown.
     fn stand_in(app: &App, upload: u64) -> Option<&Message> {
-        app.messages()
-            .iter()
-            .find(|message| message.local.is_some_and(|local| !local.waiting && local.id == upload))
+        app.messages().iter().find(|message| {
+            message
+                .local
+                .is_some_and(|local| !local.waiting && local.id == upload)
+        })
     }
 
     /// The `"◌ waiting"` stand-in shown for a deferred in-memory file, if it is shown.
     fn waiting_stand_in(app: &App, id: u64) -> Option<&Message> {
-        app.messages()
-            .iter()
-            .find(|message| message.local.is_some_and(|local| local.waiting && local.id == id))
+        app.messages().iter().find(|message| {
+            message
+                .local
+                .is_some_and(|local| local.waiting && local.id == id)
+        })
     }
 
     fn label(app: &App, upload: u64) -> String {
@@ -1694,14 +1698,7 @@ mod tests {
         let thread_init = commands(&mut receiver);
         assert_eq!(
             starts(&thread_init),
-            [(
-                2,
-                1,
-                "!a".to_owned(),
-                Some("$root".to_owned()),
-                false,
-                None
-            )]
+            [(2, 1, "!a".to_owned(), Some("$root".to_owned()), false, None)]
         );
         app.close_thread();
         assert!(!app.thread_open());
@@ -1724,7 +1721,10 @@ mod tests {
     /// deferred voice note survives `sweep()` and restores as a voice note on `FilesNotSent`.
     #[test]
     fn deferred_files_show_waiting_stand_ins_cancel_cleanly_and_preserve_voice_metadata() {
+        let today = jiff::civil::date(2026, 12, 16);
         let (mut app, mut receiver) = connected();
+        app.date_clock = crate::dates::Clock::Fixed(today);
+        app.on_tick();
         // Part A: big1 -> small1 (deferred) -> big2; verify `"◌ waiting"` stand-in and Del.
         app.on_files(vec![big("first.mp4"), small("mid.png"), big("last.mp4")]);
         key(&mut app, KeyCode::Enter);
@@ -1732,6 +1732,7 @@ mod tests {
 
         let mid = waiting_stand_in(&app, 1).expect("deferred file should have a stand-in");
         assert_eq!(mid.sending_label(), "◌ waiting");
+        assert_eq!(mid.date, Some(today));
         assert!(mid.body.contains("mid.png"), "{}", mid.body);
 
         // Select the waiting stand-in and press Del -> removed with toast; last.mp4 is
@@ -1764,7 +1765,7 @@ mod tests {
         app.on_files(vec![big("lead.mp4")]);
         let scope = app.attach_scope().unwrap();
         let voice = crate::app::voice::VoiceNote::from_bytes(
-            std::sync::Arc::from(b"OggS-fake-voice".as_slice()),
+            b"OggS-fake-voice".to_vec(),
             std::time::Duration::from_secs(4),
             vec![100, 400, 700],
         );
@@ -1781,7 +1782,11 @@ mod tests {
         );
         let voice_stand_in = waiting_stand_in(&app, 2).expect("deferred voice stand-in");
         assert_eq!(voice_stand_in.sending_label(), "◌ waiting");
-        assert!(voice_stand_in.body.starts_with("🎤 "), "{}", voice_stand_in.body);
+        assert!(
+            voice_stand_in.body.starts_with("🎤 "),
+            "{}",
+            voice_stand_in.body
+        );
 
         // Lead upload finishes -> voice note dispatches via SendFiles -> worker rejects.
         app.on_matrix(update(3, 1, BigUploadState::Sent));
@@ -1790,7 +1795,10 @@ mod tests {
             .iter()
             .find_map(|cmd| match cmd {
                 MatrixCmd::SendFiles { send, files, .. } => {
-                    assert!(files[0].voice.is_some(), "voice metadata missing on dispatch");
+                    assert!(
+                        files[0].voice.is_some(),
+                        "voice metadata missing on dispatch"
+                    );
                     Some(*send)
                 }
                 _ => None,
@@ -1853,7 +1861,10 @@ mod tests {
         );
         app.on_matrix(update(1, 1, BigUploadState::Sent));
         let after_p4 = commands(&mut receiver);
-        assert_eq!(starts(&after_p4), [(2, 1, "!a".to_owned(), None, false, None)]);
+        assert_eq!(
+            starts(&after_p4),
+            [(2, 1, "!a".to_owned(), None, false, None)]
+        );
         assert!(
             !after_p4
                 .iter()

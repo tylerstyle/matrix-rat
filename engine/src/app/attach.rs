@@ -172,6 +172,7 @@ impl AttachState {
     }
 
     /// Drops what waits in a room and its threads: the room is gone.
+    #[cfg(test)]
     pub fn forget_room(&mut self, room_id: &str) {
         self.pending.retain(|(room, _), _| room != room_id);
         self.stash.retain(|(room, _), _| room != room_id);

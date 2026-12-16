@@ -683,7 +683,10 @@ mod tests {
         let (d_big, ev) = desktop.push("blob:desk-150mb", 150_000_000);
         assert!(ev.is_empty());
         let (d_small, ev) = desktop.push("blob:desk-10kb", 10_000);
-        assert!(ev.is_empty(), "10 kB save must not revoke 150 MB desktop URL");
+        assert!(
+            ev.is_empty(),
+            "10 kB save must not revoke 150 MB desktop URL"
+        );
         assert_eq!(desktop.len(), 2);
         // A second large desktop download (150 MB) pushes past 250 MB and evicts the first.
         let (_d_big2, ev) = desktop.push("blob:desk-150mb-2", 150_000_000);

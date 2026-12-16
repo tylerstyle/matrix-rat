@@ -158,10 +158,11 @@ fn budget_reservation(declared: Option<u64>, cap: u64) -> (u64, u64) {
 }
 
 /// Extra budget reservation for downloads that may be cloned into the browser's SDK media
-/// store (`cache == true`, which only writes entries up to `media_store::SMALL` = 1 MiB).
+/// store (`cache == true`, which only writes entries up to `media_store::SMALL` =
+/// `crate::upload::MAX_VIDEO_THUMBNAIL_BYTES` = 1 MiB).
 fn cache_copy_allowance(cache: bool, limit: u64) -> u64 {
     if cache {
-        limit.min(super::media_store::SMALL as u64)
+        limit.min(crate::upload::MAX_VIDEO_THUMBNAIL_BYTES as u64)
     } else {
         0
     }
@@ -184,7 +185,11 @@ fn classify_refused(
                 None => Refused::TooLarge(actual),
             }
         }
-        other => other,
+        Refused::TooLarge(actual) => Refused::TooLarge(actual),
+        Refused::LargerThanDeclared { actual, declared } => {
+            Refused::LargerThanDeclared { actual, declared }
+        }
+        Refused::Failed => Refused::Failed,
     }
 }
 
@@ -729,13 +734,13 @@ async fn load_video_bytes_capped(
         false,
     )
     .await
-    .map_err(|refused| {
-        match classify_refused(refused, file.size, effective_limit, hard_cap) {
+    .map_err(
+        |refused| match classify_refused(refused, file.size, effective_limit, hard_cap) {
             Refused::LargerThanDeclared { .. } => crate::video::FetchError::LargerThanDeclared,
             Refused::TooLarge(_) => crate::video::FetchError::TooLarge,
             Refused::Failed => crate::video::FetchError::Failed,
-        }
-    })
+        },
+    )
 }
 
 /// Bounded download (streaming + in-place decrypt + shared browser byte budget) for
@@ -835,8 +840,8 @@ async fn load_audio_bytes_capped(
     let limit = limit.min(audio::MAX_FILE);
     get_with_cache_hint(client, &file.source, None, limit, file.size, true)
         .await
-        .map_err(|refused| {
-            match classify_refused(refused, file.size, limit, audio::MAX_FILE) {
+        .map_err(
+            |refused| match classify_refused(refused, file.size, limit, audio::MAX_FILE) {
                 Refused::LargerThanDeclared {
                     actual: Some(size), ..
                 } => format!("larger than its sender declared ({})", human_size_up(size)),
@@ -848,8 +853,8 @@ async fn load_audio_bytes_capped(
                     human_size_down(audio::MAX_FILE)
                 ),
                 Refused::Failed => "the download failed".to_owned(),
-            }
-        })
+            },
+        )
 }
 
 /// The bytes of a voice or audio message (decrypted), at most [`audio::MAX_FILE`].
@@ -1099,7 +1104,10 @@ pub(crate) enum Refused {
     TooLarge(Option<u64>),
     /// More bytes than the sender declared in `info.size` (plus slack), while below the
     /// hard cap; `actual` if the server stated `Content-Length`, and `declared`.
-    LargerThanDeclared { actual: Option<u64>, declared: u64 },
+    LargerThanDeclared {
+        actual: Option<u64>,
+        declared: u64,
+    },
     Failed,
 }
 
@@ -2753,13 +2761,7 @@ mod tests {
             .await
             .expect("save blocked — reserved cap instead of declared size")
             .unwrap();
-        assert!(matches!(
-            ev,
-            MatrixEvent::FileSaved {
-                result: Ok(_),
-                ..
-            }
-        ));
+        assert!(matches!(ev, MatrixEvent::FileSaved { result: Ok(_), .. }));
 
         // 4. download_for_forward (would need 20 MiB if reserving BIG_FILE).
         let fwd = tokio::time::timeout(
@@ -2793,13 +2795,7 @@ mod tests {
             .await
             .expect("picture full fetch blocked — reserved cap instead of declared size")
             .unwrap();
-        assert!(matches!(
-            ev,
-            MatrixEvent::Image {
-                result: Ok(_),
-                ..
-            }
-        ));
+        assert!(matches!(ev, MatrixEvent::Image { result: Ok(_), .. }));
 
         // 6. browser picture full fetch with explicit budget (N5: server thumb reserves 3 MiB <= 4 MiB).
         let mut deadline = TimeoutBudget::new(TIMEOUT);
@@ -2943,6 +2939,8 @@ mod tests {
         );
         let pic_err = {
             let mut deadline = TimeoutBudget::new(TIMEOUT);
+            // `browser = false, full = true` skips server thumbnailing and exercises the
+            // full-picture download step with the shared browser ByteBudget attached.
             download_for_budgeted(
                 &client,
                 &MediaRef {
@@ -2951,7 +2949,7 @@ mod tests {
                 },
                 Some(15_000),
                 true,
-                true,
+                false,
                 None,
                 Some(&budget),
                 &mut deadline,
@@ -3079,7 +3077,11 @@ mod tests {
             Some(&budget),
         )
         .await;
-        assert!(ok.is_ok(), "M-1 violated: budget wait tripped timeout: {:?}", ok.err());
+        assert!(
+            ok.is_ok(),
+            "M-1 violated: budget wait tripped timeout: {:?}",
+            ok.err()
+        );
         assert!(
             start.elapsed() >= Duration::from_secs(90),
             "expected simulated 90 s budget wait, got {:?}",
@@ -3097,9 +3099,10 @@ mod tests {
                 Some(4096),
             )),
         };
-        let err = load(&client, &slow_media, Some(1024), false, None)
-            .await
-            .unwrap_err();
+        let err = match load(&client, &slow_media, Some(1024), false, None).await {
+            Err(err) => err,
+            Ok(_) => panic!("expected multi-step slow load to hit overall deadline"),
+        };
         let elapsed = slow_start.elapsed();
         assert_eq!(err, "took too long to load");
         assert!(
@@ -3243,10 +3246,16 @@ mod tests {
             .await
             .unwrap();
         let url = Url::parse(&format!("http://{addr}/chunked")).unwrap();
-        let got = bounded_get(&client, url, false, files::LARGE_FILE, Some(BODY_LEN as u64))
-            .await
-            .unwrap()
-            .unwrap();
+        let got = bounded_get(
+            &client,
+            url,
+            false,
+            files::LARGE_FILE,
+            Some(BODY_LEN as u64),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(got.len(), BODY_LEN);
         assert_eq!(
             got.capacity(),

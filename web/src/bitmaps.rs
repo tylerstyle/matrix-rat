@@ -325,7 +325,7 @@ pub(crate) async fn run_guarded_fallback_with<T, E, D, W>(
     gate: &Rc<FallbackGate>,
     deadline: D,
     make_work: impl FnOnce() -> W,
-    on_timeout: impl FnOnce() -> E,
+    mut on_timeout: impl FnMut() -> E,
 ) -> Result<(FallbackGuard, T), E>
 where
     D: Future<Output = ()>,
@@ -1090,7 +1090,10 @@ mod tests {
         let (gen1, fourth) = queue.pop_ready().expect("new job starts after finish");
         assert_eq!(gen1, queue.generation());
         assert_eq!(fourth.id, 4);
-        assert_eq!((fourth.byte_len, fourth.original), (64, (96, 96)));
+        assert_eq!(
+            (fourth.payload.len(), fourth.byte_len, fourth.original),
+            (64, 64, (96, 96))
+        );
         queue.finish_one(4);
 
         // N1: Byte cap (4 MiB) rejects overflow and returns rejected ids cleanly.
@@ -1239,7 +1242,10 @@ mod tests {
                 assert_eq!(val, "second-ok");
                 drop(guard2);
             }
-            other => panic!("expected second fallback decode to succeed, got {:?}", other.is_ready()),
+            other => panic!(
+                "expected second fallback decode to succeed, got {:?}",
+                other.is_ready()
+            ),
         }
         assert!(!gate.busy.get());
 

@@ -245,7 +245,7 @@ fn is_heif_sequence(bytes: &[u8]) -> bool {
                     return true;
                 }
                 if let Some(compat) = payload.get(8..) {
-                    for brand in compat.chunks_exact(4) {
+                    for brand in compat.as_chunks::<4>().0 {
                         if matches!(brand, b"avis" | b"msf1") {
                             return true;
                         }
@@ -310,29 +310,28 @@ fn check_browser_header_with_limits(
         clippy::wildcard_enum_match_arm,
         reason = "foreign #[non_exhaustive] imagesize::ImageType"
     )]
-    let mime =
-        match kind {
-            imagesize::ImageType::Png => "image/png",
-            imagesize::ImageType::Jpeg => "image/jpeg",
-            imagesize::ImageType::Gif => "image/gif",
-            imagesize::ImageType::Webp => "image/webp",
-            imagesize::ImageType::Bmp => "image/bmp",
-            imagesize::ImageType::Heif(imagesize::Compression::Av1) => {
-                if is_heif_sequence(bytes) {
-                    return Err("not a picture this app can read".to_owned());
-                }
-                "image/avif"
+    let mime = match kind {
+        imagesize::ImageType::Png => "image/png",
+        imagesize::ImageType::Jpeg => "image/jpeg",
+        imagesize::ImageType::Gif => "image/gif",
+        imagesize::ImageType::Webp => "image/webp",
+        imagesize::ImageType::Bmp => "image/bmp",
+        imagesize::ImageType::Heif(imagesize::Compression::Av1) => {
+            if is_heif_sequence(bytes) {
+                return Err("not a picture this app can read".to_owned());
             }
-            imagesize::ImageType::Heif(
-                imagesize::Compression::Hevc | imagesize::Compression::Jpeg,
-            ) if allow_heif => {
-                if is_heif_sequence(bytes) {
-                    return Err("not a picture this app can read".to_owned());
-                }
-                "image/heif"
+            "image/avif"
+        }
+        imagesize::ImageType::Heif(imagesize::Compression::Hevc | imagesize::Compression::Jpeg)
+            if allow_heif =>
+        {
+            if is_heif_sequence(bytes) {
+                return Err("not a picture this app can read".to_owned());
             }
-            _ => return Err("not a picture this app can read".to_owned()),
-        };
+            "image/heif"
+        }
+        _ => return Err("not a picture this app can read".to_owned()),
+    };
 
     let swaps_axes = if matches!(kind, imagesize::ImageType::Jpeg) {
         jpeg_header_exif_swaps(bytes)?

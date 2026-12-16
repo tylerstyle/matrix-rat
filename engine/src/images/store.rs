@@ -1594,7 +1594,9 @@ impl ImageStore {
 
     /// Next retry deadline for a failed browser avatar `id`, if it is currently backed off.
     pub fn avatar_retry_at(&self, id: u64) -> Option<Instant> {
-        self.avatar_retries.get(&id).and_then(|retry| retry.retry_at)
+        self.avatar_retries
+            .get(&id)
+            .and_then(|retry| retry.retry_at)
     }
 
     /// Whether `id` still corresponds to an active, non-evicted, non-superseded
@@ -5386,7 +5388,14 @@ mod tests {
         //    only the newer id stays pending.
         let dup_url = "mxc://example.org/superseded";
         store.begin_frame();
-        let _ = store.place_avatar(dup_url, Rect::new(2, 1, 2, 1), 0, 1, AvatarKind::User, false);
+        let _ = store.place_avatar(
+            dup_url,
+            Rect::new(2, 1, 2, 1),
+            0,
+            1,
+            AvatarKind::User,
+            false,
+        );
         store.on_avatar_bytes(dup_url, vec![0xAA; 128], "image/gif", (96, 96));
         let [OsRequest::DownscaleAvatar { id: first_id, .. }] = store.take_os_requests()[..] else {
             panic!("expected first DownscaleAvatar");

@@ -185,3 +185,7 @@ insta = "1"
 # The browser's OAuth pieces are tested natively too (see the browser's section).
 sha2 = { version = "0.11", default-features = false }
 base64 = { version = "0.23", default-features = false, features = ["alloc"] }
+
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+# Paused-clock timer tests (e.g. picture multi-step deadline and budget-wait exclusion).
+tokio = { workspace = true, features = ["test-util"] }
