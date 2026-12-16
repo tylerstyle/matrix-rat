@@ -43,6 +43,14 @@ struct FullWidthToast {
     truncated: bool,
 }
 
+/// Exact column span of one clickable item inside a wrapped status-bar notice.
+struct WrappedHit {
+    line: usize,
+    col: u16,
+    width: u16,
+    id: HitId,
+}
+
 /// Layout for a status-line notice (verification/encryption alert, recording, DND, due
 /// reminder) that would be cut off by the right-side buttons.
 enum FullWidthNotice {
@@ -54,6 +62,7 @@ enum FullWidthNotice {
         text_role: Role,
         lines: Vec<String>,
         hit: Option<HitId>,
+        item_hits: Vec<WrappedHit>,
     },
 }
 
@@ -401,6 +410,7 @@ fn full_width_notice(app: &App, area_width: u16, max_rows: u16) -> Option<FullWi
             text_role: Role::StatusKey,
             lines,
             hit: Some(HitId::Do(notice.action)),
+            item_hits: Vec::new(),
         });
     }
 
@@ -454,6 +464,7 @@ fn full_width_notice(app: &App, area_width: u16, max_rows: u16) -> Option<FullWi
         text_role: Role::Banner,
         lines,
         hit: (due > 0).then_some(HitId::ReminderDue),
+        item_hits: Vec::new(),
     })
 }
 
@@ -517,9 +528,10 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         text_role,
         lines,
         hit,
+        item_hits,
     }) = notice_layout
     {
-        render_wrapped_notice(frame, app, area, mark, text_role, &lines, hit);
+        render_wrapped_notice(frame, app, area, mark, text_role, &lines, hit, &item_hits);
         return;
     }
     let notice_full_row = matches!(notice_layout, Some(FullWidthNotice::WithPrefix))
@@ -1016,6 +1028,7 @@ fn render_full_row_update(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_wrapped_notice(
     frame: &mut Frame,
     app: &mut App,
@@ -1024,6 +1037,7 @@ fn render_wrapped_notice(
     text_role: Role,
     lines: &[String],
     hit: Option<HitId>,
+    item_hits: &[WrappedHit],
 ) {
     let theme = &app.theme;
     let status = theme.style(Role::Status);
@@ -1063,23 +1077,116 @@ fn render_wrapped_notice(
                 app.hits.add(Rect::new(start_x, y, hit_w, 1), hit_id);
             }
         }
-        // On wrapped browser rows with multiple items (`offline  Crashed  View `), give
-        // `" View "` (or `"View"` when wrap trimmed edge spaces) its own topmost hit.
-        if show_crash_pill(app)
-            && let Some((byte_idx, matched)) = line
-                .find(VIEW_PILL)
-                .map(|i| (i, VIEW_PILL))
-                .or_else(|| line.find("View").map(|i| (i, "View")))
-        {
-            let col_offset = width(&line[..byte_idx]) as u16;
-            let pill_x = start_x.saturating_add(col_offset);
-            let pill_w = (width(matched) as u16).min(area.right().saturating_sub(pill_x));
-            if pill_w > 0 {
-                app.hits
-                    .add(Rect::new(pill_x, y, pill_w, 1), HitId::CrashNoteView);
+        for item in item_hits.iter().filter(|h| h.line == idx) {
+            let item_x = start_x.saturating_add(item.col);
+            let item_w = item.width.min(area.right().saturating_sub(item_x));
+            if item_w > 0 {
+                app.hits.add(Rect::new(item_x, y, item_w, 1), item.id);
             }
         }
     }
+}
+
+/// Wraps browser activity items onto up to `max_rows` (at most 2) lines while recording
+/// the exact column span of each clickable item (N5), so non-clickable items like
+/// `"offline"` or `"DND"` never inherit a sibling item's click hit.
+fn wrap_items_two_lines(
+    items: &[ActivityItem],
+    inner_w: usize,
+    max_rows: u16,
+) -> (Vec<String>, Vec<WrappedHit>) {
+    let max_lines = usize::from(max_rows.clamp(1, 2));
+    let mut lines: Vec<String> = vec![String::new()];
+    let mut hits: Vec<WrappedHit> = Vec::new();
+
+    for item in items {
+        let text: String = item.short.iter().map(|(s, _)| s.as_str()).collect();
+        let text_w = width(&text);
+        if text_w == 0 {
+            continue;
+        }
+        let mut line_idx = lines.len() - 1;
+        let cur_w = width(&lines[line_idx]);
+        let gap = if cur_w == 0 { 0 } else { 2 };
+
+        if cur_w + gap + text_w <= inner_w {
+            if gap > 0 {
+                lines[line_idx].push_str("  ");
+            }
+            let col = (cur_w + gap) as u16;
+            lines[line_idx].push_str(&text);
+            if let Some(id) = item.hit {
+                hits.push(WrappedHit {
+                    line: line_idx,
+                    col,
+                    width: text_w as u16,
+                    id,
+                });
+            }
+            continue;
+        }
+
+        if cur_w > 0 && lines.len() < max_lines {
+            lines.push(String::new());
+            line_idx = lines.len() - 1;
+            let fitted = if text_w <= inner_w {
+                text
+            } else {
+                truncate(&text, inner_w)
+            };
+            let fitted_w = width(&fitted);
+            lines[line_idx].push_str(&fitted);
+            if let Some(id) = item.hit
+                && fitted_w > 0
+            {
+                hits.push(WrappedHit {
+                    line: line_idx,
+                    col: 0,
+                    width: fitted_w as u16,
+                    id,
+                });
+            }
+            continue;
+        }
+
+        // Last available line: place truncated if it starts the line or enough room remains.
+        if cur_w == 0 {
+            let fitted = truncate(&text, inner_w);
+            let fitted_w = width(&fitted);
+            lines[line_idx].push_str(&fitted);
+            if let Some(id) = item.hit
+                && fitted_w > 0
+            {
+                hits.push(WrappedHit {
+                    line: line_idx,
+                    col: 0,
+                    width: fitted_w as u16,
+                    id,
+                });
+            }
+        } else if cur_w + 2 < inner_w {
+            let avail = inner_w - (cur_w + 2);
+            if avail >= 3 {
+                lines[line_idx].push_str("  ");
+                let col = (cur_w + 2) as u16;
+                let fitted = truncate(&text, avail);
+                let fitted_w = width(&fitted);
+                lines[line_idx].push_str(&fitted);
+                if let Some(id) = item.hit
+                    && fitted_w > 0
+                {
+                    hits.push(WrappedHit {
+                        line: line_idx,
+                        col,
+                        width: fitted_w as u16,
+                        id,
+                    });
+                }
+            }
+        }
+    }
+
+    (lines, hits)
 }
 
 // ----- Browser bottom bar (phone + monitor) -----------------------------------------
@@ -1650,23 +1757,16 @@ fn monitor_notice_layout(app: &App, area_width: u16, max_rows: u16) -> Option<Fu
             text_role: Role::StatusKey,
             lines: wrap_two_lines(&full_text, inner_w, max_rows),
             hit: Some(HitId::Do(notice.action)),
+            item_hits: Vec::new(),
         });
     }
-    let joined: String = items
-        .iter()
-        .map(|it| it.short.iter().map(|(s, _)| s.as_str()).collect::<String>())
-        .collect::<Vec<_>>()
-        .join("  ");
-    let mut clickable = items.iter().filter_map(|it| it.hit);
-    let hit = match (clickable.next(), clickable.next()) {
-        (Some(only), None) => Some(only),
-        _ => None,
-    };
+    let (lines, item_hits) = wrap_items_two_lines(&items, inner_w, max_rows);
     Some(FullWidthNotice::Wrapped {
         mark: None,
         text_role: Role::Banner,
-        lines: wrap_two_lines(&joined, inner_w, max_rows),
-        hit,
+        lines,
+        hit: None,
+        item_hits,
     })
 }
 
@@ -1912,9 +2012,10 @@ fn draw_browser_monitor(frame: &mut Frame, app: &mut App, area: Rect) {
         text_role,
         lines,
         hit,
+        item_hits,
     }) = notice_layout
     {
-        render_wrapped_notice(frame, app, area, mark, text_role, &lines, hit);
+        render_wrapped_notice(frame, app, area, mark, text_role, &lines, hit, &item_hits);
         return;
     }
 

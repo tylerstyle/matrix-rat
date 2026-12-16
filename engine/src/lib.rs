@@ -165,7 +165,7 @@ pub mod engine {
         #[cfg(not(target_family = "wasm"))]
         pub use crate::crash::{
             read_note_file, record_worker_panic, record_worker_panic_for, remove_note_file,
-            supervise_worker_task,
+            scope_survivable_task, supervise_worker_task,
         };
     }
     pub use crate::doctor::StorageEstimate;

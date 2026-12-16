@@ -363,4 +363,32 @@ mod tests {
         assert!(super::clear_due(&last, start + super::CLEAR_EVERY));
         assert!(!super::clear_due(&last, start + super::CLEAR_EVERY));
     }
+
+    /// Finding #14 / #23: `paging::unpanicked` itself suppresses the native worker panic
+    /// slot while polling the SDK pagination future so caught `#5416` panics cannot touch it.
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn unpanicked_suppresses_worker_panic_slot_during_poll() {
+        let saw_suppressed = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&saw_suppressed);
+        let answer = unpanicked(
+            async move {
+                flag.store(
+                    crate::crash::is_worker_slot_suppressed_for_test(),
+                    Ordering::SeqCst,
+                );
+                panic!("simulated #5416 inside unpanicked");
+            },
+            SOON,
+        )
+        .await;
+        assert!(matches!(
+            answer,
+            Err(PageError::Panicked { cleared: false })
+        ));
+        assert!(
+            saw_suppressed.load(Ordering::SeqCst),
+            "paging::unpanicked must poll inside crash::catch_unwind_future"
+        );
+    }
 }

@@ -8,11 +8,13 @@
 //!   (`<= 512` bytes write cap, `<= 1024` bytes read cap): never panic payloads, message
 //!   text, IDs, paths, URLs, or profile names.
 //! - On native targets, [`install_panic_hook`] replaces Rust's default hook from the start
-//!   of `main()`, writes `<log_dir>/last-crash.txt` (`0600`, `O_NOFOLLOW`, atomic rename)
-//!   using pre-computed paths and stack buffers (zero `Mutex` / zero heap allocation in the
-//!   hook), and records background-thread panic locations into a lock-free slot so a worker
-//!   supervisor calls [`record_worker_panic`] only on uncaught `JoinError::is_panic()`
-//!   (never on `catch_unwind` such as `matrix::paging` `#5416`).
+//!   of `main()`. Formatting and writing `<log_dir>/last-crash.txt` (`0600`, `O_NOFOLLOW`,
+//!   atomic rename) uses pre-computed `CString` paths, stack buffers, and raw POSIX syscalls
+//!   with zero `Mutex` locks and zero heap allocation (and runs before `terminal::restore()`
+//!   and `tracing::error!`, which may take terminal/subscriber locks). Background-thread
+//!   panic locations go into a lock-free slot so a worker supervisor calls
+//!   [`record_worker_panic`] only on uncaught `JoinError::is_panic()` (never on
+//!   `catch_unwind` such as `matrix::paging` `#5416`).
 
 use core::fmt::{self, Write as _};
 
@@ -343,13 +345,25 @@ fn place_raw(file: &str) -> &str {
     {
         return vendored;
     }
-    // 8. Generic `/src/` inside an absolute path: keeps `src/...`, leaking no parent dir,
-    //    except build-script output paths (`.../target/...` or `.../out/...`) which fall
-    //    back to basename so parent repo names under `~/src/<repo>/target/...` never leak.
+    // 8. Generic `/src/` inside an absolute path: keep `src/<file>` ONLY when the part
+    //    after the last `/src/` has no `/` (e.g. `/some/repo/src/main.rs` -> `src/main.rs`),
+    //    or when the segment immediately before `/src/` is a versioned crate directory
+    //    (`<crate>-<ver>/src/...` without `/target/` or `/out/`). Otherwise fall back to
+    //    basename so private repo names like `/home/alice/src/acme-client/lib.rs` or
+    //    `/home/alice/src/acme/benches/x.rs` never leak (N2).
     if let Some(idx) = file.rfind("/src/") {
-        let tail = &file[idx + 1..];
-        if !tail.contains("/target/") && !tail.contains("/out/") {
-            return tail;
+        let after = &file[idx + "/src/".len()..];
+        if !after.is_empty() && !after.contains('/') {
+            return &file[idx + 1..];
+        }
+        if !after.contains("/target/") && !after.contains("/out/") {
+            let before = &file[..idx];
+            if let Some(parent_start) = before.rfind('/') {
+                let parent = &before[parent_start + 1..];
+                if is_versioned_crate_dir(parent) {
+                    return &file[parent_start + 1..];
+                }
+            }
         }
     }
     // 9. Fallback: basename only (never leaks home dir, username, or /nix/store/<hash>).
@@ -753,8 +767,9 @@ impl<F: core::future::Future> core::future::Future for CatchUnwindFuture<F> {
         self: core::pin::Pin<&mut Self>,
         cx: &mut core::task::Context<'_>,
     ) -> core::task::Poll<Self::Output> {
-        // SAFETY: structural projection — `inner` is never moved out of `self` and
-        // `CatchUnwindFuture` implements neither `Unpin` nor `Drop`.
+        // SAFETY: structural pin projection to `self.inner`: `CatchUnwindFuture` never
+        // moves `inner` out of `self`, has no custom `Drop` that moves `inner`, and only
+        // auto-implements `Unpin` when `F: Unpin` (matching `pin-project` invariants).
         let inner = unsafe { self.map_unchecked_mut(|s| &mut s.inner) };
         let _suppress = SuppressWorkerSlot::enter();
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| inner.poll(cx))) {
@@ -791,7 +806,7 @@ mod native {
     use std::fs::OpenOptions;
     use std::io::Read as _;
     use std::os::unix::ffi::OsStrExt as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
     use std::path::Path;
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering, fence};
@@ -843,11 +858,28 @@ mod native {
     /// unwinding from overwriting `last-crash.txt` or printing duplicate stderr banners.
     static FATAL_PANIC_RECORDED: AtomicBool = AtomicBool::new(false);
 
+    #[cfg(test)]
+    static RESTORE_OVERRIDE: OnceLock<fn()> = OnceLock::new();
+
+    fn call_restore() {
+        #[cfg(test)]
+        if let Some(override_fn) = RESTORE_OVERRIDE.get() {
+            override_fn();
+            return;
+        }
+        crate::shell::terminal::restore();
+    }
+
     tokio::task_local! {
         /// Task-local marker set by [`supervise_worker_task`] on supervised worker tasks so
         /// their uncaught panic locations cannot be overwritten by unrelated background
         /// threads before the supervisor drains [`WORKER_PANIC_SLOT`].
         static SUPERVISED_WORKER: ();
+        /// Task-local marker set by [`scope_survivable_task`] on spawned tasks whose panics
+        /// are caught by a `JoinSet` on a `current_thread` runtime (e.g. MCP tool calls or
+        /// `serve` connections) so a survived task panic never writes `last-crash.txt`,
+        /// never prints `"stopped unexpectedly"`, and never latches `FATAL_PANIC_RECORDED`.
+        static SURVIVABLE_TASK: ();
     }
 
     /// Runs a worker task inside the supervised-worker task-local scope so an uncaught
@@ -857,8 +889,19 @@ mod native {
         SUPERVISED_WORKER.scope((), fut).await
     }
 
+    /// Runs a spawned task inside the survivable-task scope so a panic caught by its
+    /// `JoinSet` logs a sanitized background warning without writing `last-crash.txt` or
+    /// latching `FATAL_PANIC_RECORDED` (even when polled on the main `current_thread`).
+    pub async fn scope_survivable_task<F: core::future::Future>(fut: F) -> F::Output {
+        SURVIVABLE_TASK.scope((), fut).await
+    }
+
     fn in_supervised_worker() -> bool {
         SUPERVISED_WORKER.try_with(|()| true).unwrap_or(false)
+    }
+
+    fn in_survivable_task() -> bool {
+        SURVIVABLE_TASK.try_with(|()| true).unwrap_or(false)
     }
 
     /// Lock-free, heap-free single-slot stash for the most recent uncaught background-thread
@@ -951,7 +994,10 @@ mod native {
                         .compare_exchange(s1, 0, Ordering::AcqRel, Ordering::Relaxed)
                         .is_ok()
                 {
-                    self.supervised.store(false, Ordering::Release);
+                    // Do not write `self.supervised = false` after resetting `seq` to 0:
+                    // a concurrent supervised `store` could already have claimed `seq == 0`
+                    // and set `supervised = true`, and every subsequent `store` overwrites
+                    // `supervised` before publishing (N4).
                     return Some((n, when));
                 }
             }
@@ -967,6 +1013,11 @@ mod native {
         #[cfg(test)]
         fn is_empty(&self) -> bool {
             self.seq.load(Ordering::Acquire) == 0
+        }
+
+        #[cfg(test)]
+        fn is_supervised(&self) -> bool {
+            self.seq.load(Ordering::Acquire) != 0 && self.supervised.load(Ordering::Acquire)
         }
     }
 
@@ -1104,6 +1155,28 @@ mod native {
             let mut loc = StackBuf::<MAX_WHERE_LEN>::new();
             format_location_into(&mut loc, file, line);
 
+            // Panics inside `catch_unwind_future` / `catch_unwind_sync` are caught and
+            // handled by the caller (e.g. matrix-sdk `#5416`): log sanitized location only,
+            // never touch `WORKER_PANIC_SLOT`, `restore()`, `last-crash.txt`, or the
+            // fatal-panic latch (N1).
+            if slot_suppressed() {
+                log_panic(loc.as_str());
+                return;
+            }
+
+            // Spawned tasks caught by a `JoinSet` (e.g. MCP tool calls on a
+            // `current_thread` runtime) survive without ending the process: emit a
+            // sanitized background warning without writing `last-crash.txt` or latching
+            // `FATAL_PANIC_RECORDED` (N1).
+            if in_survivable_task() {
+                write_stderr_background(loc.as_str());
+                log_panic(loc.as_str());
+                if let Some(prev) = previous.as_ref() {
+                    prev(info);
+                }
+                return;
+            }
+
             let part = CrashPart::from_u8(ACTIVE_PART.load(Ordering::Acquire));
             let on_interface = is_on_interface_thread();
 
@@ -1113,30 +1186,25 @@ mod native {
                         // Write crash note BEFORE `restore()` so a stalled SSH stdout or a
                         // panic inside `restore()` cannot lose the note.
                         let saved = write_global_note(part, loc.as_str(), when, true);
-                        crate::shell::terminal::restore();
+                        call_restore();
                         write_stderr_fatal(loc.as_str(), saved);
                         log_panic(loc.as_str());
                         if let Some(prev) = previous.as_ref() {
                             prev(info);
                         }
                     } else {
-                        crate::shell::terminal::restore();
+                        call_restore();
                     }
                 }
                 HookAction::UiBackground => {
-                    if !slot_suppressed() {
-                        WORKER_PANIC_SLOT.store(loc.as_bytes(), when, in_supervised_worker());
-                    }
+                    WORKER_PANIC_SLOT.store(loc.as_bytes(), when, in_supervised_worker());
                     log_panic(loc.as_str());
                 }
                 HookAction::DaemonBackground => {
-                    let suppressed = slot_suppressed();
-                    if !suppressed {
-                        WORKER_PANIC_SLOT.store(loc.as_bytes(), when, in_supervised_worker());
-                        write_stderr_background(loc.as_str());
-                    }
+                    WORKER_PANIC_SLOT.store(loc.as_bytes(), when, in_supervised_worker());
+                    write_stderr_background(loc.as_str());
                     log_panic(loc.as_str());
-                    if !suppressed && let Some(prev) = previous.as_ref() {
+                    if let Some(prev) = previous.as_ref() {
                         prev(info);
                     }
                 }
@@ -1152,7 +1220,7 @@ mod native {
                         let saved = write_global_note(part, loc.as_str(), when, true);
                         if on_interface {
                             // Idempotent no-op unless e.g. `doctor` entered raw mode.
-                            crate::shell::terminal::restore();
+                            call_restore();
                         }
                         write_stderr_fatal(loc.as_str(), saved);
                         log_panic(loc.as_str());
@@ -1160,7 +1228,7 @@ mod native {
                             prev(info);
                         }
                     } else if on_interface {
-                        crate::shell::terminal::restore();
+                        call_restore();
                     }
                 }
             }
@@ -1257,6 +1325,26 @@ mod native {
     #[cfg(test)]
     pub(super) fn worker_slot_is_empty_for_test() -> bool {
         WORKER_PANIC_SLOT.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(super) fn worker_slot_is_supervised_for_test() -> bool {
+        WORKER_PANIC_SLOT.is_supervised()
+    }
+
+    #[cfg(test)]
+    pub fn is_worker_slot_suppressed_for_test() -> bool {
+        slot_suppressed()
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_tls_torn_down_for_test() -> bool {
+        IS_INTERFACE_THREAD.try_with(|_| ()).is_err()
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_restore_override_for_test(f: fn()) {
+        let _ = RESTORE_OVERRIDE.set(f);
     }
 
     /// Splits a pre-validated `place:line` (or `"unknown"`) for structured logging so an
@@ -1408,11 +1496,13 @@ mod native {
         CrashNote::parse(text)
     }
 
-    /// Removes `<log_dir>/last-crash.txt` without following symlinks.
+    /// Removes `<log_dir>/last-crash.txt` without following symlinks, and sweeps any
+    /// orphaned per-PID temp siblings (`last-crash.txt.*.tmp`) that are regular files owned
+    /// by our effective UID (N6).
     /// Returns `Ok(())` if the file was deleted or already absent; returns `Err` if removal
     /// failed (e.g. read-only directory) or the path is a directory.
     pub fn remove_note_file(path: &Path) -> std::io::Result<()> {
-        match std::fs::symlink_metadata(path) {
+        let res = match std::fs::symlink_metadata(path) {
             Ok(meta) if meta.is_dir() => Err(std::io::Error::new(
                 std::io::ErrorKind::IsADirectory,
                 "crash note path is a directory",
@@ -1420,6 +1510,42 @@ mod native {
             Ok(_) => std::fs::remove_file(path),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(err) => Err(err),
+        };
+        if res.is_ok() {
+            sweep_stale_tmp_files(path);
+        }
+        res
+    }
+
+    fn sweep_stale_tmp_files(path: &Path) {
+        let (Some(dir), Some(base)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
+        else {
+            return;
+        };
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        // SAFETY: `geteuid()` is always safe to call.
+        let uid = unsafe { libc::geteuid() };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            let Some(rest) = name_str.strip_prefix(base) else {
+                continue;
+            };
+            if !rest.starts_with('.') || !rest.ends_with(".tmp") {
+                continue;
+            }
+            let candidate = entry.path();
+            if let Ok(meta) = std::fs::symlink_metadata(&candidate)
+                && meta.is_file()
+                && !meta.file_type().is_symlink()
+                && meta.uid() == uid
+            {
+                let _ = std::fs::remove_file(&candidate);
+            }
         }
     }
 
@@ -1451,10 +1577,12 @@ mod native {
     }
 }
 
+#[cfg(all(test, not(target_family = "wasm")))]
+pub(crate) use native::is_worker_slot_suppressed_for_test;
 #[cfg(not(target_family = "wasm"))]
 pub use native::{
     install_panic_hook, read_note_file, record_worker_panic, record_worker_panic_for,
-    remove_note_file, set_note_path, set_part, supervise_worker_task,
+    remove_note_file, scope_survivable_task, set_note_path, set_part, supervise_worker_task,
 };
 
 #[cfg(test)]
@@ -1544,8 +1672,9 @@ mod tests {
         );
         assert_eq!(place("../home/alice/secret.rs"), "secret.rs");
         assert_eq!(place(r"C:\Users\alice\secret\foo.rs"), "foo.rs");
-        // Finding #15: build-script output paths under `~/src/<private-repo>/target/.../out/`
-        // must fall back to basename so private repo names never leak.
+        // Finding #15 & N2: build-script output paths and absolute paths with a higher
+        // `/src/` (e.g. `~/src/<private-repo>/...`) must fall back to basename so private
+        // repo names never leak, while `<crate>-<ver>/src/...` and `.../src/<file>` stay.
         assert_eq!(
             place("/home/alice/src/acme-client/target/release/build/x-1/out/gen.rs"),
             "gen.rs"
@@ -1553,6 +1682,13 @@ mod tests {
         assert_eq!(
             place("/home/alice/src/acme-client/out/bindings.rs"),
             "bindings.rs"
+        );
+        assert_eq!(place("/home/alice/src/acme-client/lib.rs"), "lib.rs");
+        assert_eq!(place("/home/alice/src/acme/benches/x.rs"), "x.rs");
+        assert_eq!(place("/home/alice/my-repo/src/main.rs"), "src/main.rs");
+        assert_eq!(
+            place("/home/alice/vendor/ratatui-0.30.2/src/widgets/block.rs"),
+            "ratatui-0.30.2/src/widgets/block.rs"
         );
         assert_eq!(place("target/debug/build/foo/out/gen.rs"), "gen.rs");
         assert_eq!(place(""), "unknown");
@@ -1814,9 +1950,21 @@ mod tests {
         std::fs::write(&file, format!("{text}{}", "x".repeat(MAX_NOTE_READ_BYTES))).unwrap();
         assert!(read_note_file(&file).is_none());
 
-        // Remove cleans up cleanly and is idempotent on missing files.
+        // Remove cleans up the note, is idempotent on missing files, and sweeps stale
+        // per-PID regular `.tmp` files while leaving symlinks and symlink targets untouched (N6).
+        let stale_tmp = dir.join("last-crash.txt.99999.hook.tmp");
+        let symlink_tmp = dir.join("last-crash.txt.88888.hook.tmp");
+        std::fs::write(&stale_tmp, "orphaned").unwrap();
+        std::os::unix::fs::symlink(&target, &symlink_tmp).unwrap();
         remove_note_file(&file).expect("remove existing file");
         assert!(!file.exists());
+        assert!(!stale_tmp.exists(), "stale regular .tmp must be swept");
+        assert!(
+            std::fs::symlink_metadata(&symlink_tmp).is_ok(),
+            "symlink .tmp must not be followed or unlinked by sweep"
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "DO NOT TOUCH");
+        let _ = std::fs::remove_file(&symlink_tmp);
         remove_note_file(&file).expect("remove already-missing file is Ok");
 
         // Finding #7: FIFO at `last-crash.txt` must return `None` immediately (`O_NONBLOCK`),
@@ -1923,17 +2071,25 @@ mod tests {
             native::worker_slot_is_empty_for_test(),
             "caught unwind must leave WORKER_PANIC_SLOT empty"
         );
-        assert!(!file.exists());
 
-        // 2. Supervised uncaught worker panic populates slot; a subsequent caught `#5416`
-        //    panic OR unsupervised background panic CANNOT overwrite it before the supervisor
-        //    calls `record_worker_panic_to`.
+        // 2. Unsupervised background panic followed by supervised worker panic: the
+        //    supervised panic overwrites the unsupervised one (N3), and subsequent caught
+        //    or unsupervised panics CANNOT overwrite the supervised slot.
+        native::stash_worker_panic_for_test(
+            Some("/build/source/engine/src/portal.rs"),
+            Some(55),
+            Some(1_797_430_929),
+            false,
+        );
+        assert!(!native::worker_slot_is_empty_for_test());
+        assert!(!native::worker_slot_is_supervised_for_test());
         native::stash_worker_panic_for_test(
             Some("/build/source/engine/src/matrix/mod.rs"),
             Some(2500),
             Some(1_797_430_930),
             true,
         );
+        assert!(native::worker_slot_is_supervised_for_test());
         let caught_after = catch_unwind_sync(|| {
             native::stash_worker_panic_for_test(
                 Some("/nix/store/abc-matrix-rat/engine/src/matrix/paging.rs"),
@@ -1976,6 +2132,12 @@ mod tests {
     #[cfg(not(target_family = "wasm"))]
     #[inline(never)]
     fn child_trigger_uncaught_worker_panic(canary: &str) -> ! {
+        panic!("{canary}");
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[inline(never)]
+    fn child_trigger_unsupervised_bg_panic(canary: &str) -> ! {
         panic!("{canary}");
     }
 
@@ -2054,25 +2216,103 @@ mod tests {
                 let _guard = PanickingDrop(canary);
                 child_trigger_first_panic(canary);
             }
-            "tls-teardown" => {
-                // Finding #12: a panic inside a `thread_local!` destructor during thread
-                // exit (after thread TLS metadata is torn down) must not double-panic on
-                // `std::thread::current()`.
-                struct TlsPanicker;
-                impl Drop for TlsPanicker {
-                    fn drop(&mut self) {
-                        panic!("CANARY_SECRET_BODY tls teardown");
-                    }
-                }
-                thread_local! {
-                    static TLS_DROP: std::cell::RefCell<Option<TlsPanicker>> =
-                        const { std::cell::RefCell::new(None) };
+            "restore-aborts" => {
+                // Finding #9: discriminating test proving `last-crash.txt` is written
+                // BEFORE `restore()` runs. If `restore()` aborts/exits immediately (exit 77),
+                // the note file must already be durably renamed on disk.
+                fn abort_in_restore() {
+                    // SAFETY: `_exit` terminates immediately without further writes.
+                    unsafe { libc::_exit(77) };
                 }
                 std::fs::create_dir_all(&paths.log_dir).unwrap();
+                install_panic_hook(CrashPart::Ui);
+                set_note_path(&paths);
+                native::set_restore_override_for_test(abort_in_restore);
+                child_trigger_first_panic(canary);
+            }
+            "mcp-survivable-then-fatal" => {
+                // Terminal N1: on `mcp`'s `current_thread` runtime, a panic inside a
+                // spawned `JoinSet` task wrapped in `scope_survivable_task` (or a caught
+                // `catch_unwind_sync`) runs on the interface thread, MUST NOT write
+                // `last-crash.txt` or latch `FATAL_PANIC_RECORDED`, so a subsequent real
+                // fatal panic still writes its own location to `last-crash.txt`.
+                std::fs::create_dir_all(&paths.log_dir).unwrap();
+                install_panic_hook(CrashPart::Mcp);
+                set_note_path(&paths);
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    let mut calls: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
+                    calls.spawn(scope_survivable_task(async move {
+                        child_trigger_caught_paging_panic(canary);
+                    }));
+                    let joined = calls.join_next().await.expect("task completed");
+                    assert!(joined.unwrap_err().is_panic());
+                    assert!(
+                        !paths.crash_note_file().exists(),
+                        "survived MCP JoinSet task must not write last-crash.txt"
+                    );
+                    let caught = catch_unwind_sync(|| {
+                        child_trigger_caught_paging_panic(canary);
+                    });
+                    assert!(caught.is_err());
+                    assert!(
+                        !paths.crash_note_file().exists(),
+                        "caught main-thread unwind must not write last-crash.txt"
+                    );
+                });
+                // Now trigger the real fatal panic on the main thread.
+                child_trigger_first_panic(canary);
+            }
+            "tls-teardown" => {
+                // Finding #12: trigger a panic inside a `pthread_key_create` destructor
+                // created *after* std's TLS destructor guard key so glibc invokes our
+                // destructor AFTER `std::rt::thread_cleanup()` -> `drop_current()` has
+                // already torn down `std::thread::current()`'s TLS. Under the old hook,
+                // `std::thread::current()` panicked inside the hook ("panicked while
+                // processing panic") and wrote no note; our hook uses `try_with` +
+                // `pthread_self()` fallback and writes the sanitized note cleanly.
+                static TLS_MARKER: std::sync::OnceLock<std::path::PathBuf> =
+                    std::sync::OnceLock::new();
+                struct DummyTlsDrop;
+                impl Drop for DummyTlsDrop {
+                    fn drop(&mut self) {}
+                }
+                thread_local! {
+                    static PRIME_STD_TLS_GUARD: std::cell::RefCell<Option<DummyTlsDrop>> =
+                        const { std::cell::RefCell::new(None) };
+                }
+                extern "C" fn after_std_tls_dtor(_: *mut libc::c_void) {
+                    if let Some(marker) = TLS_MARKER.get() {
+                        let gone = if native::is_tls_torn_down_for_test() {
+                            "tls_gone=1"
+                        } else {
+                            "tls_gone=0"
+                        };
+                        let _ = std::fs::write(marker, gone);
+                    }
+                    panic!("CANARY_SECRET_BODY pthread_key dtor");
+                }
+                std::fs::create_dir_all(&paths.log_dir).unwrap();
+                let _ = TLS_MARKER.set(dir.join("tls-marker.txt"));
                 install_panic_hook(CrashPart::Cli);
                 set_note_path(&paths);
                 let handle = std::thread::spawn(|| {
-                    TLS_DROP.with(|slot| *slot.borrow_mut() = Some(TlsPanicker));
+                    // 1. Force std's own TLS guard key to be allocated first (lower index).
+                    let _ = std::thread::current();
+                    PRIME_STD_TLS_GUARD.with(|s| *s.borrow_mut() = Some(DummyTlsDrop));
+                    // 2. Allocate a fresh pthread key at a higher index so glibc runs
+                    //    `after_std_tls_dtor` AFTER std's guard key tears down TLS.
+                    let mut key: libc::pthread_key_t = 0;
+                    // SAFETY: valid pointer to `key` and C-ABI destructor fn.
+                    let rc =
+                        unsafe { libc::pthread_key_create(&mut key, Some(after_std_tls_dtor)) };
+                    assert_eq!(rc, 0, "pthread_key_create failed");
+                    // SAFETY: non-null sentinel causes glibc to invoke the destructor on exit.
+                    let rc = unsafe { libc::pthread_setspecific(key, 1usize as *mut libc::c_void) };
+                    assert_eq!(rc, 0, "pthread_setspecific failed");
                 });
                 let _ = handle.join();
             }
@@ -2131,12 +2371,26 @@ mod tests {
                     assert!(!paths.crash_note_file().exists());
                     assert!(native::worker_slot_is_empty_for_test());
 
-                    // 2. Supervised uncaught worker panic.
+                    // 2. Finding #14 / N3: an UNSUPERVISED background thread panics FIRST
+                    //    (un-drained), setting `supervised = false`. Then a SUPERVISED worker
+                    //    task panics inside `supervise_worker_task`, which MUST overwrite the
+                    //    unsupervised slot and mark `supervised = true`!
+                    let early_bg = std::thread::spawn(move || {
+                        child_trigger_unsupervised_bg_panic(canary);
+                    });
+                    assert!(early_bg.join().is_err());
+                    assert!(!native::worker_slot_is_empty_for_test());
+                    assert!(!native::worker_slot_is_supervised_for_test());
+
                     let uncaught = rt.spawn(supervise_worker_task(async move {
                         child_trigger_uncaught_worker_panic(canary);
                     }));
                     let join_err = uncaught.await.unwrap_err();
                     assert!(join_err.is_panic());
+                    assert!(
+                        native::worker_slot_is_supervised_for_test(),
+                        "supervise_worker_task must publish with supervised = true"
+                    );
 
                     // 3. Another caught `#5416` panic *after* the uncaught worker panic,
                     //    before the supervisor calls `record_worker_panic()`: must NOT
@@ -2153,7 +2407,7 @@ mod tests {
                     // 4. Unsupervised background thread panic after supervised worker panic:
                     //    must NOT clobber the supervised worker panic either!
                     let other_bg = std::thread::spawn(move || {
-                        child_trigger_caught_paging_panic(canary);
+                        child_trigger_unsupervised_bg_panic(canary);
                     });
                     assert!(other_bg.join().is_err());
 
@@ -2292,23 +2546,30 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
         }
 
-        // 3. Finding #12: Panic inside TLS destructor during thread teardown does not abort
-        //    on `std::thread::current()`, writes sanitized crash note with zero canary.
+        // 3. Finding #12: Panic inside a post-std `pthread_key_create` destructor (after
+        //    `drop_current()` has torn down Rust TLS) does not double-panic on
+        //    `std::thread::current()`, writes sanitized crash note with zero canary.
         {
             let dir =
                 std::env::temp_dir().join(format!("mr-crash-child-tls-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             let out = run_child("tls-teardown", &dir);
-            // Rust's runtime always aborts after the panic hook when a TLS destructor panics,
-            // so the child exits non-zero; what matters is that our hook ran to completion
-            // WITHOUT panicking on `std::thread::current()`, wrote the sanitized stderr line
-            // and `last-crash.txt`, and leaked zero canary.
-            assert!(!out.status.success(), "tls teardown aborts after hook");
+            assert!(!out.status.success(), "pthread_key dtor aborts after hook");
+            let marker = std::fs::read_to_string(dir.join("tls-marker.txt"))
+                .expect("pthread_key destructor ran");
+            assert_eq!(
+                marker, "tls_gone=1",
+                "destructor must execute AFTER Rust TLS is torn down"
+            );
             let stderr = String::from_utf8_lossy(&out.stderr);
             assert!(
                 stderr.contains("engine/src/crash.rs:"),
                 "tls teardown stderr missing sanitized place: {stderr}"
+            );
+            assert!(
+                !stderr.contains("panicked while processing panic"),
+                "hook must not double-panic after TLS teardown: {stderr}"
             );
             for secret in forbidden {
                 assert!(!stderr.contains(secret), "tls stderr leaked {secret}");
@@ -2316,6 +2577,68 @@ mod tests {
             let parsed =
                 read_note_file(&dir.join("log").join("last-crash.txt")).expect("tls crash note");
             assert_eq!(parsed.part, CrashPart::Cli);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // 3b. Finding #9: discriminating test — if `restore()` aborts immediately (exit 77),
+        //     `last-crash.txt` MUST already be durably written before `restore()` ran.
+        {
+            let dir =
+                std::env::temp_dir().join(format!("mr-crash-child-restore-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let out = run_child("restore-aborts", &dir);
+            assert_eq!(
+                out.status.code(),
+                Some(77),
+                "expected _exit(77) inside restore override: {out:?}"
+            );
+            let parsed = read_note_file(&dir.join("log").join("last-crash.txt"))
+                .expect("last-crash.txt must already exist before restore() runs");
+            let first_line = line_of_fn_panic_in_source(
+                include_str!("crash.rs"),
+                "fn child_trigger_first_panic",
+            );
+            assert_eq!(parsed.part, CrashPart::Ui);
+            assert_eq!(parsed.location, format!("engine/src/crash.rs:{first_line}"));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // 3c. Terminal N1: survived MCP JoinSet task panic + caught main-thread unwind do NOT
+        //     write `last-crash.txt` or latch `FATAL_PANIC_RECORDED`; a subsequent real fatal
+        //     panic writes its own exact line.
+        {
+            let dir =
+                std::env::temp_dir().join(format!("mr-crash-child-mcpn1-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let out = run_child("mcp-survivable-then-fatal", &dir);
+            assert!(!out.status.success());
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains("matrix-rat background task panicked"),
+                "survived MCP task must print background warning: {stderr}"
+            );
+            assert_eq!(
+                stderr.matches("matrix-rat stopped unexpectedly").count(),
+                1,
+                "only the real fatal panic prints stopped unexpectedly: {stderr}"
+            );
+            for secret in forbidden {
+                assert!(!stderr.contains(secret), "mcp-n1 stderr leaked {secret}");
+            }
+            let parsed = read_note_file(&dir.join("log").join("last-crash.txt"))
+                .expect("fatal panic after survived task must write last-crash.txt");
+            let fatal_line = line_of_fn_panic_in_source(
+                include_str!("crash.rs"),
+                "fn child_trigger_first_panic",
+            );
+            assert_eq!(parsed.part, CrashPart::Mcp);
+            assert_eq!(
+                parsed.location,
+                format!("engine/src/crash.rs:{fatal_line}"),
+                "last-crash.txt must hold the SECOND (fatal) location, not the survived task's"
+            );
             let _ = std::fs::remove_dir_all(&dir);
         }
 

@@ -457,8 +457,9 @@ mod tests {
         assert!(s50.contains("rooms"), "{s50}");
     }
 
-    /// Finding #17: on a wrapped browser monitor status row with multiple items (`offline` +
-    /// `Crashed  View `), clicking `"View"` still hits `HitId::CrashNoteView`.
+    /// Finding #17 & N5: on a wrapped browser monitor status row with multiple items
+    /// (`offline`, `DND`, `Crashed  View `), clicking `"offline"` or `"DND"` does NOT open
+    /// `Modal::CrashNote`, while clicking the crash item's exact column range DOES.
     #[test]
     fn browser_wrapped_status_row_keeps_clickable_view_hit_with_multiple_items() {
         let mut app = App::demo();
@@ -468,18 +469,35 @@ mod tests {
         app.set_crash_note(Some(sample_note(Platform::Browser, CrashPart::WebShell)));
 
         // Narrow desktop monitor width (28 cols) forces `monitor_notice_layout` into
-        // `FullWidthNotice::Wrapped` with multiple items (`offline`, `DND`, `Crashed  View `).
+        // `FullWidthNotice::Wrapped` with multiple items:
+        // row 0 (y=18): " ● offline  DND" (non-clickable)
+        // row 1 (y=19): " Crashed  View " (HitId::CrashNoteView)
         let mut terminal = Terminal::new(TestBackend::new(28, 20)).unwrap();
         let screen = draw_screen(&mut app, &mut terminal);
+        assert!(screen.contains("offline"), "{screen}");
+        assert!(screen.contains("DND"), "{screen}");
         assert!(screen.contains("View"), "{screen}");
         let view_rect = app
             .hits
             .rect_of(HitId::CrashNoteView)
             .expect("wrapped multi-item browser row must register CrashNoteView hit");
+        // Clicking the "offline" / "DND" row above the crash item must NOT hit CrashNoteView.
+        let non_crash_y = view_rect.y.saturating_sub(1);
+        assert_ne!(
+            app.hits.at(2, non_crash_y),
+            Some(HitId::CrashNoteView),
+            "clicking offline/DND on wrapped row must not trigger CrashNoteView"
+        );
+        app.on_event(click(2, non_crash_y));
+        assert!(
+            app.modal.is_none(),
+            "clicking offline/DND must not open Modal::CrashNote"
+        );
+        // Clicking the crash item's own hit opens Modal::CrashNote cleanly.
         app.on_event(click(view_rect.x, view_rect.y));
         assert!(
             matches!(app.modal, Some(Modal::CrashNote(_))),
-            "clicking wrapped View pill must open Modal::CrashNote"
+            "clicking wrapped crash item must open Modal::CrashNote"
         );
     }
 }

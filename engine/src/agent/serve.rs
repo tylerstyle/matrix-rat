@@ -1208,11 +1208,11 @@ pub async fn accept(listener: UnixListener, hub: HubHandle) {
             continue;
         };
         let hub = hub.clone();
-        connections.spawn(async move {
+        connections.spawn(crate::crash::scope_survivable_task(async move {
             let (reader, writer) = stream.into_split();
             connection(reader, writer, hub).await;
             drop(slot);
-        });
+        }));
     }
     drop(listener);
     let told = async { while connections.join_next().await.is_some() {} };

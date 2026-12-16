@@ -391,14 +391,14 @@ impl Server {
                         continue;
                     }
                     let (server, out) = (self.clone(), out.clone());
-                    let call = calls.spawn({
+                    let call = calls.spawn(crate::crash::scope_survivable_task({
                         let name = name.clone();
                         async move {
                             let line = server.call(&id, &params, &out).await;
                             let _ = out.send(line).await;
                             name
                         }
-                    });
+                    }));
                     running.insert(name, call);
                 }
                 Action::Cancel(id) => {
