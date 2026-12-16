@@ -337,7 +337,7 @@ impl SearchHistory {
         }
     }
 
-    pub(super) fn on_report(&mut self, report: Report) {
+    pub(super) async fn on_report(&mut self, report: Report) {
         match report {
             Report::Begun { run, back_to } if run == self.run && self.rules.running => {
                 // It looked before it said so.
@@ -356,7 +356,7 @@ impl SearchHistory {
                 // The profile's run went through: every room as far as it goes, and no
                 // outage on the way (the rules say done only then). An empty file, once.
                 if clean && self.rules.done {
-                    Marks::new(self.index_dir.clone()).put(DONE);
+                    Marks::new(self.index_dir.clone()).put(DONE).await;
                 }
             }
             // Of a run that was stopped.
@@ -364,18 +364,38 @@ impl SearchHistory {
         }
     }
 
-    /// Cancels the run going, at the end of the session.
-    pub(super) fn stop(&mut self) {
-        // Its report, if one comes, is of no run any more.
+    /// Cancels the run going, at the end of the session, writing any needed index mark
+    /// off the async runtime thread (`A4-9`).
+    pub(super) async fn stop(&mut self) {
         self.run += 1;
         if let Some(task) = self.task.take() {
             task.abort();
-            // A batch it had asked for can still come, be stored and be handed to the
-            // index while the session ends, though the run never heard of it: the next
-            // start indexes the stored events again (see `Marks`; CPU only). An empty
-            // file, once a run at most.
             if self.going.swap(false, Ordering::Relaxed) {
-                Marks::new(self.index_dir.clone()).put(INDEXING);
+                Marks::new(self.index_dir.clone()).put(INDEXING).await;
+            }
+        }
+    }
+
+    /// Cancels a running task synchronously from state transitions without blocking the
+    /// async worker thread (`A4-9`): writes the safety mark on the blocking pool.
+    fn stop_in_background(&mut self) {
+        self.run += 1;
+        if let Some(task) = self.task.take() {
+            task.abort();
+            if self.going.swap(false, Ordering::Relaxed) {
+                Marks::new(self.index_dir.clone()).put_background(INDEXING);
+            }
+        }
+    }
+
+    /// Synchronous teardown fallback for [`Drop`]: only writes the mark if the task was
+    /// still active when dropped without [`Self::stop`].
+    fn stop_on_drop(&mut self) {
+        self.run += 1;
+        if let Some(task) = self.task.take() {
+            task.abort();
+            if self.going.swap(false, Ordering::Relaxed) {
+                Marks::new(self.index_dir.clone()).put_sync(INDEXING);
             }
         }
     }
@@ -387,7 +407,7 @@ impl SearchHistory {
                 if catch_up {
                     tracing::info!("search history catches up after an outage");
                 }
-                self.stop();
+                self.stop_in_background();
                 self.back_to = None;
                 let ended = EndReport {
                     reports: self.reports.clone(),
@@ -409,7 +429,7 @@ impl SearchHistory {
                 let marks = Marks::new(self.index_dir.clone());
                 self.task = Some(rt::spawn(run(self.client.clone(), how, marks, ended)));
             }
-            Step::Stop => self.stop(),
+            Step::Stop => self.stop_in_background(),
         }
         self.show();
     }
@@ -447,7 +467,7 @@ impl SearchHistory {
 
 impl Drop for SearchHistory {
     fn drop(&mut self) {
-        self.stop();
+        self.stop_on_drop();
     }
 }
 
@@ -494,51 +514,85 @@ impl Marks {
         }
     }
 
-    fn has(&self, name: &str) -> bool {
+    #[cfg(not(target_family = "wasm"))]
+    fn put_file_sync(dir: &std::path::Path, name: &str) {
+        if let Err(err) =
+            std::fs::create_dir_all(dir).and_then(|()| std::fs::write(dir.join(name), b""))
+        {
+            tracing::warn!(why = %crate::logsafe::kind(&err), "search history: could not write a mark");
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn remove_file_sync(dir: &std::path::Path, name: &str) {
+        if let Err(err) = std::fs::remove_file(dir.join(name))
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(why = %crate::logsafe::kind(&err), "search history: could not remove a mark");
+        }
+    }
+
+    async fn has(&self, name: &'static str) -> bool {
         #[cfg(not(target_family = "wasm"))]
-        if let Some(dir) = &self.dir {
-            return dir.join(name).exists();
+        if let Some(dir) = self.dir.clone() {
+            return tokio::task::spawn_blocking(move || dir.join(name).exists())
+                .await
+                .unwrap_or(false);
         }
         let _ = (&self.dir, name);
         false
     }
 
-    fn put(&self, name: &str) {
+    async fn put(&self, name: &'static str) {
         #[cfg(not(target_family = "wasm"))]
-        if let Some(dir) = &self.dir
-            && let Err(err) =
-                std::fs::create_dir_all(dir).and_then(|()| std::fs::write(dir.join(name), b""))
-        {
-            tracing::warn!(why = %crate::logsafe::kind(&err), "search history: could not write a mark");
+        if let Some(dir) = self.dir.clone() {
+            let _ = tokio::task::spawn_blocking(move || Self::put_file_sync(&dir, name)).await;
         }
         let _ = (&self.dir, name);
     }
 
-    fn remove(&self, name: &str) {
+    fn put_background(&self, name: &'static str) {
         #[cfg(not(target_family = "wasm"))]
-        if let Some(dir) = &self.dir
-            && let Err(err) = std::fs::remove_file(dir.join(name))
-            && err.kind() != std::io::ErrorKind::NotFound
-        {
-            tracing::warn!(why = %crate::logsafe::kind(&err), "search history: could not remove a mark");
+        if let Some(dir) = self.dir.clone() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                drop(handle.spawn_blocking(move || Self::put_file_sync(&dir, name)));
+            } else {
+                Self::put_file_sync(&dir, name);
+            }
+        }
+        let _ = (&self.dir, name);
+    }
+
+    fn put_sync(&self, name: &'static str) {
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(dir) = &self.dir {
+            Self::put_file_sync(dir, name);
+        }
+        let _ = (&self.dir, name);
+    }
+
+    async fn remove(&self, name: &'static str) {
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(dir) = self.dir.clone() {
+            let _ = tokio::task::spawn_blocking(move || Self::remove_file_sync(&dir, name)).await;
         }
         let _ = (&self.dir, name);
     }
 
     /// An earlier session ended before the index had all a run fetched: the SDK is to
     /// index the stored events again.
-    fn catch_up_on_leftovers(&self) {
-        if self.has(INDEXING) {
+    async fn catch_up_on_leftovers(&self) {
+        if self.has(INDEXING).await {
             tracing::info!("search history: the index missed some of the last run; it is redone");
-            self.remove(REINDEXED);
+            self.remove(REINDEXED).await;
         }
     }
 
     /// Before anything is fetched that the index has yet to take in.
-    fn fetching(&mut self) {
+    async fn fetching(&mut self) {
         if !self.indexing {
             self.indexing = true;
-            self.put(INDEXING);
+            self.put(INDEXING).await;
         }
     }
 }
@@ -577,12 +631,12 @@ async fn run(client: Client, how: How, mut marks: Marks, mut ended: EndReport) {
         return;
     }
     if how.leftovers {
-        marks.catch_up_on_leftovers();
+        marks.catch_up_on_leftovers().await;
     }
     // A mark of this session's last run, stopped before the index settled: this run takes
     // it over, and removes it once it has settled in turn.
-    marks.indexing = marks.has(INDEXING);
-    let sweep = plan(marks.has(DONE), !marks.has(REINDEXED));
+    marks.indexing = marks.has(INDEXING).await;
+    let sweep = plan(marks.has(DONE).await, !marks.has(REINDEXED).await);
     let rooms = client.joined_rooms().len();
     tracing::info!(rooms, sweep = sweep.is_some(), "search history started");
     how.going.store(true, Ordering::Relaxed);
@@ -594,7 +648,7 @@ async fn run(client: Client, how: How, mut marks: Marks, mut ended: EndReport) {
     let started = crate::time::Instant::now();
     let work = async {
         if let Some(strategy) = sweep {
-            marks.fetching();
+            marks.fetching().await;
             cache.run_search_backfill(strategy).await;
         }
         deepen(&client, cache, &mut marks).await
@@ -618,7 +672,7 @@ async fn run(client: Client, how: How, mut marks: Marks, mut ended: EndReport) {
     drop(client);
     if marks.indexing {
         rt::sleep(how.settle).await;
-        marks.remove(INDEXING);
+        marks.remove(INDEXING).await;
     }
 }
 
@@ -724,7 +778,7 @@ async fn walk(cache: &EventCache, room_id: &RoomId, oldest: u64, marks: &mut Mar
         let answer = page(&pagination).await;
         if from_the_server(&mut held) {
             walked = Walked::Fetched;
-            marks.fetching();
+            marks.fetching().await;
         }
         let outcome = match answer {
             Ok(Some(outcome)) => outcome,
@@ -1073,7 +1127,7 @@ mod tests {
             let wait = async {
                 loop {
                     tokio::select! {
-                        report = history.next() => history.on_report(report),
+                        report = history.next() => history.on_report(report).await,
                         Some(event) = events.recv() => {
                             let MatrixEvent::SearchHistory(run) = event else { continue };
                             let end = last(&run);
@@ -2690,5 +2744,32 @@ mod tests {
             assert_eq!(reached4, reached2);
             assert_eq!(lost, 0);
         }
+    }
+
+    #[tokio::test]
+    async fn marks_async_offload_reads_writes_and_cleans_leftovers() {
+        let dir = std::env::temp_dir().join(format!(
+            "matrix-rat-marks-async-{}-{}",
+            std::process::id(),
+            crate::time::Instant::now().elapsed().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut marks = Marks::new(Some(dir.clone()));
+        assert!(!marks.has(INDEXING).await);
+        marks.fetching().await;
+        assert!(marks.has(INDEXING).await);
+        marks.put(REINDEXED).await;
+        assert!(marks.has(REINDEXED).await);
+
+        marks.catch_up_on_leftovers().await;
+        assert!(
+            !marks.has(REINDEXED).await,
+            "leftover INDEXING mark must clear REINDEXED via spawn_blocking"
+        );
+        marks.remove(INDEXING).await;
+        assert!(!marks.has(INDEXING).await);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -14,6 +14,7 @@ mod drafts;
 mod emotes;
 mod external_editor;
 mod files;
+mod fs_query;
 mod gallery;
 pub mod global_search;
 mod identity;
@@ -57,6 +58,7 @@ mod voice;
 
 pub use attach::AttachState;
 pub(crate) use attach::Scope;
+pub use fs_query::FsReply;
 pub(crate) use media::ViewerNav;
 pub use playback::{AudioState, AudioView};
 pub use text_field::{EnterHint, TextFocus, TextKind};
@@ -679,6 +681,8 @@ pub struct App {
     worker_restarted: bool,
     /// Set when the user clicks `[ Restart ]` or invokes `Action::RestartWorker`.
     worker_restart_requested: bool,
+    /// Cancellable background filesystem queries (`/upload`, key export/import stat checks).
+    fs_queries: fs_query::FsQueryState,
     /// Bounded queue of `(request_id, active text target)` pairs recorded when async
     /// `OsRequest::ReadClipboard { id }` calls were issued, so late or out-of-order
     /// clipboard reads are matched by ID, never mis-paired after a dropped/hung read,
@@ -1019,6 +1023,7 @@ impl std::fmt::Debug for App {
             .field("session_unsaved", &self.session_unsaved)
             .field("earlier_stores", &self.earlier_stores)
             .field("worker_state", &self.worker_state)
+            .field("fs_queries", &self.fs_queries)
             .field("notify_mode", &self.notify_mode)
             .field("notify_auto", &self.notify_auto)
             .field("notification_permission", &self.notification_permission)
@@ -1274,6 +1279,7 @@ impl App {
             worker_state: WorkerState::Running,
             worker_restarted: false,
             worker_restart_requested: false,
+            fs_queries: fs_query::FsQueryState::default(),
             pending_pastes: std::collections::VecDeque::new(),
             next_paste_id: 1,
             rooms,
@@ -3417,6 +3423,7 @@ impl App {
     }
 
     pub(crate) fn clear_in_flight_for_restart(&mut self) {
+        self.fs_queries.clear_all();
         self.saving.clear();
         self.confirm_large = None;
         self.timeline.loading_older = false;
@@ -3626,6 +3633,7 @@ impl App {
         self.detailed_notices.clear();
         self.shown_notices.clear();
         self.row_cache = None;
+        self.fs_queries.clear_all();
         self.saving.clear();
         self.saved.clear();
         self.confirm_large = None;

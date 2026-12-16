@@ -561,7 +561,40 @@ impl App {
             self.pick_files(false, true);
             return true;
         }
-        match upload::command_files(argument) {
+        let Some(scope) = self.attach_scope() else {
+            return true;
+        };
+        let id = self.fs_queries.alloc_id();
+        self.fs_queries.upload_command_id = Some(id);
+        self.dispatch_fs_query(super::fs_query::FsQuery {
+            id,
+            kind: super::fs_query::FsQueryKind::UploadCommand {
+                argument: argument.to_owned(),
+                composer_snapshot: text,
+                scope,
+            },
+        });
+        true
+    }
+
+    pub(super) fn finish_upload_command(
+        &mut self,
+        id: u64,
+        composer_snapshot: &str,
+        scope: &Scope,
+        result: Result<Vec<Chosen>, String>,
+    ) {
+        if self.fs_queries.upload_command_id != Some(id) {
+            return;
+        }
+        self.fs_queries.upload_command_id = None;
+        if self.composer.text() != composer_snapshot
+            || self.attach_scope().as_ref() != Some(scope)
+            || !self.can_attach()
+        {
+            return;
+        }
+        match result {
             Ok(files) => {
                 let wanted = files.len();
                 // The command stays for fixing if not all of it could be attached.
@@ -571,7 +604,7 @@ impl App {
             }
             Err(reason) => self.show_toast(reason),
         }
-        true
+        self.dirty = true;
     }
 
     /// Keys that mean something else while files are being attached. True if used.
@@ -611,13 +644,40 @@ impl App {
         let Some(argument) = upload::command_argument(&text) else {
             return false;
         };
-        let command = &text[..text.len() - argument.len()];
+        let command = text[..text.len() - argument.len()].to_owned();
         if !command.ends_with(char::is_whitespace) {
             // Only the command's name so far.
             self.composer.set_text(&format!("{command} "));
             return true;
         }
-        match upload::complete(argument) {
+        let id = self.fs_queries.alloc_id();
+        self.fs_queries.upload_complete_id = Some(id);
+        self.dispatch_fs_query(super::fs_query::FsQuery {
+            id,
+            kind: super::fs_query::FsQueryKind::UploadComplete {
+                command,
+                argument: argument.to_owned(),
+                composer_snapshot: text,
+            },
+        });
+        true
+    }
+
+    pub(super) fn finish_upload_complete(
+        &mut self,
+        id: u64,
+        command: &str,
+        composer_snapshot: &str,
+        completion: Option<upload::Completion>,
+    ) {
+        if self.fs_queries.upload_complete_id != Some(id) {
+            return;
+        }
+        self.fs_queries.upload_complete_id = None;
+        if self.composer.text() != composer_snapshot {
+            return;
+        }
+        match completion {
             Some(completion) => {
                 if let Some(choices) = super::format_completion_options(&completion.options) {
                     self.show_toast(choices);
@@ -627,7 +687,7 @@ impl App {
             }
             None => self.show_toast("No file or folder matches"),
         }
-        true
+        self.dirty = true;
     }
 
     /// Enter with files waiting: sends them, the text as the caption of the first.
@@ -695,32 +755,112 @@ impl App {
         };
         // Looked at again: time has passed since the files were attached. Nothing is
         // sent unless all of it can be; the file in question keeps its place, for the
-        // user to take off.
-        for file in &files {
+        // user to take off. Path stats run off the UI thread when async FS queries are on.
+        let paths: Vec<std::path::PathBuf> = files
+            .iter()
+            .filter_map(|file| match &file.source {
+                Source::Path(path) => Some(path.clone()),
+                Source::Bytes { .. } | Source::Picked(_) => None,
+            })
+            .collect();
+        if paths.is_empty() {
+            for file in &files {
+                if let Some(problem) = self.size_refusal(&file.name, file.size) {
+                    self.show_toast(problem);
+                    return true;
+                }
+            }
+            self.deliver_attachments(room_id, scope, files, text, caption, reply_to);
+            return true;
+        }
+        if self.fs_queries.pending_send.is_some() {
+            return true;
+        }
+        let id = self.fs_queries.alloc_id();
+        self.fs_queries.pending_send = Some(super::fs_query::PendingSendAttachments {
+            id,
+            room_id,
+            scope,
+            files,
+            text,
+            caption,
+            reply_to,
+        });
+        self.dispatch_fs_query(super::fs_query::FsQuery {
+            id,
+            kind: super::fs_query::FsQueryKind::SendAttachmentsCheck { paths },
+        });
+        true
+    }
+
+    pub(super) fn finish_send_attachments_check(
+        &mut self,
+        id: u64,
+        results: Vec<Result<Chosen, String>>,
+    ) {
+        if self
+            .fs_queries
+            .pending_send
+            .as_ref()
+            .is_none_or(|pending| pending.id != id)
+        {
+            return;
+        }
+        let Some(pending) = self.fs_queries.pending_send.take() else {
+            return;
+        };
+        if self.attach_scope().as_ref() != Some(&pending.scope)
+            || self.attachments() != pending.files.as_slice()
+            || self.conversion_refuses_send()
+            || self.attach.hidden
+        {
+            return;
+        }
+        let mut results_iter = results.into_iter();
+        for file in &pending.files {
             let is_voice = self.attach.voice(file).is_some();
             let problem = match &file.source {
-                // In memory or held by the page, as it was: only the server's limit may
-                // have come since.
                 Source::Bytes { .. } | Source::Picked(_) => {
                     self.size_refusal(&file.name, file.size)
                 }
-                Source::Path(path) => match upload::check(path) {
-                    Ok(now) => {
+                Source::Path(_) => match results_iter.next() {
+                    Some(Ok(now)) => {
                         let name = if is_voice { &file.name } else { &now.name };
                         self.size_refusal(name, now.size)
                     }
-                    Err(_) if is_voice => {
+                    Some(Err(_)) if is_voice => {
                         Some("The voice message is no longer available".to_owned())
                     }
-                    Err(reason) => Some(reason),
+                    Some(Err(reason)) => Some(reason),
+                    None => Some("Could not check the attached files".to_owned()),
                 },
             };
             if let Some(problem) = problem {
                 self.show_toast(problem);
-                return true;
+                self.dirty = true;
+                return;
             }
         }
+        self.deliver_attachments(
+            pending.room_id,
+            pending.scope,
+            pending.files,
+            pending.text,
+            pending.caption,
+            pending.reply_to,
+        );
+        self.dirty = true;
+    }
 
+    fn deliver_attachments(
+        &mut self,
+        room_id: String,
+        scope: Scope,
+        files: Vec<Chosen>,
+        text: String,
+        caption: Option<Outgoing>,
+        reply_to: Option<String>,
+    ) {
         // Send files in exact pick order (`H3-1`, `H3-2`): contiguous in-memory runs go
         // through the send queue (`SendFiles`), while `Source::Picked` files go one at a
         // time via `app::big_upload`. A `Picked` file waits for any preceding `SendFiles`
@@ -883,7 +1023,6 @@ impl App {
         } else {
             self.timeline.scroll = 0;
         }
-        true
     }
 
     /// Dispatches a deferred in-memory `SendFiles` batch once its preceding big upload

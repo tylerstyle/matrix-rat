@@ -526,7 +526,7 @@ fn open_with(program: &str, target: &str) -> Option<u32> {
 /// confirm or report deletion failure.
 fn carry_out(
     requests: Vec<OsRequest>,
-    notice_icons: &icon_cache::IconCache,
+    notice_icons: &Arc<icon_cache::IconCache>,
     crash_note_file: &std::path::Path,
 ) -> Option<bool> {
     let mut cleared_crash_note = None;
@@ -534,7 +534,9 @@ fn carry_out(
         match request {
             OsRequest::Open(target) => open_in_browser(&target),
             OsRequest::RaiseWindow(command) => crate::focus::raise_window(&command),
-            OsRequest::ClearNoticeIcons => notice_icons.clear(),
+            OsRequest::ClearNoticeIcons => {
+                let _ = notice_icons.clear_in_background();
+            }
             OsRequest::ClearCrashNote => {
                 cleared_crash_note = Some(crate::crash::remove_note_file(crash_note_file).is_ok());
             }
@@ -993,6 +995,9 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     );
     // As the terminal answered before the event stream existed: never asked again.
     app.set_keyboard_enhanced(guard.keyboard_enhanced());
+    // Offload `/upload` completion/stat and key export/import stat checks onto
+    // `spawn_blocking` so a hung mount (NFS/SSHFS/FUSE) cannot freeze the UI thread.
+    app.set_async_fs_queries(true);
     // The demo is for looking around: what is changed there is not written into the
     // real configuration, and any local crash note from a real run is not loaded.
     if !demo {
@@ -1068,6 +1073,12 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     // And how the looks at attached videos, and their conversions, go.
     let (video_news, mut video_back) = tokio::sync::mpsc::unbounded_channel();
     let mut conversions = rt::JoinSet::new();
+    // Temporary WAV files created off-thread for audio transcription (`A4-9`).
+    let (wav_news, mut wav_back) = tokio::sync::mpsc::unbounded_channel();
+    let mut wav_tasks = rt::JoinSet::new();
+    // Background filesystem queries (`/upload` completion/stat, key file stat checks).
+    let (fs_news, mut fs_back) = tokio::sync::mpsc::unbounded_channel();
+    let mut fs_tasks = rt::JoinSet::new();
     // Worker handle, event receiver, `$EDITOR`-held events, and bounded restart budget.
     let mut worker = WorkerLoopState {
         alive: matrix_events.is_some(),
@@ -1245,11 +1256,32 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
             }
             reap_shell_join_set("shell::player", &mut players);
             reap_shell_join_set("shell::recorder", &mut recorders);
-            // A transcription's converted sound gets its file next to the fetched one.
+            // A transcription's converted sound gets its file next to the fetched one,
+            // created off the UI thread so a slow runtime directory never stalls input.
             for request in app.take_wav_requests() {
-                let wav = crate::audio::TempAudio::create(&request.dir, Some("audio/wav"), &[]);
-                app.on_wav_file(request, wav);
+                let back = wav_news.clone();
+                wav_tasks.spawn(async move {
+                    let dir = request.dir.clone();
+                    let wav = tokio::task::spawn_blocking(move || {
+                        crate::audio::TempAudio::create(&dir, Some("audio/wav"), &[])
+                    })
+                    .await
+                    .unwrap_or_else(|_| Err(std::io::Error::other("wav temp file task failed")));
+                    let _ = back.send((request, wav));
+                });
             }
+            reap_shell_join_set("shell::wav_temp", &mut wav_tasks);
+            for query in app.take_fs_queries() {
+                let back = fs_news.clone();
+                let id = query.id;
+                fs_tasks.spawn(async move {
+                    let reply = tokio::task::spawn_blocking(move || query.run())
+                        .await
+                        .unwrap_or_else(|_| crate::app::FsReply::failed(id));
+                    let _ = back.send(reply);
+                });
+            }
+            reap_shell_join_set("shell::fs_query", &mut fs_tasks);
             for request in app.take_note_starts() {
                 let id = request.id;
                 let news = note_news.clone();
@@ -1392,6 +1424,8 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                 Some(done) = summary_back.recv() => app.on_summary(done),
                 Some(update) = video_back.recv() => app.on_transcode(update),
                 Some(update) = record_back.recv() => app.on_recording(update),
+                Some((request, wav)) = wav_back.recv() => app.on_wav_file(request, wav),
+                Some(reply) = fs_back.recv() => app.on_fs_reply(reply),
                 _ = theme_watch.changed() => app.reload_theme(),
                 scheme = scheme_watch.changed() => app.on_color_scheme(scheme),
                 Some(done) = encoded_images.recv() => app.on_image_encoded(done),
@@ -1887,7 +1921,7 @@ mod tests {
         use crate::notify::NotifyIcon;
         let root = crate::notify::tests::TempDir::new("shell-notice-icons");
         let dir = root.0.join("icons");
-        let cache = super::icon_cache::IconCache::new(dir.clone());
+        let cache = std::sync::Arc::new(super::icon_cache::IconCache::new(dir.clone()));
         let tile = NotifyIcon::Tile {
             ch: 'A',
             bg: [10, 20, 30],

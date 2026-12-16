@@ -3645,7 +3645,7 @@ impl Worker {
                             self.emit(MatrixEvent::CaughtUp);
                         }
                     }
-                    report = history.next() => history.on_report(report),
+                    report = history.next() => history.on_report(report).await,
                     Some(_) = recovery_states.next() => {
                         self.emit(MatrixEvent::Recovery(verify::recovery_here(client).await));
                     }
@@ -4011,7 +4011,7 @@ impl Worker {
         calls.stop();
         emote_mgr.stop();
         searcher.cancel();
-        history.stop();
+        history.stop().await;
         user_searcher.stop();
         dir_searcher.stop();
         ignore_tracker.stop();

@@ -7,7 +7,8 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::notify::{NotifyIcon, cache_filename, encode_icon_png, icon_cache_key};
 
@@ -15,6 +16,10 @@ const DEFAULT_CACHE_LIMIT: usize = 64;
 
 /// Thread-safe, bounded, symlink-safe cache of `0o600` PNG notification icons in `runtime_dir`.
 pub struct IconCache {
+    /// Lock-free session epoch bumped synchronously on [`Self::clear`] /
+    /// [`Self::clear_in_background`] so UI reads of [`Self::epoch`] never block behind
+    /// slow filesystem cleanup (`A4-9`).
+    epoch: AtomicU64,
     state: Mutex<CacheState>,
 }
 
@@ -27,7 +32,6 @@ impl std::fmt::Debug for IconCache {
 struct CacheState {
     dir: PathBuf,
     limit: usize,
-    epoch: u64,
     next_tmp: u64,
     /// Ordered from least recently used (`front`) to most recently used (`back`).
     entries: VecDeque<(Vec<u8>, PathBuf)>,
@@ -41,10 +45,10 @@ impl IconCache {
 
     pub fn with_limit(dir: PathBuf, limit: usize) -> Self {
         let cache = Self {
+            epoch: AtomicU64::new(0),
             state: Mutex::new(CacheState {
                 dir,
                 limit: limit.max(1),
-                epoch: 0,
                 next_tmp: 0,
                 entries: VecDeque::new(),
             }),
@@ -53,17 +57,39 @@ impl IconCache {
         cache
     }
 
-    /// Monotonic session epoch, incremented on [`Self::clear`] so stale queued jobs do not
-    /// recreate cache files after logout or shutdown.
+    /// Monotonic session epoch, incremented on [`Self::clear`] and
+    /// [`Self::clear_in_background`] so stale queued jobs do not recreate cache files
+    /// after logout or shutdown.
     pub fn epoch(&self) -> u64 {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).epoch
+        self.epoch.load(Ordering::Acquire)
     }
 
     /// Bumps the cache epoch and removes all cached PNGs and the cache directory (without
-    /// following symlinks).
+    /// following symlinks). Used at startup/shutdown; during the live event loop prefer
+    /// [`Self::clear_in_background`] so slow filesystems never stall the UI thread.
     pub fn clear(&self) {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        self.clear_files_locked();
+    }
+
+    /// Bumps the cache epoch immediately (lock-free) and offloads directory removal to
+    /// Tokio's blocking pool when running inside a Tokio runtime (`A4-9`). Falls back to
+    /// synchronous cleanup outside a runtime.
+    pub fn clear_in_background(self: &Arc<Self>) -> Option<tokio::task::JoinHandle<()>> {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let cache = Arc::clone(self);
+            Some(handle.spawn_blocking(move || {
+                cache.clear_files_locked();
+            }))
+        } else {
+            self.clear_files_locked();
+            None
+        }
+    }
+
+    fn clear_files_locked(&self) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.epoch = state.epoch.wrapping_add(1);
         state.entries.clear();
         let Ok(meta) = std::fs::symlink_metadata(&state.dir) else {
             return;
@@ -84,8 +110,11 @@ impl IconCache {
     /// `None` for [`NotifyIcon::Generic`], stale epochs, or any I/O failure.
     pub fn ensure_file(&self, icon: &NotifyIcon, expected_epoch: u64) -> Option<PathBuf> {
         let key = icon_cache_key(icon)?;
+        if self.epoch.load(Ordering::Acquire) != expected_epoch {
+            return None;
+        }
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.epoch != expected_epoch {
+        if self.epoch.load(Ordering::Acquire) != expected_epoch {
             return None;
         }
         if let Some(pos) = state.entries.iter().position(|(k, _)| k == &key) {
@@ -228,6 +257,31 @@ mod tests {
         assert!(!dir.exists());
         assert_ne!(cache.epoch(), epoch);
         assert_eq!(cache.ensure_file(&tile_a, epoch), None);
+        assert!(!dir.exists());
+    }
+
+    #[tokio::test]
+    async fn clear_in_background_bumps_epoch_synchronously_and_cleans_on_blocking_pool() {
+        let root = TempDir::new("icon-cache-bg");
+        let dir = root.0.join("cache");
+        let cache = Arc::new(IconCache::with_limit(dir.clone(), 2));
+        let epoch = cache.epoch();
+        let tile = NotifyIcon::Tile {
+            ch: 'Z',
+            bg: [1, 2, 3],
+            fg: [250, 250, 250],
+        };
+        let path = cache.ensure_file(&tile, epoch).unwrap();
+        assert!(path.exists());
+
+        let handle = cache
+            .clear_in_background()
+            .expect("clear_in_background must offload onto Tokio blocking pool");
+        // Epoch bumped immediately on the calling thread before the blocking task even runs.
+        assert_ne!(cache.epoch(), epoch);
+        assert_eq!(cache.ensure_file(&tile, epoch), None);
+
+        handle.await.unwrap();
         assert!(!dir.exists());
     }
 }

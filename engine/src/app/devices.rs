@@ -4,8 +4,7 @@
 use super::App;
 use crate::devices::{
     Click, ExportForm, ImportForm, KeysStage, Rename, SessionStage, SessionsPopup, SignOut,
-    check_passphrase, default_export_path, key_file_path, label, no_recovery_key_reason,
-    wants_recovery_key,
+    check_passphrase, key_file_path, label, no_recovery_key_reason, wants_recovery_key,
 };
 use crate::input::{KeyCode, KeyModifiers};
 use crate::lineedit::{EditKeys, LineEdit};
@@ -371,7 +370,7 @@ impl App {
 
     // ----- key backup, export and import ---------------------------------------------
 
-    fn keys_click(&mut self, click: Click) {
+    pub(super) fn keys_click(&mut self, click: Click) {
         let download_dir = (click == Click::Export).then(|| self.download_dir());
         let Some(Modal::Keys(popup)) = &mut self.modal else {
             return;
@@ -396,21 +395,21 @@ impl App {
                     .now()
                     .strftime("%Y-%m-%d")
                     .to_string();
-                // The browser has no files to look at: the worker answers there that
-                // key files are the terminal's.
-                #[cfg(not(target_family = "wasm"))]
-                let taken = |path: &std::path::Path| std::fs::symlink_metadata(path).is_ok();
-                #[cfg(target_family = "wasm")]
-                let taken = |_: &std::path::Path| false;
-                let path = default_export_path(&download_dir, &date, taken);
-                popup.stage = KeysStage::Export(ExportForm::new(&path));
+                let id = self.fs_queries.alloc_id();
+                self.fs_queries.default_export_id = Some(id);
+                self.dispatch_fs_query(super::fs_query::FsQuery {
+                    id,
+                    kind: super::fs_query::FsQueryKind::DefaultExportPath { download_dir, date },
+                });
             }
             (KeysStage::Status, Click::Import) => {
+                self.fs_queries.clear_keys();
                 popup.stage = KeysStage::Import(ImportForm::new());
             }
             (KeysStage::Export(_) | KeysStage::Import(_), Click::Cancel) => {
                 // What was typed goes with the form. A request that is under way goes
                 // on; its outcome is told in a toast.
+                self.fs_queries.clear_keys();
                 popup.stage = KeysStage::Status;
             }
             (KeysStage::Export(_), Click::Confirm) => self.submit_export(),
@@ -422,11 +421,23 @@ impl App {
         }
     }
 
+    pub(super) fn finish_default_export_path(&mut self, id: u64, path: &std::path::Path) {
+        if self.fs_queries.default_export_id != Some(id) {
+            return;
+        }
+        self.fs_queries.default_export_id = None;
+        if let Some(Modal::Keys(popup)) = &mut self.modal
+            && matches!(popup.stage, KeysStage::Status)
+        {
+            popup.stage = KeysStage::Export(ExportForm::new(path));
+            self.dirty = true;
+        }
+    }
+
     /// Checks what was typed and has the worker write the key file. The passphrase
     /// leaves the form as it is sent.
     fn submit_export(&mut self) {
         let download_dir = self.download_dir();
-        let request = self.devices.next_request + 1;
         let Some(Modal::Keys(popup)) = &mut self.modal else {
             return;
         };
@@ -441,11 +452,44 @@ impl App {
             form.focus = 0;
             return;
         };
-        // In the browser the worker answers that key files are the terminal's.
-        #[cfg(not(target_family = "wasm"))]
-        if path.is_dir() {
+        let id = self.fs_queries.alloc_id();
+        self.fs_queries.export_stat = Some((id, path.clone()));
+        self.dispatch_fs_query(super::fs_query::FsQuery {
+            id,
+            kind: super::fs_query::FsQueryKind::ExportStat { path },
+        });
+    }
+
+    pub(super) fn finish_export_stat(&mut self, id: u64, is_dir: bool, exists: bool) {
+        let Some((pending_id, expected_path)) = self.fs_queries.export_stat.as_ref() else {
+            return;
+        };
+        if *pending_id != id {
+            return;
+        }
+        let expected_path = expected_path.clone();
+        self.fs_queries.export_stat = None;
+        let download_dir = self.download_dir();
+        let request = self.devices.next_request + 1;
+        let Some(Modal::Keys(popup)) = &mut self.modal else {
+            return;
+        };
+        let KeysStage::Export(form) = &mut popup.stage else {
+            return;
+        };
+        if form.request.is_some() {
+            return;
+        }
+        let Some(path) = key_file_path(form.path.as_str(), &download_dir) else {
+            return;
+        };
+        if path != expected_path {
+            return;
+        }
+        if is_dir {
             form.error = Some("That is a folder. Add the name of the file to write.".to_owned());
             form.focus = 0;
+            self.dirty = true;
             return;
         }
         if let Err(problem) = check_passphrase(form.passphrase.as_str(), form.again.as_str()) {
@@ -458,17 +502,18 @@ impl App {
                 } else {
                     2
                 };
+            self.dirty = true;
             return;
         }
         // The worker refuses too; this saves typing the passphrase for nothing.
-        #[cfg(not(target_family = "wasm"))]
-        if std::fs::symlink_metadata(&path).is_ok() {
+        if exists {
             form.error = Some(
                 "A file with that name exists already. Nothing is overwritten: choose \
                  another name."
                     .to_owned(),
             );
             form.focus = 0;
+            self.dirty = true;
             return;
         }
         let passphrase = form.passphrase.take_secret();
@@ -481,11 +526,11 @@ impl App {
             path,
             passphrase,
         }));
+        self.dirty = true;
     }
 
     fn submit_import(&mut self) {
         let download_dir = self.download_dir();
-        let request = self.devices.next_request + 1;
         let Some(Modal::Keys(popup)) = &mut self.modal else {
             return;
         };
@@ -500,31 +545,69 @@ impl App {
             form.focus = 0;
             return;
         };
-        // In the browser the worker answers that key files are the terminal's.
-        #[cfg(not(target_family = "wasm"))]
-        match std::fs::metadata(&path) {
-            Ok(meta) if meta.is_file() => {}
-            Ok(meta) => {
-                form.error = Some(
-                    if meta.is_dir() {
-                        "That is a folder. Name the key file in it."
-                    } else {
-                        "That is not a file."
-                    }
-                    .to_owned(),
-                );
+        let id = self.fs_queries.alloc_id();
+        self.fs_queries.import_stat = Some((id, path.clone()));
+        self.dispatch_fs_query(super::fs_query::FsQuery {
+            id,
+            kind: super::fs_query::FsQueryKind::ImportStat { path },
+        });
+    }
+
+    pub(super) fn finish_import_stat(
+        &mut self,
+        id: u64,
+        outcome: super::fs_query::ImportStatOutcome,
+    ) {
+        let Some((pending_id, expected_path)) = self.fs_queries.import_stat.as_ref() else {
+            return;
+        };
+        if *pending_id != id {
+            return;
+        }
+        let expected_path = expected_path.clone();
+        self.fs_queries.import_stat = None;
+        let download_dir = self.download_dir();
+        let request = self.devices.next_request + 1;
+        let Some(Modal::Keys(popup)) = &mut self.modal else {
+            return;
+        };
+        let KeysStage::Import(form) = &mut popup.stage else {
+            return;
+        };
+        if form.request.is_some() {
+            return;
+        }
+        let Some(path) = key_file_path(form.path.as_str(), &download_dir) else {
+            return;
+        };
+        if path != expected_path {
+            return;
+        }
+        match outcome {
+            super::fs_query::ImportStatOutcome::File => {}
+            super::fs_query::ImportStatOutcome::Dir => {
+                form.error = Some("That is a folder. Name the key file in it.".to_owned());
                 form.focus = 0;
+                self.dirty = true;
                 return;
             }
-            Err(_) => {
+            super::fs_query::ImportStatOutcome::NotFile => {
+                form.error = Some("That is not a file.".to_owned());
+                form.focus = 0;
+                self.dirty = true;
+                return;
+            }
+            super::fs_query::ImportStatOutcome::Missing => {
                 form.error = Some("There is no such file.".to_owned());
                 form.focus = 0;
+                self.dirty = true;
                 return;
             }
         }
         if form.passphrase.is_empty() {
             form.error = Some("Enter the passphrase the file was exported with.".to_owned());
             form.focus = 1;
+            self.dirty = true;
             return;
         }
         let passphrase = form.passphrase.take_secret();
@@ -536,6 +619,7 @@ impl App {
             path,
             passphrase,
         }));
+        self.dirty = true;
     }
 
     pub(super) fn on_keys_key(&mut self, code: KeyCode, mods: KeyModifiers) {
