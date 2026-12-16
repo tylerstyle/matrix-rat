@@ -190,10 +190,29 @@ pub(crate) fn unset_aside(kv: &dyn Kv, n: usize) {
     kv.remove(&passphrase);
 }
 
-/// Logging out: the sessions set aside go too, with their passphrases (the next start
-/// deletes their stores).
-pub(crate) fn remove_previous(kv: &dyn Kv) {
-    for n in 1..=PREVIOUS_MOST {
+/// The places of the sessions set aside of the account `user`.
+pub(crate) fn previous_of(kv: &dyn Kv, user: &str) -> Vec<usize> {
+    (1..=PREVIOUS_MOST)
+        .filter(|&n| {
+            let (record, _) = previous_keys(n);
+            matches!(
+                kv.read(&record),
+                Ok(Some(text)) if matches!(parse(&text), Saved::Record(previous) if previous.user == user)
+            )
+        })
+        .collect()
+}
+
+/// Logging out as `user`: the sessions set aside of the same account go too, with their
+/// passphrases (the next start deletes their stores). Those of other accounts, and those
+/// whose account is not known (another version's, a damaged one, one that cannot be
+/// read, or any when `user` is not known), stay with their stores: their keys may exist
+/// nowhere else.
+pub(crate) fn remove_previous(kv: &dyn Kv, user: Option<&str>) {
+    let Some(user) = user else {
+        return;
+    };
+    for n in previous_of(kv, user) {
         unset_aside(kv, n);
     }
 }
@@ -1478,10 +1497,13 @@ mod tests {
     fn a_new_login_over_a_saved_session_keeps_it_and_its_stores_until_a_logout() {
         let mut names = databases_of(STORE);
         names.extend(databases_of(OTHER));
-        for saved in [
-            r#"{"version":99,"store":"mr-00112233445566778899aabb"}"#.to_owned(),
-            "not json".to_owned(),
-            serde_json::to_string(&oauth_record()).unwrap(),
+        for (saved, ours) in [
+            (
+                r#"{"version":99,"store":"mr-00112233445566778899aabb"}"#.to_owned(),
+                false,
+            ),
+            ("not json".to_owned(), false),
+            (serde_json::to_string(&oauth_record()).unwrap(), true),
         ] {
             let local = MemoryKv::default();
             local.set(RECORD, &saved).unwrap();
@@ -1504,12 +1526,58 @@ mod tests {
             assert!(unused.is_empty(), "{unused:?}");
             // A second new login takes the next place.
             assert_eq!(set_aside(&local), Ok(Some(2)));
-            // Logging out discards them all: the next start deletes every store.
+            assert_eq!(
+                previous_of(&local, "@alice:example.org").len(),
+                if ours { 2 } else { 1 }
+            );
+            // Logging out as alice discards hers: the next start deletes their stores.
+            // One whose account is not known stays, and with it every store.
             remove(&local);
-            remove_previous(&local);
-            assert_eq!(stores_kept(&local), Some(Vec::new()));
-            assert_eq!(unused_databases(&names, &[]), names);
+            remove_previous(&local, Some("@alice:example.org"));
+            let (first, _) = previous_keys(1);
+            let (second, _) = previous_keys(2);
+            assert_eq!(local.get(&second), None);
+            if ours {
+                assert_eq!(local.get(&first), None);
+                assert_eq!(stores_kept(&local), Some(Vec::new()));
+                assert_eq!(unused_databases(&names, &[]), names);
+            } else {
+                assert_eq!(local.get(&first).as_deref(), Some(saved.as_str()));
+                assert_eq!(stores_kept(&local), None);
+            }
         }
+    }
+
+    /// A logout keeps the sessions set aside of other accounts, with their passphrases
+    /// and stores; without an account it keeps them all.
+    #[test]
+    fn a_logout_keeps_the_sessions_set_aside_of_other_accounts() {
+        let local = MemoryKv::default();
+        let mut bobs = oauth_record();
+        bobs.user = "@bob:example.org".to_owned();
+        bobs.store = OTHER.to_owned();
+        bobs.write(&local).unwrap();
+        local.set(PASSPHRASE, "bobs-passphrase").unwrap();
+        assert_eq!(set_aside(&local), Ok(Some(1)));
+        // Alice logs in over it, then again (her first session set aside too).
+        write_new(&local, &oauth_record(), "alices-passphrase").unwrap();
+        assert_eq!(set_aside(&local), Ok(Some(2)));
+        write_new(&local, &oauth_record(), "alices-second").unwrap();
+        assert_eq!(previous_of(&local, "@alice:example.org"), [2]);
+        assert_eq!(previous_of(&local, "@bob:example.org"), [1]);
+        remove_previous(&local, None);
+        assert_eq!(previous_of(&local, "@alice:example.org"), [2]);
+        remove(&local);
+        remove_previous(&local, Some("@alice:example.org"));
+        let (record, passphrase) = previous_keys(1);
+        assert!(local.get(&record).is_some());
+        assert_eq!(local.get(&passphrase).as_deref(), Some("bobs-passphrase"));
+        assert_eq!(
+            previous_of(&local, "@alice:example.org"),
+            Vec::<usize>::new()
+        );
+        // Bob's stores are not unused.
+        assert_eq!(stores_kept(&local), Some(vec![OTHER.to_owned()]));
     }
 
     #[test]

@@ -1112,6 +1112,10 @@ pub enum MatrixEvent {
     LoggedIn {
         user_id: String,
     },
+    /// After `LoggedIn`: how many stores set aside at earlier logins of the same account
+    /// are kept here. A logout deletes them with the session, so its confirmation says
+    /// so; those of other accounts stay.
+    EarlierStores(usize),
     /// The user logged out (`MatrixCmd::Logout`) and the session's files here are
     /// gone. What the account kept in the app's storage (saved messages, kept notes)
     /// is the app's to remove. Comes before the `NeedLogin` that follows; a session
@@ -1503,6 +1507,7 @@ impl MatrixEvent {
                 ],
             ),
             Self::LoggedIn { user_id } => ("LoggedIn", vec![id(user_id)]),
+            Self::EarlierStores(count) => ("EarlierStores", vec![Some(count.to_string())]),
             Self::LoggedOut => ("LoggedOut", vec![]),
             Self::Sync(status) => ("Sync", vec![Some(format!("{status:?}"))]),
             Self::SyncTrouble(trouble) => ("SyncTrouble", vec![Some(format!("{trouble:?}"))]),
@@ -2499,7 +2504,12 @@ impl Worker {
             .user_id()
             .ok_or_else(|| anyhow!("logged in without a user id"))?
             .to_string();
-        self.emit(MatrixEvent::LoggedIn { user_id });
+        self.emit(MatrixEvent::LoggedIn {
+            user_id: user_id.clone(),
+        });
+        // What a logout would delete besides this session, for its confirmation.
+        let earlier = session::own_earlier_stores(&self.paths, &user_id).await;
+        self.emit(MatrixEvent::EarlierStores(earlier));
         if let Some(notice) = post_notice {
             self.emit(MatrixEvent::ActionFailed(notice));
         }

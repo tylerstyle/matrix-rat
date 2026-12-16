@@ -623,7 +623,8 @@ There is no command that lists or removes profiles; a profile is its two folders
 - **To remove one:** have your recovery key first. Either way below, the encryption
   keys in the profile's store are gone, and they may exist nowhere else. Then start the
   profile and choose **Log out** in the settings (`F2`), then once more to confirm
-  (the confirmation says so when key backup is not on or messages are not sent yet).
+  (the confirmation says so when key backup is not on, messages are not sent yet or
+  stores of earlier logins of the account go with it).
   That tells the server to end the session and deletes the login, the message store
   with its keys and the search index. Quit, then delete what is left (the lock file
   and the logs):
@@ -637,7 +638,13 @@ There is no command that lists or removes profiles; a profile is its two folders
   key, in `store.previous.1` (then `.2`, up to 20) of the profile's folder, beside a
   copy of its `session.json`. To use it again, quit and move it back in place of
   `store` and `session.json`. A session the server ended keeps its store and key the
-  same way until the next login. **Log out** deletes the set-aside stores with the rest.
+  same way until the next login. **Log out** deletes the set-aside stores of the same
+  account with the rest (its confirmation says how many); those of other accounts, and
+  ones whose account is not known (an older build's `store.previous`), stay. Where the
+  new login takes over the keyring entry of the old one (the same device), the old key
+  first gets an entry of its own, named for the folder it was set aside in with a random
+  part (its `session.json` names it; with `secret_store = "file"` no entry is taken
+  over, and the old one stays as it is).
   The browser app keeps them too (in the browser's storage for the page, up to 20),
   though it has no way yet to open one again. A profile last used by a newer
   matrix-rat (it marks the profile's form in a `format` file beside `session.json`, in

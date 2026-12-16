@@ -307,6 +307,8 @@ pub enum UpdateBanner {
 const LOGOUT_UNSENT: &str = "Some messages are not sent yet: logging out drops them.";
 const LOGOUT_NO_BACKUP: &str = "Key backup is not on: encrypted messages read here may not \
      open again after logging out.";
+const LOGOUT_EARLIER_STORE: &str = "Logging out also deletes the store kept here from an \
+     earlier login of this account, with its keys.";
 const LOGOUT_UNSENT_NO_BACKUP: &str = "Some messages are not sent yet, and key backup is not \
      on: logging out drops them, and encrypted messages read here may not open again.";
 
@@ -621,6 +623,9 @@ pub struct App {
     /// The worker could not save the session's refreshed tokens and tries again: said in
     /// the status line until a save works ([`MatrixEvent::SessionSaved`]).
     pub(crate) session_unsaved: bool,
+    /// How many stores set aside at earlier logins of this account are kept here: a
+    /// logout deletes them, and its confirmation says so ([`MatrixEvent::EarlierStores`]).
+    pub(crate) earlier_stores: usize,
     /// Bounded queue of `(request_id, active text target)` pairs recorded when async
     /// `OsRequest::ReadClipboard { id }` calls were issued, so late or out-of-order
     /// clipboard reads are matched by ID, never mis-paired after a dropped/hung read,
@@ -946,6 +951,7 @@ impl std::fmt::Debug for App {
             .field("page_note", &self.page_note.is_some())
             .field("crash_note", &self.crash_note.is_some())
             .field("session_unsaved", &self.session_unsaved)
+            .field("earlier_stores", &self.earlier_stores)
             .field("notify_mode", &self.notify_mode)
             .field("notify_auto", &self.notify_auto)
             .field("notification_permission", &self.notification_permission)
@@ -1197,6 +1203,7 @@ impl App {
             crash_note: None,
             crash_pill_hidden: false,
             session_unsaved: false,
+            earlier_stores: 0,
             pending_pastes: std::collections::VecDeque::new(),
             next_paste_id: 1,
             rooms,
@@ -2886,10 +2893,11 @@ impl App {
     }
 
     /// What a logout loses that the user may not know of, for its confirmation:
-    /// messages not sent yet (or a change to one, or a file on its way), and, where key
-    /// backup is known not to be on, the keys of what can be read here. None when it
-    /// loses only what the setting's hint says.
-    pub(crate) fn logout_losses(&self) -> Option<&'static str> {
+    /// messages not sent yet (or a change to one, or a file on its way), where key
+    /// backup is known not to be on, the keys of what can be read here, and the stores
+    /// set aside at earlier logins of the account. None when it loses only what the
+    /// setting's hint says.
+    pub(crate) fn logout_losses(&self) -> Option<String> {
         let unsent = self.sends_out()
             || self.rooms.iter().any(|room| {
                 room.messages
@@ -2902,11 +2910,25 @@ impl App {
                 crate::matrix::BackupStatus::Enabled | crate::matrix::BackupStatus::Downloading
             )
         });
-        match (unsent, no_backup) {
+        let lost = match (unsent, no_backup) {
             (false, false) => None,
             (true, false) => Some(LOGOUT_UNSENT),
             (false, true) => Some(LOGOUT_NO_BACKUP),
             (true, true) => Some(LOGOUT_UNSENT_NO_BACKUP),
+        };
+        let earlier = match self.earlier_stores {
+            0 => None,
+            1 => Some(LOGOUT_EARLIER_STORE.to_owned()),
+            count => Some(format!(
+                "Logging out also deletes the {count} stores kept here from earlier logins \
+                 of this account, with their keys."
+            )),
+        };
+        match (lost, earlier) {
+            (None, None) => None,
+            (Some(lost), None) => Some(lost.to_owned()),
+            (None, Some(earlier)) => Some(earlier),
+            (Some(lost), Some(earlier)) => Some(format!("{lost} {earlier}")),
         }
     }
 
@@ -3191,6 +3213,7 @@ impl App {
         self.recovery_prompted = false;
         self.recovery_due = false;
         self.session_unsaved = false;
+        self.earlier_stores = 0;
         self.verify = Default::default();
         self.logged_out = true;
         self.spaces.clear();
@@ -5747,6 +5770,7 @@ impl App {
                     form.error = Some(error);
                 }
             }
+            MatrixEvent::EarlierStores(count) => self.earlier_stores = count,
             MatrixEvent::SessionSaved(saved) => {
                 if !saved && !self.session_unsaved {
                     self.show_toast(SESSION_UNSAVED_LONG);

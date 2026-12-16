@@ -288,24 +288,24 @@ pub(super) fn draw_paste_text(frame: &mut Frame, app: &mut App, row_rect: Rect) 
 /// notifications row also says what the browser answered, and the row for
 /// notifications when closed why it cannot be used. A logout to confirm says what it
 /// loses ([`App::logout_losses`]).
-fn settings_hint(app: &App, menu: &SettingsMenu) -> &'static str {
+fn settings_hint(app: &App, menu: &SettingsMenu) -> std::borrow::Cow<'static, str> {
     let setting = menu.current();
     // Asked to confirm a logout: what it loses, where that is more than the hint says.
     if setting == Setting::Logout
         && menu.confirm_logout
         && let Some(losses) = app.logout_losses()
     {
-        return losses;
+        return losses.into();
     }
     if setting == Setting::PushWhenClosed
         && let Some(why) = app.push_shown().why
     {
-        return why;
+        return why.into();
     }
     if setting != Setting::Notifications || !app.platform.is_browser() {
-        return setting.hint_for(app.platform);
+        return setting.hint_for(app.platform).into();
     }
-    match app.notification_permission {
+    let hint = match app.notification_permission {
         NotificationPermission::Default => setting.hint_for(app.platform),
         NotificationPermission::Granted => {
             "Browser notifications while the app is open. Allowed by this browser."
@@ -316,7 +316,8 @@ fn settings_hint(app: &App, menu: &SettingsMenu) -> &'static str {
         NotificationPermission::Unavailable => {
             "This browser does not offer notifications here (on iPhone, add the app to the Home Screen)."
         }
-    }
+    };
+    hint.into()
 }
 
 /// The settings' label column: room for the labels that fit beside their values
@@ -869,7 +870,7 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
     // The last lines belong to what the selected row does: they are kept free also
     // where the rows alone would fill the popup, and the rows scroll instead.
     let hint_wrapped =
-        crate::text::wrap_at_spaces(settings_hint(app, menu), inner.width.max(1) as usize);
+        crate::text::wrap_at_spaces(&settings_hint(app, menu), inner.width.max(1) as usize);
     let needed_hint = u16::try_from(hint_wrapped.len()).unwrap_or(u16::MAX);
     let hint_lines: u16 = match inner.height {
         0..=5 => 0,

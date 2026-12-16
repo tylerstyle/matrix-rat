@@ -1306,16 +1306,32 @@ fn forget_under_way(local: Option<&PageStorage>) {
 /// Logging out: the record, the passphrase and every session set aside go. The SDK
 /// keeps its databases open until the page goes, so the app reloads the page
 /// (`OsRequest::Reload`) and its start deletes them.
-pub async fn clear(_paths: &Paths, _target: Option<&ReauthTarget>) {
+pub async fn clear(_paths: &Paths, target: Option<&ReauthTarget>) {
     let local = PageStorage::local();
     if let Some(local) = local.as_ref() {
+        // Whose session this is: its sessions set aside go with it, those of other
+        // accounts (and any, when that is not known) stay.
+        let ours = match record::read(local) {
+            Saved::Record(saved) => Some(saved.user),
+            Saved::None | Saved::OtherVersion | Saved::Damaged => {
+                target.map(|target| target.user_id.clone())
+            }
+        };
         record::remove(local);
-        record::remove_previous(local);
+        record::remove_previous(local, ours.as_deref());
         // With nothing left, its mark speaks for nothing.
-        local.remove(record::FORMAT);
+        if !record::anything_kept(local, Some(&[])) {
+            local.remove(record::FORMAT);
+        }
     }
     forget_under_way(local.as_ref());
     page::log_kind("logged out: the stores go at the next start");
+}
+
+/// How many sessions set aside at earlier logins are of the account `user_id`: a logout
+/// discards them with the session ([`clear`]), and its confirmation says so.
+pub async fn own_earlier_stores(_paths: &Paths, user_id: &str) -> usize {
+    PageStorage::local().map_or(0, |local| record::previous_of(&local, user_id).len())
 }
 
 // ----- logging in -----------------------------------------------------------------

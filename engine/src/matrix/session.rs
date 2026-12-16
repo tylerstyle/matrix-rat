@@ -28,7 +28,7 @@ pub use super::auth::{
 };
 use super::keyring::{
     KeyringBackend, KeyringKey, PassphraseFileStore, ResolvePassphraseError, SecretServiceKeyring,
-    prepare_passphrase_for_save, resolve_passphrase,
+    SecretStoreMode, prepare_passphrase_for_save, resolve_passphrase,
 };
 use super::{MatrixEvent, WorkerOptions};
 use crate::paths::Paths;
@@ -52,6 +52,27 @@ struct Saved {
     #[serde(default, skip_serializing_if = "is_false")]
     soft_logout: bool,
     auth: SavedAuth,
+    /// Only in the session file of a store set aside whose keyring entry a new login of
+    /// the same account and device took over: the profile part of the name of the entry
+    /// that holds its passphrase now ([`aside_keyring_profile`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    keyring_profile: Option<String>,
+}
+
+/// The profile part of the keyring entry the saved session in `paths` keeps its
+/// passphrase under, where that is not the profile's own: a store set aside by a login
+/// of the same device and moved back by hand. Kept in what is written over it, so that
+/// the store goes on opening.
+fn kept_keyring_profile(paths: &Paths) -> Option<String> {
+    read_saved(paths).and_then(|saved| saved.keyring_profile)
+}
+
+/// The keyring entry of the passphrase `saved` names (where it is not in the file).
+fn saved_key(saved: &Saved, profile: &str) -> KeyringKey {
+    saved
+        .auth
+        .target(&saved.homeserver)
+        .keyring_key(saved.keyring_profile.as_deref().unwrap_or(profile))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -202,7 +223,12 @@ pub(super) async fn offline_client(
 }
 
 fn generate_passphrase() -> Result<String> {
-    let mut bytes = [0u8; 32];
+    random_hex::<32>()
+}
+
+/// `N` random bytes, as hex.
+fn random_hex<const N: usize>() -> Result<String> {
+    let mut bytes = [0u8; N];
     std::fs::File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut bytes))
         .context("could not read random bytes")?;
@@ -390,27 +416,137 @@ fn sync_dir(dir: &Path) {
     }
 }
 
+/// Where the store goes at a new login, if there is one: the first free
+/// `store.previous.<n>`. An error, with nothing changed, once every name is taken:
+/// nothing is deleted to make room.
+fn aside_for(paths: &Paths) -> Result<Option<PathBuf>> {
+    if !paths.store_dir().exists() {
+        return Ok(None);
+    }
+    free_aside(paths).map(Some).ok_or_else(|| {
+        anyhow!(
+            "{} stores of earlier logins are kept in matrix-rat's data folder already \
+             (store.previous.1 and on). Move some of them elsewhere, then log in again.",
+            crate::storage::ASIDE_MOST
+        )
+    })
+}
+
+/// The profile part of the name of the keyring entry that keeps the passphrase of the
+/// store set aside in `aside`, where a new login of the same account and device takes
+/// over the entry it had: `<profile>/store.previous.<n>-<random>`. No profile is named
+/// so (their names have no '/'). The random part keeps it from any entry made for a
+/// store that was in that folder before and was moved by hand.
+fn aside_keyring_profile(profile: &str, aside: &Path) -> Result<String> {
+    let name = aside
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    Ok(format!("{profile}/{name}-{}", random_hex::<8>()?))
+}
+
+/// Whether a login in `mode` writes its passphrase into the keyring (the entry it takes
+/// over then is written over).
+fn login_takes_entry<K: KeyringBackend>(mode: SecretStoreMode, keyring: &K) -> bool {
+    match mode {
+        SecretStoreMode::File => false,
+        SecretStoreMode::Keyring => true,
+        SecretStoreMode::Auto => keyring.is_auto_allowed(),
+    }
+}
+
+/// Before a new login writes over the keyring entry `key`: each store set aside whose
+/// session file names that entry (one put into a `store.previous.<n>` by hand, as the
+/// way back to an earlier store leaves the newer one) gets what the entry holds in an
+/// entry of its own (or, where the keyring cannot be used, in its session file), as the
+/// store the login sets aside does. Each store is done whole before the next, so an
+/// error leaves every store openable, and the entry not written over.
+async fn keep_entry_of_set_asides<K: KeyringBackend>(
+    paths: &Paths,
+    key: &KeyringKey,
+    mode: SecretStoreMode,
+    keyring: &K,
+) -> Result<()> {
+    let named: Vec<PathBuf> = set_aside_paths(paths)
+        .into_iter()
+        .filter(|aside| {
+            read_saved(aside).is_some_and(|saved| {
+                saved.passphrase.is_none() && saved_key(&saved, &paths.profile) == *key
+            })
+        })
+        .map(|aside| aside.data_dir)
+        .collect();
+    if named.is_empty() {
+        return Ok(());
+    }
+    let passphrase = keyring.read(key).await.map_err(|err| {
+        anyhow!(
+            "could not read the passphrase of stores kept from an earlier login from the \
+             keyring: {err}. Nothing was changed; try again once the keyring is open."
+        )
+    })?;
+    // An empty entry: there is nothing in it to lose.
+    let Some(passphrase) = passphrase.map(zeroize::Zeroizing::new) else {
+        return Ok(());
+    };
+    for dir in named {
+        let own = KeyringKey::new(
+            aside_keyring_profile(&paths.profile, &dir)?,
+            &key.user_id,
+            &key.device_id,
+        );
+        let in_file = prepare_passphrase_for_save(mode, keyring, &own, &passphrase)
+            .await
+            .map_err(|err| anyhow!("could not store passphrase in keyring: {err}"))?;
+        let place = match &in_file {
+            Some(passphrase) => Carried::File(passphrase),
+            None => Carried::Keyring(&own.profile),
+        };
+        keep_carried(&dir.join("session.json"), &place)
+            .context("could not keep the passphrase of the old stores")?;
+    }
+    Ok(())
+}
+
+/// Where the passphrase of a store set aside is kept when the new login takes over the
+/// keyring entry that held it (the same account and device).
+enum Carried<'a> {
+    /// In a keyring entry of its own: this is the profile part of its name.
+    Keyring(&'a str),
+    /// In the set-aside session file: where the keyring is not used, as a session file
+    /// holds its passphrase then.
+    File(&'a str),
+}
+
+/// Notes in the set-aside session file `file` where its passphrase is now.
+fn keep_carried(file: &Path, carried: &Carried<'_>) -> Result<()> {
+    let json = std::fs::read(file)?;
+    let mut saved: Saved = serde_json::from_slice(&json)?;
+    match carried {
+        Carried::Keyring(profile) => saved.keyring_profile = Some((*profile).to_owned()),
+        Carried::File(passphrase) => saved.passphrase = Some((*passphrase).to_owned()),
+    }
+    write_saved(file, &saved)
+}
+
 /// A new login is a new device, so it starts from empty stores. The previous stores hold
-/// encryption keys that may exist nowhere else, so they are set aside, not deleted, and
-/// with them the session file that opens them (its passphrase, or the name of the
-/// keyring entry that holds it, which the caller keeps). `carried`: the passphrase of a
-/// keyring entry the new login is about to take over (the same account and device),
-/// written into the set-aside session file so that it still opens. Whether a store was
-/// set aside.
-fn move_aside_store(paths: &Paths, carried: Option<&str>) -> Result<bool> {
+/// encryption keys that may exist nowhere else, so they are set aside in `aside` (from
+/// [`aside_for`]), not deleted, and with them the session file that opens them (its
+/// passphrase, or the name of the keyring entry that holds it, which the caller keeps).
+/// `carried`: where the passphrase of a keyring entry the new login is about to take
+/// over went, noted in the set-aside session file so that the store still opens.
+/// Whether a store was set aside; on an error everything is where it was.
+fn move_aside_store(
+    paths: &Paths,
+    aside: Option<&Path>,
+    carried: Option<&Carried<'_>>,
+) -> Result<bool> {
     let store = paths.store_dir();
     let session = paths.session_file();
-    let set_aside = if store.exists() {
-        let aside = free_aside(paths).ok_or_else(|| {
-            anyhow!(
-                "{} stores of earlier logins are kept in matrix-rat's data folder already \
-                 (store.previous.1 and on). Move some of them elsewhere, then log in again.",
-                crate::storage::ASIDE_MOST
-            )
-        })?;
+    let set_aside = if let Some(aside) = aside {
         std::fs::DirBuilder::new()
             .mode(0o700)
-            .create(&aside)
+            .create(aside)
             .context("could not set the old stores aside")?;
         std::fs::rename(&store, aside.join("store"))
             .context("could not set the old stores aside")?;
@@ -419,17 +555,20 @@ fn move_aside_store(paths: &Paths, carried: Option<&str>) -> Result<bool> {
         {
             // Without its session file the store could not be opened: it goes back.
             let _ = std::fs::rename(aside.join("store"), &store);
-            let _ = std::fs::remove_dir(&aside);
+            let _ = std::fs::remove_dir(aside);
             return Err(err).context("could not set the old session aside");
         }
-        if let Some(passphrase) = carried {
-            let file = aside.join("session.json");
-            let mut keep = DiskSessionFile(&file);
-            if keep.write_passphrase(Some(passphrase)).is_err() {
-                tracing::warn!("could not keep the passphrase of the stores set aside");
-            }
+        if let Some(carried) = carried
+            && let Err(err) = keep_carried(&aside.join("session.json"), carried)
+        {
+            // Without knowing where its passphrase is the store could not be opened:
+            // both go back.
+            let _ = std::fs::rename(aside.join("session.json"), &session);
+            let _ = std::fs::rename(aside.join("store"), &store);
+            let _ = std::fs::remove_dir(aside);
+            return Err(err).context("could not keep the passphrase of the old stores");
         }
-        sync_dir(&aside);
+        sync_dir(aside);
         true
     } else {
         // No store: the session file has nothing left to open.
@@ -448,8 +587,32 @@ fn read_saved(paths: &Paths) -> Option<Saved> {
 
 fn read_saved_key(paths: &Paths) -> Option<KeyringKey> {
     let saved = read_saved(paths)?;
-    let target = saved.auth.target(&saved.homeserver);
-    Some(target.keyring_key(&paths.profile))
+    Some(saved_key(&saved, &paths.profile))
+}
+
+/// The account a saved session is of.
+fn saved_user(saved: &Saved) -> String {
+    saved.auth.target(&saved.homeserver).user_id
+}
+
+/// The stores set aside of the account `user_id`: those whose session file names it.
+/// One whose session file cannot be read is nobody's here: it is kept.
+fn own_set_asides(paths: &Paths, user_id: &str) -> Vec<Paths> {
+    set_aside_paths(paths)
+        .into_iter()
+        .filter(|aside| read_saved(aside).is_some_and(|saved| saved_user(&saved) == user_id))
+        .collect()
+}
+
+/// How many stores set aside at earlier logins are of the account `user_id`: a logout
+/// deletes them with the session ([`clear`]), and its confirmation says so.
+pub async fn own_earlier_stores(paths: &Paths, user_id: &str) -> usize {
+    // On the blocking threads: up to `ASIDE_MOST` small files are read.
+    let files = paths.clone();
+    let user = user_id.to_owned();
+    tokio::task::spawn_blocking(move || own_set_asides(&files, &user).len())
+        .await
+        .unwrap_or(0)
 }
 
 /// Marks the saved session ended, for when the server no longer accepts it: its tokens
@@ -488,6 +651,7 @@ fn mark_ended(paths: &Paths, target: Option<ReauthTarget>) {
         passphrase: saved.passphrase,
         soft_logout: false,
         auth: SavedAuth::Ended { target },
+        keyring_profile: saved.keyring_profile,
     };
     if write_saved(&path, &ended).is_err() {
         tracing::warn!("could not mark the session ended");
@@ -495,9 +659,12 @@ fn mark_ended(paths: &Paths, target: Option<ReauthTarget>) {
 }
 
 /// Removes everything a session left behind, for an explicit logout: the session,
-/// its stores, the stores set aside at earlier logins (with their keyring entries) and
-/// the search index. What the account kept in the app's storage (saved messages, kept
-/// notes) the app removes when told (`MatrixEvent::LoggedOut`).
+/// its stores, the stores set aside at earlier logins of the same account (with their
+/// keyring entries) and the search index. Stores set aside of other accounts, and those
+/// whose account is not known (an older build's `store.previous`, a session file that
+/// cannot be read), stay with their keyring entries: their keys may exist nowhere
+/// else. What the account kept in the app's storage (saved messages, kept notes) the
+/// app removes when told (`MatrixEvent::LoggedOut`).
 pub async fn clear(paths: &Paths, target: Option<&ReauthTarget>) {
     clear_with(paths, target, &SecretServiceKeyring::new()).await;
 }
@@ -509,20 +676,27 @@ pub async fn clear_with<K: KeyringBackend>(
 ) {
     // On the blocking threads, as in `forget_with`: the stores are many files.
     let files = paths.clone();
+    let named = target.map(|target| target.user_id.clone());
     let keys = tokio::task::spawn_blocking(move || {
-        let mut keys: Vec<KeyringKey> = read_saved_key(&files).into_iter().collect();
-        for aside in set_aside_paths(&files) {
+        let saved = read_saved(&files);
+        let ours = saved.as_ref().map(saved_user).or(named);
+        let mut keys: Vec<KeyringKey> = saved
+            .map(|saved| saved_key(&saved, &files.profile))
+            .into_iter()
+            .collect();
+        for aside in ours
+            .as_deref()
+            .map(|user| own_set_asides(&files, user))
+            .unwrap_or_default()
+        {
             if let Some(key) = read_saved_key(&aside) {
                 keys.push(key);
             }
+            let _ = std::fs::remove_dir_all(&aside.data_dir);
         }
         let _ = std::fs::remove_file(files.session_file());
         let _ = std::fs::remove_dir_all(files.store_dir());
         let _ = std::fs::remove_file(format_file(&files));
-        let _ = std::fs::remove_dir_all(files.data_dir.join(ASIDE));
-        for n in 1..=crate::storage::ASIDE_MOST {
-            let _ = std::fs::remove_dir_all(aside_dir(&files, n));
-        }
         let _ = std::fs::remove_dir_all(files.search_dir());
         keys
     })
@@ -626,6 +800,7 @@ pub fn save_tokens(
         passphrase: (!in_keyring).then(|| passphrase.to_owned()),
         soft_logout: false,
         auth,
+        keyring_profile: in_keyring.then(|| kept_keyring_profile(paths)).flatten(),
     };
     write_saved(&paths.session_file(), &saved)
 }
@@ -640,6 +815,10 @@ pub fn mark_soft_logout(paths: &Paths, active: &ActiveSession) -> Result<()> {
         auth: SavedAuth::Reauth {
             target: active.target.clone(),
         },
+        keyring_profile: active
+            .in_keyring
+            .then(|| kept_keyring_profile(paths))
+            .flatten(),
     };
     write_saved(&paths.session_file(), &saved)
 }
@@ -694,7 +873,7 @@ pub async fn restore_with<K: KeyringBackend>(
     }
 
     let target = saved.auth.target(&saved.homeserver);
-    let key = target.keyring_key(&paths.profile);
+    let key = saved_key(&saved, &paths.profile);
     let has_store = paths.store_dir().exists();
     let mut disk_file = DiskSessionFile(&path);
 
@@ -806,51 +985,97 @@ async fn commit_fresh_session<K: KeyringBackend>(
     let new_passphrase = generate_passphrase()?;
     let new_key = target.keyring_key(&paths.profile);
     let old = read_saved(paths);
-    let old_key = old.as_ref().map(|saved| {
-        saved
-            .auth
-            .target(&saved.homeserver)
-            .keyring_key(&paths.profile)
-    });
+    let old_key = old.as_ref().map(|saved| saved_key(saved, &paths.profile));
+    // Where the old store goes; with every name taken, nothing is changed.
+    let aside = aside_for(paths)?;
+    // A login that keeps its passphrase in a file writes over no entry.
+    let takes_entry = login_takes_entry(options.secret_store, keyring);
+    if takes_entry {
+        keep_entry_of_set_asides(paths, &new_key, options.secret_store, keyring).await?;
+    }
     // The keyring entry of a store that is set aside stays: it opens that store. Only
     // when the new login's entry takes its place (the same account and device) is its
-    // passphrase read first, to go into the set-aside session file.
+    // passphrase read first, to be kept for the set-aside store. When it cannot be read
+    // the login stops here: writing over the entry would lose it.
     let carried = match &old {
         Some(saved)
-            if saved.passphrase.is_none()
+            if takes_entry
+                && saved.passphrase.is_none()
                 && old_key.as_ref() == Some(&new_key)
                 && paths.store_dir().exists() =>
         {
             keyring
                 .read(&new_key)
                 .await
-                .ok()
-                .flatten()
+                .map_err(|err| {
+                    anyhow!(
+                        "could not read the passphrase of the old stores from the keyring: \
+                         {err}. Nothing was changed; try again once the keyring is open."
+                    )
+                })?
                 .map(zeroize::Zeroizing::new)
         }
         Some(_) | None => None,
     };
+    // That passphrase is kept before the new one takes its entry, so that no step
+    // leaves it in memory only: in an entry of the set-aside store's own, or with its
+    // session file where the keyring is not used (as the new login's would be).
+    let carried_key = match (&carried, &aside) {
+        (Some(_), Some(aside)) => Some(KeyringKey::new(
+            aside_keyring_profile(&paths.profile, aside)?,
+            &new_key.user_id,
+            &new_key.device_id,
+        )),
+        (Some(_) | None, _) => None,
+    };
+    let carried_file = match (&carried, &carried_key) {
+        (Some(old_passphrase), Some(key)) => Some(
+            prepare_passphrase_for_save(options.secret_store, keyring, key, old_passphrase)
+                .await
+                .map_err(|err| anyhow!("could not store passphrase in keyring: {err}"))?,
+        ),
+        (Some(_) | None, _) => None,
+    };
+    let carried_place = match (&carried_file, &carried_key) {
+        (Some(Some(old_passphrase)), _) => Some(Carried::File(old_passphrase)),
+        (Some(None), Some(key)) => Some(Carried::Keyring(&key.profile)),
+        (Some(None), None) | (None, _) => None,
+    };
+    // The entries go back as they were when the login is not kept: the old store's
+    // own entry gets its passphrase back, and the copy goes.
+    let undo_carried = async || {
+        if let Some(old_passphrase) = carried.as_deref() {
+            let _ = keyring.write(&new_key, old_passphrase).await;
+        }
+        if matches!(carried_place, Some(Carried::Keyring(_)))
+            && let Some(key) = &carried_key
+        {
+            let _ = keyring.delete(key).await;
+        }
+    };
     // Prepare the passphrase before touching any existing store so keyring failures never
     // lose or rotate `<data>/store`.
     let file_passphrase =
-        prepare_passphrase_for_save(options.secret_store, keyring, &new_key, &new_passphrase)
+        match prepare_passphrase_for_save(options.secret_store, keyring, &new_key, &new_passphrase)
             .await
-            .map_err(|err| anyhow!("could not store passphrase in keyring: {err}"))?;
+        {
+            Ok(file_passphrase) => file_passphrase,
+            Err(err) => {
+                undo_carried().await;
+                return Err(anyhow!("could not store passphrase in keyring: {err}"));
+            }
+        };
     let in_keyring = file_passphrase.is_none();
 
-    let set_aside = match move_aside_store(paths, carried.as_deref().map(String::as_str)) {
+    let set_aside = match move_aside_store(paths, aside.as_deref(), carried_place.as_ref()) {
         Ok(set_aside) => set_aside,
         Err(err) => {
-            if in_keyring {
-                // The store stayed where it was: its entry gets its own passphrase back.
-                match carried.as_deref() {
-                    Some(old_passphrase) => {
-                        let _ = keyring.write(&new_key, old_passphrase).await;
-                    }
-                    None => {
-                        let _ = keyring.delete(&new_key).await;
-                    }
-                }
+            // The store stayed where it was: its entry gets its own passphrase back, or
+            // the new login's goes.
+            if carried.is_some() {
+                undo_carried().await;
+            } else if in_keyring {
+                let _ = keyring.delete(&new_key).await;
             }
             return Err(err);
         }
@@ -872,6 +1097,7 @@ async fn commit_fresh_session<K: KeyringBackend>(
             passphrase: file_passphrase,
             soft_logout: false,
             auth,
+            keyring_profile: None,
         };
         write_saved(&paths.session_file(), &saved)?;
         mark_format(paths);
@@ -902,7 +1128,9 @@ async fn commit_preserved_reauth<K: KeyringBackend>(
     let (auth, auth_session, target) = client_auth(&mem_client)?;
     drop(mem_client);
 
-    let key = target.keyring_key(&paths.profile);
+    // The entry the session had (its own name, for a store moved back by hand).
+    let kept_profile = kept_keyring_profile(paths);
+    let key = target.keyring_key(kept_profile.as_deref().unwrap_or(&paths.profile));
     let file_passphrase =
         prepare_passphrase_for_save(options.secret_store, keyring, &key, existing_passphrase)
             .await
@@ -924,6 +1152,7 @@ async fn commit_preserved_reauth<K: KeyringBackend>(
         passphrase: file_passphrase,
         soft_logout: false,
         auth,
+        keyring_profile: kept_profile.filter(|_| in_keyring),
     };
     write_saved(&paths.session_file(), &saved)?;
     mark_format(paths);
@@ -1138,7 +1367,6 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
-    use crate::matrix::SecretStoreMode;
     use crate::matrix::keyring::KeyringError;
 
     #[derive(Default)]
@@ -1146,6 +1374,8 @@ mod tests {
         auto_allowed: bool,
         locked: bool,
         unavailable: bool,
+        /// Reads fail, writes do not (a keyring that answers some calls and not others).
+        fail_reads: bool,
         entries: Mutex<HashMap<KeyringKey, String>>,
     }
 
@@ -1158,7 +1388,7 @@ mod tests {
             &self,
             key: &KeyringKey,
         ) -> std::result::Result<Option<String>, KeyringError> {
-            if self.unavailable {
+            if self.unavailable || self.fail_reads {
                 return Err(KeyringError::Unavailable("bus unavailable".into()));
             }
             if self.locked {
@@ -1258,6 +1488,7 @@ mod tests {
             passphrase: Some("legacy-secret-passphrase".into()),
             soft_logout: false,
             auth: legacy_auth,
+            keyring_profile: None,
         };
         // Legacy files on disk had no `soft_logout` key at all: verify deserialization without it.
         let mut legacy_val = serde_json::to_value(&legacy_full).unwrap();
@@ -1279,6 +1510,7 @@ mod tests {
             passphrase: None,
             soft_logout: true,
             auth: SavedAuth::Reauth { target },
+            keyring_profile: None,
         };
         let encoded = serde_json::to_string(&soft).unwrap();
         assert!(!encoded.contains("passphrase"));
@@ -1312,6 +1544,7 @@ mod tests {
             auth: SavedAuth::Reauth {
                 target: target.clone(),
             },
+            keyring_profile: None,
         };
         write_saved(&paths.session_file(), &saved).unwrap();
 
@@ -1399,7 +1632,7 @@ mod tests {
         std::fs::create_dir_all(paths.search_dir()).unwrap();
         std::fs::write(paths.search_dir().join("idx"), b"index").unwrap();
 
-        assert!(move_aside_store(&paths, None).unwrap());
+        assert!(set_aside_now(&paths));
         assert!(!paths.store_dir().exists());
         assert!(
             paths
@@ -1409,7 +1642,8 @@ mod tests {
                 .exists()
         );
         assert!(!paths.search_dir().exists());
-        // An older build's set-aside folder is a logout's to delete too.
+        // An older build's set-aside folder, whose account is not known: a logout keeps
+        // it, as it keeps the one above, which has no session file to name its account.
         std::fs::create_dir_all(paths.data_dir.join("store.previous")).unwrap();
 
         std::fs::create_dir_all(paths.store_dir()).unwrap();
@@ -1430,8 +1664,8 @@ mod tests {
         clear_with(&paths, None, &keyring).await;
         assert!(saved.exists() && aside.exists() && pending.exists() && notes.exists());
         assert!(!paths.store_dir().exists());
-        assert!(!paths.data_dir.join("store.previous").exists());
-        assert!(!paths.data_dir.join("store.previous.1").exists());
+        assert!(paths.data_dir.join("store.previous").exists());
+        assert!(paths.data_dir.join("store.previous.1/store/db").exists());
         assert!(!paths.search_dir().exists());
 
         let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
@@ -1439,12 +1673,12 @@ mod tests {
 
     const OFFLINE: &str = "http://127.0.0.1:1";
 
-    fn password_session(device: &str, token: &str) -> MatrixSession {
+    fn password_session_of(user: &str, device: &str, token: &str) -> MatrixSession {
         use matrix_sdk::SessionMeta;
         use matrix_sdk::authentication::SessionTokens;
         MatrixSession {
             meta: SessionMeta {
-                user_id: "@alice:localhost".try_into().unwrap(),
+                user_id: user.try_into().unwrap(),
                 device_id: device.into(),
             },
             tokens: SessionTokens {
@@ -1456,16 +1690,30 @@ mod tests {
 
     /// A client that has just logged in as `device`, in memory, as after a login.
     async fn logged_in(device: &str) -> Client {
+        logged_in_as("@alice:localhost", device).await
+    }
+
+    /// As [`logged_in`], of the account `user`.
+    async fn logged_in_as(user: &str, device: &str) -> Client {
         let client = Client::builder()
             .homeserver_url(OFFLINE)
             .build()
             .await
             .unwrap();
         client
-            .restore_session(AuthSession::Matrix(password_session(device, "tok_secret")))
+            .restore_session(AuthSession::Matrix(password_session_of(
+                user,
+                device,
+                "tok_secret",
+            )))
             .await
             .unwrap();
         client
+    }
+
+    /// Sets the store aside as a login does.
+    fn set_aside_now(paths: &Paths) -> bool {
+        move_aside_store(paths, aside_for(paths).unwrap().as_deref(), None).unwrap()
     }
 
     /// The identity key of the device whose store is in `paths`, opened with what its
@@ -1484,7 +1732,7 @@ mod tests {
         let resolved = resolve_passphrase(
             mode,
             saved.passphrase.as_deref(),
-            &target.keyring_key(&paths.profile),
+            &saved_key(&saved, &paths.profile),
             keyring,
             &mut file,
         )
@@ -1494,7 +1742,11 @@ mod tests {
             .await
             .expect("the store opens");
         client
-            .restore_session(AuthSession::Matrix(password_session(device, "inspect")))
+            .restore_session(AuthSession::Matrix(password_session_of(
+                &target.user_id,
+                device,
+                "inspect",
+            )))
             .await
             .unwrap();
         let key = client.encryption().ed25519_key().await.unwrap();
@@ -1517,7 +1769,7 @@ mod tests {
         let identity = first.client.encryption().ed25519_key().await.unwrap();
         drop(first);
 
-        assert!(move_aside_store(&paths, None).unwrap());
+        assert!(set_aside_now(&paths));
         assert!(!paths.store_dir().exists() && !paths.session_file().exists());
         let asides = set_aside_paths(&paths);
         assert_eq!(asides.len(), 1);
@@ -1579,9 +1831,131 @@ mod tests {
 
     #[tokio::test]
     async fn a_new_login_of_the_same_device_keeps_the_old_passphrase_with_the_old_store() {
-        // The keyring entry of the old store is the new login's too: its passphrase
-        // goes into the set-aside session file before the entry is taken over.
-        let paths = temp_paths("aside-same-key");
+        // The keyring entry of the old store is the new login's too: its passphrase goes
+        // into an entry of the set-aside store's own before the entry is taken over. A
+        // login that keeps its passphrase in a file takes over no entry: the old one
+        // stays as it is, and nothing moves out of the keyring.
+        for keyring_for_the_new in [true, false] {
+            let paths = temp_paths(&format!("aside-same-key-{keyring_for_the_new}"));
+            let keyring = TestKeyring {
+                auto_allowed: true,
+                ..TestKeyring::default()
+            };
+            let first = commit_fresh_session(
+                &paths,
+                logged_in("DEV1").await,
+                &WorkerOptions::agent(SecretStoreMode::Keyring),
+                &keyring,
+            )
+            .await
+            .unwrap();
+            let identity = first.client.encryption().ed25519_key().await.unwrap();
+            drop(first);
+            let mode = if keyring_for_the_new {
+                SecretStoreMode::Keyring
+            } else {
+                SecretStoreMode::File
+            };
+            let second = commit_fresh_session(
+                &paths,
+                logged_in("DEV1").await,
+                &WorkerOptions::agent(mode),
+                &keyring,
+            )
+            .await
+            .unwrap();
+            drop(second);
+            let asides = set_aside_paths(&paths);
+            assert_eq!(asides.len(), 1);
+            let kept = read_saved(&asides[0]).unwrap();
+            assert!(kept.passphrase.is_none());
+            let own_entry = KeyringKey::new(paths.profile.clone(), "@alice:localhost", "DEV1");
+            if keyring_for_the_new {
+                let aside_entry = saved_key(&kept, &paths.profile);
+                assert!(
+                    aside_entry
+                        .profile
+                        .starts_with(&format!("{}/store.previous.1-", paths.profile)),
+                    "{}",
+                    aside_entry.profile
+                );
+                assert_eq!(
+                    (aside_entry.user_id.as_str(), aside_entry.device_id.as_str()),
+                    ("@alice:localhost", "DEV1")
+                );
+                assert_eq!(keyring.entries.lock().unwrap().len(), 2);
+            } else {
+                assert!(kept.keyring_profile.is_none());
+                assert_eq!(
+                    keyring.entries.lock().unwrap().keys().collect::<Vec<_>>(),
+                    [&own_entry]
+                );
+            }
+            assert_eq!(identity_in(&asides[0], &keyring, "DEV1").await, identity);
+            // A logout takes the copy with the store: the same account's.
+            clear_with(&paths, None, &keyring).await;
+            assert!(set_aside_paths(&paths).is_empty());
+            assert!(keyring.entries.lock().unwrap().is_empty());
+            let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
+        }
+    }
+
+    /// The way back to an earlier store, done by hand, swaps it with the newer one: the
+    /// newer one's session file, now in `store.previous.1`, names the profile's own
+    /// keyring entry. A later login of the same device, which takes that entry, first
+    /// gives it an entry of its own, which is not the one the earlier store has.
+    #[tokio::test]
+    async fn a_login_after_a_store_was_swapped_back_by_hand_keeps_both_openable() {
+        let paths = temp_paths("aside-swapped");
+        let keyring = TestKeyring::default();
+        let options = WorkerOptions::agent(SecretStoreMode::Keyring);
+        let mut identities = Vec::new();
+        for _ in 0..2 {
+            let active = commit_fresh_session(&paths, logged_in("DEV1").await, &options, &keyring)
+                .await
+                .unwrap();
+            identities.push(active.client.encryption().ed25519_key().await.unwrap());
+        }
+        // The earlier store and the newer one change places.
+        let aside = aside_dir(&paths, 1);
+        let swap = paths.data_dir.join("swap");
+        for name in ["store", "session.json"] {
+            std::fs::rename(paths.data_dir.join(name), &swap).unwrap();
+            std::fs::rename(aside.join(name), paths.data_dir.join(name)).unwrap();
+            std::fs::rename(&swap, aside.join(name)).unwrap();
+        }
+        let earlier_entry = read_saved_key(&paths).unwrap();
+        assert_ne!(earlier_entry.profile, paths.profile);
+        let third = commit_fresh_session(&paths, logged_in("DEV1").await, &options, &keyring)
+            .await
+            .unwrap();
+        drop(third);
+        // The newer store (in .1) has an entry of its own now; the earlier one (now in
+        // .2) keeps its entry.
+        let newer = read_saved(&set_aside_paths(&paths)[0]).unwrap();
+        assert!(newer.keyring_profile.is_some());
+        assert_ne!(saved_key(&newer, &paths.profile), earlier_entry);
+        assert_eq!(
+            read_saved_key(&set_aside_paths(&paths)[1]).unwrap(),
+            earlier_entry
+        );
+        assert_eq!(
+            identity_in(&set_aside_paths(&paths)[1], &keyring, "DEV1").await,
+            identities[0]
+        );
+        assert_eq!(
+            identity_in(&set_aside_paths(&paths)[0], &keyring, "DEV1").await,
+            identities[1]
+        );
+        let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
+    }
+
+    /// A store set aside by a login of the same device, moved back by hand as the README
+    /// says, opens with the passphrase in its own keyring entry, also after its tokens
+    /// are saved again.
+    #[tokio::test]
+    async fn a_store_moved_back_by_hand_opens_with_its_own_keyring_entry() {
+        let paths = temp_paths("aside-moved-back");
         let keyring = TestKeyring::default();
         let options = WorkerOptions::agent(SecretStoreMode::Keyring);
         let first = commit_fresh_session(&paths, logged_in("DEV1").await, &options, &keyring)
@@ -1593,10 +1967,106 @@ mod tests {
             .await
             .unwrap();
         drop(second);
+        // The newer store goes elsewhere; the set-aside one takes its place.
+        let elsewhere = paths.data_dir.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::rename(paths.store_dir(), elsewhere.join("store")).unwrap();
+        std::fs::rename(paths.session_file(), elsewhere.join("session.json")).unwrap();
+        let aside = aside_dir(&paths, 1);
+        std::fs::rename(aside.join("store"), paths.store_dir()).unwrap();
+        std::fs::rename(aside.join("session.json"), paths.session_file()).unwrap();
+        for _ in 0..2 {
+            let RestoreOutcome::Restored(active) = restore_with(&paths, &options, &keyring).await
+            else {
+                panic!("the store moved back does not open");
+            };
+            assert_eq!(
+                active.client.encryption().ed25519_key().await.unwrap(),
+                identity
+            );
+            save_tokens(
+                &paths,
+                &active.client,
+                &active.passphrase,
+                active.in_keyring,
+            )
+            .unwrap();
+            assert!(read_saved(&paths).unwrap().keyring_profile.is_some());
+        }
+        let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
+    }
+
+    /// The passphrase a new login would write over cannot be read: the login stops, and
+    /// the old store, its session file and its entry are as they were.
+    #[tokio::test]
+    async fn a_login_that_cannot_read_the_passphrase_it_would_replace_changes_nothing() {
+        let paths = temp_paths("aside-unread");
+        let keyring = TestKeyring::default();
+        let options = WorkerOptions::agent(SecretStoreMode::Keyring);
+        let first = commit_fresh_session(&paths, logged_in("DEV1").await, &options, &keyring)
+            .await
+            .unwrap();
+        let identity = first.client.encryption().ed25519_key().await.unwrap();
+        drop(first);
+        let entries = keyring.entries.lock().unwrap().clone();
+        let failing = TestKeyring {
+            fail_reads: true,
+            entries: Mutex::new(entries.clone()),
+            ..TestKeyring::default()
+        };
+        let err = commit_fresh_session(&paths, logged_in("DEV1").await, &options, &failing)
+            .await
+            .err()
+            .expect("the login stops");
+        assert!(format!("{err:#}").contains("Nothing was changed"));
+        assert_eq!(*failing.entries.lock().unwrap(), entries);
+        assert!(set_aside_paths(&paths).is_empty());
+        assert_eq!(identity_in(&paths, &keyring, "DEV1").await, identity);
+        let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
+    }
+
+    /// A logout deletes the stores set aside of its own account only: those of another
+    /// account, and one whose account is not known, stay with their keyring entries.
+    #[tokio::test]
+    async fn a_logout_keeps_the_stores_set_aside_of_other_accounts() {
+        let paths = temp_paths("aside-accounts");
+        let keyring = TestKeyring::default();
+        let options = WorkerOptions::agent(SecretStoreMode::Keyring);
+        let mut identities = Vec::new();
+        for (user, device) in [
+            ("@alice:localhost", "DEV1"),
+            ("@bob:localhost", "DEV2"),
+            ("@bob:localhost", "DEV4"),
+        ] {
+            let active =
+                commit_fresh_session(&paths, logged_in_as(user, device).await, &options, &keyring)
+                    .await
+                    .unwrap();
+            identities.push(active.client.encryption().ed25519_key().await.unwrap());
+            drop(active);
+        }
+        // Set aside: alice's DEV1 (1) and bob's DEV2 (2); and one without a session file.
+        std::fs::create_dir_all(aside_dir(&paths, 3).join("store")).unwrap();
+        assert_eq!(own_earlier_stores(&paths, "@alice:localhost").await, 1);
+        assert_eq!(own_earlier_stores(&paths, "@bob:localhost").await, 1);
+        assert_eq!(keyring.entries.lock().unwrap().len(), 3);
+
+        clear_with(&paths, None, &keyring).await;
+        assert!(!paths.store_dir().exists() && !paths.session_file().exists());
+        assert!(!aside_dir(&paths, 2).exists());
+        assert!(aside_dir(&paths, 3).join("store").exists());
+        let left: Vec<KeyringKey> = keyring.entries.lock().unwrap().keys().cloned().collect();
+        assert_eq!(
+            left,
+            [KeyringKey::new(&paths.profile, "@alice:localhost", "DEV1")]
+        );
+        // Alice's store still opens, with its keys.
         let asides = set_aside_paths(&paths);
-        assert_eq!(asides.len(), 1);
-        assert!(read_saved(&asides[0]).unwrap().passphrase.is_some());
-        assert_eq!(identity_in(&asides[0], &keyring, "DEV1").await, identity);
+        assert!(asides[0].data_dir.ends_with("store.previous.1"));
+        assert_eq!(
+            identity_in(&asides[0], &keyring, "DEV1").await,
+            identities[0]
+        );
         let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
     }
 
@@ -1814,7 +2284,7 @@ mod tests {
         std::fs::create_dir_all(paths.store_dir()).unwrap();
         std::fs::write(paths.store_dir().join("db"), b"keep").unwrap();
         std::fs::write(paths.session_file(), b"{}").unwrap();
-        let err = move_aside_store(&paths, None).unwrap_err();
+        let err = aside_for(&paths).unwrap_err();
         assert!(format!("{err:#}").contains("Move some of them elsewhere"));
         assert_eq!(
             std::fs::read(paths.store_dir().join("db")).unwrap(),

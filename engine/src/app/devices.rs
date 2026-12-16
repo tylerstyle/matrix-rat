@@ -2429,6 +2429,26 @@ mod tests {
             text.contains("Some messages are not sent yet: logging out drops"),
             "{text}"
         );
+        // Stores set aside at earlier logins of the account go with a logout: said too.
+        app.on_matrix(MatrixEvent::EarlierStores(2));
+        assert!(
+            app.logout_losses()
+                .is_some_and(|text| text.contains("also deletes the 2 stores kept here")),
+            "{:?}",
+            app.logout_losses()
+        );
+        app.rooms
+            .iter_mut()
+            .for_each(|room| room.messages.retain(|message| !message.failed_any()));
+        app.on_matrix(MatrixEvent::EarlierStores(1));
+        let text = screen(&mut app, &mut terminal);
+        assert!(
+            text.contains("Logging out also deletes the store kept"),
+            "{text}"
+        );
+        // A session's end forgets the count.
+        app.reset_session();
+        assert_eq!(app.earlier_stores, 0);
     }
 
     fn key_confirmed(sent: &[MatrixCmd]) -> bool {
