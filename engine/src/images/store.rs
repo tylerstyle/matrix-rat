@@ -1592,6 +1592,17 @@ impl ImageStore {
         }
     }
 
+    /// Next retry deadline for a failed browser avatar `id`, if it is currently backed off.
+    pub fn avatar_retry_at(&self, id: u64) -> Option<Instant> {
+        self.avatar_retries.get(&id).and_then(|retry| retry.retry_at)
+    }
+
+    /// Whether `id` still corresponds to an active, non-evicted, non-superseded
+    /// `OsRequest::DownscaleAvatar` job (`images N1`).
+    pub fn has_pending_avatar_rescale(&self, id: u64) -> bool {
+        self.pending_avatar_rescales.contains_key(&id)
+    }
+
     fn record_retry_failure_at<T>(
         retries: &mut HashMap<u64, BrowserAvatarRetry>,
         placements: &mut Vec<T>,
@@ -1898,6 +1909,10 @@ impl ImageStore {
             avatar.state = SmallState::Loading {
                 since: Instant::now(),
             };
+            // Drop any superseded older rescale id for this same URL so the shell queue
+            // cancels it instead of decoding the same avatar twice (`images N1`).
+            self.pending_avatar_rescales
+                .retain(|_, pending_url| pending_url != url);
             self.pending_avatar_rescales
                 .insert(rescale_id, url.to_owned());
             self.bitmap_requests.push(OsRequest::DownscaleAvatar {
@@ -1983,7 +1998,13 @@ impl ImageStore {
                     self.remove_browser_avatar(id);
                     self.avatar_retries.remove(&id);
                 }
-                Some(SmallState::Loading { .. } | SmallState::Failed { .. }) | None => {}
+                Some(SmallState::Loading { .. }) => {
+                    // Cancel any queued browser downscale job for an evicted Loading avatar
+                    // so the shell queue drops it before decoding (`images N1`).
+                    self.pending_avatar_rescales
+                        .retain(|_, pending_url| pending_url != &url);
+                }
+                Some(SmallState::Failed { .. }) | None => {}
             }
         }
     }
@@ -5351,5 +5372,48 @@ mod tests {
         store.clear();
         assert_eq!(store.avatar_bytes_total, 0);
         assert!(store.avatar_bytes_by_id.is_empty());
+    }
+
+    /// Discriminates `images N1` store-side cancellation: superseding an avatar rescale or
+    /// evicting a `Loading` avatar removes its old id from `pending_avatar_rescales` so
+    /// `has_pending_avatar_rescale` returns `false` and the browser shell drops the queued job.
+    #[test]
+    fn superseded_or_evicted_loading_avatar_clears_pending_rescale_id() {
+        let mut store = ImageStore::new(Graphics::halfblocks());
+        store.set_platform(Platform::Browser);
+
+        // 1. Supersede: same URL receives a second `DownscaleAvatar` after re-request ->
+        //    only the newer id stays pending.
+        let dup_url = "mxc://example.org/superseded";
+        store.begin_frame();
+        let _ = store.place_avatar(dup_url, Rect::new(2, 1, 2, 1), 0, 1, AvatarKind::User, false);
+        store.on_avatar_bytes(dup_url, vec![0xAA; 128], "image/gif", (96, 96));
+        let [OsRequest::DownscaleAvatar { id: first_id, .. }] = store.take_os_requests()[..] else {
+            panic!("expected first DownscaleAvatar");
+        };
+        assert!(store.has_pending_avatar_rescale(first_id));
+
+        // Second arrival for the same Loading avatar supersedes `first_id`.
+        store.on_avatar_bytes(dup_url, vec![0xBB; 128], "image/gif", (96, 96));
+        let [OsRequest::DownscaleAvatar { id: second_id, .. }] = store.take_os_requests()[..]
+        else {
+            panic!("expected second DownscaleAvatar");
+        };
+        assert!(!store.has_pending_avatar_rescale(first_id));
+        assert!(store.has_pending_avatar_rescale(second_id));
+
+        // 2. Eviction: filling past `max_avatar_entries()` evicts the oldest Loading avatar
+        //    and removes `second_id` from `pending_avatar_rescales`.
+        let cap = store.max_avatar_entries();
+        for n in 0..=cap {
+            store.begin_frame();
+            let url = format!("mxc://example.org/fill-{n}");
+            let _ = store.place_avatar(&url, Rect::new(2, 1, 2, 1), 0, 1, AvatarKind::Room, false);
+            store.on_avatar_bytes(&url, vec![0xFF; 32], "image/png", (64, 64));
+        }
+        assert!(
+            !store.has_pending_avatar_rescale(second_id),
+            "evicting a Loading avatar must clear its pending rescale id"
+        );
     }
 }

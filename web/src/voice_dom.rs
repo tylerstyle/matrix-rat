@@ -687,19 +687,25 @@ fn finalize_take(shell: &Rc<Shell>, id: u64, mut take: ActiveTake, from_failsafe
                         stream_err = Some(RecordFailure::TooLarge);
                         break;
                     }
-                    if len > 0 {
-                        scratch.resize(len, 0);
-                        view.copy_to(&mut scratch);
-                    }
-                    // Release JS ArrayBuffer/view before pushing into the streaming remuxer.
-                    drop(view);
-                    drop(ab);
                     if len > 0
-                        && let Err(err) = remuxer.push(&scratch)
+                        && let Err(failure) = voice::push_chunk_sliced(
+                            &mut remuxer,
+                            &mut scratch,
+                            len,
+                            |offset, dst| {
+                                let end = (offset + dst.len()) as u32;
+                                view.subarray(offset as u32, end).copy_to(dst);
+                            },
+                        )
                     {
-                        stream_err = Some(voice::map_remux_error(err));
+                        drop(view);
+                        drop(ab);
+                        stream_err = Some(failure);
                         break;
                     }
+                    // Release JS ArrayBuffer/view immediately after streaming its slices.
+                    drop(view);
+                    drop(ab);
                 }
                 Err(_) => {
                     dom::log_kind("microphone recording could not be read");

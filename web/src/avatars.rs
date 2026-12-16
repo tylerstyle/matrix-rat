@@ -1128,48 +1128,104 @@ mod tests {
         assert!(state.sync_with_host(&mut app, &mut ops).is_empty());
     }
 
+    /// Discriminates `images M2` against the REAL `App`/`ImageStore` backoff state:
+    /// slot creation in `AvatarSlots::sync_with_host` must NOT call
+    /// `on_browser_avatar_succeeded`, so consecutive async `<img>` error events actually
+    /// double the store's real retry deadline (`~1 s` -> `~2 s`) until `load` succeeds.
     #[test]
     fn undecodable_avatar_accumulates_backoff_until_async_load_succeeds() {
-        // Simulates an avatar whose bytes passed header validation, so slot creation succeeds,
-        // then `<img>` fires `error` asynchronously twice in a row (M2). Without the fix,
-        // `sync_with_host` cleared `failures` at slot creation and kept resetting backoff to 1.
-        let mut host = MockHost::new(vec![placement(42, 2, 1, AvatarKind::User)]);
+        use std::time::Duration;
+
+        use matrix_rat_engine::engine::{ColorScheme, Config, Instant, NothingHere, Platform};
+
+        struct RealBackoffHost {
+            app: App,
+            placements: Vec<AvatarPlacement>,
+            succeeded_calls: Vec<u64>,
+        }
+
+        impl AvatarHost for RealBackoffHost {
+            fn avatar_placements(&self) -> &[AvatarPlacement] {
+                &self.placements
+            }
+            fn browser_avatar_bytes(&self, _id: u64) -> Option<(&[u8], &'static str)> {
+                Some((b"bad-image-payload", "image/png"))
+            }
+            fn on_browser_avatar_failed(&mut self, id: u64) {
+                self.app.on_browser_avatar_failed(id);
+            }
+            fn on_browser_avatar_succeeded(&mut self, id: u64) {
+                self.succeeded_calls.push(id);
+                self.app.on_browser_avatar_succeeded(id);
+            }
+        }
+
+        let storage = Box::new(crate::storage::BrowserStorage::new(
+            crate::storage::MemoryStore::default(),
+        ));
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            storage,
+            Box::new(NothingHere),
+            None,
+            ColorScheme::Dark,
+        );
+        app.set_platform(Platform::Browser);
+
+        let mut host = RealBackoffHost {
+            app,
+            placements: vec![placement(42, 2, 1, AvatarKind::User)],
+            succeeded_calls: Vec::new(),
+        };
         let mut state: AvatarSlots<FakeSlot, u32> = AvatarSlots::default();
         let mut ops = FakeOps::default();
-        let mut consecutive_failures = 0u32;
 
-        // Attempt 1: slot created -> does NOT clear backoff -> `<img>` error -> 1st failure.
+        // Attempt 1: slot created -> does NOT clear backoff -> `<img>` error -> real 1 s backoff.
         assert!(state.sync_with_host(&mut host, &mut ops).is_empty());
-        assert!(host.succeeded.is_empty());
+        assert!(host.succeeded_calls.is_empty());
         assert!(state.contains_avatar(42));
         assert!(state.invalidate_id(42, &mut ops));
+        let t1 = Instant::now();
         host.on_browser_avatar_failed(42);
-        consecutive_failures += 1;
-        let wait1 = 1u64 << (consecutive_failures - 1);
+        let retry1 = host
+            .app
+            .avatar_retry_at(42)
+            .expect("1st failure must record retry deadline in ImageStore");
+        let wait1 = retry1.saturating_duration_since(t1);
+        assert!(
+            wait1 >= Duration::from_millis(800) && wait1 <= Duration::from_millis(1500),
+            "expected ~1 s first backoff from store, got {wait1:?}"
+        );
 
-        // Cooldown elapsed: host re-emits placement -> slot created -> still no `load` -> 2nd error.
-        host.placements = vec![placement(42, 2, 1, AvatarKind::User)];
+        // Attempt 2: slot created again -> STILL does NOT clear backoff -> 2nd `<img>` error
+        // doubles the store's real retry deadline to ~2 s (on f3a0c4d sync_with_host called
+        // on_browser_avatar_succeeded and reset wait2 back to ~1 s).
         assert!(state.sync_with_host(&mut host, &mut ops).is_empty());
         assert!(
-            host.succeeded.is_empty(),
+            host.succeeded_calls.is_empty(),
             "sync_with_host must not reset retry state before `<img>` load"
         );
         assert!(state.invalidate_id(42, &mut ops));
+        let t2 = Instant::now();
         host.on_browser_avatar_failed(42);
-        consecutive_failures += 1;
-        let wait2 = 1u64 << (consecutive_failures - 1);
+        let retry2 = host
+            .app
+            .avatar_retry_at(42)
+            .expect("2nd failure must record retry deadline in ImageStore");
+        let wait2 = retry2.saturating_duration_since(t2);
         assert!(
-            wait2 > wait1,
-            "second wait ({wait2}s) must exceed first ({wait1}s)"
+            wait2 >= Duration::from_millis(1700),
+            "expected doubled ~2 s backoff from store, got wait1={wait1:?} wait2={wait2:?}"
         );
-        assert_eq!(host.failed, vec![42, 42]);
+        assert!(wait2 > wait1, "store backoff did not grow: {wait1:?} -> {wait2:?}");
 
-        // Once a retry actually fires `load`, host resets backoff.
-        host.placements = vec![placement(42, 2, 1, AvatarKind::User)];
+        // Once a retry actually fires `load`, host clears store retry state so any future
+        // failure restarts at ~1 s.
         assert!(state.sync_with_host(&mut host, &mut ops).is_empty());
         assert!(state.contains_avatar(42));
         host.on_browser_avatar_succeeded(42);
-        assert_eq!(host.succeeded, vec![42]);
+        assert_eq!(host.succeeded_calls, vec![42]);
+        assert!(host.app.avatar_retry_at(42).is_none());
 
         state.clear(&mut ops);
         assert_eq!(ops.revoked_urls.len(), ops.created_urls.len());

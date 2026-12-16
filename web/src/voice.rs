@@ -179,6 +179,32 @@ pub fn classify_control(
     }
 }
 
+/// Maximum slice copied at once from a JS `Uint8Array` into wasm scratch memory when
+/// feeding recorded WebM chunks into [`matrix_rat_engine::engine::WebmOpusStream`]
+/// (`images N4`). Bounds both `scratch` and `remuxer`'s rolling EBML buffer to <= 64 KiB
+/// even when a browser ignores the 1 s timeslice and delivers one large 16 MiB chunk.
+pub const STREAM_SLICE_BYTES: usize = 64 * 1024;
+
+/// Feeds a single WebM chunk of `total_len` bytes into `remuxer` in bounded
+/// [`STREAM_SLICE_BYTES`] slices using `scratch`, calling `fill(offset, dst)` to populate
+/// each slice without ever sizing `scratch` above [`STREAM_SLICE_BYTES`] (`images N4`).
+pub fn push_chunk_sliced(
+    remuxer: &mut matrix_rat_engine::engine::WebmOpusStream,
+    scratch: &mut Vec<u8>,
+    total_len: usize,
+    mut fill: impl FnMut(usize, &mut [u8]),
+) -> Result<(), RecordFailure> {
+    let mut offset = 0usize;
+    while offset < total_len {
+        let slice_len = (total_len - offset).min(STREAM_SLICE_BYTES);
+        scratch.resize(slice_len, 0);
+        fill(offset, scratch);
+        remuxer.push(scratch).map_err(map_remux_error)?;
+        offset += slice_len;
+    }
+    Ok(())
+}
+
 /// Validates the `Blob.size()` list collected from `MediaRecorder` before streaming chunks
 /// into [`matrix_rat_engine::engine::WebmOpusStream`] (`A1-6`), returning the exact total
 /// raw byte count to use as the Ogg pre-allocation hint (or `TooShort` / `TooLarge` before
@@ -538,6 +564,116 @@ mod tests {
         assert_eq!(streamed.size, expected.size);
         assert_eq!(streamed.duration, expected.duration);
         assert_eq!(streamed.waveform, expected.waveform);
+
+        // Production streaming path (`plan_chunk_stream` + `push_chunk_sliced` +
+        // `WebmOpusStream::finish` + `finish_remuxed`) enforces all short / empty /
+        // mid-block salvage / header-cut `[..40]` / too-short `[..195]` / garbage /
+        // oversized cases identically to `finish_recording` (`images N5`).
+        let run_stream = |chunks: &[&[u8]], lim: RecordLimits, salvage: bool| {
+            let sizes: Vec<f64> = chunks.iter().map(|c| c.len() as f64).collect();
+            let total_hint = plan_chunk_stream(&sizes, lim.bytes)?;
+            let mut remuxer =
+                matrix_rat_engine::engine::WebmOpusStream::new(lim.bytes, lim.bytes, total_hint);
+            let mut scratch = Vec::new();
+            for chunk in chunks {
+                push_chunk_sliced(&mut remuxer, &mut scratch, chunk.len(), |off, dst| {
+                    dst.copy_from_slice(&chunk[off..off + dst.len()]);
+                })?;
+            }
+            let out = remuxer.finish(salvage).map_err(map_remux_error)?;
+            finish_remuxed(out, lim, &meter, false)
+        };
+        assert_eq!(run_stream(&[], limits, false).unwrap_err(), RecordFailure::TooShort);
+        assert_eq!(
+            run_stream(&[b"not webm"], limits, false).unwrap_err(),
+            RecordFailure::Encoder
+        );
+        assert_eq!(
+            run_stream(&[b"12345"], tiny_limit, false).unwrap_err(),
+            RecordFailure::TooLarge
+        );
+        // Mid-block truncation: rejected strictly, salvaged to exact 240 ms when failsafe.
+        let mid_chunks: Vec<&[u8]> = mid_block.chunks(29).collect();
+        assert_eq!(
+            run_stream(&mid_chunks, short_ok, false).unwrap_err(),
+            RecordFailure::Encoder
+        );
+        let stream_salvaged =
+            run_stream(&mid_chunks, short_ok, true).expect("streamed mid-block salvage");
+        assert_eq!(stream_salvaged.duration, Duration::from_millis(240));
+        assert_eq!(stream_salvaged.size, salvaged.size);
+        // Header cut `[..40]` still fails in salvage mode.
+        assert_eq!(
+            run_stream(&[&webm[..40]], short_ok, true).unwrap_err(),
+            RecordFailure::Encoder
+        );
+        // Too-short `[..195]` still fails with TooShort in salvage mode.
+        assert_eq!(
+            run_stream(&[&webm[..195]], short_ok, true).unwrap_err(),
+            RecordFailure::TooShort
+        );
+    }
+
+    /// Discriminates `images N4`: pushing a single 2 MiB WebM chunk (as from a browser
+    /// that ignores `MediaRecorder.start(1000)`) through `push_chunk_sliced` keeps BOTH
+    /// `scratch` and the remuxer's rolling buffer `<= 64 KiB` (+ one partial block) and
+    /// produces byte-for-byte identical Ogg output vs `remux_webm_opus`.
+    #[test]
+    fn push_chunk_sliced_avoids_double_copy_on_single_multi_megabyte_chunk() {
+        // Replicate cluster 1 of the Chromium fixture enough times to exceed 2 MiB.
+        let mut base = Vec::new();
+        for b in CHROMIUM_WEBM_300MS_HEX
+            .bytes()
+            .filter(|b| !b.is_ascii_whitespace())
+            .collect::<Vec<_>>()
+            .as_chunks::<2>()
+            .0
+        {
+            base.push(u8::from_str_radix(std::str::from_utf8(b).unwrap(), 16).unwrap());
+        }
+        // Cluster starts at EBML id 0x1F 0x43 0xB6 0x75.
+        let cluster_start = base
+            .windows(4)
+            .position(|w| w == [0x1F, 0x43, 0xB6, 0x75])
+            .unwrap();
+        let next_cluster = base[cluster_start + 4..]
+            .windows(4)
+            .position(|w| w == [0x1F, 0x43, 0xB6, 0x75])
+            .unwrap()
+            + cluster_start
+            + 4;
+        let one_cluster = &base[cluster_start..next_cluster];
+        let mut big_webm = base[..cluster_start].to_vec();
+        while big_webm.len() < 2 * 1024 * 1024 {
+            big_webm.extend_from_slice(one_cluster);
+        }
+
+        let expected =
+            remux_webm_opus(&big_webm, 16 * 1024 * 1024).expect("slice remux of 2 MiB WebM");
+        let mut remuxer = matrix_rat_engine::engine::WebmOpusStream::new(
+            16 * 1024 * 1024,
+            16 * 1024 * 1024,
+            big_webm.len(),
+        );
+        let mut scratch = Vec::new();
+        push_chunk_sliced(&mut remuxer, &mut scratch, big_webm.len(), |off, dst| {
+            dst.copy_from_slice(&big_webm[off..off + dst.len()]);
+        })
+        .expect("sliced push");
+        assert!(
+            scratch.capacity() <= STREAM_SLICE_BYTES,
+            "scratch grew to {} bytes (expected <= {STREAM_SLICE_BYTES})",
+            scratch.capacity()
+        );
+        assert!(
+            remuxer.peak_buf_bytes() <= STREAM_SLICE_BYTES + 4096,
+            "remuxer rolling buffer grew to {} bytes",
+            remuxer.peak_buf_bytes()
+        );
+        let got = remuxer.finish(false).expect("stream finish");
+        assert_eq!(got.ogg, expected.ogg);
+        assert_eq!(got.duration, expected.duration);
+        assert_eq!(got.packets, expected.packets);
     }
 
     const CHROMIUM_WEBM_300MS_HEX: &str = "\

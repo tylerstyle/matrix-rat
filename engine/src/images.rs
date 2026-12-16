@@ -124,7 +124,7 @@ impl DecodeLimits {
     /// Browser header limits for avatars (`images H1`): prevents multi-hundred-megabyte
     /// decompression bombs (e.g. a 7000×7000 PNG) when a server omits thumbnails while
     /// still accepting un-thumbnailed phone/desktop profile photos up to 4096 px / 4 MP.
-    #[cfg(any(target_family = "wasm", test))]
+    #[cfg(any(target_family = "wasm", test, feature = "fuzzing"))]
     pub const BROWSER_AVATAR: Self = Self {
         max_side: 4096,
         max_pixels: 4_194_304,
@@ -181,10 +181,84 @@ pub fn check_browser_bitmap_header(bytes: &[u8]) -> Result<BrowserImageHeader, S
 /// Reads only the image header (zero pixel allocation) and validates format and
 /// dimensions against [`DecodeLimits::BROWSER_AVATAR`] (`<= 4096 px`, `<= 4 MP`) before
 /// handing compressed avatar bytes to browser `<img>` or `DownscaleAvatar` (`images H1`).
-/// Refuses HEIF avatars because Chrome/Firefox cannot decode HEIC in `<img>`.
-#[cfg(any(target_family = "wasm", test))]
+/// Refuses HEIF avatars because Chrome/Firefox cannot decode HEIC in `<img>`, and refuses
+/// AVIF/HEIF image sequences (`avis` / `msf1` / `moov`; `images N3`).
+#[cfg(any(target_family = "wasm", test, feature = "fuzzing"))]
 pub fn check_browser_avatar_header(bytes: &[u8]) -> Result<BrowserImageHeader, String> {
     check_browser_header_with_limits(bytes, DecodeLimits::BROWSER_AVATAR, false)
+}
+
+/// Returns `true` if an ISO-BMFF (HEIF/AVIF) container advertises an image-sequence brand
+/// (`avis` or `msf1`) in its `ftyp` box or carries a top-level `moov` box whose video
+/// track dimensions bypass `meta/iprp/ipco/ispe` size checks (`images N3`).
+fn is_heif_sequence(bytes: &[u8]) -> bool {
+    const MAX_BOXES: usize = 64;
+    let mut pos = 0usize;
+    for _ in 0..MAX_BOXES {
+        let Some(hdr) = bytes.get(pos..pos.saturating_add(8)) else {
+            break;
+        };
+        let Some((size_bytes, kind_slice)) = hdr.split_first_chunk::<4>() else {
+            break;
+        };
+        let size32 = u32::from_be_bytes(*size_bytes);
+        let (header_len, box_end) = if size32 == 0 {
+            (8usize, bytes.len())
+        } else if size32 == 1 {
+            let Some(ext) = bytes.get(pos.saturating_add(8)..pos.saturating_add(16)) else {
+                break;
+            };
+            let Ok(ext_arr) = <[u8; 8]>::try_from(ext) else {
+                break;
+            };
+            let Ok(size_usize) = usize::try_from(u64::from_be_bytes(ext_arr)) else {
+                break;
+            };
+            if size_usize < 16 {
+                break;
+            }
+            let Some(end) = pos.checked_add(size_usize) else {
+                break;
+            };
+            (16usize, end)
+        } else {
+            let size_usize = size32 as usize;
+            if size_usize < 8 {
+                break;
+            }
+            let Some(end) = pos.checked_add(size_usize) else {
+                break;
+            };
+            (8usize, end)
+        };
+
+        if kind_slice == b"moov" {
+            return true;
+        }
+        if kind_slice == b"ftyp" {
+            let payload_start = pos.saturating_add(header_len);
+            let payload_end = box_end.min(bytes.len());
+            if let Some(payload) = bytes.get(payload_start..payload_end) {
+                if let Some(major) = payload.get(..4)
+                    && matches!(major, b"avis" | b"msf1")
+                {
+                    return true;
+                }
+                if let Some(compat) = payload.get(8..) {
+                    for brand in compat.chunks_exact(4) {
+                        if matches!(brand, b"avis" | b"msf1") {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        if box_end >= bytes.len() || box_end <= pos {
+            break;
+        }
+        pos = box_end;
+    }
+    false
 }
 
 /// Returns `true` if `bytes` is a PNG containing an `acTL` (APNG animation control) chunk
@@ -243,10 +317,20 @@ fn check_browser_header_with_limits(
             imagesize::ImageType::Gif => "image/gif",
             imagesize::ImageType::Webp => "image/webp",
             imagesize::ImageType::Bmp => "image/bmp",
-            imagesize::ImageType::Heif(imagesize::Compression::Av1) => "image/avif",
+            imagesize::ImageType::Heif(imagesize::Compression::Av1) => {
+                if is_heif_sequence(bytes) {
+                    return Err("not a picture this app can read".to_owned());
+                }
+                "image/avif"
+            }
             imagesize::ImageType::Heif(
                 imagesize::Compression::Hevc | imagesize::Compression::Jpeg,
-            ) if allow_heif => "image/heif",
+            ) if allow_heif => {
+                if is_heif_sequence(bytes) {
+                    return Err("not a picture this app can read".to_owned());
+                }
+                "image/heif"
+            }
             _ => return Err("not a picture this app can read".to_owned()),
         };
 
@@ -2093,5 +2177,81 @@ mod tests {
         static_png.extend_from_slice(b"IDAT");
         static_png.extend_from_slice(&[0; 4]);
         assert!(!is_animated_png(&static_png));
+
+        // Real HEIF (`ftyp heic` + `meta/iprp/ipco/ispe` 96×96): accepted as a message
+        // picture (`check_browser_bitmap_header`) but REFUSED as an avatar (`images N5`).
+        let heic = isobmff_image(b"heic", &[b"mif1", b"heic"], 96, 96, false);
+        let heic_pic = check_browser_bitmap_header(&heic).expect("static HEIC message picture");
+        assert_eq!(heic_pic.mime, "image/heif");
+        assert_eq!(heic_pic.dimensions, (96, 96));
+        assert_eq!(
+            check_browser_avatar_header(&heic).err().as_deref(),
+            Some("not a picture this app can read")
+        );
+
+        // Static AVIF (`ftyp avif`) passes both bitmap and avatar header checks, while
+        // AVIF/HEIF sequences (`avis`, `msf1`, or a top-level `moov` box) are refused by
+        // BOTH (`images N3`: prevents animated AVIF avatars and unchecked `moov` tracks).
+        let static_avif = isobmff_image(b"avif", &[b"mif1", b"miaf"], 96, 96, false);
+        let avif_avatar = check_browser_avatar_header(&static_avif).expect("static AVIF avatar");
+        assert_eq!(avif_avatar.mime, "image/avif");
+        assert_eq!(avif_avatar.dimensions, (96, 96));
+        assert!(check_browser_bitmap_header(&static_avif).is_ok());
+
+        for bad_seq in [
+            isobmff_image(b"avis", &[b"avif", b"msf1"], 64, 64, false),
+            isobmff_image(b"avif", &[b"mif1", b"avis"], 64, 64, false),
+            isobmff_image(b"avif", &[b"mif1", b"msf1"], 64, 64, false),
+            isobmff_image(b"avif", &[b"mif1"], 64, 64, true),
+        ] {
+            assert_eq!(
+                check_browser_avatar_header(&bad_seq).err().as_deref(),
+                Some("not a picture this app can read")
+            );
+            assert_eq!(
+                check_browser_bitmap_header(&bad_seq).err().as_deref(),
+                Some("not a picture this app can read")
+            );
+        }
+    }
+
+    fn isobmff_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + payload.len());
+        out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn isobmff_image(
+        major: &[u8; 4],
+        compat: &[&[u8; 4]],
+        width: u32,
+        height: u32,
+        with_moov: bool,
+    ) -> Vec<u8> {
+        let mut ftyp_body = Vec::new();
+        ftyp_body.extend_from_slice(major);
+        ftyp_body.extend_from_slice(&0u32.to_be_bytes());
+        for brand in compat {
+            ftyp_body.extend_from_slice(*brand);
+        }
+        let mut ispe_body = Vec::new();
+        ispe_body.extend_from_slice(&[0u8; 4]); // version + flags
+        ispe_body.extend_from_slice(&width.to_be_bytes());
+        ispe_body.extend_from_slice(&height.to_be_bytes());
+        let ispe = isobmff_box(b"ispe", &ispe_body);
+        let ipco = isobmff_box(b"ipco", &ispe);
+        let iprp = isobmff_box(b"iprp", &ipco);
+        let mut meta_body = vec![0u8; 4]; // fullbox version + flags
+        meta_body.extend_from_slice(&iprp);
+        let meta = isobmff_box(b"meta", &meta_body);
+
+        let mut file = isobmff_box(b"ftyp", &ftyp_body);
+        file.extend_from_slice(&meta);
+        if with_moov {
+            file.extend_from_slice(&isobmff_box(b"moov", &[]));
+        }
+        file
     }
 }

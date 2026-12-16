@@ -1428,8 +1428,7 @@ impl WebmOpusStream {
         self.drain()
     }
 
-    /// Peak rolling WebM scratch buffer size reached so far (for diagnostics and tests).
-    #[cfg(test)]
+    /// Peak rolling WebM scratch buffer size reached so far (for diagnostics, fuzzing, and tests).
     pub fn peak_buf_bytes(&self) -> usize {
         self.peak_buf
     }
@@ -2592,5 +2591,62 @@ a3100000528200f000789c52f77d1ee385d4a6929d1573ca39982d31ca153ee7d6877e170face4ec
             peak_buf <= 16 * 1024,
             "streaming remuxer scratch buffer grew to {peak_buf} bytes (expected <= 16 KiB for >2 MiB recording)"
         );
+    }
+
+    /// Exhaustive every-cut salvage sweep (`images N5` / remuxer review): cuts every real
+    /// recording fixture at every single byte offset `0..=len` and verifies `WebmOpusStream`
+    /// salvage matches `remux_salvage_bounded` identically (both Ok/Err and byte-for-byte
+    /// Ogg output) across multiple chunk sizes.
+    #[test]
+    fn streaming_salvage_matches_slice_salvage_at_every_cut_of_all_fixtures() {
+        let fixtures = [
+            ("chromium", decode_hex(CHROMIUM_WEBM_HEX)),
+            ("ffmpeg", decode_hex(FFMPEG_WEBM_HEX)),
+            ("firefox", decode_hex(FIREFOX_WEBM_HEX)),
+        ];
+        for (name, webm) in &fixtures {
+            for cut in 0..=webm.len() {
+                let prefix = &webm[..cut];
+                let expected = remux_salvage_bounded(prefix, DEFAULT_MAX_OUTPUT);
+                for chunk_size in [1usize, 17, prefix.len().max(1)] {
+                    let mut stream = WebmOpusStream::new(
+                        DEFAULT_MAX_OUTPUT,
+                        DEFAULT_MAX_OUTPUT,
+                        prefix.len(),
+                    );
+                    let mut push_err = None;
+                    for chunk in prefix.chunks(chunk_size) {
+                        if let Err(err) = stream.push(chunk) {
+                            push_err = Some(err);
+                            break;
+                        }
+                    }
+                    assert!(
+                        stream.peak_buf_bytes() <= prefix.len(),
+                        "{name} cut={cut} peak_buf {} > {}",
+                        stream.peak_buf_bytes(),
+                        prefix.len()
+                    );
+                    let got = match push_err {
+                        Some(err) => Err(err),
+                        None => stream.finish(true),
+                    };
+                    match (&expected, &got) {
+                        (Ok(exp), Ok(actual)) => {
+                            assert_eq!(
+                                actual.ogg, exp.ogg,
+                                "{name} cut={cut} chunk={chunk_size} ogg mismatch"
+                            );
+                            assert_eq!(actual.duration, exp.duration);
+                            assert_eq!(actual.packets, exp.packets);
+                        }
+                        (Err(_), Err(_)) => {}
+                        _ => panic!(
+                            "{name} cut={cut} chunk={chunk_size}: expected {expected:?}, got {got:?}"
+                        ),
+                    }
+                }
+            }
+        }
     }
 }

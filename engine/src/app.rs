@@ -1995,6 +1995,17 @@ impl App {
         self.images.on_browser_avatar_succeeded(id);
     }
 
+    /// Next retry deadline for a failed browser avatar `id`, if it is currently backed off.
+    pub fn avatar_retry_at(&self, id: u64) -> Option<crate::time::Instant> {
+        self.images.avatar_retry_at(id)
+    }
+
+    /// Whether `id` still corresponds to an active, non-evicted, non-superseded
+    /// [`OsRequest::DownscaleAvatar`] job (`images N1`).
+    pub fn has_pending_avatar_rescale(&self, id: u64) -> bool {
+        self.images.has_pending_avatar_rescale(id)
+    }
+
     /// Updates measured browser cell size, device pixel ratio, and viewport CSS pixel
     /// dimensions for aspect-ratio picture layout and dynamic decode targets.
     pub fn set_browser_metrics(
