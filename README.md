@@ -20,7 +20,7 @@ anything to focus it, or never leave the keyboard: you start in the composer, `E
 sends, `↑` walks into the messages. Encrypted chats, pictures in the terminal, threads,
 notifications and themes that follow your desktop are all there.
 
-> **Status: 1.6.** Used every day by its author, and checked against a real homeserver
+> **Status: 1.7.** Used every day by its author, and checked against a real homeserver
 > before each release. Some things are still done in another client (resetting your
 > encryption identity, see below); please report what breaks in the
 > [issues on GitHub](https://github.com/tylerstyle/matrix-rat/issues).
@@ -102,7 +102,7 @@ Ubuntu 22.04, Debian 12, Fedora 36 and later): releases from 0.7.0 on carry a
 are on [GitHub](https://github.com/tylerstyle/matrix-rat/releases)).
 
 ```sh
-f=matrix-rat-1.6.2-x86_64-unknown-linux-gnu   # the archive you downloaded, without .tar.gz
+f=matrix-rat-1.7.0-x86_64-unknown-linux-gnu   # the archive you downloaded, without .tar.gz
 sha256sum -c $f.tar.gz.sha256                 # the file is the one that was built
 tar -xzf $f.tar.gz
 install -Dm755 $f/matrix-rat ~/.local/bin/matrix-rat
@@ -168,7 +168,8 @@ matrix-rat also runs in a browser and on phones at
 `tylerstyle.github.io/matrix-rat/`, which now points here: a new address is a new origin to
 the browser, so log in once at the new one (and add it to the home screen again). Everything runs locally in your
 browser as WebAssembly and talks directly to your homeserver — there is no backend of ours,
-no analytics, and nothing loaded from another origin.
+no analytics, and nothing loaded from another origin. It needs Safari 16.4 (iOS and iPadOS
+16.4), Chrome or Edge 91, or Firefox 89, or later.
 
 <div align="center">
 
