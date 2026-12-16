@@ -366,6 +366,47 @@ async fn a_push_service_busy_for_a_moment_is_asked_once_more() {
     }
 }
 
+/// A push service that cannot be reached is worth one more try (nothing was sent);
+/// one that took the message and did not answer in time is not (it may show it, and a
+/// second try would show it twice).
+#[tokio::test]
+async fn an_unreachable_push_service_is_worth_a_retry_and_a_late_one_is_not() {
+    let key = VapidKey::generate().unwrap();
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_millis(300))
+        .build()
+        .unwrap();
+    let browser = Browser::new();
+    let message = Message {
+        payload: b"{}",
+        topic: None,
+        urgent: false,
+    };
+    let subscription = |port: u16| {
+        let device = browser.device(&format!("http://127.0.0.1:{port}/ok/1"));
+        Subscription::of(
+            APP_ID,
+            device["pushkey"].as_str().unwrap(),
+            Some(device["data"].clone()),
+            Allowlist::Local(port),
+        )
+        .unwrap()
+    };
+    // Nobody listens on this port any more.
+    let gone = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = gone.local_addr().unwrap().port();
+    drop(gone);
+    let outcome = deliver::send(&http, &key, SUBJECT, &subscription(port), &message).await;
+    assert_eq!(outcome, Outcome::Busy(None));
+    // This one takes the connection and the message and never answers.
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = silent.local_addr().unwrap().port();
+    let outcome = deliver::send(&http, &key, SUBJECT, &subscription(port), &message).await;
+    assert_eq!(outcome, Outcome::Failed);
+    drop(silent);
+}
+
 /// A push service that refuses the gateway's token (a wrong key file) costs nobody
 /// their pusher: nothing is `rejected`, whatever the number of devices.
 #[tokio::test]
