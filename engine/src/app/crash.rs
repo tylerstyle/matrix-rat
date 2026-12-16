@@ -183,12 +183,10 @@ mod tests {
             modal_screen.contains("engine/src/ui/timeline.rs:412"),
             "{modal_screen}"
         );
-        let normalized: String = modal_screen
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
         assert!(
-            normalized.contains("nothing is sent automatically"),
+            modal_screen.contains("nothing is sent")
+                && modal_screen.contains("automatically.")
+                && modal_screen.contains("out-of-memory kills leave no note."),
             "{modal_screen}"
         );
         assert!(modal_screen.contains("Copy"), "{modal_screen}");

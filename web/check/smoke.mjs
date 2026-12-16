@@ -15289,7 +15289,6 @@ if (part("crash-note")) {
       if (viewPt) await live.click(viewPt[0], viewPt[1]);
       const modalOpened = await live.waitText("Last crash note", 5000);
       const modalText = await live.text();
-      const modalSquashed = modalText.replace(/[│╭╮╰╯─\s]+/g, " ");
       // Copy via 'c' key into the real clipboard.
       await live.eval("navigator.clipboard.writeText('')");
       await live.key("c", "KeyC", 67, 0, "c");
@@ -15300,7 +15299,9 @@ if (part("crash-note")) {
       ok("crash-note: clicking View opens Modal::CrashNote with honest hint and 'c' copies exact note",
         syncedFirst && syncedAfter && pillShown && !!viewPt && modalOpened &&
         modalText.includes("web/src/shell.rs:123") &&
-        modalSquashed.includes("nothing is sent automatically") &&
+        modalText.includes("nothing is sent") &&
+        modalText.includes("automatically.") &&
+        modalText.includes("no note can be saved.") &&
         modalClip === sampleNote && modalClosed,
         `viewPt=${!!viewPt}, open=${modalOpened}, clipOk=${modalClip === sampleNote}, closed=${modalClosed}`);
 
