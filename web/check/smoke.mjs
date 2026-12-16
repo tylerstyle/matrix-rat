@@ -9943,15 +9943,19 @@ if (sessionUrl && part("avatars")) {
         return true;
       })()`);
       const scaledRoom = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
-        name: "Scaled Avatar Room",
+        name: "Big Av",
         preset: "private_chat",
         initial_state: [{ type: "m.room.avatar", state_key: "", content: { url: bigAvMxc } }],
       });
       if (scaledRoom.json?.room_id) {
         createdRooms.push(scaledRoom.json.room_id);
         await avPage.key("k", "KeyK", 75, 2);
-        await avPage.type("Scaled Avatar");
-        const foundScaled = await avPage.waitText("Scaled Avatar Room", 15000);
+        await avPage.type("Big Av");
+        const foundScaled = await avPage.waitFor(
+          (t) => t.split("\n").slice(2).some((l) => l.includes("Big Av")),
+          "Big Av room in sidebar",
+          15000,
+        );
         if (foundScaled) {
           await avPage.key("Enter", "Enter", 13);
           for (let i = 0; i < 60 && !scaledAvOk; i++) {
