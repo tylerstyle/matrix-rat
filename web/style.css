@@ -755,8 +755,27 @@ body {
 }
 #overlay-note[hidden],
 #overlay-hint[hidden],
-#overlay-actions[hidden] {
+#overlay-actions[hidden],
+#overlay-draft-status[hidden],
+#overlay-draft-text[hidden] {
   display: none;
+}
+/* What was being written, shown only where the browser refused to copy it: for the user
+   to select and copy by hand. */
+#overlay-draft-text {
+  width: min(56ch, 100%);
+  box-sizing: border-box;
+  margin: 0 0 8px;
+  padding: 8px 10px;
+  font: inherit;
+  font-size: 13px;
+  color: var(--mr-fg);
+  background: var(--mr-surface);
+  border: 1px solid var(--mr-outline);
+  border-radius: 4px;
+  resize: vertical;
+  -webkit-user-select: text;
+  user-select: text;
 }
 #overlay-note {
   margin: 12px 0 8px;

@@ -7461,11 +7461,30 @@ if (sessionUrl && part("session")) {
   if (draftOffer.shown) await page.click(draftOffer.at[0], draftOffer.at[1]);
   await sleep(200);
   const draftCopied = await page.eval("navigator.clipboard.readText().catch(() => '')");
-  ok("the stopped page offers Copy unsent draft, which copies what was being written without showing or storing it",
+  const draftLabel = await page.eval("document.getElementById('overlay-draft').textContent");
+  ok("the stopped page offers Copy unsent draft, which copies what was being written without showing or storing it, and says Copied",
     unsentTyped && draftOffer.shown && draftOffer.label === "Copy unsent draft" && !draftOffer.onOverlay &&
-      !draftOffer.stored && draftCopied === unsentDraft,
+      !draftOffer.stored && draftCopied === unsentDraft && draftLabel === "Copied",
     `typed=${unsentTyped}, shown=${draftOffer.shown}, label=${draftOffer.label}, onOverlay=${draftOffer.onOverlay}, ` +
-      `stored=${draftOffer.stored}, copied=${draftCopied === unsentDraft}`);
+      `stored=${draftOffer.stored}, copied=${draftCopied === unsentDraft}, after=${draftLabel}`);
+  // Where the browser refuses the copy: it says so, and shows the text selected, for a copy
+  // by hand.
+  await page.eval("navigator.clipboard.writeText = () => Promise.reject(new DOMException('refused', 'NotAllowedError')); true");
+  if (draftOffer.shown) await page.click(draftOffer.at[0], draftOffer.at[1]);
+  await sleep(200);
+  const draftByHand = await page.eval(`(() => { const draft = ${JSON.stringify(unsentDraft)};
+    const status = document.getElementById('overlay-draft-status');
+    const field = document.getElementById('overlay-draft-text'); const r = field.getBoundingClientRect();
+    const stored = Object.keys(localStorage).concat(Object.keys(sessionStorage))
+      .some((k) => (localStorage.getItem(k) ?? sessionStorage.getItem(k) ?? '').includes(draft));
+    return { status: status.hidden ? null : status.textContent, shown: !field.hidden && r.height > 0,
+      value: field.value === draft, selected: document.activeElement === field &&
+        field.selectionStart === 0 && field.selectionEnd === draft.length,
+      label: document.getElementById('overlay-draft').textContent, stored }; })()`);
+  ok("a refused copy says Couldn't copy and shows the draft selected, for a copy by hand",
+    draftByHand.status === "Couldn't copy; select the text and copy it by hand" && draftByHand.shown &&
+      draftByHand.value && draftByHand.selected && draftByHand.label === "Copy unsent draft" && !draftByHand.stored,
+    JSON.stringify({ ...draftByHand, value: draftByHand.value }));
   const moved = await second.eval(read);
   if (moved.r?.tokens) secret(moved.r.tokens.access, moved.r.tokens.refresh);
   ok("the session went over as it was: the same device, stores and passphrase",

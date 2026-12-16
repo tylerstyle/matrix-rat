@@ -1428,6 +1428,10 @@ class PrecompressTests(unittest.TestCase):
             "preventScroll",
             "data-crash-recorded",
             'document.getElementById("overlay-link")',
+            # C3-6: "Copy unsent draft" is the page's script too.
+            "overlay-draft",
+            "__mrDraft",
+            "overlay-draft-text",
         ):
             self.assertIn(required, wrapped)
         # Browser N3: free-text/free-note `recordCrash` must NOT exist on the scaffold.
@@ -1466,6 +1470,7 @@ function runScaffold({
   waitingSw = false,
   hasSession = true,
   search = "",
+  clipboard = "ok",
 } = {}) {
   const attrsMap = new Map();
   let activeElement = null;
@@ -1480,6 +1485,7 @@ function runScaffold({
     "bar", "bar-update", "bar-reload", "video-overlay",
     "overlay", "overlay-note", "overlay-hint", "overlay-actions", "overlay-reset-cache",
     "overlay-link", "overlay-button", "overlay-secondary",
+    "overlay-draft", "overlay-draft-status", "overlay-draft-text",
   ]);
   const makeEl = (id) => {
     const attrs = new Map();
@@ -1498,6 +1504,8 @@ function runScaffold({
         remove(...cs) { for (const c of cs) classes.delete(c); },
         contains(c) { return classes.has(c); },
       },
+      selected: false,
+      select() { el.selected = true; },
       setAttribute(k, v) { attrs.set(k, String(v)); },
       getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
       removeAttribute(k) { attrs.delete(k); },
@@ -1539,6 +1547,7 @@ function runScaffold({
     "overlay", "overlay-text", "overlay-note", "overlay-hint",
     "overlay-actions", "overlay-copy", "overlay-clear", "overlay-reset-cache",
     "overlay-link", "overlay-button", "overlay-secondary",
+    "overlay-draft", "overlay-draft-status", "overlay-draft-text",
   ];
   for (const id of ids) makeEl(id);
 
@@ -1653,9 +1662,14 @@ function runScaffold({
       search,
       reload() { reloadCount += 1; },
     },
-    navigator: {
+    // No clipboard at all: as a browser that has none, or none for this page.
+    navigator: clipboard === "none" ? { serviceWorker: swObj } : {
       clipboard: {
-        writeText(v) { clipboardText = v; return Promise.resolve(); },
+        writeText(v) {
+          if (clipboard === "refuse") return Promise.reject(new Error("NotAllowedError"));
+          clipboardText = v;
+          return Promise.resolve();
+        },
       },
       serviceWorker: swObj,
     },
@@ -2021,6 +2035,50 @@ async function checkBarReload() {
 }
 
 Promise.all([checkBarReload(), checkRegisterStop()]).catch((err) => { console.error(err); process.exit(1); });
+// 7. "Copy unsent draft" copies the text the module left on the button (a property,
+//    never shown) and says "Copied"; where the browser refuses, or has no clipboard, it
+//    says so and shows the text, selected, for a copy by hand.
+(async () => {
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  {
+    const { byId, getClip } = runScaffold();
+    const button = byId("overlay-draft");
+    button.textContent = "Copy unsent draft";
+    button.click();
+    await settle();
+    assert.strictEqual(getClip(), null, "nothing left on the button: nothing copied");
+    button.__mrDraft = "half a sentence";
+    button.click();
+    await settle();
+    assert.strictEqual(getClip(), "half a sentence");
+    assert.strictEqual(button.textContent, "Copied");
+    assert.strictEqual(byId("overlay-draft-status").hidden, true);
+    assert.strictEqual(byId("overlay-draft-text").hidden, true);
+    assert.strictEqual(byId("overlay-draft-text").value, "");
+  }
+  for (const clipboard of ["refuse", "none"]) {
+    const { byId, getClip, getActive } = runScaffold({ clipboard });
+    const button = byId("overlay-draft");
+    // As after an earlier copy that went.
+    button.textContent = "Copied";
+    button.__mrDraft = "half a sentence";
+    button.click();
+    await settle();
+    assert.strictEqual(getClip(), null, clipboard);
+    assert.strictEqual(button.textContent, "Copy unsent draft", clipboard);
+    const status = byId("overlay-draft-status");
+    assert.strictEqual(status.hidden, false, clipboard);
+    assert.strictEqual(status.textContent, "Couldn't copy; select the text and copy it by hand");
+    const field = byId("overlay-draft-text");
+    assert.strictEqual(field.hidden, false, clipboard);
+    assert.strictEqual(field.value, "half a sentence", clipboard);
+    assert.strictEqual(field.selected, true, clipboard);
+    assert.strictEqual(getActive().id, "overlay-draft-text", clipboard);
+  }
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
 """
         env = dict(os.environ, SCAFFOLD_JS=post_build.CRASH_OVERLAY_SCAFFOLD_JS)
         res = subprocess.run(
@@ -2171,6 +2229,18 @@ async function runLoaderCatch(err) {
         self.assertEqual(by_id["overlay-reset-cache"][1].get("type"), "button")
         self.assertIn("hidden", by_id["overlay-reset-cache"][1])
         self.assertIn("Reload &amp; reset message cache", html)
+        # The unsent draft's button, and what a refused copy shows, hidden at first.
+        self.assertEqual(by_id["overlay-draft"][0], "button")
+        self.assertEqual(by_id["overlay-draft"][1].get("type"), "button")
+        self.assertIn("hidden", by_id["overlay-draft"][1])
+        self.assertEqual(by_id["overlay-draft-status"][0], "p")
+        self.assertIn("hidden", by_id["overlay-draft-status"][1])
+        self.assertEqual(by_id["overlay-draft-text"][0], "textarea")
+        self.assertIn("hidden", by_id["overlay-draft-text"][1])
+        self.assertIn("readonly", by_id["overlay-draft-text"][1])
+        self.assertIn(f'type="button" hidden>{post_build.DRAFT_COPY_LABEL}</button>', html)
+        unsent_rs = (REPO_ROOT / "web" / "src" / "unsent.rs").read_text(encoding="utf-8")
+        self.assertIn(f'const LABEL: &str = "{post_build.DRAFT_COPY_LABEL}";', unsent_rs)
 
         # Finding #22: exact single-source-of-truth match across index.html, crash.rs, and post_build.py.
         hint_match = re.search(r'<p id="overlay-hint"[^>]*>([^<]+)</p>', html)
