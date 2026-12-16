@@ -16,7 +16,7 @@ use super::{Free, INDENT, Row};
 use crate::app::App;
 use crate::model::Message;
 use crate::notes::{Note, NoteKind, NoteState, Notes};
-use crate::text::{truncate, width, wrap};
+use crate::text::{line_width, truncate, width, wrap};
 use crate::theme::{Role, Theme};
 
 /// In front of every row of a note.
@@ -186,7 +186,7 @@ pub(super) fn buttons(app: &App, message: &Message, lit: bool) -> Buttons {
 /// end before; none fit on the row that names the sender.
 pub(super) fn free_part(row: &Row, row_width: usize) -> (usize, usize) {
     match row.free {
-        Free::End => (row.line.width(), row_width),
+        Free::End => (line_width(&row.line), row_width),
         Free::Before { text, at } => (
             usize::from(text),
             usize::from(at).saturating_sub(GAP).min(row_width),

@@ -1,10 +1,29 @@
 //! Width-aware text helpers.
 
+use ratatui::buffer::CellWidth;
+use ratatui::text::Line;
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
 
+/// The columns `s` takes when ratatui draws it (`Buffer::set_stringn`): each character
+/// as the reader sees it (a grapheme) on its own, those holding a control character not
+/// at all. Measured as one string, unicode-width joins some neighbours into one column
+/// (Arabic lam-alef, letters with a joiner between them) that are drawn in two, so rows
+/// measured that way were wider than they seemed and lost their end to the clipping.
+/// The browser's grid draws ratatui's cells, so it agrees too.
 pub fn width(s: &str) -> usize {
-    UnicodeWidthStr::width(s)
+    if s.is_ascii() {
+        return s.bytes().filter(|byte| !byte.is_ascii_control()).count();
+    }
+    s.graphemes(true)
+        .filter(|grapheme| !grapheme.contains(char::is_control))
+        .map(|grapheme| usize::from(grapheme.cell_width()))
+        .sum()
+}
+
+/// The columns `line` takes when drawn: the [`width`] of each of its spans. (ratatui's
+/// own `Line::width` measures each span as one string; see [`width`].)
+pub fn line_width(line: &Line<'_>) -> usize {
+    line.spans.iter().map(|span| width(&span.content)).sum()
 }
 
 /// The characters kept on one character as it is drawn (a grapheme): combining marks,
@@ -374,6 +393,68 @@ mod tests {
         );
         assert_eq!(sanitize("abc\u{202e}def\u{2066}"), "abcdef");
         assert_eq!(sanitize_line("a\nb\tc"), "a b    c");
+    }
+
+    /// Text was measured as one string, where unicode-width joins lam-alef (and letters
+    /// with a joiner between them) into one column; ratatui draws them in two. Rows of
+    /// such text were wider than measured, and their end was cut off.
+    #[test]
+    fn widths_are_the_columns_ratatui_draws() {
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::Rect;
+        use ratatui::style::Style;
+        let drawn = |s: &str| {
+            let mut buffer = Buffer::empty(Rect::new(0, 0, 200, 1));
+            let (end, _) = buffer.set_stringn(0, 0, s, 200, Style::default());
+            usize::from(end)
+        };
+        for s in [
+            "plain",
+            "لا",
+            "سلام لا لا",
+            "א\u{200d}ל",
+            "日本語",
+            "e\u{0301}",
+            "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}",
+            "\u{1f1e9}\u{1f1ea}",
+            "\u{ff76}\u{ff9e}",
+            "a\u{200b}b",
+            "tab\there\r\n",
+            "",
+        ] {
+            assert_eq!(width(s), drawn(s), "{s:?}");
+        }
+        assert_eq!(width("لا"), 2);
+        let line = Line::from(vec!["ab".into(), "لا".into()]);
+        assert_eq!(line_width(&line), 4);
+    }
+
+    /// Wrapped to a row of 20 cells, each row of Arabic text is drawn whole on it.
+    #[test]
+    fn wrapped_arabic_text_is_drawn_whole() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        use ratatui::widgets::Paragraph;
+        let text = "لا ".repeat(50);
+        let rows = wrap(&text, 20);
+        let mut terminal = Terminal::new(TestBackend::new(20, rows.len() as u16)).unwrap();
+        terminal
+            .draw(|frame| {
+                let lines: Vec<Line> = rows.iter().map(|row| Line::from(row.as_str())).collect();
+                frame.render_widget(Paragraph::new(lines), frame.area());
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let mut shown = String::new();
+        for (y, row) in rows.iter().enumerate() {
+            let drawn: String = (0..20)
+                .map(|x| buffer[(x, y as u16)].symbol())
+                .collect::<String>();
+            assert_eq!(drawn.trim_end(), row.trim_end(), "row {y}");
+            shown.push_str(drawn.trim_end());
+            shown.push(' ');
+        }
+        assert_eq!(shown, text);
     }
 
     /// Marks stacked on one letter were all kept: one cell held any number of them, sent

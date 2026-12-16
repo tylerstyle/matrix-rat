@@ -22,7 +22,7 @@ use crate::matrix::{EmoteCatalog, is_valid_mxc};
 use crate::model::{Message, MsgKind, Room, RoomKind, SendState, Shield, ThreadSummary};
 use crate::previews::{Preview, PreviewStore};
 use crate::rich::{self, Format, Rich, Segment};
-use crate::text::{truncate, width, wrap};
+use crate::text::{line_width, truncate, width, wrap};
 use crate::theme::{Role, Theme};
 
 /// One screen row of the timeline.
@@ -82,7 +82,7 @@ struct AudioPart {
 impl std::fmt::Debug for Row {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Row")
-            .field("width", &self.line.width())
+            .field("width", &line_width(&self.line))
             .field("msg", &self.msg)
             .field("source", &self.source)
             .field("hits", &self.hits)
@@ -2392,7 +2392,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
                     }
                 }
                 // Over all of what the row said, and no further than its marker.
-                let pad = usize::from(left).saturating_sub(line.width());
+                let pad = usize::from(left).saturating_sub(line_width(line));
                 let mut over = line.clone();
                 over.spans.push(Span::raw(" ".repeat(pad)));
                 frame.render_widget(&over, Rect::new(rect.x, rect.y, left, 1));
@@ -2445,7 +2445,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
             && part.first
         {
             let start = (INDENT.len() as u16).min(rect.width);
-            let end = (line.width() as u16).clamp(start, rect.width);
+            let end = (line_width(line) as u16).clamp(start, rect.width);
             app.hits.add(
                 Rect::new(rect.x + start, rect.y, end - start, 1),
                 HitId::PlayMedia(row.source),

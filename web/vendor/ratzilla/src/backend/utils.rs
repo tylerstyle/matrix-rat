@@ -3,7 +3,10 @@ use crate::utils::{get_screen_size, get_window_size, is_mobile};
 use crate::{backend::color::ansi_to_rgb, error::Error};
 #[cfg(feature = "canvas")]
 use compact_str::{format_compact, CompactString};
-use ratatui::{buffer::Cell, style::Modifier};
+use ratatui::{
+    buffer::{Cell, CellWidth},
+    style::Modifier,
+};
 #[cfg(feature = "canvas")]
 use ratatui::{layout::Size, style::Color};
 #[cfg(feature = "canvas")]
@@ -467,6 +470,13 @@ pub(crate) fn create_canvas_in_element(
     parent.append_child(&element)?;
 
     Ok(canvas)
+}
+
+/// How many cells after `cell` its glyph covers, as ratatui counts them ([`CellWidth`]:
+/// wide glyphs, halfwidth sound marks, a forced width). Ratatui leaves those cells out of
+/// what it hands a backend, so the grid blanks them itself.
+pub fn covered_followers(cell: &Cell) -> u16 {
+    cell.cell_width().saturating_sub(1)
 }
 
 /// Checks if the given cell contains a braille character.

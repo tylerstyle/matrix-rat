@@ -67,3 +67,10 @@ When updating `ratzilla`, walk every entry below, drop any whose upstream condit
 - **Why:** Calling `set_text_content` on ~1,000 cells per scroll frame destroys and allocates ~1,000 DOM `Text` nodes per frame (spiking live DOM nodes to 14k–48k until GC); mutating the existing `Text` node in place keeps DOM node count constant and cuts text-scroll `rustDraw` time by ~27%.
 - **Upstream issue:** None tracked.
 - **Drop when:** Upstream updates existing child `Text` nodes via `nodeValue` / `CharacterData::set_data` and marks the grid `translate="no"`.
+
+## 8. Blank every cell a glyph covers, as ratatui's `CellWidth` counts them
+- **Files:** `src/backend/dom.rs` (lines 13–14, 443–469, 898–908), `src/backend/utils.rs` (lines 6–9, 475–480), `src/lib.rs` (line 36)
+- **What:** Replaced the follower check `symbol.len() > 1 && symbol.width() == 2` (unicode-width, one follower) in `DomBackend::draw` with a loop over `1..=covered_followers(cell)`, where the new `covered_followers` is `cell.cell_width() - 1` (ratatui's `CellWidth`: halfwidth katakana sound marks count one more column each, a `ForcedWidth` counts as given). Dropped the then unused `UnicodeWidthStr` import; exported `covered_followers` for native tests.
+- **Why:** Ratatui's `Buffer::diff` skips `cell_width() - 1` cells after a glyph, so a follower the grid did not blank kept its old text, while the terminal showed it empty (e.g. `ｶﾞ`: unicode-width 0.2.3 gives the sound mark a column, and `CellWidth` adds one more for it, so ratatui leaves two followers out where the grid blanked one).
+- **Upstream issue:** None tracked.
+- **Drop when:** Upstream blanks the followers of a wide cell by ratatui's `CellWidth` rather than by `UnicodeWidthStr::width() == 2`.

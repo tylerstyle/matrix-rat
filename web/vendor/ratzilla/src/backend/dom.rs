@@ -12,8 +12,6 @@ use ratatui::{
 };
 use web_sys::{wasm_bindgen::JsCast, window, Document, Element, HtmlElement, Node};
 
-use unicode_width::UnicodeWidthStr;
-
 use crate::{
     backend::{
         cell_sized::CellSized,
@@ -442,15 +440,20 @@ impl Backend for DomBackend {
                 }
             }
 
-            // don't display the next cell if a fullwidth glyph preceeds it
-            if symbol.len() > 1 && symbol.width() == 2 && x + 1 < self.size.width {
+            // Don't display the cells a wide glyph covers: as many as ratatui counts for it,
+            // which leaves them out of what it hands over (what was there would still show).
+            for follower in 1..=usize::from(covered_followers(cell)) {
+                if usize::from(x) + follower >= width {
+                    break;
+                }
+                let next_position = cell_position + follower;
                 if let (Some(next_elem), Some(next_prev), Some(next_sym)) = (
-                    self.cells.get(cell_position + 1),
-                    self.last_styles.get_mut(cell_position + 1),
-                    self.last_symbols.get_mut(cell_position + 1),
+                    self.cells.get(next_position),
+                    self.last_styles.get_mut(next_position),
+                    self.last_symbols.get_mut(next_position),
                 ) {
                     if !next_sym.is_empty() {
-                        if let Some(Some(text_node)) = self.text_nodes.get(cell_position + 1) {
+                        if let Some(Some(text_node)) = self.text_nodes.get(next_position) {
                             text_node.set_node_value(Some(""));
                         } else {
                             next_elem.set_text_content(Some(""));
@@ -891,6 +894,18 @@ mod tests {
         assert_eq!(cell_color(&terminal, 1), "rgb(70, 80, 90)");
         assert_eq!(terminal.backend().last_symbols[0], "X");
         assert_eq!(terminal.backend().last_symbols[1], "Y");
+
+        // 6. A halfwidth kana with its sound mark: ratatui's `CellWidth` counts the mark once
+        // more than unicode-width does, and every cell it covers is blanked.
+        let kana = "\u{ff76}\u{ff9e}";
+        render_row0(&mut terminal, kana, Color::Rgb(70, 80, 90));
+        assert_eq!(cell_text(&terminal, 0), kana);
+        let covered = covered_followers(&Cell::new(kana));
+        assert!(covered >= 1);
+        for x in 1..=covered {
+            assert_eq!(cell_text(&terminal, x), "");
+            assert_eq!(terminal.backend().last_symbols[usize::from(x)], "");
+        }
     }
 
     #[wasm_bindgen_test]
