@@ -1599,17 +1599,24 @@ fn pointer_up(
 }
 
 /// Wheel over the grid: pixel, line and page modes brought to signed whole lines. With
-/// Ctrl it is the browser's zoom.
+/// Ctrl it is the browser's zoom. Horizontal-only wheel events still prevent default so
+/// sideways trackpad swipes cannot trigger browser back/forward navigation.
 fn wheel(shell: &Rc<Shell>, term: &Element, scroll: &Cell<WheelScroll>, event: &WheelEvent) {
     if event.ctrl_key() || shell.stopped() {
         return;
     }
     let delta_y = event.delta_y();
-    if !delta_y.is_finite() || delta_y == 0.0 {
+    let delta_x = event.delta_x();
+    let has_y = delta_y.is_finite() && delta_y != 0.0;
+    let has_x = delta_x.is_finite() && delta_x != 0.0;
+    if !has_y && !has_x {
+        return;
+    }
+    event.prevent_default();
+    if !has_y {
         return;
     }
     shell.cancel_glide();
-    event.prevent_default();
     let Some(grid) = shell.grid(term) else {
         return;
     };

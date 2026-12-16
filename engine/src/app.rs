@@ -6381,7 +6381,7 @@ impl App {
                 self.note_draft();
             }
             InputEvent::Scroll { column, row, lines } => {
-                self.on_scroll(column, row, lines);
+                self.scroll_at(column, row, ScrollAmount::Lines(lines));
                 self.update_typing();
                 self.note_draft();
             }
@@ -7395,159 +7395,35 @@ impl App {
                     self.save_setting("sidebar_width", self.sidebar.width as i64);
                 }
             }
-            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
-                if matches!(
-                    self.modal,
-                    Some(
-                        Modal::Emoji(_)
-                            | Modal::Palette(_)
-                            | Modal::GlobalSearch(_)
-                            | Modal::RoomInfo(_)
-                            | Modal::Keybinds(_)
-                            | Modal::IgnoredUsers(_)
-                            | Modal::Pinned(_)
-                            | Modal::Sessions(_)
-                            | Modal::UserInfo(_)
-                            | Modal::Settings(_)
-                            | Modal::PollForm(_)
-                            | Modal::PollVote(_)
-                            | Modal::Stickers(_)
-                            | Modal::Details(_)
-                            | Modal::Threads(_)
-                            | Modal::Keywords(_)
-                            | Modal::Identities(_)
-                            | Modal::Saved(_)
-                            | Modal::Doctor(_)
-                            | Modal::Collect(_)
-                            | Modal::Gallery(_)
-                    )
-                ) =>
-            {
-                let delta = if mouse.kind == MouseEventKind::ScrollUp {
-                    -2
-                } else {
-                    2
-                };
-                match &mut self.modal {
-                    Some(Modal::Emoji(picker)) => picker.scroll_by(delta),
-                    Some(Modal::Palette(palette)) => palette.scroll_by(delta),
-                    Some(Modal::GlobalSearch(search)) => search.scroll_by(delta),
-                    Some(Modal::RoomInfo(_)) => self.manage_scroll(delta),
-                    Some(Modal::Keybinds(editor)) => editor.scroll_by(delta),
-                    Some(Modal::IgnoredUsers(_)) => self.scroll_ignored_users(delta),
-                    Some(Modal::Pinned(_)) => self.scroll_pinned(delta),
-                    Some(Modal::Sessions(popup)) => {
-                        if matches!(popup.stage, crate::devices::SessionStage::List) {
-                            popup.step(self.devices.sessions(), delta.signum());
-                        }
-                    }
-                    Some(Modal::UserInfo(_)) => self.scroll_user_info(delta),
-                    Some(Modal::PollForm(_) | Modal::PollVote(_)) => {
-                        self.scroll_poll_modal(delta);
-                    }
-                    Some(Modal::Stickers(_)) => self.scroll_stickers(delta),
-                    Some(Modal::Details(_)) => self.scroll_details(delta),
-                    Some(Modal::Threads(_)) => self.scroll_threads(delta),
-                    Some(Modal::Keywords(_)) => self.scroll_keywords(delta),
-                    Some(Modal::Identities(popup)) => popup.scroll_by(delta),
-                    Some(Modal::Saved(_)) => self.scroll_saved(delta),
-                    Some(Modal::Doctor(_)) => self.scroll_doctor(delta),
-                    Some(Modal::Collect(_)) => self.scroll_collect(delta),
-                    Some(Modal::Gallery(_)) => self.scroll_gallery(delta),
-                    // Row by row: the list follows the selected row. Not while a
-                    // value is being typed.
-                    Some(Modal::Settings(menu)) if menu.editing.is_none() => {
-                        menu.step(delta.signum());
-                    }
-                    _ => {}
-                }
-                self.dirty = true;
-            }
-            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
-                if matches!(
-                    self.modal,
-                    Some(Modal::New(ref popup)) if popup.stage == crate::manage::Stage::Browse
-                ) =>
-            {
-                let delta = if mouse.kind == MouseEventKind::ScrollUp {
-                    -1
-                } else {
-                    1
-                };
-                self.scroll_dir_browse(delta);
-                self.dirty = true;
-            }
-            // In the find bar the wheel goes from match to match, wherever the pointer
-            // is: the bar owns the keyboard in the same way.
-            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
-                if matches!(self.modal, Some(Modal::Search(_))) =>
-            {
-                self.search_step(mouse.kind == MouseEventKind::ScrollUp);
-                self.dirty = true;
-            }
-            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
-                if self.help_open && self.modal.is_none() =>
-            {
-                self.help_scroll = if mouse.kind == MouseEventKind::ScrollUp {
-                    self.help_scroll.saturating_sub(2)
-                } else {
-                    self.help_scroll + 2
-                };
-                self.dirty = true;
-            }
-            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
-                if !self.help_open
-                    && self.modal.is_none()
-                    && !self.images.viewer_open()
-                    && !self.video_open() =>
-            {
-                let up = mouse.kind == MouseEventKind::ScrollUp;
-                // The wheel scrolls what is under the pointer, wherever the focus is.
-                match self.hits.pane_at(mouse.column, mouse.row) {
-                    Some(Pane::Timeline) => {
-                        self.cancel_pending_jump();
-                        self.timeline.older_armed |= up;
-                        self.timeline.newer_armed |= !up;
-                        self.timeline.scroll = if up {
-                            self.timeline.scroll + WHEEL_LINES
-                        } else {
-                            self.timeline.scroll.saturating_sub(WHEEL_LINES)
-                        };
-                    }
-                    Some(Pane::Sidebar) => {
-                        self.cancel_pending_jump();
-                        // A room at a time, also when rooms take two lines.
-                        let step = if self.room_previews { 2 } else { 1 };
-                        self.sidebar.scroll = if up {
-                            self.sidebar.scroll.saturating_sub(step)
-                        } else {
-                            self.sidebar.scroll + step
-                        };
-                    }
-                    _ => {}
-                }
-                self.dirty = true;
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                self.scroll_at(
+                    mouse.column,
+                    mouse.row,
+                    ScrollAmount::Notch {
+                        up: mouse.kind == MouseEventKind::ScrollUp,
+                    },
+                );
             }
             _ => {}
         }
     }
 
-    /// Exact line-counted vertical scroll (browser wheel, 1:1 touch drag, and touch
-    /// inertia glide). Positive `lines` scrolls down; negative `lines` scrolls up.
-    fn on_scroll(&mut self, column: u16, row: u16, lines: i16) {
-        if lines == 0 {
+    /// Unified vertical scroll dispatch shared by terminal wheel notches
+    /// ([`MouseEventKind::ScrollUp`] / [`MouseEventKind::ScrollDown`]) and exact browser
+    /// line-counted scrolls ([`InputEvent::Scroll`]).
+    fn scroll_at(&mut self, column: u16, row: u16, amount: ScrollAmount) {
+        if matches!(amount, ScrollAmount::Lines(0)) {
             return;
         }
-        let delta = isize::from(lines);
-        let up = lines < 0;
-        let step_abs = usize::from(lines.unsigned_abs());
+        let up = amount.is_up();
         if let Some(Modal::Menu(menu)) = &mut self.modal {
             // A menu taller than the window scrolls with its selection.
             if let Some(last) = menu.items.len().checked_sub(1) {
+                let step = amount.abs_lines(1);
                 let to = if up {
-                    menu.selected.saturating_sub(step_abs)
+                    menu.selected.saturating_sub(step)
                 } else {
-                    menu.selected.saturating_add(step_abs).min(last)
+                    menu.selected.saturating_add(step).min(last)
                 };
                 menu.select(to);
                 self.dirty = true;
@@ -7580,6 +7456,7 @@ impl App {
                     | Modal::Gallery(_)
             )
         ) {
+            let delta = amount.delta(2);
             match &mut self.modal {
                 Some(Modal::Emoji(picker)) => picker.scroll_by(delta),
                 Some(Modal::Palette(palette)) => palette.scroll_by(delta),
@@ -7606,6 +7483,8 @@ impl App {
                 Some(Modal::Doctor(_)) => self.scroll_doctor(delta),
                 Some(Modal::Collect(_)) => self.scroll_collect(delta),
                 Some(Modal::Gallery(_)) => self.scroll_gallery(delta),
+                // Row by row: the list follows the selected row. Not while a
+                // value is being typed.
                 Some(Modal::Settings(menu)) if menu.editing.is_none() => {
                     menu.step(delta.signum());
                 }
@@ -7618,20 +7497,23 @@ impl App {
             self.modal,
             Some(Modal::New(ref popup)) if popup.stage == crate::manage::Stage::Browse
         ) {
-            self.scroll_dir_browse(delta.signum());
+            self.scroll_dir_browse(amount.delta(1).signum());
             self.dirty = true;
             return;
         }
+        // In the find bar the wheel goes from match to match, wherever the pointer
+        // is: the bar owns the keyboard in the same way.
         if matches!(self.modal, Some(Modal::Search(_))) {
             self.search_step(up);
             self.dirty = true;
             return;
         }
         if self.help_open && self.modal.is_none() {
+            let step = amount.abs_lines(2);
             self.help_scroll = if up {
-                self.help_scroll.saturating_sub(step_abs)
+                self.help_scroll.saturating_sub(step)
             } else {
-                self.help_scroll.saturating_add(step_abs)
+                self.help_scroll.saturating_add(step)
             };
             self.dirty = true;
             return;
@@ -7641,24 +7523,29 @@ impl App {
             && !self.images.viewer_open()
             && !self.video_open()
         {
+            // The wheel scrolls what is under the pointer, wherever the focus is.
             match self.hits.pane_at(column, row) {
                 Some(Pane::Timeline) => {
+                    let step = amount.abs_lines(WHEEL_LINES);
                     self.cancel_pending_jump();
                     self.timeline.older_armed |= up;
                     self.timeline.newer_armed |= !up;
                     self.timeline.scroll = if up {
-                        self.timeline.scroll.saturating_add(step_abs)
+                        self.timeline.scroll.saturating_add(step)
                     } else {
-                        self.timeline.scroll.saturating_sub(step_abs)
+                        self.timeline.scroll.saturating_sub(step)
                     };
                     self.dirty = true;
                 }
                 Some(Pane::Sidebar) => {
+                    // A room at a time on a wheel notch, also when rooms take two lines.
+                    let notch = if self.room_previews { 2 } else { 1 };
+                    let step = amount.abs_lines(notch);
                     self.cancel_pending_jump();
                     self.sidebar.scroll = if up {
-                        self.sidebar.scroll.saturating_sub(step_abs)
+                        self.sidebar.scroll.saturating_sub(step)
                     } else {
-                        self.sidebar.scroll.saturating_add(step_abs)
+                        self.sidebar.scroll.saturating_add(step)
                     };
                     self.dirty = true;
                 }
@@ -15401,5 +15288,65 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         }));
         assert_eq!(app.timeline.scroll, WHEEL_LINES);
+
+        // Unified `scroll_at` scrolls popups (e.g. command palette) for both inputs.
+        app.open_palette();
+        let palette_scroll = |app: &App| -> usize {
+            match &app.modal {
+                Some(Modal::Palette(p)) => p.scroll,
+                _ => panic!("expected Palette modal"),
+            }
+        };
+        assert_eq!(palette_scroll(&app), 0);
+        app.on_event(InputEvent::Scroll {
+            column: tl_col,
+            row,
+            lines: 1,
+        });
+        assert_eq!(palette_scroll(&app), 1);
+        app.on_event(InputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: tl_col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert_eq!(palette_scroll(&app), 3);
+    }
+}
+
+/// Step specification for [`App::scroll_at`]: either a discrete terminal wheel notch
+/// (using each target's default step) or an exact signed browser line count.
+#[derive(Clone, Copy)]
+enum ScrollAmount {
+    Notch { up: bool },
+    Lines(i16),
+}
+
+impl ScrollAmount {
+    fn is_up(self) -> bool {
+        match self {
+            Self::Notch { up } => up,
+            Self::Lines(lines) => lines < 0,
+        }
+    }
+
+    fn delta(self, notch_step: isize) -> isize {
+        match self {
+            Self::Notch { up } => {
+                if up {
+                    -notch_step
+                } else {
+                    notch_step
+                }
+            }
+            Self::Lines(lines) => isize::from(lines),
+        }
+    }
+
+    fn abs_lines(self, notch_step: usize) -> usize {
+        match self {
+            Self::Notch { .. } => notch_step,
+            Self::Lines(lines) => usize::from(lines.unsigned_abs()),
+        }
     }
 }
