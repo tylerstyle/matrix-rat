@@ -173,12 +173,38 @@ pub fn read_whole(size: u64) -> bool {
     size <= matrix_rat_engine::engine::BIG_FILE
 }
 
+/// Outcome of probing a leading [`IMAGE_HEADER_SLICE_BYTES`] header slice before reading
+/// a file whole into wasm memory (`H3-7`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeaderProbe {
+    /// Header was parsed (thumbnail extracted, thumbnail not needed, or browser decode
+    /// failed/timed out). Never retry with the full file resident in wasm memory.
+    Resolved,
+    /// Image header was not found inside the leading 256 KiB slice (e.g. JPEG with large
+    /// APPn metadata before SOF); retry once on full bytes if the file is larger than
+    /// [`IMAGE_HEADER_SLICE_BYTES`].
+    HeaderMissing,
+}
+
+/// Whether `read_batch` should fall back to scanning full in-memory bytes for a small
+/// version box (`H3-7`): only when the pre-read 256 KiB probe missed the header and the
+/// file is actually larger than 256 KiB.
+pub fn should_retry_image_small(probe: HeaderProbe, is_video: bool, data_len: u64) -> bool {
+    !is_video && probe == HeaderProbe::HeaderMissing && data_len > IMAGE_HEADER_SLICE_BYTES
+}
+
 /// Cumulative byte budget deciding whether each file in a picked/dropped/pasted batch
 /// may be read whole into wasm memory or should spill over to `Source::Picked`.
+///
+/// Monotonic once a non-avatar file spills (`spilled = true`) so smaller files later in
+/// the same batch spill too rather than overtaking earlier spilled files (`H3-2`), and
+/// supports live re-syncing of `existing` bytes before each `arrayBuffer()` (`H3-4`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BatchMemoryBudget {
-    used: u64,
+    existing: u64,
+    batch_read: u64,
     limit: u64,
+    spilled: bool,
 }
 
 impl BatchMemoryBudget {
@@ -186,30 +212,57 @@ impl BatchMemoryBudget {
     /// pending/in-flight browser attachments.
     pub fn new(existing_bytes: u64) -> Self {
         Self {
-            used: existing_bytes,
+            existing: existing_bytes,
+            batch_read: 0,
             limit: MAX_WHOLE_BATCH_BYTES,
+            spilled: false,
         }
+    }
+
+    /// Refreshes the live count of bytes held in wasm memory by other pending/in-flight
+    /// attachments (e.g. a voice note that finished while a previous file's thumbnail was
+    /// extracting; `H3-4`).
+    pub fn sync_existing(&mut self, live_existing: u64) {
+        self.existing = live_existing;
     }
 
     /// Returns `true` and reserves `size` bytes if a file of `size` bytes fits both the
     /// single-file [`read_whole`] threshold and the cumulative batch budget; otherwise
     /// returns `false` so the caller keeps it as `Source::Picked` without calling
-    /// `File.arrayBuffer()`.
-    pub fn take_whole(&mut self, size: u64) -> bool {
+    /// `File.arrayBuffer()`. In avatar-picker mode (`picking_avatar == true`), a single
+    /// `<= BIG_FILE` picture always reads whole because avatar fields require bytes.
+    pub fn take_whole(&mut self, size: u64, picking_avatar: bool) -> bool {
         if !read_whole(size) {
+            if !picking_avatar {
+                self.spilled = true;
+            }
             return false;
         }
-        let next = self.used.saturating_add(size);
+        if picking_avatar {
+            return true;
+        }
+        if self.spilled {
+            return false;
+        }
+        let next = self.used().saturating_add(size);
         if next > self.limit {
+            self.spilled = true;
             return false;
         }
-        self.used = next;
+        self.batch_read = self.batch_read.saturating_add(size);
         true
     }
 
-    /// Bytes currently accounted for against the budget.
+    /// Releases a reservation when a file grew past [`read_whole`] between `File.size()`
+    /// and `arrayBuffer()` and was spilled without copying into wasm memory.
+    pub fn release_grown_spill(&mut self, reserved_size: u64) {
+        self.batch_read = self.batch_read.saturating_sub(reserved_size);
+        self.spilled = true;
+    }
+
+    /// Bytes currently accounted for against the budget (`existing + batch_read`).
     pub fn used(&self) -> u64 {
-        self.used
+        self.existing.saturating_add(self.batch_read)
     }
 }
 
@@ -395,27 +448,71 @@ mod tests {
     }
 
     #[test]
-    fn batch_memory_budget_spills_multi_file_overflow_to_picked() {
+    fn batch_memory_budget_spills_multi_file_overflow_monotonically_and_handles_live_resync() {
         let mut budget = BatchMemoryBudget::new(0);
         // Four 5 MB photos fit inside the 20 MB whole-read budget.
         for i in 1..=4 {
-            assert!(budget.take_whole(5_000_000), "file {i} should fit");
+            assert!(budget.take_whole(5_000_000, false), "file {i} should fit");
         }
         assert_eq!(budget.used(), 20_000_000);
         // The 5th 5 MB photo spills to `Source::Picked` instead of growing wasm RAM.
-        assert!(!budget.take_whole(5_000_000));
+        assert!(!budget.take_whole(5_000_000, false));
         assert_eq!(budget.used(), 20_000_000);
 
-        // Pre-existing composer bytes reduce the remaining room for new batches.
+        // Monotonic spill: once a file in a batch spills, a smaller file after it also
+        // spills so pick order is preserved without overtaking (`H3-2`).
         let mut partial = BatchMemoryBudget::new(15_000_000);
-        assert!(!partial.take_whole(6_000_000));
-        assert!(partial.take_whole(5_000_000));
-        assert!(!partial.take_whole(1));
+        assert!(!partial.take_whole(6_000_000, false));
+        assert!(!partial.take_whole(1_000_000, false));
 
-        // Files above BIG_FILE never read whole even on an empty budget.
-        let mut fresh = BatchMemoryBudget::new(0);
-        assert!(!fresh.take_whole(BIG_FILE + 1));
-        assert_eq!(fresh.used(), 0);
+        // Live re-sync: a concurrent voice note (15 MB) arriving mid-batch causes the
+        // next 6 MB file to spill instead of reading whole and being dropped (`H3-4`).
+        let mut live = BatchMemoryBudget::new(0);
+        assert!(live.take_whole(4_000_000, false));
+        live.sync_existing(15_000_000);
+        assert_eq!(live.used(), 19_000_000);
+        assert!(!live.take_whole(6_000_000, false));
+
+        // Fail-closed existing = u64::MAX (when app borrow fails) always spills.
+        let mut closed = BatchMemoryBudget::new(u64::MAX);
+        assert!(!closed.take_whole(1024, false));
+
+        // Avatar mode reads a <= BIG_FILE picture whole even if composer bytes are full,
+        // while still refusing > BIG_FILE.
+        assert!(closed.take_whole(BIG_FILE, true));
+        assert!(!closed.take_whole(BIG_FILE + 1, true));
+
+        // Grown-past-BIG_FILE release frees the reservation and marks the batch spilled.
+        let mut grown = BatchMemoryBudget::new(0);
+        assert!(grown.take_whole(10_000_000, false));
+        assert_eq!(grown.used(), 10_000_000);
+        grown.release_grown_spill(10_000_000);
+        assert_eq!(grown.used(), 0);
+        assert!(!grown.take_whole(1_000, false));
+    }
+
+    #[test]
+    fn image_small_retry_only_runs_when_header_missing_past_slice_cap() {
+        assert!(!should_retry_image_small(
+            HeaderProbe::Resolved,
+            false,
+            10_000_000
+        ));
+        assert!(!should_retry_image_small(
+            HeaderProbe::HeaderMissing,
+            true,
+            10_000_000
+        ));
+        assert!(!should_retry_image_small(
+            HeaderProbe::HeaderMissing,
+            false,
+            IMAGE_HEADER_SLICE_BYTES
+        ));
+        assert!(should_retry_image_small(
+            HeaderProbe::HeaderMissing,
+            false,
+            IMAGE_HEADER_SLICE_BYTES + 1
+        ));
     }
 
     #[test]

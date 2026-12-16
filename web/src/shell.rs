@@ -859,11 +859,13 @@ impl Shell {
     }
 
     /// Bytes currently held in wasm memory by pending/in-flight browser attachments
-    /// (`App::pending_browser_bytes`). Defaults to 0 if the app is busy.
+    /// (`App::pending_browser_bytes`). Fails closed to `u64::MAX` if the app is busy so
+    /// incoming files spill safely to `Source::Picked` instead of being read whole and
+    /// later refused (`H3-4`).
     pub(crate) fn pending_browser_bytes(&self) -> u64 {
         self.app
             .try_borrow()
-            .map_or(0, |app| app.pending_browser_bytes())
+            .map_or(u64::MAX, |app| app.pending_browser_bytes())
     }
 
     /// Whether an avatar picker modal is open (`App::picking_avatar`), in which case a

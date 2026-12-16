@@ -223,6 +223,9 @@ struct HeldFile {
     /// Its type as it was given (the browser's `File.type`), maybe empty: a hint only.
     mime: String,
     size: u64,
+    /// Snapshot of `File.lastModified` (ms since epoch) from the browser picker so picking
+    /// the same spilled file twice is caught as already attached.
+    last_modified: Option<i64>,
     /// What the browser found of a video (its size, length and a poster frame).
     video: Option<VideoMeta>,
     /// A large picture's small version, made by the browser before spilling a `<= BIG_FILE`
@@ -266,12 +269,17 @@ impl PickedFile {
         video: Option<VideoMeta>,
         small: Option<BrowserThumbnail>,
     ) -> Self {
+        let last_modified = {
+            let lm = file.last_modified();
+            lm.is_finite().then_some(lm.trunc() as i64)
+        };
         let id = held::keep(file);
         Self(Arc::new(HeldFile {
             id,
             name,
             mime,
             size,
+            last_modified,
             video,
             small,
         }))
@@ -285,6 +293,7 @@ impl PickedFile {
             name: name.to_owned(),
             mime: mime.to_owned(),
             size: bytes.len() as u64,
+            last_modified: None,
             video: None,
             small: None,
             bytes: bytes.into(),
@@ -300,9 +309,26 @@ impl PickedFile {
             name: name.to_owned(),
             mime: mime.to_owned(),
             size,
+            last_modified: None,
             video: None,
             small: None,
             bytes: Vec::new().into(),
+        }))
+    }
+
+    /// The same, with a `last_modified` timestamp (ms since epoch) for duplicate tests.
+    #[cfg(test)]
+    pub(crate) fn with_last_modified(self, last_modified: i64) -> Self {
+        let held = &self.0;
+        Self(Arc::new(HeldFile {
+            id: held::next(),
+            name: held.name.clone(),
+            mime: held.mime.clone(),
+            size: held.size,
+            last_modified: Some(last_modified),
+            video: held.video.clone(),
+            small: held.small.clone(),
+            bytes: Arc::clone(&held.bytes),
         }))
     }
 
@@ -315,6 +341,7 @@ impl PickedFile {
             name: held.name.clone(),
             mime: held.mime.clone(),
             size: held.size,
+            last_modified: held.last_modified,
             video: Some(video),
             small: held.small.clone(),
             bytes: Arc::clone(&held.bytes),
@@ -330,10 +357,15 @@ impl PickedFile {
             name: held.name.clone(),
             mime: held.mime.clone(),
             size: held.size,
+            last_modified: held.last_modified,
             video: held.video.clone(),
             small: Some(small),
             bytes: Arc::clone(&held.bytes),
         }))
+    }
+
+    pub fn last_modified(&self) -> Option<i64> {
+        self.0.last_modified
     }
 
     /// Its number: the same for every clone.

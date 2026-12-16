@@ -273,7 +273,9 @@ impl App {
     /// shell to spill additional picked files to `Source::Picked` before reading them
     /// whole into wasm linear memory.
     pub fn pending_browser_bytes(&self) -> u64 {
-        self.attach.in_memory_bytes()
+        self.attach
+            .in_memory_bytes()
+            .saturating_add(self.big_uploads.deferred_in_memory_bytes())
     }
 
     /// A send was handed to the worker and not answered yet: at the end, the shell
@@ -331,10 +333,12 @@ impl App {
                 Source::Path(_) | Source::Picked(_) => None,
             };
             let waiting = self.attach.pending.entry(scope.clone()).or_default();
-            // The same file, or a video converted from it.
+            // The same file (including when the second pick spilled past the in-memory
+            // batch budget to `Source::Picked`), or a video converted from it.
             let converted = &self.attach.converted;
             let same = |other: &Chosen| {
                 other.source == file.source
+                    || same_picked_attachment(other, &file)
                     || converted.iter().any(|kept| kept.made_of(other, &file))
             };
             if waiting.iter().any(same) {
@@ -672,49 +676,88 @@ impl App {
             }
         }
 
-        // Big files the page holds go around the send queue, each on its own
-        // (`app::big_upload`); the others through it, together. The caption and the
-        // reply go with the first file of all, whichever way it goes.
-        let (big, queued): (Vec<Chosen>, Vec<Chosen>) = files
-            .iter()
-            .cloned()
-            .partition(|file| matches!(file.source, Source::Picked(_)));
-        let big_first = files
-            .first()
-            .is_some_and(|file| matches!(file.source, Source::Picked(_)));
-        let (big_caption, big_reply, caption, reply_to) = if big_first {
-            (caption, reply_to, None, None)
-        } else {
-            (None, None, caption, reply_to)
-        };
-        let handed_text = if big_first {
-            String::new()
-        } else {
-            self.composer.text().to_owned()
-        };
+        // Send files in exact pick order (`H3-1`, `H3-2`): contiguous in-memory runs go
+        // through the send queue (`SendFiles`), while `Source::Picked` files go one at a
+        // time via `app::big_upload`. A `Picked` file waits for any preceding `SendFiles`
+        // run, and an in-memory run picked after a `Picked` file waits for that upload so
+        // messages land in the conversation in the exact order chosen.
+        let raw_text = self.composer.text().to_owned();
         if self.matrix.is_some() {
             if let Some(open) = self.open_index() {
                 self.clear_marked_unread(open);
             }
-            if !queued.is_empty() {
-                self.attach.sends += 1;
-                self.send_matrix(MatrixCmd::SendFiles {
-                    send: self.attach.sends,
-                    room_id: room_id.clone(),
-                    // A recording of ours goes as a voice message, any other file as
-                    // what it is.
-                    files: queued
+            let mut next_caption = caption;
+            let mut next_reply = reply_to;
+            let mut first_group = true;
+            let mut last_send: Option<u64> = None;
+            let mut last_upload: Option<u64> = None;
+            let mut idx = 0usize;
+            while idx < files.len() {
+                if matches!(files[idx].source, Source::Picked(_)) {
+                    let cap = next_caption.take();
+                    let rep = next_reply.take();
+                    first_group = false;
+                    if let Some(id) = self.queue_big_upload(&scope, &files[idx], cap, rep, last_send)
+                    {
+                        last_upload = Some(id);
+                    }
+                    idx += 1;
+                } else {
+                    let start = idx;
+                    while idx < files.len() && !matches!(files[idx].source, Source::Picked(_)) {
+                        idx += 1;
+                    }
+                    let group: Vec<Chosen> = files[start..idx].to_vec();
+                    let outgoing: Vec<crate::matrix::OutgoingFile> = group
                         .iter()
                         .map(|file| crate::matrix::OutgoingFile {
                             source: file.source.clone(),
                             voice: self.attach.voice(file).map(|voice| voice.meta()),
                         })
-                        .collect(),
-                    caption,
-                    reply_to,
-                });
+                        .collect();
+                    let cap = next_caption.take();
+                    let rep = next_reply.take();
+                    let handed_text = if first_group {
+                        raw_text.clone()
+                    } else {
+                        String::new()
+                    };
+                    first_group = false;
+                    self.attach.sends += 1;
+                    let send_id = self.attach.sends;
+                    last_send = Some(send_id);
+                    if let Some(after_upload) = last_upload {
+                        self.defer_small_send(super::big_upload::DeferredSend {
+                            after_upload,
+                            send_id,
+                            scope: scope.clone(),
+                            files: group,
+                            outgoing,
+                            text: handed_text,
+                            caption: cap,
+                            reply_to: rep,
+                        });
+                    } else {
+                        self.send_matrix(MatrixCmd::SendFiles {
+                            send: send_id,
+                            room_id: room_id.clone(),
+                            files: outgoing,
+                            caption: cap,
+                            reply_to: rep,
+                        });
+                        self.attach.handed.insert(
+                            send_id,
+                            Handed {
+                                scope: scope.clone(),
+                                files: group,
+                                text: handed_text,
+                            },
+                        );
+                    }
+                }
             }
-            self.start_big_uploads(&scope, &big, big_caption, big_reply);
+            self.pump_big_uploads();
+            self.show_big_uploads();
         } else {
             // Demo mode: everything happens locally.
             let replied = match self.compose_mode {
@@ -748,16 +791,6 @@ impl App {
         }
         self.stop_draft_audio();
         self.attach.pending.remove(&scope);
-        if self.matrix.is_some() && !queued.is_empty() {
-            // What comes back if none of it can be sent: the text only if it was their
-            // caption.
-            let handed = Handed {
-                scope,
-                files: queued,
-                text: handed_text,
-            };
-            self.attach.handed.insert(self.attach.sends, handed);
-        }
         // In the demo a pasted picture has been "sent" now; else it waits for the answer.
         self.attach.sweep();
         self.composer.take();
@@ -771,6 +804,38 @@ impl App {
             self.timeline.scroll = 0;
         }
         true
+    }
+
+    /// Dispatches a deferred in-memory `SendFiles` batch once its preceding big upload
+    /// settles (`H3-2`).
+    pub(super) fn dispatch_deferred_send(&mut self, item: super::big_upload::DeferredSend) {
+        if self.logged_out || !self.rooms.iter().any(|room| room.id == item.scope.0) {
+            self.on_big_upload_send_finished(item.send_id);
+            return;
+        }
+        let send_cmd = MatrixCmd::SendFiles {
+            send: item.send_id,
+            room_id: item.scope.0.clone(),
+            files: item.outgoing,
+            caption: item.caption,
+            reply_to: item.reply_to,
+        };
+        let command = match &item.scope.1 {
+            Some(root) => MatrixCmd::InThread {
+                root: root.clone(),
+                command: Box::new(send_cmd),
+            },
+            None => send_cmd,
+        };
+        self.send_matrix(command);
+        self.attach.handed.insert(
+            item.send_id,
+            Handed {
+                scope: item.scope,
+                files: item.files,
+                text: item.text,
+            },
+        );
     }
 
     /// The worker could not send the first of a send's files, the one the caption (and a
@@ -803,6 +868,7 @@ impl App {
         // After the files are back: a pasted picture among them stays.
         self.attach.sweep();
         self.show_toast(format!("{reason}. Nothing was sent"));
+        self.on_big_upload_send_finished(send);
     }
 
     /// The worker has read the files of a send and needs them no more: pasted pictures
@@ -810,6 +876,22 @@ impl App {
     pub(super) fn on_files_sent(&mut self, send: u64) {
         self.attach.handed.remove(&send);
         self.attach.sweep();
+        self.on_big_upload_send_finished(send);
+    }
+}
+
+/// Catches duplicate browser picks even when one or both copies spilled past the in-memory
+/// batch budget to `Source::Picked` (`H3-8`).
+fn same_picked_attachment(a: &Chosen, b: &Chosen) -> bool {
+    if a.name != b.name || a.size != b.size {
+        return false;
+    }
+    match (&a.source, &b.source) {
+        (Source::Picked(pa), Source::Picked(pb)) => pa.last_modified() == pb.last_modified(),
+        (Source::Picked(_), Source::Bytes { .. }) | (Source::Bytes { .. }, Source::Picked(_)) => {
+            true
+        }
+        _ => false,
     }
 }
 
@@ -1801,5 +1883,70 @@ mod tests {
         };
         assert_eq!(app.attach_files(vec![picked]), 1);
         assert_eq!(app.pending_browser_bytes(), 32 * 1024 * 1024);
+    }
+
+    #[test]
+    fn picking_same_file_twice_is_caught_even_after_spilling_to_picked() {
+        let (mut app, _) = connected();
+        app.set_platform(crate::platform::Platform::BrowserDesktop);
+
+        // First pick fits in memory as Source::Bytes (12 MB).
+        let size = 12_000_000u64;
+        let first = Chosen {
+            source: Source::Bytes {
+                name: "photo.jpg".to_owned(),
+                mime: "image/jpeg".to_owned(),
+                data: vec![0x42u8; size as usize].into(),
+                video: None,
+                small: None,
+            },
+            name: "photo.jpg".to_owned(),
+            size,
+        };
+        assert_eq!(app.attach_files(vec![first]), 1);
+
+        // Second pick of the exact same photo spills to Source::Picked -> still caught.
+        let spilled_dup = Chosen {
+            source: Source::Picked(
+                PickedFile::sized("photo.jpg", "image/jpeg", size).with_last_modified(1_700_000),
+            ),
+            name: "photo.jpg".to_owned(),
+            size,
+        };
+        assert_eq!(app.attach_files(vec![spilled_dup]), 0);
+        assert!(
+            toast(&app).contains("already attached"),
+            "{}",
+            toast(&app)
+        );
+
+        // Two spilled picks with same name, size, and last_modified -> caught.
+        let video_a = Chosen {
+            source: Source::Picked(
+                PickedFile::sized("clip.mp4", "video/mp4", 25_000_000)
+                    .with_last_modified(1_700_001),
+            ),
+            name: "clip.mp4".to_owned(),
+            size: 25_000_000,
+        };
+        let video_b = Chosen {
+            source: Source::Picked(
+                PickedFile::sized("clip.mp4", "video/mp4", 25_000_000)
+                    .with_last_modified(1_700_001),
+            ),
+            name: "clip.mp4".to_owned(),
+            size: 25_000_000,
+        };
+        let video_different_time = Chosen {
+            source: Source::Picked(
+                PickedFile::sized("clip.mp4", "video/mp4", 25_000_000)
+                    .with_last_modified(1_700_999),
+            ),
+            name: "clip.mp4".to_owned(),
+            size: 25_000_000,
+        };
+        assert_eq!(app.attach_files(vec![video_a]), 1);
+        assert_eq!(app.attach_files(vec![video_b]), 0);
+        assert_eq!(app.attach_files(vec![video_different_time]), 1);
     }
 }

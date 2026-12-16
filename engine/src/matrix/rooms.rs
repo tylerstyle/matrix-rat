@@ -34,21 +34,24 @@ use crate::model::ItemRef;
 use crate::rt::{self, JoinHandle};
 use crate::time::Instant;
 
+/// Returns `(max_timelines, idle_expiry)` for the worker's room-timeline cache. Tighter
+/// on wasm32 so a phone tab keeps fewer SDK room event caches resident at once (`A1-3`).
+const fn timeline_cache_limits(browser: bool) -> (usize, Duration) {
+    if browser {
+        (3, Duration::from_secs(5 * 60))
+    } else {
+        (6, Duration::from_secs(20 * 60))
+    }
+}
+
 /// Recently used timelines stay alive so going back to a room is instant and keeps the
-/// history that was already loaded. Tighter on wasm32 so a phone tab keeps fewer SDK
-/// room event caches resident at once.
-#[cfg(not(target_family = "wasm"))]
-const KEEP_TIMELINES: usize = 6;
-#[cfg(target_family = "wasm")]
-const KEEP_TIMELINES: usize = 3;
+/// history that was already loaded.
+const KEEP_TIMELINES: usize = timeline_cache_limits(cfg!(target_family = "wasm")).0;
 /// A cached timeline that was not used for this long, and is not shown, is dropped: it
 /// holds about 6 KB per message it has loaded (its items, and the SDK's event cache of
 /// the room, which cannot shrink while a timeline listens to it). The room's events
 /// stay in the store; opened again, it starts from its latest ones and pages back.
-#[cfg(not(target_family = "wasm"))]
-const IDLE_TIMELINE: Duration = Duration::from_secs(20 * 60);
-#[cfg(target_family = "wasm")]
-const IDLE_TIMELINE: Duration = Duration::from_secs(5 * 60);
+const IDLE_TIMELINE: Duration = timeline_cache_limits(cfg!(target_family = "wasm")).1;
 const PAGE: u16 = 40;
 /// At a shutdown, the changes commands left running (a message on its way to the send
 /// queue, a reaction) are waited for this long at most. Stopping the sync (up to two
@@ -9340,6 +9343,20 @@ mod tests {
         alice.cleanup(&cleanup_rooms).await;
         if let Err(payload) = outcome {
             std::panic::resume_unwind(payload);
+        }
+    }
+
+    #[test]
+    fn timeline_cache_limits_are_tighter_on_browser_than_native() {
+        assert_eq!(timeline_cache_limits(true), (3, Duration::from_secs(5 * 60)));
+        assert_eq!(
+            timeline_cache_limits(false),
+            (6, Duration::from_secs(20 * 60))
+        );
+        #[cfg(not(target_family = "wasm"))]
+        {
+            assert_eq!(KEEP_TIMELINES, 6);
+            assert_eq!(IDLE_TIMELINE, Duration::from_secs(20 * 60));
         }
     }
 }

@@ -4031,24 +4031,22 @@ impl App {
     }
 
     const MAX_ROOM_HISTORY: usize = 32;
-    /// Maximum number of rooms whose `Room::messages` vectors stay populated in memory
-    /// (matching the worker's `KEEP_TIMELINES`: 3 on browser, 6 on terminal).
+    /// Maximum number of rooms whose `Room::messages` vectors stay populated in browser
+    /// memory (matching the worker's `KEEP_TIMELINES = 3` on wasm32). Native terminals
+    /// retain room messages across switches so reopening a room shows its cached lines
+    /// immediately while the worker refreshes (`H3-6`).
     const BROWSER_KEPT_ROOM_MESSAGES: usize = 3;
-    const NATIVE_KEPT_ROOM_MESSAGES: usize = 6;
 
-    /// Evicts cached `Room::messages` from least-recently-visited inactive rooms when
-    /// connected to a live worker (never in demo mode), keeping the currently open room,
-    /// the most recently visited rooms up to the platform cap, and any room with an
-    /// active outgoing media upload still visible in [`Self::upload_progress`].
+    /// Evicts cached `Room::messages` from least-recently-visited inactive rooms in the
+    /// browser when connected to a live worker (never on native terminals or in demo
+    /// mode), keeping the currently open room and the most recently visited rooms up to
+    /// [`Self::BROWSER_KEPT_ROOM_MESSAGES`]. Inactive rooms left mid-upload drop their
+    /// regular timeline messages and retain only active outgoing upload messages (`H3-5`).
     fn evict_inactive_room_messages(&mut self) {
-        if self.matrix.is_none() {
+        if !self.platform.is_browser() || self.matrix.is_none() {
             return;
         }
-        let limit = if self.platform.is_browser() {
-            Self::BROWSER_KEPT_ROOM_MESSAGES
-        } else {
-            Self::NATIVE_KEPT_ROOM_MESSAGES
-        };
+        let limit = Self::BROWSER_KEPT_ROOM_MESSAGES;
         let mut keep = std::collections::HashSet::with_capacity(limit);
         if let Some(open) = self.open_index()
             && let Some(room) = self.rooms.get(open)
@@ -4067,15 +4065,11 @@ impl App {
             if room.messages.is_empty() || keep.contains(&room.id) {
                 continue;
             }
-            let has_active_upload = room.messages.iter().any(|m| {
+            room.messages.retain(|m| {
                 m.state == SendState::Sending
                     && m.local.is_none()
                     && (m.upload.is_some() || m.file.is_some() || m.image.is_some())
             });
-            if has_active_upload {
-                continue;
-            }
-            room.messages.clear();
             room.messages.shrink_to_fit();
         }
     }
@@ -15582,16 +15576,68 @@ mod tests {
             }
         }
 
-        // Open room (5) + two most recent (4, 3) stay populated; room 1 is spared due to
-        // its active upload; rooms 0 and 2 were evicted and shrunk.
+        // Open room (5) + two most recent (4, 3) stay populated; room 1 drops regular
+        // messages and keeps ONLY its active upload message (`H3-5`); rooms 0 and 2 were
+        // evicted and shrunk to capacity 0.
         assert!(app.rooms[0].messages.is_empty());
         assert_eq!(app.rooms[0].messages.capacity(), 0);
-        assert!(!app.rooms[1].messages.is_empty());
+        assert_eq!(
+            app.rooms[1]
+                .messages
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["u1"]
+        );
         assert!(app.rooms[2].messages.is_empty());
         assert_eq!(app.rooms[2].messages.capacity(), 0);
         assert!(!app.rooms[3].messages.is_empty());
         assert!(!app.rooms[4].messages.is_empty());
         assert!(!app.rooms[5].messages.is_empty());
+
+        // `close_chat` runs eviction too (leaving 3 most recent in history populated).
+        app.rooms[0].messages = msg(0);
+        app.close_chat();
+        assert!(app.rooms[0].messages.is_empty());
+        assert!(!app.rooms[5].messages.is_empty());
+        assert!(!app.rooms[4].messages.is_empty());
+        assert!(!app.rooms[3].messages.is_empty());
+
+        // Jumping to another room via `switch_room_state` also evicts past the cap.
+        app.switch_room_state(0);
+        app.rooms[0].messages = msg(0);
+        // Active is 0, history tail is 5, 4, 3 -> keep {0, 5, 4}; room 3 gets evicted.
+        assert!(!app.rooms[0].messages.is_empty());
+        assert!(!app.rooms[5].messages.is_empty());
+        assert!(!app.rooms[4].messages.is_empty());
+        assert!(app.rooms[3].messages.is_empty());
+
+        // Native terminals do NOT evict inactive room messages (`H3-6`).
+        let mut native = App::demo();
+        let (nh, _nc) = MatrixHandle::for_test();
+        native.matrix = Some(nh);
+        native.platform = crate::platform::Platform::Terminal;
+        native.rooms = (0..8)
+            .map(|i| {
+                Room::new(
+                    &format!("!n{i}:example.org"),
+                    &format!("N{i}"),
+                    RoomKind::Room,
+                )
+            })
+            .collect();
+        native.active = 0;
+        native.rooms[0].messages = msg(0);
+        for idx in 1..8 {
+            native.open_room(idx);
+            native.rooms[idx].messages = msg(idx);
+        }
+        for idx in 0..8 {
+            assert!(
+                !native.rooms[idx].messages.is_empty(),
+                "terminal should retain cached room {idx}"
+            );
+        }
 
         // Demo mode (`matrix.is_none()`) never evicts inactive rooms.
         let mut demo = App::demo();

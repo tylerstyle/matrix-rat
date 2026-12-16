@@ -1,12 +1,12 @@
-//! Big files in the browser (PLAN §6.1 item 10). A file larger than
-//! [`crate::files::BIG_FILE`] is never read whole: the SDK's send queue would hold it
-//! several times over at once, more than a phone's tab survives. Its slices are read one
-//! after another from the browser's file instead, encrypted as they come in an encrypted
-//! room (AES-CTR with the SHA-256 of what goes out kept as it goes: the SDK's own
-//! `AttachmentEncryptor`), and gathered outside the app's memory, in a `Blob` the browser
-//! keeps. That is uploaded on its own, around the send queue; the message about it then
-//! goes through the send queue as any other. Text written meanwhile goes out at once,
-//! and the file lands when it is done.
+//! Big and spilled browser files (PLAN §6.1 item 10, 1.8 A1-2). Files larger than
+//! [`crate::files::BIG_FILE`] (20 MB), as well as smaller files that spill past the
+//! browser's 20 MB cumulative in-memory batch budget, are never read whole into wasm:
+//! their slices are read one after another from the browser's `File` instead, encrypted
+//! as they come in an encrypted room (AES-CTR with the SHA-256 of what goes out kept as
+//! it goes: the SDK's own `AttachmentEncryptor`), and gathered outside the app's memory,
+//! in a `Blob` the browser keeps. That is uploaded on its own, around the send queue; the
+//! message about it then goes through the send queue as any other. Text written meanwhile
+//! goes out at once, and the file lands when it is done.
 //!
 //! An upload lives while the page does: the file is the page's, and a reload loses it.
 //! Trying again reuses it while the page lives (the app sends [`BigUploadCmd::Start`]
@@ -524,11 +524,13 @@ async fn poster(
     Some((source, Box::new(info)))
 }
 
-/// The message about a big file of `size` bytes found at `source`, as the SDK makes one
-/// for a file it sends (`make_media_type` in matrix-sdk 0.20, after MSC2530): with a
-/// caption, the caption is its body and the name its file name; without, the name is
-/// its body. A video, a sound, or any other file: a picture this large is sent as a
-/// file, which no one's app tries to show at once.
+/// The message about a big or spilled file of `size` bytes found at `source`, as the SDK
+/// makes one for a file it sends (`make_media_type` in matrix-sdk 0.20, after MSC2530):
+/// with a caption, the caption is its body and the name its file name; without, the name
+/// is its body. Spilled pictures up to [`crate::files::BIG_FILE`] go out as `m.image`
+/// (with dimensions and thumbnail when parsed, or without dimensions for formats such as
+/// HEIC); pictures strictly larger than `BIG_FILE` go as `m.file` so clients do not auto-
+/// decode them inline.
 fn message_type(
     big: &BigFile,
     size: u64,
@@ -544,13 +546,15 @@ fn message_type(
     };
     let size = UInt::new(size);
     let mimetype = Some(big.mime.clone());
-    if let Some(picture) = &big.picture {
+    if big.is_image {
         let (thumbnail_source, thumbnail_info) = poster.unzip();
         let mut info = ImageInfo::new();
         info.mimetype = mimetype;
         info.size = size;
-        info.width = Some(picture.width.into());
-        info.height = Some(picture.height.into());
+        if let Some(picture) = &big.picture {
+            info.width = Some(picture.width.into());
+            info.height = Some(picture.height.into());
+        }
         info.thumbnail_source = thumbnail_source;
         info.thumbnail_info = thumbnail_info;
         let mut content = ImageMessageEventContent::new(body, source);
@@ -1116,6 +1120,35 @@ mod tests {
             pic.thumbnail.as_ref().map(|t| (t.width, t.height, t.mime)),
             Some((320, 240, "image/png"))
         );
+    }
+
+    #[test]
+    fn message_type_sends_unparseable_spilled_heic_under_big_file_as_image_without_dimensions() {
+        let mut heic_head = b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic".to_vec();
+        let mime = crate::upload::big_file_type("IMG_0001.heic", "image/heic", &heic_head);
+        let size = 6 * 1000 * 1000;
+        let big = crate::upload::big_file(
+            "IMG_0001.heic".to_owned(),
+            mime,
+            size,
+            &mut heic_head,
+            None,
+            None,
+            None,
+        );
+        let source = MediaSource::Plain(mxc_uri!("mxc://example.org/heic").to_owned());
+        match message_type(&big, size, source, None, None) {
+            MessageType::Image(img) => {
+                let info = img.info.as_deref().expect("image info present");
+                assert_eq!(info.mimetype.as_deref(), Some("image/heic"));
+                assert_eq!(info.size, UInt::new(size));
+                assert_eq!(info.width, None);
+                assert_eq!(info.height, None);
+            }
+            other => {
+                panic!("expected MessageType::Image for spilled <= BIG_FILE HEIC, got {other:?}")
+            }
+        }
     }
 
     /// What goes out is what the SDK's encryption makes of the file in one go with the

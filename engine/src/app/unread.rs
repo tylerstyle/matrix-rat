@@ -311,8 +311,9 @@ impl App {
             && !room.marked_unread
             && (room.unread > 0 || room.bold || room.mention);
         self.unread.pending_mark = pending.then(|| room.id.clone());
-        // What is kept from the last visit is shown until the messages arrive; the
-        // line of the last visit is not part of that.
+        // On native terminals (and recent browser rooms not yet evicted), what is kept
+        // from the last visit is shown until the messages arrive; the line of the last
+        // visit is not part of that.
         room.messages.retain(|message| message.id != LINE_ID);
         self.unread.line = Line::Waiting {
             count: room.unread,

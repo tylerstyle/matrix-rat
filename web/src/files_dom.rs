@@ -12,7 +12,8 @@ use std::sync::Arc;
 
 use js_sys::Uint8Array;
 use matrix_rat_engine::engine::{
-    BrowserThumbnail, Instant, Picked, PickedFile, Source, sleep_until, small_version_box,
+    BrowserThumbnail, Instant, Picked, PickedFile, Source, check_browser_bitmap_header,
+    sleep_until, small_version_box,
 };
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
@@ -23,7 +24,7 @@ use web_sys::{
 
 use crate::audio_dom::blob_from_bytes;
 use crate::dom;
-use crate::files::{self, BatchMemoryBudget, PendingDownloadUrls, SizeDecision};
+use crate::files::{self, BatchMemoryBudget, HeaderProbe, PendingDownloadUrls, SizeDecision};
 use crate::shell::{Shell, Work};
 use crate::{picture_small_dom, video_poster, video_poster_dom};
 
@@ -130,19 +131,36 @@ async fn drain_batches(weak: &Weak<Shell>) {
 /// image dimensions and extract a browser-made small version *before* reading the full
 /// file into wasm memory (avoiding overlapping wasm bytes with canvas/bitmap decode, and
 /// preserving thumbnails for `<= BIG_FILE` photos that spill over to `Source::Picked`).
-async fn extract_image_small(file: &File, size: u64) -> Option<BrowserThumbnail> {
+///
+/// Returns `(thumbnail, HeaderProbe)` so a decode failure/timeout after finding the
+/// header never retries again with the full file resident in wasm memory (`H3-7`).
+async fn extract_image_small(file: &File, size: u64) -> (Option<BrowserThumbnail>, HeaderProbe) {
     let head_len = size.min(files::IMAGE_HEADER_SLICE_BYTES);
     if head_len == 0 {
-        return None;
+        return (None, HeaderProbe::Resolved);
     }
-    let orig_len = usize::try_from(size).ok()?;
-    let slice = file.slice_with_f64_and_f64(0.0, head_len as f64).ok()?;
-    let buf = JsFuture::from(slice.array_buffer()).await.ok()?;
+    let Ok(orig_len) = usize::try_from(size) else {
+        return (None, HeaderProbe::Resolved);
+    };
+    let Ok(slice) = file.slice_with_f64_and_f64(0.0, head_len as f64) else {
+        return (None, HeaderProbe::Resolved);
+    };
+    let Ok(buf) = JsFuture::from(slice.array_buffer()).await else {
+        return (None, HeaderProbe::Resolved);
+    };
     let head = Uint8Array::new(&buf).to_vec();
     drop(buf);
-    let wanted = small_version_box(&head)?;
-    drop(head);
-    picture_small_dom::extract(file, wanted, orig_len).await
+    if let Some(wanted) = small_version_box(&head) {
+        drop(head);
+        let thumb = picture_small_dom::extract(file, wanted, orig_len).await;
+        return (thumb, HeaderProbe::Resolved);
+    }
+    let probe = if check_browser_bitmap_header(&head).is_ok() {
+        HeaderProbe::Resolved
+    } else {
+        HeaderProbe::HeaderMissing
+    };
+    (None, probe)
 }
 
 /// Reads one batch of `File` handles sequentially, checking size against what the app
@@ -155,13 +173,7 @@ async fn read_batch(weak: &Weak<Shell>, batch: Vec<File>) -> Vec<Picked> {
     let Some(existing_bytes) = weak
         .upgrade()
         .filter(|shell| !shell.stopped())
-        .map(|shell| {
-            if shell.picking_avatar() {
-                0
-            } else {
-                shell.pending_browser_bytes()
-            }
-        })
+        .map(|shell| shell.pending_browser_bytes())
     else {
         return Vec::new();
     };
@@ -201,15 +213,23 @@ async fn read_batch(weak: &Weak<Shell>, batch: Vec<File>) -> Vec<Picked> {
                 if weak.upgrade().is_none_or(|shell| shell.stopped()) {
                     return Vec::new();
                 }
-                let small = if !is_video && files::read_whole(size) {
+                let (small, header_probe) = if !is_video && files::read_whole(size) {
                     extract_image_small(&file, size).await
                 } else {
-                    None
+                    (None, HeaderProbe::Resolved)
                 };
-                if weak.upgrade().is_none_or(|shell| shell.stopped()) {
+                // Re-check live pending bytes and avatar-picker state right before
+                // `arrayBuffer()` so a concurrent voice note or closed avatar modal
+                // spills cleanly instead of exceeding `BROWSER_MAX_PENDING_BYTES` (`H3-4`).
+                let Some((live_existing, picking_avatar)) = weak
+                    .upgrade()
+                    .filter(|shell| !shell.stopped())
+                    .map(|shell| (shell.pending_browser_bytes(), shell.picking_avatar()))
+                else {
                     return Vec::new();
-                }
-                if !budget.take_whole(size) {
+                };
+                budget.sync_existing(live_existing);
+                if !budget.take_whole(size, picking_avatar) {
                     let held = PickedFile::new(file, name, mime, size, video, small);
                     picked.push(Picked::Read(Source::Picked(held)));
                     continue;
@@ -222,6 +242,7 @@ async fn read_batch(weak: &Weak<Shell>, batch: Vec<File>) -> Vec<Picked> {
                         let array = Uint8Array::new(&buffer);
                         let actual_len = u64::from(array.byte_length());
                         if files::exceeds_limit(actual_len, limit) {
+                            budget.release_grown_spill(size);
                             picked.push(Picked::TooLarge {
                                 name,
                                 size: actual_len,
@@ -231,6 +252,7 @@ async fn read_batch(weak: &Weak<Shell>, batch: Vec<File>) -> Vec<Picked> {
                             // spill to `PickedFile` without copying into wasm memory.
                             drop(array);
                             drop(buffer);
+                            budget.release_grown_spill(size);
                             let held = PickedFile::new(file, name, mime, actual_len, video, small);
                             picked.push(Picked::Read(Source::Picked(held)));
                         } else {
@@ -238,12 +260,16 @@ async fn read_batch(weak: &Weak<Shell>, batch: Vec<File>) -> Vec<Picked> {
                             // The JS copy is not kept after copying into wasm memory.
                             drop(array);
                             drop(buffer);
-                            // Rare fallback for images whose header extended past the
-                            // leading 256 KiB prefix.
+                            // Rare fallback only when the 256 KiB header slice did not
+                            // reach the image header (never retrying a decode failure;
+                            // `H3-7`).
                             let small = match small {
                                 Some(thumb) => Some(thumb),
-                                None if !is_video
-                                    && (data.len() as u64) > files::IMAGE_HEADER_SLICE_BYTES =>
+                                None if files::should_retry_image_small(
+                                    header_probe,
+                                    is_video,
+                                    data.len() as u64,
+                                ) =>
                                 {
                                     match small_version_box(&data) {
                                         Some(wanted) => {

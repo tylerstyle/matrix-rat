@@ -995,4 +995,49 @@ mod tests {
             Some(Source::Path(PathBuf::from(&face)))
         );
     }
+
+    #[test]
+    fn picking_avatar_agrees_with_on_files_destination_across_modals() {
+        let (mut app, _receiver) = connected(Platform::Browser);
+        // Plain chat -> composer, not avatar.
+        assert!(!app.picking_avatar());
+
+        // Idle OwnProfile -> avatar.
+        own_profile(&mut app);
+        assert!(app.picking_avatar());
+        // Busy OwnProfile -> not accepting avatar picks.
+        own_profile(&mut app).busy = Some("Saving…".to_owned());
+        assert!(!app.picking_avatar());
+        app.modal = None;
+
+        // RoomInfo on main overview -> not avatar.
+        let mut info = crate::manage::RoomInfoPopup::new(
+            "!a".to_owned(),
+            "Alpha".to_owned(),
+            crate::model::RoomKind::Room,
+            false,
+            false,
+        );
+        app.modal = Some(Modal::RoomInfo(Box::new(info.clone())));
+        assert!(!app.picking_avatar());
+
+        // RoomInfo on Picture subview (idle) -> avatar.
+        info.setting_view = Some(SettingSubview::Picture {
+            avatar_url: None,
+            field: crate::lineedit::LineEdit::default(),
+            avatar_file: None,
+            can_change: true,
+        });
+        app.modal = Some(Modal::RoomInfo(Box::new(info.clone())));
+        assert!(app.picking_avatar());
+        // Verify on_files routes a valid image into the room picture field (not composer).
+        let img = png(8, 8);
+        app.on_files(vec![bytes("room.png", &img)]);
+        assert!(app.attachments().is_empty());
+
+        // RoomInfo on Picture subview while busy -> not accepting picks.
+        info.busy = Some("Uploading…".to_owned());
+        app.modal = Some(Modal::RoomInfo(Box::new(info)));
+        assert!(!app.picking_avatar());
+    }
 }

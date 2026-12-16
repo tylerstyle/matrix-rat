@@ -605,6 +605,11 @@ fn video_details(video: Option<&VideoMeta>, movie: Option<Movie>) -> Option<Vide
 pub struct BigFile {
     pub name: String,
     pub mime: String,
+    /// `true` when this spilled `<= BIG_FILE` file should go out as `m.image` (matching
+    /// the in-memory `matrix::upload` path), even if its header could not be parsed for
+    /// dimensions (e.g. HEIC/AVIF or an extended-XMP JPEG/WebP). Files strictly larger
+    /// than `BIG_FILE` always have `is_image == false` and go as `m.file`.
+    pub is_image: bool,
     pub picture: Option<Picture>,
     pub video: Option<Video>,
     /// `head` was rewritten: it goes out in place of the file's first bytes.
@@ -649,7 +654,9 @@ pub fn big_file(
     } else {
         None
     };
-    let is_video = picture.is_none() && mime.starts_with("video/");
+    let is_image =
+        size <= crate::files::BIG_FILE && (picture.is_some() || mime.starts_with("image/"));
+    let is_video = !is_image && mime.starts_with("video/");
     let mp4 = if is_video {
         as_mp4(head, movie, &mut name)
     } else {
@@ -659,6 +666,7 @@ pub fn big_file(
         mime = mp4.to_owned();
     }
     BigFile {
+        is_image,
         picture,
         video: is_video.then(|| video_details(video, movie)).flatten(),
         name,
@@ -2165,5 +2173,38 @@ pub(crate) mod tests {
         // Cut before its frame, or not a JPEG: nothing.
         assert_eq!(shown(&jpeg_of(40, 20)[..frame]), None);
         assert_eq!(shown(b"\xff\xd8 not much"), None);
+    }
+
+    #[test]
+    fn big_file_keeps_unparseable_spilled_heic_as_image_up_to_big_file_and_file_above() {
+        // Minimal ISO-BMFF `ftypheic` box: image 0.25's guess_format does not parse HEIC,
+        // yet <= BIG_FILE spilled photos must still go as `m.image` (matching in-memory).
+        let mut heic_head = b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic".to_vec();
+        let mime = big_file_type("IMG_0001.heic", "image/heic", &heic_head);
+        assert_eq!(mime, "image/heic");
+
+        let spilled = big_file(
+            "IMG_0001.heic".to_owned(),
+            mime.clone(),
+            6 * 1000 * 1000,
+            &mut heic_head,
+            None,
+            None,
+            None,
+        );
+        assert!(spilled.is_image, "spilled <= BIG_FILE HEIC must be m.image");
+        assert!(spilled.picture.is_none());
+
+        let huge = big_file(
+            "IMG_0001.heic".to_owned(),
+            mime,
+            crate::files::BIG_FILE + 1,
+            &mut heic_head,
+            None,
+            None,
+            None,
+        );
+        assert!(!huge.is_image, "> BIG_FILE HEIC must remain m.file");
+        assert!(huge.picture.is_none());
     }
 }
