@@ -4,11 +4,59 @@
 //! meanwhile waits in [`HeldEvents`] (see [`hold_events_while`]) and is handed to the
 //! app when the editor is done ([`next_matrix_event`]). The app's side, the request and
 //! its outcome, is `App::take_editor_request` and `App::finish_editor`.
+//!
+//! Asked to end meanwhile (`SIGTERM`, `SIGHUP`: a logout, the terminal window closed),
+//! the app passes the signal on to the editor and ends after it ([`end_on_signal`]).
+
+use std::time::Duration;
 
 use tokio::sync::mpsc::UnboundedReceiver;
 
+use crate::editor::Editor;
 use crate::matrix::MatrixEvent;
+use crate::rt;
 pub use crate::shell::held_events::HeldEvents;
+
+/// How long an editor told to end is given to save and end, before it is killed.
+pub const EDITOR_GRACE: Duration = Duration::from_secs(3);
+/// How often a signal is tried again on an editor that is not running yet.
+const LOOK_AGAIN: Duration = Duration::from_millis(50);
+
+/// Waits for `task` (the editor's round trip, on a thread of its own). If `asked` ends
+/// first (with the number of a signal the app got), the signal is passed on to the
+/// editor, which ends as it would on its own (saving what it can); one still running
+/// `grace` later is killed. The round trip then ends as for any editor that ended, its
+/// file removed. The second value says whether the app was asked to end. `SIGINT` is
+/// not one of these: `Ctrl-C` in the terminal reaches the editor by itself.
+pub async fn end_on_signal<T>(
+    task: impl Future<Output = T>,
+    editor: &Editor,
+    asked: impl Future<Output = libc::c_int>,
+    grace: Duration,
+) -> (T, bool) {
+    tokio::pin!(task, asked);
+    let signal = tokio::select! {
+        biased;
+        done = &mut task => return (done, false),
+        signal = &mut asked => signal,
+    };
+    let pass_on = async {
+        // Until the editor runs (it may be starting just now); once it has ended,
+        // the round trip ends too, a moment later.
+        while !editor.signal(signal) {
+            rt::sleep(LOOK_AGAIN).await;
+        }
+        rt::sleep(grace).await;
+        editor.signal(libc::SIGKILL);
+        std::future::pending::<()>().await;
+    };
+    tokio::pin!(pass_on);
+    let done = tokio::select! {
+        done = &mut task => done,
+        () = &mut pass_on => task.await,
+    };
+    (done, true)
+}
 
 /// Waits for `editor` (the external editor, on a thread of its own) and meanwhile takes
 /// what the worker says on `events` into `held`, where each snapshot is kept once. What
@@ -59,7 +107,115 @@ pub async fn next_matrix_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::editor::{Failure, Outcome, Request};
     use crate::model::{ItemRef, Message};
+
+    /// A fresh empty folder for one test, removed at its end.
+    struct Scratch(std::path::PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "matrix-rat-test-{name}-{}",
+                crate::audio::random_hex()
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Runs the "editor" `sh -c script` (the file is `$1`; it writes its number into
+    /// `$dir/pid` once it has set itself up) on a draft, as the terminal does, and sends
+    /// the app `signal` once it runs. Returns the outcome, whether the app was asked to
+    /// end, how long it took after the signal, and the editor's number.
+    async fn edit_and_signal(
+        dir: &Scratch,
+        script: &str,
+        signal: libc::c_int,
+        grace: Duration,
+    ) -> (Outcome, bool, Duration, libc::pid_t) {
+        let pid = dir.0.join("pid");
+        let script = format!(
+            "{script}\necho $$ > '{}'\nwhile :; do sleep 0.05; done",
+            pid.display()
+        );
+        let request = Request {
+            argv: ["sh", "-c", &script, "sh"].map(str::to_owned).to_vec(),
+            text: "draft".to_owned(),
+        };
+        let editor = Editor::default();
+        let runner = editor.clone();
+        let files = dir.0.join("files");
+        let task = tokio::task::spawn_blocking(move || {
+            crate::editor::edit(&request, &files, |argv, file| runner.run(argv, file))
+        });
+        let number = std::sync::OnceLock::new();
+        let asked = async {
+            loop {
+                if let Ok(text) = std::fs::read_to_string(&pid)
+                    && let Ok(pid) = text.trim().parse::<libc::pid_t>()
+                {
+                    let _ = number.set((pid, crate::time::Instant::now()));
+                    return signal;
+                }
+                rt::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let (outcome, asked_to_end) = rt::timeout(
+            Duration::from_secs(20),
+            end_on_signal(task, &editor, asked, grace),
+        )
+        .await
+        .expect("the editor ended");
+        let (pid, signalled) = *number.get().expect("it started");
+        // Nothing of the edit is left behind.
+        assert_eq!(std::fs::read_dir(dir.0.join("files")).unwrap().count(), 0);
+        (outcome.unwrap(), asked_to_end, signalled.elapsed(), pid)
+    }
+
+    /// A6-10: a `SIGTERM` to the app while the editor is open goes on to the editor,
+    /// which saves and ends, and the app learns it is to end. Before, the editor's round
+    /// trip ignored it: the app went on waiting for an editor that was never told.
+    #[tokio::test]
+    async fn the_editor_is_told_when_the_app_is_told_to_end() {
+        let dir = Scratch::new("editor-term");
+        let script = "trap 'printf saved > \"$1\"; exit 0' TERM";
+        let (outcome, asked_to_end, took, pid) =
+            edit_and_signal(&dir, script, libc::SIGTERM, Duration::from_secs(20)).await;
+        assert!(asked_to_end);
+        assert_eq!(outcome, Outcome::Text("saved".to_owned()));
+        assert!(took < Duration::from_secs(10), "{took:?}");
+        assert!(crate::audio::becomes(pid, |state| state.is_none()).await);
+    }
+
+    /// A6-10: an editor that does not end when told to is killed after the grace, so
+    /// that the app does end. Its draft is as it was.
+    #[tokio::test]
+    async fn an_editor_that_does_not_end_when_told_is_killed() {
+        let dir = Scratch::new("editor-hup");
+        let grace = Duration::from_millis(500);
+        let (outcome, asked_to_end, took, pid) =
+            edit_and_signal(&dir, "trap '' TERM HUP", libc::SIGHUP, grace).await;
+        assert!(asked_to_end);
+        assert_eq!(outcome, Outcome::Failed(Failure::Exit));
+        assert!(took >= grace && took < Duration::from_secs(10), "{took:?}");
+        assert!(crate::audio::becomes(pid, |state| state.is_none()).await);
+    }
+
+    /// Without a signal the round trip is the editor's alone.
+    #[tokio::test]
+    async fn an_editor_not_told_anything_ends_by_itself() {
+        let editor = Editor::default();
+        let (done, asked_to_end) =
+            end_on_signal(async { 7 }, &editor, std::future::pending(), EDITOR_GRACE).await;
+        assert_eq!((done, asked_to_end), (7, false));
+    }
 
     fn message(n: usize, own: bool) -> Message {
         Message {

@@ -100,9 +100,9 @@ impl Paths {
     }
 
     /// What a message being written has outside the app: a picture pasted from the
-    /// clipboard until it is sent (its file's name is what the room sees). Per profile
-    /// and private, so that one instance's sweep at start and exit never takes another
-    /// one's.
+    /// clipboard until it is sent (its file's name is what the room sees), the file the
+    /// external editor has. Per profile and private, so that one instance's sweep at
+    /// start and exit never takes another one's.
     pub fn compose_dir(&self) -> PathBuf {
         self.runtime_dir.join(format!("{}-compose", self.profile))
     }

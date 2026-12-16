@@ -719,16 +719,22 @@ There is no command that lists or removes profiles; a profile is its two folders
   and `emacsclient -t` work; with neither set you get a hint and no guess is made), and
   when the editor ends the file's text is put into the composer, not sent. The editor
   must stay until you are done (`code` needs `--wait`; one that returns at once gives
-  back what you had). The file is named `….md`, readable by you only, kept in
-  `$XDG_RUNTIME_DIR/matrix-rat/` (else under your state folder, and in the system's
+  back what you had). The file is named `….md`, readable by you only, kept in a folder
+  of its own (with what the editor puts beside it, such as a swap file) in the profile's
+  private folder in `$XDG_RUNTIME_DIR/matrix-rat/` (else under your state folder, and in
+  the system's
   temporary folder if neither can be used), and removed
   afterwards, also when the editor fails; if the editor fails, or leaves something that
   is not text, the composer stays as it was. Saving an empty file empties the composer.
   Names you completed with `@` become plain text (they are sent as such unless completed
   again); a reply or an edit stays one. Messages that arrive meanwhile wait and appear
   when the editor closes; matrix-rat keeps syncing in the background. It works the same
-  over SSH and in tmux and in the demo. If you kill matrix-rat while the editor is open,
-  the temporary file stays behind (in that private folder).
+  over SSH and in tmux and in the demo. A file grown past 1 MiB is not read (the draft
+  stays as it was). If matrix-rat is told to end while the editor is open (the terminal
+  window is closed, you log out, a plain `kill`), it tells the editor the same, gives it 3
+  seconds to save and end (then kills it), and ends after it, as with an editor that
+  ended by itself. If you kill matrix-rat outright (`kill -9`), the temporary folder stays
+  behind and is removed at the next start (one in the system's temporary folder is not).
 - **Pasting a picture** (`Alt-I`, or "Paste picture from clipboard" in the command
   palette): a terminal pastes only text, so matrix-rat asks the desktop's clipboard tool
   for the picture: `wl-paste` from **wl-clipboard** on Wayland, else `xclip` on X11

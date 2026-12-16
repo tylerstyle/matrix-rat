@@ -855,8 +855,10 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     // converted videos created by this run.
     crate::audio::remove_leftovers(&paths.audio_dir());
     crate::transcode::remove_leftovers(&paths.video_dir());
-    // So do pictures pasted from the clipboard that a killed run left unsent.
+    // So do pictures pasted from the clipboard that a killed run left unsent, and the
+    // files of an editor open when it was killed.
     crate::clipboard::remove_leftovers(&paths.compose_dir());
+    crate::editor::remove_leftovers(&paths.compose_dir());
     app.set_audio_dir(paths.audio_dir());
     // The demo keeps no notes in a file, as it writes no settings.
     if !demo {
@@ -960,19 +962,36 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                 rt::sleep(Duration::from_millis(50)).await;
                 absorb_reader_wake();
                 release();
-                let dir = paths.runtime_dir.clone();
+                // The file goes into a folder of its own in the profile's private folder
+                // (swept at start and at the end), with what the editor puts beside it.
+                let dir = paths.compose_dir();
+                let editor = crate::editor::Editor::default();
+                let runner = editor.clone();
                 // A blocking child: the worker, a task of its own, goes on syncing; what it
                 // says meanwhile is held, each snapshot once, and handled when we are back.
-                let editor = tokio::task::spawn_blocking(move || {
-                    crate::editor::edit(&request, &dir, crate::editor::run_command)
+                let task = tokio::task::spawn_blocking(move || {
+                    crate::editor::edit(&request, &dir, |argv, file| runner.run(argv, file))
                 });
-                let outcome = external_editor::hold_events_while(
-                    editor,
+                // Told to end meanwhile (a logout, the terminal window closed), the app
+                // tells the editor and ends after it.
+                let asked = async {
+                    tokio::select! {
+                        _ = sigterm.recv() => libc::SIGTERM,
+                        _ = sighup.recv() => libc::SIGHUP,
+                    }
+                };
+                let (outcome, asked_to_end) = external_editor::hold_events_while(
+                    external_editor::end_on_signal(
+                        task,
+                        &editor,
+                        asked,
+                        external_editor::EDITOR_GRACE,
+                    ),
                     matrix_events.as_mut(),
                     &mut held_events,
                 )
-                .await
-                .unwrap_or(crate::editor::Outcome::Failed(
+                .await;
+                let outcome = outcome.unwrap_or(crate::editor::Outcome::Failed(
                     crate::editor::Failure::Launch,
                 ));
                 absorb_reader_wake();
@@ -982,6 +1001,12 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                 app.images.forget_encoded();
                 app.window_title_lost();
                 app.finish_editor(outcome);
+                if asked_to_end {
+                    // What the editor gave back is the draft now. A terminal that hung up
+                    // cannot be had back, and need not be: the app ends.
+                    app.quit();
+                    continue;
+                }
                 resumed?;
             }
             if let Some(request) = app.take_paste_request() {
@@ -1186,6 +1211,7 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     crate::audio::remove_leftovers(&paths.audio_dir());
     crate::transcode::remove_leftovers(&paths.video_dir());
     crate::clipboard::remove_leftovers(&paths.compose_dir());
+    crate::editor::remove_leftovers(&paths.compose_dir());
     outcome
 }
 
