@@ -1046,8 +1046,9 @@ impl Server {
         let mut doubted: Vec<String> = Vec::new();
         let mut first = true;
         // What kept the latest part from looking at the room, if it could not: a wait
-        // that ends while `serve` is gone says so, not that nothing came.
-        let mut failing: Option<String> = None;
+        // that ends while `serve` is gone says so, not that nothing came. (Every part
+        // sets it.)
+        let mut failing: Option<String>;
         loop {
             let part = (Instant::now() + self.relook).min(deadline);
             let looked = self.wait_part(after, first, part, deadline, seconds, progress);
