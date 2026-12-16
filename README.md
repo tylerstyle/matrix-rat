@@ -1081,6 +1081,7 @@ scripts/dev-homeserver.sh      # a throwaway local homeserver (continuwuity defa
 MATRIX_RAT_TEST_USER=alice MATRIX_RAT_TEST_PASSWORD=alicepass \
   cargo test matrix:: -- --ignored --test-threads=1 --skip measure_
 cargo test write_screenshots -- --ignored   # regenerate the terminal pictures above
+nix-shell fuzz/shell.nix --run 'fuzz/run.sh all 1800'   # the fuzzers, 30 minutes each (fuzz/README.md)
 ```
 
 The code is a Cargo workspace of three packages: the `matrix-rat` command at the root
