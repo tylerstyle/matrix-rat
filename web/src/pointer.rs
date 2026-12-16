@@ -34,15 +34,18 @@ const FLOAT_EPS: f64 = 1e-9;
 /// Number of recent vertical touch samples kept for swipe release velocity.
 const GLIDE_SAMPLE_COUNT: usize = 6;
 /// Maximum age (ms) of touch samples included in release velocity calculation.
-const GLIDE_SAMPLE_WINDOW_MS: f64 = 100.0;
+const GLIDE_SAMPLE_WINDOW_MS: f64 = 80.0;
 /// Maximum pause (ms) between the last move and lift before swipe inertia is suppressed.
 const GLIDE_PAUSE_CUTOFF_MS: f64 = 80.0;
-/// Minimum release velocity (`px/ms`) required to launch swipe inertia glide.
+/// Minimum finger release velocity (`px/ms`) required to launch swipe inertia glide.
 pub const MIN_GLIDE_VELOCITY: f64 = 0.25;
-/// Maximum release velocity (`px/ms`) for swipe inertia glide.
-pub const MAX_GLIDE_VELOCITY: f64 = 4.0;
+/// Launch velocity gain applied to flicks once finger speed crosses [`MIN_GLIDE_VELOCITY`],
+/// keeping 1:1 slow reading drags unchanged while letting quick flicks cover more ground.
+pub const GLIDE_VELOCITY_GAIN: f64 = 1.5;
+/// Maximum launch velocity (`px/ms`) for swipe inertia glide.
+pub const MAX_GLIDE_VELOCITY: f64 = 7.5;
 /// Exponential decay time constant (`ms`) for swipe inertia glide.
-pub const GLIDE_TAU_MS: f64 = 240.0;
+pub const GLIDE_TAU_MS: f64 = 400.0;
 /// Velocity (`px/ms`) below which swipe inertia glide stops.
 pub const GLIDE_STOP_VELOCITY: f64 = 0.05;
 /// Maximum per-tick frame delta (`ms`) integrated by [`ScrollGlide::step`].
@@ -298,7 +301,7 @@ impl ActiveTouch {
         if !v.is_finite() || v.abs() < MIN_GLIDE_VELOCITY {
             return None;
         }
-        Some(v.clamp(-MAX_GLIDE_VELOCITY, MAX_GLIDE_VELOCITY))
+        Some((v * GLIDE_VELOCITY_GAIN).clamp(-MAX_GLIDE_VELOCITY, MAX_GLIDE_VELOCITY))
     }
 }
 
@@ -1520,7 +1523,8 @@ mod tests {
     #[test]
     fn touch_swipe_fling_launches_glide_and_pause_or_slow_suppresses() {
         let mut touch = TouchGesture::default();
-        // Fast downward fling (~1.5 px/ms): emits GlideStart with positive velocity.
+        // Fast downward fling (~1.5 px/ms finger -> 1.5 * GLIDE_VELOCITY_GAIN launch):
+        // emits GlideStart with positive boosted velocity.
         touch.down(1, 100.0, 100.0, 1000.0, &GRID).unwrap();
         touch.move_to(1, 100.0, 130.0, 1020.0, &GRID);
         touch.move_to(1, 100.0, 160.0, 1040.0, &GRID);
@@ -1531,18 +1535,19 @@ mod tests {
                 velocity_px_per_ms,
                 cell,
             }) => {
+                let expected = 1.5 * GLIDE_VELOCITY_GAIN;
                 assert!(
-                    (velocity_px_per_ms - 1.5).abs() < 1e-6,
-                    "{velocity_px_per_ms}"
+                    (velocity_px_per_ms - expected).abs() < 1e-6,
+                    "{velocity_px_per_ms} != {expected}"
                 );
                 assert_eq!(cell, (11, 4));
             }
             other => panic!("expected GlideStart, got {other:?}"),
         }
 
-        // Fast fling capped at MAX_GLIDE_VELOCITY (4.0 px/ms).
+        // Fast fling capped at MAX_GLIDE_VELOCITY.
         touch.down(1, 100.0, 300.0, 2000.0, &GRID).unwrap();
-        touch.move_to(1, 100.0, 200.0, 2010.0, &GRID); // -10 px/ms -> capped -4.0
+        touch.move_to(1, 100.0, 200.0, 2010.0, &GRID); // -10 px/ms -> capped -MAX_GLIDE_VELOCITY
         match touch.up(1, 2012.0) {
             Some(TouchEffect::GlideStart {
                 velocity_px_per_ms, ..
@@ -1557,10 +1562,10 @@ mod tests {
         touch.move_to(1, 100.0, 160.0, 3020.0, &GRID);
         assert_eq!(touch.up(1, 3110.0), None);
 
-        // Slow drag (< MIN_GLIDE_VELOCITY 0.25 px/ms) suppresses glide.
+        // Slow drag (< MIN_GLIDE_VELOCITY 0.25 px/ms) suppresses glide even with gain.
         touch.down(1, 100.0, 100.0, 4000.0, &GRID).unwrap();
-        touch.move_to(1, 100.0, 112.0, 4080.0, &GRID);
-        assert_eq!(touch.up(1, 4085.0), None);
+        touch.move_to(1, 100.0, 110.5, 4070.0, &GRID); // 0.15 px/ms inside 80 ms window
+        assert_eq!(touch.up(1, 4075.0), None);
     }
 
     #[test]
@@ -1574,7 +1579,7 @@ mod tests {
         assert!(glide.is_active());
         let mut total_up = 0usize;
         let mut t = 1000.0;
-        for _ in 0..80 {
+        for _ in 0..150 {
             t += 16.0;
             if let Some((lines, cell)) = glide.step(t, 18.0) {
                 assert!(lines < 0, "expected negative (up) lines, got {lines}");
@@ -1587,7 +1592,7 @@ mod tests {
         }
         assert!(!glide.is_active(), "glide must stop after decaying");
         assert!(
-            total_up >= 10,
+            total_up >= 25,
             "expected substantial inertia steps, got {total_up}"
         );
 
