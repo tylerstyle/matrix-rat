@@ -3183,6 +3183,7 @@ dependencies = [
  "matrix-rat-engine",
  "ratzilla",
  "sha2 0.11.3",
+ "tracing",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",

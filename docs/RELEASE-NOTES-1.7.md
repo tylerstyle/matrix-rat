@@ -20,13 +20,14 @@ scrolling and resizing no longer tear, also over SSH.
   Otherwise nothing to do: the page offers the update in its status line as always, and
   what the browser keeps (your login, the encrypted store) is read as 1.6.2 left it.
 - **For those who host the browser app.** The archive now carries a Brotli (`.br`) and a
-  zstd (`.zst`) copy beside each file it serves. A server that hands these out saves
+  zstd (`.zst`) copy beside each file that compresses (all but the fonts and icons). A server that hands these out saves
   compressing on the fly and sends less (Caddy: `file_server { precompressed br zstd gzip }`);
   without them it works as before. One new file, `syntaxes-<hash>.packdump`, is fetched
   only when a code block first needs colours; like the other hashed files, it can be
   cached for good. The page's security policy does not change.
-- **For packagers:** no crate is new and none changes: in `Cargo.lock` only the version of
-  matrix-rat's own three crates changes. `matrix-sdk`, `matrix-sdk-ui`, `matrix-sdk-base`
+- **For packagers:** no crate is new and none changes version: in `Cargo.lock` only
+  matrix-rat's own three crates change (their version, and the browser crate's new
+  `tracing` line). `matrix-sdk`, `matrix-sdk-ui`, `matrix-sdk-base`
   and `matrix-sdk-indexeddb` stay pinned at `=0.20.0`. The Nix package (`default.nix`)
   strips its binary (86.3 to 71.3 MiB). The browser build turns on WebAssembly SIMD for
   `wasm32` (`.cargo/config.toml`, and the release job's `RUSTFLAGS`), compiles 13 crypto
@@ -98,8 +99,9 @@ scrolling and resizing no longer tear, also over SSH.
   sideways swipe on a trackpad still never pages the browser. The terminal's wheel is
   unchanged: 3 rows a notch.
 - **Sending a photo from the browser.** The small preview of a picture is made by the
-  browser, from the file, and only that preview enters the app's memory. Where the browser
-  can't read the picture, it goes without a preview, with the size its file states.
+  browser, from the file: the picture is no longer decoded in the app's own memory, and
+  the preview is all that is added there. Where the browser can't read the picture, it
+  goes without a preview, with the size its file states.
 
 ## Fixed
 
@@ -124,8 +126,9 @@ scrolling and resizing no longer tear, also over SSH.
   original), theme files of your own, exporting and importing room keys to a file, and
   `serve`, `mcp` and `push-gateway`.
 - **Not yet**: calls, and converting HEVC videos in the page.
-- **Scrolling on a phone keeps pace**: on a OnePlus 8 Pro (120 Hz), the slowest 5% of
-  frames while scrolling take 16.7 ms, so no rewrite of the screen's drawing is planned.
+- **Scrolling on a phone keeps pace**: on a OnePlus 8 Pro (120 Hz), 95% of the frames
+  while scrolling are drawn within 16.7 ms (17.5 ms at most), so no rewrite of the
+  screen's drawing is planned.
 - **Size**: TBD-SIZE
 - **Testing**: TBD-TESTS
 
