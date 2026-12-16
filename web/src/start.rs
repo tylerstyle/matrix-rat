@@ -154,3 +154,22 @@ pub fn test_crash_hook_panic() {
 pub fn test_crash_hook_mark_stopped() {
     STOPPED.store(true, Ordering::SeqCst);
 }
+
+/// Opt-in headless smoke hook (`--features test-crash-hook`, forbidden in release builds
+/// by `tools/check_dist.py`) that executes a real non-panic WebAssembly `unreachable` trap
+/// from a `requestAnimationFrame` callback. Bypasses Rust's panic hook completely, proving
+/// the pure-JS `window` `"error"` guard catches a genuine Wasm trap, writes a sanitized
+/// `wasm-oom-or-trap` crash note, and releases Web Locks cleanly (`L4`).
+#[cfg(feature = "test-crash-hook")]
+#[wasm_bindgen]
+pub fn test_crash_hook_unreachable_async() {
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen::closure::Closure;
+
+    if let Some(window) = dom::window() {
+        let cb = Closure::once_into_js(|| {
+            core::arch::wasm32::unreachable();
+        });
+        let _ = window.request_animation_frame(cb.unchecked_ref());
+    }
+}
