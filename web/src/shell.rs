@@ -24,12 +24,12 @@ use std::time::Duration;
 
 use matrix_rat_engine::engine::{
     App, AudioEnd, BROWSER_SEND_LIMIT, ColorScheme, Config, HeldEvents, InputEvent, Instant,
-    KeyEvent, KeyModifiers, MAX_SYNTAX_PACK_BYTES, MatrixEvent, MatrixHandle, MissedTickBehavior,
-    MouseEvent, NothingHere, NotificationFailure, NotificationPermission, OsRequest, PageColors,
-    Paths, Picked, PictureKind, Platform, PlayerEvent, PlayerUpdate, PushSubscribeFailure,
-    PushSubscription, ReadyNotices, RecordUpdate, SecretStoreMode, Storage, StorageEstimate,
-    SyncStatus, TextKind, UpdateBanner, VideoEvent, VideoUpdate, WorkerOptions, Zeroizing,
-    browser_login_offered, draw, install_syntaxes, interval, sleep_until, spawn_with, yield_turn,
+    KeyEvent, MAX_SYNTAX_PACK_BYTES, MatrixEvent, MatrixHandle, MissedTickBehavior, NothingHere,
+    NotificationFailure, NotificationPermission, OsRequest, PageColors, Paths, Picked, PictureKind,
+    Platform, PlayerEvent, PlayerUpdate, PushSubscribeFailure, PushSubscription, ReadyNotices,
+    RecordUpdate, SecretStoreMode, Storage, StorageEstimate, SyncStatus, TextKind, UpdateBanner,
+    VideoEvent, VideoUpdate, WorkerOptions, Zeroizing, browser_login_offered, draw,
+    install_syntaxes, interval, sleep_until, spawn_with, yield_turn,
 };
 use ratzilla::CellSized;
 use ratzilla::DomBackend;
@@ -447,8 +447,8 @@ pub(crate) struct Shell {
     /// The next animation frame must repaint the zoomed/panned viewer canvas (coalesced to
     /// one repaint per vsync without triggering a full grid draw when nothing else changed).
     viewer_repaint_pending: Cell<bool>,
-    /// The animation frame's callback, made once.
-    on_frame: OnceCell<Closure<dyn FnMut()>>,
+    /// The animation frame's callback, made once (receives the browser's rAF timestamp).
+    on_frame: OnceCell<Closure<dyn FnMut(f64)>>,
     /// The size the app was last told (`Resize`).
     told: Cell<Option<Size>>,
     /// The `window_title` setting as it was at the last frame.
@@ -502,12 +502,8 @@ pub(crate) struct Shell {
     viewer_zoom: RefCell<pointer::ViewerZoom>,
     /// Last `App::text_size()` mirrored to `:root`'s `--mr-font-size`.
     text_size: Cell<u8>,
-    /// Active touch swipe inertia glide state.
+    /// Active touch swipe inertia glide state (stepped inside `Shell::frame`).
     glide: RefCell<pointer::ScrollGlide>,
-    /// Pending `requestAnimationFrame` ID for `glide`.
-    glide_raf: Cell<Option<i32>>,
-    /// The glide animation frame callback, created once.
-    on_glide_frame: OnceCell<Closure<dyn FnMut(f64)>>,
     /// Decoded `ImageBitmap` store for browser message pictures (`OsRequest::DecodeImage`).
     bitmaps: RefCell<bitmaps::BitmapStore>,
     /// Bounded concurrent `createImageBitmap` queue (max 2 concurrent decodes).
@@ -728,8 +724,6 @@ impl Shell {
             viewer_zoom: RefCell::new(pointer::ViewerZoom::default()),
             text_size: Cell::new(initial_text_size),
             glide: RefCell::new(pointer::ScrollGlide::default()),
-            glide_raf: Cell::new(None),
-            on_glide_frame: OnceCell::new(),
             bitmaps: RefCell::new(bitmaps::BitmapStore::default()),
             decode_queue: RefCell::new(bitmaps::DecodeQueue::default()),
             dpr_watch: listen::DprWatch::default(),
@@ -751,15 +745,9 @@ impl Shell {
             }));
         }
         let weak = Rc::downgrade(&shell);
-        let _ = shell.on_frame.set(Closure::new(move || {
+        let _ = shell.on_frame.set(Closure::new(move |now_ms: f64| {
             if let Some(shell) = weak.upgrade() {
-                shell.frame();
-            }
-        }));
-        let weak_glide = Rc::downgrade(&shell);
-        let _ = shell.on_glide_frame.set(Closure::new(move |now_ms: f64| {
-            if let Some(shell) = weak_glide.upgrade() {
-                shell.glide_frame(now_ms);
+                shell.frame(now_ms);
             }
         }));
         if let Err(kind) = listen::install(&shell) {
@@ -1268,6 +1256,14 @@ impl Shell {
         self.run(Work::NudgeSync);
     }
 
+    /// Pane bucket under `(column, row)` for resetting browser wheel fractional remainders
+    /// when the pointer moves between panes or modals.
+    pub(crate) fn scroll_pane_key(&self, column: u16, row: u16) -> u8 {
+        self.app
+            .try_borrow()
+            .map_or(0, |app| app.scroll_pane_key(column, row))
+    }
+
     /// Starts an inertia scroll glide from a touch swipe release velocity (`px/ms`).
     pub(crate) fn start_glide(
         self: &Rc<Self>,
@@ -1279,62 +1275,19 @@ impl Shell {
             return;
         }
         self.cancel_glide();
-        if let Ok(mut glide) = self.glide.try_borrow_mut() {
+        let active = self.glide.try_borrow_mut().is_ok_and(|mut glide| {
             glide.start(velocity_px_per_ms, cell, now_ms);
+            glide.is_active()
+        });
+        if active {
+            self.schedule_frame();
         }
-        self.schedule_glide_frame();
     }
 
-    /// Cancels any active inertia glide and its pending `requestAnimationFrame` callback.
+    /// Cancels any active inertia glide immediately.
     pub(crate) fn cancel_glide(&self) {
-        if let Some(id) = self.glide_raf.take()
-            && let Some(window) = dom::window()
-        {
-            let _ = window.cancel_animation_frame(id);
-        }
         if let Ok(mut glide) = self.glide.try_borrow_mut() {
             glide.cancel();
-        }
-    }
-
-    fn schedule_glide_frame(&self) {
-        if self.stopped() || self.glide_raf.get().is_some() {
-            return;
-        }
-        let active = self.glide.try_borrow().is_ok_and(|g| g.is_active());
-        if !active {
-            return;
-        }
-        if let Some((cb, window)) = self.on_glide_frame.get().zip(dom::window())
-            && let Ok(id) = window.request_animation_frame(cb.as_ref().unchecked_ref())
-        {
-            self.glide_raf.set(Some(id));
-        }
-    }
-
-    fn glide_frame(self: &Rc<Self>, now_ms: f64) {
-        self.glide_raf.set(None);
-        if self.stopped() {
-            self.cancel_glide();
-            return;
-        }
-        let cell_height = self.cell_metrics.get().map_or(0.0, |(_, h)| f64::from(h));
-        let (step, still_active) = match self.glide.try_borrow_mut() {
-            Ok(mut glide) => (glide.step(now_ms, cell_height), glide.is_active()),
-            Err(_) => (None, false),
-        };
-        if let Some((kind, steps, cell)) = step {
-            for _ in 0..steps {
-                self.run(Work::Input(InputEvent::Mouse(MouseEvent {
-                    kind,
-                    column: cell.0,
-                    row: cell.1,
-                    modifiers: KeyModifiers::NONE,
-                })));
-            }
-        }
-        if still_active && !self.stopped() {
-            self.schedule_glide_frame();
         }
     }
 
@@ -1868,157 +1821,163 @@ impl Shell {
             let Some((work, gesture)) = next else {
                 return;
             };
-            let is_tick = matches!(work, Work::Tick);
-            let logged_in = matches!(work, Work::Matrix(MatrixEvent::LoggedIn { .. }));
-            let session_ended =
-                matches!(&work, Work::Matrix(event) if page::is_session_ended(event));
-            if session_ended {
-                self.on_session_ended();
-            }
-            if matches!(&work, Work::Input(event) if field::cancels_composition(event)) {
-                self.cancel_composition_state();
-            }
-            let force_sync = !matches!(
-                work,
-                Work::Input(InputEvent::Edit { .. })
-                    | Work::ComposerSelection(_)
-                    | Work::Tick
-                    | Work::Deadlines
-                    | Work::Matrix(_)
-                    | Work::Scheme(_)
-                    | Work::StorageEstimate { .. }
-                    | Work::PushSubscribed { .. }
-                    | Work::PushUnsubscribed { .. }
-                    | Work::PushChanged
-                    | Work::PushShown
-                    | Work::UpdateBanner(_)
-                    | Work::StepTextSize(_)
-                    | Work::BrowserImageDecoded { .. }
-                    | Work::BrowserImageRgba { .. }
-                    | Work::AvatarImageFailed(_)
-                    | Work::FlushDraft
-                    | Work::NudgeSync
-                    | Work::Audio(_)
-                    | Work::Video(_)
-                    | Work::VideoDownload
-                    | Work::CloseVideo
-                    | Work::Recording(_)
-                    | Work::StopRecording
-                    | Work::CancelRecording
-            );
-            let avatar_failed = if let Work::AvatarImageFailed(id) = work {
-                self.avatars
-                    .try_borrow_mut()
-                    .is_ok_and(|mut avatars| avatars.invalidate_id(id))
-            } else {
-                false
-            };
-            let (effects, room_changed) = {
-                let mut app = self.app.borrow_mut();
-                match work {
-                    Work::Input(event) => {
-                        // The permission may have been changed in the browser's own
-                        // settings while another window had the focus.
-                        let gained = matches!(event, InputEvent::FocusGained);
-                        app.on_event(event);
-                        if gained {
-                            app.on_notification_permission(dom::notification_permission());
-                        }
-                    }
-                    Work::ComposerSelection(range) => app.set_composer_selection(range),
-                    Work::Tick => app.on_tick(),
-                    // Each does its search only if its deadline has come.
-                    Work::Deadlines => {
-                        app.tick_global_search();
-                        app.tick_user_search();
-                        app.tick_dir_search();
-                    }
-                    Work::Scheme(scheme) => {
-                        self.color_scheme.set(scheme);
-                        self.scheme_changed.set(true);
-                        app.on_color_scheme(scheme);
-                    }
-                    Work::Matrix(event) => app.on_matrix(event),
-                    Work::Files(files) => app.on_files(files),
-                    Work::OpenRefused => app.on_open_refused(),
-                    Work::CopyFailed => app.on_copy_failed(),
-                    Work::ClipboardPaste { id, text } => app.on_clipboard_paste(id, text),
-                    Work::PasteFailed { id } => app.on_paste_failed(id),
-                    Work::StorageEstimate {
-                        generation,
-                        estimate,
-                    } => app.on_storage_estimate(generation, estimate),
-                    Work::NotificationPermission(permission) => {
-                        app.on_notification_permission(permission);
-                    }
-                    Work::PushSubscribed { request, result } => {
-                        app.on_push_subscribed(request, result);
-                    }
-                    Work::PushUnsubscribed { request, dropped } => {
-                        app.on_push_unsubscribed(request, dropped);
-                    }
-                    Work::PushChanged => app.on_push_changed(),
-                    // The effects after it carry the page's count (`take_effects`).
-                    Work::PushShown => self.forget_badge(),
-                    Work::NoticeClick(click) => {
-                        app.on_matrix(MatrixEvent::NoticeClicked {
-                            room_id: click.room_id,
-                            event: click.event,
-                        });
-                    }
-                    Work::NotificationFailed(failure) => {
-                        app.on_notification_failed(failure);
-                    }
-                    Work::UpdateBanner(banner) => app.set_update_banner(banner),
-                    Work::StepTextSize(delta) => {
-                        app.step_text_size(delta);
-                    }
-                    Work::BrowserImageDecoded { id, result } => {
-                        app.on_browser_image_decoded(id, result);
-                    }
-                    Work::BrowserImageRgba { id, sampled } => match sampled {
-                        Some((w, h, rgba)) => app.on_browser_image_rgba(id, w, h, rgba),
-                        None => app.on_browser_image_rgba(id, 0, 0, Vec::new()),
-                    },
-                    Work::AvatarImageFailed(id) => {
-                        if avatar_failed {
-                            app.on_browser_avatar_failed(id);
-                        }
-                    }
-                    Work::FlushDraft => app.flush_draft(),
-                    Work::NudgeSync => app.nudge_sync(),
-                    Work::SyntaxesLoaded => app.on_syntaxes_loaded(),
-                    Work::Audio(update) => app.on_audio(update),
-                    Work::Video(update) => app.on_video(update),
-                    Work::VideoDownload => app.save_video_original(),
-                    Work::CloseVideo => app.close_video(),
-                    Work::Recording(update) => app.on_recording(update),
-                    Work::StopRecording => app.stop_browser_recording(),
-                    Work::CancelRecording => app.cancel_browser_recording(),
-                }
-                let room_changed = self.note_room_changed(&app);
-                (self.take_effects(&mut app), room_changed)
-            };
-            if room_changed {
-                self.cancel_composition_state();
-            }
-            self.carry_out(effects);
-            if logged_in && !self.storage_kept.replace(true) {
-                // A session is kept from here on: the browser is asked to keep it.
-                wasm_bindgen_futures::spawn_local(dom::keep_storage());
-            }
-            if is_tick
-                && self
-                    .pictures
-                    .try_borrow()
-                    .is_ok_and(|pictures| pictures.dpr_changed(dom::device_pixel_ratio()))
-            {
-                // Fallback for environments (such as Chromium CDP's DPR-only metric override)
-                // where `devicePixelRatio` changes without dispatching `MediaQueryList.change`.
-                self.on_dpr_change();
-            }
-            self.sync_field(gesture, force_sync);
+            self.apply_work(work, gesture);
         }
+    }
+
+    /// Runs one piece of work with its effects while `busy` is held (shared by [`drain`]
+    /// and the frame-aligned inertia glide step in [`frame`]).
+    fn apply_work(self: &Rc<Self>, work: Work, gesture: GestureFocus) {
+        let is_tick = matches!(work, Work::Tick);
+        let logged_in = matches!(work, Work::Matrix(MatrixEvent::LoggedIn { .. }));
+        let session_ended = matches!(&work, Work::Matrix(event) if page::is_session_ended(event));
+        if session_ended {
+            self.on_session_ended();
+        }
+        if matches!(&work, Work::Input(event) if field::cancels_composition(event)) {
+            self.cancel_composition_state();
+        }
+        let force_sync = !matches!(
+            work,
+            Work::Input(InputEvent::Edit { .. } | InputEvent::Scroll { .. })
+                | Work::ComposerSelection(_)
+                | Work::Tick
+                | Work::Deadlines
+                | Work::Matrix(_)
+                | Work::Scheme(_)
+                | Work::StorageEstimate { .. }
+                | Work::PushSubscribed { .. }
+                | Work::PushUnsubscribed { .. }
+                | Work::PushChanged
+                | Work::PushShown
+                | Work::UpdateBanner(_)
+                | Work::StepTextSize(_)
+                | Work::BrowserImageDecoded { .. }
+                | Work::BrowserImageRgba { .. }
+                | Work::AvatarImageFailed(_)
+                | Work::FlushDraft
+                | Work::NudgeSync
+                | Work::SyntaxesLoaded
+                | Work::Audio(_)
+                | Work::Video(_)
+                | Work::VideoDownload
+                | Work::CloseVideo
+                | Work::Recording(_)
+                | Work::StopRecording
+                | Work::CancelRecording
+        );
+        let avatar_failed = if let Work::AvatarImageFailed(id) = work {
+            self.avatars
+                .try_borrow_mut()
+                .is_ok_and(|mut avatars| avatars.invalidate_id(id))
+        } else {
+            false
+        };
+        let (effects, room_changed) = {
+            let mut app = self.app.borrow_mut();
+            match work {
+                Work::Input(event) => {
+                    // The permission may have been changed in the browser's own
+                    // settings while another window had the focus.
+                    let gained = matches!(event, InputEvent::FocusGained);
+                    app.on_event(event);
+                    if gained {
+                        app.on_notification_permission(dom::notification_permission());
+                    }
+                }
+                Work::ComposerSelection(range) => app.set_composer_selection(range),
+                Work::Tick => app.on_tick(),
+                // Each does its search only if its deadline has come.
+                Work::Deadlines => {
+                    app.tick_global_search();
+                    app.tick_user_search();
+                    app.tick_dir_search();
+                }
+                Work::Scheme(scheme) => {
+                    self.color_scheme.set(scheme);
+                    self.scheme_changed.set(true);
+                    app.on_color_scheme(scheme);
+                }
+                Work::Matrix(event) => app.on_matrix(event),
+                Work::Files(files) => app.on_files(files),
+                Work::OpenRefused => app.on_open_refused(),
+                Work::CopyFailed => app.on_copy_failed(),
+                Work::ClipboardPaste { id, text } => app.on_clipboard_paste(id, text),
+                Work::PasteFailed { id } => app.on_paste_failed(id),
+                Work::StorageEstimate {
+                    generation,
+                    estimate,
+                } => app.on_storage_estimate(generation, estimate),
+                Work::NotificationPermission(permission) => {
+                    app.on_notification_permission(permission);
+                }
+                Work::PushSubscribed { request, result } => {
+                    app.on_push_subscribed(request, result);
+                }
+                Work::PushUnsubscribed { request, dropped } => {
+                    app.on_push_unsubscribed(request, dropped);
+                }
+                Work::PushChanged => app.on_push_changed(),
+                // The effects after it carry the page's count (`take_effects`).
+                Work::PushShown => self.forget_badge(),
+                Work::NoticeClick(click) => {
+                    app.on_matrix(MatrixEvent::NoticeClicked {
+                        room_id: click.room_id,
+                        event: click.event,
+                    });
+                }
+                Work::NotificationFailed(failure) => {
+                    app.on_notification_failed(failure);
+                }
+                Work::UpdateBanner(banner) => app.set_update_banner(banner),
+                Work::StepTextSize(delta) => {
+                    app.step_text_size(delta);
+                }
+                Work::BrowserImageDecoded { id, result } => {
+                    app.on_browser_image_decoded(id, result);
+                }
+                Work::BrowserImageRgba { id, sampled } => match sampled {
+                    Some((w, h, rgba)) => app.on_browser_image_rgba(id, w, h, rgba),
+                    None => app.on_browser_image_rgba(id, 0, 0, Vec::new()),
+                },
+                Work::AvatarImageFailed(id) => {
+                    if avatar_failed {
+                        app.on_browser_avatar_failed(id);
+                    }
+                }
+                Work::FlushDraft => app.flush_draft(),
+                Work::NudgeSync => app.nudge_sync(),
+                Work::SyntaxesLoaded => app.on_syntaxes_loaded(),
+                Work::Audio(update) => app.on_audio(update),
+                Work::Video(update) => app.on_video(update),
+                Work::VideoDownload => app.save_video_original(),
+                Work::CloseVideo => app.close_video(),
+                Work::Recording(update) => app.on_recording(update),
+                Work::StopRecording => app.stop_browser_recording(),
+                Work::CancelRecording => app.cancel_browser_recording(),
+            }
+            let room_changed = self.note_room_changed(&app);
+            (self.take_effects(&mut app), room_changed)
+        };
+        if room_changed {
+            self.cancel_composition_state();
+        }
+        self.carry_out(effects);
+        if logged_in && !self.storage_kept.replace(true) {
+            // A session is kept from here on: the browser is asked to keep it.
+            wasm_bindgen_futures::spawn_local(dom::keep_storage());
+        }
+        if is_tick
+            && self
+                .pictures
+                .try_borrow()
+                .is_ok_and(|pictures| pictures.dpr_changed(dom::device_pixel_ratio()))
+        {
+            // Fallback for environments (such as Chromium CDP's DPR-only metric override)
+            // where `devicePixelRatio` changes without dispatching `MediaQueryList.change`.
+            self.on_dpr_change();
+        }
+        self.sync_field(gesture, force_sync);
     }
 
     /// After the work: a frame if the app changed, a timer for the earliest search
@@ -2114,19 +2073,35 @@ impl Shell {
         self.schedule_frame();
     }
 
-    /// The animation frame: the size first, then the draw (or viewer-only repaint), then
-    /// the work that came meanwhile.
-    fn frame(self: &Rc<Self>) {
+    /// The animation frame: advance touch inertia glide first so it draws on THIS vsync
+    /// (zero extra frame lag), then draw (or repaint viewer), drain queued work, and
+    /// schedule the next frame if glide is still decaying.
+    fn frame(self: &Rc<Self>, now_ms: f64) {
         self.frame_asked.set(false);
         if self.stopped() {
             self.grid_draw_needed.set(false);
             self.viewer_repaint_pending.set(false);
+            self.cancel_glide();
             return;
         }
         if self.busy.replace(true) {
             // Never: a frame does not run inside a listener. Drawn in the next one.
             self.schedule_frame();
             return;
+        }
+        let cell_height = self.cell_metrics.get().map_or(0.0, |(_, h)| f64::from(h));
+        let (glide_step, glide_active) = match self.glide.try_borrow_mut() {
+            Ok(mut glide) => (glide.step(now_ms, cell_height), glide.is_active()),
+            Err(_) => (None, false),
+        };
+        if let Some((lines, (column, row))) = glide_step {
+            self.apply_work(
+                Work::Input(InputEvent::Scroll { column, row, lines }),
+                GestureFocus::None,
+            );
+            if self.app.borrow_mut().take_dirty() {
+                self.grid_draw_needed.set(true);
+            }
         }
         let draw_grid = self.grid_draw_needed.replace(false);
         let repaint_viewer = self.viewer_repaint_pending.replace(false);
@@ -2139,6 +2114,9 @@ impl Shell {
         self.drain();
         self.busy.set(false);
         self.settle();
+        if glide_active && !self.stopped() && self.glide.try_borrow().is_ok_and(|g| g.is_active()) {
+            self.schedule_frame();
+        }
     }
 
     /// Tells the app a new size, draws it and takes what it asked for meanwhile.

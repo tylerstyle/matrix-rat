@@ -1216,10 +1216,12 @@ fn emit_touch(shell: &Rc<Shell>, effect: TouchEffect, time_ms: f64) {
             shell.run(touch_mouse(MouseEventKind::Down(MouseButton::Right), cell));
             shell.run(touch_mouse(MouseEventKind::Up(MouseButton::Right), cell));
         }
-        TouchEffect::Swipe { kind, steps, cell } => {
-            for _ in 0..steps {
-                shell.run(touch_mouse(kind, cell));
-            }
+        TouchEffect::Swipe { lines, cell } => {
+            shell.run(Work::Input(InputEvent::Scroll {
+                column: cell.0,
+                row: cell.1,
+                lines,
+            }));
         }
         TouchEffect::GlideStart {
             velocity_px_per_ms,
@@ -1596,26 +1598,46 @@ fn pointer_up(
     shell.run(mouse(MouseEventKind::Up(press.button), cell, event));
 }
 
-/// Wheel over the grid: pixel, line and page modes brought to whole lines. With Ctrl it
-/// is the browser's zoom.
+/// Wheel over the grid: pixel, line and page modes brought to signed whole lines. With
+/// Ctrl it is the browser's zoom. Horizontal-only wheel events still prevent default so
+/// sideways trackpad swipes cannot trigger browser back/forward navigation.
 fn wheel(shell: &Rc<Shell>, term: &Element, scroll: &Cell<WheelScroll>, event: &WheelEvent) {
     if event.ctrl_key() || shell.stopped() {
         return;
     }
-    shell.cancel_glide();
+    let delta_y = event.delta_y();
+    let delta_x = event.delta_x();
+    let has_y = delta_y.is_finite() && delta_y != 0.0;
+    let has_x = delta_x.is_finite() && delta_x != 0.0;
+    if !has_y && !has_x {
+        return;
+    }
     event.prevent_default();
+    if !has_y {
+        return;
+    }
+    shell.cancel_glide();
     let Some(grid) = shell.grid(term) else {
         return;
     };
     let Some(cell) = grid.cell_near(event.client_x().into(), event.client_y().into()) else {
         return;
     };
+    let pane_key = shell.scroll_pane_key(cell.0, cell.1);
     let mut state = scroll.get();
-    let result = state.feed(event.delta_y(), event.delta_mode(), &grid);
+    let result = state.feed(
+        delta_y,
+        event.delta_mode(),
+        event.time_stamp(),
+        pane_key,
+        &grid,
+    );
     scroll.set(state);
-    if let Some((kind, steps)) = result {
-        for _ in 0..steps {
-            shell.run(mouse(kind, cell, event));
-        }
+    if let Some(lines) = result {
+        shell.run(Work::Input(InputEvent::Scroll {
+            column: cell.0,
+            row: cell.1,
+            lines,
+        }));
     }
 }

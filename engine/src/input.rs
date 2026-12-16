@@ -43,6 +43,14 @@ pub enum InputEvent {
     },
     /// One of the shell's own buttons. Never from the terminal.
     Shell(ShellCommand),
+    /// Exact line-counted vertical scroll at `(column, row)` (browser wheel / touch swipe
+    /// / touch inertia glide). Positive `lines` scrolls down (toward newer messages);
+    /// negative `lines` scrolls up (toward older messages).
+    Scroll {
+        column: u16,
+        row: u16,
+        lines: i16,
+    },
 }
 
 /// What a shell's own buttons ask for, beside the keys (the browser's Send button, a
@@ -91,6 +99,12 @@ impl fmt::Debug for InputEvent {
                 write!(f, "Edit({} bytes, cursor {cursor})", text.len())
             }
             InputEvent::Shell(command) => f.debug_tuple("Shell").field(command).finish(),
+            InputEvent::Scroll { column, row, lines } => f
+                .debug_struct("Scroll")
+                .field("column", column)
+                .field("row", row)
+                .field("lines", lines)
+                .finish(),
         }
     }
 }

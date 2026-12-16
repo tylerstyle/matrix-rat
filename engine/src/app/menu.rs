@@ -391,20 +391,8 @@ impl App {
                 self.open_menu_at(hit, Anchor::at(mouse.column, mouse.row));
                 true
             }
-            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown if open => {
-                // A menu taller than the window scrolls with its selection.
-                if let Some(Modal::Menu(menu)) = &mut self.modal {
-                    let last = menu.items.len() - 1;
-                    let to = if mouse.kind == MouseEventKind::ScrollUp {
-                        menu.selected.saturating_sub(1)
-                    } else {
-                        (menu.selected + 1).min(last)
-                    };
-                    menu.select(to);
-                    self.dirty = true;
-                }
-                true
-            }
+            // Wheel scrolling over an open menu is handled by `App::scroll_at` so native
+            // wheel notches and browser `InputEvent::Scroll` share one path.
             _ => false,
         }
     }
