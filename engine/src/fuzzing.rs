@@ -30,7 +30,7 @@ use crate::images::{DecodeLimits, decode_with_limits};
 use crate::matrix::fuzzing as worker;
 use crate::model::{ImageInfo, Message};
 use crate::rich::{Rich, WrappedRow};
-use crate::text::{sanitize, sanitize_line, unsafe_char, width};
+use crate::text::{MAX_JOINED, sanitize, sanitize_line, unsafe_char, width};
 
 /// A target's check: it is given the fuzzer's bytes, and panics on what it finds.
 pub type Check = fn(&[u8]);
@@ -127,6 +127,7 @@ fn check_rich(mut rich: Rich) {
     }
     for segment in rich.all_segments() {
         assert_shown(&segment.text, "a piece of a message");
+        check_marks(&segment.text, "a piece of a message");
     }
     for block in &rich.code_blocks {
         // What is copied keeps its line breaks and tabs, and nothing else of the kind.
@@ -138,7 +139,7 @@ fn check_rich(mut rich: Rich) {
             "a code block holds a control or direction character"
         );
     }
-    #[cfg(feature = "fuzzing")]
+    #[cfg(all(feature = "fuzzing", not(test)))]
     crate::highlight::forget_overruns();
     crate::highlight::colour(&mut rich);
     for pictures in [false, true] {
@@ -214,6 +215,11 @@ pub fn text(data: &[u8]) {
         !clean.chars().any(|c| unsafe_char(c) && c != '\n'),
         "sanitize left a control or direction character"
     );
+    check_marks(&clean, "sanitize's text");
+    assert!(
+        sanitize(&clean) == clean,
+        "sanitize changed text it had made safe"
+    );
     let line = sanitize_line(raw);
     assert_shown(&line, "sanitize_line's text");
     for max in [0, 1, 2, 3, 7, 40, 120] {
@@ -250,6 +256,18 @@ pub fn text(data: &[u8]) {
     for row in crate::text::wrap(&line, 40) {
         check_drawn_width(&row);
     }
+}
+
+/// Text made safe keeps at most [`MAX_JOINED`] marks (and joiners) on a character: a
+/// letter under thousands of them fills one cell, and all of them go to the terminal on
+/// every redraw.
+#[track_caller]
+fn check_marks(text: &str, what: &str) {
+    assert!(
+        text.graphemes(true)
+            .all(|grapheme| grapheme.chars().nth(MAX_JOINED + 1).is_none()),
+        "{what} keeps more than {MAX_JOINED} marks on a character"
+    );
 }
 
 /// A wrapped row fits, unless it is one grapheme wider than the row.
@@ -350,7 +368,7 @@ pub fn highlight(data: &[u8]) {
     };
     let before = shown(&rich);
     let blocks = rich.code_blocks.clone();
-    #[cfg(feature = "fuzzing")]
+    #[cfg(all(feature = "fuzzing", not(test)))]
     crate::highlight::forget_overruns();
     crate::highlight::colour(&mut rich);
     assert!(shown(&rich) == before, "colouring changed the code");
@@ -949,7 +967,7 @@ mod tests {
     use std::panic::{self, AssertUnwindSafe};
     use std::sync::Once;
 
-    use super::{assert_shown, check_fits};
+    use super::{MAX_JOINED, assert_shown, check_fits, check_marks};
 
     thread_local! {
         /// Whether a test on this thread asks where its next panic is, and the answer.
@@ -993,8 +1011,31 @@ mod tests {
             panics_at(|| check_fits("abcdef", 2, "a first place")),
             panics_at(|| check_fits("abcdef", 3, "a second place")),
         ];
-        for [first, second] in [shown, fits] {
+        let stacked = format!("a{}", "\u{0301}".repeat(MAX_JOINED + 1));
+        let marks = [
+            panics_at(|| check_marks(&stacked, "a first place")),
+            panics_at(|| check_marks(&stacked, "a second place")),
+        ];
+        for [first, second] in [shown, fits, marks] {
             assert_ne!(first, second, "two places, one panic place");
         }
+    }
+
+    /// The fuzzers hold sanitized text to text.rs's own cap: a character with all the
+    /// marks it may keep passes, one more is a finding.
+    #[test]
+    fn the_mark_check_holds_text_to_the_cap_sanitize_keeps() {
+        let capped = format!("a{}", "\u{0301}".repeat(MAX_JOINED));
+        check_marks(&capped, "capped");
+        check_marks(
+            &crate::text::sanitize(&format!("{capped}{capped}")),
+            "sanitized",
+        );
+        check_marks(
+            &crate::text::sanitize(&format!("a{}", "\u{0301}".repeat(1000))),
+            "sanitized",
+        );
+        let over = format!("{capped}\u{0301}");
+        panics_at(|| check_marks(&over, "over"));
     }
 }
