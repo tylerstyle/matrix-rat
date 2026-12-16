@@ -11573,6 +11573,7 @@ mod tests {
         redraw(&mut app, &mut terminal);
         app.after_draw();
         assert!(drain(&mut commands).contains(&paginate));
+        redraw(&mut app, &mut terminal);
         find(&terminal, "loading older messages");
 
         // It fails again: the second pause is longer than the first.
