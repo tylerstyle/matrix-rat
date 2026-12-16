@@ -88,6 +88,9 @@ struct BigUpload {
     sender: String,
     sender_id: Option<String>,
     time: String,
+    /// The day it started on: its stand-in shares the day of the messages around it
+    /// (no day line of its own), and is dated as they are once that day is over.
+    date: jiff::civil::Date,
     sent_at: Option<u64>,
     phase: Phase,
 }
@@ -182,7 +185,7 @@ impl BigUpload {
             sender: self.sender.clone(),
             sender_id: self.sender_id.clone(),
             time: self.time.clone(),
-            day: "Today".to_owned(),
+            date: Some(self.date),
             sent_at: self.sent_at,
             encrypted: self.encrypted,
             body,
@@ -243,6 +246,7 @@ impl App {
                 sender: sender.clone(),
                 sender_id: self.user_id.clone(),
                 time: now.strftime("%H:%M").to_string(),
+                date: self.date_clock.day_of(&now),
                 sent_at,
                 phase: Phase::Encrypting,
             };
@@ -1128,5 +1132,46 @@ mod tests {
             "{shown}"
         );
         assert!(shown.contains("Failed"), "{shown}");
+    }
+
+    /// agy's M1: a stand-in is dated by the day its upload started, as the messages
+    /// around it are by theirs. Beside one of the same day it gets no day line of its
+    /// own (nor a header of its own after one of ours), and once the day is over both
+    /// are dated, under one day line.
+    #[test]
+    fn a_stand_in_shares_its_day_with_the_messages_beside_it_and_moves_on_with_them() {
+        let today = jiff::civil::date(2026, 12, 16);
+        let (mut app, _commands) = connected();
+        app.date_clock = crate::dates::Clock::Fixed(today);
+        app.on_tick();
+        let mut earlier = remote("one");
+        earlier.time = "09:00".to_owned();
+        earlier.date = Some(today);
+        earlier.day = "Today".to_owned();
+        timeline(&mut app, vec![earlier]);
+        app.on_files(vec![big("holiday.mp4")]);
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(stand_in(&app, 1).and_then(|m| m.date), Some(today));
+        let screen = |app: &mut App| {
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+            terminal.draw(|f| crate::ui::draw(f, app)).unwrap();
+            format!("{}", terminal.backend())
+        };
+        let lines = |shown: &str, label: &str| {
+            shown
+                .lines()
+                .filter(|line| line.contains(&format!("─ {label} ─")))
+                .count()
+        };
+        let shown = screen(&mut app);
+        assert_eq!(lines(&shown, "Today"), 1, "{shown}");
+        app.date_clock = crate::dates::Clock::Fixed(today.tomorrow().unwrap());
+        app.on_tick();
+        let shown = screen(&mut app);
+        assert_eq!(lines(&shown, "Today"), 0, "{shown}");
+        assert_eq!(lines(&shown, "Yesterday"), 1, "{shown}");
+        // Both headers, ann's and ours, with the date.
+        assert_eq!(shown.matches(" - 16 Dec").count(), 2, "{shown}");
     }
 }

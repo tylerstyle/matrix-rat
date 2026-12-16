@@ -162,6 +162,17 @@ impl Clock {
             Self::Fixed(today) => today,
         }
     }
+
+    /// The day of `now`, a moment the app read from the system's clock for something
+    /// it dates itself (with its time of day from the same moment). A fixed clock
+    /// says its own day, so that such things agree with it in tests.
+    pub fn day_of(self, now: &jiff::ZonedDateTime) -> Date {
+        match self {
+            Self::System => now.date(),
+            #[cfg(test)]
+            Self::Fixed(today) => today,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -314,5 +325,12 @@ mod tests {
     #[test]
     fn a_fixed_clock_says_its_own_day() {
         assert_eq!(Clock::Fixed(TODAY).today(), TODAY);
+    }
+
+    #[test]
+    fn the_day_of_a_moment_is_its_own_unless_the_clock_is_fixed() {
+        let new_year = crate::time::Zone::UTC.at_millis(1_798_761_600_000).unwrap();
+        assert_eq!(Clock::System.day_of(&new_year), date(2027, 1, 1));
+        assert_eq!(Clock::Fixed(TODAY).day_of(&new_year), TODAY);
     }
 }
