@@ -345,9 +345,8 @@ impl App {
                 && let Some(len) = bytes_len
                 && in_memory.saturating_add(len) > BROWSER_MAX_PENDING_BYTES
             {
-                refusal = Some(
-                    "Too many files waiting in memory — send or remove some first".to_owned(),
-                );
+                refusal =
+                    Some("Too many files waiting in memory — send or remove some first".to_owned());
             } else {
                 if let Some(len) = bytes_len {
                     in_memory = in_memory.saturating_add(len);
@@ -1770,19 +1769,33 @@ mod tests {
         };
 
         // Two 16 MiB in-memory attachments hit the 32 MiB browser cap cleanly.
-        assert_eq!(app.attach_files(vec![make_bytes("a.bin", 16 * 1024 * 1024)]), 1);
+        assert_eq!(
+            app.attach_files(vec![make_bytes("a.bin", 16 * 1024 * 1024)]),
+            1
+        );
         assert_eq!(app.pending_browser_bytes(), 16 * 1024 * 1024);
-        assert_eq!(app.attach_files(vec![make_bytes("b.bin", 16 * 1024 * 1024)]), 1);
+        assert_eq!(
+            app.attach_files(vec![make_bytes("b.bin", 16 * 1024 * 1024)]),
+            1
+        );
         assert_eq!(app.pending_browser_bytes(), 32 * 1024 * 1024);
 
         // One more in-memory byte is refused even in another room.
         app.open_room(1);
         assert_eq!(app.attach_files(vec![make_bytes("c.bin", 1)]), 0);
-        assert!(toast(&app).contains("Too many files waiting in memory"), "{}", toast(&app));
+        assert!(
+            toast(&app).contains("Too many files waiting in memory"),
+            "{}",
+            toast(&app)
+        );
 
         // Spilled-over `Source::Picked` files stay outside wasm memory and are still accepted.
         let picked = Chosen {
-            source: Source::Picked(PickedFile::sized("d.bin", "application/octet-stream", 15_000_000)),
+            source: Source::Picked(PickedFile::sized(
+                "d.bin",
+                "application/octet-stream",
+                15_000_000,
+            )),
             name: "d.bin".to_owned(),
             size: 15_000_000,
         };

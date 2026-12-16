@@ -869,9 +869,7 @@ impl Shell {
     /// Whether an avatar picker modal is open (`App::picking_avatar`), in which case a
     /// single `<= BIG_FILE` picture must be read as `Source::Bytes`.
     pub(crate) fn picking_avatar(&self) -> bool {
-        self.app
-            .try_borrow()
-            .is_ok_and(|app| app.picking_avatar())
+        self.app.try_borrow().is_ok_and(|app| app.picking_avatar())
     }
 
     #[cfg(feature = "bench-pictures")]
@@ -2452,13 +2450,9 @@ impl Shell {
                     original,
                 } => {
                     let weak = Rc::downgrade(self);
-                    let generation = self
-                        .decode_queue
-                        .try_borrow()
-                        .map_or(0, |q| q.generation());
+                    let generation = self.decode_queue.try_borrow().map_or(0, |q| q.generation());
                     wasm_bindgen_futures::spawn_local(async move {
-                        let result =
-                            bitmaps::downscale_avatar_bytes(bytes, mime, original).await;
+                        let result = bitmaps::downscale_avatar_bytes(bytes, mime, original).await;
                         let Some(shell) = weak.upgrade() else {
                             return;
                         };

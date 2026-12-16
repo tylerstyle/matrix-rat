@@ -62,7 +62,10 @@ impl<U> PendingDownloadUrls<U> {
 
     /// Removes and returns the URL for `id` if it has not already been evicted or cleared.
     pub fn take(&mut self, id: u64) -> Option<U> {
-        let pos = self.entries.iter().position(|(entry_id, _)| *entry_id == id)?;
+        let pos = self
+            .entries
+            .iter()
+            .position(|(entry_id, _)| *entry_id == id)?;
         self.entries.remove(pos).map(|(_, url)| url)
     }
 
@@ -74,6 +77,11 @@ impl<U> PendingDownloadUrls<U> {
     #[cfg(test)]
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
 }
 
@@ -461,6 +469,6 @@ mod tests {
         // Logout / stop drains everything remaining.
         assert_eq!(pending.drain_all(), vec!["blob:three"]);
         assert_eq!(pending.take(id3), None);
-        assert_eq!(pending.len(), 0);
+        assert!(pending.is_empty());
     }
 }

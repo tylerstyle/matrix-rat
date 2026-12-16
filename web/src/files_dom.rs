@@ -152,13 +152,17 @@ async fn extract_image_small(file: &File, size: u64) -> Option<BrowserThumbnail>
 /// would push cumulative in-memory attachments past [`files::MAX_WHOLE_BATCH_BYTES`], is
 /// kept as `Source::Picked` and read in 2 MiB slices as it is sent.
 async fn read_batch(weak: &Weak<Shell>, batch: Vec<File>) -> Vec<Picked> {
-    let Some(existing_bytes) = weak.upgrade().filter(|shell| !shell.stopped()).map(|shell| {
-        if shell.picking_avatar() {
-            0
-        } else {
-            shell.pending_browser_bytes()
-        }
-    }) else {
+    let Some(existing_bytes) = weak
+        .upgrade()
+        .filter(|shell| !shell.stopped())
+        .map(|shell| {
+            if shell.picking_avatar() {
+                0
+            } else {
+                shell.pending_browser_bytes()
+            }
+        })
+    else {
         return Vec::new();
     };
     let mut budget = BatchMemoryBudget::new(existing_bytes);

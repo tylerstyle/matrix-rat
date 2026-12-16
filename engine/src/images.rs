@@ -22,14 +22,15 @@ mod detect;
 pub(crate) mod halfblocks;
 mod store;
 
+#[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
 use std::io::Cursor;
 use std::sync::Arc;
 
+#[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
 use image::imageops::FilterType;
-use image::{
-    DynamicImage, GrayImage, ImageDecoder, ImageFormat, ImageReader, Limits, Luma, RgbImage, Rgba,
-    RgbaImage,
-};
+use image::{DynamicImage, Rgba, RgbaImage};
+#[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
+use image::{GrayImage, ImageDecoder, ImageFormat, ImageReader, Limits, Luma, RgbImage};
 use matrix_sdk::ruma::events::room::MediaSource;
 
 use crate::model::{ImageInfo, ImageSource, MediaRef};
@@ -95,6 +96,7 @@ pub struct DecodeLimits {
 
 impl DecodeLimits {
     /// Native terminal limits (unchanged: decoded on a blocking thread with full memory).
+    #[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
     pub const NATIVE: Self = Self {
         max_side: MAX_DECODE_SIDE,
         max_pixels: u64::MAX,
@@ -119,6 +121,7 @@ impl DecodeLimits {
         too_large_reason: "too large to show here",
     };
 
+    #[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
     pub const fn for_target() -> Self {
         if cfg!(target_family = "wasm") {
             Self::BROWSER
@@ -435,6 +438,7 @@ pub fn browser_wasm_skip_download_reason(
 /// by two in the room list with room previews), which is some 20 to 80 pixels each way.
 pub const AVATAR_PIXELS: (u32, u32) = (96, 96);
 /// Custom emoji are fetched as thumbnails no larger than this.
+#[cfg(any(not(target_family = "wasm"), test))]
 pub const EMOTE_PIXELS: (u32, u32) = (64, 64);
 /// Columns and rows a custom emoji's picture takes in a line of text or on a reaction:
 /// the width of an ordinary emoji, so lines keep their layout.
@@ -520,8 +524,10 @@ pub fn inline_limit(width: usize) -> (u16, u16) {
 }
 
 /// Decodes a downloaded file and scales it down to fit `max` pixels. Runs on a blocking
-/// thread natively, or bounded by [`DecodeLimits::BROWSER`] in the browser. The error is
-/// a short reason for the user.
+/// thread natively (the browser decodes message pictures and avatars via browser-native
+/// `createImageBitmap` / `<img>`, never Rust decoders). The error is a short reason for
+/// the user.
+#[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
 pub fn decode(bytes: &[u8], max: (u32, u32)) -> Result<Decoded, String> {
     decode_with_limits(bytes, max, DecodeLimits::for_target())
 }
@@ -542,6 +548,7 @@ pub fn fit_within(original: (u32, u32), max: (u32, u32)) -> (u32, u32) {
     }
 }
 
+#[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
 const fn orientation_swaps_axes(orientation: image::metadata::Orientation) -> bool {
     matches!(
         orientation,
@@ -552,6 +559,7 @@ const fn orientation_swaps_axes(orientation: image::metadata::Orientation) -> bo
     )
 }
 
+#[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
 enum JpegScaledError {
     TooLarge,
     Damaged,
@@ -562,6 +570,7 @@ enum JpegScaledError {
 /// [`jpeg_decoder::Decoder::scale`]) so a 12 MP phone camera photo decodes at ~0.19 MP
 /// (~570 KiB) instead of allocating a 48 MiB full-resolution buffer, while preserving
 /// EXIF orientation and true original dimensions.
+#[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
 fn decode_jpeg_scaled(
     bytes: &[u8],
     max: (u32, u32),
@@ -667,6 +676,7 @@ fn decode_jpeg_scaled(
 
 /// [`decode`] with explicit [`DecodeLimits`], so browser and native limits are both
 /// unit-tested natively.
+#[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
 pub fn decode_with_limits(
     bytes: &[u8],
     max: (u32, u32),
@@ -776,6 +786,7 @@ fn hsl(hue: f32, saturation: f32, lightness: f32) -> [u8; 3] {
 }
 
 /// Decodes a room picture and makes it a small square, cut from the middle.
+#[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
 pub fn decode_avatar(bytes: &[u8]) -> Result<Decoded, String> {
     // Larger than it is kept at, to leave enough of a non-square one for cutting.
     let decoded = decode(bytes, (AVATAR_PIXELS.0 * 4, AVATAR_PIXELS.1 * 4))?;

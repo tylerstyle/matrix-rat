@@ -27,9 +27,9 @@ use std::sync::Arc;
 use matrix_sdk::Client;
 use matrix_sdk::encryption::MediaEncryptionInfo;
 use matrix_sdk::ruma::events::room::message::{
-    AudioInfo, AudioMessageEventContent, FileInfo, FileMessageEventContent, ImageMessageEventContent,
-    MessageType, RoomMessageEventContent, TextMessageEventContent, VideoInfo,
-    VideoMessageEventContent,
+    AudioInfo, AudioMessageEventContent, FileInfo, FileMessageEventContent,
+    ImageMessageEventContent, MessageType, RoomMessageEventContent, TextMessageEventContent,
+    VideoInfo, VideoMessageEventContent,
 };
 use matrix_sdk::ruma::events::room::{EncryptedFile, ImageInfo, MediaSource, ThumbnailInfo};
 use matrix_sdk::ruma::{EventId, OwnedMxcUri, UInt};
@@ -1092,6 +1092,30 @@ mod tests {
             assert_eq!(io.reads.iter().map(|(_, read)| read).sum::<usize>(), len);
             assert!(io.parts.iter().all(|part| part.is_some_and(|n| n <= SLICE)));
         }
+    }
+
+    #[test]
+    fn gather_preserves_picture_dimensions_and_small_thumbnail_for_spilled_photos() {
+        let full = crate::upload::tests::png(1600, 1200);
+        let thumb_bytes = crate::upload::tests::png(320, 240);
+        let small = crate::files::BrowserThumbnail {
+            bytes: thumb_bytes.into(),
+            mime: "image/png",
+            width: 320,
+            height: 240,
+        };
+        let file = PickedFile::from_bytes("photo.png", "image/png", full.clone()).with_small(small);
+        let mut io = FakeIo::of(&full);
+        let gathered = block_on(gather(&mut io, &file, false)).unwrap();
+        let pic = gathered
+            .big
+            .picture
+            .expect("spilled <= BIG_FILE photo keeps picture metadata");
+        assert_eq!((pic.width, pic.height), (1600, 1200));
+        assert_eq!(
+            pic.thumbnail.as_ref().map(|t| (t.width, t.height, t.mime)),
+            Some((320, 240, "image/png"))
+        );
     }
 
     /// What goes out is what the SDK's encryption makes of the file in one go with the

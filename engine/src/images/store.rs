@@ -4247,9 +4247,21 @@ mod tests {
             AvatarKind::User,
             false,
         ));
-        web_store.on_avatar_bytes(big_url, vec![0x89, b'P', b'N', b'G'], "image/png", (2048, 2048));
+        web_store.on_avatar_bytes(
+            big_url,
+            vec![0x89, b'P', b'N', b'G'],
+            "image/png",
+            (2048, 2048),
+        );
         let reqs = web_store.take_os_requests();
-        let [OsRequest::DownscaleAvatar { id: scale_id, original, .. }] = reqs.as_slice() else {
+        let [
+            OsRequest::DownscaleAvatar {
+                id: scale_id,
+                original,
+                ..
+            },
+        ] = reqs.as_slice()
+        else {
             panic!("expected DownscaleAvatar, got {reqs:?}");
         };
         assert_eq!(*original, (2048, 2048));
@@ -4783,7 +4795,7 @@ mod tests {
 
         let req_scale = OsRequest::DownscaleAvatar {
             id: 43,
-            bytes: vec![0xCC; 77],
+            bytes: vec![0xDD; 77],
             mime: "image/webp",
             original: (2048, 2048),
         };
@@ -4791,7 +4803,7 @@ mod tests {
         assert!(scale_dbg.contains("DownscaleAvatar"), "{scale_dbg}");
         assert!(scale_dbg.contains("bytes_len: 77"), "{scale_dbg}");
         assert!(scale_dbg.contains("image/webp"), "{scale_dbg}");
-        assert!(!scale_dbg.contains("204"), "{scale_dbg}"); // 0xCC
+        assert!(!scale_dbg.contains("221"), "{scale_dbg}"); // 0xDD
 
         let req_rel = OsRequest::ReleaseImages(vec![7, 8]);
         let rel_dbg = format!("{req_rel:?}");

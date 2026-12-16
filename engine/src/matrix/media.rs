@@ -25,12 +25,12 @@ use url::Url;
 use super::MatrixEvent;
 use crate::audio::{self, Fetched, TempAudio};
 use crate::files::{self, SaveTo, Saved};
-#[cfg(not(target_family = "wasm"))]
-use crate::images::{Decoded, EMOTE_PIXELS};
 use crate::images::{
     self, AVATAR_PIXELS, BROWSER_FULL_PIXELS, BROWSER_THUMBNAIL_PIXELS, FULL_PIXELS, MAX_DOWNLOAD,
     THUMBNAIL_PIXELS, human_size_down, human_size_up,
 };
+#[cfg(not(target_family = "wasm"))]
+use crate::images::{Decoded, EMOTE_PIXELS};
 use crate::locks::lock_or_recover;
 use crate::model::{Attachment, MediaRef};
 use crate::rt::{self, JoinSet};
@@ -313,7 +313,6 @@ impl Media {
                 url,
                 result: Err(FAILED.to_owned()),
             });
-            return;
         }
         #[cfg(not(target_family = "wasm"))]
         {
@@ -914,11 +913,7 @@ fn grow_bounded(buf: &mut Vec<u8>, additional: usize, limit: u64) -> Result<(), 
         return Ok(());
     }
     let limit_cap = usize::try_from(limit).unwrap_or(usize::MAX);
-    let target = buf
-        .capacity()
-        .saturating_mul(2)
-        .max(needed)
-        .min(limit_cap);
+    let target = buf.capacity().saturating_mul(2).max(needed).min(limit_cap);
     if buf.try_reserve_exact(target - buf.len()).is_err()
         && (target == needed || buf.try_reserve_exact(additional).is_err())
     {
@@ -1955,13 +1950,16 @@ mod tests {
         assert_eq!(buf.capacity() as u64, LIMIT);
 
         // One more byte refuses cleanly without reallocating.
-        assert_eq!(grow_bounded(&mut buf, 1, LIMIT), Err(Refused::TooLarge(None)));
+        assert_eq!(
+            grow_bounded(&mut buf, 1, LIMIT),
+            Err(Refused::TooLarge(None))
+        );
         assert_eq!(buf.capacity() as u64, LIMIT);
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn byte_budget_clamps_oversized_requests_and_serializes_large_transfers() {
-        let budget = ByteBudget::new(128);
+        let budget = ByteBudget::new(BROWSER_INFLIGHT_BUDGET_MIB);
         assert_eq!(budget.permits_for(0), 1);
         assert_eq!(budget.permits_for(1), 1);
         assert_eq!(budget.permits_for(1024 * 1024), 1);
@@ -1978,22 +1976,43 @@ mod tests {
         );
         drop(exclusive);
 
-        // Once released, a 96 MiB save blocks a concurrent 96 MiB video, but 4× 20 MiB
-        // photos fit comfortably alongside a 48 MiB audio download (80 + 48 = 128 MiB).
-        let save_permit = budget.acquire(100_000_000).await.unwrap();
+        // Once released, a 100 MB save (96 MiB) blocks a concurrent 100 MB video/audio,
+        // while one inline photo (20 MiB) still fits alongside it (96 + 20 = 116 <= 128 MiB).
+        let save_permit = tokio::time::timeout(Duration::from_secs(1), budget.acquire(100_000_000))
+            .await
+            .unwrap()
+            .unwrap();
         assert!(
-            tokio::time::timeout(Duration::from_millis(30), budget.acquire(100_000_000))
+            tokio::time::timeout(Duration::from_millis(30), budget.acquire(audio::MAX_FILE))
                 .await
                 .is_err()
         );
+        let photo_alongside =
+            tokio::time::timeout(Duration::from_secs(1), budget.acquire(MAX_DOWNLOAD))
+                .await
+                .unwrap()
+                .unwrap();
+        drop(photo_alongside);
         drop(save_permit);
 
+        // Four concurrent max-size inline photos (4 × 20 MiB = 80 MiB <= 128 MiB) run
+        // in parallel without blocking each other.
         let mut concurrent = Vec::new();
         for _ in 0..4 {
-            concurrent.push(budget.acquire(MAX_DOWNLOAD).await.unwrap());
+            concurrent.push(
+                tokio::time::timeout(Duration::from_secs(1), budget.acquire(MAX_DOWNLOAD))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
         }
-        concurrent.push(budget.acquire(audio::MAX_FILE).await.unwrap());
-        assert_eq!(concurrent.len(), 5);
+        assert_eq!(concurrent.len(), 4);
+        // A 100 MB audio download waits while all 4 max-size photos hold 80 MiB (80 + 96 > 128).
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), budget.acquire(audio::MAX_FILE))
+                .await
+                .is_err()
+        );
     }
 
     #[test]

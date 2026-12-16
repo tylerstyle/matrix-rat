@@ -15545,31 +15545,41 @@ mod tests {
         let (handle, _commands) = MatrixHandle::for_test();
         app.matrix = Some(handle);
         app.platform = crate::platform::Platform::Browser;
+        let msg = |i: usize| {
+            vec![Message {
+                id: format!("m{i}"),
+                sender: "alice".to_owned(),
+                body: format!("msg {i}"),
+                ..Message::default()
+            }]
+        };
         app.rooms = (0..6)
             .map(|i| {
-                let mut room = Room::new(format!("!r{i}:example.org"), format!("R{i}"), RoomKind::Room);
-                room.messages = vec![Message {
-                    id: format!("m{i}"),
-                    sender: "alice".to_owned(),
-                    body: format!("msg {i}"),
-                    ..Message::default()
-                }];
-                room
+                Room::new(
+                    &format!("!r{i}:example.org"),
+                    &format!("R{i}"),
+                    RoomKind::Room,
+                )
             })
             .collect();
-        // Give room 1 an active in-flight upload so it must be spared while sending.
-        app.rooms[1].messages.push(Message {
-            id: "u1".to_owned(),
-            sender: "me".to_owned(),
-            state: SendState::Sending,
-            upload: Some((50, 100)),
-            ..Message::default()
-        });
         app.active = 0;
+        app.rooms[0].messages = msg(0);
 
-        // Visit 0 -> 1 -> 2 -> 3 -> 4 -> 5 sequentially.
+        // Visit 0 -> 1 -> 2 -> 3 -> 4 -> 5 sequentially, populating each room's timeline
+        // as it opens (matching real `MatrixEvent::Timeline` delivery).
         for idx in 1..6 {
             app.open_room(idx);
+            app.rooms[idx].messages = msg(idx);
+            if idx == 1 {
+                // Give room 1 an active in-flight upload so it must be spared while sending.
+                app.rooms[1].messages.push(Message {
+                    id: "u1".to_owned(),
+                    sender: "me".to_owned(),
+                    state: SendState::Sending,
+                    upload: Some((50, 100)),
+                    ..Message::default()
+                });
+            }
         }
 
         // Open room (5) + two most recent (4, 3) stay populated; room 1 is spared due to
@@ -15586,19 +15596,13 @@ mod tests {
         // Demo mode (`matrix.is_none()`) never evicts inactive rooms.
         let mut demo = App::demo();
         demo.platform = crate::platform::Platform::Browser;
-        let initial_non_empty: Vec<bool> = demo
-            .rooms
-            .iter()
-            .map(|r| !r.messages.is_empty())
-            .collect();
+        let initial_non_empty: Vec<bool> =
+            demo.rooms.iter().map(|r| !r.messages.is_empty()).collect();
         for idx in 0..demo.rooms.len() {
             demo.open_room(idx);
         }
-        let after_non_empty: Vec<bool> = demo
-            .rooms
-            .iter()
-            .map(|r| !r.messages.is_empty())
-            .collect();
+        let after_non_empty: Vec<bool> =
+            demo.rooms.iter().map(|r| !r.messages.is_empty()).collect();
         assert_eq!(initial_non_empty, after_non_empty);
     }
 

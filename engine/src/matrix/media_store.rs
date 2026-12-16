@@ -664,7 +664,7 @@ mod tests {
         // `configure_browser_retention` wires the policy onto a live Client and runs
         // startup cleanup without blocking.
         let config = matrix_sdk::config::StoreConfig::new(
-            matrix_sdk::store::CrossProcessLockConfig::SingleProcess,
+            matrix_sdk_base::cross_process_lock::CrossProcessLockConfig::SingleProcess,
         )
         .media_store(LeanMediaStore::new(MemoryMediaStore::new()));
         let client = matrix_sdk::Client::builder()

@@ -1223,7 +1223,9 @@ pub(crate) mod tests {
             Some(&small),
         );
         assert_eq!(spilled.mime, "image/png");
-        let pic = spilled.picture.expect("spilled <= BIG_FILE photo stays a picture");
+        let pic = spilled
+            .picture
+            .expect("spilled <= BIG_FILE photo stays a picture");
         assert_eq!((pic.width, pic.height), (1600, 1200));
         assert_eq!(
             pic.thumbnail.as_ref().map(|t| (t.width, t.height, t.mime)),

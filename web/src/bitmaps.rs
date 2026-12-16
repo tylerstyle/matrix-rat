@@ -462,7 +462,8 @@ mod dom_impl {
         original: (u32, u32),
     ) -> Result<(Vec<u8>, &'static str), String> {
         const AVATAR_SIDE: u32 = 96;
-        let bitmap = decode_bitmap(bytes, mime, original, (AVATAR_SIDE * 2, AVATAR_SIDE * 2)).await?;
+        let bitmap =
+            decode_bitmap(bytes, mime, original, (AVATAR_SIDE * 2, AVATAR_SIDE * 2)).await?;
         let mut scratch = Scratch {
             source: bitmap,
             canvas: None,
@@ -474,7 +475,7 @@ mod dom_impl {
         let side = bw.min(bh);
         let sx = (bw - side) / 2;
         let sy = (bh - side) / 2;
-        let out = side.min(AVATAR_SIDE).max(1);
+        let out = side.clamp(1, AVATAR_SIDE);
         let canvas = dom::document()
             .and_then(|doc| doc.create_element("canvas").ok())
             .and_then(|el| el.dyn_into::<HtmlCanvasElement>().ok())
@@ -506,7 +507,8 @@ mod dom_impl {
         if drew.is_none() {
             return Err("could not be loaded".to_owned());
         }
-        let deadline = matrix_rat_engine::engine::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline =
+            matrix_rat_engine::engine::Instant::now() + std::time::Duration::from_secs(10);
         let encoded = crate::video_poster_dom::canvas_to_bytes(&canvas, "image/png", 0.9, deadline)
             .await
             .ok_or_else(|| "could not be loaded".to_owned())?;
@@ -628,8 +630,8 @@ mod tests {
         let (gen0, j4) = queue.pop_ready().unwrap();
         assert_eq!(j4.id, 4);
         assert_eq!(
-            (j4.bytes.as_slice(), j4.mime, j4.target),
-            (&[4][..], "image/png", (100, 100))
+            (j4.bytes.as_slice(), j4.mime, j4.original, j4.target),
+            (&[4][..], "image/png", (640, 480), (100, 100))
         );
         assert!(queue.pop_ready().is_none());
 
@@ -674,7 +676,9 @@ mod tests {
             "second fallback decode must wait while first is active"
         );
         assert!(!queue.finish_one(10));
-        let (_, second) = queue.pop_ready().expect("second starts once first finishes");
+        let (_, second) = queue
+            .pop_ready()
+            .expect("second starts once first finishes");
         assert_eq!(second.id, 11);
     }
 }
