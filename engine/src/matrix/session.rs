@@ -59,14 +59,6 @@ struct Saved {
     keyring_profile: Option<String>,
 }
 
-/// The profile part of the keyring entry the saved session in `paths` keeps its
-/// passphrase under, where that is not the profile's own: a store set aside by a login
-/// of the same device and moved back by hand. A login again keeps it, so that the store
-/// goes on opening (a running session has it in [`ActiveSession::keyring_profile`]).
-fn kept_keyring_profile(paths: &Paths) -> Option<String> {
-    read_saved(paths).and_then(|saved| saved.keyring_profile)
-}
-
 /// The keyring entry of the passphrase `saved` names (where it is not in the file).
 fn saved_key(saved: &Saved, profile: &str) -> KeyringKey {
     saved
@@ -996,6 +988,8 @@ pub async fn restore_with<K: KeyringBackend>(
             target,
             passphrase: resolved.passphrase,
             in_keyring: resolved.in_keyring,
+            // As the session file names it: the login again keeps the entry.
+            keyring_profile: saved.keyring_profile,
             reason: None,
         };
     }
@@ -1226,11 +1220,16 @@ async fn commit_fresh_session<K: KeyringBackend>(
     result
 }
 
+/// `kept_profile`: the profile part of the name of the keyring entry the session had,
+/// where it is not the profile's own (a store set aside by a login of the same device
+/// and moved back by hand), as the restore or the soft logout found it
+/// ([`RestoreOutcome::NeedReauth`]): it is kept, so that the store goes on opening.
 async fn commit_preserved_reauth<K: KeyringBackend>(
     paths: &Paths,
     mem_client: Client,
     existing_passphrase: &str,
     was_in_keyring: bool,
+    kept_profile: Option<&str>,
     options: &WorkerOptions,
     keyring: &K,
 ) -> Result<ActiveSession> {
@@ -1238,8 +1237,7 @@ async fn commit_preserved_reauth<K: KeyringBackend>(
     let (auth, auth_session, target) = client_auth(&mem_client)?;
     drop(mem_client);
 
-    // The entry the session had (its own name, for a store moved back by hand).
-    let kept_profile = kept_keyring_profile(paths);
+    let kept_profile = kept_profile.map(str::to_owned);
     let key = target.keyring_key(kept_profile.as_deref().unwrap_or(&paths.profile));
     // A passphrase moved into or out of the keyring writes over or deletes the entry:
     // stores set aside that name it keep what it holds first; when they cannot, the
@@ -1300,12 +1298,17 @@ async fn commit_preserved_reauth<K: KeyringBackend>(
     })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "what a login again keeps of the session it renews, one value each"
+)]
 async fn finish_reauth<K: KeyringBackend>(
     paths: &Paths,
     mem_client: Client,
     expected: &ReauthTarget,
     existing_passphrase: &str,
     was_in_keyring: bool,
+    keyring_profile: Option<&str>,
     options: &WorkerOptions,
     keyring: &K,
 ) -> Result<ReauthOutcome> {
@@ -1326,6 +1329,7 @@ async fn finish_reauth<K: KeyringBackend>(
                 mem_client,
                 existing_passphrase,
                 was_in_keyring,
+                keyring_profile,
                 options,
                 keyring,
             )
@@ -1374,6 +1378,7 @@ pub async fn reauth_password(
     password: &str,
     existing_passphrase: &str,
     was_in_keyring: bool,
+    keyring_profile: Option<&str>,
     options: &WorkerOptions,
 ) -> Result<ReauthOutcome> {
     if password.is_empty() {
@@ -1395,6 +1400,7 @@ pub async fn reauth_password(
         target,
         existing_passphrase,
         was_in_keyring,
+        keyring_profile,
         options,
         &SecretServiceKeyring::new(),
     )
@@ -1477,6 +1483,7 @@ pub async fn reauth_browser(
     events: &UnboundedSender<MatrixEvent>,
     existing_passphrase: &str,
     was_in_keyring: bool,
+    keyring_profile: Option<&str>,
     options: &WorkerOptions,
 ) -> Result<ReauthOutcome> {
     let client = discover_memory_client(&target.homeserver).await?;
@@ -1487,6 +1494,7 @@ pub async fn reauth_browser(
         target,
         existing_passphrase,
         was_in_keyring,
+        keyring_profile,
         options,
         &SecretServiceKeyring::new(),
     )
@@ -1714,6 +1722,7 @@ mod tests {
                 target: got,
                 passphrase,
                 in_keyring,
+                keyring_profile: None,
                 reason: None,
             } => {
                 assert_eq!(got, target);
@@ -2098,6 +2107,7 @@ mod tests {
                     logged_in("DEV1").await,
                     &passphrase,
                     false,
+                    None,
                     &in_keyring,
                     &keyring,
                 )
@@ -2469,6 +2479,87 @@ mod tests {
             .unwrap();
             assert!(read_saved(&paths).unwrap().keyring_profile.is_some());
         }
+        let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
+    }
+
+    /// A login again of a store moved back by hand keeps the entry the restore (or the
+    /// soft logout) found it naming, even where its session file can no longer tell:
+    /// the profile's own entry, which opens the newer store moved elsewhere, is not
+    /// written over.
+    #[tokio::test]
+    async fn a_login_again_keeps_the_entry_its_session_was_found_naming() {
+        let paths = temp_paths("reauth-carried-entry");
+        let keyring = TestKeyring::default();
+        let options = WorkerOptions::agent(SecretStoreMode::Keyring);
+        let first = commit_fresh_session(&paths, logged_in("DEV1").await, &options, &keyring)
+            .await
+            .unwrap();
+        let identity = first.client.encryption().ed25519_key().await.unwrap();
+        drop(first);
+        let second = commit_fresh_session(&paths, logged_in("DEV1").await, &options, &keyring)
+            .await
+            .unwrap();
+        drop(second);
+        let own_entry = logged_in_target("DEV1").keyring_key(&paths.profile);
+        let newer_passphrase = keyring.entries.lock().unwrap().get(&own_entry).cloned();
+        // The newer store goes elsewhere; the set-aside one takes its place.
+        let elsewhere = paths.data_dir.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::rename(paths.store_dir(), elsewhere.join("store")).unwrap();
+        std::fs::rename(paths.session_file(), elsewhere.join("session.json")).unwrap();
+        let aside = aside_dir(&paths, 1);
+        std::fs::rename(aside.join("store"), paths.store_dir()).unwrap();
+        std::fs::rename(aside.join("session.json"), paths.session_file()).unwrap();
+        let RestoreOutcome::Restored(active) = restore_with(&paths, &options, &keyring).await
+        else {
+            panic!("the store moved back does not open");
+        };
+        mark_soft_logout(&paths, &active).unwrap();
+        drop(active);
+        let RestoreOutcome::NeedReauth {
+            target,
+            passphrase,
+            in_keyring,
+            keyring_profile,
+            ..
+        } = restore_with(&paths, &options, &keyring).await
+        else {
+            panic!("the soft logout asks for no login again");
+        };
+        assert!(keyring_profile.is_some());
+        // The session file cannot be read by the time the login again is done.
+        std::fs::write(paths.session_file(), b"{ cut short").unwrap();
+        let again = finish_reauth(
+            &paths,
+            logged_in("DEV1").await,
+            &target,
+            &passphrase,
+            in_keyring,
+            keyring_profile.as_deref(),
+            &options,
+            &keyring,
+        )
+        .await
+        .unwrap();
+        assert!(again.kept_device);
+        assert_eq!(
+            again
+                .session
+                .client
+                .encryption()
+                .ed25519_key()
+                .await
+                .unwrap(),
+            identity
+        );
+        assert_eq!(again.session.keyring_profile, keyring_profile);
+        drop(again);
+        assert_eq!(
+            keyring.entries.lock().unwrap().get(&own_entry).cloned(),
+            newer_passphrase,
+            "the newer store's entry is not written over"
+        );
+        assert_eq!(read_saved(&paths).unwrap().keyring_profile, keyring_profile);
         let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
     }
 

@@ -2044,6 +2044,8 @@ enum PendingAuth {
         target: ReauthTarget,
         passphrase: String,
         in_keyring: bool,
+        /// See [`session::RestoreOutcome::NeedReauth`].
+        keyring_profile: Option<String>,
         reason: String,
     },
 }
@@ -2087,11 +2089,13 @@ impl Worker {
                         target,
                         passphrase,
                         in_keyring,
+                        keyring_profile,
                         reason,
                     } => Some(PendingAuth::Reauth {
                         target,
                         passphrase,
                         in_keyring,
+                        keyring_profile,
                         reason: reason.unwrap_or_else(|| "Your previous session expired. Log in again to keep this device and its verification.".to_owned()),
                     }),
                     session::RestoreOutcome::Blocked(blocked) => {
@@ -2138,6 +2142,7 @@ impl Worker {
                     target,
                     passphrase,
                     in_keyring,
+                    keyring_profile,
                     reason,
                 }) => {
                     self.emit(MatrixEvent::NeedReauth {
@@ -2150,7 +2155,11 @@ impl Worker {
                     self.emit(MatrixEvent::EarlierStores(earlier));
                     let first = browser_login_back(&self.events, true);
                     match self
-                        .wait_for_login(Some((target, passphrase, in_keyring)), None, first)
+                        .wait_for_login(
+                            Some((target, passphrase, in_keyring, keyring_profile)),
+                            None,
+                            first,
+                        )
                         .await
                     {
                         None => return,
@@ -2190,6 +2199,7 @@ impl Worker {
                 let target = active.target.clone();
                 let passphrase = active.passphrase.clone();
                 let in_keyring = active.in_keyring;
+                let keyring_profile = active.keyring_profile.clone().filter(|_| in_keyring);
                 if let Err(err) = session::mark_soft_logout(&self.paths, &active) {
                     tracing::warn!(why = %crate::logsafe::kind_any(&err), "could not record soft logout state");
                 }
@@ -2200,6 +2210,7 @@ impl Worker {
                     target,
                     passphrase,
                     in_keyring,
+                    keyring_profile,
                     reason: "Your session expired (soft logout). Log in again to keep this device and its verification.".to_owned(),
                 });
             }
@@ -2267,7 +2278,7 @@ impl Worker {
     /// blocked by a newer matrix-rat's session takes no login: it would set that aside.
     async fn wait_for_login(
         &mut self,
-        mut reauth: Option<(ReauthTarget, String, bool)>,
+        mut reauth: Option<(ReauthTarget, String, bool, Option<String>)>,
         blocked: Option<Hold>,
         mut first: Option<MatrixCmd>,
     ) -> Option<LoginNext> {
@@ -2307,7 +2318,7 @@ impl Worker {
                 // login again goes, here only (its token no longer works, so the server
                 // cannot be told); then the login screen, as after any logout.
                 MatrixCmd::Logout => {
-                    if let Some((target, _, _)) = reauth.take() {
+                    if let Some((target, ..)) = reauth.take() {
                         session::clear(paths, Some(&target)).await;
                         keep_note_over_reload(auth::LOGGED_OUT_EXPIRED);
                         let _ = events.send(MatrixEvent::LoggedOut);
@@ -2431,7 +2442,9 @@ impl Worker {
                         Ok((s, None))
                     }
                     MatrixCmd::ReauthPassword { password } => {
-                        let Some((target, passphrase, in_keyring)) = reauth.as_ref() else {
+                        let Some((target, passphrase, in_keyring, keyring_profile)) =
+                            reauth.as_ref()
+                        else {
                             anyhow::bail!(
                                 "session is not awaiting re-authentication; please log in again"
                             );
@@ -2442,6 +2455,7 @@ impl Worker {
                             password,
                             passphrase,
                             *in_keyring,
+                            keyring_profile.as_deref(),
                             &login_options,
                         )
                         .await?;
@@ -2451,7 +2465,9 @@ impl Worker {
                         Ok((outcome.session, notice))
                     }
                     MatrixCmd::ReauthBrowser => {
-                        let Some((target, passphrase, in_keyring)) = reauth.as_ref() else {
+                        let Some((target, passphrase, in_keyring, keyring_profile)) =
+                            reauth.as_ref()
+                        else {
                             anyhow::bail!(
                                 "session is not awaiting re-authentication; please log in again"
                             );
@@ -2462,6 +2478,7 @@ impl Worker {
                             events,
                             passphrase,
                             *in_keyring,
+                            keyring_profile.as_deref(),
                             &login_options,
                         )
                         .await?;
@@ -6809,6 +6826,7 @@ mod tests {
             target,
             passphrase,
             in_keyring,
+            keyring_profile,
             ..
         } = session::restore(&paths, &WorkerOptions::agent(SecretStoreMode::File)).await
         else {
@@ -6822,6 +6840,7 @@ mod tests {
             &password,
             &passphrase,
             in_keyring,
+            keyring_profile.as_deref(),
             &WorkerOptions::agent(SecretStoreMode::File),
         )
         .await

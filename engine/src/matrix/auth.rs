@@ -111,6 +111,11 @@ pub enum RestoreOutcome {
         target: ReauthTarget,
         passphrase: String,
         in_keyring: bool,
+        /// The profile part of the name of the keyring entry with the passphrase, where
+        /// the session file names one that is not the profile's own (see
+        /// [`ActiveSession::keyring_profile`]): the login again keeps it, without reading
+        /// the session file again.
+        keyring_profile: Option<String>,
         reason: Option<String>,
     },
     /// The saved session cannot be opened safely right now; the saved session and its

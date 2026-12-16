@@ -901,6 +901,7 @@ async fn restore_record(
             target,
             passphrase,
             in_keyring: false,
+            keyring_profile: None,
             reason: note,
         };
     }
@@ -1447,6 +1448,7 @@ pub async fn reauth_password(
     password: &str,
     existing_passphrase: &str,
     _was_in_keyring: bool,
+    _keyring_profile: Option<&str>,
     options: &WorkerOptions,
 ) -> Result<ReauthOutcome> {
     if password.is_empty() {
@@ -1499,6 +1501,7 @@ pub async fn reauth_browser(
     events: &UnboundedSender<MatrixEvent>,
     _existing_passphrase: &str,
     _was_in_keyring: bool,
+    _keyring_profile: Option<&str>,
     _options: &WorkerOptions,
 ) -> Result<ReauthOutcome> {
     let _under_way = start_redirect(&target.homeserver, Some(target), events).await?;
