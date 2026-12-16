@@ -146,12 +146,16 @@ pub struct Message {
     /// shown with the user ID (see [`Message::sender_name`]).
     pub sender_ambiguous: bool,
     pub time: String,
-    /// Tells the days apart: a day line goes where it changes. The line itself says
-    /// "Today" or "Yesterday" from `date` where there is one (see `crate::dates`).
+    /// The day in words ("Today", "Yesterday", "Tue 3 Nov 2026"), for a message
+    /// without a `date` (the demo's): its day lines go where these change and say
+    /// them. The worker writes them for its messages too, on its own day, and writes
+    /// them again only when the room changes, so after midnight they can be a day
+    /// behind: nothing reads them where there is a date.
     pub day: String,
     /// The day it was sent on, in the user's time zone, worked out with `time`: the
-    /// interface writes the date beside the time from it, and the day lines, as seen on
-    /// the day they are drawn. `None` for demo data and lines that are not events.
+    /// interface tells days apart by it, and makes from it the date beside the time
+    /// and the day lines' words, as on the day they are drawn. `None` for demo data
+    /// and lines that are not events.
     pub date: Option<jiff::civil::Date>,
     /// When it was sent, in milliseconds since 1970: as the sender's server says, or
     /// for a message of ours on its way, when it was queued. `None` for demo data.
@@ -1453,7 +1457,13 @@ pub struct PinnedMessage {
     pub event_id: String,
     pub sender: String,
     pub sender_id: Option<String>,
+    /// The day in words, for the demo's messages, which have no date; empty where
+    /// there is one.
     pub day: String,
+    /// The day it was sent on: the popup names the day ("Yesterday") from it when it
+    /// is drawn, so a list loaded before midnight (or kept in the worker's cache)
+    /// does not call yesterday's message today's.
+    pub date: Option<jiff::civil::Date>,
     pub time: String,
     pub snippet: String,
     pub redacted: bool,

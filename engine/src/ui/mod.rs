@@ -2197,6 +2197,7 @@ mod tests {
                         sender: "carol".into(),
                         sender_id: Some("@carol:example.org".into()),
                         day: "Today".into(),
+                        date: None,
                         time: "09:12".into(),
                         snippet: "Pinned message snippet".into(),
                         redacted: false,
@@ -2428,6 +2429,49 @@ mod tests {
         insta::assert_snapshot!(render(&mut app, 80, 24));
     }
 
+    /// A pinned list loaded before midnight, or kept in the worker's cache from the day
+    /// before, names each message's day as it is when the list is drawn.
+    #[test]
+    fn the_pinned_list_names_the_day_as_it_is_when_drawn() {
+        use crate::action::Action;
+        use crate::modal::Modal;
+        use crate::model::PinnedMessage;
+
+        let today = jiff::civil::date(2026, 12, 16);
+        let mut app = App::demo();
+        app.date_clock = crate::dates::Clock::Fixed(today);
+        app.on_tick();
+        app.perform(Action::OpenPinned);
+        let Some(Modal::Pinned(popup)) = &mut app.modal else {
+            panic!("no pinned list");
+        };
+        popup.set_items(
+            vec![PinnedMessage {
+                event_id: "$1".into(),
+                sender: "carol".into(),
+                sender_id: Some("@carol:example.org".into()),
+                day: String::new(),
+                date: Some(today),
+                time: "23:50".into(),
+                snippet: "good night".into(),
+                redacted: false,
+                undecryptable: false,
+                ignored: false,
+            }],
+            None,
+        );
+        let shown = render(&mut app, 100, 30);
+        assert!(shown.contains("Today 23:50"), "{shown}");
+        app.date_clock = crate::dates::Clock::Fixed(today.tomorrow().unwrap());
+        app.on_tick();
+        let shown = render(&mut app, 100, 30);
+        assert!(shown.contains("Yesterday 23:50"), "{shown}");
+        app.date_clock = crate::dates::Clock::Fixed(jiff::civil::date(2026, 12, 20));
+        app.on_tick();
+        let shown = render(&mut app, 100, 30);
+        assert!(shown.contains("Wed 16 Dec 2026 23:50"), "{shown}");
+    }
+
     #[test]
     fn moderation_modals_and_pinned_toast_snapshots() {
         use crate::action::Action;
@@ -2447,6 +2491,7 @@ mod tests {
                         sender: "carol".into(),
                         sender_id: Some("@carol:example.org".into()),
                         day: "Today".into(),
+                        date: None,
                         time: "09:12".into(),
                         snippet: "Is the sliding sync proxy still needed?".into(),
                         redacted: false,
@@ -2458,6 +2503,7 @@ mod tests {
                         sender: "bob".into(),
                         sender_id: Some("@bob:example.org".into()),
                         day: "Yesterday".into(),
+                        date: None,
                         time: "18:04".into(),
                         snippet: String::new(),
                         redacted: true,

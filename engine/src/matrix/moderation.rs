@@ -52,7 +52,8 @@ const UNSUPPORTED: &str = "[unsupported pinned item]";
 #[derive(Clone)]
 struct CachedPinned {
     sender_id: Option<String>,
-    day: String,
+    /// A date, not words: kept across days, and named on the day it is shown.
+    date: Option<jiff::civil::Date>,
     time: String,
     snippet: String,
     redacted: bool,
@@ -196,7 +197,8 @@ pub(super) async fn fetch_pinned(
                     event_id: eid,
                     sender: "Ignored user".to_owned(),
                     sender_id: None,
-                    day: cached.day,
+                    day: String::new(),
+                    date: cached.date,
                     time: cached.time,
                     snippet: "Message from an ignored user".to_owned(),
                     redacted: false,
@@ -208,7 +210,8 @@ pub(super) async fn fetch_pinned(
                     event_id: eid,
                     sender,
                     sender_id: cached.sender_id,
-                    day: cached.day,
+                    day: String::new(),
+                    date: cached.date,
                     time: cached.time,
                     snippet: cached.snippet,
                     redacted: cached.redacted,
@@ -284,7 +287,7 @@ async fn load_one_pinned(
     let found = load_event(room, room_id, eid, cache).await;
     let found = found.unwrap_or_else(|| CachedPinned {
         sender_id: None,
-        day: String::new(),
+        date: None,
         time: String::new(),
         snippet: UNAVAILABLE.to_owned(),
         redacted: false,
@@ -335,13 +338,13 @@ async fn load_event(
 }
 
 fn build_cached_pinned(event: &TimelineEvent, relations: &[TimelineEvent]) -> CachedPinned {
-    let (day, time) = event.timestamp.map(format_day_time).unwrap_or_default();
+    let (date, time) = event.timestamp.map(date_and_time).unwrap_or_default();
     let sender_id = event.sender().map(|u| u.as_str().to_owned());
 
     if event.kind.is_utd() {
         return CachedPinned {
             sender_id,
-            day,
+            date,
             time,
             snippet: "Encrypted message (key unavailable)".to_owned(),
             redacted: false,
@@ -353,7 +356,7 @@ fn build_cached_pinned(event: &TimelineEvent, relations: &[TimelineEvent]) -> Ca
     if is_event_redacted(event) {
         return CachedPinned {
             sender_id,
-            day,
+            date,
             time,
             snippet: "[message deleted]".to_owned(),
             redacted: true,
@@ -378,12 +381,20 @@ fn build_cached_pinned(event: &TimelineEvent, relations: &[TimelineEvent]) -> Ca
 
     CachedPinned {
         sender_id,
-        day,
+        date,
         time,
         snippet,
         redacted: false,
         undecryptable: false,
         no_text,
+    }
+}
+
+/// The day `ts` fell on and its time of day ("14:05"), in the user's zone.
+fn date_and_time(ts: MilliSecondsSinceUnixEpoch) -> (Option<jiff::civil::Date>, String) {
+    match Zone::Local.at_millis(u64::from(ts.get())) {
+        Some(when) => (Some(when.date()), when.strftime("%H:%M").to_string()),
+        None => (None, String::new()),
     }
 }
 
@@ -769,7 +780,7 @@ mod tests {
 
         let entry = || CachedPinned {
             sender_id: None,
-            day: String::new(),
+            date: None,
             time: String::new(),
             snippet: String::new(),
             redacted: false,

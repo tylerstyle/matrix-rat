@@ -712,11 +712,27 @@ struct Before {
     repeated_shield: bool,
 }
 
+/// What tells the day of a message from another's: its date; for one without (the
+/// demo's) its day in words. Not the worker's words for a message that has a date:
+/// made on the worker's day, they stay as they were after midnight until the room
+/// changes again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Day<'a> {
+    Date(jiff::civil::Date),
+    Words(&'a str),
+}
+
+impl<'a> Day<'a> {
+    fn of(message: &'a Message) -> Self {
+        message.date.map_or(Self::Words(&message.day), Self::Date)
+    }
+}
+
 /// What the rows so far showed, to decide on day dividers, sender headers and the dots
 /// of further messages of a run.
 #[derive(Default)]
 struct Flow<'a> {
-    last_day: Option<&'a str>,
+    last_day: Option<Day<'a>>,
     /// The last message of the sender whose header is the last one, while what follows
     /// is theirs. Senders are told apart by their user IDs: two people may go by the
     /// same name (see `Message::same_sender`).
@@ -743,9 +759,9 @@ impl<'a> Flow<'a> {
             let before = &messages[i - 1];
             before.shield == message.shield
                 && before.same_sender(message)
-                && before.day == message.day
+                && Day::of(before) == Day::of(message)
         };
-        let day = self.last_day != Some(message.day.as_str());
+        let day = self.last_day != Some(Day::of(message));
         let is_emote = message.kind == MsgKind::Emote;
         let same = self.last_sender.is_some_and(|last| {
             last.same_sender(message)
@@ -757,7 +773,7 @@ impl<'a> Flow<'a> {
         let gap = !day && (header || (is_emote && self.last_sender.is_some()));
         // An action line names its sender itself, and never goes on a run: no dot.
         let further = !is_emote && !header;
-        self.last_day = Some(message.day.as_str());
+        self.last_day = Some(Day::of(message));
         // An action line stands alone: whoever speaks next gets a header again.
         self.last_sender = (!is_emote).then_some(message);
         Before {
@@ -4542,6 +4558,40 @@ mod tests {
                 "{day}: {rows:#?}"
             );
         }
+    }
+
+    /// The worker names a message's day on its own day, and names it again only when
+    /// the room changes: after midnight its words can be a day behind, and two
+    /// messages can share words but not a day, or a day but not words. Days are told
+    /// apart by their dates.
+    #[test]
+    fn days_are_told_apart_by_their_dates_not_by_the_workers_words() {
+        use crate::dates::DateStyle;
+        let yesterday = TODAY.yesterday().unwrap();
+        // Named before midnight: "Today", though it is yesterday's now.
+        let mut evening = dated("alice", "23:50", yesterday, "good night");
+        evening.day = "Today".into();
+        let mut late = dated("alice", "23:55", yesterday, "really");
+        late.day = "Yesterday".into();
+        let morning = dated("alice", "00:10", TODAY, "good morning");
+        assert_eq!(morning.day, "Today");
+        let mut room = demo_rooms().remove(0);
+        room.messages = vec![evening, late, morning];
+        let rows = dated_rows(&room, 60, on(TODAY, DateStyle::DayMonth));
+        let lines: Vec<&str> = rows
+            .iter()
+            .map(String::as_str)
+            .filter(|row| row.starts_with('─'))
+            .collect();
+        assert_eq!(lines.len(), 2, "{rows:#?}");
+        assert!(lines[0].contains(" Yesterday "), "{rows:#?}");
+        assert!(lines[1].contains(" Today "), "{rows:#?}");
+        // One header for the two of yesterday, one for this morning's.
+        assert_eq!(
+            header_rows(&rows),
+            ["● alice  23:50 - 15 Dec", "● alice  00:10"],
+            "{rows:#?}"
+        );
     }
 
     #[test]
