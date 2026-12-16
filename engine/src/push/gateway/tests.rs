@@ -39,7 +39,9 @@ struct Seen {
 /// `busy` asks to wait (429), `unauthorized` and `forbidden` refuse the gateway's
 /// token (401, 403), `broken` fails (500), `moved` points elsewhere (307),
 /// `slow` takes it after half a second, `large` answers with a megabyte, `stall`
-/// answers with as much as the gateway reads of an answer and then nothing more.
+/// answers with as much as the gateway reads of an answer and then nothing more,
+/// `flaky` is unavailable the first time a path is asked (503, try again at once) and
+/// takes it the next, `patient` asks to be left alone for half a minute (429).
 struct PushService {
     port: u16,
     seen: Arc<Mutex<Vec<Seen>>>,
@@ -55,11 +57,15 @@ impl PushService {
             let log = Arc::clone(&log);
             async move {
                 let path = uri.path().to_owned();
-                log.lock().unwrap().push(Seen {
-                    path: path.clone(),
-                    headers,
-                    body: body.to_vec(),
-                });
+                let asked = {
+                    let mut log = log.lock().unwrap();
+                    log.push(Seen {
+                        path: path.clone(),
+                        headers,
+                        body: body.to_vec(),
+                    });
+                    log.iter().filter(|seen| seen.path == path).count()
+                };
                 let first = path.trim_start_matches('/').split('/').next().unwrap_or("");
                 match first {
                     "ok" => StatusCode::CREATED.into_response(),
@@ -69,6 +75,14 @@ impl PushService {
                     "unauthorized" => StatusCode::UNAUTHORIZED.into_response(),
                     "forbidden" => StatusCode::FORBIDDEN.into_response(),
                     "broken" => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                    "flaky" if asked == 1 => (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        [(header::RETRY_AFTER, "0")],
+                    )
+                        .into_response(),
+                    "flaky" => StatusCode::CREATED.into_response(),
+                    "patient" => (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "30")])
+                        .into_response(),
                     "moved" => (
                         StatusCode::TEMPORARY_REDIRECT,
                         [(header::LOCATION, "/ok/elsewhere")],
@@ -286,10 +300,13 @@ async fn push_services_answers_map_to_the_rejected_pushkeys() {
 
     let mut paths: Vec<String> = service.seen().into_iter().map(|seen| seen.path).collect();
     paths.sort();
+    // A busy (429) or broken (500) push service is asked twice.
     assert_eq!(
         paths,
         [
             "/broken/1",
+            "/broken/1",
+            "/busy/1",
             "/busy/1",
             "/gone/1",
             "/missing/1",
@@ -309,6 +326,33 @@ async fn push_services_answers_map_to_the_rejected_pushkeys() {
         rejected(&answer),
         std::slice::from_ref(&browsers[1].pushkey)
     );
+}
+
+/// A push service that is busy for a moment gets the message when it is asked again,
+/// after the pause it named; one that asks for a longer pause than a notification has
+/// is not asked again; and the second try is the same message.
+#[tokio::test]
+async fn a_push_service_busy_for_a_moment_is_asked_once_more() {
+    let service = PushService::start().await;
+    let gateway = Running::start(Allowlist::Local(service.port)).await;
+    let browsers: Vec<Browser> = (0..2).map(|_| Browser::new()).collect();
+    let devices = json!([
+        browsers[0].device(&service.endpoint("flaky/1")),
+        browsers[1].device(&service.endpoint("patient/1")),
+    ]);
+    let began = std::time::Instant::now();
+    let (status, answer) = gateway.post(&tuwunel_notify(devices)).await;
+    assert_eq!((status, rejected(&answer)), (200, Vec::<String>::new()));
+    assert!(began.elapsed() < RETRY_MAX, "{:?}", began.elapsed());
+    let seen = service.seen();
+    let flaky: Vec<&Seen> = seen.iter().filter(|seen| seen.path == "/flaky/1").collect();
+    assert_eq!(flaky.len(), 2);
+    assert_eq!(
+        browsers[0].read(&flaky[0].body),
+        browsers[0].read(&flaky[1].body)
+    );
+    let patient = seen.iter().filter(|seen| seen.path == "/patient/1").count();
+    assert_eq!(patient, 1);
 }
 
 /// A push service that refuses the gateway's token (a wrong key file) costs nobody

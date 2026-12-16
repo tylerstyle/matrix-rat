@@ -75,6 +75,14 @@ const QUEUE_TIME: Duration = Duration::from_secs(30);
 const MAX_SENDING: usize = 32;
 const DELIVER_TIME: Duration = Duration::from_secs(20);
 
+/// How long a message waits before it is tried again when its push service was busy
+/// and named no pause of its own.
+const RETRY_PAUSE: Duration = Duration::from_secs(1);
+
+/// The longest pause a push service may ask for and the message still be tried again
+/// (within [`DELIVER_TIME`]); one that asks for more is not asked again.
+const RETRY_MAX: Duration = Duration::from_secs(5);
+
 /// How long the requests that are open get to finish once the gateway is told to stop.
 const DRAIN_TIME: Duration = Duration::from_secs(15);
 
@@ -427,7 +435,7 @@ impl Gateway {
                     gone += 1;
                     reject(pushkey);
                 }
-                Outcome::Failed => failed += 1,
+                Outcome::Failed | Outcome::Busy(_) => failed += 1,
             }
         }
         tracing::info!(
@@ -439,6 +447,15 @@ impl Gateway {
             "push gateway: notified"
         );
         rejected
+    }
+
+    /// Sends `message` once, in a turn of its own: a message that waits for its second
+    /// try holds none.
+    async fn send_in_turn(&self, subscription: &Subscription, message: &Message<'_>) -> Outcome {
+        let Ok(_turn) = self.sending.acquire().await else {
+            return Outcome::Failed;
+        };
+        deliver::send(&self.http, &self.key, &self.subject, subscription, message).await
     }
 
     async fn send_one(
@@ -453,13 +470,24 @@ impl Gateway {
             topic: room_id.map(|room_id| subscription.topic(room_id)),
             urgent,
         };
+        // A push service that was busy or could not be reached is asked once more,
+        // after the pause it asked for: a moment's trouble does not cost a
+        // notification. The homeserver is not asked to send it again instead: how a
+        // homeserver handles an error answer differs from one server to the next.
         let sending = async {
-            let Ok(_turn) = self.sending.acquire().await else {
-                return Outcome::Failed;
+            let first = self.send_in_turn(subscription, &message).await;
+            let Outcome::Busy(wait) = first else {
+                return first;
             };
-            deliver::send(&self.http, &self.key, &self.subject, subscription, &message).await
+            let pause = wait.unwrap_or(RETRY_PAUSE);
+            if pause > RETRY_MAX {
+                return Outcome::Failed;
+            }
+            tokio::time::sleep(pause).await;
+            self.send_in_turn(subscription, &message).await
         };
         match tokio::time::timeout(DELIVER_TIME, sending).await {
+            Ok(Outcome::Busy(_)) => Outcome::Failed,
             Ok(outcome) => outcome,
             Err(_) => {
                 tracing::warn!(
