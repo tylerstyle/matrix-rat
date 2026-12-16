@@ -1176,6 +1176,9 @@ if (part("leftovers")) {
   const unusedStore = "mr-ffffffffffffffffffffffff";
   const newerMark = '{"format":99,"since":"9.1.0"}';
   const newerRecord = '{"version":7,"from":"the future"}';
+  // What is there already (the kept mr-keep-test of the parts above) stays too.
+  const dbsBefore = await page.eval(`(async () =>
+    (await indexedDB.databases()).map((d) => d.name).filter((n) => n.startsWith('mr-')))()`);
   await page.eval(`(async () => {
     localStorage.setItem('mr.format', ${JSON.stringify(newerMark)});
     localStorage.setItem('mr.session', ${JSON.stringify(newerRecord)});
@@ -1197,17 +1200,19 @@ if (part("leftovers")) {
       dbs: dbs.filter((n) => n.startsWith('mr-')).sort(),
     };
   })()`);
+  const newerDbs = [...new Set([...dbsBefore, newerStore, `${newerStore}::matrix-sdk-crypto`, unusedStore])].sort();
+  const newerChecks = {
+    named: newerShown,
+    tryAgain: newerScreen.includes("Try again"),
+    noLogin: !newerScreen.includes("Log in with browser"),
+    kept: afterNewer.mark === newerMark && afterNewer.record === newerRecord &&
+      afterNewer.passphrase === "newer-passphrase",
+    dbs: JSON.stringify(afterNewer.dbs) === JSON.stringify(newerDbs),
+    said: consoleLines.some((l) => l.includes("matrix-rat: a newer matrix-rat's session and stores: kept, nothing opened")),
+  };
   ok("a newer matrix-rat's page: stopped before anything is deleted or opened, the version named, no login offered",
-    newerShown &&
-    newerScreen.includes("Try again") &&
-    !newerScreen.includes("Log in with browser") &&
-    afterNewer.mark === newerMark &&
-    afterNewer.record === newerRecord &&
-    afterNewer.passphrase === "newer-passphrase" &&
-    JSON.stringify(afterNewer.dbs) ===
-      JSON.stringify([newerStore, `${newerStore}::matrix-sdk-crypto`, unusedStore].sort()) &&
-    consoleLines.some((l) => l.includes("matrix-rat: a newer matrix-rat's session and stores: kept, nothing opened")),
-    `dbs=${afterNewer.dbs.length}, mark kept=${afterNewer.mark === newerMark}`);
+    Object.values(newerChecks).every(Boolean),
+    `${Object.entries(newerChecks).filter(([, v]) => !v).map(([k]) => k).join(" ") || "all met"}; dbs=${afterNewer.dbs.length} of ${newerDbs.length}`);
 
   // A browser that cannot list its databases (no indexedDB.databases()): the saved
   // session's crypto store is asked for by name, and stores that are gone are not made
