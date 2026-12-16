@@ -1,11 +1,19 @@
 //! File logging. A TUI must never write logs to stdout or stderr; the push gateway, a
 //! service without a screen, logs to stderr.
 
-use anyhow::Result;
+use std::path::Path;
+
+use anyhow::{Context as _, Result};
 use tracing_appender::non_blocking::WorkerGuard;
+use tracing_appender::rolling::{RollingFileAppender, Rotation};
 use tracing_subscriber::EnvFilter;
 
 use crate::paths::Paths;
+
+/// How many daily log files are kept, today's among them: a program that runs for
+/// weeks (`serve`) does not fill the disk with them. Older ones are deleted when
+/// logging starts and when a new day begins.
+const KEEP_LOGS: usize = 14;
 
 /// What is logged unless `MATRIX_RAT_LOG` says otherwise: this program's own notes, and
 /// nothing from the libraries. Most of the SDK's warnings and errors carry room, user,
@@ -15,13 +23,13 @@ use crate::paths::Paths;
 /// handles itself, by kind and without those.
 const DEFAULT_FILTER: &str = "off,matrix_rat=info";
 
-/// Starts logging to `<log_dir>/matrix-rat.log` (rotated daily).
+/// Starts logging to `<log_dir>/matrix-rat.log` (rotated daily, the last [`KEEP_LOGS`]
+/// days kept).
 /// Level comes from `MATRIX_RAT_LOG` (e.g. `matrix_rat=debug`, `matrix_rat=info,matrix_sdk=warn`);
 /// default [`DEFAULT_FILTER`]. What a library writes then goes in as it came, ids and all.
 /// Keep the returned guard alive: dropping it flushes and stops the writer.
 pub fn init(paths: &Paths) -> Result<WorkerGuard> {
-    let appender = tracing_appender::rolling::daily(&paths.log_dir, "matrix-rat.log");
-    let (writer, guard) = tracing_appender::non_blocking(appender);
+    let (writer, guard) = tracing_appender::non_blocking(appender(&paths.log_dir)?);
     let filter = EnvFilter::try_from_env("MATRIX_RAT_LOG")
         .unwrap_or_else(|_| EnvFilter::new(DEFAULT_FILTER));
     tracing_subscriber::fmt()
@@ -31,6 +39,17 @@ pub fn init(paths: &Paths) -> Result<WorkerGuard> {
         .try_init()
         .map_err(|err| anyhow::anyhow!("could not start logging: {err}"))?;
     Ok(guard)
+}
+
+/// The daily log files in `dir`, of which the last [`KEEP_LOGS`] are kept. (Their
+/// names are those `tracing_appender::rolling::daily` gave them before.)
+fn appender(dir: &Path) -> Result<RollingFileAppender> {
+    RollingFileAppender::builder()
+        .rotation(Rotation::DAILY)
+        .filename_prefix("matrix-rat.log")
+        .max_log_files(KEEP_LOGS)
+        .build(dir)
+        .context("could not open the log file")
 }
 
 /// Starts logging to standard error, for `matrix-rat push-gateway`: a service whose
@@ -55,7 +74,42 @@ mod tests {
 
     use tracing_subscriber::EnvFilter;
 
-    use super::DEFAULT_FILTER;
+    use super::{DEFAULT_FILTER, KEEP_LOGS, appender};
+    use crate::notify::tests::TempDir;
+
+    /// Of the daily log files, the last [`KEEP_LOGS`] are kept, today's among them, and
+    /// nothing else in the folder is touched.
+    #[test]
+    fn only_the_last_two_weeks_of_logs_are_kept() {
+        let dir = TempDir::new("log-retention");
+        // Twenty days of logs, oldest first, and the crash note.
+        for day in 1..=20 {
+            let name = format!("matrix-rat.log.2020-01-{day:02}");
+            std::fs::write(dir.0.join(name), "a day's log\n").unwrap();
+        }
+        std::fs::write(dir.0.join("last-crash.txt"), "a crash\n").unwrap();
+        let mut log = appender(&dir.0).unwrap();
+        log.write_all(b"today\n").unwrap();
+        log.flush().unwrap();
+        let mut names: Vec<String> = std::fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        let logs = names
+            .iter()
+            .filter(|name| name.starts_with("matrix-rat.log."))
+            .count();
+        assert_eq!(logs, KEEP_LOGS, "{names:?}");
+        assert!(names.iter().any(|name| name == "last-crash.txt"));
+        // Today's is among them (a date after 2020).
+        assert!(
+            names
+                .iter()
+                .any(|name| name.as_str() > "matrix-rat.log.2021"),
+            "{names:?}"
+        );
+    }
 
     /// What was written to the log, kept in memory.
     #[derive(Clone, Default)]
