@@ -2945,6 +2945,7 @@ impl Worker {
             caught_up = true;
             start_check.caught_up(client, left);
             history.caught_up();
+            send_what_waited(client).await;
             self.emit(MatrixEvent::CaughtUp);
         }
         // As the status line has it: not a stale "needs the key" of the SDK's
@@ -3437,6 +3438,7 @@ impl Worker {
                             verifier.caught_up();
                             history.caught_up();
                             calls.set_caught_up();
+                            send_what_waited(client).await;
                             self.emit(MatrixEvent::CaughtUp);
                         }
                     }
@@ -3879,6 +3881,18 @@ fn event_cache_failed(err: &matrix_sdk_ui::sync_service::Error) -> bool {
         )
         | Error::Supervisor => false,
     }
+}
+
+/// Messages that waited in the send queue when the app last stopped (offline, or
+/// quit before they went) go out once the session has caught up, not only when their
+/// room is opened again: matrix-sdk starts a room's queue only when it is first asked
+/// for, and advises this once at the start. A room whose queue was stopped by a failure
+/// the server refused stays as it is (its messages show as failed, for the user).
+async fn send_what_waited(client: &Client) {
+    client
+        .send_queue()
+        .respawn_tasks_for_rooms_with_unsent_requests()
+        .await;
 }
 
 /// The answer a piece of work owes the UI, given once: by [`Self::give`], or, if the
@@ -6559,6 +6573,8 @@ mod tests {
         bad_sync: std::sync::Arc<std::sync::atomic::AtomicBool>,
         /// Sync requests so far.
         syncs: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        /// Messages sent so far (`PUT …/send/m.room.message/…`).
+        messages: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         task: tokio::task::JoinHandle<()>,
     }
 
@@ -6589,12 +6605,14 @@ mod tests {
             let expire_hard = Arc::new(AtomicBool::new(false));
             let bad_sync = Arc::new(AtomicBool::new(false));
             let syncs = Arc::new(AtomicUsize::new(0));
+            let messages = Arc::new(AtomicUsize::new(0));
             let logins = Arc::new(AtomicUsize::new(0));
 
             let es = expire_soft.clone();
             let eh = expire_hard.clone();
             let bad = bad_sync.clone();
             let counted = syncs.clone();
+            let sent = messages.clone();
             let task = tokio::spawn(async move {
                 loop {
                     let Ok((mut stream, _)) = listener.accept().await else {
@@ -6604,6 +6622,7 @@ mod tests {
                     let eh = eh.clone();
                     let bad = bad.clone();
                     let counted = counted.clone();
+                    let sent = sent.clone();
                     let logins = logins.clone();
                     tokio::spawn(async move {
                         let mut buf = vec![0u8; 8192];
@@ -6675,6 +6694,15 @@ mod tests {
                             } else {
                                 ("200 OK", r#"{"pos":"1","lists":{},"rooms":{}}"#.to_owned())
                             }
+                        } else if method == "PUT" && path.contains("/send/m.room.message/") {
+                            let n = sent.fetch_add(1, Ordering::SeqCst);
+                            ("200 OK", format!(r#"{{"event_id":"$sent{n}:localhost"}}"#))
+                        } else if method == "GET" && path.contains("/state/m.room.encryption") {
+                            // No room here is encrypted: sending asks before it sends.
+                            (
+                                "404 Not Found",
+                                r#"{"errcode":"M_NOT_FOUND","error":"not found"}"#.to_owned(),
+                            )
                         } else if path.starts_with("/_matrix/client/") {
                             ("200 OK", "{}".to_owned())
                         } else {
@@ -6696,6 +6724,7 @@ mod tests {
                 expire_hard,
                 bad_sync,
                 syncs,
+                messages,
                 task,
             }
         }
@@ -7082,6 +7111,127 @@ mod tests {
 
         handle.send(MatrixCmd::Shutdown);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// C3-3: a message the send queue kept from an earlier run (the app was closed, or
+    /// ended, before it went) goes out at the next start, also when its room is never
+    /// opened. Before, it waited until the room's timeline was built, which only
+    /// opening the room does.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_message_kept_from_an_earlier_run_goes_out_at_the_next_start() {
+        use std::sync::atomic::Ordering;
+        const ROOM: &str = "!waited:localhost";
+
+        let server = MockMatrixServer::start(false).await;
+        let root = std::env::temp_dir().join(format!("matrix-rat-waited-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            log_dir: root.join("log"),
+            runtime_dir: root.join("run"),
+            profile: "waitedtest".into(),
+        };
+        paths.create_dirs().unwrap();
+
+        let (handle, mut events) =
+            spawn_with(paths.clone(), WorkerOptions::agent(SecretStoreMode::File));
+        assert!(matches!(
+            events.recv().await.unwrap(),
+            MatrixEvent::NeedLogin { .. }
+        ));
+        handle.send(MatrixCmd::LoginPassword {
+            homeserver: server.base_url.clone(),
+            username: "alice".into(),
+            password: String::from("pw").into(),
+        });
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                match events.recv().await.expect("worker stopped") {
+                    MatrixEvent::LoginFailed(e) | MatrixEvent::Error(e) => panic!("{e}"),
+                    MatrixEvent::Sync(SyncStatus::Synced) => return,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for the first sync");
+        handle.send(MatrixCmd::Shutdown);
+        while events.recv().await.is_some() {}
+
+        // The earlier run: a room it was in, and a message for it that the queue held
+        // when the app ended (here the queue is off, so it never goes).
+        let passphrase: String = {
+            let v: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(paths.session_file()).unwrap()).unwrap();
+            v["passphrase"].as_str().unwrap().to_owned()
+        };
+        {
+            let rooms = spaces::fake::Server::start(
+                serde_json::json!({ "join": { ROOM: spaces::fake::joined(false, vec![]) } }),
+            )
+            .await;
+            let client = matrix_sdk::Client::builder()
+                .homeserver_url(&rooms.url)
+                .sqlite_store(paths.store_dir(), Some(&passphrase))
+                .build()
+                .await
+                .unwrap();
+            let session = matrix_sdk::AuthSession::Matrix(
+                matrix_sdk::authentication::matrix::MatrixSession {
+                    meta: matrix_sdk::SessionMeta {
+                        user_id: "@alice:localhost".try_into().unwrap(),
+                        device_id: "SOFTDEV1".into(),
+                    },
+                    tokens: matrix_sdk::authentication::SessionTokens {
+                        access_token: "tok_1".into(),
+                        refresh_token: None,
+                    },
+                },
+            );
+            client.restore_session(session).await.unwrap();
+            client
+                .sync_once(matrix_sdk::config::SyncSettings::default())
+                .await
+                .unwrap();
+            client.send_queue().set_enabled(false).await;
+            let room_id = <&matrix_sdk::ruma::RoomId>::try_from(ROOM).unwrap();
+            let room = client.get_room(room_id).expect("the room is known");
+            room.send_queue()
+                .send(
+                    matrix_sdk::ruma::events::room::message::RoomMessageEventContent::text_plain(
+                        "kept",
+                    )
+                    .into(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(server.messages.load(Ordering::SeqCst), 0);
+        }
+
+        // The next start sends it, with nothing opened.
+        let (handle, mut events) =
+            spawn_with(paths.clone(), WorkerOptions::agent(SecretStoreMode::File));
+        let sent = tokio::time::timeout(Duration::from_secs(20), async {
+            while server.messages.load(Ordering::SeqCst) == 0 {
+                tokio::select! {
+                    Some(event) = events.recv() => {
+                        if let MatrixEvent::LoginFailed(e) | MatrixEvent::Error(e) = event {
+                            panic!("{e}");
+                        }
+                    }
+                    () = tokio::time::sleep(Duration::from_millis(50)) => {}
+                }
+            }
+        })
+        .await;
+        handle.send(MatrixCmd::Shutdown);
+        while events.recv().await.is_some() {}
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            sent.is_ok(),
+            "the message kept from the earlier run was not sent"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
