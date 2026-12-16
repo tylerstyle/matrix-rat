@@ -11841,6 +11841,28 @@ mod tests {
         assert_eq!(app.link_previews, crate::config::LinkPreviews::All);
         app.on_event(key(KeyCode::Enter));
         assert_eq!(app.link_previews, crate::config::LinkPreviews::Off);
+        // Date style: 16 Dec, 16.12.25, 2025-12-16, 12/16/25, off, round; arrows go
+        // both ways; the file has it.
+        {
+            use crate::dates::DateStyle;
+            app.on_event(key(KeyCode::Down));
+            assert_eq!(app.date_style, DateStyle::DayMonth);
+            app.on_event(key(KeyCode::Enter));
+            assert_eq!(app.date_style, DateStyle::Dotted);
+            assert_eq!(Config::load(&file).unwrap().date_style, DateStyle::Dotted);
+            app.on_event(key(KeyCode::Right));
+            app.on_event(key(KeyCode::Right));
+            app.on_event(key(KeyCode::Right));
+            assert_eq!(app.date_style, DateStyle::Off);
+            assert_eq!(app.setting_value(Setting::DateStyle), "off");
+            app.on_event(key(KeyCode::Right));
+            assert_eq!(app.date_style, DateStyle::DayMonth);
+            app.on_event(key(KeyCode::Left));
+            assert_eq!(app.date_style, DateStyle::Off);
+            assert_eq!(Config::load(&file).unwrap().date_style, DateStyle::Off);
+            app.on_event(key(KeyCode::Right));
+            assert_eq!(Config::load(&file).unwrap().date_style, DateStyle::DayMonth);
+        }
         app.on_event(key(KeyCode::Down));
         app.on_event(key(KeyCode::Enter));
         assert!(!app.mouse);
