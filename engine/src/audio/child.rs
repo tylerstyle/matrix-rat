@@ -263,27 +263,45 @@ impl Holds {
         self.state().groups.retain(|(held, _)| *held != key);
     }
 
-    /// How long the app was stopped in all, so far.
-    fn stopped_for(&self) -> Duration {
+    /// Whether the app is stopped at `now`, and how long it was stopped in all until
+    /// then.
+    fn stopped_at(&self, now: Instant) -> (bool, Duration) {
         let state = self.state();
-        state.before + state.since.map_or(Duration::ZERO, |since| since.elapsed())
+        let current = state
+            .since
+            .map_or(Duration::ZERO, |since| now.saturating_duration_since(since));
+        (state.on, state.before + current)
     }
 
     /// Ends once `time` has passed while the app was not stopped: a while the app was
-    /// stopped (and with it the programs held here) is given back.
+    /// stopped (and with it the programs held here) is given back, and only that.
     pub async fn limit(&self, time: Duration) {
-        let mut left = time;
+        let start = Instant::now();
+        let (_, stopped_before) = self.stopped_at(start);
         loop {
-            let before = self.stopped_for();
-            crate::rt::sleep(left).await;
-            let stopped = self.stopped_for().saturating_sub(before);
-            if stopped.is_zero() {
+            // One look at the clock for both: the app may have been stopped for longer
+            // than all of `time`, and woken past every deadline.
+            let now = Instant::now();
+            let (on, stopped) = self.stopped_at(now);
+            let left = time_left(
+                time,
+                now.saturating_duration_since(start),
+                stopped.saturating_sub(stopped_before),
+            );
+            if !on && left.is_zero() {
                 return;
             }
-            // Never less than a moment: the app may still be stopped.
-            left = stopped.max(Duration::from_millis(10));
+            // While the app is stopped its time does not run: looked at again shortly.
+            // (Stopped by Ctrl-Z, this task is not run meanwhile at all.)
+            let wait = if on { Duration::from_millis(10) } else { left };
+            crate::rt::sleep(wait).await;
         }
     }
+}
+
+/// What is left of `time` once `elapsed` has passed, of which the app was `stopped`.
+fn time_left(time: Duration, elapsed: Duration, stopped: Duration) -> Duration {
+    time.saturating_sub(elapsed.saturating_sub(stopped))
 }
 
 /// The app's own: the programs run for a message and the summary command.
@@ -385,5 +403,37 @@ pub(crate) mod tests {
         let started = Instant::now();
         OWN.limit(Duration::from_millis(100)).await;
         assert!(started.elapsed() < Duration::from_millis(600));
+    }
+
+    /// Review M1: a stop longer than the whole time (Ctrl-Z for the night) gives back
+    /// the stop, and only that. On Ctrl-Z the whole app stops, its timers too: here the
+    /// runtime's one thread is held, so the limit's sleep cannot end meanwhile and
+    /// wakes past its deadline. Before, the limit then slept as long again as the stop
+    /// (here 1200 ms more, instead of the 200 that were left).
+    #[tokio::test]
+    async fn a_stop_longer_than_the_time_gives_back_the_stop_and_no_more() {
+        static OWN: Holds = Holds::new();
+        let limit = tokio::spawn(async {
+            OWN.limit(Duration::from_millis(300)).await;
+            Instant::now()
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        OWN.hold(true);
+        std::thread::sleep(Duration::from_millis(1200));
+        OWN.hold(false);
+        let back = Instant::now();
+        let after = limit.await.unwrap().saturating_duration_since(back);
+        assert!(after >= Duration::from_millis(100), "{after:?}");
+        assert!(after < Duration::from_millis(700), "{after:?}");
+    }
+
+    #[test]
+    fn what_is_left_of_the_time_counts_only_while_the_app_ran() {
+        let ms = Duration::from_millis;
+        assert_eq!(time_left(ms(60_000), ms(10_000), ms(0)), ms(50_000));
+        // Stopped for ten minutes after ten seconds: fifty seconds are left.
+        assert_eq!(time_left(ms(60_000), ms(610_000), ms(600_000)), ms(50_000));
+        assert_eq!(time_left(ms(60_000), ms(70_000), ms(0)), ms(0));
+        assert_eq!(time_left(ms(60_000), ms(0), ms(5)), ms(60_000));
     }
 }
