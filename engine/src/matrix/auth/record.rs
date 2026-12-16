@@ -13,7 +13,7 @@ use matrix_sdk::{AuthSession, SessionMeta, SessionTokens};
 use serde::{Deserialize, Serialize};
 
 use super::format;
-use super::kv::{Kv, Refused};
+use super::kv::{Kv, Refused, Unreadable};
 use super::{LOGGED_OUT_EXPIRED, LOGGED_OUT_UNTOLD, ReauthKind, ReauthTarget};
 
 /// The record's name in `localStorage`.
@@ -152,15 +152,19 @@ pub(crate) enum NotSetAside {
 /// its passphrase go to the first free `mr.previous.<n>`, which keeps its stores. Which
 /// place, if there was a record to set aside. Nothing is changed when it fails.
 pub(crate) fn set_aside(kv: &dyn Kv) -> Result<Option<usize>, NotSetAside> {
-    let Some(record) = kv.get(RECORD) else {
+    // What cannot be read is not set aside (nor written over: the login is not kept).
+    let Some(record) = kv.read(RECORD).map_err(|Unreadable| NotSetAside::Refused)? else {
         // A passphrase alone names no stores: the start deleted them as unused already.
         return Ok(None);
     };
-    let passphrase = kv.get(PASSPHRASE).map(zeroize::Zeroizing::new);
+    let passphrase = kv
+        .read(PASSPHRASE)
+        .map_err(|Unreadable| NotSetAside::Refused)?
+        .map(zeroize::Zeroizing::new);
     let n = (1..=PREVIOUS_MOST)
         .find(|&n| {
             let (record, passphrase) = previous_keys(n);
-            kv.get(&record).is_none() && kv.get(&passphrase).is_none()
+            kv.read(&record) == Ok(None) && kv.read(&passphrase) == Ok(None)
         })
         .ok_or(NotSetAside::Full)?;
     let (record_key, passphrase_key) = previous_keys(n);
@@ -204,7 +208,8 @@ pub(crate) fn stores_kept(kv: &dyn Kv) -> Option<Vec<String>> {
     }
     for n in 1..=PREVIOUS_MOST {
         let (record, _) = previous_keys(n);
-        if let Some(text) = kv.get(&record) {
+        // One that cannot be read may name any of them.
+        if let Some(text) = kv.read(&record).ok()? {
             match parse(&text) {
                 Saved::Record(previous) => kept.push(previous.store),
                 Saved::None | Saved::OtherVersion | Saved::Damaged => return None,
@@ -216,18 +221,24 @@ pub(crate) fn stores_kept(kv: &dyn Kv) -> Option<Vec<String>> {
 
 /// What the page's mark says.
 pub(crate) fn format_found(kv: &dyn Kv) -> format::Found {
-    format::read(kv.get(FORMAT).as_deref())
+    match kv.read(FORMAT) {
+        Ok(text) => format::read(text.as_deref()),
+        // Not known: nothing is decided by it, nor written over it (the record, read
+        // the same way, holds the start).
+        Err(Unreadable) => format::Found::Usable { due: false },
+    }
 }
 
 /// Whether the page keeps anything a mark speaks for: a record, a passphrase, a session
 /// set aside, or a database of ours among `names` (`None`: they could not be listed,
 /// so perhaps). A newer build's mark over nothing of this is old news.
 pub(crate) fn anything_kept(kv: &dyn Kv, names: Option<&[String]>) -> bool {
-    kv.get(RECORD).is_some()
-        || kv.get(PASSPHRASE).is_some()
+    // What cannot be read counts as there.
+    kv.read(RECORD) != Ok(None)
+        || kv.read(PASSPHRASE) != Ok(None)
         || (1..=PREVIOUS_MOST).any(|n| {
             let (record, passphrase) = previous_keys(n);
-            kv.get(&record).is_some() || kv.get(&passphrase).is_some()
+            kv.read(&record) != Ok(None) || kv.read(&passphrase) != Ok(None)
         })
         || names.is_none_or(|names| names.iter().any(|name| store_of(name).is_some()))
 }
@@ -242,9 +253,15 @@ pub(crate) fn mark_format(kv: &dyn Kv) {
     }
 }
 
-/// Reads the record.
+/// Reads the record. One the browser would not let be read is taken as damaged: kept,
+/// with its stores, and the start held.
 pub(crate) fn read(kv: &dyn Kv) -> Saved {
-    kv.get(RECORD).map_or(Saved::None, |text| parse(&text))
+    match kv.read(RECORD) {
+        Ok(Some(text)) => parse(&text),
+        Ok(None) => Saved::None,
+        // Never "no session": that would let the start delete its stores.
+        Err(Unreadable) => Saved::Damaged,
+    }
 }
 
 /// The record in `text`, if it is one this build can use.
@@ -693,6 +710,43 @@ mod tests {
         }
     }
 
+    /// C8-10: a record the browser would not let be read is no "no session": it is
+    /// held as damaged, no store is taken for unused, it is not set aside (nor written
+    /// over), and it counts as something there.
+    #[test]
+    fn a_record_that_cannot_be_read_keeps_every_store() {
+        let kv = MemoryKv::default();
+        oauth_record().write(&kv).unwrap();
+        kv.set(PASSPHRASE, "passphrase").unwrap();
+        kv.fail_reading(RECORD);
+        assert!(matches!(read(&kv), Saved::Damaged));
+        assert!(stores_kept(&kv).is_none());
+        assert_eq!(set_aside(&kv), Err(NotSetAside::Refused));
+        assert!(anything_kept(&kv, Some(&[])));
+        // A session set aside that cannot be read may name any store.
+        let other = MemoryKv::default();
+        let (previous, _) = previous_keys(2);
+        other.set(&previous, "x").unwrap();
+        other.fail_reading(&previous);
+        assert!(stores_kept(&other).is_none());
+        // Nor is that place taken for another.
+        oauth_record().write(&other).unwrap();
+        assert_eq!(set_aside(&other), Ok(Some(1)));
+        let third = MemoryKv::default();
+        oauth_record().write(&third).unwrap();
+        for n in 1..=PREVIOUS_MOST {
+            third.fail_reading(&previous_keys(n).0);
+        }
+        assert_eq!(set_aside(&third), Err(NotSetAside::Full));
+        // A mark that cannot be read decides nothing and is not written over.
+        let marked = MemoryKv::default();
+        marked.set(FORMAT, r#"{"format":99}"#).unwrap();
+        marked.fail_reading(FORMAT);
+        assert_eq!(format_found(&marked), format::Found::Usable { due: false });
+        mark_format(&marked);
+        assert_eq!(marked.peek(FORMAT).as_deref(), Some(r#"{"format":99}"#));
+    }
+
     #[test]
     fn a_newer_builds_mark_holds_while_anything_of_the_page_is_there() {
         let kv = MemoryKv::default();
@@ -934,8 +988,8 @@ mod tests {
     struct NoRecord(MemoryKv);
 
     impl Kv for NoRecord {
-        fn get(&self, name: &str) -> Option<String> {
-            self.0.get(name)
+        fn read(&self, name: &str) -> Result<Option<String>, Unreadable> {
+            self.0.read(name)
         }
         fn set(&self, name: &str, value: &str) -> Result<(), Refused> {
             if name == RECORD {
@@ -1506,8 +1560,8 @@ mod tests {
     struct NoPrevious(MemoryKv);
 
     impl Kv for NoPrevious {
-        fn get(&self, name: &str) -> Option<String> {
-            self.0.get(name)
+        fn read(&self, name: &str) -> Result<Option<String>, Unreadable> {
+            self.0.read(name)
         }
         fn set(&self, name: &str, value: &str) -> Result<(), Refused> {
             if name.starts_with(PREVIOUS) && name.ends_with(".passphrase") {

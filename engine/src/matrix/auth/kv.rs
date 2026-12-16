@@ -8,10 +8,23 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Refused;
 
+/// The browser would not let a value be read (its storage turned off or failing just
+/// now): something may well be there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Unreadable;
+
 /// A store of text values by name.
 pub(crate) trait Kv {
-    /// The value, if there is one the browser lets us read.
-    fn get(&self, name: &str) -> Option<String>;
+    /// The value, if there is one. What keeps the session (its record, the passphrase,
+    /// the sessions set aside, the mark of their form) is read so, and an error taken
+    /// as "something there that cannot be read", never as nothing: nothing would let
+    /// the start delete its stores.
+    fn read(&self, name: &str) -> Result<Option<String>, Unreadable>;
+    /// The value, if there is one the browser lets us read: an error reads as nothing.
+    /// Only for what is safe to miss (a cached client id, a note, the last server).
+    fn get(&self, name: &str) -> Option<String> {
+        self.read(name).ok().flatten()
+    }
     fn set(&self, name: &str, value: &str) -> Result<(), Refused>;
     /// Best effort: a value that cannot be removed cannot be read either.
     fn remove(&self, name: &str);
@@ -22,12 +35,30 @@ pub(crate) trait Kv {
 #[derive(Default)]
 pub(crate) struct MemoryKv {
     kept: std::cell::RefCell<std::collections::BTreeMap<String, String>>,
+    /// Names whose reading fails, as a failing browser's would.
+    unreadable: std::cell::RefCell<std::collections::BTreeSet<String>>,
+}
+
+#[cfg(test)]
+impl MemoryKv {
+    /// Reading `name` fails from now on.
+    pub(crate) fn fail_reading(&self, name: &str) {
+        self.unreadable.borrow_mut().insert(name.to_owned());
+    }
+
+    /// What is kept under `name`, even where reading it fails.
+    pub(crate) fn peek(&self, name: &str) -> Option<String> {
+        self.kept.borrow().get(name).cloned()
+    }
 }
 
 #[cfg(test)]
 impl Kv for MemoryKv {
-    fn get(&self, name: &str) -> Option<String> {
-        self.kept.borrow().get(name).cloned()
+    fn read(&self, name: &str) -> Result<Option<String>, Unreadable> {
+        if self.unreadable.borrow().contains(name) {
+            return Err(Unreadable);
+        }
+        Ok(self.kept.borrow().get(name).cloned())
     }
 
     fn set(&self, name: &str, value: &str) -> Result<(), Refused> {
@@ -69,8 +100,8 @@ impl PageStorage {
 
 #[cfg(target_family = "wasm")]
 impl Kv for PageStorage {
-    fn get(&self, name: &str) -> Option<String> {
-        self.0.get_item(name).ok().flatten()
+    fn read(&self, name: &str) -> Result<Option<String>, Unreadable> {
+        self.0.get_item(name).map_err(|_| Unreadable)
     }
 
     fn set(&self, name: &str, value: &str) -> Result<(), Refused> {

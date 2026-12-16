@@ -475,7 +475,8 @@ exist only in that file (marked below). If `config.toml` is a link (home-manager
 the file it points to is written and the link stays; where that file cannot be written,
 a change made in the menu lasts until you quit, and the app says so. A setting whose value is not understood keeps
 its default and is named when the app starts; the rest of the file still counts. Only a
-file that is not valid TOML at all stops the start.
+file that is not valid TOML at all stops the start; the browser app sets such settings
+aside in its storage instead, says so, and starts with the defaults.
 
 ### Themes
 

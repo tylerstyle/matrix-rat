@@ -23,8 +23,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use matrix_rat_engine::engine::{
-    App, AudioEnd, BROWSER_SEND_LIMIT, ColorScheme, Config, HeldEvents, InputEvent, Instant,
-    KeyEvent, MAX_SYNTAX_PACK_BYTES, MatrixEvent, MatrixHandle, MissedTickBehavior, NothingHere,
+    App, AudioEnd, BROWSER_SEND_LIMIT, ColorScheme, HeldEvents, InputEvent, Instant, KeyEvent,
+    MAX_SYNTAX_PACK_BYTES, MatrixEvent, MatrixHandle, MissedTickBehavior, NothingHere,
     NotificationFailure, NotificationPermission, OsRequest, PageColors, Paths, Picked, PictureKind,
     Platform, PlayerEvent, PlayerUpdate, PushSubscribeFailure, PushSubscription, ReadyNotices,
     RecordUpdate, SecretStoreMode, Storage, StorageEstimate, SyncStatus, TextKind, UpdateBanner,
@@ -558,15 +558,14 @@ impl Shell {
             }
         };
         let mut page_note: Option<&'static str> = None;
-        let config = Config::load_from(storage.as_ref()).unwrap_or_else(|_| {
-            // The terminal stops on a configuration that is not TOML; a page that does
-            // not start could not be mended here, so it starts with the defaults.
-            const BROKEN_CONFIG_NOTE: &str = "Settings could not be read: the defaults are used";
+        // Settings that cannot be read are set aside, and the page starts with the
+        // defaults (crate::storage::load_config).
+        let (config, config_note) = crate::storage::load_config(storage.as_ref());
+        if let Some(note) = config_note {
             dom::log_kind("the stored settings could not be read: the defaults are used");
-            dom::set_text("bar-note", BROKEN_CONFIG_NOTE);
-            page_note = Some(BROKEN_CONFIG_NOTE);
-            Config::default()
-        });
+            dom::set_text("bar-note", note);
+            page_note = Some(note);
+        }
         // The worker and its session (matrix::auth::browser): the stores in IndexedDB,
         // the session in the storage. The browser has no folders: the paths are empty,
         // and nothing of the worker's reads them here.
