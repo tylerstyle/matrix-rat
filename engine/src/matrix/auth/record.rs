@@ -632,7 +632,11 @@ pub(crate) fn crypto_database(store: &str) -> String {
 /// Whether opening a store failed because one of its databases is of a newer version
 /// than this build's (the browser's `VersionError`, anywhere in the error's chain): a
 /// newer matrix-rat wrote it. Only the name is looked for; the error's text goes
-/// nowhere.
+/// nowhere. The SDK (0.20) has no type for it: each store's error carries the browser's
+/// exception as text (`DomException {name} ({code}): {message}`), the state store's
+/// behind a boxed error, so the name is looked for in that text. The browser suite
+/// opens stores of a newer version for real, so that an SDK that words it otherwise
+/// fails a check instead of having them taken for unreadable ones.
 pub(crate) fn written_by_newer(err: &(dyn std::error::Error + 'static)) -> bool {
     let mut next = Some(err);
     while let Some(err) = next {

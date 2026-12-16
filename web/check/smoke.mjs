@@ -1251,6 +1251,68 @@ if (part("leftovers")) {
     !consoleLines.slice(linesBefore).some((l) => l.includes("taken as there")),
     `made=${afterGone.made.length}`);
 
+  // Stores of a newer version without the mark (as a build from before the mark leaves
+  // them): the browser refuses to open them at this build's version (its VersionError,
+  // as the SDK passes it on), and the page says a newer matrix-rat wrote them and keeps
+  // them. The SDK has no type for that error, only its text: an SDK that words it
+  // otherwise fails here instead of having the stores taken for unreadable ones.
+  const versionStore = "mr-cccccccccccccccccccccccc";
+  const versionToken = "mrw-secret-version-token";
+  secret(versionToken, "version.invalid", "VERSIONDEV");
+  const versionRecord = JSON.stringify({
+    version: 1, homeserver: "http://version.invalid/", store: versionStore, login: { kind: "password" },
+    user: "@a:version.invalid", device: "VERSIONDEV", tokens: { access: versionToken },
+  });
+  const versionDbs = [`${versionStore}::matrix-sdk-state`, `${versionStore}::matrix-sdk-crypto`];
+  const openAt = (name, version) => `new Promise((resolve, reject) => {
+    const req = indexedDB.open(${JSON.stringify(name)}, ${version});
+    req.onsuccess = () => { req.result.close(); resolve(true); };
+    req.onerror = () => reject(req.error);
+  })`;
+  await page.eval(`(async () => {
+    localStorage.clear();
+    localStorage.setItem('mr.session', ${JSON.stringify(versionRecord)});
+    localStorage.setItem('mr.passphrase', 'version-passphrase');
+    await ${openAt(versionDbs[0], 999)};
+    await ${openAt(versionDbs[1], 1)};
+    return true;
+  })()`);
+  const versionFrom = consoleLines.length;
+  await page.navigate(pageUrl);
+  const versionShown = await page.waitText("written by a newer matrix-rat", 30000);
+  const versionScreen = await page.text();
+  const afterVersion = await page.eval(`(async () => {
+    const dbs = (await indexedDB.databases()).map((d) => d.name);
+    return { kept: ${JSON.stringify(versionDbs)}.every((n) => dbs.includes(n)),
+      record: localStorage.getItem('mr.session') === ${JSON.stringify(versionRecord)},
+      passphrase: localStorage.getItem('mr.passphrase') === 'version-passphrase' };
+  })()`);
+  const versionChecks = {
+    shown: versionShown,
+    said: consoleLines.slice(versionFrom).some((l) => l.includes("matrix-rat: the local stores are of a newer version")),
+    notUnreadable: !consoleLines.slice(versionFrom).some((l) => l.includes("matrix-rat: the local stores could not be opened")),
+    tryAgain: versionScreen.includes("Try again"),
+    noLogin: !versionScreen.includes("Log in with browser"),
+    kept: afterVersion.kept && afterVersion.record && afterVersion.passphrase,
+  };
+  ok("stores of a newer version without the mark: the browser's refusal is told as a newer matrix-rat's, and they are kept",
+    Object.values(versionChecks).every(Boolean),
+    Object.entries(versionChecks).filter(([, v]) => !v).map(([k]) => k).join(" ") || "all met");
+  // They are this check's own: gone again before the next start, from a page that holds
+  // no stores (the demo), so that no later count of the stores meets them.
+  await page.navigate(demoUrl);
+  await page.waitText("Rooms");
+  await page.eval(`(async () => {
+    localStorage.clear();
+    for (const name of ${JSON.stringify(versionDbs)}) {
+      await new Promise((resolve) => {
+        const req = indexedDB.deleteDatabase(name);
+        req.onsuccess = req.onerror = req.onblocked = () => resolve(true);
+      });
+    }
+    return true;
+  })()`);
+
   // A browser whose IndexedDB does not answer a deletion: the start waits a few seconds
   // for it, not for ever, and leaves the rest for the next start.
   const wedged = await page.cmd("Page.addScriptToEvaluateOnNewDocument", {
