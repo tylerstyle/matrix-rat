@@ -129,6 +129,11 @@ class Harness(unittest.TestCase):
         report = self.measure(self.fake("sync", coalesce=False))
         self.assertEqual(report["burst"]["frames"], 4)
 
+    def test_random_pauses_before_keys_still_time_every_key(self):
+        report = self.measure(self.fake("sync"), "--jitter-ms", "20")
+        self.assertEqual(report["sync_us"]["n"], 6)
+        self.assertEqual(report["unseen"], 0)
+
     def test_the_kitty_question_is_answered_only_when_asked_for(self):
         kitty = self.measure(self.fake("sync"), "--graphics", "kitty")
         self.assertIn(b"KITTY ", kitty["dump"])

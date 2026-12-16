@@ -31,6 +31,7 @@ import argparse
 import fcntl
 import json
 import os
+import random
 import re
 import select
 import shutil
@@ -426,7 +427,8 @@ def one_run(args, label: str) -> Run:
     cell = tuple(int(x) for x in args.cell.lower().split("x"))
     home = tempfile.mkdtemp(prefix="typing-latency-")
     strace_log = os.path.join(home, "strace.log") if args.strace else None
-    command = [args.binary, "--demo"]
+    # The app starts in its temporary HOME: a relative path would be looked up there.
+    command = [os.path.abspath(args.binary), "--demo"]
     if strace_log:
         command = ["strace", "-f", "-qq", "-ttt", "-e", "trace=write,writev", "-e",
                    "signal=none", "-o", strace_log] + command
@@ -463,11 +465,16 @@ def one_run(args, label: str) -> Run:
             app.collect(args.idle_ms / 1000, 30, first=5, frame_end=True)
         app.answering = False
         run = Run(label, app.sync, app.answers.asked, startup, idle_bytes)
+        jitter = random.Random(args.seed)
         marks = []
         for i in range(args.keys):
             char = TYPED[i % len(TYPED):][:1]
-            # Quiet before each key, so its frame is the next one.
+            # Quiet before each key, so its frame is the next one; with --jitter-ms a
+            # random wait more, so keys fall at any phase of a timer in the app, as a
+            # person's do.
             app.collect(args.pause_ms / 1000, 2)
+            if args.jitter_ms:
+                app.collect(jitter.uniform(0, args.jitter_ms) / 1000, 2)
             wall = time.time()
             t0 = app.write(char)
             chunks = app.collect(args.quiet_ms / 1000, 5, first=3, frame_end=app.sync)
@@ -539,6 +546,9 @@ def main(argv: list[str] | None = None) -> int:
                         help="no output for this long ends a key's output")
     parser.add_argument("--pause-ms", type=float, default=30.0,
                         help="quiet required before each key")
+    parser.add_argument("--jitter-ms", type=float, default=0.0,
+                        help="a random pause of up to this long more before each key")
+    parser.add_argument("--seed", type=int, default=1, help="of the random pauses")
     parser.add_argument("--idle-ms", type=float, default=500.0,
                         help="quiet that means the app is idle after start or a step")
     parser.add_argument("--label", default="")
