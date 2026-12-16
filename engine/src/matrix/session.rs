@@ -216,6 +216,18 @@ fn generate_passphrase() -> Result<String> {
 /// is left as it is.
 const ASIDE: &str = "store.previous";
 
+/// The crypto store's file in a store folder: it holds the device's keys. The name is
+/// matrix-sdk-sqlite 0.20's own, which it does not export (a test checks it).
+const CRYPTO_DB: &str = "matrix-sdk-crypto.sqlite3";
+
+/// Whether the store folder holds the device's keys: a crypto store file that is not
+/// empty. Without one, opening the store would make a new, empty crypto store: new
+/// identity keys for an old device.
+fn store_has_keys(paths: &Paths) -> bool {
+    std::fs::metadata(paths.store_dir().join(CRYPTO_DB))
+        .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+}
+
 /// The folder `<data>/store.previous.<n>`.
 fn aside_dir(paths: &Paths, n: usize) -> std::path::PathBuf {
     paths.data_dir.join(format!("{ASIDE}.{n}"))
@@ -549,6 +561,14 @@ pub async fn restore_with<K: KeyringBackend>(
             "Saved session exists, but the local encrypted store is missing.",
         ));
     }
+    // Nothing is opened over a store without its keys: the SDK would make new ones.
+    if !store_has_keys(paths) {
+        return RestoreOutcome::Blocked(Blocked::new(
+            Hold::Unusable,
+            "The local store has no encryption keys (its crypto database is missing or \
+             empty); it was kept as it is.",
+        ));
+    }
 
     if saved.soft_logout || matches!(saved.auth, SavedAuth::Reauth { .. }) {
         return RestoreOutcome::NeedReauth {
@@ -759,7 +779,8 @@ async fn finish_reauth<K: KeyringBackend>(
         &expected.device_id,
         actual_user.as_deref(),
         actual_device.as_deref(),
-        paths.store_dir().exists(),
+        // A store without its keys is not kept: it is set aside as it is.
+        store_has_keys(paths),
     ) {
         ReauthDecision::KeepStore => {
             let session = commit_preserved_reauth(
@@ -1094,7 +1115,7 @@ mod tests {
     async fn restore_migrates_safely_and_preserves_store_when_keyring_locked() {
         let paths = temp_paths("restore-soft-locked");
         std::fs::create_dir_all(paths.store_dir()).unwrap();
-        let store_marker = paths.store_dir().join("marker");
+        let store_marker = paths.store_dir().join(CRYPTO_DB);
         std::fs::write(&store_marker, b"keep-me").unwrap();
         std::fs::create_dir_all(paths.search_dir()).unwrap();
         let search_marker = paths.search_dir().join("marker");
@@ -1399,6 +1420,62 @@ mod tests {
         assert_eq!(asides.len(), 1);
         assert!(read_saved(&asides[0]).unwrap().passphrase.is_some());
         assert_eq!(identity_in(&asides[0], &keyring, "DEV1").await, identity);
+        let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
+    }
+
+    /// A store folder without its crypto database (or with an empty one) is not opened:
+    /// the SDK would make a new one, with new identity keys for the saved device
+    /// (C8-3). The start is blocked, and nothing is made or deleted.
+    #[tokio::test]
+    async fn a_store_without_its_keys_is_not_opened() {
+        let paths = temp_paths("no-crypto");
+        let keyring = TestKeyring::default();
+        let active = commit_fresh_session(
+            &paths,
+            logged_in("DEV1").await,
+            &WorkerOptions::agent(SecretStoreMode::File),
+            &keyring,
+        )
+        .await
+        .unwrap();
+        drop(active);
+        let crypto = paths.store_dir().join(CRYPTO_DB);
+        // The SDK's own name: a store it made has it, with something in it.
+        assert!(std::fs::metadata(&crypto).unwrap().len() > 0);
+        for empty in [false, true] {
+            let _ = std::fs::remove_file(&crypto);
+            if empty {
+                std::fs::write(&crypto, b"").unwrap();
+            }
+            let outcome = restore_with(
+                &paths,
+                &WorkerOptions::agent(SecretStoreMode::File),
+                &keyring,
+            )
+            .await;
+            let RestoreOutcome::Blocked(Blocked { hold, reason }) = outcome else {
+                panic!("opened a store without its keys (empty: {empty})");
+            };
+            assert_eq!(hold, Hold::Unusable);
+            assert!(reason.contains("no encryption keys"), "{reason}");
+            // Nothing made in its place, nothing taken away.
+            assert_eq!(std::fs::metadata(&crypto).is_ok(), empty);
+            assert!(paths.session_file().exists());
+            assert!(paths.store_dir().exists());
+        }
+        // A login again of the same device does not keep it either: it is set aside.
+        assert_eq!(
+            verify_reauth_identity(
+                "@alice:hs",
+                "DEV1",
+                Some("@alice:hs"),
+                Some("DEV1"),
+                store_has_keys(&paths)
+            ),
+            ReauthDecision::ReplaceStore {
+                reason: "local store no longer exists"
+            }
+        );
         let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
     }
 
