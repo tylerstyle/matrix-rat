@@ -6,7 +6,8 @@
 //! writes each the way it always was: the configuration and the themes in the shared
 //! configuration folder (readable by others, as the user's umask has it), the notes
 //! and the saved messages in the profile's data folder, readable by the user only;
-//! each replaced in one step (a new file next to it, renamed into its place).
+//! each replaced in one step (a new file next to it, renamed into its place), and put
+//! on the disk before and after ([`write_whole`]).
 //! A shell without files (the browser's) keeps them in its own storage, which can
 //! refuse (full, private mode): every operation can fail.
 
@@ -251,13 +252,35 @@ impl Storage for FsStorage {
                 if let Some(dir) = path.parent() {
                     std::fs::create_dir_all(dir)?;
                 }
-                let temporary = path.with_extension("toml.new");
-                std::fs::write(&temporary, bytes)
-                    .and_then(|()| std::fs::rename(&temporary, &path))
-                    .with_context(|| format!("could not write {}", path.display()))
+                // A link (home-manager's, say) is written through: the file it points
+                // to is replaced, and the link stays a link.
+                let linked = std::fs::symlink_metadata(&path)
+                    .is_ok_and(|meta| meta.file_type().is_symlink());
+                let target = if linked {
+                    std::fs::canonicalize(&path).with_context(|| {
+                        format!("could not write {}: it links to nothing", path.display())
+                    })?
+                } else {
+                    path.clone()
+                };
+                write_whole(&target, bytes, Readers::AsUmask).with_context(|| {
+                    if linked {
+                        format!(
+                            "could not write {}, where {} links to",
+                            target.display(),
+                            path.display()
+                        )
+                    } else {
+                        format!("could not write {}", path.display())
+                    }
+                })
             }
-            Key::Notes => Ok(write_owner_only(&path, bytes)?),
-            Key::Saved | Key::RecentEmoji => Ok(write_private(&path, bytes)?),
+            Key::Notes | Key::Saved | Key::RecentEmoji => {
+                // An older build's half-written file, by the name it used: the
+                // profile's own (one program at a time has a profile open).
+                let _ = std::fs::remove_file(path.with_extension("json.new"));
+                Ok(write_whole(&path, bytes, Readers::Owner)?)
+            }
         }
     }
 
@@ -272,11 +295,13 @@ impl Storage for FsStorage {
             (Key::Notes, Removal::All) => {
                 let value = remove_if_there(&path);
                 let pending = remove_if_there(&path.with_extension("json.new"));
+                remove_written_halves(&path);
                 Ok(value.and(pending)?)
             }
             (Key::Config | Key::Theme(_), Removal::All) => {
                 let value = remove_if_there(&path);
                 let pending = remove_if_there(&path.with_extension("toml.new"));
+                remove_written_halves(&path);
                 Ok(value.and(pending)?)
             }
         }
@@ -411,52 +436,90 @@ fn copy_private(source: &Path, target: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(target_family = "wasm"))]
-/// Writes `bytes` to a new file next to `path`, for the user only, and puts it in
-/// `path`'s place in one step, once it is on the disk.
-fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let temporary = path.with_extension("json.new");
-    // What an interrupted write left is not built upon: its mode is not known.
+/// Who may read a file [`write_whole`] writes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Readers {
+    /// As the user's umask has it, for a new file (the shared configuration).
+    AsUmask,
+    /// The user only (0600).
+    Owner,
+}
+
+#[cfg(not(target_family = "wasm"))]
+/// Writes made by this program, for the names of their new files.
+static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(not(target_family = "wasm"))]
+/// Writes `bytes` to a new file next to `path` and puts it in `path`'s place in one
+/// step. The new file's name is this write's own (`<name>.<pid>-<n>.new`), so two
+/// programs saving one file at once (two profiles, one configuration) never write into
+/// the same one; whatever lies at an older build's name is not written through. The file
+/// is on the disk before it takes the old one's place, and the folder after: a crash
+/// leaves one of the two whole. On a failure the new file goes again.
+pub(crate) fn write_whole(path: &Path, bytes: &[u8], readers: Readers) -> io::Result<()> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::other("no file name"))?;
+    let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut temporary = name.to_os_string();
+    temporary.push(format!(".{}-{n}.new", std::process::id()));
+    let temporary = path.with_file_name(temporary);
+    // A leftover of a program that had this one's number before: its mode is not known.
     let _ = std::fs::remove_file(&temporary);
     let written = (|| {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temporary)?;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        if readers == Readers::Owner {
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temporary)?;
+        if readers == Readers::Owner {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
         file.write_all(bytes)?;
-        // On the disk before it takes the old file's place: a crash leaves one of
-        // the two whole.
         file.sync_all()?;
         std::fs::rename(&temporary, path)
     })();
     if written.is_err() {
         let _ = std::fs::remove_file(&temporary);
+        return written;
     }
-    written
+    // The rename on the disk too. Best effort: not every file system syncs a folder.
+    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty())
+        && let Ok(dir) = std::fs::File::open(dir)
+    {
+        let _ = dir.sync_all();
+    }
+    Ok(())
 }
 
 #[cfg(not(target_family = "wasm"))]
-/// Writes `bytes` to a new file next to `path`, created for the owner only, and
-/// renames it into `path`'s place.
-fn write_owner_only(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let temporary = path.with_extension("json.new");
-    // A leftover of an earlier try, or anything else lying there, is not written
-    // through: the file is made anew, for the owner only.
-    let _ = std::fs::remove_file(&temporary);
-    let mut out = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temporary)?;
-    let written = out
-        .write_all(bytes)
-        .and_then(|()| out.flush())
-        .and_then(|()| std::fs::rename(&temporary, path));
-    if written.is_err() {
-        let _ = std::fs::remove_file(&temporary);
+/// Removes what [`write_whole`] left of `file` when it was cut short
+/// (`<name>.<pid>-<n>.new`). Best effort.
+fn remove_written_halves(file: &Path) {
+    let (Some(dir), Some(name)) = (file.parent(), file.file_name().and_then(|n| n.to_str())) else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let half = entry.file_name().to_str().is_some_and(|found| {
+            found
+                .strip_prefix(name)
+                .and_then(|rest| rest.strip_prefix('.'))
+                .and_then(|rest| rest.strip_suffix(".new"))
+                .and_then(|rest| rest.split_once('-'))
+                .is_some_and(|(pid, n)| {
+                    !pid.is_empty()
+                        && !n.is_empty()
+                        && pid.bytes().chain(n.bytes()).all(|b| b.is_ascii_digit())
+                })
+        });
+        if half {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
-    written
 }
 
 /// In memory, for the tests of what the app keeps: a handle that shares its
@@ -783,6 +846,100 @@ mod tests {
         files.remove(&Key::Saved, Removal::All).unwrap();
         files.remove(&Key::RecentEmoji, Removal::All).unwrap();
         assert_eq!(names(&data), ["session.json"]);
+    }
+
+    /// Each write has a new file of its own: what lies at the name all writes used to
+    /// share (another program's write under way) is neither written into nor taken. A
+    /// link to the configuration (home-manager's) is written through and stays a link.
+    /// A write that fails leaves no new file behind, and a logout's removal takes what
+    /// one cut short left.
+    #[test]
+    fn a_write_has_a_file_of_its_own_and_leaves_nothing_when_it_fails() {
+        let dir = Dir::new("storage-whole");
+        let files = files_in(&dir.0);
+        let config = dir.0.join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::create_dir(config.join("config.toml.new")).unwrap();
+        files.write(&Key::Config, b"mouse = false\n").unwrap();
+        assert_eq!(
+            std::fs::read(config.join("config.toml")).unwrap(),
+            b"mouse = false\n"
+        );
+        assert!(config.join("config.toml.new").is_dir());
+        std::fs::remove_dir(config.join("config.toml.new")).unwrap();
+
+        let elsewhere = dir.0.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("real.toml"), b"old\n").unwrap();
+        std::fs::remove_file(config.join("config.toml")).unwrap();
+        std::os::unix::fs::symlink(elsewhere.join("real.toml"), config.join("config.toml"))
+            .unwrap();
+        let linked = || {
+            std::fs::symlink_metadata(config.join("config.toml"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        };
+        files.write(&Key::Config, b"mouse = true\n").unwrap();
+        assert!(linked());
+        assert_eq!(
+            std::fs::read(elsewhere.join("real.toml")).unwrap(),
+            b"mouse = true\n"
+        );
+        assert_eq!(names(&elsewhere), ["real.toml"]);
+        // A link to nothing: an error that says so, and the link is left as it is.
+        std::fs::remove_file(elsewhere.join("real.toml")).unwrap();
+        let err = files.write(&Key::Config, b"x\n").unwrap_err();
+        assert!(format!("{err:#}").contains("links to nothing"), "{err:#}");
+        assert!(linked());
+        std::fs::remove_file(config.join("config.toml")).unwrap();
+
+        // A folder in the file's place: the write fails, and its new file goes again.
+        std::fs::create_dir_all(config.join("config.toml/inside")).unwrap();
+        assert!(files.write(&Key::Config, b"x\n").is_err());
+        assert_eq!(names(&config), ["config.toml"]);
+        std::fs::create_dir_all(dir.0.join("data/notes.json/inside")).unwrap();
+        assert!(files.write(&Key::Notes, b"{}").is_err());
+        assert_eq!(names(&dir.0.join("data")), ["notes.json"]);
+        std::fs::remove_dir_all(dir.0.join("data/notes.json")).unwrap();
+        std::fs::remove_dir_all(config.join("config.toml")).unwrap();
+
+        for (left, key) in [
+            (config.join("config.toml.4242-7.new"), Key::Config),
+            (dir.0.join("data/notes.json.4242-7.new"), Key::Notes),
+        ] {
+            std::fs::write(&left, b"half").unwrap();
+            files.remove(&key, Removal::All).unwrap();
+            assert!(!left.exists());
+        }
+        // Not a write's: kept.
+        std::fs::write(config.join("config.toml.mine.new"), b"x").unwrap();
+        files.remove(&Key::Config, Removal::All).unwrap();
+        assert!(config.join("config.toml.mine.new").exists());
+    }
+
+    /// Two programs saving the shared configuration at once (two profiles): the file is
+    /// always one of the two whole, and neither save fails.
+    #[test]
+    fn writes_at_once_leave_one_whole_file() {
+        let dir = Dir::new("storage-at-once");
+        let files = files_in(&dir.0);
+        let writers: Vec<_> = (b'a'..=b'h')
+            .map(|letter| {
+                let files = files.clone();
+                std::thread::spawn(move || {
+                    let text = vec![letter; 64 * 1024];
+                    (0..40).all(|_| files.write(&Key::Config, &text).is_ok())
+                })
+            })
+            .collect();
+        for writer in writers {
+            assert!(writer.join().unwrap(), "a save failed");
+        }
+        let text = std::fs::read(dir.0.join("config/config.toml")).unwrap();
+        assert_eq!(text.len(), 64 * 1024);
+        assert!(text.iter().all(|&byte| byte == text[0]));
+        assert_eq!(names(&dir.0.join("config")), ["config.toml"]);
     }
 
     #[test]

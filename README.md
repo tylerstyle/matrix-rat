@@ -471,7 +471,9 @@ lines, ready to paste into a terminal or a file. (`c` copies the whole message i
 
 Everything is optional. The settings menu (`F2`) covers the common choices and writes
 them into `~/.config/matrix-rat/config.toml`, keeping your comments; a few settings
-exist only in that file (marked below). A setting whose value is not understood keeps
+exist only in that file (marked below). If `config.toml` is a link (home-manager's, say),
+the file it points to is written and the link stays; where that file cannot be written,
+a change made in the menu lasts until you quit, and the app says so. A setting whose value is not understood keeps
 its default and is named when the app starts; the rest of the file still counts. Only a
 file that is not valid TOML at all stops the start.
 

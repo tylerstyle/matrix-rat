@@ -1,7 +1,7 @@
 //! Logging in, and keeping the session on disk between runs.
 
-use std::io::{Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::io::Read;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -551,21 +551,14 @@ fn write_saved(path: &Path, saved: &Saved) -> Result<()> {
     write_private(path, &json)
 }
 
-/// Writes a private file (0600) whole: a temp file, synced, then renamed over the old,
-/// so a crash never leaves half of one.
+/// Writes a private file (0600) whole: a new file, on the disk before it takes the old
+/// one's place, and the folder after ([`crate::storage::write_whole`]), so a crash
+/// never leaves half of one, nor an old session file with a used refresh token.
 fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    let temp = path.with_extension("json.tmp");
-    let _ = std::fs::remove_file(&temp);
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temp)
-        .with_context(|| format!("could not write {}", temp.display()))?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    std::fs::rename(&temp, path)?;
-    Ok(())
+    // What an older build's interrupted write left (it may hold tokens).
+    let _ = std::fs::remove_file(path.with_extension("json.tmp"));
+    crate::storage::write_whole(path, bytes, crate::storage::Readers::Owner)
+        .with_context(|| format!("could not write {}", path.display()))
 }
 
 /// matrix-rat's own mark of the form the profile is kept in ([`format`]).
