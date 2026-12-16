@@ -137,7 +137,7 @@ scrolling and resizing no longer tear, also over SSH.
 - **Testing**: 2,809 unit tests (`matrix-rat` 7, `matrix-rat-engine` 2,612, `matrix-rat-web`
   190, plus 3 unit and 6 doc-tests in vendored `ratzilla`), 101 tests against a real
   homeserver (the whole server suite passing in one run on Continuwuity 26.11.1 and in one
-  on Tuwunel 2.1.0), 44 browser-tool tests and 28 tests of the release workflow, and
+  on Tuwunel 2.1.0), 45 browser-tool tests and 28 tests of the release workflow, and
   375 headless Chromium checks (0 CSP violations, 0 console errors). The speed was
   measured in headless Chromium slowed four times and on a OnePlus 8 Pro; sending photos
   and a video from the browser was tried by hand before the release.
