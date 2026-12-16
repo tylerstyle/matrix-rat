@@ -2092,11 +2092,17 @@ async fn upgrade(
     let config = RequestConfig::new()
         .disable_retry()
         .timeout(UPGRADE_TIMEOUT);
-    let response = client
-        .send(request)
-        .with_request_config(config)
-        .await
-        .map_err(|err| failed("upgrade the room", &err.into()))?;
+    // The browser's SDK does not apply a request's timeout: bounded here too (C5-8).
+    let response = rt::timeout(
+        UPGRADE_TIMEOUT,
+        client.send(request).with_request_config(config),
+    )
+    .await
+    .map_err(|_| {
+        tracing::warn!(why = %crate::logsafe::TIMED_OUT, "could not upgrade the room");
+        format!("Could not upgrade the room: {}", super::requests::TOO_SLOW)
+    })?
+    .map_err(|err| failed("upgrade the room", &err.into()))?;
     Ok(response.replacement_room.to_string())
 }
 

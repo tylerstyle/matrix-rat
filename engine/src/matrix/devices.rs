@@ -439,7 +439,20 @@ impl Devices {
                 self.spawn_guarded_task(
                     "devices::sign_out",
                     async move {
-                        let outcome = sign_out(&client, &device_id, password).await;
+                        // Natively each request ends with the client's timeout; the
+                        // browser's SDK has none, so the wait is bounded here (C5-8):
+                        // the two requests of a sign-out with a password.
+                        let outcome = rt::timeout(
+                            super::requests::STEP * 2,
+                            sign_out(&client, &device_id, password),
+                        )
+                        .await
+                        .unwrap_or_else(|_| {
+                            SignOutOutcome::Failed(format!(
+                                "Could not sign the session out: {}",
+                                super::requests::TOO_SLOW
+                            ))
+                        });
                         if matches!(outcome, SignOutOutcome::Failed(_)) {
                             tracing::warn!("a session could not be signed out");
                         }
@@ -447,7 +460,11 @@ impl Devices {
                             // The crypto store forgets the device when the keys are
                             // fetched again.
                             if let Some(user) = client.user_id() {
-                                let _ = client.encryption().request_user_identity(user).await;
+                                let _ = rt::timeout(
+                                    super::requests::STEP,
+                                    client.encryption().request_user_identity(user),
+                                )
+                                .await;
                             }
                         }
                         send(DevicesEvent::SignedOut { request, outcome });

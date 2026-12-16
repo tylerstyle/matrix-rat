@@ -549,16 +549,23 @@ async fn send_queued(client: Client, wake: Arc<Notify>) {
         let messages = BTreeMap::from([(user.to_owned(), BTreeMap::from([(to, content)]))]);
         let request =
             SendToDevice::new_raw(ToDeviceEventType::Dummy, TransactionId::new(), messages);
-        // Once only, and not for long: a late nudge is worth nothing.
-        let config = RequestConfig::new()
-            .disable_retry()
-            .timeout(Duration::from_secs(10));
-        if let Err(err) = client.send(request).with_request_config(config).await {
-            // The queue is sent with the encryption sync's next request all the same.
-            tracing::warn!(
+        // Once only, and not for long: a late nudge is worth nothing. The browser's SDK
+        // does not apply a request's timeout, so the wait is bounded here too (C5-8):
+        // without it one request that hangs stopped every later nudge.
+        let hurry = Duration::from_secs(10);
+        let config = RequestConfig::new().disable_retry().timeout(hurry);
+        let sent = rt::timeout(hurry, client.send(request).with_request_config(config)).await;
+        // The queue is sent with the encryption sync's next request all the same.
+        match sent {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => tracing::warn!(
                 why = %crate::logsafe::kind(&err),
                 "could not hurry the answer to a verification step"
-            );
+            ),
+            Err(_) => tracing::warn!(
+                why = %crate::logsafe::TIMED_OUT,
+                "could not hurry the answer to a verification step"
+            ),
         }
     }
 }
