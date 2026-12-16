@@ -87,6 +87,8 @@ pub enum IdentityEvent {
         request: u64,
         result: Result<(), String>,
     },
+    /// The watcher stopped unexpectedly (`Pass 1 L2`).
+    WatchEnded { watch: u64, reason: String },
 }
 
 /// Never prints a person, nor the reason of a failure.
@@ -101,6 +103,7 @@ impl std::fmt::Debug for IdentityEvent {
             Self::Resolved { request, result } => {
                 write!(f, "Resolved(request {request}, ok: {})", result.is_ok())
             }
+            Self::WatchEnded { watch, .. } => write!(f, "WatchEnded(watch {watch})"),
         }
     }
 }
@@ -135,12 +138,24 @@ impl Identities {
                     old.abort();
                 }
                 if let Some(Watch { id, room_id }) = watch_for {
-                    self.watcher = Some(rt::spawn(watch(
-                        self.client.clone(),
-                        self.events.clone(),
-                        id,
-                        room_id,
-                    )));
+                    let client = self.client.clone();
+                    let events = self.events.clone();
+                    let events_fail = events.clone();
+                    self.watcher = Some(rt::spawn(async move {
+                        crate::reply_guard::run_or_reply_on_panic(
+                            "identity::watch",
+                            watch(client, events, id, room_id),
+                            move || {
+                                let _ = events_fail.send(MatrixEvent::Identity(
+                                    IdentityEvent::WatchEnded {
+                                        watch: id,
+                                        reason: "Identity updates stopped unexpectedly.".to_owned(),
+                                    },
+                                ));
+                            },
+                        )
+                        .await;
+                    }));
                 }
             }
             IdentityCmd::Resolve {

@@ -827,25 +827,16 @@ impl People {
                     let _ = task_events.send(MatrixEvent::OwnProfile(profile));
                     own_refresh.send_modify(|n| *n = n.wrapping_add(1));
                 };
-                if crate::crash::catch_unwind_future(step).await.is_err() {
-                    if panics >= crate::reply_guard::TASK_RESTART_BACKOFFS.len() {
-                        tracing::error!(
-                            panics,
-                            "own-profile sync task stopped after repeated panics"
-                        );
-                        break;
-                    }
-                    let delay = crate::reply_guard::backoff_for(panics);
-                    panics += 1;
-                    tracing::warn!(
-                        restart = panics,
-                        delay_ms = delay.as_millis() as u64,
-                        "own-profile sync task panicked; backing off"
-                    );
-                    rt::sleep(delay).await;
-                } else {
-                    panics = 0;
-                    task_poke.notified().await;
+                match crate::reply_guard::run_guarded_step(
+                    "people::own_profile_sync",
+                    &mut panics,
+                    step,
+                )
+                .await
+                {
+                    crate::reply_guard::StepOutcome::Ok => task_poke.notified().await,
+                    crate::reply_guard::StepOutcome::Recovered => {}
+                    crate::reply_guard::StepOutcome::Exhausted => break,
                 }
             }
         });

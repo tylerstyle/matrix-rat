@@ -215,6 +215,16 @@ impl App {
                 }
             }
             KeywordsEvent::Done { request, result } => self.on_keyword_done(request, result),
+            KeywordsEvent::WatchEnded { watch, .. } if self.keywords.watch != Some(watch) => {}
+            KeywordsEvent::WatchEnded { reason, .. } => {
+                if let Some(Modal::Keywords(popup)) = &mut self.modal {
+                    if popup.list.is_none() {
+                        popup.set_list(Vec::new(), 0);
+                    }
+                    popup.error = Some(reason);
+                    self.dirty = true;
+                }
+            }
         }
     }
 

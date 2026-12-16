@@ -148,6 +148,22 @@ impl Retry {
         self.start_at.take().is_some()
     }
 
+    /// Schedules a start after `pause` if none is already scheduled sooner. Used when
+    /// `SyncService` unexpectedly lands in `Idle` or `Terminated` without an `Error`
+    /// (for example after a timed-out nudge stop completes late — `L1`).
+    pub(super) fn schedule_start(&mut self, now: Instant, pause: Duration) {
+        let at = now + pause;
+        self.start_at = Some(self.start_at.map_or(at, |existing| existing.min(at)));
+    }
+
+    /// Clears a pending unexpected-idle restart once `SyncService` reports `Running`
+    /// while not in an error streak (`L1`).
+    pub(super) fn observed_running(&mut self) {
+        if self.down_since.is_none() {
+            self.start_at = None;
+        }
+    }
+
     /// When [`Self::due`] has something to do (`None`: nothing waits).
     pub(super) fn next_due(&self) -> Option<Instant> {
         let mut next = self.start_at;

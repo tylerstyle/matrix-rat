@@ -394,7 +394,24 @@ impl Devices {
                     old.abort();
                 }
                 if let Some(id) = watch_id {
-                    self.watcher = Some(rt::spawn(watch(client, self.events.clone(), refresh, id)));
+                    let events = self.events.clone();
+                    let events_fail = events.clone();
+                    self.watcher = Some(rt::spawn(async move {
+                        crate::reply_guard::run_or_reply_on_panic(
+                            "devices::watch",
+                            watch(client, events, refresh, id),
+                            move || {
+                                let _ =
+                                    events_fail.send(MatrixEvent::Devices(DevicesEvent::List {
+                                        watch: id,
+                                        list: Err(
+                                            "Session updates stopped unexpectedly.".to_owned()
+                                        ),
+                                    }));
+                            },
+                        )
+                        .await;
+                    }));
                 }
             }
             DevicesCmd::Rename {

@@ -63,6 +63,17 @@ impl App {
             IdentityEvent::Resolved { request, result } => {
                 self.on_identity_resolved(request, result)
             }
+            IdentityEvent::WatchEnded { watch, reason } => {
+                if self
+                    .identities
+                    .watch
+                    .as_ref()
+                    .is_some_and(|w| w.id == watch)
+                {
+                    self.show_toast(&reason);
+                    self.dirty = true;
+                }
+            }
         }
     }
 

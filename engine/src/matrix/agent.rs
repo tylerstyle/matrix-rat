@@ -369,9 +369,32 @@ impl Agent {
         };
         let events = self.events.clone();
         let ignored = self.ignored.clone();
-        let watcher = rt::spawn(watch_room(room, room_id.clone(), events, ignored));
+        let watcher = spawn_guarded_watch(
+            room_id.clone(),
+            events.clone(),
+            watch_room(room, room_id.clone(), events, ignored),
+        );
         self.watchers.insert(room_id, watcher);
     }
+}
+
+/// Spawns `work` for a watched room under `run_or_reply_on_panic` so a panic emits
+/// [`AgentEvent::WatchEnded`] instead of starving `listen` / `mcp wait_for_message`
+/// forever (`Pass 1 L2`).
+fn spawn_guarded_watch(
+    room_id: String,
+    events: UnboundedSender<MatrixEvent>,
+    work: impl std::future::Future<Output = ()> + Send + 'static,
+) -> JoinHandle<()> {
+    rt::spawn(async move {
+        crate::reply_guard::run_or_reply_on_panic("agent::watch_room", work, move || {
+            let _ = events.send(MatrixEvent::Agent(AgentEvent::WatchEnded {
+                room_id,
+                reason: "watching the room stopped unexpectedly".to_owned(),
+            }));
+        })
+        .await;
+    })
 }
 
 /// A room's live timeline for looking at: with what was said in threads, and without
@@ -1986,5 +2009,23 @@ mod tests {
         }
         let _ = person.matrix_auth().logout().await;
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Pass 1 L2: a panic inside an agent room watcher emits `AgentEvent::WatchEnded`
+    /// instead of silently starving `listen` / `mcp wait_for_message` forever.
+    #[tokio::test]
+    async fn panicking_agent_watch_emits_watch_ended() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let handle = spawn_guarded_watch("!watch:example.org".to_owned(), tx, async {
+            panic!("synthetic watch_room panic");
+        });
+        let _ = handle.await;
+        match rx.recv().await {
+            Some(MatrixEvent::Agent(AgentEvent::WatchEnded { room_id, reason })) => {
+                assert_eq!(room_id, "!watch:example.org");
+                assert!(reason.contains("unexpectedly"), "{reason}");
+            }
+            other => panic!("expected AgentEvent::WatchEnded, got {other:?}"),
+        }
     }
 }

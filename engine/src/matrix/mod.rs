@@ -1535,9 +1535,11 @@ pub enum MatrixEvent {
         room_id: String,
         result: Result<String, DateJumpError>,
     },
-    /// The background Matrix worker task panicked and unwound; its event channel will
-    /// close immediately after this. The shell waits for the previous `Client` and its
-    /// stores to finish dropping before respawning.
+    /// The background Matrix worker task panicked and unwound; its event channel closes
+    /// right after this. On unwind [`SyncStopGuard`] triggers an asynchronous
+    /// `SyncService::stop()`; callers must fence any respawn against [`ActiveClientSlot`]
+    /// so a second `Client` is never opened while the previous `Client` and its SQLite
+    /// stores are still shutting down (`H2`).
     WorkerCrashed,
     /// `run_session` failed and entered its 5-second retry backoff; the worker cannot
     /// accept room mutations until the next [`Self::LoggedIn`] arrives (`A4-4`).
@@ -1943,6 +1945,65 @@ impl MatrixEvent {
     }
 }
 
+/// Tracks the live worker's `Client` weakly so a crash-respawn or daemon shutdown never
+/// opens a second `Client` on the same SQLite/crypto stores (`SingleProcess`) while the
+/// previous `SyncService` is still tearing down (`H2`).
+#[cfg(not(target_family = "wasm"))]
+#[derive(Clone, Default)]
+pub struct ActiveClientSlot(
+    std::sync::Arc<std::sync::Mutex<Option<Box<dyn Fn() -> bool + Send + Sync>>>>,
+);
+
+#[cfg(not(target_family = "wasm"))]
+impl std::fmt::Debug for ActiveClientSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ActiveClientSlot")
+            .field("alive", &self.is_alive())
+            .finish()
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl ActiveClientSlot {
+    pub(crate) fn set(&self, client: &Client) {
+        let weak = client.downgrade();
+        *crate::locks::lock_or_recover(&self.0) = Some(Box::new(move || weak.get().is_some()));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_for_test(&self, client: &Client) {
+        self.set(client);
+    }
+
+    /// Returns `true` while the tracked `Client` (and its SQLite/crypto store handles)
+    /// still has at least one strong reference alive.
+    pub fn is_alive(&self) -> bool {
+        let mut slot = crate::locks::lock_or_recover(&self.0);
+        let alive = slot.as_ref().is_some_and(|probe| probe());
+        if !alive {
+            *slot = None;
+        }
+        alive
+    }
+
+    /// Waits up to `timeout` for the previous `Client` to drop, polling briefly.
+    /// Returns `true` once no strong `Client` remains, `false` if still alive.
+    pub async fn wait_until_dropped(&self, timeout: Duration) -> bool {
+        let deadline = crate::time::Instant::now() + timeout;
+        loop {
+            if !self.is_alive() {
+                return true;
+            }
+            let now = crate::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let step = Duration::from_millis(25).min(deadline.saturating_duration_since(now));
+            rt::sleep(step).await;
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct MatrixHandle {
     commands: UnboundedSender<MatrixCmd>,
@@ -1951,6 +2012,8 @@ pub struct MatrixHandle {
     /// `UnknownToken`, and shutdown cannot write to shared stores or `mr.session`.
     fenced: std::sync::Arc<std::sync::atomic::AtomicBool>,
     fence_notify: std::sync::Arc<tokio::sync::Notify>,
+    #[cfg(not(target_family = "wasm"))]
+    client_slot: ActiveClientSlot,
 }
 
 impl MatrixHandle {
@@ -1963,9 +2026,19 @@ impl MatrixHandle {
                 commands,
                 fenced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 fence_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+                #[cfg(not(target_family = "wasm"))]
+                client_slot: ActiveClientSlot::default(),
             },
             receiver,
         )
+    }
+
+    /// Weak reference slot for the worker's active `Client`, used to fence crash respawns
+    /// and daemon restarts until the old `Client` and its SQLite stores have actually
+    /// dropped (`H2`).
+    #[cfg(not(target_family = "wasm"))]
+    pub fn client_slot(&self) -> ActiveClientSlot {
+        self.client_slot.clone()
     }
 
     pub(crate) fn send(&self, command: MatrixCmd) {
@@ -2169,8 +2242,11 @@ pub fn spawn_with(
     let worker_notify = std::sync::Arc::clone(&fence_notify);
     let active_guard = WorkerActiveGuard::enter();
     #[cfg(not(target_family = "wasm"))]
+    let client_slot = ActiveClientSlot::default();
+    #[cfg(not(target_family = "wasm"))]
     {
         let events_for_supervisor = events.clone();
+        let worker_slot = client_slot.clone();
         let inner = rt::spawn(crate::crash::supervise_worker_task(async move {
             let _active_guard = active_guard;
             Worker {
@@ -2180,6 +2256,7 @@ pub fn spawn_with(
                 events,
                 fenced: worker_fenced,
                 fence_notify: worker_notify,
+                client_slot: worker_slot,
             }
             .run()
             .await;
@@ -2188,6 +2265,8 @@ pub fn spawn_with(
             inner,
             events_for_supervisor,
             || {
+                // Tiny bounded libc write (~300 B to local data dir) right after worker
+                // unwind; acceptable on the supervisor task (`Pass 1 N6`).
                 let _ = crate::crash::record_worker_panic();
             },
         ));
@@ -2211,6 +2290,8 @@ pub fn spawn_with(
             commands,
             fenced,
             fence_notify,
+            #[cfg(not(target_family = "wasm"))]
+            client_slot,
         },
         event_rx,
     )
@@ -2388,6 +2469,8 @@ struct Worker {
     events: UnboundedSender<MatrixEvent>,
     fenced: std::sync::Arc<std::sync::atomic::AtomicBool>,
     fence_notify: std::sync::Arc<tokio::sync::Notify>,
+    #[cfg(not(target_family = "wasm"))]
+    client_slot: ActiveClientSlot,
 }
 
 impl Worker {
@@ -2535,6 +2618,8 @@ impl Worker {
         post_notice: Option<String>,
         pending: &mut Option<PendingAuth>,
     ) -> bool {
+        #[cfg(not(target_family = "wasm"))]
+        self.client_slot.set(&active.client);
         // Rooms left in this session, which a late sync answer must not bring back.
         let left = left::LeftRooms::default();
         let outcome = self.run_session(&active, post_notice, &left).await;
@@ -2622,7 +2707,26 @@ impl Worker {
                 )
                 .await
                 {
-                    ErrorRetryAction::Retry => end_session(&self.paths, active).await,
+                    ErrorRetryAction::Retry => {
+                        end_session(&self.paths, active).await;
+                        // Never open a second `Client` on the same SingleProcess SQLite
+                        // stores if an old background task still holds a strong clone (`H2`).
+                        #[cfg(not(target_family = "wasm"))]
+                        if !self
+                            .client_slot
+                            .wait_until_dropped(Duration::from_secs(3))
+                            .await
+                        {
+                            tracing::error!(
+                                "previous Client still alive after session error; refusing to open a second Client on the same stores"
+                            );
+                            self.emit(MatrixEvent::Error(
+                                "Previous connection did not finish shutting down; please restart matrix-rat."
+                                    .to_owned(),
+                            ));
+                            return false;
+                        }
+                    }
                     ErrorRetryAction::Shutdown => {
                         end_session(&self.paths, active).await;
                         return false;
@@ -3015,6 +3119,10 @@ impl Worker {
                 .await
                 .sdk_context("could not set up sync")?,
         );
+        // Ensures `sync.stop()` still runs if `run_session` exits early (`?`) or unwinds
+        // on panic, so `SyncService`'s background tasks drop their strong `Client` clones
+        // instead of becoming zombies over the SingleProcess SQLite stores (`H2`).
+        let mut sync_guard = SyncStopGuard::new(sync.clone());
         let mut sync_ops = SyncOpRunner::default();
         // When the sync is started again after it failed, and what the bar says meanwhile.
         let mut retry = sync_retry::Retry::default();
@@ -3039,11 +3147,18 @@ impl Worker {
         let mut last_sync_response = crate::time::Instant::now();
         let mut sync_paused = false;
 
-        let room_list = sync
-            .room_list_service()
-            .all_rooms()
-            .await
-            .sdk_context("could not open the room list")?;
+        let room_list = match sync.room_list_service().all_rooms().await {
+            Ok(list) => list,
+            Err(err) => {
+                // Stop `SyncService` before returning `Err` so the retry loop never opens
+                // a second `Client` while this sync is still running (`H2`).
+                unwedge.stop();
+                let _ = rt::timeout(SYNC_STOP_TIMEOUT, sync.stop()).await;
+                sync_guard.disarm();
+                token_saver.shutdown().await;
+                return Err(err).sdk_context("could not open the room list");
+            }
+        };
         let (entries, controller) = room_list.entries_with_dynamic_adapters(ROOM_PAGE);
         // Nothing is emitted until a filter is set.
         controller.set_filter(Box::new(new_filter_non_left()));
@@ -3052,16 +3167,10 @@ impl Worker {
         // Emit `LoggedIn` only after `SyncService::build()` and `all_rooms()` both
         // succeeded so an early setup failure never falsely tells `App` it logged in
         // (`A4-4`).
-        self.emit(MatrixEvent::LoggedIn {
-            user_id: user_id.clone(),
-        });
+        emit_session_started(&self.events, user_id.clone(), post_notice);
         // What a logout would delete besides this session, for its confirmation.
         let earlier = session::own_earlier_stores(&self.paths, &user_id).await;
         self.emit(MatrixEvent::EarlierStores(earlier));
-        if let Some(notice) = post_notice {
-            self.emit(MatrixEvent::ActionFailed(notice));
-        }
-        self.emit(MatrixEvent::Sync(SyncStatus::Connecting));
 
         let ignore_tracker =
             safety::IgnoreTracker::start(client.clone(), self.events.clone()).await;
@@ -3163,9 +3272,8 @@ impl Worker {
             std::sync::Arc::new(matrix_sdk_ui::spaces::SpaceService::new(client.clone()).await);
         let (mut space_filters, space_changes) = space_service.subscribe_to_space_filters().await;
         pin_mut!(space_changes);
-        self.emit(MatrixEvent::Spaces(
-            spaces::summarize(client, &space_filters, left).await,
-        ));
+        let mut spaces_summarizer = SpacesSummarizer::default();
+        spaces_summarizer.request(client, &space_filters, left);
         // New rights in a space, or a change of its rooms that leaves the SDK's
         // filters as they were, is not reported by the SDK: the handlers below ask
         // for the spaces to be told again.
@@ -3399,7 +3507,7 @@ impl Worker {
                     () = rooms_now => {
                         rooms_due.made();
                         self.emit(MatrixEvent::Rooms(
-                            summarize(&rooms, &previews, &ignored, left, &notification_settings, &mut own_members).await,
+                            summarize(&rooms, &previews, &ignored, left, &notification_settings, &own_members).await,
                         ));
                     }
                     () = timelines_idle => timelines.drop_idle(crate::time::Instant::now()),
@@ -3407,16 +3515,18 @@ impl Worker {
                         for diff in diffs {
                             diff.apply(&mut space_filters);
                         }
-                        self.emit(MatrixEvent::Spaces(
-                            spaces::summarize(client, &space_filters, left).await,
-                        ));
+                        spaces_summarizer.request(client, &space_filters, left);
                         manage::bump_watched(&manager.refresh_signal());
                         emote_mgr.space_changed();
                     }
                     () = spaces_poke.notified() => {
-                        self.emit(MatrixEvent::Spaces(
-                            spaces::summarize(client, &space_filters, left).await,
-                        ));
+                        spaces_summarizer.request(client, &space_filters, left);
+                    }
+                    spaces_out = spaces_summarizer.finished() => {
+                        if let Some(summary) = spaces_out {
+                            self.emit(MatrixEvent::Spaces(summary));
+                        }
+                        spaces_summarizer.finish_and_reschedule(client, &space_filters, left);
                     }
                     change = notify_changes.recv(), if notify_open => {
                         match change {
@@ -3438,9 +3548,7 @@ impl Worker {
                         previews.listen(client, &rooms, left);
                         let _ = previews.hydrate(&rooms, left, &ignored);
                         rooms_due.soon(crate::time::Instant::now());
-                        self.emit(MatrixEvent::Spaces(
-                            spaces::summarize(client, &space_filters, left).await,
-                        ));
+                        spaces_summarizer.request(client, &space_filters, left);
                     }
                     () = relist.notified() => rooms_due.soon(crate::time::Instant::now()),
                     incoming = verifier.next_incoming() => verifier.on_incoming(incoming).await,
@@ -3463,7 +3571,7 @@ impl Worker {
                         if rooms_due.rooms_came(crate::time::Instant::now()) {
                             rooms_due.made();
                             self.emit(MatrixEvent::Rooms(
-                                summarize(&rooms, &previews, &ignored, left, &notification_settings, &mut own_members).await,
+                                summarize(&rooms, &previews, &ignored, left, &notification_settings, &own_members).await,
                             ));
                         }
                         let more_own = own_members.ensure(&rooms, left);
@@ -3501,9 +3609,28 @@ impl Worker {
                             rooms_due.soon(crate::time::Instant::now());
                         }
                     }
-                    () = token_saver.step() => {}
-                    () = bridge_tasks.step() => {}
-                    () = member_follower.step() => {}
+                    outcome = token_saver.step() => {
+                        if outcome == crate::reply_guard::SupervisedOutcome::Exhausted {
+                            self.emit(MatrixEvent::ActionFailed(
+                                "Could not save refreshed session tokens; log out and back in if this persists."
+                                    .to_owned(),
+                            ));
+                        }
+                    }
+                    outcome = bridge_tasks.step() => {
+                        if outcome == crate::reply_guard::SupervisedOutcome::Exhausted {
+                            self.emit(MatrixEvent::ActionFailed(
+                                "Bridge verification stopped unexpectedly.".to_owned(),
+                            ));
+                        }
+                    }
+                    outcome = member_follower.step() => {
+                        if outcome == crate::reply_guard::SupervisedOutcome::Exhausted {
+                            self.emit(MatrixEvent::ActionFailed(
+                                "Live member updates stopped unexpectedly.".to_owned(),
+                            ));
+                        }
+                    }
                     bg = timelines.next_background() => timelines.on_background(bg).await,
                     () = &mut beat => {
                         beat.set(client.wait_for_sync());
@@ -3515,13 +3642,15 @@ impl Worker {
                         let due = retry.due(crate::time::Instant::now());
                         if due.start {
                             retry.started();
-                            let sync = sync.clone();
-                            sync_ops.replace(async move {
-                                if rt::timeout(SYNC_START_TIMEOUT, sync.start()).await.is_err() {
-                                    tracing::warn!("sync.start timed out");
-                                }
-                            });
-                            last_sync_response = crate::time::Instant::now();
+                            if !matches!(sync.state().get(), State::Running) {
+                                let sync = sync.clone();
+                                sync_ops.enqueue(async move {
+                                    if rt::timeout(SYNC_START_TIMEOUT, sync.start()).await.is_err() {
+                                        tracing::warn!("sync.start timed out");
+                                    }
+                                });
+                                last_sync_response = crate::time::Instant::now();
+                            }
                         }
                         if due.went_offline {
                             self.emit(MatrixEvent::Sync(SyncStatus::Offline));
@@ -3530,7 +3659,7 @@ impl Worker {
                             tracing::info!("the sync is through again");
                             history.online();
                             let client = client.clone();
-                            sync_ops.replace(async move {
+                            sync_ops.enqueue(async move {
                                 let _ = rt::timeout(
                                     SYNC_START_TIMEOUT,
                                     client.send_queue().set_enabled(true),
@@ -3603,7 +3732,7 @@ impl Worker {
                             if clear_cache || expire || start_now {
                                 let sync = sync.clone();
                                 let client = client.clone();
-                                sync_ops.replace(async move {
+                                sync_ops.enqueue(async move {
                                     if clear_cache {
                                         match rt::timeout(
                                             SYNC_REPAIR_TIMEOUT,
@@ -3634,10 +3763,25 @@ impl Worker {
                                     }
                                 });
                             }
-                        } else if !retry.down() {
-                            // While it fails, the bar says what `retry` says: the state says
-                            // running on each start.
-                            self.emit(MatrixEvent::Sync(sync_status(&state)));
+                        } else {
+                            match state {
+                                State::Running => retry.observed_running(),
+                                // Unexpected Idle / Terminated (e.g. a timed-out nudge stop
+                                // finished late after `start()` was a no-op): schedule a
+                                // restart through `retry` so sync never stays parked (`L1`).
+                                State::Idle | State::Terminated => {
+                                    retry.schedule_start(
+                                        crate::time::Instant::now(),
+                                        Duration::from_secs(1),
+                                    );
+                                }
+                                State::Offline | State::Error(_) => {}
+                            }
+                            if !retry.down() {
+                                // While it fails, the bar says what `retry` says: the state says
+                                // running on each start.
+                                self.emit(MatrixEvent::Sync(sync_status(&state)));
+                            }
                         }
                     }
                     Some(state) = list_state.next(), if !caught_up => {
@@ -3707,7 +3851,7 @@ impl Worker {
                             }
                             let sync = sync.clone();
                             let client = client.clone();
-                            sync_ops.replace(async move {
+                            sync_ops.enqueue(async move {
                                 if start
                                     && rt::timeout(SYNC_START_TIMEOUT, sync.start()).await.is_err()
                                 {
@@ -3813,7 +3957,7 @@ impl Worker {
                                 last_sync_response = crate::time::Instant::now();
                                 let sync = sync.clone();
                                 let client = client.clone();
-                                sync_ops.replace(async move {
+                                sync_ops.enqueue(async move {
                                     if rt::timeout(SYNC_START_TIMEOUT, sync.start()).await.is_err() {
                                         tracing::warn!("sync.start timed out during nudge");
                                     }
@@ -3831,9 +3975,11 @@ impl Worker {
                                 last_sync_response = crate::time::Instant::now();
                                 let sync = sync.clone();
                                 let client = client.clone();
-                                sync_ops.replace(async move {
+                                sync_ops.enqueue(async move {
+                                    let wait_idle = wait_sync_not_running(&sync);
                                     run_nudge_restart(
                                         sync.stop(),
+                                        wait_idle,
                                         sync.start(),
                                         client.send_queue().set_enabled(true),
                                         SYNC_STOP_TIMEOUT,
@@ -3843,7 +3989,7 @@ impl Worker {
                                 });
                             } else {
                                 let client = client.clone();
-                                sync_ops.replace(async move {
+                                sync_ops.enqueue(async move {
                                     let _ = rt::timeout(
                                         SYNC_START_TIMEOUT,
                                         client.send_queue().set_enabled(true),
@@ -3984,6 +4130,7 @@ impl Worker {
             }
         };
         sync_ops.cancel();
+        spaces_summarizer.cancel();
         // On `Abandoned` (lost `mr.worker` on freeze takeover, JS trap, or panic), stop the
         // token saver, send queue, and active sync FIRST before tearing down local state.
         if matches!(end, SessionEnd::Abandoned) {
@@ -4034,6 +4181,7 @@ impl Worker {
         if !matches!(end, SessionEnd::Abandoned) {
             let _ = rt::timeout(Duration::from_secs(2), sync.stop()).await;
         }
+        sync_guard.disarm();
         // Waited for: a save that is running must not write the session file again
         // after the session was forgotten.
         token_saver.shutdown().await;
@@ -4098,29 +4246,184 @@ async fn wait_session_error_retry(
     }
 }
 
+/// Emits `LoggedIn` (plus any post-login notice and initial `Connecting` status) only
+/// after `SyncService::build()` and `all_rooms()` both succeeded (`A4-4`).
+fn emit_session_started(
+    events: &UnboundedSender<MatrixEvent>,
+    user_id: String,
+    post_notice: Option<String>,
+) {
+    let _ = events.send(MatrixEvent::LoggedIn { user_id });
+    if let Some(notice) = post_notice {
+        let _ = events.send(MatrixEvent::ActionFailed(notice));
+    }
+    let _ = events.send(MatrixEvent::Sync(SyncStatus::Connecting));
+}
+
+/// Ensures `SyncService::stop()` still runs if `run_session` exits early (`?`) or unwinds
+/// on panic, so the SDK's background sliding-sync and encryption-sync tasks drop their
+/// strong `Client` clones instead of remaining alive over SingleProcess SQLite stores (`H2`).
+struct SyncStopGuard {
+    #[cfg_attr(
+        target_family = "wasm",
+        expect(
+            clippy::arc_with_non_send_sync,
+            reason = "the browser runs on one thread; SyncService holds JS handles that are not Send"
+        )
+    )]
+    sync: Option<std::sync::Arc<SyncService>>,
+}
+
+impl SyncStopGuard {
+    fn new(sync: std::sync::Arc<SyncService>) -> Self {
+        Self { sync: Some(sync) }
+    }
+
+    fn disarm(&mut self) {
+        self.sync = None;
+    }
+}
+
+impl Drop for SyncStopGuard {
+    fn drop(&mut self) {
+        let Some(sync) = self.sync.take() else {
+            return;
+        };
+        #[cfg(not(target_family = "wasm"))]
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = rt::timeout(SYNC_STOP_TIMEOUT, sync.stop()).await;
+            });
+        }
+        #[cfg(target_family = "wasm")]
+        rt::spawn(async move {
+            let _ = rt::timeout(SYNC_STOP_TIMEOUT, sync.stop()).await;
+        });
+    }
+}
+
+/// Single-slot coalescing off-loop runner for `spaces::summarize` so SQLite reads for
+/// space children/power levels never block `run_session`'s `select!` loop (`Pass 1 L5`).
+#[derive(Default)]
+struct SpacesSummarizer {
+    task: Option<rt::JoinHandle<Vec<SpaceSummary>>>,
+    dirty: bool,
+}
+
+impl SpacesSummarizer {
+    fn request(
+        &mut self,
+        client: &Client,
+        filters: &Vector<matrix_sdk_ui::spaces::SpaceFilter>,
+        left: &left::LeftRooms,
+    ) {
+        if self.task.is_some() {
+            self.dirty = true;
+            return;
+        }
+        self.spawn(client, filters, left);
+    }
+
+    fn spawn(
+        &mut self,
+        client: &Client,
+        filters: &Vector<matrix_sdk_ui::spaces::SpaceFilter>,
+        left: &left::LeftRooms,
+    ) {
+        let client = client.clone();
+        let filters = filters.clone();
+        let left = left.clone();
+        self.dirty = false;
+        self.task = Some(rt::spawn(async move {
+            match crate::crash::catch_unwind_future(spaces::summarize(&client, &filters, &left))
+                .await
+            {
+                Ok(out) => out,
+                Err(_) => {
+                    tracing::warn!("spaces::summarize panicked");
+                    Vec::new()
+                }
+            }
+        }));
+    }
+
+    async fn finished(&mut self) -> Option<Vec<SpaceSummary>> {
+        let Some(handle) = self.task.as_mut() else {
+            return std::future::pending().await;
+        };
+        let res = handle.await;
+        self.task = None;
+        res.ok()
+    }
+
+    fn finish_and_reschedule(
+        &mut self,
+        client: &Client,
+        filters: &Vector<matrix_sdk_ui::spaces::SpaceFilter>,
+        left: &left::LeftRooms,
+    ) {
+        if self.dirty {
+            self.spawn(client, filters, left);
+        }
+    }
+
+    fn cancel(&mut self) {
+        self.dirty = false;
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+impl Drop for SpacesSummarizer {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
 /// Timeout budgets for off-loop `SyncService` control operations (`A4-8`).
 const SYNC_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 const SYNC_START_TIMEOUT: Duration = Duration::from_secs(5);
 const SYNC_REPAIR_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Single-slot cancellable runner for `SyncService` control operations (`start`, `stop`,
-/// `expire_sessions`, `clear_caches`, send-queue re-enable) so a stalled SDK lock or
-/// `NudgeSync` never blocks `Shutdown`, `Logout`, or user commands on the worker loop.
+#[cfg(not(target_family = "wasm"))]
+type SyncOpFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>>;
+#[cfg(target_family = "wasm")]
+type SyncOpFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'static>>;
+
+/// Sequential off-loop runner for `SyncService` control operations (`start`, `stop`,
+/// `expire_sessions`, `clear_caches`, send-queue re-enable). Operations chain in FIFO
+/// order so a second nudge never aborts an in-flight `stop -> start` (`Pass 1 L1`);
+/// `cancel()` aborts immediately on `Shutdown`, `Logout`, or `Drop` (`A4-8`).
 #[derive(Default)]
 struct SyncOpRunner {
+    tx: Option<tokio::sync::mpsc::Sender<SyncOpFuture>>,
     task: Option<rt::JoinHandle<()>>,
 }
 
 impl SyncOpRunner {
-    fn replace<F>(&mut self, work: F)
+    fn enqueue<F>(&mut self, work: F)
     where
         F: std::future::Future<Output = ()> + matrix_sdk::SendOutsideWasm + 'static,
     {
-        self.cancel();
-        self.task = Some(rt::spawn(work));
+        if self.task.as_ref().is_none_or(|task| task.is_finished()) {
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<SyncOpFuture>(16);
+            self.tx = Some(tx);
+            self.task = Some(rt::spawn(async move {
+                while let Some(op) = rx.recv().await {
+                    let _ = crate::crash::catch_unwind_future(op).await;
+                }
+            }));
+        }
+        if let Some(tx) = &self.tx
+            && tx.try_send(Box::pin(work)).is_err()
+        {
+            tracing::warn!("sync control queue full; dropping redundant op");
+        }
     }
 
     fn cancel(&mut self) {
+        self.tx = None;
         if let Some(old) = self.task.take() {
             old.abort();
         }
@@ -4133,21 +4436,39 @@ impl Drop for SyncOpRunner {
     }
 }
 
-/// Runs a stale-sync restart (`stop` -> `start` -> `enable_send_queue`) with explicit
-/// timeouts on every step so a stalled `sync.stop()` cannot hang the worker (`A4-8`).
-async fn run_nudge_restart<Stop, Start, Enable>(
+/// Waits until `sync` leaves `State::Running` (used after a timed-out `sync.stop()` so
+/// `sync.start()` is not called while the supervisor is still `Running`, `Pass 1 L1`).
+async fn wait_sync_not_running(sync: &SyncService) {
+    let mut states = sync.state();
+    if !matches!(states.get(), State::Running) {
+        return;
+    }
+    while let Some(state) = states.next().await {
+        if !matches!(state, State::Running) {
+            return;
+        }
+    }
+}
+
+/// Runs a stale-sync restart (`stop` -> optional bounded wait to leave `Running` ->
+/// `start` -> `enable_send_queue`) with explicit timeouts on every step so a stalled
+/// `sync.stop()` cannot hang the worker or leave sync stuck `Idle` (`A4-8`, `Pass 1 L1`).
+async fn run_nudge_restart<Stop, WaitIdle, Start, Enable>(
     stop: Stop,
+    wait_not_running: WaitIdle,
     start: Start,
     enable_send_queue: Enable,
     stop_timeout: Duration,
     start_timeout: Duration,
 ) where
     Stop: std::future::Future<Output = ()>,
+    WaitIdle: std::future::Future<Output = ()>,
     Start: std::future::Future<Output = ()>,
     Enable: std::future::Future<Output = ()>,
 {
     if rt::timeout(stop_timeout, stop).await.is_err() {
         tracing::warn!("sync.stop timed out during nudge");
+        let _ = rt::timeout(stop_timeout, wait_not_running).await;
     }
     if rt::timeout(start_timeout, start).await.is_err() {
         tracing::warn!("sync.start timed out during nudge");
@@ -4815,7 +5136,7 @@ fn summarize<'a>(
     ignored: &'a tokio::sync::watch::Receiver<safety::IgnoredSet>,
     left: &'a left::LeftRooms,
     notify_settings: &'a matrix_sdk::notification_settings::NotificationSettings,
-    own_members: &'a mut notify::OwnMembers,
+    own_members: &'a notify::OwnMembers,
 ) -> matrix_sdk::BoxFuture<'a, Vec<RoomSummary>> {
     Box::pin(summarize_rooms(
         rooms,
@@ -4833,7 +5154,7 @@ async fn summarize_rooms(
     ignored: &tokio::sync::watch::Receiver<safety::IgnoredSet>,
     left: &left::LeftRooms,
     notify_settings: &matrix_sdk::notification_settings::NotificationSettings,
-    own_members: &mut notify::OwnMembers,
+    own_members: &notify::OwnMembers,
 ) -> Vec<RoomSummary> {
     let mut summaries = Vec::with_capacity(rooms.len());
     for room in rooms {
@@ -4892,7 +5213,9 @@ async fn summarize_rooms(
         // fetching unread history for every room and would otherwise mask real unread
         // messages sitting before an ignored latest message.
         // What the SDK took in before our membership was known, it counts as neither.
-        let (late_notifications, late_mentions) = own_members.late_counts(room).await;
+        // Read synchronously from `OwnMembers`'s background cache so `summarize()` never
+        // awaits event-cache reads on the hot session loop (`Pass 1 L5`).
+        let (late_notifications, late_mentions) = own_members.cached_late_counts(room);
         let notifications = room.num_unread_notifications() + late_notifications;
         let call_participants = if !invited && !knocked && room.has_active_room_call() {
             let unique: std::collections::HashSet<_> =
@@ -5060,6 +5383,8 @@ mod tests {
             events,
             fenced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fence_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+            #[cfg(not(target_family = "wasm"))]
+            client_slot: ActiveClientSlot::default(),
         };
         let active = session::ActiveSession {
             client,
@@ -5601,7 +5926,7 @@ mod tests {
                     MatrixCmd::NudgeSync => {
                         let entered = Arc::clone(&entered_c);
                         let dropped = Arc::clone(&dropped_c);
-                        sync_ops.replace(async move {
+                        sync_ops.enqueue(async move {
                             let stalled_stop = async move {
                                 let _guard = crate::reply_guard::ReplyOnDrop::new(move || {
                                     dropped.store(true, Ordering::SeqCst);
@@ -5611,6 +5936,7 @@ mod tests {
                             };
                             run_nudge_restart(
                                 stalled_stop,
+                                async {},
                                 async {},
                                 async {},
                                 SYNC_STOP_TIMEOUT,
@@ -5654,15 +5980,19 @@ mod tests {
         .await
         .expect("cancelling SyncOpRunner must abort the stalled sync.stop task");
 
-        // Without Shutdown, run_nudge_restart bounds the stalled stop and proceeds to start.
+        // Without Shutdown, run_nudge_restart bounds the stalled stop, waits for idle,
+        // and proceeds to start + enable_send_queue.
+        let waited_idle = Arc::new(AtomicBool::new(false));
         let started_sync = Arc::new(AtomicBool::new(false));
         let enabled_queue = Arc::new(AtomicBool::new(false));
+        let w = Arc::clone(&waited_idle);
         let s = Arc::clone(&started_sync);
         let q = Arc::clone(&enabled_queue);
         tokio::time::timeout(
             Duration::from_secs(1),
             run_nudge_restart(
                 std::future::pending::<()>(),
+                async move { w.store(true, Ordering::SeqCst) },
                 async move { s.store(true, Ordering::SeqCst) },
                 async move { q.store(true, Ordering::SeqCst) },
                 Duration::from_millis(20),
@@ -5671,8 +6001,41 @@ mod tests {
         )
         .await
         .expect("run_nudge_restart must time out stalled stop");
+        assert!(waited_idle.load(Ordering::SeqCst));
         assert!(started_sync.load(Ordering::SeqCst));
         assert!(enabled_queue.load(Ordering::SeqCst));
+
+        // Pass 1 L1: SyncOpRunner chains operations in FIFO order rather than aborting
+        // an in-flight stop -> start when a second nudge arrives.
+        let order = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let mut runner = SyncOpRunner::default();
+        let o1 = Arc::clone(&order);
+        let o2 = Arc::clone(&order);
+        let done = Arc::new(tokio::sync::Notify::new());
+        let done_c = Arc::clone(&done);
+        runner.enqueue(async move {
+            rt::sleep(Duration::from_millis(20)).await;
+            o1.lock().unwrap().push(1);
+        });
+        runner.enqueue(async move {
+            o2.lock().unwrap().push(2);
+            done_c.notify_one();
+        });
+        tokio::time::timeout(Duration::from_secs(1), done.notified())
+            .await
+            .expect("second queued sync op must run after first completes");
+        assert_eq!(*order.lock().unwrap(), vec![1, 2]);
+
+        // Pass 1 L1: unexpected Idle / Terminated schedules a start via Retry, and
+        // observing Running clears it when not in an error streak.
+        let mut retry = sync_retry::Retry::default();
+        let t0 = crate::time::Instant::now();
+        retry.schedule_start(t0, Duration::from_secs(1));
+        assert_eq!(retry.next_due(), Some(t0 + Duration::from_secs(1)));
+        assert!(retry.due(t0 + Duration::from_secs(1)).start);
+        retry.schedule_start(t0, Duration::from_secs(1));
+        retry.observed_running();
+        assert_eq!(retry.next_due(), None);
     }
 
     /// A4-4: `MatrixCmd::Logout` sent during the 5 s session-error backoff is handled
@@ -9287,5 +9650,95 @@ mod tests {
             released.is_ok(),
             "Client must drop on unwind with zero Arc cycle in event handlers"
         );
+    }
+
+    /// Session H2: unwinding a task that started a REAL `SyncService` drops `SyncStopGuard`,
+    /// which stops `SyncService`'s background sliding-sync and encryption-sync loops so the
+    /// `Client` (and its SingleProcess SQLite stores) actually drops before any respawn.
+    /// Fails on `6043d10d` (where dropping `Arc<SyncService>` without `stop()` left the
+    /// supervisor and `Client` alive forever).
+    #[tokio::test]
+    async fn worker_unwind_with_real_sync_service_stops_sync_and_drops_client() {
+        let client = left::testing::Server::default().client().await;
+        let slot = ActiveClientSlot::default();
+        slot.set(&client);
+        assert!(slot.is_alive());
+
+        let task = rt::spawn(async move {
+            let sync = std::sync::Arc::new(
+                SyncService::builder(client.clone())
+                    .with_room_list_timeline_limit(20)
+                    .build()
+                    .await
+                    .expect("build real SyncService against stand-in server"),
+            );
+            let _sync_guard = SyncStopGuard::new(sync.clone());
+            sync.start().await;
+            // Give the supervisor a moment to enter its running loop before panicking.
+            rt::sleep(Duration::from_millis(25)).await;
+            // Drop `client` local and unwind without calling normal `sync.stop()`.
+            drop(client);
+            panic!("simulated worker panic with running SyncService");
+        });
+
+        let err = task.await.expect_err("task should panic");
+        assert!(err.is_panic());
+        assert!(
+            slot.wait_until_dropped(Duration::from_secs(4)).await,
+            "SyncStopGuard must stop SyncService on unwind so Client drops before respawn"
+        );
+    }
+
+    /// Pass 1 L7 / A4-4: `run_session` emits `LoggedIn` only after `SyncService::build()`
+    /// and `all_rooms()` both succeed — an unauthenticated / failing setup emits no
+    /// `MatrixEvent::LoggedIn`.
+    #[tokio::test]
+    async fn run_session_does_not_emit_logged_in_when_setup_fails() {
+        let client = Client::builder()
+            .homeserver_url("http://127.0.0.1:1")
+            .build()
+            .await
+            .unwrap();
+        let (_cmd_tx, cmd_rx) = unbounded_channel();
+        let (events_tx, mut events_rx) = unbounded_channel();
+        let nowhere = std::env::temp_dir().join("matrix-rat-no-login-on-fail");
+        let mut worker = Worker {
+            paths: Paths {
+                config_dir: nowhere.join("config"),
+                data_dir: nowhere.join("data"),
+                log_dir: nowhere.join("log"),
+                runtime_dir: nowhere.join("run"),
+                profile: "test-no-login-on-fail".into(),
+            },
+            options: WorkerOptions::app(SecretStoreMode::File, false),
+            commands: cmd_rx,
+            events: events_tx,
+            fenced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fence_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+            #[cfg(not(target_family = "wasm"))]
+            client_slot: ActiveClientSlot::default(),
+        };
+        let active = session::ActiveSession {
+            client,
+            target: ReauthTarget {
+                homeserver: "http://127.0.0.1:1".to_owned(),
+                user_id: "@alice:example.org".to_owned(),
+                device_id: "DEV".to_owned(),
+                kind: ReauthKind::Password,
+                client_id: None,
+            },
+            passphrase: String::new(),
+            in_keyring: false,
+            keyring_profile: None,
+        };
+        let left = left::LeftRooms::default();
+        let err = worker.run_session(&active, None, &left).await;
+        assert!(err.is_err(), "failing session setup must return Err");
+        while let Ok(ev) = events_rx.try_recv() {
+            assert!(
+                !matches!(ev, MatrixEvent::LoggedIn { .. }),
+                "LoggedIn must not be emitted when session setup fails: {ev:?}"
+            );
+        }
     }
 }

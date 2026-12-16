@@ -89,12 +89,17 @@ pub(super) enum OpenedTimeline {
     },
     LiveFailed {
         generation: u64,
-        reason: String,
+        key: String,
+        error: anyhow::Error,
     },
     Cached {
         room_id: String,
         thread: Option<String>,
         timeline: Arc<Timeline>,
+    },
+    CachedFailed {
+        key: String,
+        error: anyhow::Error,
     },
     Detached {
         room_id: String,
@@ -107,6 +112,24 @@ pub(super) enum OpenedTimeline {
         generation: u64,
         reason: String,
     },
+}
+
+#[cfg(not(target_family = "wasm"))]
+type PendingTimelineWork =
+    Box<dyn FnOnce(Arc<Timeline>) -> matrix_sdk::BoxFuture<'static, Result<()>> + Send + 'static>;
+#[cfg(target_family = "wasm")]
+type PendingTimelineWork =
+    Box<dyn FnOnce(Arc<Timeline>) -> matrix_sdk::BoxFuture<'static, Result<()>> + 'static>;
+
+struct QueuedTimelineAction {
+    what: &'static str,
+    work: PendingTimelineWork,
+}
+
+#[derive(Default)]
+struct PendingBuild {
+    actions: VecDeque<QueuedTimelineAction>,
+    standalone_task: Option<JoinHandle<()>>,
 }
 
 /// An in-flight off-loop `OpenRoom` / `OpenThread` cache-miss timeline build (`A4-8`).
@@ -181,6 +204,10 @@ pub struct Timelines {
     /// contention on one room never stalls `Shutdown`/`Send`/`OpenRoom` (`A4-8`).
     room_opener: Option<JoinHandle<()>>,
     pending_open_room: Option<PendingOpenRoom>,
+    /// Cache-miss actions parked behind an in-flight timeline build keyed by
+    /// `threads::key(room_id, thread)` so at most one build runs per view and queued
+    /// sends execute in strict FIFO order (`Pass 1 M3`).
+    pending_builds: std::collections::HashMap<String, PendingBuild>,
     open_tx: UnboundedSender<OpenedTimeline>,
     open_rx: UnboundedReceiver<OpenedTimeline>,
     media: super::media::Media,
@@ -254,6 +281,7 @@ impl Timelines {
             pending_open_event_gen: None,
             room_opener: None,
             pending_open_room: None,
+            pending_builds: std::collections::HashMap::new(),
             open_tx,
             open_rx,
             thread: None,
@@ -401,7 +429,86 @@ impl Timelines {
         if let Some(task) = self.room_opener.take() {
             task.abort();
         }
-        self.pending_open_room = None;
+        if let Some(pending) = self.pending_open_room.take() {
+            let key = threads::key(&pending.room_id, pending.thread.as_deref());
+            // If user actions (e.g. Send) were parked behind this cancelled open, keep
+            // them alive via a single standalone build so they are never silently dropped.
+            if let Some(build) = self.pending_builds.get_mut(&key)
+                && !build.actions.is_empty()
+                && build.standalone_task.is_none()
+            {
+                match self.room(&pending.room_id) {
+                    Ok(room) => {
+                        let task = self.spawn_standalone_build(
+                            room,
+                            pending.room_id,
+                            pending.thread,
+                            key.clone(),
+                        );
+                        if let Some(build) = self.pending_builds.get_mut(&key) {
+                            build.standalone_task = Some(task);
+                        }
+                    }
+                    Err(err) => {
+                        let reason = format!("{err:#}");
+                        if let Some(build) = self.pending_builds.remove(&key) {
+                            for action in build.actions {
+                                self.fail(action.what, anyhow!("{reason}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn spawn_standalone_build(
+        &self,
+        room: Room,
+        room_id: String,
+        thread: Option<String>,
+        key: String,
+    ) -> JoinHandle<()> {
+        let open_tx = self.open_tx.clone();
+        rt::spawn(async move {
+            match build_timeline(&room, thread.as_deref()).await {
+                Ok(timeline) => {
+                    let _ = open_tx.send(OpenedTimeline::Cached {
+                        room_id,
+                        thread,
+                        timeline,
+                    });
+                }
+                Err(error) => {
+                    let _ = open_tx.send(OpenedTimeline::CachedFailed { key, error });
+                }
+            }
+        })
+    }
+
+    fn run_pending_actions(&mut self, key: &str, timeline: Arc<Timeline>) {
+        let Some(mut build) = self.pending_builds.remove(key) else {
+            return;
+        };
+        if let Some(task) = build.standalone_task.take() {
+            task.abort();
+        }
+        if build.actions.is_empty() {
+            return;
+        }
+        let actions = build.actions;
+        let events = self.events.clone();
+        self.spawn_action(async move {
+            for action in actions {
+                if let Err(err) = (action.work)(timeline.clone()).await {
+                    tracing::warn!(why = %logsafe::kind_any(&err), "{}", action.what);
+                    let _ = events.send(MatrixEvent::ActionFailed(format!(
+                        "{}: {err:#}",
+                        action.what
+                    )));
+                }
+            }
+        });
     }
 
     pub fn close(&mut self) {
@@ -446,6 +553,11 @@ impl Timelines {
     /// session goes on after it: a logout clears its stores right after.
     pub async fn stop(&mut self) {
         self.close();
+        for (_, mut build) in self.pending_builds.drain() {
+            if let Some(task) = build.standalone_task.take() {
+                task.abort();
+            }
+        }
         self.member_fetches.abort_all();
         if let Some(task) = self.thread_lister.take() {
             task.abort();
@@ -824,19 +936,23 @@ impl Timelines {
     /// first file could not be sent: the files go back to the composer, and the app
     /// knows that they are not being read. Those that waited their turn are no longer
     /// noted as waiting.
-    async fn files_not_sent(
+    /// Only the events are held over the wait: the timelines may hold work that is not
+    /// to be shared between threads (`PendingTimelineWork`).
+    fn files_not_sent(
         &self,
         send: u64,
-        err: impl std::fmt::Display,
+        err: &str,
         noted: Option<super::big_upload::SentNotes>,
-    ) {
+    ) -> impl Future<Output = ()> + use<> {
         tracing::warn!("files could not be sent");
         let _ = self.events.send(MatrixEvent::FilesNotSent {
             send,
             reason: format!("Could not send: {err}"),
         });
-        if let Some(noted) = noted {
-            noted.forget_all().await;
+        async move {
+            if let Some(noted) = noted {
+                noted.forget_all().await;
+            }
         }
     }
 
@@ -854,8 +970,9 @@ impl Timelines {
         });
     }
 
-    /// Looks up the room's live timeline (building off-loop on cache miss so SQLite
-    /// contention never blocks the worker loop), then runs `work` with it in the background.
+    /// Looks up the room's live timeline (parking behind any in-flight build for the same
+    /// view or spawning one shared off-loop build on cache miss so SQLite contention never
+    /// blocks the worker loop and queued sends run in strict FIFO order — `A4-8`, `Pass 1 M3`).
     async fn with_timeline<F, Fut>(&mut self, room_id: &str, what: &'static str, work: F)
     where
         F: FnOnce(Arc<Timeline>) -> Fut + SendOutsideWasm + 'static,
@@ -866,22 +983,40 @@ impl Timelines {
             self.spawn(what, work(timeline));
             return;
         }
+        let queued = QueuedTimelineAction {
+            what,
+            work: Box::new(move |timeline| Box::pin(work(timeline))),
+        };
+        let opening_live = self.pending_open_room.as_ref().is_some_and(|pending| {
+            threads::key(&pending.room_id, pending.thread.as_deref()) == key
+        });
+        if opening_live {
+            self.pending_builds
+                .entry(key)
+                .or_default()
+                .actions
+                .push_back(queued);
+            return;
+        }
+        if let Some(existing) = self.pending_builds.get_mut(&key) {
+            existing.actions.push_back(queued);
+            return;
+        }
         let room = match self.room(room_id) {
             Ok(room) => room,
             Err(err) => return self.fail(what, err),
         };
-        let room_id = room_id.to_owned();
-        let thread = self.thread.clone();
-        let open_tx = self.open_tx.clone();
-        self.spawn(what, async move {
-            let timeline = build_timeline(&room, thread.as_deref()).await?;
-            let _ = open_tx.send(OpenedTimeline::Cached {
-                room_id,
-                thread,
-                timeline: timeline.clone(),
-            });
-            work(timeline).await
-        });
+        let task =
+            self.spawn_standalone_build(room, room_id.to_owned(), self.thread.clone(), key.clone());
+        let mut actions = VecDeque::new();
+        actions.push_back(queued);
+        self.pending_builds.insert(
+            key,
+            PendingBuild {
+                actions,
+                standalone_task: Some(task),
+            },
+        );
     }
 
     /// Returns the detached timeline when viewing it for `(room_id, self.thread)`,
@@ -1120,7 +1255,11 @@ impl Timelines {
 
     pub(super) async fn on_opened(&mut self, opened: OpenedTimeline) {
         match opened {
-            OpenedTimeline::LiveFailed { generation, reason } => {
+            OpenedTimeline::LiveFailed {
+                generation,
+                key,
+                error,
+            } => {
                 if self
                     .pending_open_room
                     .as_ref()
@@ -1130,7 +1269,13 @@ impl Timelines {
                 }
                 self.pending_open_room = None;
                 self.room_opener = None;
-                self.fail("Could not open the room", anyhow!("{reason}"));
+                let reason = format!("{error:#}");
+                self.fail("Could not open the room", error);
+                if let Some(build) = self.pending_builds.remove(&key) {
+                    for action in build.actions {
+                        self.fail(action.what, anyhow!("{reason}"));
+                    }
+                }
             }
             OpenedTimeline::Live {
                 room_id,
@@ -1146,13 +1291,25 @@ impl Timelines {
                     return;
                 };
                 self.room_opener = None;
+                let key = threads::key(&room_id, thread.as_deref());
                 let Ok(room) = self.room(&room_id) else {
+                    if let Some(build) = self.pending_builds.remove(&key) {
+                        for action in build.actions {
+                            self.fail(action.what, anyhow!("room is no longer available"));
+                        }
+                    }
                     return;
                 };
                 if room.state() != matrix_sdk::RoomState::Joined {
+                    if let Some(build) = self.pending_builds.remove(&key) {
+                        for action in build.actions {
+                            self.fail(action.what, anyhow!("room is no longer joined"));
+                        }
+                    }
                     return;
                 }
                 self.cache_timeline(&room, &room_id, thread.as_deref(), timeline.clone());
+                self.run_pending_actions(&key, timeline.clone());
                 self.start_live_forwarder(
                     room,
                     timeline,
@@ -1167,10 +1324,24 @@ impl Timelines {
                 thread,
                 timeline,
             } => {
+                let key = threads::key(&room_id, thread.as_deref());
                 if let Ok(room) = self.room(&room_id)
                     && room.state() == matrix_sdk::RoomState::Joined
                 {
-                    self.cache_timeline(&room, &room_id, thread.as_deref(), timeline);
+                    self.cache_timeline(&room, &room_id, thread.as_deref(), timeline.clone());
+                }
+                self.run_pending_actions(&key, timeline);
+            }
+            OpenedTimeline::CachedFailed { key, error } => {
+                if let Some(build) = self.pending_builds.remove(&key) {
+                    let reason = format!("{error:#}");
+                    let mut actions = build.actions.into_iter();
+                    if let Some(first) = actions.next() {
+                        self.fail(first.what, error);
+                    }
+                    for action in actions {
+                        self.fail(action.what, anyhow!("{reason}"));
+                    }
                 }
             }
             OpenedTimeline::Failed { generation, reason } => {
@@ -1455,7 +1626,13 @@ impl Timelines {
                 }
                 // Cache miss: build the SDK timeline off the worker command loop so
                 // SQLite contention on one room cannot stall `Shutdown`/`Send`/room
-                // switches (`A4-8`).
+                // switches (`A4-8`). If a standalone build was already running for this
+                // key, abort it and carry its queued actions into `room_opener` (`M3`).
+                if let Some(build) = self.pending_builds.get_mut(&key)
+                    && let Some(task) = build.standalone_task.take()
+                {
+                    task.abort();
+                }
                 self.pending_open_room = Some(PendingOpenRoom {
                     room_id: room_id.clone(),
                     thread: thread.clone(),
@@ -1463,6 +1640,7 @@ impl Timelines {
                     paginate: false,
                 });
                 let open_tx = self.open_tx.clone();
+                let fail_key = key.clone();
                 self.room_opener = Some(rt::spawn(async move {
                     match build_timeline(&room, thread.as_deref()).await {
                         Ok(timeline) => {
@@ -1478,10 +1656,11 @@ impl Timelines {
                                 need_page,
                             });
                         }
-                        Err(err) => {
+                        Err(error) => {
                             let _ = open_tx.send(OpenedTimeline::LiveFailed {
                                 generation,
-                                reason: format!("{err:#}"),
+                                key: fail_key,
+                                error,
                             });
                         }
                     }
@@ -2474,7 +2653,7 @@ impl Timelines {
                         self.uploads
                             .send(send, timeline, files, caption, reply_to, noted);
                     }
-                    Err(err) => self.files_not_sent(send, format!("{err:#}"), noted).await,
+                    Err(err) => self.files_not_sent(send, &format!("{err:#}"), noted).await,
                 }
             }
             MatrixCmd::BigUpload(BigUploadCmd::Start {
@@ -3325,21 +3504,11 @@ impl UnreadFlags {
                         }
                     }
                 };
-                if crate::crash::catch_unwind_future(step).await.is_err() {
-                    if panics >= crate::reply_guard::TASK_RESTART_BACKOFFS.len() {
-                        tracing::error!(panics, "unread-flag worker stopped after repeated panics");
-                        break;
-                    }
-                    let delay = crate::reply_guard::backoff_for(panics);
-                    panics += 1;
-                    tracing::warn!(
-                        restart = panics,
-                        delay_ms = delay.as_millis() as u64,
-                        "unread-flag worker panicked; backing off"
-                    );
-                    rt::sleep(delay).await;
-                } else {
-                    panics = 0;
+                if crate::reply_guard::run_guarded_step("rooms::unread_flags", &mut panics, step)
+                    .await
+                    == crate::reply_guard::StepOutcome::Exhausted
+                {
+                    break;
                 }
             }
         });
@@ -4646,6 +4815,161 @@ mod tests {
                 .active
                 .as_ref()
                 .is_some_and(|a| a.room_id == room.as_str() && a.generation == 3)
+        );
+    }
+
+    /// Pass 1 M3: actions arriving during a cache-miss `OpenRoom` park behind the single
+    /// in-flight build and execute strictly in FIFO order on that same `Arc<Timeline>`,
+    /// so two quick sends cannot race or build parallel timelines.
+    #[tokio::test]
+    async fn pending_open_parks_actions_in_strict_fifo_order() {
+        use std::sync::{Arc, Mutex};
+
+        use crate::matrix::MatrixCmd;
+        use crate::matrix::left::{LeftRooms, testing::Server};
+        use crate::rt;
+        use matrix_sdk::ruma::room_id;
+
+        let room = room_id!("!fifo:localhost");
+        let client = Server {
+            joined: vec![room.as_str()],
+            ..Server::default()
+        }
+        .client()
+        .await;
+        let left = LeftRooms::default();
+        let (mut timelines, _events) = timelines_of(client, &left);
+
+        // Start a cache-miss OpenRoom so `room_opener` is in flight.
+        timelines
+            .handle_in_session(MatrixCmd::OpenRoom {
+                room_id: room.to_string(),
+                generation: 1,
+            })
+            .await;
+        assert!(timelines.room_opener.is_some());
+
+        let order = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let ptrs = Arc::new(Mutex::new(Vec::<usize>::new()));
+
+        // Action 1 sleeps 20 ms before recording; action 2 records immediately. Without
+        // strict FIFO queueing behind `pending_open_room`, action 2 would overtake action 1
+        // and build a second `Timeline`.
+        let (o1, p1) = (Arc::clone(&order), Arc::clone(&ptrs));
+        timelines
+            .with_timeline(room.as_str(), "Could not send", move |tl| async move {
+                rt::sleep(Duration::from_millis(20)).await;
+                p1.lock().unwrap().push(Arc::as_ptr(&tl) as usize);
+                o1.lock().unwrap().push(1);
+                Ok(())
+            })
+            .await;
+        let (o2, p2) = (Arc::clone(&order), Arc::clone(&ptrs));
+        timelines
+            .with_timeline(room.as_str(), "Could not send", move |tl| async move {
+                p2.lock().unwrap().push(Arc::as_ptr(&tl) as usize);
+                o2.lock().unwrap().push(2);
+                Ok(())
+            })
+            .await;
+
+        let pending = timelines
+            .pending_builds
+            .get(room.as_str())
+            .expect("actions must park behind pending_open_room");
+        assert_eq!(pending.actions.len(), 2);
+        assert!(
+            pending.standalone_task.is_none(),
+            "must reuse PendingOpenRoom build instead of spawning a second build"
+        );
+
+        timelines.settle_open().await;
+        while timelines.actions.join_next().await.is_some() {}
+
+        assert_eq!(*order.lock().unwrap(), vec![1, 2]);
+        let seen_ptrs = ptrs.lock().unwrap();
+        assert_eq!(seen_ptrs.len(), 2);
+        assert_eq!(
+            seen_ptrs[0], seen_ptrs[1],
+            "both parked actions must run on the exact same built Timeline"
+        );
+    }
+
+    /// Pass 1 L7: `next_background` observes a panicking timeline forwarder,
+    /// `ForwarderPanicked` / `ForwarderRestartDue` restarts it with bounded retries, and
+    /// exhausting the budget reports `MatrixEvent::ActionFailed` visibly.
+    #[tokio::test]
+    async fn forwarder_panic_restarts_and_reports_exhaustion() {
+        use super::TimelineBackground;
+        use crate::matrix::MatrixCmd;
+        use crate::matrix::left::{LeftRooms, testing::Server};
+        use crate::rt;
+        use matrix_sdk::ruma::room_id;
+
+        let room = room_id!("!fwdpanic:localhost");
+        let client = Server {
+            joined: vec![room.as_str()],
+            ..Server::default()
+        }
+        .client()
+        .await;
+        let left = LeftRooms::default();
+        let (mut timelines, mut events) = timelines_of(client, &left);
+
+        timelines
+            .handle_in_session(MatrixCmd::OpenRoom {
+                room_id: room.to_string(),
+                generation: 1,
+            })
+            .await;
+        timelines.settle_open().await;
+        assert!(timelines.forwarder.is_some());
+
+        // Replace forwarder with a panicking task and verify `next_background` catches it.
+        if let Some(old) = timelines.forwarder.take() {
+            old.abort();
+        }
+        timelines.forwarder = Some(rt::spawn(async {
+            panic!("synthetic forwarder panic");
+        }));
+        let bg = timelines.next_background().await;
+        assert!(matches!(bg, TimelineBackground::ForwarderPanicked));
+
+        timelines.on_background(bg).await;
+        assert_eq!(timelines.forwarder_restarts, 1);
+        assert!(timelines.forwarder_restart_at.is_some());
+
+        // Simulate restart timer firing: forwarder is restored and restart count kept.
+        timelines.forwarder_restart_at = None;
+        timelines
+            .on_background(TimelineBackground::ForwarderRestartDue)
+            .await;
+        assert!(timelines.forwarder.is_some());
+        assert_eq!(timelines.forwarder_restarts, 1);
+
+        // Drive past the 3-restart budget and assert visible `ActionFailed`.
+        timelines
+            .on_background(TimelineBackground::ForwarderPanicked)
+            .await;
+        timelines
+            .on_background(TimelineBackground::ForwarderPanicked)
+            .await;
+        assert_eq!(timelines.forwarder_restarts, 3);
+        timelines
+            .on_background(TimelineBackground::ForwarderPanicked)
+            .await;
+
+        let mut saw_stopped = false;
+        while let Ok(ev) = events.try_recv() {
+            if let MatrixEvent::ActionFailed(msg) = ev
+                && msg.contains("Live updates stopped")
+            {
+                saw_stopped = true;
+            }
+        }
+        assert!(
+            saw_stopped,
+            "exhausting forwarder restarts must emit ActionFailed"
         );
     }
 

@@ -1172,16 +1172,36 @@ impl Manager {
                 // store read still mark this watcher's receiver dirty.
                 let refresh = self.refresh.watch(&room_id);
                 let own_room_names = self.own_room_names.clone();
-                self.watcher = Some(rt::spawn(watch(
-                    client,
-                    room_id,
-                    self.events.clone(),
-                    refresh,
-                    own_room_names,
-                    self.notify.clone(),
-                    self.left.clone(),
-                    self.space_service.clone(),
-                )));
+                let events = self.events.clone();
+                let events_fail = events.clone();
+                let room_fail = room_id.clone();
+                let notify = self.notify.clone();
+                let left = self.left.clone();
+                let space_service = self.space_service.clone();
+                self.watcher = Some(rt::spawn(async move {
+                    crate::reply_guard::run_or_reply_on_panic(
+                        "manage::watch",
+                        watch(
+                            client,
+                            room_id,
+                            events,
+                            refresh,
+                            own_room_names,
+                            notify,
+                            left,
+                            space_service,
+                        ),
+                        move || {
+                            let _ = events_fail.send(MatrixEvent::Manage(ManageEvent::Info {
+                                room_id: room_fail,
+                                result: Err(
+                                    "Room details stopped updating unexpectedly.".to_owned()
+                                ),
+                            }));
+                        },
+                    )
+                    .await;
+                }));
             }
             ManageCmd::StopInfo => self.stop_info(),
             ManageCmd::Invite { room_id, user_id } => {

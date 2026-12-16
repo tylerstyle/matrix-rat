@@ -856,6 +856,12 @@ impl WorkerRestartBudget {
     }
 }
 
+/// Maximum grace time to wait for a crashed worker's previous `Client` (and its
+/// SingleProcess SQLite/crypto stores) to finish dropping before respawning (`H2`).
+const WORKER_CLIENT_DROP_FENCE: Duration = Duration::from_secs(4);
+/// Non-blocking poll interval while waiting on `WORKER_CLIENT_DROP_FENCE`.
+const WORKER_CLIENT_FENCE_POLL: Duration = Duration::from_millis(50);
+
 struct WorkerLoopState {
     matrix: Option<matrix::MatrixHandle>,
     events: Option<tokio::sync::mpsc::UnboundedReceiver<MatrixEvent>>,
@@ -863,14 +869,29 @@ struct WorkerLoopState {
     held: external_editor::HeldEvents,
     budget: WorkerRestartBudget,
     restart_at: Option<Instant>,
+    /// Weak `Client` slot from the crashed worker; respawn is fenced until `!is_alive()`
+    /// so we never open a second `Client` on the same SingleProcess SQLite stores (`H2`).
+    dying_client: Option<matrix::ActiveClientSlot>,
+    /// Deadline after which an un-dropped `dying_client` transitions directly to `Stopped`
+    /// with a manual-restart notice instead of auto-respawning (`H2`).
+    fence_deadline: Option<Instant>,
 }
 
 impl WorkerLoopState {
     fn on_crash(&mut self, paths: &Paths, app: &mut App, now: Instant) {
-        self.matrix = None;
+        let prev_slot = self.matrix.take().map(|handle| handle.client_slot());
+        if self
+            .dying_client
+            .as_ref()
+            .is_none_or(|slot| !slot.is_alive())
+        {
+            self.dying_client = prev_slot;
+        }
         self.events = None;
         self.alive = false;
         self.held = external_editor::HeldEvents::default();
+        self.fence_deadline = None;
+        // Tiny bounded local file read (~300 B `last-crash.txt` in data dir, `Pass 1 N6`).
         app.reload_crash_note_if_new(
             crate::crash::read_note_file(&paths.crash_note_file()).map(|note| note.format()),
         );
@@ -886,22 +907,65 @@ impl WorkerLoopState {
         }
     }
 
-    fn respawn(
+    fn try_respawn(
         &mut self,
         paths: &Paths,
         secret_store: crate::matrix::SecretStoreMode,
         app: &mut App,
-    ) {
-        self.restart_at = None;
+        now: Instant,
+    ) -> bool {
         let options = matrix::WorkerOptions::app(secret_store, app.search_history_enabled());
-        let (handle, rx) = matrix::spawn_with(paths.clone(), options);
+        self.try_respawn_with(paths, app, now, || {
+            matrix::spawn_with(paths.clone(), options)
+        })
+    }
+
+    fn try_respawn_with<F>(
+        &mut self,
+        paths: &Paths,
+        app: &mut App,
+        now: Instant,
+        spawn_fn: F,
+    ) -> bool
+    where
+        F: FnOnce() -> (
+            matrix::MatrixHandle,
+            tokio::sync::mpsc::UnboundedReceiver<MatrixEvent>,
+        ),
+    {
+        if let Some(slot) = &self.dying_client
+            && slot.is_alive()
+        {
+            let deadline = *self
+                .fence_deadline
+                .get_or_insert(now + WORKER_CLIENT_DROP_FENCE);
+            if now >= deadline {
+                tracing::error!(
+                    "previous Client stayed alive past respawn fence; refusing auto-respawn"
+                );
+                self.restart_at = None;
+                self.fence_deadline = None;
+                app.on_worker_stopped_with(
+                    "Previous connection did not finish shutting down; please restart matrix-rat.",
+                );
+            } else {
+                self.restart_at = Some(now + WORKER_CLIENT_FENCE_POLL);
+            }
+            return false;
+        }
+        self.dying_client = None;
+        self.fence_deadline = None;
+        self.restart_at = None;
+        let (handle, rx) = spawn_fn();
         self.matrix = Some(handle.clone());
         self.events = Some(rx);
         self.alive = true;
         app.attach_worker(handle);
+        // Tiny bounded local file read (~300 B `last-crash.txt` in data dir, `Pass 1 N6`).
         app.reload_crash_note_if_new(
             crate::crash::read_note_file(&paths.crash_note_file()).map(|note| note.format()),
         );
+        true
     }
 }
 
@@ -1087,6 +1151,8 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
         held: external_editor::HeldEvents::default(),
         budget: WorkerRestartBudget::default(),
         restart_at: None,
+        dying_client: None,
+        fence_deadline: None,
     };
     // Coalesced input events paused mid-batch while a single-slot shell hand-off runs.
     let mut pending_input: VecDeque<CrosstermEvent> = VecDeque::new();
@@ -1100,7 +1166,7 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
         while !app.should_quit() {
             if !demo && app.take_worker_restart_request() {
                 worker.budget.reset();
-                worker.respawn(paths, config.secret_store, &mut app);
+                let _ = worker.try_respawn(paths, config.secret_store, &mut app, Instant::now());
             }
             // What the app asked of the desktop, as soon as it asked.
             if let Some(cleared) = carry_out(
@@ -1412,7 +1478,12 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                     None => worker.on_crash(paths, &mut app, Instant::now()),
                 },
                 () = wait_deadline(worker.restart_at), if !demo => {
-                    worker.respawn(paths, config.secret_store, &mut app);
+                    let _ = worker.try_respawn(
+                        paths,
+                        config.secret_store,
+                        &mut app,
+                        Instant::now(),
+                    );
                 }
                 Some(click) = clicked.recv() => app.on_matrix(MatrixEvent::NoticeClicked {
                     room_id: click.room_id,
@@ -2809,5 +2880,109 @@ mod tests {
             &mut app,
         ));
         assert_eq!(app.sync, Some(crate::matrix::SyncStatus::Offline));
+    }
+
+    /// Session H2 + Pass 1 L7: `WorkerLoopState::on_crash` / `try_respawn_with` enforces
+    /// the `dying_client` drop fence (refusing respawn while the old `Client` stays alive
+    /// and transitioning to `Stopped` once the fence expires, then respawning cleanly once
+    /// the old `Client` actually drops), and enforces the 3-in-5-min restart budget.
+    #[tokio::test]
+    async fn worker_loop_state_fences_respawn_on_live_client_and_enforces_budget() {
+        use super::{App, Config, Duration, Instant, Paths, WORKER_CLIENT_DROP_FENCE};
+
+        let nowhere = std::env::temp_dir().join("matrix-rat-worker-loop-fence");
+        let paths = Paths {
+            config_dir: nowhere.join("config"),
+            data_dir: nowhere.join("data"),
+            log_dir: nowhere.join("log"),
+            runtime_dir: nowhere.join("run"),
+            profile: "test-worker-loop-fence".into(),
+        };
+        let (handle, _cmds) = crate::matrix::MatrixHandle::for_test();
+        let client = matrix_sdk::Client::builder()
+            .homeserver_url("http://127.0.0.1:1")
+            .build()
+            .await
+            .unwrap();
+        handle.client_slot().set_for_test(&client);
+        let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(handle.clone()),
+            crate::theme::ColorScheme::Dark,
+        );
+        let mut worker = super::WorkerLoopState {
+            matrix: Some(handle),
+            events: Some(rx),
+            alive: true,
+            held: super::external_editor::HeldEvents::default(),
+            budget: super::WorkerRestartBudget::default(),
+            restart_at: None,
+            dying_client: None,
+            fence_deadline: None,
+        };
+
+        let t0 = Instant::now();
+        worker.on_crash(&paths, &mut app, t0);
+        assert!(!worker.alive);
+        assert!(app.worker_restarting());
+        assert_eq!(worker.restart_at, Some(t0 + Duration::from_secs(2)));
+
+        // While the previous Client is still strongly referenced, respawn MUST NOT run!
+        let mut spawns = 0usize;
+        let t_backoff = t0 + Duration::from_secs(2);
+        let spawned = worker.try_respawn_with(&paths, &mut app, t_backoff, || {
+            spawns += 1;
+            let (h, _c) = crate::matrix::MatrixHandle::for_test();
+            let (_tx, r) = tokio::sync::mpsc::unbounded_channel();
+            (h, r)
+        });
+        assert!(!spawned, "must not respawn while old Client is still alive");
+        assert_eq!(spawns, 0);
+        assert!(
+            worker.restart_at.is_some(),
+            "should schedule brief fence poll"
+        );
+        assert!(app.worker_restarting());
+
+        // Past the 4 s fence deadline with Client still alive -> refuse auto-respawn and
+        // transition directly to Stopped with a truthful manual-restart message.
+        let t_expired = t_backoff + WORKER_CLIENT_DROP_FENCE;
+        let spawned = worker.try_respawn_with(&paths, &mut app, t_expired, || {
+            spawns += 1;
+            let (h, _c) = crate::matrix::MatrixHandle::for_test();
+            let (_tx, r) = tokio::sync::mpsc::unbounded_channel();
+            (h, r)
+        });
+        assert!(!spawned);
+        assert_eq!(spawns, 0);
+        assert!(app.worker_stopped());
+        assert!(worker.restart_at.is_none());
+
+        // Once the old Client finally drops, a manual restart succeeds immediately.
+        drop(client);
+        let spawned =
+            worker.try_respawn_with(&paths, &mut app, t_expired + Duration::from_secs(1), || {
+                spawns += 1;
+                let (h, _c) = crate::matrix::MatrixHandle::for_test();
+                let (_tx, r) = tokio::sync::mpsc::unbounded_channel();
+                (h, r)
+            });
+        assert!(spawned, "respawn must succeed once previous Client drops");
+        assert_eq!(spawns, 1);
+        assert!(worker.alive);
+        assert!(app.worker_live());
+
+        // Crash 3 more times inside 5 minutes (4 total) -> budget exhausts into Stopped.
+        worker.on_crash(&paths, &mut app, t0 + Duration::from_secs(10));
+        assert!(app.worker_restarting());
+        worker.on_crash(&paths, &mut app, t0 + Duration::from_secs(20));
+        assert!(app.worker_restarting());
+        worker.on_crash(&paths, &mut app, t0 + Duration::from_secs(30));
+        assert!(app.worker_stopped());
+        assert!(worker.restart_at.is_none());
     }
 }

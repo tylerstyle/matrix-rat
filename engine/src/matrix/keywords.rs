@@ -65,6 +65,8 @@ pub enum KeywordsEvent {
         request: u64,
         result: Result<(), String>,
     },
+    /// The watcher stopped unexpectedly (`Pass 1 L2`).
+    WatchEnded { watch: u64, reason: String },
 }
 
 /// Never prints a keyword, nor the reason of a failure.
@@ -79,6 +81,7 @@ impl std::fmt::Debug for KeywordsEvent {
             Self::Done { request, result } => {
                 write!(f, "Done(request {request}, ok: {})", result.is_ok())
             }
+            Self::WatchEnded { watch, .. } => write!(f, "WatchEnded(watch {watch})"),
         }
     }
 }
@@ -134,12 +137,25 @@ impl Keywords {
                     old.abort();
                 }
                 if let Some(id) = watch_id {
-                    self.watcher = Some(rt::spawn(watch(
-                        self.settings.clone(),
-                        self.events.clone(),
-                        self.refresh.clone(),
-                        id,
-                    )));
+                    let settings = self.settings.clone();
+                    let events = self.events.clone();
+                    let events_fail = events.clone();
+                    let refresh = self.refresh.clone();
+                    self.watcher = Some(rt::spawn(async move {
+                        crate::reply_guard::run_or_reply_on_panic(
+                            "keywords::watch",
+                            watch(settings, events, refresh, id),
+                            move || {
+                                let _ = events_fail.send(MatrixEvent::Keywords(
+                                    KeywordsEvent::WatchEnded {
+                                        watch: id,
+                                        reason: "Keyword updates stopped unexpectedly.".to_owned(),
+                                    },
+                                ));
+                            },
+                        )
+                        .await;
+                    }));
                 }
             }
             KeywordsCmd::Add { request, keyword } => {

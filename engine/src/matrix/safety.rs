@@ -120,21 +120,17 @@ impl IgnoreTracker {
                         }
                     }
                 };
-                if crate::crash::catch_unwind_future(run_once).await.is_ok() {
-                    break;
+                match crate::reply_guard::run_guarded_step(
+                    "safety::ignore_tracker",
+                    &mut panics,
+                    run_once,
+                )
+                .await
+                {
+                    crate::reply_guard::StepOutcome::Ok
+                    | crate::reply_guard::StepOutcome::Exhausted => break,
+                    crate::reply_guard::StepOutcome::Recovered => {}
                 }
-                if panics >= crate::reply_guard::TASK_RESTART_BACKOFFS.len() {
-                    tracing::error!(panics, "ignore tracker stopped after repeated panics");
-                    break;
-                }
-                let delay = crate::reply_guard::backoff_for(panics);
-                panics += 1;
-                tracing::warn!(
-                    restart = panics,
-                    delay_ms = delay.as_millis() as u64,
-                    "ignore tracker panicked; restarting"
-                );
-                rt::sleep(delay).await;
             }
         });
 

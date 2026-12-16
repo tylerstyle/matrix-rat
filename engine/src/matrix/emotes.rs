@@ -640,21 +640,10 @@ impl EmoteManager {
                         catalog,
                     });
                 };
-                if crate::crash::catch_unwind_future(step).await.is_err() {
-                    if panics >= crate::reply_guard::TASK_RESTART_BACKOFFS.len() {
-                        tracing::error!(panics, "emote catalog task stopped after repeated panics");
-                        break;
-                    }
-                    let delay = crate::reply_guard::backoff_for(panics);
-                    panics += 1;
-                    tracing::warn!(
-                        restart = panics,
-                        delay_ms = delay.as_millis() as u64,
-                        "emote catalog task panicked; backing off"
-                    );
-                    rt::sleep(delay).await;
-                } else {
-                    panics = 0;
+                if crate::reply_guard::run_guarded_step("emotes::catalog", &mut panics, step).await
+                    == crate::reply_guard::StepOutcome::Exhausted
+                {
+                    break;
                 }
             }
         });

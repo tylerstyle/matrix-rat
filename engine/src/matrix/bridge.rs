@@ -477,11 +477,11 @@ pub(super) struct BridgeTasks {
 }
 
 impl BridgeTasks {
-    pub(super) async fn step(&mut self) {
+    pub(super) async fn step(&mut self) -> crate::reply_guard::SupervisedOutcome {
         tokio::select! {
-            () = self.fetch_loop.step() => {}
-            () = self.follow_bridges.step() => {}
-            () = self.follow_bot_devices.step() => {}
+            out = self.fetch_loop.step() => out,
+            out = self.follow_bridges.step() => out,
+            out = self.follow_bot_devices.step() => out,
         }
     }
 
