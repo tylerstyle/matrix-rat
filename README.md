@@ -321,15 +321,22 @@ in the encrypted session store, a second after you stop typing; if the store ref
 you are told, and it is kept and tried again). A crash of the terminal app stores what
 you were writing before it ends; a browser page that stops (a crash, or another tab taking
 over) offers **Copy unsent draft**, which puts what you were writing on the clipboard
-without showing it. A reply comes back as its text, without what it answered.
+without showing it (and says **Copied**; where the browser refuses, it shows the text,
+selected, for you to copy by hand). A reply comes back as its text, without what it
+answered.
 A message you send stays stored that way until it is in the send queue, which keeps it
 across a restart too; one that could not get there (no connection, the message it answers
 could not be fetched) comes back into the composer, above anything written since, with
 the reason. The caption of a big file the browser uploads stays stored the same way until
 the file's message is in the send queue (a page closed meanwhile loses the file, not the
-text), and comes back if you cancel or discard the upload. Messages still waiting in the
+text: the next start says which upload did not finish, and where, so you can attach it
+again), and comes back if you cancel or discard the upload. Several files sent at once
+that the app stops sending part-way (quitting, a logout) wait in the composer again,
+those not sent yet, and you are told how many went. Messages still waiting in the
 send queue from an earlier run go out once the app has caught up, without opening their
-room.
+room. Others see that you are typing only while you type: not for text that comes back
+into the composer (a discarded message, the editor's, a draft), nor while you scroll or
+click with a draft waiting.
 To ignore or report someone, use the message menu (`m` or right-click) or Room info (`F4`, `Alt-I`);
 you can manage ignored users under **Settings → Ignored users** (`F2`). Where your room
 permissions allow, the message menu and Room info also let you pin or delete other members'
