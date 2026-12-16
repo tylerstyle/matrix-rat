@@ -349,7 +349,7 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
                 if is_touch(event) {
                     let id = event.pointer_id();
                     pinch.borrow_mut().up(id);
-                    let _ = shell.viewer_pointer_up(id);
+                    shell.viewer_pointer_cancel(id);
                     touch.borrow_mut().cancel(id);
                 } else {
                     if bar_hold
@@ -375,7 +375,7 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
             {
                 let id = event.pointer_id();
                 pinch.borrow_mut().up(id);
-                let _ = shell.viewer_pointer_up(id);
+                shell.viewer_pointer_cancel(id);
                 touch.borrow_mut().cancel(id);
             }
         }
@@ -388,7 +388,7 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
             {
                 let id = event.pointer_id();
                 pinch.borrow_mut().up(id);
-                let _ = shell.viewer_pointer_up(id);
+                shell.viewer_pointer_cancel(id);
                 touch.borrow_mut().cancel(id);
             }
         }
@@ -559,7 +559,7 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
                 if is_touch(event) {
                     let id = event.pointer_id();
                     pinch.borrow_mut().up(id);
-                    let _ = shell.viewer_pointer_up(id);
+                    shell.viewer_pointer_cancel(id);
                     touch.borrow_mut().cancel(id);
                 } else {
                     if bar_hold
@@ -1483,8 +1483,8 @@ fn pointer_move(
         let page_zoomed = dom::is_page_zoomed();
         if !page_zoomed && shell.viewer_interactive() {
             pinch.borrow_mut().clear();
-            let (started_pan, blocked) = shell.viewer_pointer_move(pointer, x, y);
-            if started_pan {
+            let (cancel_touch, blocked) = shell.viewer_pointer_move(pointer, x, y);
+            if cancel_touch {
                 touch.borrow_mut().clear();
             }
             if blocked {
@@ -1557,19 +1557,26 @@ fn pointer_up(
 ) {
     if is_touch(event) {
         let pointer = event.pointer_id();
+        let x = f64::from(event.client_x());
+        let y = f64::from(event.client_y());
         let time_ms = event.time_stamp();
         pinch.borrow_mut().up(pointer);
-        let was_panning = shell.viewer_pointer_up(pointer);
-        let effect = if was_panning {
+        let viewer_up = shell.viewer_pointer_up(pointer, x, y);
+        let effect = if viewer_up.suppress_tap {
             touch.borrow_mut().cancel(pointer);
             None
         } else {
             touch.borrow_mut().up(pointer, time_ms)
         };
-        if !shell.stopped()
-            && let Some(effect) = effect
-        {
-            emit_touch(shell, effect, time_ms);
+        if !shell.stopped() {
+            if let Some(swipe) = viewer_up.swipe {
+                let older = matches!(swipe, pointer::ViewerSwipe::Older);
+                shell.run(Work::Input(InputEvent::Shell(ShellCommand::ViewerStep(
+                    older,
+                ))));
+            } else if let Some(effect) = effect {
+                emit_touch(shell, effect, time_ms);
+            }
         }
         return;
     }

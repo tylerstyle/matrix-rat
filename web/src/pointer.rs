@@ -808,10 +808,80 @@ pub fn sync_viewer_zoom_id(
     }
     false
 }
+/// Updates `last_gen` for the picture viewer and returns `true` when [`ViewerZoom`] should
+/// reset (when the viewer closed or switched to a different viewer entry generation, even
+/// while the next entry is still loading). Preserves zoom while covered by Palette or Help
+/// because `viewer_gen` stays `Some(same_gen)`.
+pub fn sync_viewer_zoom_generation(
+    last_gen: &mut Option<u64>,
+    viewer_open: bool,
+    viewer_gen: Option<u64>,
+) -> bool {
+    if !viewer_open {
+        *last_gen = None;
+        return true;
+    }
+    if let Some(gen_id) = viewer_gen {
+        let switched = last_gen.is_some_and(|prev| prev != gen_id);
+        *last_gen = Some(gen_id);
+        return switched;
+    }
+    false
+}
 /// Maximum zoom scale inside the picture viewer (`5.0x`).
 pub const VIEWER_ZOOM_MAX: f64 = 5.0;
 /// Zoom scale at or below which the viewer snaps cleanly back to `1.0x` centered.
 pub const VIEWER_ZOOM_SNAP: f64 = 1.01;
+/// Minimum horizontal travel (CSS px) for a 1-finger swipe in the picture viewer at `1.0x`.
+pub const VIEWER_SWIPE_MIN_PX: f64 = 48.0;
+/// Minimum `|dx| / |dy|` dominance ratio for a 1-finger viewer swipe at `1.0x` zoom so
+/// vertical or diagonal drags never trigger a picture step.
+pub const VIEWER_SWIPE_RATIO: f64 = 1.5;
+
+/// Horizontal swipe direction classified inside the picture viewer at `1.0x` zoom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewerSwipe {
+    /// Finger swiped right (`dx > 0`, pulling the older picture into view) -> step older (`←`).
+    Older,
+    /// Finger swiped left (`dx < 0`, pushing toward the newer picture) -> step newer (`→`).
+    Newer,
+}
+
+/// Pure classifier for a completed 1-finger touch drag `(dx, dy)` at `1.0x` zoom inside
+/// the picture viewer.
+pub fn classify_viewer_swipe(dx: f64, dy: f64) -> Option<ViewerSwipe> {
+    if !dx.is_finite() || !dy.is_finite() {
+        return None;
+    }
+    if dx.abs() < VIEWER_SWIPE_MIN_PX || dx.abs() < dy.abs() * VIEWER_SWIPE_RATIO {
+        return None;
+    }
+    if dx > 0.0 {
+        Some(ViewerSwipe::Older)
+    } else {
+        Some(ViewerSwipe::Newer)
+    }
+}
+
+/// Result of lifting a touch pointer inside the picture viewer ([`ViewerZoom::up`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ViewerUp {
+    /// True when that pointer was performing a zoomed 1-finger pan or a 1x drag past tap
+    /// tolerance, so lifting it must never emit a stray tap.
+    pub suppress_tap: bool,
+    /// Horizontal step to perform when a clean 1-finger swipe completed at `1.0x` zoom.
+    pub swipe: Option<ViewerSwipe>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ViewerSwipeTouch {
+    pointer: i32,
+    start_x: f64,
+    start_y: f64,
+    last_x: f64,
+    last_y: f64,
+    moved: bool,
+}
 
 #[derive(Debug, Clone, Copy)]
 struct ViewerPinchAnchor {
@@ -895,10 +965,14 @@ pub struct ViewerMove {
     /// True on the exact move that transitioned a zoomed 1-finger touch into panning
     /// (caller clears any pending tap in [`TouchGesture`]).
     pub started_pan: bool,
+    /// True on the exact move that transitioned an unzoomed (`1.0x`) 1-finger touch past
+    /// tap tolerance into a viewer swipe/drag (caller clears any pending tap/long-press).
+    pub started_swipe: bool,
 }
 
 /// Pure two-pointer / Safari-gesture pinch-and-pan state machine for zooming the picture
-/// inside the full-screen viewer (`1.0x..=5.0x`) without ever zooming the whole browser page.
+/// inside the full-screen viewer (`1.0x..=5.0x`) without ever zooming the whole browser page,
+/// plus 1-finger horizontal swipe classification strictly at `1.0x` zoom.
 #[derive(Debug, Clone)]
 pub struct ViewerZoom {
     scale: f64,
@@ -910,6 +984,7 @@ pub struct ViewerZoom {
     safari_active: bool,
     cooldown: bool,
     pan_touch: Option<ViewerPanTouch>,
+    swipe_touch: Option<ViewerSwipeTouch>,
 }
 
 impl Default for ViewerZoom {
@@ -924,6 +999,7 @@ impl Default for ViewerZoom {
             safari_active: false,
             cooldown: false,
             pan_touch: None,
+            swipe_touch: None,
         }
     }
 }
@@ -957,14 +1033,19 @@ impl ViewerZoom {
         self.pan_touch.is_some_and(|p| p.panning)
     }
 
+    pub fn is_swiping(&self) -> bool {
+        self.swipe_touch.is_some_and(|s| s.moved)
+    }
+
     pub fn is_pinching(&self) -> bool {
         (self.touches.len() >= 2 && self.pinch_anchor.is_some()) || self.safari_active
     }
 
     /// Whether single-touch tap/long-press must remain suppressed (active 2-finger pinch,
-    /// post-pinch cooldown while another finger is still down, or active 1-finger pan).
+    /// post-pinch cooldown while another finger is still down, active zoomed 1-finger pan,
+    /// or active 1x viewer drag/swipe).
     pub fn blocks_single_touch(&self) -> bool {
-        self.is_pinching() || self.cooldown || self.is_panning()
+        self.is_pinching() || self.cooldown || self.is_panning() || self.is_swiping()
     }
 
     /// Resets zoom to `1.0x` centered and clears all active gesture state (on viewer close
@@ -976,7 +1057,7 @@ impl ViewerZoom {
         self.clear_gesture();
     }
 
-    /// Clears active touch/pinch/pan gesture tracking while preserving current zoom/pan.
+    /// Clears active touch/pinch/pan/swipe gesture tracking while preserving current zoom/pan.
     pub fn clear_gesture(&mut self) {
         self.touches.clear();
         self.pinch_anchor = None;
@@ -984,6 +1065,7 @@ impl ViewerZoom {
         self.safari_active = false;
         self.cooldown = false;
         self.pan_touch = None;
+        self.swipe_touch = None;
     }
 
     /// Clears any orphaned touch/cooldown state when a new primary touch contact starts.
@@ -995,6 +1077,9 @@ impl ViewerZoom {
         self.cooldown = false;
         if self.pan_touch.is_some_and(|p| p.pointer != pointer) {
             self.pan_touch = None;
+        }
+        if self.swipe_touch.is_some_and(|s| s.pointer != pointer) {
+            self.swipe_touch = None;
         }
     }
 
@@ -1015,19 +1100,33 @@ impl ViewerZoom {
             self.touches.push((pointer, x, y));
         }
         if self.touches.len() == 1 {
-            if self.is_zoomed() && !self.cooldown && !self.safari_active {
-                self.pan_touch = Some(ViewerPanTouch {
-                    pointer,
-                    start_x: x,
-                    start_y: y,
-                    last_x: x,
-                    last_y: y,
-                    panning: false,
-                });
+            if !self.cooldown && !self.safari_active {
+                if self.is_zoomed() {
+                    self.swipe_touch = None;
+                    self.pan_touch = Some(ViewerPanTouch {
+                        pointer,
+                        start_x: x,
+                        start_y: y,
+                        last_x: x,
+                        last_y: y,
+                        panning: false,
+                    });
+                } else {
+                    self.pan_touch = None;
+                    self.swipe_touch = Some(ViewerSwipeTouch {
+                        pointer,
+                        start_x: x,
+                        start_y: y,
+                        last_x: x,
+                        last_y: y,
+                        moved: false,
+                    });
+                }
             }
             return PinchStart::None;
         }
         self.pan_touch = None;
+        self.swipe_touch = None;
         let was_blocked = self.cooldown || self.pinch_anchor.is_some();
         self.cooldown = true;
         if self.touches.len() == 2 {
@@ -1098,6 +1197,7 @@ impl ViewerZoom {
             return ViewerMove {
                 changed,
                 started_pan: false,
+                started_swipe: false,
             };
         }
         if self.touches.len() == 1
@@ -1123,6 +1223,7 @@ impl ViewerZoom {
                 return ViewerMove {
                     changed,
                     started_pan: true,
+                    started_swipe: false,
                 };
             }
             let dx = x - pan.last_x;
@@ -1134,19 +1235,84 @@ impl ViewerZoom {
             return ViewerMove {
                 changed,
                 started_pan: false,
+                started_swipe: false,
             };
+        }
+        if self.touches.len() == 1
+            && !self.cooldown
+            && let Some(mut swipe) = self.swipe_touch
+            && swipe.pointer == pointer
+            && !self.is_zoomed()
+        {
+            swipe.last_x = x;
+            swipe.last_y = y;
+            if !swipe.moved && (x - swipe.start_x).hypot(y - swipe.start_y) >= MOVE_TOLERANCE_PX {
+                swipe.moved = true;
+                self.swipe_touch = Some(swipe);
+                return ViewerMove {
+                    changed: false,
+                    started_pan: false,
+                    started_swipe: true,
+                };
+            }
+            self.swipe_touch = Some(swipe);
+            return ViewerMove::default();
         }
         ViewerMove::default()
     }
 
-    /// Ends or cancels a touch pointer. Returns `true` when that pointer was performing an
-    /// active 1-finger pan (so lifting it must never emit a stray tap).
-    pub fn up(&mut self, pointer: i32) -> bool {
+    /// Ends a touch pointer (`pointerup`). Suppresses tap when that pointer was panning
+    /// or dragging past tap tolerance, and emits [`ViewerSwipe`] when a clear horizontal
+    /// 1-finger swipe completed at `1.0x` zoom.
+    pub fn up(&mut self, pointer: i32, x: f64, y: f64) -> ViewerUp {
         let was_panning = self
             .pan_touch
             .is_some_and(|p| p.pointer == pointer && p.panning);
         if self.pan_touch.is_some_and(|p| p.pointer == pointer) {
             self.pan_touch = None;
+        }
+        let finished_swipe = self
+            .swipe_touch
+            .filter(|s| s.pointer == pointer)
+            .map(|mut s| {
+                self.swipe_touch = None;
+                if x.is_finite() && y.is_finite() {
+                    s.last_x = x;
+                    s.last_y = y;
+                    if (x - s.start_x).hypot(y - s.start_y) >= MOVE_TOLERANCE_PX {
+                        s.moved = true;
+                    }
+                }
+                s
+            });
+        let was_swiping = finished_swipe.is_some_and(|s| s.moved);
+        let swipe = finished_swipe.and_then(|s| {
+            if self.is_zoomed() || self.cooldown || self.safari_active || self.touches.len() != 1 {
+                return None;
+            }
+            classify_viewer_swipe(s.last_x - s.start_x, s.last_y - s.start_y)
+        });
+        self.touches.retain(|t| t.0 != pointer);
+        if self.touches.len() < 2 {
+            self.pinch_anchor = None;
+        }
+        if self.touches.is_empty() {
+            self.cooldown = false;
+        }
+        ViewerUp {
+            suppress_tap: was_panning || was_swiping,
+            swipe,
+        }
+    }
+
+    /// Cancels a touch pointer (`pointercancel`, `lostpointercapture`, or window fallback)
+    /// without ever emitting a viewer swipe.
+    pub fn cancel(&mut self, pointer: i32) {
+        if self.pan_touch.is_some_and(|p| p.pointer == pointer) {
+            self.pan_touch = None;
+        }
+        if self.swipe_touch.is_some_and(|s| s.pointer == pointer) {
+            self.swipe_touch = None;
         }
         self.touches.retain(|t| t.0 != pointer);
         if self.touches.len() < 2 {
@@ -1155,12 +1321,12 @@ impl ViewerZoom {
         if self.touches.is_empty() {
             self.cooldown = false;
         }
-        was_panning
     }
 
     /// Starts an iOS Safari `gesturestart` pinch inside the picture viewer.
     pub fn start_scale(&mut self) {
         self.pan_touch = None;
+        self.swipe_touch = None;
         self.pinch_anchor = None;
         self.safari_anchor = None;
         self.safari_active = true;
@@ -1795,17 +1961,25 @@ mod tests {
         assert_eq!(vz.scale(), 1.0);
         assert_eq!(vz.pan_css(), (0.0, 0.0));
 
-        // Single touch at 1x does not start pinch or pan.
+        // Single touch at 1x does not start pinch or pan; a short drag (< VIEWER_SWIPE_MIN_PX)
+        // suppresses tap without stepping.
         assert_eq!(vz.down(0, 150.0, 320.0, rect), PinchStart::None);
         assert!(!vz.blocks_single_touch());
         assert_eq!(
             vz.move_to(0, 180.0, 320.0, rect),
             ViewerMove {
                 changed: false,
-                started_pan: false
+                started_pan: false,
+                started_swipe: true,
             }
         );
-        assert!(!vz.up(0));
+        assert_eq!(
+            vz.up(0, 180.0, 320.0),
+            ViewerUp {
+                suppress_tap: true,
+                swipe: None,
+            }
+        );
 
         // Second finger starts pinch and blocks single touch.
         assert_eq!(vz.down(1, 150.0, 320.0, rect), PinchStart::None);
@@ -1823,9 +1997,9 @@ mod tests {
         assert!((vz.pan_css().1).abs() < 1e-6);
 
         // Lifting 1 finger keeps cooldown active until the 2nd finger lifts (no stray tap).
-        assert!(!vz.up(2));
+        assert_eq!(vz.up(2, 325.0, 320.0), ViewerUp::default());
         assert!(vz.blocks_single_touch());
-        assert!(!vz.up(1));
+        assert_eq!(vz.up(1, 75.0, 320.0), ViewerUp::default());
         assert!(!vz.blocks_single_touch());
 
         // Zoomed 1-finger small jitter (< MOVE_TOLERANCE_PX) keeps tap alive!
@@ -1834,21 +2008,23 @@ mod tests {
             vz.move_to(3, 204.0, 323.0, rect),
             ViewerMove {
                 changed: false,
-                started_pan: false
+                started_pan: false,
+                started_swipe: false,
             }
         );
         assert!(!vz.blocks_single_touch());
-        assert!(!vz.up(3)); // not panning -> caller emits Tap normally
+        assert_eq!(vz.up(3, 204.0, 323.0), ViewerUp::default()); // not panning -> caller emits Tap normally
 
         // Zoomed 1-finger drag (>= MOVE_TOLERANCE_PX) enters pan mode, clamps to bounds, and
-        // reports was_panning=true on lift so tap is suppressed.
+        // reports suppress_tap=true with swipe=None on lift (NEVER steps while zoomed!).
         assert_eq!(vz.down(4, 200.0, 320.0, rect), PinchStart::None);
         let pan1 = vz.move_to(4, 250.0, 360.0, rect);
         assert_eq!(
             pan1,
             ViewerMove {
                 changed: true,
-                started_pan: true
+                started_pan: true,
+                started_swipe: false,
             }
         );
         assert!(vz.blocks_single_touch());
@@ -1859,7 +2035,13 @@ mod tests {
         assert!(pan2.changed);
         assert!((vz.pan_css().0 - 300.0).abs() < 1e-6);
         assert!((vz.pan_css().1 - 450.0).abs() < 1e-6);
-        assert!(vz.up(4));
+        assert_eq!(
+            vz.up(4, 1200.0, 1200.0),
+            ViewerUp {
+                suppress_tap: true,
+                swipe: None,
+            }
+        );
         assert!(!vz.blocks_single_touch());
 
         // Pinching beyond 5.0 clamps to VIEWER_ZOOM_MAX; pinching back to <= 1.01 snaps to 1.0.
@@ -1871,8 +2053,8 @@ mod tests {
         assert_eq!(vz.scale(), 1.0);
         assert_eq!(vz.pan_css(), (0.0, 0.0));
         assert!(!vz.is_zoomed());
-        vz.up(5);
-        vz.up(6);
+        assert_eq!(vz.up(5, 100.0, 320.0), ViewerUp::default());
+        assert_eq!(vz.up(6, 130.0, 320.0), ViewerUp::default());
 
         // Safari gesture* suppresses concurrent pointermove double-stepping and clears cleanly.
         vz.down(7, 150.0, 320.0, rect);
@@ -1883,7 +2065,8 @@ mod tests {
             vz.move_to(8, 350.0, 320.0, rect),
             ViewerMove {
                 changed: false,
-                started_pan: false
+                started_pan: false,
+                started_swipe: false,
             }
         );
         assert!(vz.feed_scale(2.0, 200.0, 320.0, rect));
@@ -1915,19 +2098,19 @@ mod tests {
         vz.down(20, 150.0, 320.0, wide_box);
         vz.down(21, 250.0, 320.0, wide_box);
         vz.move_to(21, 350.0, 320.0, wide_box); // 2.0x
-        vz.up(20);
-        vz.up(21);
+        vz.up(20, 150.0, 320.0);
+        vz.up(21, 350.0, 320.0);
         vz.down(22, 200.0, 320.0, wide_box);
         vz.move_to(22, 900.0, 900.0, wide_box);
         assert!((vz.pan_css().0 - 200.0).abs() < 1e-6);
         assert!((vz.pan_css().1).abs() < 1e-6, "pan_y={}", vz.pan_css().1);
-        vz.up(22);
+        vz.up(22, 900.0, 900.0);
 
         vz.down(23, 150.0, 320.0, wide_box);
         vz.down(24, 250.0, 320.0, wide_box);
         vz.move_to(24, 550.0, 320.0, wide_box); // >= 5.0x -> clamped 5.0x
-        vz.up(23);
-        vz.up(24);
+        vz.up(23, 150.0, 320.0);
+        vz.up(24, 550.0, 320.0);
         vz.down(25, 200.0, 320.0, wide_box);
         vz.move_to(25, 200.0, 900.0, wide_box);
         let expected_max_y = (400.0 / 3.0 * 5.0 - 600.0) * 0.5;
@@ -1936,7 +2119,7 @@ mod tests {
             "pan_y={} expected={expected_max_y}",
             vz.pan_css().1
         );
-        vz.up(25);
+        vz.up(25, 200.0, 900.0);
     }
 
     #[test]
@@ -1963,5 +2146,140 @@ mod tests {
         // Closing the viewer clears last_id and resets zoom.
         assert!(sync_viewer_zoom_id(&mut last_id, false, None));
         assert_eq!(last_id, None);
+    }
+
+    #[test]
+    fn viewer_swipe_classifier_and_zoom_gating() {
+        // Pure classifier checks.
+        assert_eq!(classify_viewer_swipe(60.0, 0.0), Some(ViewerSwipe::Older));
+        assert_eq!(classify_viewer_swipe(-60.0, 0.0), Some(ViewerSwipe::Newer));
+        assert_eq!(classify_viewer_swipe(48.0, 32.0), Some(ViewerSwipe::Older)); // ratio 1.5
+        assert_eq!(
+            classify_viewer_swipe(-48.0, -32.0),
+            Some(ViewerSwipe::Newer)
+        );
+        assert_eq!(classify_viewer_swipe(47.9, 0.0), None); // too short
+        assert_eq!(classify_viewer_swipe(60.0, 45.0), None); // diagonal (ratio 1.33 < 1.5)
+        assert_eq!(classify_viewer_swipe(10.0, 120.0), None); // vertical
+        assert_eq!(classify_viewer_swipe(f64::NAN, 0.0), None);
+        assert_eq!(classify_viewer_swipe(f64::INFINITY, 0.0), None);
+
+        let mut vz = ViewerZoom::default();
+        let rect = ViewerBox::from_rect(0.0, 20.0, 400.0, 600.0);
+
+        // 1. Swipe right at 1.0x -> Older (Left), suppresses tap.
+        assert_eq!(vz.down(1, 100.0, 300.0, rect), PinchStart::None);
+        let mv = vz.move_to(1, 190.0, 308.0, rect);
+        assert!(mv.started_swipe && !mv.started_pan && !mv.changed);
+        assert_eq!(
+            vz.up(1, 190.0, 308.0),
+            ViewerUp {
+                suppress_tap: true,
+                swipe: Some(ViewerSwipe::Older),
+            }
+        );
+
+        // 2. Swipe left at 1.0x -> Newer (Right), suppresses tap.
+        assert_eq!(vz.down(2, 280.0, 300.0, rect), PinchStart::None);
+        vz.move_to(2, 200.0, 295.0, rect);
+        assert_eq!(
+            vz.up(2, 180.0, 295.0),
+            ViewerUp {
+                suppress_tap: true,
+                swipe: Some(ViewerSwipe::Newer),
+            }
+        );
+
+        // 3. Fast flick (down straight to up with no intermediate move_to) still classifies!
+        assert_eq!(vz.down(3, 100.0, 300.0, rect), PinchStart::None);
+        assert_eq!(
+            vz.up(3, 200.0, 305.0),
+            ViewerUp {
+                suppress_tap: true,
+                swipe: Some(ViewerSwipe::Older),
+            }
+        );
+
+        // 4. Short tap (< MOVE_TOLERANCE_PX) keeps tap alive and NEVER swipes.
+        assert_eq!(vz.down(4, 200.0, 300.0, rect), PinchStart::None);
+        assert_eq!(vz.move_to(4, 205.0, 303.0, rect), ViewerMove::default());
+        assert_eq!(
+            vz.up(4, 205.0, 303.0),
+            ViewerUp {
+                suppress_tap: false,
+                swipe: None,
+            }
+        );
+
+        // 5. Vertical drag and cancelled horizontal drag NEVER swipe.
+        assert_eq!(vz.down(5, 200.0, 200.0, rect), PinchStart::None);
+        vz.move_to(5, 210.0, 380.0, rect);
+        assert_eq!(
+            vz.up(5, 210.0, 380.0),
+            ViewerUp {
+                suppress_tap: true,
+                swipe: None,
+            }
+        );
+        assert_eq!(vz.down(6, 100.0, 300.0, rect), PinchStart::None);
+        vz.move_to(6, 220.0, 300.0, rect);
+        vz.cancel(6);
+        assert!(!vz.blocks_single_touch());
+        assert_eq!(vz.up(6, 220.0, 300.0), ViewerUp::default());
+
+        // 6. 2-finger pinch (even after finger 1 moved slightly before finger 2 landed) NEVER swipes.
+        assert_eq!(vz.down(7, 150.0, 300.0, rect), PinchStart::None);
+        vz.move_to(7, 175.0, 300.0, rect);
+        assert_eq!(vz.down(8, 250.0, 300.0, rect), PinchStart::Started);
+        vz.move_to(8, 350.0, 300.0, rect); // zoom in -> ~2.0x
+        assert!(vz.is_zoomed());
+        assert_eq!(vz.up(8, 350.0, 300.0), ViewerUp::default());
+        assert_eq!(vz.up(7, 175.0, 300.0), ViewerUp::default());
+
+        // 7. Horizontal 1-finger drag while zoomed (> 1.0x) PANS and NEVER triggers a step!
+        assert!(vz.is_zoomed());
+        assert_eq!(vz.down(9, 100.0, 300.0, rect), PinchStart::None);
+        let pan = vz.move_to(9, 260.0, 300.0, rect);
+        assert!(pan.changed && pan.started_pan && !pan.started_swipe);
+        assert_eq!(
+            vz.up(9, 260.0, 300.0),
+            ViewerUp {
+                suppress_tap: true,
+                swipe: None,
+            }
+        );
+        assert!(vz.pan_css().0 > 0.0, "zoomed horizontal drag must pan");
+
+        // 8. Pinching back out to 1.0x does not swipe on lift, and the next fresh 1-finger swipe works.
+        vz.down(10, 100.0, 300.0, rect);
+        vz.down(11, 300.0, 300.0, rect);
+        vz.move_to(11, 150.0, 300.0, rect); // ratio 0.25 -> snaps 1.0x
+        assert!(!vz.is_zoomed());
+        assert_eq!(vz.up(11, 150.0, 300.0), ViewerUp::default());
+        assert_eq!(vz.up(10, 100.0, 300.0), ViewerUp::default());
+        vz.down(12, 100.0, 300.0, rect);
+        vz.move_to(12, 200.0, 300.0, rect);
+        assert_eq!(
+            vz.up(12, 200.0, 300.0),
+            ViewerUp {
+                suppress_tap: true,
+                swipe: Some(ViewerSwipe::Older),
+            }
+        );
+    }
+
+    #[test]
+    fn sync_viewer_zoom_generation_resets_immediately_on_step_and_preserves_over_popups() {
+        let mut last_gen = None;
+        assert!(!sync_viewer_zoom_generation(&mut last_gen, true, Some(1)));
+        assert_eq!(last_gen, Some(1));
+        // Covered by Palette or Help -> same generation -> zoom preserved.
+        assert!(!sync_viewer_zoom_generation(&mut last_gen, true, Some(1)));
+        // Stepped to another picture (even before its bitmap finishes loading) -> immediate reset!
+        assert!(sync_viewer_zoom_generation(&mut last_gen, true, Some(2)));
+        assert_eq!(last_gen, Some(2));
+        // Closed -> resets and clears last_gen.
+        assert!(sync_viewer_zoom_generation(&mut last_gen, false, None));
+        assert_eq!(last_gen, None);
     }
 }

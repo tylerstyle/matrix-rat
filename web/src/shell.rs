@@ -503,6 +503,9 @@ pub(crate) struct Shell {
     viewer_open: Cell<bool>,
     /// Last active viewer picture ID, used to reset [`Self::viewer_zoom`] when switching pictures.
     last_viewer_id: Cell<Option<u64>>,
+    /// Last active viewer entry generation, resetting [`Self::viewer_zoom`] immediately on
+    /// picture step even before the next image finishes decoding.
+    last_viewer_gen: Cell<Option<u64>>,
     /// Active pinch-to-zoom & 1-finger pan transform inside the picture viewer (`1.0x..=5.0x`).
     viewer_zoom: RefCell<pointer::ViewerZoom>,
     /// Last `App::text_size()` mirrored to `:root`'s `--mr-font-size`.
@@ -735,6 +738,7 @@ impl Shell {
             pictures: RefCell::new(pictures),
             viewer_open: Cell::new(false),
             last_viewer_id: Cell::new(None),
+            last_viewer_gen: Cell::new(None),
             viewer_zoom: RefCell::new(pointer::ViewerZoom::default()),
             text_size: Cell::new(initial_text_size),
             glide: RefCell::new(pointer::ScrollGlide::default()),
@@ -1187,7 +1191,7 @@ impl Shell {
     }
 
     /// Feeds a touch `pointermove` into [`Self::viewer_zoom`], scheduling one coalesced rAF
-    /// viewer repaint per vsync on transform change. Returns `(started_pan, blocks_single_touch)`.
+    /// viewer repaint per vsync on transform change. Returns `(cancel_touch, blocks_single_touch)`.
     pub(crate) fn viewer_pointer_move(&self, pointer: i32, x: f64, y: f64) -> (bool, bool) {
         let vbox = self.viewer_box();
         let (mv, blocked) = match self.viewer_zoom.try_borrow_mut() {
@@ -1197,13 +1201,20 @@ impl Shell {
         if mv.changed {
             self.ask_viewer_repaint();
         }
-        (mv.started_pan, blocked)
+        (mv.started_pan || mv.started_swipe, blocked)
     }
 
-    pub(crate) fn viewer_pointer_up(&self, pointer: i32) -> bool {
-        self.viewer_zoom
-            .try_borrow_mut()
-            .is_ok_and(|mut vz| vz.up(pointer))
+    pub(crate) fn viewer_pointer_up(&self, pointer: i32, x: f64, y: f64) -> pointer::ViewerUp {
+        self.viewer_zoom.try_borrow_mut().map_or_else(
+            |_| pointer::ViewerUp::default(),
+            |mut vz| vz.up(pointer, x, y),
+        )
+    }
+
+    pub(crate) fn viewer_pointer_cancel(&self, pointer: i32) {
+        if let Ok(mut vz) = self.viewer_zoom.try_borrow_mut() {
+            vz.cancel(pointer);
+        }
     }
 
     pub(crate) fn viewer_gesture_start(&self) {
@@ -1739,6 +1750,7 @@ impl Shell {
             dom::set_viewer_open(false);
         }
         self.last_viewer_id.set(None);
+        self.last_viewer_gen.set(None);
         if let Ok(mut vz) = self.viewer_zoom.try_borrow_mut() {
             vz.reset();
         }
@@ -2180,6 +2192,7 @@ impl Shell {
         self.avatars.borrow_mut().sync(&mut app);
         self.backdrop.borrow_mut().sync(app.backdrop_dim());
         let viewer_open = app.viewer_open();
+        let viewer_gen = app.viewer_generation();
         let viewer_interactive = app.viewer_interactive();
         let active_viewer_id = if viewer_open {
             app.picture_placements()
@@ -2197,10 +2210,16 @@ impl Shell {
             }
         }
         let mut last_viewer_id = self.last_viewer_id.get();
-        let reset_zoom =
+        let reset_by_id =
             pointer::sync_viewer_zoom_id(&mut last_viewer_id, viewer_open, active_viewer_id);
         self.last_viewer_id.set(last_viewer_id);
-        if reset_zoom && let Ok(mut vz) = self.viewer_zoom.try_borrow_mut() {
+        let mut last_viewer_gen = self.last_viewer_gen.get();
+        let reset_by_gen =
+            pointer::sync_viewer_zoom_generation(&mut last_viewer_gen, viewer_open, viewer_gen);
+        self.last_viewer_gen.set(last_viewer_gen);
+        if (reset_by_id || reset_by_gen)
+            && let Ok(mut vz) = self.viewer_zoom.try_borrow_mut()
+        {
             vz.reset();
         }
         {
@@ -2688,6 +2707,7 @@ impl Shell {
             dom::set_viewer_open(false);
         }
         self.last_viewer_id.set(None);
+        self.last_viewer_gen.set(None);
         if let Ok(mut vz) = self.viewer_zoom.try_borrow_mut() {
             vz.reset();
         }
