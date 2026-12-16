@@ -973,14 +973,15 @@ mod tests {
             panic!("the terminal has its grammars built in");
         };
         let lines = vec!["fn late_for_its_message() {}".to_owned()];
-        let long_ago = Instant::now()
-            .checked_sub(BUDGET + Duration::from_secs(1))
-            .expect("the clock has run longer than the budget");
         let overruns = OVERRUNS.load(Ordering::Relaxed);
+        // The message's time spent, as when the blocks before took it; not a start
+        // long ago, which a clock that began less than the budget ago cannot give.
+        let late = OutOfTime::start();
         assert!(matches!(
-            marks(syntaxes, "rust", &lines, long_ago),
+            marks(syntaxes, "rust", &lines, Instant::now()),
             Err(Late)
         ));
+        drop(late);
         assert_eq!(OVERRUNS.load(Ordering::Relaxed), overruns);
         // In time, the same block is coloured.
         let marked = marks(syntaxes, "rust", &lines, Instant::now());
