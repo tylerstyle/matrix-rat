@@ -4358,6 +4358,32 @@ impl Previews {
         changed
     }
 
+    /// Spawns one background preview hydration task wrapped in `catch_unwind_future` so a
+    /// panic caches `(stamp, None)` instead of leaving the room uncached and respawning
+    /// forever, and never pollutes the worker panic slot.
+    fn spawn_hydration<F>(&mut self, room_id: String, stamp: PreviewStamp, work: F)
+    where
+        F: std::future::Future<Output = Option<String>> + matrix_sdk::SendOutsideWasm + 'static,
+    {
+        let generation = self.generation;
+        self.in_flight.insert(room_id.clone(), stamp);
+        self.hydrating.spawn(async move {
+            let line = match crate::crash::catch_unwind_future(work).await {
+                Ok(line) => line,
+                Err(_) => {
+                    tracing::warn!("preview hydration panicked; caching empty line for this stamp");
+                    None
+                }
+            };
+            PreviewDone {
+                room_id,
+                stamp,
+                generation,
+                line,
+            }
+        });
+    }
+
     /// Drains any already-finished background hydration tasks and spawns up to
     /// [`Self::HYDRATE_AT_ONCE`] new tasks in room-list order (top rooms first, bounded
     /// by [`LATEST_ROOMS`]). Returns `true` if any drained result changed a displayed
@@ -4372,13 +4398,20 @@ impl Previews {
         while let Some(ended) = self.hydrating.try_join_next() {
             changed |= self.took(ended.ok(), rooms, left);
         }
-        if self.hydrating.is_empty() {
-            self.in_flight.clear();
+        if self.hydrating.is_empty() && !self.in_flight.is_empty() {
+            // Belt-and-suspenders: if any task ended without returning `PreviewDone`
+            // (for example, a panic during drop), cache `(stamp, None)` so `hydrate`
+            // cannot respawn it in a tight loop.
+            for (room_id, stamp) in self.in_flight.drain() {
+                let prev = self.lines.insert(room_id, (stamp, None));
+                if prev.and_then(|(_, line)| line).is_some() {
+                    changed = true;
+                }
+            }
         }
         if !self.enabled {
             return changed;
         }
-        let generation = self.generation;
         for room in rooms
             .iter()
             .filter(|room| !left.gone(room))
@@ -4397,18 +4430,11 @@ impl Previews {
                 continue;
             }
             let room_id = id.to_owned();
-            self.in_flight.insert(room_id.clone(), stamp);
             let room = room.clone();
             let ignored = ignored.clone();
-            self.hydrating.spawn(async move {
+            self.spawn_hydration(room_id, stamp, async move {
                 let direct = room.is_direct().await.unwrap_or(false);
-                let line = latest_message(&room, direct, &ignored).await;
-                PreviewDone {
-                    room_id,
-                    stamp,
-                    generation,
-                    line,
-                }
+                latest_message(&room, direct, &ignored).await
             });
         }
         changed
@@ -5073,6 +5099,64 @@ mod tests {
             previews.cached(&rooms[0]).as_deref(),
             Some("bob: hello later")
         );
+    }
+
+    /// A4-3: A panicking preview hydration task for `!a:example` caches `(stamp, None)`
+    /// rather than leaving the room uncached and immediately respawning forever.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn panicked_preview_hydration_caches_none_and_does_not_respawn() {
+        use super::spaces::fake;
+
+        let chat = fake::joined(false, vec![]);
+        let server = fake::Server::start(serde_json::json!({
+            "join": { "!a:example": chat },
+        }))
+        .await;
+        let client = fake::client(&server).await;
+        let rooms: Vector<RoomListItem> =
+            client.rooms().into_iter().map(RoomListItem::from).collect();
+        assert_eq!(rooms.len(), 1);
+        let stamp = rooms[0].latest_event_timestamp();
+        let (_ignore, ignored) = tokio::sync::watch::channel(safety::IgnoredSet::default());
+        let left = left::LeftRooms::default();
+        let mut previews = Previews {
+            enabled: true,
+            ..Previews::default()
+        };
+
+        // 1. Panic inside `spawn_hydration` is caught and records `(stamp, None)`.
+        previews.spawn_hydration("!a:example".to_owned(), stamp, async {
+            panic!("synthetic preview panic");
+        });
+        assert_eq!(previews.hydrating.len(), 1);
+        let done = previews.finished().await;
+        assert!(done.is_some());
+        let _ = previews.took(done, &rooms, &left);
+        assert_eq!(previews.lines.get("!a:example"), Some(&(stamp, None)));
+        assert!(previews.in_flight.is_empty());
+
+        // Subsequent `hydrate` sees `(stamp, None)` cached and does NOT respawn `!a:example`.
+        let _ = previews.hydrate(&rooms, &left, &ignored);
+        assert!(
+            previews.hydrating.is_empty(),
+            "panicked preview room must not respawn for the same stamp"
+        );
+
+        // 2. Belt-and-suspenders: even an uncaught panic directly in `hydrating` records
+        // `(stamp, None)` instead of respawning forever.
+        previews.lines.clear();
+        previews.in_flight.insert("!a:example".to_owned(), stamp);
+        previews.hydrating.spawn(async {
+            panic!("uncaught raw hydration panic");
+        });
+        let done = previews.finished().await;
+        assert!(done.is_none());
+        let _ = previews.hydrate(&rooms, &left, &ignored);
+        assert!(
+            previews.hydrating.is_empty(),
+            "uncaught hydration panic must not respawn in a tight loop"
+        );
+        assert_eq!(previews.lines.get("!a:example"), Some(&(stamp, None)));
     }
 
     #[test]

@@ -22,7 +22,7 @@ use super::safety::{IgnoredSet, is_ignored_in};
 use crate::locks::lock_or_recover;
 use crate::rt;
 use crate::text::{sanitize_line, truncate};
-use crate::time::{SystemTime, UNIX_EPOCH};
+use crate::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// Messages older than this when they arrive are history catching up, not news.
 const FRESH: Duration = Duration::from_secs(120);
@@ -335,6 +335,12 @@ fn thread_of(event_json: &str) -> Option<String> {
 /// applies the rules to what of it is still unread. (After a restart the SDK's store
 /// gives such messages empty rules, which cannot be told from rules that matched
 /// nothing: one still unread then is counted as the SDK counts it.)
+/// Outcome of one local own-membership check in [`OwnMembers`].
+enum CheckOutcome {
+    Checked { room_id: OwnedRoomId, known: bool },
+    Panicked { room_id: OwnedRoomId },
+}
+
 #[derive(Default)]
 pub struct OwnMembers {
     tried: HashSet<OwnedRoomId>,
@@ -342,12 +348,15 @@ pub struct OwnMembers {
     fine: HashSet<OwnedRoomId>,
     /// Rooms whose local membership check is currently running in [`Self::checks`].
     checking: HashSet<OwnedRoomId>,
+    /// Rooms whose local membership check panicked; held in cooldown so a broken store
+    /// entry cannot spin in a tight respawn loop.
+    failed_checks: HashMap<OwnedRoomId, Instant>,
     /// Rooms whose local check found no own membership and are waiting for a fetch slot
     /// in [`Self::fetches`].
     missing: HashSet<OwnedRoomId>,
     /// Local store checks (`get_member_no_sync`) off the session loop so startup never
-    /// blocks the room list or opening a room. Each answers `(room_id, known)`.
-    checks: rt::JoinSet<(OwnedRoomId, bool)>,
+    /// blocks the room list or opening a room.
+    checks: rt::JoinSet<CheckOutcome>,
     /// Each fetch answers with its room and whether that room has unread messages, or
     /// `None` if it failed.
     fetches: rt::JoinSet<Option<(OwnedRoomId, bool)>>,
@@ -371,6 +380,9 @@ impl OwnMembers {
     const CHECKS_AT_ONCE: usize = 4;
     /// A safety net for odd servers, not a crawler: after this many rooms it stops.
     const MOST: usize = 500;
+    /// Cooldown after a local membership check panics so a broken store entry never
+    /// respawns in a tight 100% CPU loop.
+    const PANIC_COOLDOWN: Duration = Duration::from_secs(5 * 60);
 
     /// Resolves when one of the running checks or fetches ends, so the next rooms can
     /// start without waiting for the room list to change: `true` only when a fetch went
@@ -401,18 +413,54 @@ impl OwnMembers {
         unread
     }
 
+    /// Records a room whose local check panicked, keeping `failed_checks` bounded by
+    /// [`Self::MOST`].
+    fn mark_check_panicked(&mut self, room_id: OwnedRoomId, now: Instant) {
+        if self.failed_checks.len() < Self::MOST || self.failed_checks.contains_key(&room_id) {
+            self.failed_checks.insert(room_id, now);
+        } else {
+            self.tried.insert(room_id);
+        }
+    }
+
+    /// Spawns one local own-membership check wrapped in `catch_unwind_future` so a panic
+    /// backs off the room cleanly without touching the worker panic slot.
+    fn spawn_check<F>(&mut self, id: OwnedRoomId, check: F)
+    where
+        F: std::future::Future<Output = bool> + matrix_sdk::SendOutsideWasm + 'static,
+    {
+        self.checking.insert(id.clone());
+        self.checks.spawn(async move {
+            match crate::crash::catch_unwind_future(check).await {
+                Ok(known) => CheckOutcome::Checked { room_id: id, known },
+                Err(_) => {
+                    tracing::warn!("own-member check panicked; backing off room");
+                    CheckOutcome::Panicked { room_id: id }
+                }
+            }
+        });
+    }
+
     /// Takes note of a local membership check that ended: known rooms move straight to
     /// [`Self::fine`] without counting against [`Self::MOST`] or asking for a recount;
-    /// missing ones queue for a fetch in [`Self::ensure`].
-    fn took_check<E>(&mut self, ended: Option<Result<(OwnedRoomId, bool), E>>) {
-        let Some(Ok((room_id, known))) = ended else {
+    /// missing ones queue for a fetch in [`Self::ensure`]; panicked ones enter cooldown.
+    fn took_check<E>(&mut self, ended: Option<Result<CheckOutcome, E>>) {
+        let Some(Ok(outcome)) = ended else {
             return;
         };
-        self.checking.remove(&room_id);
-        if known {
-            self.fine.insert(room_id);
-        } else if !self.tried.contains(&room_id) && !self.fine.contains(&room_id) {
-            self.missing.insert(room_id);
+        match outcome {
+            CheckOutcome::Checked { room_id, known } => {
+                self.checking.remove(&room_id);
+                if known {
+                    self.fine.insert(room_id);
+                } else if !self.tried.contains(&room_id) && !self.fine.contains(&room_id) {
+                    self.missing.insert(room_id);
+                }
+            }
+            CheckOutcome::Panicked { room_id } => {
+                self.checking.remove(&room_id);
+                self.mark_check_panicked(room_id, Instant::now());
+            }
         }
     }
 
@@ -487,8 +535,17 @@ impl OwnMembers {
         while let Some(ended) = self.checks.try_join_next() {
             self.took_check(Some(ended));
         }
-        if self.checks.is_empty() {
-            self.checking.clear();
+        let now = Instant::now();
+        self.failed_checks
+            .retain(|_, at| now.saturating_duration_since(*at) < Self::PANIC_COOLDOWN);
+        if self.checks.is_empty() && !self.checking.is_empty() {
+            // Belt-and-suspenders: any room left in `checking` after `checks` emptied
+            // died without returning `CheckOutcome` (e.g. panic during drop); back it off
+            // rather than immediately respawning it forever.
+            let stale: Vec<OwnedRoomId> = self.checking.drain().collect();
+            for id in stale {
+                self.mark_check_panicked(id, now);
+            }
         }
         // Promote checked rooms missing our membership into fetches first, dropping any
         // room that left or vanished from the list so it cannot stall future checks.
@@ -511,15 +568,25 @@ impl OwnMembers {
                     self.tried.insert(id.to_owned());
                     let room = room.clone();
                     self.fetches.spawn(async move {
-                        match room.sync_members().await {
-                            Ok(()) => {
-                                Some((room.room_id().to_owned(), room.num_unread_messages() > 0))
+                        let work = async {
+                            match room.sync_members().await {
+                                Ok(()) => Some((
+                                    room.room_id().to_owned(),
+                                    room.num_unread_messages() > 0,
+                                )),
+                                Err(err) => {
+                                    tracing::debug!(
+                                        why = %crate::logsafe::kind(&err),
+                                        "could not fetch members for notifications"
+                                    );
+                                    None
+                                }
                             }
-                            Err(err) => {
-                                tracing::debug!(
-                                    why = %crate::logsafe::kind(&err),
-                                    "could not fetch members for notifications"
-                                );
+                        };
+                        match crate::crash::catch_unwind_future(work).await {
+                            Ok(outcome) => outcome,
+                            Err(_) => {
+                                tracing::warn!("own-member fetch panicked");
                                 None
                             }
                         }
@@ -549,20 +616,19 @@ impl OwnMembers {
                 || self.fine.contains(room.room_id())
                 || self.checking.contains(room.room_id())
                 || self.missing.contains(room.room_id())
+                || self.failed_checks.contains_key(room.room_id())
             {
                 continue;
             }
             // Only rooms whose check finds no own member count against `MOST` (when
             // promoted to a fetch above).
             let id = room.room_id().to_owned();
-            self.checking.insert(id.clone());
             let room = room.clone();
-            self.checks.spawn(async move {
-                let known = matches!(
+            self.spawn_check(id, async move {
+                matches!(
                     room.get_member_no_sync(room.own_user_id()).await,
                     Ok(Some(_))
-                );
-                (id, known)
+                )
             });
         }
         recount
@@ -1486,6 +1552,55 @@ mod tests {
         assert_eq!(own.fine.len(), ids.len());
         assert!(own.tried.is_empty());
         assert!(own.fetches.is_empty());
+    }
+
+    /// A4-3: A panicking local membership check for `!a:example` enters cooldown instead
+    /// of immediately respawning forever on the next `ensure` call.
+    #[tokio::test]
+    async fn panicked_own_member_check_backs_off_and_does_not_respawn() {
+        use matrix_sdk::ruma::room_id;
+        use matrix_sdk_ui::room_list_service::RoomListItem;
+
+        let room = room_id!("!a:example");
+        let client = Server {
+            joined: vec![room.as_str()],
+            ..Server::default()
+        }
+        .client()
+        .await;
+        let rooms = client.rooms().into_iter().map(RoomListItem::from).collect();
+        let left = LeftRooms::default();
+        let mut own = OwnMembers::default();
+
+        // 1. Panic inside `spawn_check` is caught and records a cooldown.
+        own.spawn_check(room.to_owned(), async {
+            panic!("synthetic own-member check panic");
+        });
+        assert_eq!(own.checks.len(), 1);
+        assert!(!own.finished().await);
+        assert!(own.checking.is_empty());
+        assert!(own.failed_checks.contains_key(room));
+        assert!(!own.ensure(&rooms, &left));
+        assert!(
+            own.checks.is_empty(),
+            "panicked own-member check must not respawn during cooldown"
+        );
+        assert!(own.fetches.is_empty());
+
+        // 2. Belt-and-suspenders: even an uncaught panic directly in `checks` backs off
+        // the room once `checks` empties rather than respawning forever.
+        own.failed_checks.clear();
+        own.checking.insert(room.to_owned());
+        own.checks.spawn(async {
+            panic!("uncaught raw check panic");
+        });
+        assert!(!own.finished().await);
+        assert!(!own.ensure(&rooms, &left));
+        assert!(
+            own.checks.is_empty(),
+            "uncaught own-member check panic must not respawn in a tight loop"
+        );
+        assert!(own.failed_checks.contains_key(room));
     }
 
     /// A message from someone else in a joined room produces one notice with the
