@@ -328,10 +328,11 @@ fn main() -> Result<std::process::ExitCode> {
     };
     if let Err(err) = &result {
         tracing::error!(why = %logsafe::kind_any(err), "exited with error");
-        // A missing login has an exit code of its own: a restart does not mend it.
-        if err.is::<agent::serve::NeedLogin>() {
+        // A missing login has an exit code of its own (a restart does not mend it), and
+        // so does a session that could not be opened just now (a restart may).
+        if let Some(code) = agent::serve::exit_code(err) {
             eprintln!("Error: {err}");
-            return Ok(agent::serve::EXIT_NEED_LOGIN.into());
+            return Ok(code.into());
         }
     }
     result.map(|()| std::process::ExitCode::SUCCESS)

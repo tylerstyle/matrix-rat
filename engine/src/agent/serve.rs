@@ -33,7 +33,7 @@ use super::proto::{self, Code, LineReader, Msg, Read, Refusal, Request, RoomInfo
 use super::socket::{self, BindError, SocketFile};
 use crate::logsafe;
 use crate::matrix::{
-    AgentCmd, AgentEvent, MatrixCmd, MatrixEvent, MatrixHandle, RoomCategory, RoomSummary,
+    AgentCmd, AgentEvent, Hold, MatrixCmd, MatrixEvent, MatrixHandle, RoomCategory, RoomSummary,
     SecretStoreMode, WorkerOptions,
 };
 use crate::paths::Paths;
@@ -166,12 +166,15 @@ pub enum News {
 pub enum End {
     /// There is no session, or it needs a new login.
     NeedLogin,
+    /// The saved session is there but could not be opened at this start: why.
+    Held(Hold),
     /// The worker has stopped.
     WorkerGone,
 }
 
 impl End {
-    /// What the user is told; `profile` is the user's own word for the account.
+    /// What the user is told; `profile` is the user's own word for the account. The
+    /// cause is in fixed words ([`Hold::cause`]): no file, account or error text.
     pub fn message(self, profile: &str) -> String {
         match self {
             Self::NeedLogin => format!(
@@ -179,15 +182,58 @@ impl End {
                  `matrix-rat --profile {profile}` (the app shows what is wrong, if \
                  something is), then start `matrix-rat --profile {profile} serve` again"
             ),
+            Self::Held(hold) if hold.passing() => format!(
+                "the saved session could not be opened just now: {}. Once that is \
+                 mended, start `matrix-rat --profile {profile} serve` again (a service \
+                 that restarts on failure tries again by itself)",
+                hold.cause()
+            ),
+            Self::Held(hold) => format!(
+                "the saved session cannot be used here: {}. Open `matrix-rat --profile \
+                 {profile}`, which says what to do, then start `matrix-rat --profile \
+                 {profile} serve` again",
+                hold.cause()
+            ),
             Self::WorkerGone => "the Matrix side has stopped".to_owned(),
         }
     }
 }
 
 /// The exit code of `serve` when the profile has no session that can be used: what is
-/// missing is a login, which only a person can do. `EX_CONFIG` of `sysexits.h`. A
-/// service can tell it from a failure worth a restart (`RestartPreventExitStatus=78`).
+/// missing is a login (or a newer matrix-rat), which only a person can give.
+/// `EX_CONFIG` of `sysexits.h`. A service can tell it from a failure worth a restart
+/// (`RestartPreventExitStatus=78`).
 pub const EXIT_NEED_LOGIN: u8 = 78;
+
+/// The exit code of `serve` when the saved session could not be opened just now (a
+/// locked keyring after boot, a store that could not be read): `EX_TEMPFAIL` of
+/// `sysexits.h`. A service that restarts on failure tries again, as it should.
+pub const EXIT_TEMPORARY: u8 = 75;
+
+/// The exit code `serve`'s error asks for, if it asks for one of its own
+/// ([`EXIT_NEED_LOGIN`], [`EXIT_TEMPORARY`]).
+pub fn exit_code(err: &anyhow::Error) -> Option<u8> {
+    if err.is::<NeedLogin>() {
+        Some(EXIT_NEED_LOGIN)
+    } else if err.is::<NotNow>() {
+        Some(EXIT_TEMPORARY)
+    } else {
+        None
+    }
+}
+
+/// `serve` did not start because the saved session could not be opened just now. The
+/// text is [`End::message`].
+#[derive(Debug)]
+pub struct NotNow(String);
+
+impl std::fmt::Display for NotNow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotNow {}
 
 /// `serve` ended, or did not start, because the profile needs a login. The text is
 /// [`End::message`].
@@ -207,7 +253,8 @@ impl End {
     fn into_error(self, profile: &str) -> anyhow::Error {
         let message = self.message(profile);
         match self {
-            Self::NeedLogin => anyhow::Error::new(NeedLogin(message)),
+            Self::Held(hold) if hold.passing() => anyhow::Error::new(NotNow(message)),
+            Self::NeedLogin | Self::Held(_) => anyhow::Error::new(NeedLogin(message)),
             Self::WorkerGone => anyhow::anyhow!("{message}"),
         }
     }
@@ -498,14 +545,21 @@ impl Hub {
 
     fn on_event(&mut self, event: MatrixEvent) -> Option<End> {
         match event {
-            MatrixEvent::NeedLogin { .. }
-            | MatrixEvent::Blocked { .. }
-            | MatrixEvent::NeedReauth { .. } => {
+            MatrixEvent::NeedLogin { .. } | MatrixEvent::NeedReauth { .. } => {
                 self.session_over(&Refusal::new(
                     Code::Stopping,
                     "the account's session has ended",
                 ));
                 return Some(End::NeedLogin);
+            }
+            // Not the session's end: what is in the way may pass (a keyring unlocked
+            // later), and `serve` ends so that it can be started again.
+            MatrixEvent::Blocked { hold, .. } => {
+                self.session_over(&Refusal::new(
+                    Code::Stopping,
+                    "the account's session could not be opened",
+                ));
+                return Some(End::Held(hold));
             }
             MatrixEvent::LoggedIn { .. } => {
                 if self.logged_in {

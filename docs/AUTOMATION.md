@@ -30,7 +30,7 @@ Output is one JSON object per line:
 - A body longer than 32 KiB is truncated and marked `"truncated":true`.
 - `verified` says whether the sender is verified under the strict trust rules below; otherwise `"untrusted"` states why, and `"warning"` appears whenever the interactive app would show a warning on the sender.
 - `listen` prints a message again when it changes (edited, deleted, decrypted later, or its sender verified meanwhile) — correlate updates by `event_id`.
-- **Exit codes:** `0` ok, `2` wrong usage, `3` no `serve` running for that profile, `4` `serve` refused (reason on stderr), `1` other error. `serve` exits `78` when the profile has no usable session (needs login, unreadable session, or locked keyring with `secret_store = "keyring"`), and `1` on other failures.
+- **Exit codes:** `0` ok, `2` wrong usage, `3` no `serve` running for that profile, `4` `serve` refused (reason on stderr), `1` other error. `serve` exits `75` when the saved session could not be opened just now (a locked or unreachable keyring with `secret_store = "keyring"`, a session file or store that could not be read: a restart may mend it), `78` when the profile has no usable session (no login, a session the server ended, a damaged one, or one written by a newer matrix-rat: a person has to act), and `1` on other failures. The message on stderr names the cause.
 
 ---
 
@@ -50,7 +50,8 @@ After=network-online.target
 
 [Service]
 ExecStart=/path/to/matrix-rat --profile bot serve
-# Restart on transient failures, but not when the profile needs an interactive login (exit 78).
+# Restart on transient failures (a keyring still locked after boot exits 75), but not when
+# the profile needs an interactive login (exit 78).
 Restart=on-failure
 RestartPreventExitStatus=78
 RestartSec=30
