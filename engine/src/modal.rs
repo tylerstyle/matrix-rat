@@ -885,6 +885,9 @@ pub enum Setting {
     RoomPreviews,
     /// Previews of the first link of a message, asked of the homeserver.
     LinkPreviews,
+    /// How the date beside the time of a message from an earlier day is written
+    /// (`date_style`; see `crate::dates`).
+    DateStyle,
     Mouse,
     /// Whether `Esc` in the composer, with nothing left to cancel, closes the chat.
     EscClosesChat,
@@ -954,7 +957,7 @@ pub enum Setting {
 }
 
 impl Setting {
-    pub const ALL: [Setting; 41] = [
+    pub const ALL: [Setting; 42] = [
         Setting::Theme,
         Setting::ThemePairing,
         Setting::ThemeDark,
@@ -964,6 +967,7 @@ impl Setting {
         Setting::RoomPreviews,
         Setting::RoomsBar,
         Setting::LinkPreviews,
+        Setting::DateStyle,
         Setting::Mouse,
         Setting::EscClosesChat,
         Setting::PhoneEnter,
@@ -1009,7 +1013,8 @@ impl Setting {
             | Setting::TextSize
             | Setting::RoomPreviews
             | Setting::RoomsBar
-            | Setting::LinkPreviews => "Appearance",
+            | Setting::LinkPreviews
+            | Setting::DateStyle => "Appearance",
             Setting::Mouse
             | Setting::EscClosesChat
             | Setting::PhoneEnter
@@ -1054,6 +1059,7 @@ impl Setting {
             Setting::TextSize => "Text size",
             Setting::RoomPreviews => "Room previews",
             Setting::LinkPreviews => "Link previews",
+            Setting::DateStyle => "Date style",
             Setting::Mouse => "Mouse",
             Setting::EscClosesChat => "Esc closes the chat",
             Setting::PhoneEnter => "Enter on phones",
@@ -1124,6 +1130,7 @@ impl Setting {
                 | Setting::TextSize
                 | Setting::RoomPreviews
                 | Setting::LinkPreviews
+                | Setting::DateStyle
                 | Setting::Mouse
                 | Setting::EscClosesChat
                 | Setting::PhoneEnter
@@ -1170,6 +1177,9 @@ impl Setting {
             }
             Setting::LinkPreviews => {
                 "Previews a first link. Your homeserver fetches the link, so it learns it; in encrypted rooms only with \"all rooms\"."
+            }
+            Setting::DateStyle => {
+                "The date beside the time on messages from earlier days; today's show the time. Off: the time only."
             }
             Setting::Mouse => "Off: the terminal's own text selection works instead of clicking.",
             Setting::EscClosesChat => {
@@ -3074,7 +3084,9 @@ pub(crate) mod tests {
                     size: Some(123_456),
                     sender: "Alice Secret".into(),
                     sent_at: Some(1_800_000_000_000 + at as u64),
-                    when: "12:00".into(),
+                    time: "12:00".into(),
+                    date: Some(jiff::civil::date(2027, 1, 15)),
+                    day: "Yesterday".into(),
                     image: None,
                     file: None,
                 })
@@ -3528,6 +3540,7 @@ pub(crate) mod tests {
                     sender: "Alice".into(),
                     sender_id: Some("@alice:example.org".into()),
                     day: "Today".into(),
+                    date: None,
                     time: "12:00".into(),
                     snippet: "classified launch codes".into(),
                     redacted: false,
@@ -3539,6 +3552,7 @@ pub(crate) mod tests {
                     sender: "Bob".into(),
                     sender_id: Some("@bob:example.org".into()),
                     day: "Today".into(),
+                    date: None,
                     time: "12:05".into(),
                     snippet: "secret follow-up".into(),
                     redacted: true,

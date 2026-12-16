@@ -706,6 +706,13 @@ pub struct App {
     pub(crate) room_previews: bool,
     /// For which rooms the homeserver is asked to preview links (off by default).
     pub(crate) link_previews: crate::config::LinkPreviews,
+    /// How the date beside the time of a message from an earlier day is written.
+    pub(crate) date_style: crate::dates::DateStyle,
+    /// Today, as the dates and the day lines were last laid out with; looked at again
+    /// on every tick, so that they change at midnight (see `crate::dates`).
+    pub(crate) today: jiff::civil::Date,
+    /// Where today comes from: the system's clock, or a test's.
+    pub(crate) date_clock: crate::dates::Clock,
     /// What Enter on a phone's own keyboard, and the key bar's `↵`, do in the browser's
     /// message box (the setting "Enter on phones"; the terminal never reads it).
     pub(crate) phone_enter: crate::config::PhoneEnter,
@@ -927,6 +934,7 @@ impl std::fmt::Debug for App {
             .field("notification_permission", &self.notification_permission)
             .field("pending_notices", &self.pending_notices.len())
             .field("link_previews", &self.link_previews)
+            .field("date_style", &self.date_style)
             .field("phone_enter", &self.phone_enter)
             .field("text_size", &self.text_size)
             .field("doctor_generation", &self.doctor_generation)
@@ -1083,6 +1091,7 @@ impl App {
         app.notification_click_command = Some(config.notification_click_command.clone());
         app.room_previews = config.room_previews;
         app.link_previews = config.link_previews;
+        app.date_style = config.date_style;
         app.phone_enter = config.phone_enter;
         app.text_size = config
             .text_size
@@ -1229,6 +1238,9 @@ impl App {
             detailed_notices: Default::default(),
             room_previews: false,
             link_previews: crate::config::LinkPreviews::Off,
+            date_style: crate::dates::DateStyle::DayMonth,
+            today: crate::dates::Clock::System.today(),
+            date_clock: crate::dates::Clock::System,
             phone_enter: crate::config::PhoneEnter::Newline,
             text_size: crate::config::TEXT_SIZE_DEFAULT,
             record_voice: false,
@@ -2500,6 +2512,7 @@ impl App {
             Setting::TextSize => format!("{} px", self.text_size),
             Setting::RoomPreviews => switch(self.room_previews),
             Setting::LinkPreviews => self.link_previews.label().to_owned(),
+            Setting::DateStyle => self.date_style.label().to_owned(),
             Setting::PhoneEnter => self.phone_enter.label().to_owned(),
             Setting::Mouse => switch(self.mouse),
             Setting::EscClosesChat => switch(self.esc_closes_chat),
@@ -2675,6 +2688,12 @@ impl App {
                 self.save_setting("link_previews", self.link_previews.name());
                 // The rows are laid out afresh (the previews appear or go).
                 self.timeline_rev += 1;
+            }
+            Setting::DateStyle => {
+                self.date_style = self.date_style.step(if delta < 0 { -1 } else { 1 });
+                self.save_setting("date_style", self.date_style.name());
+                // Nothing else to do: the style is part of what the rows are laid out
+                // with (`App::dates`), so they are laid out afresh with it.
             }
             Setting::RoomPreviews => {
                 self.room_previews = !self.room_previews;
@@ -5505,6 +5524,7 @@ impl App {
                             | Setting::TextSize
                             | Setting::RoomPreviews
                             | Setting::LinkPreviews
+                            | Setting::DateStyle
                             | Setting::PhoneEnter
                             | Setting::Mouse
                             | Setting::EscClosesChat
@@ -7784,6 +7804,7 @@ impl App {
     }
 
     pub fn on_tick(&mut self) {
+        self.date_tick();
         self.verify_tick();
         // Also after a window closed by itself (`on_event` sees the others close).
         self.gallery_back();
@@ -7821,6 +7842,24 @@ impl App {
         self.video_tick();
         self.recording_tick();
         self.hide_left_replaced();
+    }
+
+    /// What the dates beside the times and the day lines are laid out with.
+    pub(crate) fn dates(&self) -> crate::dates::Dates {
+        crate::dates::Dates {
+            style: self.date_style,
+            today: self.today,
+        }
+    }
+
+    /// A new day on the clock: the dates and day lines are laid out again with it, so
+    /// that yesterday's messages say so without a restart or a new message.
+    fn date_tick(&mut self) {
+        let today = self.date_clock.today();
+        if today != self.today {
+            self.today = today;
+            self.dirty = true;
+        }
     }
 }
 
@@ -11802,6 +11841,28 @@ mod tests {
         assert_eq!(app.link_previews, crate::config::LinkPreviews::All);
         app.on_event(key(KeyCode::Enter));
         assert_eq!(app.link_previews, crate::config::LinkPreviews::Off);
+        // Date style: 16 Dec, 16.12.25, 2025-12-16, 12/16/25, off, round; arrows go
+        // both ways; the file has it.
+        {
+            use crate::dates::DateStyle;
+            app.on_event(key(KeyCode::Down));
+            assert_eq!(app.date_style, DateStyle::DayMonth);
+            app.on_event(key(KeyCode::Enter));
+            assert_eq!(app.date_style, DateStyle::Dotted);
+            assert_eq!(Config::load(&file).unwrap().date_style, DateStyle::Dotted);
+            app.on_event(key(KeyCode::Right));
+            app.on_event(key(KeyCode::Right));
+            app.on_event(key(KeyCode::Right));
+            assert_eq!(app.date_style, DateStyle::Off);
+            assert_eq!(app.setting_value(Setting::DateStyle), "off");
+            app.on_event(key(KeyCode::Right));
+            assert_eq!(app.date_style, DateStyle::DayMonth);
+            app.on_event(key(KeyCode::Left));
+            assert_eq!(app.date_style, DateStyle::Off);
+            assert_eq!(Config::load(&file).unwrap().date_style, DateStyle::Off);
+            app.on_event(key(KeyCode::Right));
+            assert_eq!(Config::load(&file).unwrap().date_style, DateStyle::DayMonth);
+        }
         app.on_event(key(KeyCode::Down));
         app.on_event(key(KeyCode::Enter));
         assert!(!app.mouse);

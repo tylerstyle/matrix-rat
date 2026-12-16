@@ -489,6 +489,7 @@ fn setting_status_text_role(
         | Setting::TextSize
         | Setting::RoomPreviews
         | Setting::LinkPreviews
+        | Setting::DateStyle
         | Setting::PhoneEnter
         | Setting::Mouse
         | Setting::EscClosesChat
@@ -537,6 +538,7 @@ fn push_setting_visuals(
         | Setting::SidebarWidth
         | Setting::TextSize
         | Setting::LinkPreviews
+        | Setting::DateStyle
         | Setting::PhoneEnter => {
             if label_fits && 4 + width(&value) <= widths.inline_room {
                 out.push(SettingVisual::Inline { index, setting });
@@ -1018,6 +1020,7 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
                     | Setting::SidebarWidth
                     | Setting::TextSize
                     | Setting::LinkPreviews
+                    | Setting::DateStyle
                     | Setting::PhoneEnter => {
                         spans.extend(cycle_spans(
                             app,
@@ -2649,12 +2652,17 @@ fn pinned(frame: &mut Frame, app: &mut App, area: Rect, popup_state: &mut Pinned
         app.hits.add(row_area, HitId::PinnedRow(index));
 
         let sender = sanitize_line(&item.sender);
-        let date = if !item.day.is_empty() && !item.time.is_empty() {
-            format!("{} {}", sanitize_line(&item.day), sanitize_line(&item.time))
+        // Named on the day it is drawn: the list may have been loaded the day before.
+        let day = match item.date {
+            Some(date) => crate::dates::day_line(date, app.today),
+            None => sanitize_line(&item.day),
+        };
+        let date = if !day.is_empty() && !item.time.is_empty() {
+            format!("{day} {}", sanitize_line(&item.time))
         } else if !item.time.is_empty() {
             sanitize_line(&item.time)
         } else {
-            sanitize_line(&item.day)
+            day
         };
         let unpin_label = " unpin ";
         let unpin_w = if popup_state.can_pin {

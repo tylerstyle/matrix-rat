@@ -17,9 +17,10 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
-use jiff::ZonedDateTime;
+use jiff::civil;
 
 use crate::collect::Cut;
+use crate::dates::{DateStyle, Dates};
 use crate::model::{
     Attachment, ImageInfo, ImageSource, ItemRef, MediaKind, MediaRef, Message, MsgKind, SendState,
 };
@@ -70,8 +71,14 @@ pub struct Item {
     pub sender: String,
     /// When it was sent, in milliseconds since 1970; `None` for the demo.
     pub sent_at: Option<u64>,
-    /// When it was sent, as short as a row wants it (see [`when_label`]).
-    pub when: String,
+    /// The time of day it was sent at ("14:05"), as the timeline writes it.
+    pub time: String,
+    /// The day it was sent on. Kept as a date, not as words: a row says "today" or
+    /// not by the interface's day, which moves on at midnight (see [`Item::when`]).
+    /// `None` for the demo's messages, which have their day in words only.
+    pub date: Option<civil::Date>,
+    /// The demo's day in words ("Today", "Yesterday"); empty where there is a date.
+    pub day: String,
     /// The picture, or the video's still picture: what the viewer shows.
     pub image: Option<ImageInfo>,
     /// The file of a video or of a file message.
@@ -93,13 +100,13 @@ impl fmt::Debug for Item {
 
 impl Item {
     /// The entry for `message`, if it is one for the gallery: a picture, a video or
-    /// a file that was sent and is still there. `zone` and `now` make the date.
-    pub fn of(message: &Message, zone: &Zone, now: &ZonedDateTime) -> Option<Self> {
-        Self::with_id(message, message.event_id()?.to_owned(), zone, now)
+    /// a file that was sent and is still there. Its time and day are those in `zone`.
+    pub fn of(message: &Message, zone: &Zone) -> Option<Self> {
+        Self::with_id(message, message.event_id()?.to_owned(), zone)
     }
 
     /// [`Item::of`] for a message known by `id`.
-    fn with_id(message: &Message, id: String, zone: &Zone, now: &ZonedDateTime) -> Option<Self> {
+    fn with_id(message: &Message, id: String, zone: &Zone) -> Option<Self> {
         if message.state != SendState::Sent
             || matches!(message.kind, MsgKind::Redacted | MsgKind::Undecryptable)
         {
@@ -121,11 +128,14 @@ impl Item {
             (None, Some(image)) => (sanitize_line(&image.name), image.size),
             (None, None) => return None,
         };
-        let when = match message.sent_at.and_then(|at| zone.at_millis(at)) {
-            Some(at) => when_label(&at, now),
+        let (time, date, day) = match message.sent_at.and_then(|at| zone.at_millis(at)) {
+            Some(at) => (
+                at.strftime("%H:%M").to_string(),
+                Some(at.date()),
+                String::new(),
+            ),
             // The demo's messages have their time of day and day only as text.
-            None if message.day == "Today" || message.day.is_empty() => message.time.clone(),
-            None => message.day.clone(),
+            None => (message.time.clone(), None, message.day.clone()),
         };
         Some(Self {
             id,
@@ -135,7 +145,9 @@ impl Item {
             // As the other lists name them: told apart where two share a name.
             sender: sanitize_line(&message.sender_name()),
             sent_at: message.sent_at,
-            when,
+            time,
+            date,
+            day,
             image: message.image.clone(),
             file: message.file.clone(),
         })
@@ -143,18 +155,41 @@ impl Item {
 
     /// The entries among `messages` (oldest first, as a room holds them), newest
     /// first. The demo's messages, which are no events, count by their place.
-    pub fn all_of(messages: &[Message], zone: &Zone, now: &ZonedDateTime) -> Vec<Self> {
+    pub fn all_of(messages: &[Message], zone: &Zone) -> Vec<Self> {
         messages
             .iter()
             .enumerate()
             .rev()
             .filter_map(|(at, message)| match &message.item {
-                Some(ItemRef::Event(id)) => Self::with_id(message, id.clone(), zone, now),
+                Some(ItemRef::Event(id)) => Self::with_id(message, id.clone(), zone),
                 // Not on the server yet.
                 Some(ItemRef::Transaction(_)) => None,
-                None => Self::with_id(message, format!("demo:{at}"), zone, now),
+                None => Self::with_id(message, format!("demo:{at}"), zone),
             })
             .collect()
+    }
+
+    /// When it was sent, as short as a row wants it, on the day `dates` says it is:
+    /// the time of day for today, the date for an earlier day, written as the user
+    /// writes dates beside the times in the timeline. The list has no day lines to
+    /// tell the day by, so where the timeline shows none ("Off") it is 16 Dec here.
+    pub fn when(&self, dates: Dates) -> String {
+        match self.date {
+            Some(date) => {
+                let style = match dates.style {
+                    DateStyle::Off => DateStyle::DayMonth,
+                    style @ (DateStyle::DayMonth
+                    | DateStyle::Dotted
+                    | DateStyle::Iso
+                    | DateStyle::Us) => style,
+                };
+                style
+                    .date(date, dates.today)
+                    .unwrap_or_else(|| self.time.clone())
+            }
+            None if self.day == "Today" || self.day.is_empty() => self.time.clone(),
+            None => self.day.clone(),
+        }
     }
 
     /// What saving or opening the entry hands over: the file, or the picture's
@@ -199,18 +234,6 @@ impl Item {
     /// address and name.
     fn viewer_key(&self) -> Option<(String, String)> {
         self.viewer_picture().map(|(info, _)| (info.key, info.name))
-    }
-}
-
-/// When an entry was sent, short: the time of day for today, the day and month for
-/// this year, with the year for those before.
-pub fn when_label(at: &ZonedDateTime, now: &ZonedDateTime) -> String {
-    if at.date() == now.date() {
-        at.strftime("%H:%M").to_string()
-    } else if at.year() == now.year() {
-        at.strftime("%-d %b").to_string()
-    } else {
-        at.strftime("%-d %b %Y").to_string()
     }
 }
 
@@ -556,21 +579,18 @@ impl GalleryPopup {
     }
 }
 
-/// A row of the list as it fits `room` columns after its mark: the name, and what
-/// follows it on the right (size, sender, date). The name gives way first, down to a
-/// few letters; then the size goes, then the sender.
-pub fn fit_row(item: &Item, room: usize) -> (String, String) {
+/// A row of the list as it fits `room` columns after its mark, on the day `dates`
+/// says it is: the name, and what follows it on the right (size, sender, date). The
+/// name gives way first, down to a few letters; then the size goes, then the sender.
+pub fn fit_row(item: &Item, room: usize, dates: Dates) -> (String, String) {
     const MIN_NAME: usize = 10;
     const GAP: usize = 2;
     let size = item.size.map(crate::images::human_size);
     let sender = crate::model::fit_name(&item.sender, 20);
-    let whole = [
-        size.as_deref(),
-        Some(sender.as_str()),
-        Some(item.when.as_str()),
-    ];
-    let no_size = [None, Some(sender.as_str()), Some(item.when.as_str())];
-    let when_only = [None, None, Some(item.when.as_str())];
+    let when = item.when(dates);
+    let whole = [size.as_deref(), Some(sender.as_str()), Some(when.as_str())];
+    let no_size = [None, Some(sender.as_str()), Some(when.as_str())];
+    let when_only = [None, None, Some(when.as_str())];
     let name_width = width(&item.name);
     for parts in [whole, no_size, when_only] {
         let meta = parts
@@ -672,8 +692,12 @@ mod tests {
     const HOUR: u64 = 3_600_000;
     const DAY: u64 = 24 * HOUR;
 
-    fn now() -> ZonedDateTime {
-        Zone::UTC.at_millis(NOON).unwrap()
+    /// The day of [`NOON`], with dates beside the times written in `style`.
+    fn on_noons_day(style: DateStyle) -> Dates {
+        Dates {
+            style,
+            today: civil::date(2026, 12, 8),
+        }
     }
 
     fn item(id: &str, at: Option<u64>, kind: Kind) -> Item {
@@ -684,7 +708,9 @@ mod tests {
             size: None,
             sender: "erin".to_owned(),
             sent_at: at,
-            when: String::new(),
+            time: String::new(),
+            date: None,
+            day: String::new(),
             image: None,
             file: None,
         }
@@ -696,7 +722,7 @@ mod tests {
 
     #[test]
     fn pictures_videos_and_files_count_and_audio_is_a_file() {
-        let of = |message: &Message| Item::of(message, &Zone::UTC, &now()).map(|item| item.kind);
+        let of = |message: &Message| Item::of(message, &Zone::UTC).map(|item| item.kind);
         assert_eq!(of(&with_picture("$p", NOON)), Some(Kind::Picture));
         assert_eq!(
             of(&with_file("$v", NOON, MediaKind::Video)),
@@ -715,7 +741,7 @@ mod tests {
 
     #[test]
     fn voice_messages_and_stickers_are_left_out() {
-        let of = |message: &Message| Item::of(message, &Zone::UTC, &now());
+        let of = |message: &Message| Item::of(message, &Zone::UTC);
         assert!(of(&with_file("$voice", NOON, MediaKind::Voice)).is_none());
         let mut sticker = with_picture("$sticker", NOON);
         sticker.image.as_mut().unwrap().sticker = true;
@@ -724,7 +750,7 @@ mod tests {
 
     #[test]
     fn deleted_unsent_and_undecryptable_messages_are_left_out() {
-        let of = |message: &Message| Item::of(message, &Zone::UTC, &now());
+        let of = |message: &Message| Item::of(message, &Zone::UTC);
         let mut deleted = with_picture("$d", NOON);
         deleted.kind = MsgKind::Redacted;
         assert!(of(&deleted).is_none());
@@ -743,7 +769,7 @@ mod tests {
     fn a_video_is_shown_by_its_still_picture_and_saved_as_the_video() {
         let mut video = with_file("$v", NOON, MediaKind::Video);
         video.image = Some(picture("poster.jpg"));
-        let entry = Item::of(&video, &Zone::UTC, &now()).unwrap();
+        let entry = Item::of(&video, &Zone::UTC).unwrap();
         assert_eq!(entry.name, "$v.bin", "named as the video");
         let (shown, why) = entry.viewer_picture().unwrap();
         assert_eq!(shown.name, "poster.jpg");
@@ -751,12 +777,12 @@ mod tests {
         assert_eq!(entry.attachment().unwrap().kind, MediaKind::Video);
 
         video.image = None;
-        let bare = Item::of(&video, &Zone::UTC, &now()).unwrap();
+        let bare = Item::of(&video, &Zone::UTC).unwrap();
         let (shown, why) = bare.viewer_picture().unwrap();
         assert_eq!(shown.name, "$v.bin");
         assert!(why.is_some(), "the viewer says why it shows no picture");
 
-        let file = Item::of(&with_file("$f", NOON, MediaKind::File), &Zone::UTC, &now());
+        let file = Item::of(&with_file("$f", NOON, MediaKind::File), &Zone::UTC);
         assert!(
             file.unwrap().viewer_picture().is_none(),
             "a file is not viewed"
@@ -764,7 +790,7 @@ mod tests {
 
         // A picture sent as a file is shown from the file, with nothing to explain.
         let sent_as_file = with_file("$g", NOON, MediaKind::Picture);
-        let entry = Item::of(&sent_as_file, &Zone::UTC, &now()).unwrap();
+        let entry = Item::of(&sent_as_file, &Zone::UTC).unwrap();
         assert_eq!(entry.kind, Kind::Picture);
         let (shown, why) = entry.viewer_picture().unwrap();
         assert_eq!(shown.name, "$g.bin");
@@ -777,19 +803,66 @@ mod tests {
         let mut message = with_picture("$p", NOON);
         message.sender = "Erin".to_owned();
         message.sender_id = Some("@erin:example.org".to_owned());
-        let entry = Item::of(&message, &Zone::UTC, &now()).unwrap();
+        let entry = Item::of(&message, &Zone::UTC).unwrap();
         assert_eq!(entry.sender, "Erin");
         message.sender_ambiguous = true;
-        let entry = Item::of(&message, &Zone::UTC, &now()).unwrap();
+        let entry = Item::of(&message, &Zone::UTC).unwrap();
         assert_eq!(entry.sender, "Erin (@erin:example.org)");
     }
 
     #[test]
-    fn the_date_is_the_time_today_the_day_this_year_and_the_year_before() {
-        let label = |at: u64| when_label(&Zone::UTC.at_millis(at).unwrap(), &now());
-        assert_eq!(label(NOON - 2 * HOUR), "10:00");
-        assert_eq!(label(NOON - DAY), "7 Dec");
-        assert_eq!(label(NOON - 400 * DAY), "3 Nov 2025");
+    fn the_date_is_the_time_today_the_day_and_month_and_the_year_after_twelve_months() {
+        let label = |at: u64, style: DateStyle| {
+            Item::of(&with_picture("$p", at), &Zone::UTC)
+                .unwrap()
+                .when(on_noons_day(style))
+        };
+        assert_eq!(label(NOON - 2 * HOUR, DateStyle::DayMonth), "10:00");
+        assert_eq!(label(NOON - DAY, DateStyle::DayMonth), "7 Dec");
+        // Within twelve months, though in the year before: no year.
+        assert_eq!(label(NOON - 353 * DAY, DateStyle::DayMonth), "20 Dec");
+        assert_eq!(label(NOON - 400 * DAY, DateStyle::DayMonth), "3 Nov 2025");
+    }
+
+    /// The list writes dates as the timeline writes them beside the times; with none
+    /// there ("Off") it still needs one, having no day lines.
+    #[test]
+    fn an_entry_of_an_earlier_day_is_dated_as_the_user_writes_dates() {
+        let entry = Item::of(&with_picture("$p", NOON - DAY), &Zone::UTC).unwrap();
+        let today = Item::of(&with_picture("$t", NOON - HOUR), &Zone::UTC).unwrap();
+        for (style, written) in [
+            (DateStyle::DayMonth, "7 Dec"),
+            (DateStyle::Dotted, "07.12.26"),
+            (DateStyle::Iso, "2026-12-07"),
+            (DateStyle::Us, "12/07/26"),
+            (DateStyle::Off, "7 Dec"),
+        ] {
+            assert_eq!(entry.when(on_noons_day(style)), written, "{style:?}");
+            assert_eq!(today.when(on_noons_day(style)), "11:00", "{style:?}");
+        }
+    }
+
+    /// An entry made in the evening is one of yesterday's after midnight, though the
+    /// list was made before it: the row asks the day when it is drawn.
+    #[test]
+    fn an_entry_of_today_is_dated_once_the_day_is_over() {
+        let entry = Item::of(&with_picture("$p", NOON + 11 * HOUR), &Zone::UTC).unwrap();
+        let mut dates = on_noons_day(DateStyle::DayMonth);
+        assert_eq!(entry.when(dates), "23:00");
+        dates.today = dates.today.tomorrow().unwrap();
+        assert_eq!(entry.when(dates), "8 Dec");
+    }
+
+    /// The demo's messages have their day in words only.
+    #[test]
+    fn a_demo_entry_shows_its_time_today_and_its_day_in_words_before() {
+        let mut demo = item("demo:0", None, Kind::Picture);
+        demo.time = "09:15".to_owned();
+        demo.day = "Today".to_owned();
+        let dates = on_noons_day(DateStyle::Iso);
+        assert_eq!(demo.when(dates), "09:15");
+        demo.day = "Yesterday".to_owned();
+        assert_eq!(demo.when(dates), "Yesterday");
     }
 
     #[test]
@@ -801,7 +874,7 @@ mod tests {
             with_file("$new", NOON - HOUR, MediaKind::Video),
         ];
         let mut found = Found::default();
-        found.merge(Item::all_of(&messages, &Zone::UTC, &now()), &[]);
+        found.merge(Item::all_of(&messages, &Zone::UTC), &[]);
         assert_eq!(ids(&found), ["$new", "$mid", "$old"]);
     }
 
@@ -866,12 +939,12 @@ mod tests {
         let mut message = with_file("$e", NOON, MediaKind::File);
         message.edited = true;
         message.file = Some(attachment("second.pdf", MediaKind::File));
-        let entry = Item::of(&message, &Zone::UTC, &now()).unwrap();
+        let entry = Item::of(&message, &Zone::UTC).unwrap();
         assert_eq!(entry.name, "second.pdf");
         // Edited into a text: no longer an entry.
         let mut text = sent("$e", NOON);
         text.edited = true;
-        assert!(Item::of(&text, &Zone::UTC, &now()).is_none());
+        assert!(Item::of(&text, &Zone::UTC).is_none());
     }
 
     #[test]
@@ -924,18 +997,23 @@ mod tests {
         entry.name = "holiday-photos-from-the-lake.zip".to_owned();
         entry.size = Some(1_200_000);
         entry.sender = "erin".to_owned();
-        entry.when = "8 Dec".to_owned();
-        let (name, meta) = fit_row(&entry, 80);
+        entry.time = "12:00".to_owned();
+        entry.date = Some(civil::date(2026, 12, 8));
+        let dates = Dates {
+            style: DateStyle::DayMonth,
+            today: civil::date(2026, 12, 16),
+        };
+        let (name, meta) = fit_row(&entry, 80, dates);
         assert_eq!(name, entry.name);
         assert_eq!(meta, "1.2 MB · erin · 8 Dec");
-        let (name, meta) = fit_row(&entry, 40);
+        let (name, meta) = fit_row(&entry, 40, dates);
         assert_eq!(meta, "1.2 MB · erin · 8 Dec");
         assert_eq!(width(&name), 40 - 2 - width(&meta));
         assert!(name.ends_with('…'));
-        let (name, meta) = fit_row(&entry, 28);
+        let (name, meta) = fit_row(&entry, 28, dates);
         assert_eq!(meta, "erin · 8 Dec");
         assert_eq!(width(&name), 28 - 2 - width(&meta));
-        let (_, meta) = fit_row(&entry, 18);
+        let (_, meta) = fit_row(&entry, 18, dates);
         assert_eq!(meta, "8 Dec");
     }
 }

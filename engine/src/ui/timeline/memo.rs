@@ -15,8 +15,9 @@
 //! custom emoji pictures is known only once they are laid out (which links and emoji they
 //! have), so it is hashed apart ([`hash_fetched`]) and looked up again, for the links and
 //! emoji the kept rows have. What all messages are laid out with alike (the room, the
-//! width, the theme, read markers on or off, a chat with one person or not: [`Shared`]) is
-//! not hashed: when any of it changes, nothing is kept. One thing is not of the message nor
+//! width, the theme, read markers on or off, a chat with one person or not, the style of
+//! the dates and today's date: [`Shared`]) is not hashed: when any of it changes, nothing
+//! is kept. One thing is not of the message nor
 //! of the room: the time its code may take to be coloured. A message whose colouring was
 //! cut short for lack of it is laid out again each time, until it was not.
 //!
@@ -41,6 +42,7 @@ use super::{
     Before, EmoteView, Flow, Lay, Layout, PreviewView, Row, RowCache, RowKey, is_mxc_key,
     message_rows, notes, reaction_label, receipts,
 };
+use crate::dates::Dates;
 use crate::images::Slot;
 use crate::model::{
     Attachment, AudioMeta, DeletedBy, Deletion, ImageInfo, ImageSource, ItemRef, MediaRef, Message,
@@ -62,6 +64,9 @@ struct Shared {
     direct: bool,
     /// The room continues an older one: its creation line leads back.
     way_back: bool,
+    /// The style of the dates beside the times, and today: at midnight a message of
+    /// today's is one of yesterday's, and its day line says so (see `crate::dates`).
+    dates: Option<Dates>,
 }
 
 /// The notes, and which of them are of their message as it is now.
@@ -128,6 +133,7 @@ pub(super) fn lay_out(
         read_markers,
         direct: room.kind == RoomKind::Person,
         way_back: lay.way_back,
+        dates: lay.dates,
     };
     let (mut old, keys, mut out) = match previous {
         Some(cache) if cache.memo.shared == shared => {
@@ -396,12 +402,13 @@ fn hash_inputs(
     // Every field is named, as in `hash_message`, so that one added later is decided on
     // here.
     let Lay {
-        // In `Shared`: the width, the theme (the text style is the theme's), and
-        // whether the room leads back to an older one.
+        // In `Shared`: the width, the theme (the text style is the theme's), whether
+        // the room leads back to an older one, and the dates.
         max_width: _,
         theme: _,
         text_style: _,
         way_back: _,
+        dates: _,
         // The width less the indent: where a picture goes depends on it.
         body_width,
         revealed,
@@ -595,6 +602,7 @@ fn hash_message(message: &Message, h: &mut impl Hasher) {
         sender_ambiguous,
         time,
         day,
+        date,
         sent_at,
         encrypted,
         body,
@@ -645,6 +653,7 @@ fn hash_message(message: &Message, h: &mut impl Hasher) {
     sender_ambiguous.hash(h);
     time.hash(h);
     day.hash(h);
+    date.hash(h);
     sent_at.hash(h);
     (encrypted, own, edited, pinned, saved).hash(h);
     body.hash(h);
@@ -876,7 +885,7 @@ mod tests {
     use crate::previews::{PreviewStore, Raw};
     use crate::theme::{DEFAULT_THEME, Theme};
     use crate::ui::hit::HitId;
-    use crate::ui::timeline::build_layout;
+    use crate::ui::timeline::lay_all;
 
     const BLOB: &str = "mxc://example.org/blob";
     const PARTY: &str = "mxc://example.org/party";
@@ -899,6 +908,8 @@ mod tests {
         /// is set).
         stale_translations: bool,
         read_markers: bool,
+        /// The style of the dates beside the times, and today.
+        dates: Option<Dates>,
         /// The last layout.
         cache: Option<RowCache>,
     }
@@ -921,6 +932,7 @@ mod tests {
                 notes: Notes::default(),
                 stale_translations: false,
                 read_markers: true,
+                dates: None,
                 cache: None,
             }
         }
@@ -954,14 +966,19 @@ mod tests {
         /// all messages, then their notes, then the read markers.
         fn cold(&self) -> Layout {
             let (previews, emotes) = (self.preview_view(), self.emote_view());
-            let layout = build_layout(
+            let layout = lay_all(
                 &self.room,
-                self.width,
-                &self.theme,
-                self.revealed,
-                &self.images,
-                Some(&previews),
-                &emotes,
+                &Lay {
+                    dates: self.dates,
+                    ..Lay::new(
+                        self.width,
+                        &self.theme,
+                        self.revealed,
+                        &self.images,
+                        Some(&previews),
+                        &emotes,
+                    )
+                },
             );
             let current = |m: &Message, kind: NoteKind, note: &Note| self.current(m, kind, note);
             let mut rows = notes::add(
@@ -983,14 +1000,17 @@ mod tests {
         fn step(&mut self, what: &str) -> usize {
             let previous = self.cache.take();
             let (previews, emotes) = (self.preview_view(), self.emote_view());
-            let lay = Lay::new(
-                self.width,
-                &self.theme,
-                self.revealed,
-                &self.images,
-                Some(&previews),
-                &emotes,
-            );
+            let lay = Lay {
+                dates: self.dates,
+                ..Lay::new(
+                    self.width,
+                    &self.theme,
+                    self.revealed,
+                    &self.images,
+                    Some(&previews),
+                    &emotes,
+                )
+            };
             let current = |m: &Message, kind: NoteKind, note: &Note| self.current(m, kind, note);
             let notes = NoteView {
                 notes: &self.notes,
@@ -1402,6 +1422,59 @@ mod tests {
         assert_eq!(world.step("a shield goes"), world.len() - 2);
     }
 
+    /// At midnight a message of today's is one of yesterday's: no row of the day before
+    /// is kept, as none is of another date style (agy's note on `matrix/rooms/reuse.rs`:
+    /// what was made before must not keep its old label).
+    #[test]
+    fn a_new_day_and_another_date_style_keep_no_rows() {
+        use crate::dates::{DateStyle, Dates};
+        let today = jiff::civil::date(2026, 12, 16);
+        let mut messages = sample();
+        for message in &mut messages {
+            message.date = Some(today);
+            message.day = "Today".into();
+        }
+        let mut world = World::new(messages);
+        world.dates = Some(Dates {
+            style: DateStyle::DayMonth,
+            today,
+        });
+        let text = |world: &World| -> String {
+            let cache = world.cache.as_ref().expect("laid out");
+            cache
+                .rows
+                .iter()
+                .map(|row| row.line.to_string() + "\n")
+                .collect()
+        };
+        world.step("first");
+        assert_eq!(world.step("again"), world.len());
+        assert!(text(&world).contains(" Today "), "{}", text(&world));
+        assert!(!text(&world).contains("12:00 - "), "{}", text(&world));
+
+        world.dates = Some(Dates {
+            style: DateStyle::DayMonth,
+            today: today.tomorrow().unwrap(),
+        });
+        assert_eq!(world.step("midnight"), 0);
+        let after = text(&world);
+        assert!(after.contains(" Yesterday "), "{after}");
+        assert!(!after.contains(" Today "), "{after}");
+        assert!(after.contains("● bob  12:00 - 16 Dec\n"), "{after}");
+        assert_eq!(world.step("the same day"), world.len());
+
+        world.dates = Some(Dates {
+            style: DateStyle::Iso,
+            today: today.tomorrow().unwrap(),
+        });
+        assert_eq!(world.step("another style"), 0);
+        assert!(
+            text(&world).contains("● bob  12:00 - 2026-12-16\n"),
+            "{}",
+            text(&world)
+        );
+    }
+
     #[test]
     fn a_namesake_is_someone_else() {
         let mut world = World::new(sample());
@@ -1618,7 +1691,7 @@ mod tests {
         let made = *made;
         let len = world.len();
         let i = dice.below(len);
-        let what = dice.below(38);
+        let what = dice.below(40);
         let message = &mut world.room.messages[i];
         let id = message.id.clone();
         match what {
@@ -1842,6 +1915,26 @@ mod tests {
                 let server = dice.pick(&["example.org", "elsewhere.org"]);
                 message.sender_id = Some(format!("@{}:{server}", message.sender));
                 message.sender_ambiguous = dice.below(2) == 0;
+            }
+            // The day it was sent on, as the worker finds it (in another time zone).
+            37 => {
+                message.date = *dice.pick(&[
+                    None,
+                    Some(jiff::civil::date(2026, 12, 16)),
+                    Some(jiff::civil::date(2026, 12, 15)),
+                    Some(jiff::civil::date(2025, 1, 1)),
+                ]);
+            }
+            // Midnight, or another date style.
+            38 => {
+                use crate::dates::{DateStyle, Dates};
+                world.dates = (dice.below(4) > 0).then(|| Dates {
+                    style: *dice.pick(&DateStyle::ALL),
+                    today: *dice.pick(&[
+                        jiff::civil::date(2026, 12, 16),
+                        jiff::civil::date(2026, 12, 17),
+                    ]),
+                });
             }
             // Nothing: the same messages again.
             _ => return "nothing".to_owned(),

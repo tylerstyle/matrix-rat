@@ -451,6 +451,7 @@ pub struct PaletteContext {
     pub read_markers: bool,
     pub room_previews: bool,
     pub link_previews: crate::config::LinkPreviews,
+    pub date_style: crate::dates::DateStyle,
     pub phone_enter: crate::config::PhoneEnter,
     pub text_size: u8,
     pub notifications: bool,
@@ -565,6 +566,7 @@ impl std::fmt::Debug for PaletteContext {
             .field("read_markers", &self.read_markers)
             .field("room_previews", &self.room_previews)
             .field("link_previews", &self.link_previews)
+            .field("date_style", &self.date_style)
             .field("phone_enter", &self.phone_enter)
             .field("text_size", &self.text_size)
             .field("notifications", &self.notifications)
@@ -2629,6 +2631,20 @@ fn collect_settings(ctx: &PaletteContext, out: &mut Vec<Entry>) {
             enabled: true,
         },
         SettingItem {
+            target: Target::Action(Action::Setting(Setting::DateStyle)),
+            title: Setting::DateStyle.label(),
+            hint: Some(ctx.date_style.label().to_owned()),
+            aliases: &[
+                "date format",
+                "day",
+                "timestamp",
+                "iso",
+                "american",
+                "setting",
+            ],
+            enabled: true,
+        },
+        SettingItem {
             target: Target::Action(Action::Setting(Setting::Notifications)),
             title: Setting::Notifications.label(),
             hint: Some(
@@ -3014,6 +3030,7 @@ mod tests {
             read_markers: true,
             room_previews: true,
             link_previews: crate::config::LinkPreviews::Off,
+            date_style: crate::dates::DateStyle::DayMonth,
             phone_enter: crate::config::PhoneEnter::Newline,
             text_size: crate::config::TEXT_SIZE_DEFAULT,
             notifications: true,

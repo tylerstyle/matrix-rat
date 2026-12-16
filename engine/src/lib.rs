@@ -35,6 +35,7 @@ mod complete;
 mod composer;
 mod config;
 mod crash;
+mod dates;
 mod details;
 mod devices;
 mod doctor;

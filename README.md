@@ -270,7 +270,8 @@ on. `Enter` opens an entry: a picture or a video's still picture in the viewer, 
 `←` `→` (or a click on its sides) step through the pictures and videos and `Enter` (or
 **Play**) plays a video: in the desktop's player, or in the browser in its own player,
 which `Esc` closes back to the viewer. A file opens, `s` saves it. Voice messages and
-stickers are left out.
+stickers are left out. Each entry shows the time it was sent today, else its date as the
+`date_style` setting writes dates (`16 Dec` where that is `off`: the list has no day lines).
 
 Commands for rooms and people do what the menus and popups do, and ask the same questions
 before anything changes:
@@ -549,6 +550,7 @@ Setting `preset = "vim"` keeps the default keys and adds:
 |---|---|
 | `room_previews` | latest message under each room, larger room pictures |
 | `link_previews` | `"off"` (default), `"unencrypted"` or `"all"`: a preview (title and two lines) under messages with a link, for the first link. **Your homeserver fetches the link**, see Good to know |
+| `date_style` | the date next to the time on messages from an earlier day (yesterday too), as in `14:05 - 16 Dec`; today's messages show the time only. `"day-month"` (default: `16 Dec`, and `16 Dec 2025` from twelve months back), `"dd.mm.yy"` (`16.12.25`), `"iso"` (`2025-12-16`), `"us"` (`12/16/25`) or `"off"` (the time only). Never guessed from the system's language settings; the day lines between days (`Today`, `Yesterday`, `Tue 3 Nov 2026`) stay as they are. In a narrow window the date goes before the time does. At midnight today's messages get their date without a restart. Also **Date style** in the settings (in the browser too) and the command palette |
 | `do_not_disturb` | `true`: no notifications for now. The switch "Do not disturb" in the settings and the command palette (type `dnd`) changes it; the status line says when it is on |
 | `window_title` | `true` (default): the terminal's title is `matrix-rat (3)` while 3 messages wait, `matrix-rat` when none do: the numbers on the room list's badges added up (messages, not rooms; muted rooms, invitations and join requests do not count; do not disturb changes nothing), never a room's name. The title from before is put back when matrix-rat ends, and around `Ctrl-Z` and the editor, in terminals that keep a stack of titles (xterm, kitty, foot, Alacritty and others; elsewhere the shell usually sets its own again). `false` (or "Unread count in title" in the settings): the title is left alone |
 | `sidebar_hidden` | `true`: the room list is put away (`Ctrl-B` changes it) |

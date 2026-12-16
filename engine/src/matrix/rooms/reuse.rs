@@ -216,6 +216,20 @@ impl Stage {
             "check {} ({step}): used again is not made afresh",
             self.checks
         );
+        // The day a message was sent on is the one its time is of, in the user's time
+        // zone: the interface writes the date beside the time from it.
+        for message in fresh.iter().filter(|message| message.sent_at.is_some()) {
+            let when = message.sent_at.and_then(|at| Zone::Local.at_millis(at));
+            assert_eq!(
+                (message.date, message.time.clone()),
+                when.map_or((None, String::new()), |t| (
+                    Some(t.date()),
+                    t.strftime("%H:%M").to_string()
+                )),
+                "check {} ({step}): the date of a message",
+                self.checks
+            );
+        }
         let mut known: HashSet<usize> = if self.all_again {
             HashSet::new()
         } else {
@@ -663,6 +677,7 @@ impl Stage {
     /// and another that the server refuses.
     async fn send(&mut self) {
         self.begin();
+        let before = Zone::Local.now().date();
         let content = RoomMessageEventContent::text_plain("on its way");
         self.timeline.send(content.into()).await.unwrap();
         self.until("sent", |items| {
@@ -674,6 +689,20 @@ impl Stage {
             })
         })
         .await;
+        // Ours, before the server's copy is back: dated as it was written, by this
+        // machine's clock. So it shows the time only that day, and, waiting past
+        // midnight (offline, say), the date it was written on.
+        let after = Zone::Local.now().date();
+        let echo = self
+            .messages
+            .iter()
+            .find(|m| m.body == "on its way")
+            .expect("our message, before the server's copy");
+        assert!(
+            echo.date
+                .is_some_and(|date| date == before || date == after),
+            "the date of our message as it goes out"
+        );
         // The message as the server has it.
         let txn = self
             .server
@@ -695,6 +724,18 @@ impl Stage {
             event(items, SENT).is_some_and(|event| !event.is_local_echo())
         })
         .await;
+        // Sent, as the timeline shows it: the copy the SDK made as the server took it,
+        // dated by this machine's clock then (its send queue puts that in the event
+        // cache; the sync's copy, of the same event, is not shown in its place). So it
+        // is dated when it went out, which a message that waited past midnight shows.
+        let back = self.message(SENT).expect("the message, sent");
+        let sent = back.sent_at.and_then(|at| Zone::Local.at_millis(at));
+        assert_eq!(back.date, sent.map(|at| at.date()));
+        assert!(
+            back.date
+                .is_some_and(|date| date == before || date == Zone::Local.now().date()),
+            "the date of our message, sent"
+        );
         assert_eq!(
             self.message(SENT).map(|m| m.state),
             Some(crate::model::SendState::Sent)
@@ -839,6 +880,7 @@ fn whole(message: &Message) -> String {
         sender_ambiguous,
         time,
         day,
+        date,
         sent_at,
         encrypted,
         body,
@@ -988,7 +1030,7 @@ fn whole(message: &Message) -> String {
     });
     format!(
         "id {id}; item {item:?}; kind {kind:?}; state {state:?}; sender {sender} \
-         {sender_id:?} {sender_ambiguous}; time {time} {day} {sent_at:?}; encrypted {encrypted}; body {body}; \
+         {sender_id:?} {sender_ambiguous}; time {time} {day} {date:?} {sent_at:?}; encrypted {encrypted}; body {body}; \
          own {own}; edited {edited}; pinned {pinned}; saved {saved}; html {html:?}; \
          reply {reply_to:?} {reply_sender:?} {reply_event:?}; subject {subject:?}; reactions {reactions:?}; image {image:?}; \
          file {file:?}; thread {thread:?}; poll {poll:?}; upload {upload:?}; \
