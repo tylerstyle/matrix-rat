@@ -613,6 +613,48 @@ mod tests {
         assert_eq!(dir.files(), 0);
     }
 
+    /// Review N2: while an editor can be sent signals, its number is its own: it has
+    /// not been waited for, so no other process can have the number. Checked under the
+    /// same lock `signal` takes, over many editors that end at once, with signals
+    /// being sent all the while.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_editor_that_can_be_sent_signals_is_never_one_waited_for() {
+        let dir = Dir::new("signal-race");
+        let file = dir.0.join("file");
+        fs::write(&file, "").unwrap();
+        let editor = Editor::default();
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let checker = {
+            let (editor, done) = (editor.clone(), Arc::clone(&done));
+            std::thread::spawn(move || {
+                let (mut checked, mut sent) = (0, 0);
+                while !done.load(std::sync::atomic::Ordering::Acquire) {
+                    {
+                        let state = editor.running();
+                        if let State::Running(pid) = *state {
+                            assert!(
+                                Path::new(&format!("/proc/{pid}")).exists(),
+                                "not waited for yet"
+                            );
+                            checked += 1;
+                        }
+                    }
+                    if editor.signal(0) == Sent::Yes {
+                        sent += 1;
+                    }
+                }
+                (checked, sent)
+            })
+        };
+        for _ in 0..200 {
+            assert!(editor.run(&["true".to_owned()], &file).unwrap());
+        }
+        done.store(true, std::sync::atomic::Ordering::Release);
+        let (checked, sent) = checker.join().unwrap();
+        assert!(checked + sent > 0, "the editors were seen running");
+    }
+
     #[test]
     fn nothing_of_the_file_or_the_editor_is_in_debug_output() {
         let dir = Dir::new("debug-secret");

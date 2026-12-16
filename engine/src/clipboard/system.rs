@@ -915,6 +915,29 @@ mod tests {
         );
     }
 
+    /// Review N2: a tool that fails, leaving something that holds its output, is
+    /// failed at once, and what it left goes with it.
+    #[test]
+    fn a_failing_tool_that_leaves_something_behind_fails_at_once() {
+        let dir = Scratch::new("clip-fail-left");
+        let child = dir.0.join("child");
+        let script = format!(
+            "sleep 30 &\necho $! > '{}'\necho partial\nexit 1",
+            child.display()
+        );
+        let started = Instant::now();
+        assert_eq!(
+            run_tool(
+                &["sh", "-c", &script],
+                100,
+                Instant::now() + Duration::from_secs(10)
+            ),
+            Ran::Failed
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(gone(number(&child)), "what it started is gone");
+    }
+
     /// A6-14: the pictures a killed run left are swept, by our names only.
     #[test]
     fn leftover_pictures_are_swept_and_nothing_else() {
