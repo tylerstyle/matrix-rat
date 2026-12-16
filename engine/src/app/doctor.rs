@@ -576,7 +576,21 @@ mod tests {
         let text = report_text(&app);
         assert!(text.contains("Stores: not available"), "{text}");
         assert!(text.contains("Cached media: not available"), "{text}");
-        assert_eq!(popup(&app).report.missing(), 0);
+        // Only the caches' lines: the rest of the report is the machine the tests run
+        // on (a host without xdg-open, as a headless builder, has a missing line there).
+        let caches = popup(&app)
+            .report
+            .sections
+            .iter()
+            .find(|section| section.title == "Caches")
+            .expect("a Caches section");
+        assert!(
+            caches
+                .lines
+                .iter()
+                .all(|line| line.level != crate::doctor::Level::Missing),
+            "{text}"
+        );
     }
 
     #[test]
