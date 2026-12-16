@@ -221,6 +221,129 @@ const ASIDE: &str = "store.previous";
 /// matrix-sdk-sqlite 0.20's own, which it does not export (a test checks it).
 const CRYPTO_DB: &str = "matrix-sdk-crypto.sqlite3";
 
+/// The store's caches, which the SDK fills again from the server: its event cache and
+/// its media store (matrix-sdk-sqlite 0.20's names, as [`CRYPTO_DB`]).
+const CACHE_DBS: [&str; 2] = ["matrix-sdk-event-cache.sqlite3", "matrix-sdk-media.sqlite3"];
+
+/// Said when a restore set the caches aside: the session runs on.
+const CACHES_SET_ASIDE: &str = "The local message and media cache would not open, so it was \
+     set aside and starts empty: messages and pictures load again from the server.";
+
+/// Where caches that would not open are kept: `store/damaged-cache.<n>`, `n` from 1, the
+/// first name that is free. They go with the store (set aside at a login, deleted at a
+/// logout).
+fn damaged_cache_dir(paths: &Paths, n: usize) -> PathBuf {
+    paths.store_dir().join(format!("damaged-cache.{n}"))
+}
+
+/// Whether `name` is one of a cache database's files (with its journal files).
+fn is_cache_file(name: &str) -> bool {
+    CACHE_DBS.iter().any(|db| {
+        name.strip_prefix(db)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+    })
+}
+
+/// The caches that are set aside, to put back if the store does not open without them.
+struct CachesAside {
+    dir: PathBuf,
+    moved: Vec<String>,
+}
+
+/// Moves the store's cache databases (and their journals) into a free damaged-cache
+/// folder. None, with nothing changed, if there are none, every name is taken, or one
+/// could not be moved.
+fn move_caches_aside(paths: &Paths) -> Option<CachesAside> {
+    let store = paths.store_dir();
+    let mut names: Vec<String> = std::fs::read_dir(&store)
+        .ok()?
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| is_cache_file(name))
+        .collect();
+    // Journals first, each database last: cut short, a database stays without its
+    // journal (as of its last checkpoint), never a journal without its database (it
+    // would be played into a new one).
+    names.sort_by_key(|name| std::cmp::Reverse(name.len()));
+    if names.is_empty() {
+        return None;
+    }
+    let dir = (1..=crate::storage::ASIDE_MOST)
+        .map(|n| damaged_cache_dir(paths, n))
+        .find(|dir| !dir.exists())?;
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).ok()?;
+    let mut aside = CachesAside {
+        dir,
+        moved: Vec::new(),
+    };
+    for name in names {
+        if std::fs::rename(store.join(&name), aside.dir.join(&name)).is_err() {
+            put_caches_back(paths, aside, false);
+            return None;
+        }
+        aside.moved.push(name);
+    }
+    Some(aside)
+}
+
+/// The caches go back as they were: one could not be moved (`tried: false`; nothing
+/// was made in their place), or the store did not open without them either (`tried`).
+/// Then what the try made in their place goes first, every cache file in the store
+/// (an empty cache, its journals: a journal of another database beside them would be
+/// played into them); all of theirs were moved.
+fn put_caches_back(paths: &Paths, aside: CachesAside, tried: bool) {
+    let store = paths.store_dir();
+    if tried && let Ok(entries) = std::fs::read_dir(&store) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if is_cache_file(&name) && entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+    // Each database first, then its journals (see `move_caches_aside`).
+    let mut moved = aside.moved;
+    moved.sort_by_key(String::len);
+    for name in &moved {
+        let _ = std::fs::rename(aside.dir.join(name), store.join(name));
+    }
+    // Only when it is empty: a cache that did not go back stays in it.
+    let _ = std::fs::remove_dir(&aside.dir);
+}
+
+/// Opens the saved session's stores. If they do not open, the caches are set aside
+/// (never deleted) and the stores tried once more: a damaged cache is no reason to log
+/// in again. Whether they were set aside; the error of the first try if the second
+/// fails too, with the caches back in place.
+async fn open_store(
+    paths: &Paths,
+    homeserver: &str,
+    passphrase: &str,
+    back_pagination: bool,
+) -> Result<(Client, bool)> {
+    let err = match offline_client(paths, homeserver, passphrase, back_pagination).await {
+        Ok(client) => return Ok((client, false)),
+        Err(err) => err,
+    };
+    let Some(aside) = move_caches_aside(paths) else {
+        return Err(err);
+    };
+    match offline_client(paths, homeserver, passphrase, back_pagination).await {
+        Ok(client) => {
+            tracing::warn!(
+                why = %crate::logsafe::kind_any(&err),
+                "the store's caches would not open: set aside, the store opened without them"
+            );
+            Ok((client, true))
+        }
+        Err(_) => {
+            put_caches_back(paths, aside, true);
+            Err(err)
+        }
+    }
+}
+
 /// Whether the store folder holds the device's keys: a crypto store file that is not
 /// empty. Without one, opening the store would make a new, empty crypto store: new
 /// identity keys for an old device.
@@ -628,7 +751,7 @@ pub async fn restore_with<K: KeyringBackend>(
         };
     }
 
-    let client = match offline_client(
+    let (client, caches_set_aside) = match open_store(
         paths,
         &saved.homeserver,
         &resolved.passphrase,
@@ -636,7 +759,7 @@ pub async fn restore_with<K: KeyringBackend>(
     )
     .await
     {
-        Ok(client) => client,
+        Ok(opened) => opened,
         Err(err) => {
             return RestoreOutcome::Blocked(Blocked::new(
                 Hold::Unreadable,
@@ -661,12 +784,20 @@ pub async fn restore_with<K: KeyringBackend>(
     super::search::prune_stale_search_indexes(&client, &paths.search_dir()).await;
     mark_format(paths);
 
-    RestoreOutcome::Restored(ActiveSession {
+    let session = ActiveSession {
         client,
         passphrase: resolved.passphrase,
         in_keyring: resolved.in_keyring,
         target,
-    })
+    };
+    if caches_set_aside {
+        RestoreOutcome::Running {
+            session,
+            notice: Some(CACHES_SET_ASIDE.to_owned()),
+        }
+    } else {
+        RestoreOutcome::Restored(session)
+    }
 }
 
 async fn commit_fresh_session<K: KeyringBackend>(
@@ -785,7 +916,8 @@ async fn commit_preserved_reauth<K: KeyringBackend>(
             .map_err(|err| anyhow!("could not store passphrase in keyring: {err}"))?;
     let in_keyring = file_passphrase.is_none();
 
-    let client = offline_client(
+    // A damaged cache is set aside here too (the login again has its own words).
+    let (client, _) = open_store(
         paths,
         &homeserver,
         existing_passphrase,
@@ -1594,6 +1726,90 @@ mod tests {
         drop(active);
         assert_eq!(std::fs::read_to_string(format_file(&paths)).unwrap(), ours);
         let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
+    }
+
+    /// A cache that would not open (C8-7) is set aside, never deleted, and the session
+    /// runs on with a notice; when the store does not open without it either, it goes
+    /// back as it was.
+    #[tokio::test]
+    async fn a_damaged_cache_is_set_aside_and_the_session_still_restores() {
+        let paths = temp_paths("damaged-cache");
+        let keyring = TestKeyring::default();
+        let options = WorkerOptions::agent(SecretStoreMode::File);
+        let active = commit_fresh_session(&paths, logged_in("DEV1").await, &options, &keyring)
+            .await
+            .unwrap();
+        drop(active);
+        let store = paths.store_dir();
+        let (events, media) = (store.join(CACHE_DBS[0]), store.join(CACHE_DBS[1]));
+        // The SDK's own names: a store it made has both.
+        assert!(events.is_file() && media.is_file());
+        let damage = |file: &Path, words: &[u8]| {
+            for journal in ["-wal", "-shm", "-journal"] {
+                let mut name = file.as_os_str().to_owned();
+                name.push(journal);
+                let _ = std::fs::remove_file(&name);
+            }
+            std::fs::write(file, words.repeat(200)).unwrap();
+        };
+        damage(&events, b"not a database, only damage ");
+        let outcome = restore_with(&paths, &options, &keyring).await;
+        let RestoreOutcome::Running { session, notice } = outcome else {
+            panic!("a damaged cache stopped the restore");
+        };
+        drop(session);
+        assert_eq!(notice.as_deref(), Some(CACHES_SET_ASIDE));
+        let first = damaged_cache_dir(&paths, 1);
+        assert_eq!(
+            std::fs::read(first.join(CACHE_DBS[0])).unwrap(),
+            b"not a database, only damage ".repeat(200)
+        );
+        assert!(first.join(CACHE_DBS[1]).is_file());
+        // New ones in their place.
+        assert!(events.is_file() && media.is_file());
+
+        // A store that does not open without its caches either: they go back.
+        damage(&events, b"damaged again ");
+        damage(
+            &store.join("matrix-sdk-state.sqlite3"),
+            b"the state is damaged ",
+        );
+        let media_bytes = std::fs::read(&media).unwrap();
+        let outcome = restore_with(&paths, &options, &keyring).await;
+        assert!(matches!(
+            outcome,
+            RestoreOutcome::Blocked(Blocked {
+                hold: Hold::Unreadable,
+                ..
+            })
+        ));
+        assert_eq!(
+            std::fs::read(&events).unwrap(),
+            b"damaged again ".repeat(200)
+        );
+        assert_eq!(std::fs::read(&media).unwrap(), media_bytes);
+        assert!(!damaged_cache_dir(&paths, 2).exists());
+        assert!(first.join(CACHE_DBS[0]).is_file());
+        let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn only_the_caches_files_are_taken_for_cache_files() {
+        for name in [
+            "matrix-sdk-event-cache.sqlite3",
+            "matrix-sdk-event-cache.sqlite3-wal",
+            "matrix-sdk-media.sqlite3-shm",
+        ] {
+            assert!(is_cache_file(name), "{name}");
+        }
+        for name in [
+            CRYPTO_DB,
+            "matrix-sdk-state.sqlite3",
+            "matrix-sdk-event-cache.sqlite3.bak",
+            "damaged-cache.1",
+        ] {
+            assert!(!is_cache_file(name), "{name}");
+        }
     }
 
     #[tokio::test]

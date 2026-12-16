@@ -639,7 +639,10 @@ There is no command that lists or removes profiles; a profile is its two folders
   the browser under `mr.format`) is left alone: nothing of it is opened or changed, the
   login screen offers only **Try again** and names the version to use, and `serve`
   stops with exit code 78. A store whose key database is missing or empty is never
-  opened either (that would give the device new keys); the start says so instead.
+  opened either (that would give the device new keys); the start says so instead. A
+  message or media cache that would not open is no reason to log in again: it is set
+  aside in `store/damaged-cache.1` (then `.2`, …), the session starts with an empty
+  one, and a notice says so.
 
 ## Good to know
 

@@ -2069,9 +2069,8 @@ impl Worker {
                         }
                         continue;
                     }
-                    // The browser's: a login by the browser that came back, or a
-                    // session restored with something to say.
-                    #[cfg(target_family = "wasm")]
+                    // A session restored with something to say (in the browser also a
+                    // login by the browser that came back).
                     session::RestoreOutcome::Running { session, notice } => {
                         if !self.run_active_session(session, notice, &mut pending).await {
                             return;

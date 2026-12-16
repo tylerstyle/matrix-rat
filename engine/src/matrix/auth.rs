@@ -117,11 +117,12 @@ pub enum RestoreOutcome {
     /// (a login by the browser that did not come back, a logout's note, no storage).
     #[cfg(target_family = "wasm")]
     Note(String),
-    /// The browser's: a session to run at once, with `notice` for the user when there is
-    /// one. The answer to a login by the browser came back and the login is done (a new
-    /// device's note, as after `reauth_browser` natively), or a saved session was restored
-    /// past something to say (an answer that was not for this tab).
-    #[cfg(target_family = "wasm")]
+    /// A session to run at once, with `notice` for the user when there is one. In the
+    /// browser: the answer to a login by the browser came back and the login is done (a
+    /// new device's note, as after `reauth_browser` natively), or a saved session was
+    /// restored past something to say (an answer that was not for this tab). On this
+    /// system: a saved session restored after its caches would not open and were set
+    /// aside.
     Running {
         session: ActiveSession,
         notice: Option<String>,
