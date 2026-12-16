@@ -222,12 +222,21 @@ impl Storage for FsStorage {
                 Err(err) => Err(err).with_context(|| format!("could not read {}", path.display())),
             },
             Key::Notes => {
-                // Only a plain file (a link is not followed) of a sound size is read.
-                let plain = std::fs::symlink_metadata(&path).is_ok_and(|meta| {
-                    meta.file_type().is_file() && meta.len() <= crate::notes::MAX_FILE
-                });
-                if !plain {
+                let meta = match std::fs::symlink_metadata(&path) {
+                    Ok(meta) => meta,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+                    Err(err) => return Err(err.into()),
+                };
+                // A link is not followed, and a folder is not ours: none (a write puts
+                // a file of our own in a link's place, leaving what it points to, and
+                // fails on a folder).
+                if !meta.file_type().is_file() {
                     return Ok(None);
+                }
+                // Larger than anything we write: not read into memory, nor taken for
+                // nothing, which the next save would write over.
+                if meta.len() > crate::notes::MAX_FILE {
+                    return Err(io::Error::other("too large").into());
                 }
                 Ok(Some(std::fs::read(&path)?))
             }
@@ -655,6 +664,59 @@ mod tests {
             notes_file: dir.join("data").join("notes.json"),
             saved_file: dir.join("data").join("saved.json"),
             recent_emoji_file: dir.join("data").join("recent-emoji.json"),
+        }
+    }
+
+    /// Notes and recent emoji that are there but cannot be read (too large, not text,
+    /// no rights to read them) are set aside as damaged ones are, never taken for
+    /// missing: the next save would write over them.
+    #[test]
+    fn notes_or_recent_emoji_that_cannot_be_read_are_set_aside_not_written_over() {
+        use crate::emoji::RecentEmoji;
+        use crate::notes::{NOTES_DAMAGED, NoteKind, NoteState, Notes};
+
+        let dir = Dir::new("unread-kept");
+        let files = files_in(&dir.0);
+        let data = dir.0.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let owner = "@alice:example.org";
+
+        let emoji = data.join("recent-emoji.json");
+        let not_text = [0xff_u8, 0xfe, b'{'];
+        std::fs::write(&emoji, not_text).unwrap();
+        let mut recent = RecentEmoji::load(&files, owner);
+        recent.record_unicode("🚀");
+        recent.save(&files);
+        assert_eq!(
+            std::fs::read(data.join("recent-emoji.json.damaged")).unwrap(),
+            not_text
+        );
+        std::fs::File::create(&emoji)
+            .unwrap()
+            .set_len(crate::emoji::MAX_RECENT_FILE_BYTES + 1)
+            .unwrap();
+        let mut recent = RecentEmoji::load(&files, owner);
+        recent.record_unicode("🚀");
+        recent.save(&files);
+        assert_eq!(
+            std::fs::metadata(data.join("recent-emoji.json.damaged.1"))
+                .unwrap()
+                .len(),
+            crate::emoji::MAX_RECENT_FILE_BYTES + 1
+        );
+
+        let notes_file = data.join("notes.json");
+        std::fs::write(&notes_file, b"the user's notes").unwrap();
+        std::fs::set_permissions(&notes_file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // As root everything can be read: nothing to prove then.
+        if std::fs::read(&notes_file).is_err() {
+            let mut notes = Notes::default();
+            assert_eq!(notes.load(&files, owner), Some(NOTES_DAMAGED));
+            notes.set("$new", NoteKind::Transcript, NoteState::Done("new".into()));
+            notes.save(&files, owner).unwrap();
+            let aside = data.join("notes.json.damaged");
+            std::fs::set_permissions(&aside, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(std::fs::read(&aside).unwrap(), b"the user's notes");
         }
     }
 

@@ -213,16 +213,15 @@ impl RecentEmoji {
 
     /// Loads recent emoji for `owner` from `storage`; missing, unreadable or other-account
     /// data falls back cleanly to an empty list for `owner`. As `saved.rs` does with its
-    /// list: a damaged file (oversized, not ours, of an older version) is set aside
+    /// list: a damaged file (oversized, not text, unreadable, not ours, of an older
+    /// version) is set aside
     /// (`recent-emoji.json.damaged`), and one a newer matrix-rat wrote stays as it is
     /// and is not written over; so is a damaged one that could not be set aside.
     pub fn load(storage: &dyn Storage, owner: &str) -> Self {
         let empty = || Self::for_owner(owner);
-        let Ok(Some(bytes)) = storage.read(&Key::RecentEmoji) else {
-            return empty();
-        };
         let damaged = || {
-            tracing::debug!("the recent emoji file could not be read: set aside");
+            // No notice for it: said where a missing list is looked into.
+            tracing::warn!("the recent emoji file could not be read: set aside");
             let moved = storage
                 .set_aside(&Key::RecentEmoji, RECENT_DAMAGED_LABEL, Aside::Move)
                 .is_ok();
@@ -230,6 +229,13 @@ impl RecentEmoji {
                 locked: !moved,
                 ..empty()
             }
+        };
+        let bytes = match storage.read(&Key::RecentEmoji) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return empty(),
+            // There, but not to be read (too large, not text, no rights): not taken for
+            // nothing, which the next save would write over.
+            Err(_) => return damaged(),
         };
         if (bytes.len() as u64) > MAX_RECENT_FILE_BYTES {
             return damaged();

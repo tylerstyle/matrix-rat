@@ -304,10 +304,11 @@ impl Notes {
 
     /// Takes in the notes of `owner` from `storage`, as far as they are sound: bounded
     /// in number and size, and made safe for the screen again (the file may have been
-    /// written by anything). A file that is not there, not a plain file (a link is not
-    /// followed) or too large (see `FsStorage`) gives none.
+    /// written by anything). A file that is not there or not a plain file (a link is
+    /// not followed) gives none.
     ///
-    /// As `saved.rs` does with its list: a damaged file is set aside
+    /// As `saved.rs` does with its list: a damaged file (also one too large, or that
+    /// cannot be read) is set aside
     /// (`notes.json.damaged`) for a person to look at, and the notes start empty; one a
     /// newer matrix-rat wrote stays as it is, and nothing is written over it. What the
     /// user is told then, if anything.
@@ -320,18 +321,21 @@ impl Notes {
         if owner.is_empty() {
             return None;
         }
-        let Ok(Some(bytes)) = storage.read(&Key::Notes) else {
-            return None;
-        };
-        let kept = match serde_json::from_slice::<Versioned>(&bytes) {
-            Ok(versioned) if versioned.version > FILE_VERSION => {
-                self.locked = true;
-                return Some(NOTES_NEWER);
-            }
-            Ok(versioned) if versioned.version == FILE_VERSION => {
-                serde_json::from_slice::<FileIn>(&bytes).ok()
-            }
-            Ok(_) | Err(_) => None,
+        let kept = match storage.read(&Key::Notes) {
+            Ok(None) => return None,
+            Ok(Some(bytes)) => match serde_json::from_slice::<Versioned>(&bytes) {
+                Ok(versioned) if versioned.version > FILE_VERSION => {
+                    self.locked = true;
+                    return Some(NOTES_NEWER);
+                }
+                Ok(versioned) if versioned.version == FILE_VERSION => {
+                    serde_json::from_slice::<FileIn>(&bytes).ok()
+                }
+                Ok(_) | Err(_) => None,
+            },
+            // There, but not to be read (too large, no rights): not taken for nothing,
+            // which the next save would write over.
+            Err(_) => None,
         };
         let Some(kept) = kept else {
             tracing::debug!("the file of kept notes could not be read: set aside");
@@ -965,7 +969,8 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), good);
         std::fs::remove_file(&file).unwrap();
 
-        // Larger than anything we write: not read into memory.
+        // Larger than anything we write: not read into memory, and set aside, not
+        // written over.
         std::fs::write(&file, &good).unwrap();
         std::fs::OpenOptions::new()
             .write(true)
@@ -974,9 +979,11 @@ mod tests {
             .set_len(MAX_FILE + 1)
             .unwrap();
         let mut back = Notes::default();
-        back.load(&files, owner);
-        assert!(back.is_empty());
-        std::fs::remove_file(&file).unwrap();
+        assert_eq!(back.load(&files, owner), Some(NOTES_DAMAGED));
+        assert!(back.is_empty() && !file.exists());
+        let aside = dir.0.join("notes.json.damaged");
+        assert_eq!(std::fs::metadata(&aside).unwrap().len(), MAX_FILE + 1);
+        std::fs::remove_file(&aside).unwrap();
 
         // A folder: no notes, and writing fails without touching what is in it.
         std::fs::create_dir(&file).unwrap();
