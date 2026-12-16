@@ -4834,12 +4834,37 @@ impl App {
         if self.matrix.is_some() {
             // The timeline update that follows shows it as deleted.
             let item = self.messages().get(index).and_then(|m| m.item.clone());
+            // One not sent (it failed, or waits in the send queue) is taken out of the
+            // queue, and its text comes back (C3-13). Not a file's: its name or caption
+            // is no message to write again.
+            let back = self
+                .messages()
+                .get(index)
+                .filter(|message| {
+                    message.own
+                        && message.state != SendState::Sent
+                        && message.file.is_none()
+                        && !message.send_lost
+                })
+                .and_then(|message| {
+                    if message.kind == MsgKind::Emote {
+                        Some(format!("/me {}", message.body))
+                    } else if message.kind == MsgKind::Text {
+                        Some(message.body.clone())
+                    } else {
+                        None
+                    }
+                })
+                .filter(|text| !text.trim().is_empty());
             if let (Some(item), Some(room_id)) = (item, self.room_id()) {
                 self.send_matrix(MatrixCmd::Redact {
                     room_id,
                     item,
                     reason: None,
                 });
+                if let Some(text) = back {
+                    self.put_discarded_back(&text);
+                }
             }
             return;
         }
@@ -11120,6 +11145,50 @@ mod tests {
         );
         app.on_event(key(KeyCode::Delete));
         assert_eq!(drain(&mut commands), ["Redact(!a)"]);
+    }
+
+    /// C3-13: Discard (Del) on a message of ours that was not sent takes it out of the
+    /// send queue and puts its text back into the composer, above what is there. Before,
+    /// one click lost it. A message that went out is deleted as before.
+    #[test]
+    fn a_discarded_message_that_was_not_sent_comes_back_into_the_composer() {
+        let (mut app, _terminal, mut commands) = connected();
+        let mut failed = remote("9", "me", "the words I wrote");
+        failed.state = SendState::Failed;
+        failed.item = Some(ItemRef::Transaction("txn1".into()));
+        let mut waiting = remote("10", "me", "waves");
+        waiting.kind = MsgKind::Emote;
+        waiting.state = SendState::Sending;
+        waiting.item = Some(ItemRef::Transaction("txn2".into()));
+        app.on_matrix(timeline(&app, vec![failed, waiting]));
+        type_text(&mut app, "since");
+        drain(&mut commands);
+        app.timeline.selected = Some(0);
+        app.perform(Action::Delete);
+        assert_eq!(
+            drain(&mut commands),
+            ["Redact(!a)", "SaveDraft(!a, 24 bytes)"]
+        );
+        assert_eq!(app.composer.text(), "the words I wrote\n\nsince");
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|(text, _)| text == "Discarded: the text is back in the composer")
+        );
+
+        app.composer.take();
+        app.timeline.selected = Some(1);
+        app.perform(Action::Delete);
+        assert_eq!(app.composer.text(), "/me waves");
+
+        // Sent: deleted, nothing comes back.
+        let (mut app, _terminal, mut commands) = connected();
+        app.on_matrix(timeline(&app, vec![remote("11", "me", "out there")]));
+        drain(&mut commands);
+        app.timeline.selected = Some(0);
+        app.perform(Action::Delete);
+        assert_eq!(drain(&mut commands), ["Redact(!a)"]);
+        assert_eq!(app.composer.text(), "");
     }
 
     /// A change of ours that could not be sent, on our own message or someone else's

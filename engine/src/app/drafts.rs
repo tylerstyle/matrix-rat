@@ -613,6 +613,19 @@ impl App {
         true
     }
 
+    /// A message of ours that was not sent is discarded: its text comes back into the
+    /// open conversation's draft, above anything written since, so that one click loses
+    /// nothing (C3-13).
+    pub(super) fn put_discarded_back(&mut self, text: &str) {
+        let Some(scope) = self.draft_scope() else {
+            return;
+        };
+        self.put_back_open(&scope, text);
+        self.note_draft();
+        self.save_draft();
+        self.show_toast("Discarded: the text is back in the composer");
+    }
+
     /// Puts `text` back where the open conversation's draft is: the composer, or behind
     /// an edit or an `/upload` command begun meanwhile. Above what is there: it was
     /// written first.
