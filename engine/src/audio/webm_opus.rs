@@ -491,6 +491,23 @@ fn extract_block<'a>(
     track_num: u64,
     packets: &mut Vec<(&'a [u8], u64)>,
 ) -> Result<bool, RemuxError> {
+    extract_block_with(block, track_num, |frame, samples| {
+        if packets.len() >= MAX_PACKETS {
+            return Err(RemuxError::TooLarge);
+        }
+        packets.push((frame, samples));
+        Ok(())
+    })
+}
+
+/// Parses a Matroska `SimpleBlock` or `Block`, calling `on_frame(frame, samples)` for
+/// each Opus packet belonging to `track_num`. Returns `true` if at least one packet
+/// matched `track_num`.
+fn extract_block_with<'a>(
+    block: &'a [u8],
+    track_num: u64,
+    mut on_frame: impl FnMut(&'a [u8], u64) -> Result<(), RemuxError>,
+) -> Result<bool, RemuxError> {
     let (block_track, used) = read_vint_u64(block)?;
     // Followed by 2-byte big-endian relative timestamp + 1-byte flags.
     let Some((&[_, _, flags], payload)) = block
@@ -505,12 +522,8 @@ fn extract_block<'a>(
     let lacing = (flags >> 1) & 0x03;
 
     let mut push_frame = |frame: &'a [u8]| -> Result<(), RemuxError> {
-        if packets.len() >= MAX_PACKETS {
-            return Err(RemuxError::TooLarge);
-        }
         let samples = opus_packet_samples(frame)?;
-        packets.push((frame, samples));
-        Ok(())
+        on_frame(frame, samples)
     };
 
     match lacing {
@@ -1106,6 +1119,806 @@ fn trim_nul(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
+// --- Incremental / streaming WebM/Opus -> Ogg/Opus remuxer (A1-6) -----------------------
+
+/// Incremental Ogg/Opus page emitter that holds only one pending trailing packet (so the
+/// final packet receives `OGG_EOS` and `DiscardPadding`) and flushes completed ~1 s Ogg
+/// pages straight into `OggWriter::out`.
+struct OggStreamWriter {
+    writer: OggWriter,
+    page_segments: Vec<u8>,
+    page_body: Vec<u8>,
+    page_samples: u64,
+    page_granule: u64,
+    total_samples: u64,
+    packets_seen: usize,
+    pending_packet: Vec<u8>,
+    pending_samples: Option<u64>,
+    last_discard_ns: i64,
+}
+
+impl OggStreamWriter {
+    fn new(opus_head: &[u8], max_output: usize, size_hint: usize) -> Result<Self, RemuxError> {
+        // Reserve once slightly above the WebM hint (clamped to `max_output`) so the
+        // growing Ogg buffer avoids doubling reallocations in wasm linear memory.
+        let hint = size_hint
+            .saturating_add(size_hint / 32)
+            .saturating_add(4096)
+            .min(max_output);
+        let mut writer = OggWriter::new(BITSTREAM_SERIAL, max_output, hint);
+        writer.write_single_packet(opus_head, OGG_BOS, 0)?;
+        let tags = build_opus_tags();
+        writer.write_single_packet(&tags, 0, 0)?;
+        Ok(Self {
+            writer,
+            page_segments: Vec::with_capacity(255),
+            page_body: Vec::with_capacity(4096),
+            page_samples: 0,
+            page_granule: 0,
+            total_samples: 0,
+            packets_seen: 0,
+            pending_packet: Vec::new(),
+            pending_samples: None,
+            last_discard_ns: 0,
+        })
+    }
+
+    fn push_packet(&mut self, frame: &[u8], samples: u64) -> Result<(), RemuxError> {
+        if self.packets_seen >= MAX_PACKETS {
+            return Err(RemuxError::TooLarge);
+        }
+        self.packets_seen += 1;
+        if let Some(prev_samples) = self.pending_samples.take() {
+            let prev = std::mem::take(&mut self.pending_packet);
+            let res = self.emit_packet(&prev, prev_samples, false);
+            self.pending_packet = prev;
+            res?;
+        }
+        self.pending_packet.clear();
+        self.pending_packet.extend_from_slice(frame);
+        self.pending_samples = Some(samples);
+        Ok(())
+    }
+
+    fn emit_packet(
+        &mut self,
+        packet: &[u8],
+        samples: u64,
+        is_last: bool,
+    ) -> Result<(), RemuxError> {
+        self.total_samples = self
+            .total_samples
+            .checked_add(samples)
+            .ok_or(RemuxError::TooLarge)?;
+        let packet_granule = if is_last {
+            let discard_samples = if self.last_discard_ns > 0 {
+                ns_to_opus_samples(self.last_discard_ns as u64)
+            } else {
+                0
+            };
+            let trim = discard_samples.min(samples.saturating_sub(1));
+            self.total_samples - trim
+        } else {
+            self.total_samples
+        };
+
+        let segs_needed = packet.len() / 255 + 1;
+        if !self.page_segments.is_empty()
+            && (self.page_segments.len() + segs_needed > 255
+                || self.page_samples >= PAGE_TARGET_SAMPLES)
+        {
+            self.writer
+                .write_page(0, self.page_granule, &self.page_segments, &self.page_body)?;
+            self.page_segments.clear();
+            self.page_body.clear();
+            self.page_samples = 0;
+        }
+
+        if segs_needed <= 255 {
+            push_packet_lacing(&mut self.page_segments, packet.len());
+            self.page_body.extend_from_slice(packet);
+            self.page_samples = self.page_samples.saturating_add(samples);
+            self.page_granule = packet_granule;
+            if is_last {
+                self.writer.write_page(
+                    OGG_EOS,
+                    packet_granule,
+                    &self.page_segments,
+                    &self.page_body,
+                )?;
+                self.page_segments.clear();
+                self.page_body.clear();
+            }
+        } else {
+            let mut continued = 0u8;
+            let (full, tail) = packet.as_chunks::<{ 255 * 255 }>();
+            for chunk in full {
+                self.writer
+                    .write_page(continued, u64::MAX, &[255u8; 255], chunk)?;
+                continued = OGG_CONTINUED;
+            }
+            push_packet_lacing(&mut self.page_segments, tail.len());
+            self.page_body.extend_from_slice(tail);
+            let flags = continued | if is_last { OGG_EOS } else { 0 };
+            self.writer
+                .write_page(flags, packet_granule, &self.page_segments, &self.page_body)?;
+            self.page_segments.clear();
+            self.page_body.clear();
+            self.page_samples = 0;
+            self.page_granule = packet_granule;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<(Vec<u8>, u64, usize), RemuxError> {
+        let Some(last_samples) = self.pending_samples.take() else {
+            return Err(RemuxError::Empty);
+        };
+        let last_packet = std::mem::take(&mut self.pending_packet);
+        self.emit_packet(&last_packet, last_samples, true)?;
+        Ok((self.writer.out, self.page_granule, self.packets_seen))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SkipReturn {
+    TopLevel,
+    Segment {
+        remaining: Option<u64>,
+    },
+    Tracks {
+        segment_remaining: Option<u64>,
+        tracks_remaining: Option<u64>,
+    },
+    Cluster {
+        segment_remaining: Option<u64>,
+        cluster_remaining: Option<u64>,
+    },
+}
+
+impl SkipReturn {
+    fn into_state(self) -> StreamState {
+        match self {
+            Self::TopLevel => StreamState::TopLevel,
+            Self::Segment { remaining } => StreamState::Segment { remaining },
+            Self::Tracks {
+                segment_remaining,
+                tracks_remaining,
+            } => StreamState::Tracks {
+                segment_remaining,
+                tracks_remaining,
+            },
+            Self::Cluster {
+                segment_remaining,
+                cluster_remaining,
+            } => StreamState::Cluster {
+                segment_remaining,
+                cluster_remaining,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamState {
+    TopLevel,
+    Segment {
+        remaining: Option<u64>,
+    },
+    Tracks {
+        segment_remaining: Option<u64>,
+        tracks_remaining: Option<u64>,
+    },
+    Cluster {
+        segment_remaining: Option<u64>,
+        cluster_remaining: Option<u64>,
+    },
+    Skipping {
+        skip_remaining: u64,
+        return_state: SkipReturn,
+    },
+}
+
+/// Reads an EBML header from `buf[pos..]` bounded by an optional enclosing container's
+/// `remaining` byte count. Returns `Ok(None)` when more bytes may still arrive, or
+/// `Err(RemuxError::Malformed)` when the container has already ended mid-header or the
+/// EBML ID/VINT syntax is invalid.
+fn read_scoped_header(
+    buf: &[u8],
+    pos: usize,
+    remaining: Option<u64>,
+) -> Result<Option<(u32, Option<u64>, usize)>, RemuxError> {
+    let avail = buf.len().saturating_sub(pos);
+    if avail == 0 {
+        return Ok(None);
+    }
+    let (scope_len, container_complete) = match remaining {
+        Some(rem) => {
+            let rem_usize = usize::try_from(rem).unwrap_or(usize::MAX);
+            if avail >= rem_usize {
+                (rem_usize, true)
+            } else {
+                (avail, false)
+            }
+        }
+        None => (avail, false),
+    };
+    let slice = span(buf, pos, pos.saturating_add(scope_len))?;
+    match read_element_header_checked(slice, 0) {
+        Ok((id, size, rel_start)) => Ok(Some((id, size, pos + rel_start))),
+        Err(ReadErr::Truncated) if !container_complete => Ok(None),
+        Err(ReadErr::Truncated | ReadErr::Malformed) => Err(RemuxError::Malformed),
+    }
+}
+
+/// Streaming WebM/Matroska Opus -> Ogg/Opus remuxer (`A1-6`).
+///
+/// Accepts incremental `MediaRecorder` chunks via [`Self::push`], emitting completed Ogg
+/// pages immediately into the output buffer and discarding consumed WebM bytes after each
+/// chunk so wasm linear memory holds only the growing Ogg output plus one tiny rolling
+/// scratch window (never a full-recording WebM copy alongside the Ogg output).
+pub struct WebmOpusStream {
+    max_input: usize,
+    max_output: usize,
+    size_hint: usize,
+    total_in: usize,
+    buf: Vec<u8>,
+    peak_buf: usize,
+    state: StreamState,
+    saw_ebml: bool,
+    saw_segment: bool,
+    tracks_count: usize,
+    track_num: Option<u64>,
+    channels: u8,
+    pre_skip: u16,
+    ogg: Option<OggStreamWriter>,
+}
+
+/// Hand-written: audio bytes stay out of logs.
+impl fmt::Debug for WebmOpusStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebmOpusStream")
+            .field("total_in", &self.total_in)
+            .field("buf_len", &self.buf.len())
+            .field("peak_buf", &self.peak_buf)
+            .field("saw_ebml", &self.saw_ebml)
+            .field("saw_segment", &self.saw_segment)
+            .finish_non_exhaustive()
+    }
+}
+
+impl WebmOpusStream {
+    /// Starts a new streaming remuxer bounded by `max_input` raw WebM bytes and
+    /// `max_output` Ogg bytes, pre-reserving the output buffer using `size_hint`.
+    pub fn new(max_input: usize, max_output: usize, size_hint: usize) -> Self {
+        Self {
+            max_input,
+            max_output,
+            size_hint,
+            total_in: 0,
+            buf: Vec::new(),
+            peak_buf: 0,
+            state: StreamState::TopLevel,
+            saw_ebml: false,
+            saw_segment: false,
+            tracks_count: 0,
+            track_num: None,
+            channels: 0,
+            pre_skip: 0,
+            ogg: None,
+        }
+    }
+
+    /// Feeds one WebM chunk, parsing every completed block into Ogg pages and dropping
+    /// consumed input bytes immediately.
+    pub fn push(&mut self, chunk: &[u8]) -> Result<(), RemuxError> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        let next_total = self
+            .total_in
+            .checked_add(chunk.len())
+            .ok_or(RemuxError::TooLarge)?;
+        if next_total > self.max_input {
+            return Err(RemuxError::TooLarge);
+        }
+        self.total_in = next_total;
+        self.buf.extend_from_slice(chunk);
+        self.peak_buf = self.peak_buf.max(self.buf.len());
+        self.drain()
+    }
+
+    /// Peak rolling WebM scratch buffer size reached so far (for diagnostics and tests).
+    #[cfg(test)]
+    pub fn peak_buf_bytes(&self) -> usize {
+        self.peak_buf
+    }
+
+    /// Finishes the stream, writing the Ogg EOS page and returning the remuxed recording.
+    ///
+    /// When `salvage` is `true` (browser stop-failsafe path), EOF truncation after valid
+    /// headers and at least one complete Opus packet stops at the last complete block;
+    /// invalid EBML syntax, truncated headers, and strict-mode truncation still fail.
+    pub fn finish(mut self, salvage: bool) -> Result<Remuxed, RemuxError> {
+        self.drain()?;
+        if !self.saw_ebml || !self.saw_segment {
+            return Err(RemuxError::Malformed);
+        }
+        let clean_eof = self.buf.is_empty()
+            && matches!(
+                self.state,
+                StreamState::TopLevel
+                    | StreamState::Segment {
+                        remaining: None | Some(0)
+                    }
+                    | StreamState::Tracks {
+                        segment_remaining: None | Some(0),
+                        tracks_remaining: None | Some(0),
+                    }
+                    | StreamState::Cluster {
+                        segment_remaining: None | Some(0),
+                        cluster_remaining: None | Some(0),
+                    }
+            );
+        if !clean_eof && (!salvage || !self.can_salvage_eof()) {
+            return Err(RemuxError::Malformed);
+        }
+        let ogg = self.ogg.ok_or(RemuxError::NotOpus)?;
+        let (ogg_bytes, final_granule, packets) = ogg.finish()?;
+        let playable_samples = final_granule.saturating_sub(u64::from(self.pre_skip));
+        if playable_samples == 0 {
+            return Err(RemuxError::Empty);
+        }
+        let duration_ns =
+            (u128::from(playable_samples) * 1_000_000_000) / u128::from(OPUS_CLOCK_HZ);
+        let duration = Duration::from_nanos(u64::try_from(duration_ns).unwrap_or(u64::MAX));
+        Ok(Remuxed {
+            ogg: ogg_bytes,
+            duration,
+            channels: self.channels,
+            pre_skip: self.pre_skip,
+            packets,
+        })
+    }
+
+    fn can_salvage_eof(&self) -> bool {
+        let has_packets = self.ogg.as_ref().is_some_and(|o| o.packets_seen > 0);
+        if !has_packets {
+            return false;
+        }
+        match self.state {
+            StreamState::TopLevel => {
+                // Only salvage a truncated top-level header (never a truncated EBML body).
+                self.buf.is_empty()
+                    || matches!(read_element_header_checked(&self.buf, 0), Err(ReadErr::Truncated))
+            }
+            StreamState::Segment { .. } | StreamState::Cluster { .. } => true,
+            StreamState::Skipping { return_state, .. } => match return_state {
+                SkipReturn::Segment { .. } | SkipReturn::Cluster { .. } => true,
+                SkipReturn::TopLevel | SkipReturn::Tracks { .. } => false,
+            },
+            StreamState::Tracks { .. } => false,
+        }
+    }
+
+    fn drain(&mut self) -> Result<(), RemuxError> {
+        let mut pos = 0usize;
+        let result = self.drain_at(&mut pos);
+        if pos > 0 {
+            self.buf.drain(..pos);
+        }
+        result
+    }
+
+    fn drain_at(&mut self, pos: &mut usize) -> Result<(), RemuxError> {
+        loop {
+            match self.state {
+                StreamState::Skipping {
+                    skip_remaining,
+                    return_state,
+                } => {
+                    let avail = self.buf.len().saturating_sub(*pos);
+                    if avail == 0 {
+                        return Ok(());
+                    }
+                    let take = avail.min(usize::try_from(skip_remaining).unwrap_or(usize::MAX));
+                    *pos += take;
+                    let left = skip_remaining - (take as u64);
+                    if left == 0 {
+                        self.state = return_state.into_state();
+                    } else {
+                        self.state = StreamState::Skipping {
+                            skip_remaining: left,
+                            return_state,
+                        };
+                        return Ok(());
+                    }
+                }
+                StreamState::TopLevel => {
+                    let Some((id, size, payload_start)) = read_scoped_header(&self.buf, *pos, None)?
+                    else {
+                        return Ok(());
+                    };
+                    match id {
+                        ID_EBML => {
+                            let len = size
+                                .and_then(|n| usize::try_from(n).ok())
+                                .ok_or(RemuxError::Malformed)?;
+                            let end = payload_start.checked_add(len).ok_or(RemuxError::Malformed)?;
+                            if end > self.buf.len() {
+                                return Ok(());
+                            }
+                            check_ebml_header(span(&self.buf, payload_start, end)?)?;
+                            self.saw_ebml = true;
+                            *pos = end;
+                        }
+                        ID_SEGMENT => {
+                            if !self.saw_ebml {
+                                return Err(RemuxError::Malformed);
+                            }
+                            if let Some(len) = size {
+                                let _ = usize::try_from(len).map_err(|_| RemuxError::Malformed)?;
+                            }
+                            self.saw_segment = true;
+                            *pos = payload_start;
+                            self.state = StreamState::Segment { remaining: size };
+                        }
+                        ID_VOID | ID_CRC32 => {
+                            let len = size.ok_or(RemuxError::Malformed)?;
+                            let _ = usize::try_from(len).map_err(|_| RemuxError::Malformed)?;
+                            *pos = payload_start;
+                            if len > 0 {
+                                self.state = StreamState::Skipping {
+                                    skip_remaining: len,
+                                    return_state: SkipReturn::TopLevel,
+                                };
+                            }
+                        }
+                        _ => {
+                            if !self.saw_ebml {
+                                return Err(RemuxError::Malformed);
+                            }
+                            let len = size.ok_or(RemuxError::Malformed)?;
+                            let _ = usize::try_from(len).map_err(|_| RemuxError::Malformed)?;
+                            *pos = payload_start;
+                            if len > 0 {
+                                self.state = StreamState::Skipping {
+                                    skip_remaining: len,
+                                    return_state: SkipReturn::TopLevel,
+                                };
+                            }
+                        }
+                    }
+                }
+                StreamState::Segment { remaining } => {
+                    if remaining == Some(0) {
+                        self.state = StreamState::TopLevel;
+                        continue;
+                    }
+                    let Some((id, size, payload_start)) =
+                        read_scoped_header(&self.buf, *pos, remaining)?
+                    else {
+                        return Ok(());
+                    };
+                    let header_len = (payload_start - *pos) as u64;
+                    match id {
+                        ID_EBML | ID_SEGMENT => {
+                            self.state = StreamState::TopLevel;
+                        }
+                        ID_TRACKS => {
+                            let (after_tracks, tracks_rem) = match size {
+                                Some(len) => {
+                                    let _ =
+                                        usize::try_from(len).map_err(|_| RemuxError::Malformed)?;
+                                    let total = header_len
+                                        .checked_add(len)
+                                        .ok_or(RemuxError::Malformed)?;
+                                    if remaining.is_some_and(|r| total > r) {
+                                        return Err(RemuxError::Malformed);
+                                    }
+                                    (remaining.map(|r| r - total), Some(len))
+                                }
+                                None => (remaining.map(|r| r - header_len), None),
+                            };
+                            self.tracks_count = 0;
+                            *pos = payload_start;
+                            self.state = StreamState::Tracks {
+                                segment_remaining: after_tracks,
+                                tracks_remaining: tracks_rem,
+                            };
+                        }
+                        ID_CLUSTER => {
+                            if self.track_num.is_none() {
+                                return Err(RemuxError::NotOpus);
+                            }
+                            let (after_cluster, cluster_rem) = match size {
+                                Some(len) => {
+                                    let _ =
+                                        usize::try_from(len).map_err(|_| RemuxError::Malformed)?;
+                                    let total = header_len
+                                        .checked_add(len)
+                                        .ok_or(RemuxError::Malformed)?;
+                                    if remaining.is_some_and(|r| total > r) {
+                                        return Err(RemuxError::Malformed);
+                                    }
+                                    (remaining.map(|r| r - total), Some(len))
+                                }
+                                None => (remaining.map(|r| r - header_len), None),
+                            };
+                            *pos = payload_start;
+                            self.state = StreamState::Cluster {
+                                segment_remaining: after_cluster,
+                                cluster_remaining: cluster_rem,
+                            };
+                        }
+                        _ => {
+                            let len = size.ok_or(RemuxError::Malformed)?;
+                            let _ = usize::try_from(len).map_err(|_| RemuxError::Malformed)?;
+                            let total = header_len
+                                .checked_add(len)
+                                .ok_or(RemuxError::Malformed)?;
+                            if remaining.is_some_and(|r| total > r) {
+                                return Err(RemuxError::Malformed);
+                            }
+                            let next_seg = remaining.map(|r| r - total);
+                            *pos = payload_start;
+                            if len > 0 {
+                                self.state = StreamState::Skipping {
+                                    skip_remaining: len,
+                                    return_state: SkipReturn::Segment {
+                                        remaining: next_seg,
+                                    },
+                                };
+                            } else {
+                                self.state = StreamState::Segment {
+                                    remaining: next_seg,
+                                };
+                            }
+                        }
+                    }
+                }
+                StreamState::Tracks {
+                    segment_remaining,
+                    tracks_remaining,
+                } => {
+                    if tracks_remaining == Some(0)
+                        || (tracks_remaining.is_none() && segment_remaining == Some(0))
+                    {
+                        self.state = StreamState::Segment {
+                            remaining: segment_remaining,
+                        };
+                        continue;
+                    }
+                    let active_rem = tracks_remaining.or(segment_remaining);
+                    let Some((id, size, payload_start)) =
+                        read_scoped_header(&self.buf, *pos, active_rem)?
+                    else {
+                        return Ok(());
+                    };
+                    if tracks_remaining.is_none() && is_segment_boundary(id) {
+                        self.state = StreamState::Segment {
+                            remaining: segment_remaining,
+                        };
+                        continue;
+                    }
+                    let header_len = (payload_start - *pos) as u64;
+                    let len = size.ok_or(RemuxError::Malformed)?;
+                    let len_usize = usize::try_from(len).map_err(|_| RemuxError::Malformed)?;
+                    let total = header_len
+                        .checked_add(len)
+                        .ok_or(RemuxError::Malformed)?;
+                    if active_rem.is_some_and(|r| total > r) {
+                        return Err(RemuxError::Malformed);
+                    }
+                    let (next_seg, next_tracks) = if tracks_remaining.is_some() {
+                        (segment_remaining, tracks_remaining.map(|r| r - total))
+                    } else {
+                        (segment_remaining.map(|r| r - total), None)
+                    };
+                    if id == ID_TRACK_ENTRY {
+                        if self.track_num.is_none() {
+                            let end = payload_start
+                                .checked_add(len_usize)
+                                .ok_or(RemuxError::Malformed)?;
+                            if end > self.buf.len() {
+                                return Ok(());
+                            }
+                            self.tracks_count += 1;
+                            if self.tracks_count > MAX_TRACKS {
+                                return Err(RemuxError::Malformed);
+                            }
+                            if let Some(track) =
+                                parse_track_entry(span(&self.buf, payload_start, end)?)?
+                            {
+                                let (opus_head, channels, pre_skip) = build_opus_head(&track)?;
+                                let writer = OggStreamWriter::new(
+                                    &opus_head,
+                                    self.max_output,
+                                    self.size_hint,
+                                )?;
+                                self.track_num = Some(track.number);
+                                self.channels = channels;
+                                self.pre_skip = pre_skip;
+                                self.ogg = Some(writer);
+                            }
+                            *pos = end;
+                            self.state = StreamState::Tracks {
+                                segment_remaining: next_seg,
+                                tracks_remaining: next_tracks,
+                            };
+                        } else {
+                            self.tracks_count += 1;
+                            if self.tracks_count > MAX_TRACKS {
+                                return Err(RemuxError::Malformed);
+                            }
+                            *pos = payload_start;
+                            if len > 0 {
+                                self.state = StreamState::Skipping {
+                                    skip_remaining: len,
+                                    return_state: SkipReturn::Tracks {
+                                        segment_remaining: next_seg,
+                                        tracks_remaining: next_tracks,
+                                    },
+                                };
+                            } else {
+                                self.state = StreamState::Tracks {
+                                    segment_remaining: next_seg,
+                                    tracks_remaining: next_tracks,
+                                };
+                            }
+                        }
+                    } else {
+                        *pos = payload_start;
+                        if len > 0 {
+                            self.state = StreamState::Skipping {
+                                skip_remaining: len,
+                                return_state: SkipReturn::Tracks {
+                                    segment_remaining: next_seg,
+                                    tracks_remaining: next_tracks,
+                                },
+                            };
+                        } else {
+                            self.state = StreamState::Tracks {
+                                segment_remaining: next_seg,
+                                tracks_remaining: next_tracks,
+                            };
+                        }
+                    }
+                }
+                StreamState::Cluster {
+                    segment_remaining,
+                    cluster_remaining,
+                } => {
+                    if cluster_remaining == Some(0)
+                        || (cluster_remaining.is_none() && segment_remaining == Some(0))
+                    {
+                        self.state = StreamState::Segment {
+                            remaining: segment_remaining,
+                        };
+                        continue;
+                    }
+                    let active_rem = cluster_remaining.or(segment_remaining);
+                    let Some((id, size, payload_start)) =
+                        read_scoped_header(&self.buf, *pos, active_rem)?
+                    else {
+                        return Ok(());
+                    };
+                    if cluster_remaining.is_none() && is_segment_boundary(id) {
+                        self.state = StreamState::Segment {
+                            remaining: segment_remaining,
+                        };
+                        continue;
+                    }
+                    let header_len = (payload_start - *pos) as u64;
+                    let len = size.ok_or(RemuxError::Malformed)?;
+                    let len_usize = usize::try_from(len).map_err(|_| RemuxError::Malformed)?;
+                    let total = header_len
+                        .checked_add(len)
+                        .ok_or(RemuxError::Malformed)?;
+                    if active_rem.is_some_and(|r| total > r) {
+                        return Err(RemuxError::Malformed);
+                    }
+                    let (next_seg, next_cluster) = if cluster_remaining.is_some() {
+                        (segment_remaining, cluster_remaining.map(|r| r - total))
+                    } else {
+                        (segment_remaining.map(|r| r - total), None)
+                    };
+                    match id {
+                        ID_SIMPLE_BLOCK => {
+                            let end = payload_start
+                                .checked_add(len_usize)
+                                .ok_or(RemuxError::Malformed)?;
+                            if end > self.buf.len() {
+                                return Ok(());
+                            }
+                            let track_num = self.track_num.ok_or(RemuxError::NotOpus)?;
+                            let ogg = self.ogg.as_mut().ok_or(RemuxError::NotOpus)?;
+                            let mut matched = false;
+                            extract_block_with(
+                                span(&self.buf, payload_start, end)?,
+                                track_num,
+                                |frame, samples| {
+                                    matched = true;
+                                    ogg.push_packet(frame, samples)
+                                },
+                            )?;
+                            if matched {
+                                ogg.last_discard_ns = 0;
+                            }
+                            *pos = end;
+                            self.state = StreamState::Cluster {
+                                segment_remaining: next_seg,
+                                cluster_remaining: next_cluster,
+                            };
+                        }
+                        ID_BLOCK_GROUP => {
+                            let end = payload_start
+                                .checked_add(len_usize)
+                                .ok_or(RemuxError::Malformed)?;
+                            if end > self.buf.len() {
+                                return Ok(());
+                            }
+                            let track_num = self.track_num.ok_or(RemuxError::NotOpus)?;
+                            let ogg = self.ogg.as_mut().ok_or(RemuxError::NotOpus)?;
+                            let mut gpos = payload_start;
+                            let mut block_span: Option<(usize, usize)> = None;
+                            let mut discard: i64 = 0;
+                            while gpos < end {
+                                let (gid, gsize, gstart) = read_element_header(&self.buf, gpos)?;
+                                let gend = known_end(gstart, gsize, end)?;
+                                match gid {
+                                    ID_BLOCK => block_span = Some((gstart, gend)),
+                                    ID_DISCARD_PADDING => {
+                                        discard = read_sint(span(&self.buf, gstart, gend)?)?;
+                                    }
+                                    _ => {}
+                                }
+                                gpos = gend;
+                            }
+                            if let Some((bstart, bend)) = block_span {
+                                let mut matched = false;
+                                extract_block_with(
+                                    span(&self.buf, bstart, bend)?,
+                                    track_num,
+                                    |frame, samples| {
+                                        matched = true;
+                                        ogg.push_packet(frame, samples)
+                                    },
+                                )?;
+                                if matched {
+                                    ogg.last_discard_ns = discard;
+                                }
+                            }
+                            *pos = end;
+                            self.state = StreamState::Cluster {
+                                segment_remaining: next_seg,
+                                cluster_remaining: next_cluster,
+                            };
+                        }
+                        _ => {
+                            *pos = payload_start;
+                            if len > 0 {
+                                self.state = StreamState::Skipping {
+                                    skip_remaining: len,
+                                    return_state: SkipReturn::Cluster {
+                                        segment_remaining: next_seg,
+                                        cluster_remaining: next_cluster,
+                                    },
+                                };
+                            } else {
+                                self.state = StreamState::Cluster {
+                                    segment_remaining: next_seg,
+                                    cluster_remaining: next_cluster,
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1648,6 +2461,135 @@ a3100000528200f000789c52f77d1ee385d4a6929d1573ca39982d31ca153ee7d6877e170face4ec
         assert_eq!(
             remux_salvage_bounded(&corrupt, DEFAULT_MAX_OUTPUT).unwrap_err(),
             RemuxError::Malformed
+        );
+    }
+
+    #[test]
+    fn streaming_remux_matches_slice_remux_byte_for_byte_across_chunk_splits() {
+        let fixtures = [
+            ("chromium", decode_hex(CHROMIUM_WEBM_HEX)),
+            ("ffmpeg", decode_hex(FFMPEG_WEBM_HEX)),
+            ("firefox", decode_hex(FIREFOX_WEBM_HEX)),
+        ];
+
+        for (name, webm) in &fixtures {
+            let expected = remux_bounded(webm, DEFAULT_MAX_OUTPUT).expect(name);
+            for chunk_size in [1usize, 3, 7, 19, 64, 256, webm.len()] {
+                let mut stream = WebmOpusStream::new(DEFAULT_MAX_OUTPUT, DEFAULT_MAX_OUTPUT, webm.len());
+                for chunk in webm.chunks(chunk_size) {
+                    stream.push(chunk).expect(name);
+                }
+                let got = stream.finish(false).expect(name);
+                assert_eq!(got.ogg, expected.ogg, "{name} chunk_size={chunk_size}");
+                assert_eq!(got.duration, expected.duration);
+                assert_eq!(got.channels, expected.channels);
+                assert_eq!(got.pre_skip, expected.pre_skip);
+                assert_eq!(got.packets, expected.packets);
+            }
+
+            // Truncated tail rejected strictly, salvaged identically to `remux_salvage_bounded`.
+            let truncated = &webm[..webm.len() - 5];
+            let expected_salvage =
+                remux_salvage_bounded(truncated, DEFAULT_MAX_OUTPUT).expect(name);
+            let mut strict = WebmOpusStream::new(DEFAULT_MAX_OUTPUT, DEFAULT_MAX_OUTPUT, truncated.len());
+            for chunk in truncated.chunks(13) {
+                strict.push(chunk).expect(name);
+            }
+            assert_eq!(strict.finish(false).unwrap_err(), RemuxError::Malformed);
+
+            let mut salvage = WebmOpusStream::new(DEFAULT_MAX_OUTPUT, DEFAULT_MAX_OUTPUT, truncated.len());
+            for chunk in truncated.chunks(13) {
+                salvage.push(chunk).expect(name);
+            }
+            let got_salvage = salvage.finish(true).expect(name);
+            assert_eq!(got_salvage.ogg, expected_salvage.ogg);
+            assert_eq!(got_salvage.duration, expected_salvage.duration);
+            assert_eq!(got_salvage.packets, expected_salvage.packets);
+        }
+
+        // Corrupt 0x00 trailing byte fails immediately even in salvage mode.
+        let mut corrupt = decode_hex(CHROMIUM_WEBM_HEX);
+        corrupt.push(0x00);
+        let mut s = WebmOpusStream::new(DEFAULT_MAX_OUTPUT, DEFAULT_MAX_OUTPUT, corrupt.len());
+        assert_eq!(s.push(&corrupt).unwrap_err(), RemuxError::Malformed);
+
+        // Input cap enforced during streaming push without buffering past `max_input`.
+        let webm = decode_hex(CHROMIUM_WEBM_HEX);
+        let mut capped = WebmOpusStream::new(64, DEFAULT_MAX_OUTPUT, 64);
+        let mut err = None;
+        for chunk in webm.chunks(16) {
+            if let Err(e) = capped.push(chunk) {
+                err = Some(e);
+                break;
+            }
+        }
+        assert_eq!(err, Some(RemuxError::TooLarge));
+    }
+
+    #[test]
+    fn streaming_remux_keeps_scratch_buffer_tiny_on_multi_megabyte_recording() {
+        // Build a ~2.5 MiB streaming WebM/Opus recording (2,500 clusters × ~1 KiB each)
+        // and stream it in 8 KiB chunks (matching MediaRecorder's 1 s chunks at 64 kbps).
+        // The rolling EBML scratch buffer must stay O(one chunk) instead of holding the full
+        // recording alongside the Ogg output (A1-6).
+        let opus_head = [
+            b'O', b'p', b'u', b's', b'H', b'e', b'a', b'd', 1, 1, 0, 0, 0x80, 0xBB, 0, 0, 0, 0, 0,
+        ];
+        let track = ebml_elem(
+            &[0xAE],
+            &[
+                ebml_elem(&[0xD7], &[1]),
+                ebml_elem(&[0x83], &[2]),
+                ebml_elem(&[0x86], b"A_OPUS"),
+                ebml_elem(&[0x63, 0xA2], &opus_head),
+            ]
+            .concat(),
+        );
+        let tracks = ebml_elem(&[0x16, 0x54, 0xAE, 0x6B], &track);
+        // 20 ms mono Opus packet (~160 bytes = 64 kbps).
+        let mut pkt = vec![0x81, 0x00, 0x00, 0x00, 0xF8];
+        pkt.extend(std::iter::repeat_n(0xABu8, 155));
+        let simple_block = ebml_elem(&[0xA3], &pkt);
+
+        let mut cluster = vec![
+            0x1F, 0x43, 0xB6, 0x75, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        ];
+        cluster.extend_from_slice(&ebml_elem(&[0xE7], &[0]));
+        for _ in 0..8 {
+            cluster.extend_from_slice(&simple_block);
+        }
+
+        let total_clusters = 1_800usize; // ~2.4 MiB total
+        let estimated_total = 256 + cluster.len() * total_clusters;
+        let mut stream =
+            WebmOpusStream::new(DEFAULT_MAX_OUTPUT, DEFAULT_MAX_OUTPUT, estimated_total);
+
+        let mut header = minimal_ebml_header();
+        header.extend_from_slice(&[
+            0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        ]);
+        header.extend_from_slice(&tracks);
+        stream.push(&header).unwrap();
+
+        // Feed in 8 KiB chunks (without ever allocating the full 2.4 MiB WebM buffer!).
+        let mut staging = Vec::with_capacity(16 * 1024);
+        for _ in 0..total_clusters {
+            staging.extend_from_slice(&cluster);
+            while staging.len() >= 8 * 1024 {
+                let piece: Vec<u8> = staging.drain(..8 * 1024).collect();
+                stream.push(&piece).unwrap();
+            }
+        }
+        if !staging.is_empty() {
+            stream.push(&staging).unwrap();
+        }
+        let peak_buf = stream.peak_buf_bytes();
+        let out = stream.finish(false).expect("stream finished");
+        assert_eq!(out.packets, total_clusters * 8);
+        assert!(out.ogg.len() > 2 * 1024 * 1024);
+        assert!(
+            peak_buf <= 16 * 1024,
+            "streaming remuxer scratch buffer grew to {peak_buf} bytes (expected <= 16 KiB for >2 MiB recording)"
         );
     }
 }

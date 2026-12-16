@@ -443,8 +443,7 @@ impl<S, U> AvatarSlots<S, U> {
         self.slots.len()
     }
 
-    #[cfg(test)]
-    fn contains_avatar(&self, avatar_id: u64) -> bool {
+    pub fn contains_avatar(&self, avatar_id: u64) -> bool {
         self.slots.keys().any(|k| k.avatar_id == avatar_id)
     }
 
@@ -469,8 +468,12 @@ impl<S, U> AvatarSlots<S, U> {
         }
     }
 
-    /// Reconciles `host.avatar_placements()` into `self.slots` and reports any failed or
-    /// succeeded avatar ids back to `host`.
+    /// Reconciles `host.avatar_placements()` into `self.slots` and reports any immediate
+    /// slot-creation failures back to `host`.
+    ///
+    /// Does NOT call `host.on_browser_avatar_succeeded`: `<img>` decoding is asynchronous, so
+    /// success is reported only when the `<img>` fires its `load` event (`M2`), ensuring
+    /// undecodable payloads accumulate exponential backoff instead of retrying every second.
     pub fn sync_with_host<H: AvatarHost, O: SlotOps<S, U>>(
         &mut self,
         host: &mut H,
@@ -480,9 +483,6 @@ impl<S, U> AvatarSlots<S, U> {
         if changed {
             for &id in &failed {
                 host.on_browser_avatar_failed(id);
-            }
-            for placement in &self.last_placements {
-                host.on_browser_avatar_succeeded(placement.id);
             }
         }
         failed
@@ -1006,7 +1006,10 @@ mod tests {
         let failed = state.sync_with_host(&mut host, &mut ops);
         assert_eq!(failed, vec![id_x]);
         assert_eq!(host.failed, vec![id_x]);
-        assert_eq!(host.succeeded, vec![id_y]);
+        assert!(
+            host.succeeded.is_empty(),
+            "slot creation must not report success before async <img> load fires"
+        );
         assert!(!state.contains_avatar(id_x));
         assert!(!state.urls.contains(id_x));
         assert!(state.contains_avatar(id_y));
@@ -1060,7 +1063,10 @@ mod tests {
         let failed = state.sync_with_host(&mut host, &mut ops);
         assert_eq!(failed, vec![1, 2]);
         assert_eq!(host.failed, vec![1, 2]);
-        assert_eq!(host.succeeded, vec![3]);
+        assert!(
+            host.succeeded.is_empty(),
+            "slot creation must not report success before async <img> load fires"
+        );
         assert_eq!(state.len(), 1);
         assert_eq!(ops.created_urls.len(), 1);
 
@@ -1120,5 +1126,49 @@ mod tests {
         let mut state: AvatarSlots<FakeSlot, u32> = AvatarSlots::default();
         let mut ops = FakeOps::default();
         assert!(state.sync_with_host(&mut app, &mut ops).is_empty());
+    }
+
+    #[test]
+    fn undecodable_avatar_accumulates_backoff_until_async_load_succeeds() {
+        // Simulates an avatar whose bytes passed header validation, so slot creation succeeds,
+        // then `<img>` fires `error` asynchronously twice in a row (M2). Without the fix,
+        // `sync_with_host` cleared `failures` at slot creation and kept resetting backoff to 1.
+        let mut host = MockHost::new(vec![placement(42, 2, 1, AvatarKind::User)]);
+        let mut state: AvatarSlots<FakeSlot, u32> = AvatarSlots::default();
+        let mut ops = FakeOps::default();
+        let mut consecutive_failures = 0u32;
+
+        // Attempt 1: slot created -> does NOT clear backoff -> `<img>` error -> 1st failure.
+        assert!(state.sync_with_host(&mut host, &mut ops).is_empty());
+        assert!(host.succeeded.is_empty());
+        assert!(state.contains_avatar(42));
+        assert!(state.invalidate_id(42, &mut ops));
+        host.on_browser_avatar_failed(42);
+        consecutive_failures += 1;
+        let wait1 = 1u64 << (consecutive_failures - 1);
+
+        // Cooldown elapsed: host re-emits placement -> slot created -> still no `load` -> 2nd error.
+        host.placements = vec![placement(42, 2, 1, AvatarKind::User)];
+        assert!(state.sync_with_host(&mut host, &mut ops).is_empty());
+        assert!(
+            host.succeeded.is_empty(),
+            "sync_with_host must not reset retry state before `<img>` load"
+        );
+        assert!(state.invalidate_id(42, &mut ops));
+        host.on_browser_avatar_failed(42);
+        consecutive_failures += 1;
+        let wait2 = 1u64 << (consecutive_failures - 1);
+        assert!(wait2 > wait1, "second wait ({wait2}s) must exceed first ({wait1}s)");
+        assert_eq!(host.failed, vec![42, 42]);
+
+        // Once a retry actually fires `load`, host resets backoff.
+        host.placements = vec![placement(42, 2, 1, AvatarKind::User)];
+        assert!(state.sync_with_host(&mut host, &mut ops).is_empty());
+        assert!(state.contains_avatar(42));
+        host.on_browser_avatar_succeeded(42);
+        assert_eq!(host.succeeded, vec![42]);
+
+        state.clear(&mut ops);
+        assert_eq!(ops.revoked_urls.len(), ops.created_urls.len());
     }
 }

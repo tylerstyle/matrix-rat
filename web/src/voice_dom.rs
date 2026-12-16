@@ -15,10 +15,10 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
-use js_sys::{Array, Object, Reflect, Uint8Array};
+use js_sys::{Object, Reflect, Uint8Array};
 use matrix_rat_engine::engine::{
     Instant, RecordControl, RecordEvent, RecordFailure, RecordLimitStatus, RecordLimits,
-    RecordUpdate, sleep_until,
+    RecordUpdate, WebmOpusStream, sleep_until,
 };
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
@@ -627,9 +627,11 @@ impl VoiceRecorder {
     }
 }
 
-/// Immediately releases microphone tracks / `AudioContext`, concatenates `take.chunks`,
-/// and remuxes them to Ogg/Opus. When `from_failsafe` is true and no chunks were captured
-/// yet, reports `RecordFailure::Encoder`.
+/// Immediately releases microphone tracks / `AudioContext` and streams `take.chunks`
+/// chunk-by-chunk into [`WebmOpusStream`] (`A1-6`) so neither JS nor wasm ever holds a
+/// full-recording concatenated `Blob`, `ArrayBuffer`, or raw WebM `Vec<u8>` alongside the
+/// remuxed Ogg/Opus output. When `from_failsafe` is true and no chunks were captured yet,
+/// reports `RecordFailure::Encoder`.
 fn finalize_take(shell: &Rc<Shell>, id: u64, mut take: ActiveTake, from_failsafe: bool) {
     take.teardown_media();
     let chunks = std::mem::take(&mut take.chunks);
@@ -647,28 +649,67 @@ fn finalize_take(shell: &Rc<Shell>, id: u64, mut take: ActiveTake, from_failsafe
         return;
     }
 
-    let arr = Array::new();
-    for chunk in chunks {
-        arr.push(&chunk);
-    }
-    let blob_result = Blob::new_with_blob_sequence(&arr);
-    // Drop the JS chunk array wrapper immediately now that the concatenated Blob owns them.
-    drop(arr);
-    let Ok(blob) = blob_result else {
-        dom::log_kind("microphone recording could not be read");
-        shell.run(Work::Recording(RecordUpdate {
-            id,
-            event: RecordEvent::Failed(RecordFailure::Encoder),
-        }));
-        return;
+    let chunk_sizes: Vec<f64> = chunks.iter().map(Blob::size).collect();
+    let total_hint = match voice::plan_chunk_stream(&chunk_sizes, limits.bytes) {
+        Ok(total) => total,
+        Err(failure) => {
+            drop(chunks);
+            dom::log_kind("microphone recording could not be kept");
+            shell.run(Work::Recording(RecordUpdate {
+                id,
+                event: RecordEvent::Failed(failure),
+            }));
+            return;
+        }
     };
+
     shell.voice().finishing.set(Some(id));
     let weak_inner = Rc::downgrade(shell);
     wasm_bindgen_futures::spawn_local(async move {
-        let buf = JsFuture::from(blob.array_buffer()).await;
-        // Release the Blob handle before copying/remuxing so it does not overlap with the
-        // wasm WebM buffer and the remuxed Ogg buffer.
-        drop(blob);
+        let mut remuxer = WebmOpusStream::new(limits.bytes, limits.bytes, total_hint);
+        let mut scratch: Vec<u8> = Vec::new();
+        let mut stream_err: Option<RecordFailure> = None;
+
+        for chunk in chunks {
+            let buf = JsFuture::from(chunk.array_buffer()).await;
+            // Drop each chunk Blob handle as soon as its small ArrayBuffer resolves.
+            drop(chunk);
+            if weak_inner.upgrade().is_none_or(|s| s.stopped()) {
+                return;
+            }
+            match buf {
+                Ok(ab) => {
+                    let view = Uint8Array::new(&ab);
+                    let len = view.length() as usize;
+                    if len > limits.bytes {
+                        drop(view);
+                        drop(ab);
+                        stream_err = Some(RecordFailure::TooLarge);
+                        break;
+                    }
+                    if len > 0 {
+                        scratch.resize(len, 0);
+                        view.copy_to(&mut scratch);
+                    }
+                    // Release JS ArrayBuffer/view before pushing into the streaming remuxer.
+                    drop(view);
+                    drop(ab);
+                    if len > 0
+                        && let Err(err) = remuxer.push(&scratch)
+                    {
+                        stream_err = Some(voice::map_remux_error(err));
+                        break;
+                    }
+                }
+                Err(_) => {
+                    dom::log_kind("microphone recording could not be read");
+                    stream_err = Some(RecordFailure::Encoder);
+                    break;
+                }
+            }
+        }
+        drop(scratch);
+
         let Some(shell) = weak_inner.upgrade() else {
             return;
         };
@@ -678,25 +719,22 @@ fn finalize_take(shell: &Rc<Shell>, id: u64, mut take: ActiveTake, from_failsafe
         if shell.stopped() {
             return;
         }
-        let event = match buf {
-            Ok(ab) => {
-                let view = Uint8Array::new(&ab);
-                let bytes = view.to_vec();
-                // Release the JS ArrayBuffer/view before remuxing into Ogg/Opus.
-                drop(view);
-                drop(ab);
-                match voice::finish_recording(&bytes, limits, &meter, full, from_failsafe) {
-                    Ok(recording) => RecordEvent::Done(recording),
-                    Err(failure) => {
-                        dom::log_kind("microphone recording could not be kept");
-                        RecordEvent::Failed(failure)
-                    }
+        let event = match stream_err {
+            Some(failure) => {
+                dom::log_kind("microphone recording could not be kept");
+                RecordEvent::Failed(failure)
+            }
+            None => match remuxer
+                .finish(from_failsafe)
+                .map_err(voice::map_remux_error)
+                .and_then(|remuxed| voice::finish_remuxed(remuxed, limits, &meter, full))
+            {
+                Ok(recording) => RecordEvent::Done(recording),
+                Err(failure) => {
+                    dom::log_kind("microphone recording could not be kept");
+                    RecordEvent::Failed(failure)
                 }
-            }
-            Err(_) => {
-                dom::log_kind("microphone recording could not be read");
-                RecordEvent::Failed(RecordFailure::Encoder)
-            }
+            },
         };
         shell.run(Work::Recording(RecordUpdate { id, event }));
     });

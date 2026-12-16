@@ -7,7 +7,18 @@
 //! half-blocks, and `.close()`s bitmaps immediately on eviction, close, or logout.
 
 #[cfg(any(target_family = "wasm", test))]
+use std::cell::{Cell, RefCell};
+#[cfg(any(target_family = "wasm", test))]
 use std::collections::{HashSet, VecDeque};
+#[cfg(any(target_family = "wasm", test))]
+use std::future::Future;
+#[cfg(any(target_family = "wasm", test))]
+use std::pin::Pin;
+#[cfg(any(target_family = "wasm", test))]
+use std::rc::Rc;
+#[cfg(any(target_family = "wasm", test))]
+use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 
 use matrix_rat_engine::engine::fit_within;
 
@@ -23,6 +34,20 @@ pub(crate) const FALLBACK_CONCURRENT_DECODES: usize = 1;
 /// `createImageBitmap(blob)` without resize options (12 MP ≈ 48 MiB RGBA). Photos larger
 /// than this on Safari < 17 are refused cleanly rather than risking a WebKit OOM reload.
 pub const UNRESIZED_FALLBACK_MAX_PIXELS: u64 = 12_000_000;
+
+/// Timeout bounding a single unresized fallback `createImageBitmap(blob)` call so a hung
+/// browser decode promise cannot hold [`FallbackGate`] for the rest of the session (`L1`).
+pub const FALLBACK_DECODE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Valid 4×4 RGB PNG used to probe `createImageBitmap(Blob, { resizeWidth: 2 })` against
+/// the real `Blob` source path (rather than a canvas source) once per page (`L2`).
+pub const PROBE_PNG_4X4: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x08, 0x02, 0x00, 0x00, 0x00, 0x26, 0x93, 0x09,
+    0x29, 0x00, 0x00, 0x00, 0x0E, 0x49, 0x44, 0x41, 0x54, 0x78, 0xDA, 0x63, 0x68, 0x40, 0x02, 0x0C,
+    0xC4, 0x71, 0x00, 0x70, 0x52, 0x18, 0x01, 0x9E, 0xAE, 0xBE, 0x6F, 0x00, 0x00, 0x00, 0x00, 0x49,
+    0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+];
 
 /// Whether a picture with header-parsed dimensions `original` is small enough to decode
 /// safely through the unresized `createImageBitmap(blob)` fallback path.
@@ -112,6 +137,124 @@ impl DecodeQueue {
     }
 }
 
+/// Queued browser avatar downscale / animation-freeze job (`OsRequest::DownscaleAvatar`).
+#[cfg(any(target_family = "wasm", test))]
+pub(crate) struct AvatarDownscaleJob {
+    pub id: u64,
+    pub bytes: Vec<u8>,
+    pub mime: &'static str,
+    pub original: (u32, u32),
+}
+
+/// Strict concurrency-1 queue for `OsRequest::DownscaleAvatar` (`H1`) so a burst of
+/// un-thumbnailed or animated avatars decodes one at a time and stale results after logout
+/// or stop are dropped by generation.
+#[cfg(any(target_family = "wasm", test))]
+#[derive(Default)]
+pub(crate) struct AvatarDownscaleQueue {
+    active: Option<u64>,
+    pending: VecDeque<AvatarDownscaleJob>,
+    generation: u64,
+}
+
+#[cfg(any(target_family = "wasm", test))]
+impl AvatarDownscaleQueue {
+    pub(crate) fn enqueue(&mut self, job: AvatarDownscaleJob) {
+        self.pending.push_back(job);
+    }
+
+    pub(crate) fn pop_ready(&mut self) -> Option<(u64, AvatarDownscaleJob)> {
+        if self.active.is_some() {
+            return None;
+        }
+        let job = self.pending.pop_front()?;
+        self.active = Some(job.id);
+        Some((self.generation, job))
+    }
+
+    pub(crate) fn finish_one(&mut self, id: u64) {
+        if self.active == Some(id) {
+            self.active = None;
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.pending.clear();
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
+/// Single-threaded cancel-safe serialization gate for unresized fallback decodes on
+/// browsers lacking `ImageBitmapOptions` resize support (Safari < 17).
+#[cfg(any(target_family = "wasm", test))]
+#[derive(Default)]
+pub(crate) struct FallbackGate {
+    busy: Cell<bool>,
+    waiters: RefCell<VecDeque<Waker>>,
+}
+
+#[cfg(any(target_family = "wasm", test))]
+pub(crate) struct FallbackGuard(Rc<FallbackGate>);
+
+#[cfg(any(target_family = "wasm", test))]
+impl Drop for FallbackGuard {
+    fn drop(&mut self) {
+        self.0.busy.set(false);
+        for waker in self.0.waiters.borrow_mut().drain(..) {
+            waker.wake();
+        }
+    }
+}
+
+#[cfg(any(target_family = "wasm", test))]
+pub(crate) struct FallbackAcquire(Rc<FallbackGate>);
+
+#[cfg(any(target_family = "wasm", test))]
+impl Future for FallbackAcquire {
+    type Output = FallbackGuard;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if !self.0.busy.replace(true) {
+            Poll::Ready(FallbackGuard(Rc::clone(&self.0)))
+        } else {
+            self.0.waiters.borrow_mut().push_back(cx.waker().clone());
+            Poll::Pending
+        }
+    }
+}
+
+/// Detects whether a browser silently ignored `ImageBitmapOptions` resize on a `Blob` (`L2`).
+///
+/// Accounts for EXIF 90° orientation swaps (where `actual` may swap width and height
+/// relative to `original`), while catching both standard unresized outputs
+/// (`actual == original` with the constrained axis above requested) and any output where
+/// both axes still exceed the requested single-axis ceiling.
+pub fn options_resize_was_ignored(
+    actual: (u32, u32),
+    original: (u32, u32),
+    target: (u32, u32),
+) -> bool {
+    let axis = single_axis_resize(target);
+    let limit = match axis {
+        ResizeAxis::Width(w) | ResizeAxis::Height(w) => w.saturating_add(2),
+    };
+    if actual.0 > limit && actual.1 > limit {
+        return true;
+    }
+    let matches_original = actual == original && original.0 > 0 && original.1 > 0;
+    if matches_original {
+        return match axis {
+            ResizeAxis::Width(_) => actual.0 > limit,
+            ResizeAxis::Height(_) => actual.1 > limit,
+        };
+    }
+    false
+}
+
 /// Single-axis resize instruction passed to `ImageBitmapOptions` so `createImageBitmap`
 /// preserves aspect ratio even if EXIF orientation swaps width and height.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,13 +286,12 @@ pub fn rescale_size(actual: (u32, u32), target: (u32, u32)) -> (u32, u32) {
 
 #[cfg(target_family = "wasm")]
 mod dom_impl {
-    use std::cell::{Cell, RefCell};
-    use std::collections::{HashMap, VecDeque};
-    use std::future::Future;
-    use std::pin::Pin;
+    use std::cell::Cell;
+    use std::collections::HashMap;
     use std::rc::Rc;
-    use std::task::{Context, Poll, Waker};
+    use std::time::Duration;
 
+    use matrix_rat_engine::engine::timeout;
     use wasm_bindgen::{JsCast, JsValue};
     use wasm_bindgen_futures::JsFuture;
     use web_sys::{
@@ -158,44 +300,12 @@ mod dom_impl {
     };
 
     use super::{
-        ResizeAxis, can_decode_unresized_fallback, needs_rescale, rescale_size, single_axis_resize,
+        FALLBACK_DECODE_TIMEOUT, FallbackAcquire, FallbackGate, FallbackGuard, PROBE_PNG_4X4,
+        ResizeAxis, can_decode_unresized_fallback, needs_rescale, options_resize_was_ignored,
+        rescale_size, single_axis_resize,
     };
     use crate::audio_dom::blob_from_bytes;
     use crate::dom;
-
-    /// Single-threaded cancel-safe serialization gate for unresized fallback decodes on
-    /// browsers lacking `ImageBitmapOptions` resize support (Safari < 17).
-    #[derive(Default)]
-    struct FallbackGate {
-        busy: Cell<bool>,
-        waiters: RefCell<VecDeque<Waker>>,
-    }
-
-    struct FallbackGuard(Rc<FallbackGate>);
-
-    impl Drop for FallbackGuard {
-        fn drop(&mut self) {
-            self.0.busy.set(false);
-            for waker in self.0.waiters.borrow_mut().drain(..) {
-                waker.wake();
-            }
-        }
-    }
-
-    struct FallbackAcquire(Rc<FallbackGate>);
-
-    impl Future for FallbackAcquire {
-        type Output = FallbackGuard;
-
-        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-            if !self.0.busy.replace(true) {
-                Poll::Ready(FallbackGuard(Rc::clone(&self.0)))
-            } else {
-                self.0.waiters.borrow_mut().push_back(cx.waker().clone());
-                Poll::Pending
-            }
-        }
-    }
 
     thread_local! {
         static RESIZE_SUPPORTED: Cell<Option<bool>> = const { Cell::new(None) };
@@ -211,32 +321,26 @@ mod dom_impl {
         RESIZE_SUPPORTED.with(|slot| slot.set(Some(supported)));
     }
 
-    /// Probes once per page whether `createImageBitmap(canvas, { resizeWidth })` actually
-    /// resizes a tiny 4×4 canvas to 2 px wide, catching both Safari < 17 rejecting options
-    /// and older WebKit silently ignoring them before any large photo is decoded.
+    /// Probes once per page whether `createImageBitmap(blob, { resizeWidth: 2 })` actually
+    /// resizes a tiny 4×4 PNG `Blob` to 2 px wide, exercising the exact `Blob` overload
+    /// used by real decodes (`L2`) and catching both Safari < 17 rejecting options and
+    /// older WebKit silently ignoring them before any large photo is decoded.
     async fn probe_resize_support(window: &Window) -> bool {
         if let Some(known) = resize_supported() {
             return known;
         }
         let supported = async {
-            let doc = dom::document()?;
-            let canvas: HtmlCanvasElement = doc.create_element("canvas").ok()?.dyn_into().ok()?;
-            canvas.set_width(4);
-            canvas.set_height(4);
+            let blob = blob_from_bytes(PROBE_PNG_4X4, "image/png")?;
             let opts = ImageBitmapOptions::new();
             opts.set_resize_width(2);
             let promise = window
-                .create_image_bitmap_with_html_canvas_element_and_image_bitmap_options(
-                    &canvas, &opts,
-                )
-                .ok();
-            let result = match promise {
-                Some(p) => JsFuture::from(p).await.ok(),
-                None => None,
-            };
-            canvas.set_width(0);
-            canvas.set_height(0);
-            let bitmap = result?.dyn_into::<ImageBitmap>().ok()?;
+                .create_image_bitmap_with_blob_and_image_bitmap_options(&blob, &opts)
+                .ok()?;
+            let result = timeout(Duration::from_secs(5), JsFuture::from(promise))
+                .await
+                .ok()?
+                .ok()?;
+            let bitmap = result.dyn_into::<ImageBitmap>().ok()?;
             let resized = bitmap.width() == 2;
             bitmap.close();
             Some(resized)
@@ -364,13 +468,19 @@ mod dom_impl {
         let window = dom::window().ok_or_else(|| "could not be loaded".to_owned())?;
         let resize_ok = probe_resize_support(&window).await;
         let (_fallback_guard, bitmap) = if resize_ok {
-            match decode_blob_with_options(&window, blob, target).await {
-                Ok(bitmap) => (None, bitmap),
-                Err(()) => {
-                    record_resize_supported(false);
-                    decode_blob_unresized_guarded(&window, blob, original).await?
-                }
+            // Trust the Blob capability probe (`M1`): a decode error on one corrupt or
+            // unsupported file (e.g. HEIC on Chrome) must NOT flip the page into fallback
+            // mode or retry unresized.
+            let bitmap = decode_blob_with_options(&window, blob, target)
+                .await
+                .map_err(|()| "could not be loaded".to_owned())?;
+            // Defense-in-depth (`L2`): if the browser silently ignored resize options for
+            // this blob format, drop into serialized fallback mode for future decodes while
+            // still canvas-rescaling this bitmap below.
+            if options_resize_was_ignored((bitmap.width(), bitmap.height()), original, target) {
+                record_resize_supported(false);
             }
+            (None, bitmap)
         } else {
             decode_blob_unresized_guarded(&window, blob, original).await?
         };
@@ -412,6 +522,12 @@ mod dom_impl {
     /// refuses images larger than [`UNRESIZED_FALLBACK_MAX_PIXELS`] (12 MP) before
     /// decoding and serializes fallback decodes one at a time until canvas rescaling
     /// closes the full-size bitmap.
+    ///
+    /// Bounded by [`FALLBACK_DECODE_TIMEOUT`] so a hung `createImageBitmap` promise cannot
+    /// lock [`FallbackGate`] for the session (`L1`). Callers with a shorter outer timeout
+    /// (such as `picture_small_dom::extract`'s `SMALL_TIMEOUT`) release the guard when
+    /// dropped; the underlying Web API promise is uncancellable, so brief overlap on
+    /// timeout is an accepted best-effort trade-off.
     async fn decode_blob_unresized_guarded(
         window: &Window,
         blob: &Blob,
@@ -425,8 +541,9 @@ mod dom_impl {
         let promise = window
             .create_image_bitmap_with_blob(blob)
             .map_err(|_| "could not be loaded".to_owned())?;
-        let val = JsFuture::from(promise)
+        let val = timeout(FALLBACK_DECODE_TIMEOUT, JsFuture::from(promise))
             .await
+            .map_err(|_| "took too long to load".to_owned())?
             .map_err(|_| "could not be loaded".to_owned())?;
         let bitmap = val
             .dyn_into::<ImageBitmap>()
@@ -680,5 +797,121 @@ mod tests {
             .pop_ready()
             .expect("second starts once first finishes");
         assert_eq!(second.id, 11);
+    }
+
+    #[test]
+    fn avatar_downscale_queue_enforces_concurrency_one_and_generation_clear() {
+        let mut queue = AvatarDownscaleQueue::default();
+        for id in [1, 2, 3] {
+            queue.enqueue(AvatarDownscaleJob {
+                id,
+                bytes: vec![id as u8],
+                mime: "image/png",
+                original: (1024, 1024),
+            });
+        }
+        // Only 1 job may run at a time even when multiple avatars arrive at once (H1).
+        let (gen0, first) = queue.pop_ready().expect("first downscale starts");
+        assert_eq!(first.id, 1);
+        assert!(
+            queue.pop_ready().is_none(),
+            "second avatar downscale must wait until first completes"
+        );
+        // Clearing bumps generation and drops queued work while keeping `active` locked until
+        // the in-flight promise settles.
+        queue.clear();
+        assert_ne!(queue.generation(), gen0);
+        queue.enqueue(AvatarDownscaleJob {
+            id: 4,
+            bytes: vec![4],
+            mime: "image/gif",
+            original: (96, 96),
+        });
+        assert!(queue.pop_ready().is_none());
+        queue.finish_one(1);
+        let (gen1, fourth) = queue.pop_ready().expect("new job starts after finish");
+        assert_eq!(gen1, queue.generation());
+        assert_eq!(fourth.id, 4);
+        assert_eq!(
+            (fourth.bytes.as_slice(), fourth.mime, fourth.original),
+            (&[4][..], "image/gif", (96, 96))
+        );
+    }
+
+    #[test]
+    fn fallback_gate_serializes_concurrent_acquires_and_is_cancel_safe() {
+        let gate = Rc::new(FallbackGate::default());
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        let mut first = FallbackAcquire(Rc::clone(&gate));
+        let mut second = FallbackAcquire(Rc::clone(&gate));
+        let mut third = FallbackAcquire(Rc::clone(&gate));
+
+        // First acquires immediately; second and third stay pending.
+        let guard1 = match Pin::new(&mut first).poll(&mut cx) {
+            Poll::Ready(g) => g,
+            Poll::Pending => panic!("first acquire should succeed immediately"),
+        };
+        assert!(Pin::new(&mut second).poll(&mut cx).is_pending());
+        assert!(Pin::new(&mut third).poll(&mut cx).is_pending());
+
+        // Dropping a cancelled waiter (`second`) does not break the gate.
+        drop(second);
+        assert!(Pin::new(&mut third).poll(&mut cx).is_pending());
+
+        // Dropping `guard1` releases the gate so `third` acquires immediately.
+        drop(guard1);
+        let guard3 = match Pin::new(&mut third).poll(&mut cx) {
+            Poll::Ready(g) => g,
+            Poll::Pending => panic!("third acquire should succeed after guard1 drops"),
+        };
+        drop(guard3);
+        assert!(!gate.busy.get());
+    }
+
+    #[test]
+    fn probe_png_is_valid_4x4_and_silent_resize_ignore_is_detected() {
+        let hdr = matrix_rat_engine::engine::check_browser_bitmap_header(PROBE_PNG_4X4)
+            .expect("embedded 4x4 probe PNG must pass header validation");
+        assert_eq!(hdr.dimensions, (4, 4));
+        assert_eq!(hdr.mime, "image/png");
+
+        // Normal honoured resize -> false.
+        assert!(!options_resize_was_ignored(
+            (480, 360),
+            (4032, 3024),
+            (480, 360)
+        ));
+        // EXIF 90° rotated resize (480x640 or 360x480) -> false (not falsely treated as ignored).
+        assert!(!options_resize_was_ignored(
+            (480, 640),
+            (4032, 3024),
+            (480, 360)
+        ));
+        assert!(!options_resize_was_ignored(
+            (360, 480),
+            (4032, 3024),
+            (480, 360)
+        ));
+        // Small image already under target -> false.
+        assert!(!options_resize_was_ignored((96, 96), (96, 96), (192, 192)));
+
+        // Silently ignored full-size output (normal, EXIF-swapped, or narrow banner) -> true.
+        assert!(options_resize_was_ignored(
+            (4032, 3024),
+            (4032, 3024),
+            (480, 360)
+        ));
+        assert!(options_resize_was_ignored(
+            (3024, 4032),
+            (4032, 3024),
+            (480, 360)
+        ));
+        assert!(options_resize_was_ignored(
+            (2000, 50),
+            (2000, 50),
+            (480, 360)
+        ));
     }
 }

@@ -377,6 +377,8 @@ pub(crate) enum Work {
         id: u64,
         result: Result<(Vec<u8>, &'static str), String>,
     },
+    /// An active avatar `<img>` fired its `load` event: reset any retry backoff (`M2`).
+    AvatarImageLoaded(u64),
     /// An active avatar `<img>` fired an `error` event: invalidate its slots/URL and back off.
     AvatarImageFailed(u64),
     /// Flush the active room or thread draft immediately (`visibilitychange(hidden)`, `pagehide`).
@@ -526,6 +528,8 @@ pub(crate) struct Shell {
     bitmaps: RefCell<bitmaps::BitmapStore>,
     /// Bounded concurrent `createImageBitmap` queue (max 2 concurrent decodes).
     decode_queue: RefCell<bitmaps::DecodeQueue>,
+    /// Strict concurrency-1 queue for browser avatar downscales / animation freezes (`H1`).
+    avatar_downscale_queue: RefCell<bitmaps::AvatarDownscaleQueue>,
     /// `matchMedia("(resolution: <dpr>dppx)")` watcher for DPR-only changes.
     dpr_watch: listen::DprWatch,
     /// Page Lifecycle `"freeze"` / `"resume"` listeners with `Drop` cleanup (`A1-8`, `A1-9`).
@@ -756,6 +760,7 @@ impl Shell {
             glide: RefCell::new(pointer::ScrollGlide::default()),
             bitmaps: RefCell::new(bitmaps::BitmapStore::default()),
             decode_queue: RefCell::new(bitmaps::DecodeQueue::default()),
+            avatar_downscale_queue: RefCell::new(bitmaps::AvatarDownscaleQueue::default()),
             dpr_watch: listen::DprWatch::default(),
             lifecycle_watch: listen::LifecycleWatch::default(),
             viewport_watch,
@@ -770,9 +775,14 @@ impl Shell {
         shell.sync_theme();
         shell.sync_field(GestureFocus::None, true);
         {
-            let weak = Rc::downgrade(&shell);
-            shell.avatars.borrow_mut().set_on_error(Rc::new(move |id| {
-                run_from(&weak, Work::AvatarImageFailed(id));
+            let weak_load = Rc::downgrade(&shell);
+            let weak_err = Rc::downgrade(&shell);
+            let mut avatars = shell.avatars.borrow_mut();
+            avatars.set_on_load(Rc::new(move |id| {
+                run_from(&weak_load, Work::AvatarImageLoaded(id));
+            }));
+            avatars.set_on_error(Rc::new(move |id| {
+                run_from(&weak_err, Work::AvatarImageFailed(id));
             }));
         }
         let weak = Rc::downgrade(&shell);
@@ -1789,6 +1799,9 @@ impl Shell {
         if let Ok(mut queue) = self.decode_queue.try_borrow_mut() {
             queue.clear();
         }
+        if let Ok(mut queue) = self.avatar_downscale_queue.try_borrow_mut() {
+            queue.clear();
+        }
         if let Ok(mut bitmaps) = self.bitmaps.try_borrow_mut() {
             bitmaps.clear();
         }
@@ -1916,6 +1929,7 @@ impl Shell {
                 | Work::BrowserImageDecoded { .. }
                 | Work::BrowserImageRgba { .. }
                 | Work::BrowserAvatarScaled { .. }
+                | Work::AvatarImageLoaded(_)
                 | Work::AvatarImageFailed(_)
                 | Work::FlushDraft
                 | Work::NudgeSync
@@ -1929,6 +1943,14 @@ impl Shell {
                 | Work::Recording(_)
                 | Work::StopRecording
                 | Work::CancelRecording
+        );
+        let avatar_loaded_active = matches!(
+            work,
+            Work::AvatarImageLoaded(id)
+                if self
+                    .avatars
+                    .try_borrow()
+                    .is_ok_and(|avatars| avatars.contains_avatar(id))
         );
         let avatar_failed = if let Work::AvatarImageFailed(id) = work {
             self.avatars
@@ -2007,6 +2029,11 @@ impl Shell {
                 },
                 Work::BrowserAvatarScaled { id, result } => {
                     app.on_browser_avatar_scaled(id, result);
+                }
+                Work::AvatarImageLoaded(id) => {
+                    if avatar_loaded_active {
+                        app.on_browser_avatar_succeeded(id);
+                    }
                 }
                 Work::AvatarImageFailed(id) => {
                     if avatar_failed {
@@ -2451,22 +2478,15 @@ impl Shell {
                     mime,
                     original,
                 } => {
-                    let weak = Rc::downgrade(self);
-                    let generation = self.decode_queue.try_borrow().map_or(0, |q| q.generation());
-                    wasm_bindgen_futures::spawn_local(async move {
-                        let result = bitmaps::downscale_avatar_bytes(bytes, mime, original).await;
-                        let Some(shell) = weak.upgrade() else {
-                            return;
-                        };
-                        let stale = shell.stopped()
-                            || shell
-                                .decode_queue
-                                .try_borrow()
-                                .is_ok_and(|q| q.generation() != generation);
-                        if !stale {
-                            shell.run(Work::BrowserAvatarScaled { id, result });
-                        }
-                    });
+                    if let Ok(mut queue) = self.avatar_downscale_queue.try_borrow_mut() {
+                        queue.enqueue(bitmaps::AvatarDownscaleJob {
+                            id,
+                            bytes,
+                            mime,
+                            original,
+                        });
+                    }
+                    self.pump_avatar_downscale_queue();
                 }
                 OsRequest::SampleBitmapRgba { id, max } => {
                     let sampled = self
@@ -2783,6 +2803,59 @@ impl Shell {
         }
     }
 
+    /// Drains [`Self::avatar_downscale_queue`] strictly one avatar at a time (`H1`),
+    /// dropping stale results after logout or stop.
+    fn pump_avatar_downscale_queue(self: &Rc<Self>) {
+        if self.stopped() {
+            return;
+        }
+        let next = self
+            .avatar_downscale_queue
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut q| q.pop_ready());
+        let Some((generation, job)) = next else {
+            return;
+        };
+        let weak = Rc::downgrade(self);
+        wasm_bindgen_futures::spawn_local(async move {
+            matrix_rat_engine::engine::yield_turn().await;
+            let Some(shell) = weak.upgrade() else {
+                return;
+            };
+            let id = job.id;
+            let stale = shell.stopped()
+                || shell
+                    .avatar_downscale_queue
+                    .try_borrow()
+                    .is_ok_and(|q| q.generation() != generation);
+            if stale {
+                if let Ok(mut q) = shell.avatar_downscale_queue.try_borrow_mut() {
+                    q.finish_one(id);
+                }
+                shell.pump_avatar_downscale_queue();
+                return;
+            }
+            let result =
+                bitmaps::downscale_avatar_bytes(job.bytes, job.mime, job.original).await;
+            let Some(shell) = weak.upgrade() else {
+                return;
+            };
+            if let Ok(mut q) = shell.avatar_downscale_queue.try_borrow_mut() {
+                q.finish_one(id);
+            }
+            let stale = shell.stopped()
+                || shell
+                    .avatar_downscale_queue
+                    .try_borrow()
+                    .is_ok_and(|q| q.generation() != generation);
+            if !stale {
+                shell.run(Work::BrowserAvatarScaled { id, result });
+            }
+            shell.pump_avatar_downscale_queue();
+        });
+    }
+
     fn stop(&self, text: &str) {
         self.stop_inner(text, false, true);
     }
@@ -2826,6 +2899,9 @@ impl Shell {
             vz.reset();
         }
         if let Ok(mut queue) = self.decode_queue.try_borrow_mut() {
+            queue.clear();
+        }
+        if let Ok(mut queue) = self.avatar_downscale_queue.try_borrow_mut() {
             queue.clear();
         }
         if let Ok(mut bitmaps) = self.bitmaps.try_borrow_mut() {

@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use matrix_rat_engine::engine::{
     BROWSER_STOP_FALLBACK_MS, BROWSER_WARN_BEFORE, RecordControl, RecordFailure, RecordLimitStatus,
-    RecordLimits, Recording, RemuxError, build_voice_waveform, is_ogg_opus, record_limit_status,
-    remux_webm_opus, remux_webm_opus_salvage, scale_voice_level,
+    RecordLimits, Recording, RemuxError, Remuxed, build_voice_waveform, is_ogg_opus,
+    record_limit_status, remux_webm_opus, remux_webm_opus_salvage, scale_voice_level,
 };
 
 /// Container/codec requested from `MediaRecorder` (supported by Chromium, Firefox, and
@@ -179,6 +179,53 @@ pub fn classify_control(
     }
 }
 
+/// Validates the `Blob.size()` list collected from `MediaRecorder` before streaming chunks
+/// into [`matrix_rat_engine::engine::WebmOpusStream`] (`A1-6`), returning the exact total
+/// raw byte count to use as the Ogg pre-allocation hint (or `TooShort` / `TooLarge` before
+/// reading a single byte into wasm).
+pub fn plan_chunk_stream(chunk_sizes: &[f64], max_bytes: usize) -> Result<usize, RecordFailure> {
+    let mut total = 0u64;
+    for &raw_size in chunk_sizes {
+        if !raw_size.is_finite() || raw_size < 0.0 || raw_size > (u64::MAX as f64) {
+            return Err(RecordFailure::Encoder);
+        }
+        let size = raw_size as u64;
+        total = total.checked_add(size).ok_or(RecordFailure::TooLarge)?;
+        if total > max_bytes as u64 {
+            return Err(RecordFailure::TooLarge);
+        }
+    }
+    let total = usize::try_from(total).map_err(|_| RecordFailure::TooLarge)?;
+    if total == 0 {
+        return Err(RecordFailure::TooShort);
+    }
+    Ok(total)
+}
+
+/// Finalizes an already-remuxed [`Remuxed`] Ogg/Opus buffer (from either slice remuxing or
+/// incremental [`matrix_rat_engine::engine::WebmOpusStream`]) into a [`Recording`].
+pub fn finish_remuxed(
+    remuxed: Remuxed,
+    limits: RecordLimits,
+    meter: &BrowserMeter,
+    full: bool,
+) -> Result<Recording, RecordFailure> {
+    if !is_ogg_opus(&remuxed.ogg) {
+        return Err(RecordFailure::NotOpus);
+    }
+    if remuxed.duration < limits.shortest {
+        return Err(RecordFailure::TooShort);
+    }
+    let (waveform, silent) = meter.finish();
+    Ok(Recording::from_bytes(
+        remuxed.ogg,
+        remuxed.duration,
+        waveform,
+        silent,
+        full,
+    ))
+}
+
 /// Validates and remuxes captured WebM/Opus bytes into a finished in-memory [`Recording`].
 /// When `salvage` is `true` (used only by the stop-failsafe path when `onstop` did not
 /// complete cleanly), trailing EOF truncation inside a `SimpleBlock` or `BlockGroup` stops
@@ -202,20 +249,7 @@ pub fn finish_recording(
         remux_webm_opus(raw, limits.bytes)
     }
     .map_err(map_remux_error)?;
-    if !is_ogg_opus(&remuxed.ogg) {
-        return Err(RecordFailure::NotOpus);
-    }
-    if remuxed.duration < limits.shortest {
-        return Err(RecordFailure::TooShort);
-    }
-    let (waveform, silent) = meter.finish();
-    Ok(Recording::from_bytes(
-        remuxed.ogg,
-        remuxed.duration,
-        waveform,
-        silent,
-        full,
-    ))
+    finish_remuxed(remuxed, limits, meter, full)
 }
 
 #[cfg(test)]
@@ -467,6 +501,38 @@ mod tests {
             finish_recording(&webm[..195], short_ok, &meter, false, true).unwrap_err(),
             RecordFailure::TooShort
         );
+
+        // Streaming chunk-by-chunk path (`A1-6`) matches `finish_recording` identically and
+        // rejects empty / oversized / non-finite chunk lists before allocating.
+        assert_eq!(plan_chunk_stream(&[], limits.bytes), Err(RecordFailure::TooShort));
+        assert_eq!(
+            plan_chunk_stream(&[0.0, 0.0], limits.bytes),
+            Err(RecordFailure::TooShort)
+        );
+        assert_eq!(
+            plan_chunk_stream(&[1024.0, (limits.bytes as f64)], limits.bytes),
+            Err(RecordFailure::TooLarge)
+        );
+        assert_eq!(
+            plan_chunk_stream(&[f64::NAN], limits.bytes),
+            Err(RecordFailure::Encoder)
+        );
+        assert_eq!(
+            plan_chunk_stream(&[100.0, 161.0], limits.bytes),
+            Ok(261)
+        );
+
+        let expected = finish_recording(&webm, short_ok, &meter, false, false).unwrap();
+        let mut stream =
+            matrix_rat_engine::engine::WebmOpusStream::new(short_ok.bytes, short_ok.bytes, webm.len());
+        for chunk in webm.chunks(37) {
+            stream.push(chunk).unwrap();
+        }
+        let remuxed = stream.finish(false).unwrap();
+        let streamed = finish_remuxed(remuxed, short_ok, &meter, false).unwrap();
+        assert_eq!(streamed.bytes(), expected.bytes());
+        assert_eq!(streamed.duration, expected.duration);
+        assert_eq!(streamed.waveform, expected.waveform);
     }
 
     const CHROMIUM_WEBM_300MS_HEX: &str = "\

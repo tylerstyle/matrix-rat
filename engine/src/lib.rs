@@ -151,7 +151,7 @@ pub mod engine {
         scaled as scale_voice_level,
     };
     pub use crate::audio::webm_opus::{
-        RemuxError, Remuxed, remux_bounded as remux_webm_opus,
+        RemuxError, Remuxed, WebmOpusStream, remux_bounded as remux_webm_opus,
         remux_salvage_bounded as remux_webm_opus_salvage,
     };
     pub use crate::composer::floor_grapheme;

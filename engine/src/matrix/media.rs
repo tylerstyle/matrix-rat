@@ -54,8 +54,13 @@ const DECRYPT_CHUNK: usize = 512 * 1024;
 const SMALL_FILE: u64 = 256 * 1024;
 /// How much is read of a file that was said to be small before giving that up.
 const SMALL_FILE_LIMIT: u64 = 1024 * 1024;
-/// An avatar larger than this is not worth showing in two cells.
-const AVATAR_DOWNLOAD: u64 = 2 * 1024 * 1024;
+/// An avatar larger than this is not worth showing in two cells. Tighter on wasm32 (`1 MiB`,
+/// `images M3`) to bound un-thumbnailed fallback avatar download memory.
+const AVATAR_DOWNLOAD: u64 = if cfg!(target_family = "wasm") {
+    1024 * 1024
+} else {
+    2 * 1024 * 1024
+};
 /// Nor is a custom emoji; its thumbnail is a few kB.
 #[cfg(not(target_family = "wasm"))]
 const EMOTE_DOWNLOAD: u64 = 1024 * 1024;
@@ -902,7 +907,7 @@ struct BrowserAvatarPayload {
 
 #[cfg(any(target_family = "wasm", test))]
 fn validate_browser_avatar(bytes: Vec<u8>) -> Result<BrowserAvatarPayload, String> {
-    let header = images::check_browser_bitmap_header(&bytes)?;
+    let header = images::check_browser_avatar_header(&bytes)?;
     Ok(BrowserAvatarPayload {
         bytes,
         mime: header.mime,
@@ -2606,8 +2611,13 @@ mod tests {
         assert_eq!(ok.original, (96, 96));
         assert_eq!(ok.bytes, hdr);
 
-        // Non-image junk and oversized headers (> BROWSER_BITMAP limit) are rejected.
+        // Non-image junk and decompression-bomb headers (e.g. 7000×7000 PNG = 49 MP,
+        // `images H1`) are rejected at the header before any browser decode runs.
         assert!(validate_browser_avatar(b"not an image".to_vec()).is_err());
+        let mut bomb = hdr.clone();
+        bomb[16..20].copy_from_slice(&7_000u32.to_be_bytes());
+        bomb[20..24].copy_from_slice(&7_000u32.to_be_bytes());
+        assert!(validate_browser_avatar(bomb).is_err());
         let mut huge = hdr;
         huge[16..20].copy_from_slice(&20_000u32.to_be_bytes());
         huge[20..24].copy_from_slice(&20_000u32.to_be_bytes());
@@ -3089,6 +3099,36 @@ mod tests {
             hits.load(Ordering::SeqCst),
             0,
             "local send-queue URIs must never trigger HTTP requests"
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_emote_rejects_invalid_mxc_without_network_request() {
+        let (server, hits, _) = mock_media_server(Vec::new(), None).await;
+        let client = Client::builder()
+            .homeserver_url(server.uri())
+            .build()
+            .await
+            .unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let media = Media::new(client, tx);
+        media.fetch_emote("https://example.invalid/not-mxc".to_owned());
+        let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("emote reply should arrive immediately")
+            .expect("channel open");
+        assert!(
+            matches!(
+                event,
+                MatrixEvent::EmotePicture { ref url, result: Err(ref msg) }
+                    if url == "https://example.invalid/not-mxc" && msg == FAILED
+            ),
+            "expected EmotePicture Err(FAILED), got {event:?}"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "invalid emote mxc must not hit the homeserver"
         );
     }
 

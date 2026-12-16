@@ -121,6 +121,16 @@ impl DecodeLimits {
         too_large_reason: "too large to show here",
     };
 
+    /// Browser header limits for avatars (`images H1`): prevents multi-hundred-megabyte
+    /// decompression bombs (e.g. a 7000×7000 PNG) when a server omits thumbnails while
+    /// still accepting un-thumbnailed phone/desktop profile photos up to 4096 px / 4 MP.
+    pub const BROWSER_AVATAR: Self = Self {
+        max_side: 4096,
+        max_pixels: 4_194_304,
+        max_alloc: u64::MAX,
+        too_large_reason: "too large to show here",
+    };
+
     #[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
     pub const fn for_target() -> Self {
         if cfg!(target_family = "wasm") {
@@ -164,6 +174,55 @@ pub struct BrowserImageHeader {
 /// dimensions against [`DecodeLimits::BROWSER_BITMAP`] before handing compressed bytes to
 /// the browser's `createImageBitmap`.
 pub fn check_browser_bitmap_header(bytes: &[u8]) -> Result<BrowserImageHeader, String> {
+    check_browser_header_with_limits(bytes, DecodeLimits::BROWSER_BITMAP, true)
+}
+
+/// Reads only the image header (zero pixel allocation) and validates format and
+/// dimensions against [`DecodeLimits::BROWSER_AVATAR`] (`<= 4096 px`, `<= 4 MP`) before
+/// handing compressed avatar bytes to browser `<img>` or `DownscaleAvatar` (`images H1`).
+/// Refuses HEIF avatars because Chrome/Firefox cannot decode HEIC in `<img>`.
+#[cfg(any(target_family = "wasm", test))]
+pub fn check_browser_avatar_header(bytes: &[u8]) -> Result<BrowserImageHeader, String> {
+    check_browser_header_with_limits(bytes, DecodeLimits::BROWSER_AVATAR, false)
+}
+
+/// Returns `true` if `bytes` is a PNG containing an `acTL` (APNG animation control) chunk
+/// before `IDAT`. Used to freeze animated PNG avatars to frame 0 (`images L5`).
+pub fn is_animated_png(bytes: &[u8]) -> bool {
+    const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.len() < 8 || &bytes[..8] != PNG_SIG {
+        return false;
+    }
+    let mut pos = 8usize;
+    while pos.saturating_add(12) <= bytes.len() {
+        let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+            as usize;
+        let kind = &bytes[pos + 4..pos + 8];
+        if kind == b"acTL" {
+            return true;
+        }
+        if kind == b"IDAT" || kind == b"IEND" {
+            return false;
+        }
+        let Some(next) = pos
+            .checked_add(12)
+            .and_then(|after_hdr| after_hdr.checked_add(len))
+        else {
+            return false;
+        };
+        if next > bytes.len() {
+            return false;
+        }
+        pos = next;
+    }
+    false
+}
+
+fn check_browser_header_with_limits(
+    bytes: &[u8],
+    limits: DecodeLimits,
+    allow_heif: bool,
+) -> Result<BrowserImageHeader, String> {
     let kind = imagesize::image_type(bytes).map_err(|err| match err {
         imagesize::ImageError::NotSupported => "not a picture this app can read".to_owned(),
         imagesize::ImageError::CorruptedImage | imagesize::ImageError::IoError(_) => {
@@ -182,7 +241,9 @@ pub fn check_browser_bitmap_header(bytes: &[u8]) -> Result<BrowserImageHeader, S
         imagesize::ImageType::Webp => "image/webp",
         imagesize::ImageType::Bmp => "image/bmp",
         imagesize::ImageType::Heif(imagesize::Compression::Av1) => "image/avif",
-        imagesize::ImageType::Heif(imagesize::Compression::Hevc | imagesize::Compression::Jpeg) => {
+        imagesize::ImageType::Heif(imagesize::Compression::Hevc | imagesize::Compression::Jpeg)
+            if allow_heif =>
+        {
             "image/heif"
         }
         _ => return Err("not a picture this app can read".to_owned()),
@@ -202,7 +263,7 @@ pub fn check_browser_bitmap_header(bytes: &[u8]) -> Result<BrowserImageHeader, S
     })?;
 
     let (Ok(w), Ok(h)) = (u32::try_from(size.width), u32::try_from(size.height)) else {
-        return Err(DecodeLimits::BROWSER_BITMAP.too_large_reason.to_owned());
+        return Err(limits.too_large_reason.to_owned());
     };
     if w == 0 || h == 0 {
         return Err("the file is damaged".to_owned());
@@ -213,8 +274,8 @@ pub fn check_browser_bitmap_header(bytes: &[u8]) -> Result<BrowserImageHeader, S
     } else {
         (w, h)
     };
-    if DecodeLimits::BROWSER_BITMAP.exceeds_dimensions(w, h) {
-        return Err(DecodeLimits::BROWSER_BITMAP.too_large_reason.to_owned());
+    if limits.exceeds_dimensions(w, h) {
+        return Err(limits.too_large_reason.to_owned());
     }
     let oriented_dimensions = if swaps_axes { (h, w) } else { (w, h) };
     Ok(BrowserImageHeader {
@@ -1992,5 +2053,44 @@ mod tests {
         assert_eq!(fit_within((3024, 4032), (160, 120)), (90, 120));
         assert_eq!(fit_within((10_000, 1), (160, 120)), (160, 1));
         assert_eq!(fit_within((1, 10_000), (160, 120)), (1, 120));
+    }
+
+    #[test]
+    fn browser_avatar_header_rejects_decompression_bombs_and_heif_and_detects_apng() {
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&1920u32.to_be_bytes());
+        png.extend_from_slice(&1080u32.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0]);
+        png.extend_from_slice(&[0; 4]);
+        let ok = check_browser_avatar_header(&png).expect("1080p un-thumbnailed avatar accepted");
+        assert_eq!(ok.dimensions, (1920, 1080));
+        assert!(!is_animated_png(&png));
+
+        // 7000×7000 PNG decompression bomb (49 MP -> ~200 MB RGBA) is refused at header.
+        let mut bomb = png.clone();
+        bomb[16..20].copy_from_slice(&7_000u32.to_be_bytes());
+        bomb[20..24].copy_from_slice(&7_000u32.to_be_bytes());
+        assert_eq!(
+            check_browser_avatar_header(&bomb).err().as_deref(),
+            Some("too large to show here")
+        );
+
+        // APNG (`acTL` chunk before `IDAT`) is detected so it can be frozen to frame 0.
+        let mut apng = png.clone();
+        apng.extend_from_slice(&8u32.to_be_bytes());
+        apng.extend_from_slice(b"acTL");
+        apng.extend_from_slice(&[0; 8]);
+        apng.extend_from_slice(&[0; 4]);
+        assert!(is_animated_png(&apng));
+
+        // `acTL` after `IDAT` is ignored (invalid APNG); static PNG stays false.
+        let mut static_png = png;
+        static_png.extend_from_slice(&0u32.to_be_bytes());
+        static_png.extend_from_slice(b"IDAT");
+        static_png.extend_from_slice(&[0; 4]);
+        assert!(!is_animated_png(&static_png));
     }
 }
