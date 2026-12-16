@@ -1458,7 +1458,9 @@ mod tests {
             sent.push(cmd);
         }
         assert!(
-            !sent.iter().any(|c| matches!(c, MatrixCmd::SaveDraft { .. })),
+            !sent
+                .iter()
+                .any(|c| matches!(c, MatrixCmd::SaveDraft { .. })),
             "abandon_worker must NOT queue SaveDraft: {sent:?}"
         );
         assert!(

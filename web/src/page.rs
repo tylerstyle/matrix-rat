@@ -26,8 +26,7 @@ pub const WAITING_TIMED_OUT: &str = "The other tab or window did not release the
 pub const RETRY: &str = "Retry";
 pub const CANCEL: &str = "Cancel";
 /// Shown when the user cancels a timed-out takeover (`L2`): plain stopped state with Reload.
-pub const TAKEOVER_CANCELLED: &str =
-    "Takeover cancelled; this page stopped. Reload to try again.";
+pub const TAKEOVER_CANCELLED: &str = "Takeover cancelled; this page stopped. Reload to try again.";
 /// Said by the page that was taken over from, which runs nothing more.
 pub const TAKEN_OVER: &str = "matrix-rat was opened in another tab or window; this page \
      stopped. Reload to use it here.";

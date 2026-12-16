@@ -118,10 +118,8 @@ fn clear_overlay_button_handlers() {
             if let Ok(mut cell) = cell.try_borrow_mut()
                 && let Some((el, handler)) = cell.take()
             {
-                let _ = el.remove_event_listener_with_callback(
-                    "click",
-                    handler.as_ref().unchecked_ref(),
-                );
+                let _ = el
+                    .remove_event_listener_with_callback("click", handler.as_ref().unchecked_ref());
             }
         });
     }
@@ -375,7 +373,8 @@ fn attach_overlay_button(
 /// The overlay's words and a button (`label`) that does `chosen`, once.
 pub(crate) fn show_choice(text: &str, label: &str, chosen: impl FnOnce() + 'static) {
     show_overlay(text, None);
-    if let Some(button) = attach_overlay_button("overlay-button", &OVERLAY_BUTTON_HANDLER, label, chosen)
+    if let Some(button) =
+        attach_overlay_button("overlay-button", &OVERLAY_BUTTON_HANDLER, label, chosen)
         && let Some(button) = button.dyn_ref::<HtmlElement>()
     {
         focus_no_scroll(button);

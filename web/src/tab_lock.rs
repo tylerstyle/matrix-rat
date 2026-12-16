@@ -439,7 +439,11 @@ pub fn peer_owner_stolen(own_id: &str, stored_owner: Option<&str>) -> bool {
 /// Whether an unacknowledged `steal` (no `stopping`/`stopped` within `PEER_STEAL_ACK_MS`)
 /// should offer Retry rather than starting concurrently (`L1`): returns `true` whenever
 /// another tab still holds a fresh `mr.tab_owner` heartbeat.
-pub fn peer_unacked_steal_should_retry(own_id: &str, stored_owner: Option<&str>, now_ms: f64) -> bool {
+pub fn peer_unacked_steal_should_retry(
+    own_id: &str,
+    stored_owner: Option<&str>,
+    now_ms: f64,
+) -> bool {
     has_fresh_peer_owner(own_id, stored_owner, now_ms)
 }
 
@@ -620,7 +624,10 @@ mod tests {
 
         // L1 heartbeat format/parse, fresh-owner probe, unacked-steal retry, and Nit 5 own-owner check.
         let hb_a = format_peer_owner(&tab_a, 100_000.0);
-        assert_eq!(parse_peer_owner(&hb_a), Some((tab_a.as_str(), Some(100_000))));
+        assert_eq!(
+            parse_peer_owner(&hb_a),
+            Some((tab_a.as_str(), Some(100_000)))
+        );
         assert!(is_own_peer_owner(&tab_a, Some(&hb_a)));
         assert!(!is_own_peer_owner(&tab_b, Some(&hb_a)));
         assert!(!peer_owner_stolen(&tab_a, Some(&hb_a)));
@@ -628,12 +635,20 @@ mod tests {
 
         // Fresh heartbeat from Tab A makes Tab B detect owner AND retry on unacked steal.
         assert!(has_fresh_peer_owner(&tab_b, Some(&hb_a), 105_000.0));
-        assert!(peer_unacked_steal_should_retry(&tab_b, Some(&hb_a), 110_000.0));
+        assert!(peer_unacked_steal_should_retry(
+            &tab_b,
+            Some(&hb_a),
+            110_000.0
+        ));
         // Own heartbeat never blocks self.
         assert!(!has_fresh_peer_owner(&tab_a, Some(&hb_a), 105_000.0));
         // Stale heartbeat (> 10 s old) lets Tab B proceed cleanly.
         assert!(!has_fresh_peer_owner(&tab_b, Some(&hb_a), 110_001.0));
-        assert!(!peer_unacked_steal_should_retry(&tab_b, Some(&hb_a), 120_000.0));
+        assert!(!peer_unacked_steal_should_retry(
+            &tab_b,
+            Some(&hb_a),
+            120_000.0
+        ));
         // Corrupt/hostile mr.tab_owner values are rejected safely.
         assert_eq!(parse_peer_owner("@alice:evil.org:100"), None);
         assert_eq!(parse_peer_owner(&format!("{tab_a}:notanumber")), None);
