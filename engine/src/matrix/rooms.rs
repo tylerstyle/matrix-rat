@@ -28,6 +28,7 @@ use super::paging::{self, PageError, Paging};
 use super::safety::{IgnoredSet, is_ignored_in};
 use super::{BigUploadCmd, DetachedTimeline, MatrixCmd, MatrixEvent, SdkResult, drafts, threads};
 use crate::format::Outgoing;
+use crate::locks::lock_or_recover;
 use crate::logsafe;
 use crate::model::ItemRef;
 use crate::rt::{self, JoinHandle};
@@ -2011,10 +2012,7 @@ impl Timelines {
                         timeline.room().send_queue().set_enabled(true);
                     }
                     if let ItemRef::Event(id) = item {
-                        cache
-                            .lock()
-                            .expect("pinned cache poisoned")
-                            .invalidate_room_event(&rid, &id);
+                        lock_or_recover(&cache).invalidate_room_event(&rid, &id);
                     }
                     Ok(())
                 })

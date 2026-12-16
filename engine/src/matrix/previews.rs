@@ -17,6 +17,7 @@ use tokio::sync::Semaphore;
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::MatrixEvent;
+use crate::locks::lock_or_recover;
 use crate::previews::Raw;
 use crate::rt::{self, JoinSet};
 
@@ -50,7 +51,7 @@ impl Previews {
         let client = self.client.clone();
         let events = self.events.clone();
         let slots = self.slots.clone();
-        let mut fetches = self.fetches.lock().expect("not poisoned");
+        let mut fetches = lock_or_recover(&self.fetches);
         // Forget the ones that are done.
         while fetches.try_join_next().is_some() {}
         fetches.spawn(async move {

@@ -28,6 +28,7 @@ use crate::images::{
     self, AVATAR_PIXELS, BROWSER_FULL_PIXELS, BROWSER_THUMBNAIL_PIXELS, Decoded, EMOTE_PIXELS,
     FULL_PIXELS, MAX_DOWNLOAD, THUMBNAIL_PIXELS, human_size_down, human_size_up,
 };
+use crate::locks::lock_or_recover;
 use crate::model::{Attachment, MediaRef};
 use crate::rt::{self, JoinSet};
 
@@ -120,14 +121,14 @@ impl Media {
         max_pixels: Option<(u32, u32)>,
     ) {
         let id = (key, full);
-        if !self.busy.lock().expect("not poisoned").insert(id.clone()) {
+        if !lock_or_recover(&self.busy).insert(id.clone()) {
             return;
         }
         let client = self.client.clone();
         let events = self.events.clone();
         let busy = self.busy.clone();
         let slots = self.slots.clone();
-        let mut fetches = self.fetches.lock().expect("not poisoned");
+        let mut fetches = lock_or_recover(&self.fetches);
         // Forget the ones that are done.
         while fetches.try_join_next().is_some() {}
         fetches.spawn(async move {
@@ -143,7 +144,7 @@ impl Media {
                     }
                 }
                 .await;
-                busy.lock().expect("not poisoned").remove(&id);
+                lock_or_recover(&busy).remove(&id);
                 let (key, full) = id;
                 MatrixEvent::Image { key, full, result }
             };
@@ -158,7 +159,7 @@ impl Media {
                     }
                 }
                 .await;
-                busy.lock().expect("not poisoned").remove(&id);
+                lock_or_recover(&busy).remove(&id);
                 let (key, full) = id;
                 match loaded {
                     Ok(payload) => MatrixEvent::ImageBytes {
@@ -186,7 +187,7 @@ impl Media {
     /// [`MatrixEvent::Avatar`]. `url` is its `mxc://` address.
     pub fn fetch_avatar(&self, url: String) {
         let id = (format!("avatar {url}"), false);
-        if !self.busy.lock().expect("not poisoned").insert(id.clone()) {
+        if !lock_or_recover(&self.busy).insert(id.clone()) {
             return;
         }
         let client = self.client.clone();
@@ -197,7 +198,7 @@ impl Media {
         let slots = self.avatar_slots.clone();
         #[cfg(target_family = "wasm")]
         let decode_slot = self.decode_slot.clone();
-        let mut fetches = self.fetches.lock().expect("not poisoned");
+        let mut fetches = lock_or_recover(&self.fetches);
         while fetches.try_join_next().is_some() {}
         fetches.spawn(async move {
             let result = async {
@@ -212,7 +213,7 @@ impl Media {
                 }
             }
             .await;
-            busy.lock().expect("not poisoned").remove(&id);
+            lock_or_recover(&busy).remove(&id);
             let _ = events.send(MatrixEvent::Avatar { url, result });
         });
     }
@@ -229,7 +230,7 @@ impl Media {
             return;
         }
         let id = (format!("emote {url}"), false);
-        if !self.busy.lock().expect("not poisoned").insert(id.clone()) {
+        if !lock_or_recover(&self.busy).insert(id.clone()) {
             return;
         }
         let client = self.client.clone();
@@ -240,7 +241,7 @@ impl Media {
         let slots = self.emote_slots.clone();
         #[cfg(target_family = "wasm")]
         let decode_slot = self.decode_slot.clone();
-        let mut fetches = self.fetches.lock().expect("not poisoned");
+        let mut fetches = lock_or_recover(&self.fetches);
         while fetches.try_join_next().is_some() {}
         fetches.spawn(async move {
             let result = async {
@@ -255,7 +256,7 @@ impl Media {
                 }
             }
             .await;
-            busy.lock().expect("not poisoned").remove(&id);
+            lock_or_recover(&busy).remove(&id);
             let _ = events.send(MatrixEvent::EmotePicture { url, result });
         });
     }
@@ -266,14 +267,14 @@ impl Media {
     /// [`MatrixEvent::FileSaved`].
     pub fn save(&self, file: Attachment, to: SaveTo, open: bool, max_bytes: Option<u64>) {
         let id = (format!("save {}", file.key), true);
-        if !self.busy.lock().expect("not poisoned").insert(id.clone()) {
+        if !lock_or_recover(&self.busy).insert(id.clone()) {
             return;
         }
         let client = self.client.clone();
         let events = self.events.clone();
         let busy = self.busy.clone();
         let save_slot = self.save_slot.clone();
-        let mut fetches = self.fetches.lock().expect("not poisoned");
+        let mut fetches = lock_or_recover(&self.fetches);
         while fetches.try_join_next().is_some() {}
         fetches.spawn(async move {
             let _slot = save_slot.acquire().await;
@@ -347,7 +348,7 @@ impl Media {
                 Ok(result) => result,
                 Err(_) => Err("the download took too long".to_owned()),
             };
-            busy.lock().expect("not poisoned").remove(&id);
+            lock_or_recover(&busy).remove(&id);
             let _ = events.send(MatrixEvent::FileSaved {
                 key: file.key,
                 open,
@@ -386,7 +387,7 @@ impl Media {
     pub fn fetch_audio(&self, id: u64, file: Attachment, dir: Option<PathBuf>) {
         let client = self.client.clone();
         let events = self.events.clone();
-        let mut audio = self.audio.lock().expect("not poisoned");
+        let mut audio = lock_or_recover(&self.audio);
         audio.abort_all();
         while audio.try_join_next().is_some() {}
         audio.spawn(async move {
@@ -406,7 +407,7 @@ impl Media {
 
     /// Gives up the download of the sound to play, if one is on its way.
     pub fn cancel_audio(&self) {
-        self.audio.lock().expect("not poisoned").abort_all();
+        lock_or_recover(&self.audio).abort_all();
     }
 
     /// Downloads and decrypts a video into memory for browser playback (at most
@@ -415,7 +416,7 @@ impl Media {
     pub fn fetch_video(&self, id: u64, file: Attachment, max_bytes: u64) {
         let client = self.client.clone();
         let events = self.events.clone();
-        let mut video = self.video.lock().expect("not poisoned");
+        let mut video = lock_or_recover(&self.video);
         video.abort_all();
         while video.try_join_next().is_some() {}
         video.spawn(async move {
@@ -431,7 +432,7 @@ impl Media {
 
     /// Gives up the download of the video to play, if one is on its way.
     pub fn cancel_video(&self) {
-        self.video.lock().expect("not poisoned").abort_all();
+        lock_or_recover(&self.video).abort_all();
     }
 }
 
@@ -460,7 +461,7 @@ impl Media {
     pub fn fetch_speech(&self, id: u64, file: Attachment, dir: PathBuf) {
         let client = self.client.clone();
         let events = self.events.clone();
-        let mut speech = self.speech.lock().expect("not poisoned");
+        let mut speech = lock_or_recover(&self.speech);
         let (tasks, handles) = &mut *speech;
         while tasks.try_join_next().is_some() {}
         handles.retain(|_, handle| !handle.is_finished());
@@ -477,7 +478,7 @@ impl Media {
     /// Gives up the download of the sound to transcribe with this number, if it is on
     /// its way.
     pub fn cancel_speech(&self, id: u64) {
-        let mut speech = self.speech.lock().expect("not poisoned");
+        let mut speech = lock_or_recover(&self.speech);
         if let Some(handle) = speech.1.remove(&id) {
             handle.abort();
         }
@@ -1841,6 +1842,46 @@ mod tests {
             "nothing is left"
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A panic while a lock of `Media` was held (a decoder's, say) used to make every
+    /// later fetch panic on the poisoned lock: no picture, avatar or sound loaded again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fetches_go_on_after_a_panic_poisoned_the_locks() {
+        use matrix_sdk::ruma::mxc_uri;
+
+        let client = serve(Arc::default()).await;
+        let (events, mut answers) = tokio::sync::mpsc::unbounded_channel();
+        let media = Media::new(client, events);
+        crate::locks::poison(&media.busy);
+        crate::locks::poison(&media.fetches);
+        crate::locks::poison(&media.audio);
+        crate::locks::poison(&media.video);
+        crate::locks::poison(&media.speech);
+        let missing = MediaRef {
+            full: MediaSource::Plain(mxc_uri!("mxc://example.org/missing").to_owned()),
+            thumbnail: None,
+        };
+        // Twice: the first fetch must also take its key out of `busy` again, or the
+        // second would never be asked.
+        for _ in 0..2 {
+            media.fetch("pic".to_owned(), missing.clone(), None, true, None);
+            let answer = tokio::time::timeout(Duration::from_secs(10), answers.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            match answer {
+                MatrixEvent::Image {
+                    full: true,
+                    result: Err(_),
+                    ..
+                } => {}
+                other => panic!("{}", other.describe()),
+            }
+        }
+        media.cancel_audio();
+        media.cancel_video();
+        media.cancel_speech(1);
     }
 
     #[tokio::test(flavor = "multi_thread")]
