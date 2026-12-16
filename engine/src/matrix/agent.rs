@@ -557,10 +557,16 @@ async fn watch_timeline(
             diff.apply(&mut items);
         }
     }
-    // A timeline the SDK opens with much of the room in it (while something else
-    // follows the room, its cache is not trimmed) is not opened anew at once again.
-    let keep = keep.max(2 * items.len());
+    let keep = kept(keep, items.len());
     Ok(follow(items, changes, &own, ignored, keep, tell).await)
+}
+
+/// How many items a timeline opened with `opened` of them may grow to before it is let
+/// go of: `keep`, or twice what it was opened with. A timeline the SDK opens with much
+/// of the room in it (while something else follows the room, its cache is not
+/// trimmed) is not opened anew at once again.
+fn kept(keep: usize, opened: usize) -> usize {
+    keep.max(opened.saturating_mul(2))
 }
 
 /// How following a watched room's timeline came to an end.
@@ -1454,6 +1460,15 @@ mod tests {
         );
         let told: Vec<_> = told.iter().map(|messages| said(messages)).collect();
         assert_eq!(told, [vec![], vec![("$a", "hello")]]);
+    }
+
+    /// A timeline is kept to twice what it was opened with, and so much as can be
+    /// counted at most.
+    #[test]
+    fn a_timeline_is_kept_to_twice_what_it_was_opened_with() {
+        assert_eq!(kept(2000, 10), 2000);
+        assert_eq!(kept(2000, 1500), 3000);
+        assert_eq!(kept(2000, usize::MAX), usize::MAX);
     }
 
     /// Of a timeline that holds more than a look takes in, only its newest part is
