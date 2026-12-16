@@ -505,6 +505,46 @@ pub(super) fn wrap_choice(mark: &str, text: &str, room: usize) -> Vec<(String, S
         .collect()
 }
 
+/// Draws `line` on the first row of `area`, each span starting where the one before it
+/// ended on the screen. ratatui's own drawing of a `Line` moves on by `Span::width`,
+/// which takes some neighbours as one column that are drawn in two (Arabic lam-alef,
+/// letters with a joiner between them; see [`crate::text::width`]): the next span
+/// covered the end of the one before, and sat left of where its clicks were taken.
+/// Lines aligned to the centre or the right that do not fit are left to ratatui, which
+/// cuts them from the left.
+pub(crate) fn draw_line(buffer: &mut ratatui::buffer::Buffer, area: Rect, line: &Line<'_>) {
+    use ratatui::layout::Alignment;
+    use ratatui::widgets::Widget;
+    let area = area.intersection(buffer.area);
+    if area.is_empty() {
+        return;
+    }
+    let area = Rect { height: 1, ..area };
+    let width = crate::text::line_width(line);
+    if width == 0 {
+        return;
+    }
+    let room = usize::from(area.width);
+    let indent = match line.alignment {
+        Some(Alignment::Left) | None => 0,
+        _ if width > room => {
+            line.render(area, buffer);
+            return;
+        }
+        Some(Alignment::Center) => (room - width) / 2,
+        Some(Alignment::Right) => room - width,
+    };
+    // As ratatui does: the line's own style under all of the row, then each span's.
+    buffer.set_style(area, line.style);
+    let indent = u16::try_from(indent).unwrap_or(area.width);
+    buffer.set_line(
+        area.x.saturating_add(indent),
+        area.y,
+        line,
+        area.width.saturating_sub(indent),
+    );
+}
+
 /// The bordered frame of a pane. The digit in the title is its `Alt-<n>` shortcut.
 fn pane_block(app: &App, pane: Pane, title: &str) -> Block<'static> {
     let focused = app.focus == pane;
@@ -535,6 +575,40 @@ mod tests {
     use crate::action::{Action, Pane};
     use crate::app::App;
     use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
+
+    /// Each span starts where the one before it ended on the screen, also after "لا",
+    /// which ratatui's `Line` counts as one column; the line's style is under all of the
+    /// row, and a centred line is centred by the columns it takes.
+    #[test]
+    fn a_line_is_drawn_span_after_span_by_the_cells_they_take() {
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::Rect;
+        use ratatui::style::{Color, Style};
+        use ratatui::text::{Line, Span};
+        let cells = |buffer: &Buffer| -> Vec<String> {
+            buffer
+                .content()
+                .iter()
+                .map(|cell| cell.symbol().to_owned())
+                .collect()
+        };
+        let area = Rect::new(0, 0, 6, 1);
+        let line =
+            Line::from(vec![Span::raw("لا"), Span::raw("x")]).style(Style::new().bg(Color::Red));
+        let mut buffer = Buffer::empty(area);
+        super::draw_line(&mut buffer, area, &line);
+        assert_eq!(cells(&buffer), ["ل", "ا", "x", " ", " ", " "]);
+        assert!(buffer.content().iter().all(|cell| cell.bg == Color::Red));
+        let mut buffer = Buffer::empty(area);
+        super::draw_line(&mut buffer, area, &line.clone().centered());
+        assert_eq!(cells(&buffer), [" ", "ل", "ا", "x", " ", " "]);
+        // Cut where the buffer ends; an area outside it draws nothing.
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 2, 1));
+        super::draw_line(&mut buffer, Rect::new(0, 0, 9, 3), &line);
+        assert_eq!(cells(&buffer), ["ل", "ا"]);
+        super::draw_line(&mut buffer, Rect::new(5, 5, 9, 3), &line);
+        assert_eq!(cells(&buffer), ["ل", "ا"]);
+    }
 
     fn key(code: KeyCode) -> InputEvent {
         key_mod(code, KeyModifiers::NONE)
