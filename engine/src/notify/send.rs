@@ -385,12 +385,13 @@ fn desktop_notification(prepared: &PreparedDesktop) -> notify_rust::Notification
 }
 
 async fn show_desktop(job: DesktopJob, clickable: &mut Clickable) {
-    let prepared = prepare_desktop(&job);
-    let notification = desktop_notification(&prepared);
-    if clickable.service_stuck() {
-        tracing::debug!("the notification service does not answer: notification dropped");
+    // Before its picture is made: nothing is written for a notification not sent.
+    if clickable.resting() {
+        tracing::debug!("the notification service is not tried now: notification dropped");
         return;
     }
+    let prepared = prepare_desktop(&job);
+    let notification = desktop_notification(&prepared);
     clickable.show(&notification, job.click).await;
 }
 
@@ -521,6 +522,16 @@ impl Clickable {
     fn service_stuck(&self) -> bool {
         self.stuck
             .is_some_and(|since| since.elapsed() < RETRY_AFTER)
+    }
+
+    /// Nothing is sent now: the service did not answer, or could not be reached, a
+    /// moment ago.
+    fn resting(&self) -> bool {
+        let unreachable = match &self.link {
+            Link::Down(Some(since)) => since.elapsed() < RETRY_AFTER,
+            Link::Untried | Link::Down(None) | Link::Up(_) => false,
+        };
+        self.service_stuck() || unreachable
     }
 
     /// Shows a notification; with `click`, and a service that knows actions, as one
@@ -1165,6 +1176,38 @@ mod tests {
         assert!(!shown);
         assert!(started.elapsed() < CALL_PATIENCE + Duration::from_secs(5));
         assert!(clickable.service_stuck());
+    }
+
+    /// Review L2: while the service is not tried, a notification's picture is not made
+    /// either (encoded, written, and taking a place in the cache of icons). Before, it
+    /// was made and then dropped with the notification.
+    #[tokio::test]
+    async fn no_picture_is_made_for_a_notification_not_sent() {
+        let root = TempDir::new("icon-resting");
+        let dir = root.0.join("cache");
+        let cache = Arc::new(IconCache::new(dir.clone()));
+        let epoch = cache.epoch();
+        let with_picture = || DesktopJob {
+            preview: true,
+            icon: NotifyIcon::Tile {
+                ch: 'R',
+                bg: [40, 60, 120],
+                fg: [250, 250, 250],
+            },
+            cache: Some((Arc::clone(&cache), epoch)),
+            ..job("ann in Rust")
+        };
+        let mut stuck = Clickable::new(Some("unix:path=/nonexistent/matrix-rat-bus".into()));
+        stuck.stuck = Some(Instant::now());
+        show_desktop(with_picture(), &mut stuck).await;
+        let mut unreachable = Clickable::new(Some("unix:path=/nonexistent/matrix-rat-bus".into()));
+        unreachable.link = Link::Down(Some(Instant::now()));
+        show_desktop(with_picture(), &mut unreachable).await;
+        assert!(!dir.exists());
+        // Tried, the picture is made (and the bus is not there).
+        let mut nowhere = Clickable::new(Some("unix:path=/nonexistent/matrix-rat-bus".into()));
+        show_desktop(with_picture(), &mut nowhere).await;
+        assert!(dir.exists());
     }
 
     fn job(title: &str) -> DesktopJob {
