@@ -307,7 +307,9 @@ pub fn run_command(argv: &[String], file: &Path) -> io::Result<bool> {
 
 /// The whole round trip: the draft goes into a file in `dir`, `runner` runs the editor
 /// on it (see [`Editor::run`]), and what is left in the file, read up to [`MAX_TEXT`],
-/// is judged. The file is removed, except one longer than that: see [`edit_keeping`].
+/// is judged. The file is removed, except one longer than that: see [`edit_keeping`],
+/// which the app uses.
+#[cfg(test)]
 pub fn edit(
     request: &Request,
     dir: &Path,
@@ -316,7 +318,7 @@ pub fn edit(
     edit_keeping(request, dir, runner).0
 }
 
-/// [`edit`], and where a file longer than [`MAX_TEXT`] was kept. Such a file is not
+/// What `edit` does, and where a file longer than [`MAX_TEXT`] was kept. Such a file is not
 /// read, and not thrown away or cut either: the draft stays as it was
 /// ([`Failure::TooLarge`]), and the file stays with its folder, renamed so that no
 /// sweep takes it; the user is told where. An editor that could not be started left

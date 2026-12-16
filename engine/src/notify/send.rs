@@ -611,21 +611,22 @@ impl Clickable {
         // What `notify_rust` would send, with the same hints.
         let hints: std::collections::HashMap<&str, zbus::Variant<'_>> =
             notification.hints.iter().map(Into::into).collect();
+        let body = (
+            &notification.appname,
+            0u32,
+            &notification.icon,
+            &notification.summary,
+            &notification.body,
+            &notification.actions,
+            hints,
+            i32::from(notification.timeout),
+        );
         let call = live.connection.call_method(
             Some(SERVICE),
             SERVICE_PATH,
             Some(SERVICE),
             "Notify",
-            &(
-                &notification.appname,
-                0u32,
-                &notification.icon,
-                &notification.summary,
-                &notification.body,
-                &notification.actions,
-                hints,
-                i32::from(notification.timeout),
-            ),
+            &body,
         );
         let sent = within_patience(call)
             .await
