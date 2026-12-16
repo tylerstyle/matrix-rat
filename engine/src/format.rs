@@ -464,27 +464,32 @@ fn tighten_spoilers(text: &str) -> std::borrow::Cow<'_, str> {
     let code = crate::complete::code_mask(text, false);
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     // Lines of a table: every line of a block that has a delimiter row (|---|---|).
-    let content = |line: &str| -> String { line.trim().trim_start_matches(['>', ' ']).to_owned() };
+    fn content(line: &str) -> &str {
+        line.trim().trim_start_matches(['>', ' '])
+    }
     let is_delimiter_row = |line: &str| {
         let row = content(line);
         row.contains('-')
             && row.contains('|')
             && row.chars().all(|c| matches!(c, '|' | '-' | ':' | ' '))
     };
+    // One pass over the blocks (runs of lines that are not blank): walking out to the
+    // edges of its block from every delimiter row was quadratic in a block of them.
     let mut in_table = vec![false; lines.len()];
+    let mut block = 0;
+    let mut table = false;
     for (n, line) in lines.iter().enumerate() {
-        if is_delimiter_row(line) {
-            let blank = |i: usize| content(lines[i]).is_empty();
-            let mut first = n;
-            while first > 0 && !blank(first - 1) {
-                first -= 1;
+        if content(line).is_empty() {
+            if table && let Some(rows) = in_table.get_mut(block..n) {
+                rows.fill(true);
             }
-            let mut last = n;
-            while last + 1 < lines.len() && !blank(last + 1) {
-                last += 1;
-            }
-            in_table[first..=last].fill(true);
+            (block, table) = (n + 1, false);
+        } else {
+            table |= is_delimiter_row(line);
         }
+    }
+    if table && let Some(rows) = in_table.get_mut(block..) {
+        rows.fill(true);
     }
 
     let mut out = String::with_capacity(text.len());
@@ -857,6 +862,25 @@ mod tests {
         assert!(
             html.contains("<table>") && html.contains("<th>Key</th>"),
             "{html}"
+        );
+    }
+
+    /// Every delimiter row walked out to both edges of its block, so a block of them
+    /// (`|-|` lines, pasted or sent by an agent) took quadratic time on send.
+    #[test]
+    fn spoilers_after_a_block_of_many_delimiter_rows_are_tightened_in_one_pass() {
+        let rows = "|-|\n".repeat(200_000);
+        let started = crate::time::Instant::now();
+        let after = format!("{rows}\n|| x ||");
+        assert_eq!(tighten_spoilers(&after), format!("{rows}\n||x||"));
+        let inside = format!("{rows}|| x ||");
+        assert_eq!(tighten_spoilers(&inside), inside);
+        let elapsed = started.elapsed();
+        assert!(elapsed < std::time::Duration::from_secs(2), "{elapsed:?}");
+        // A table is the whole block around its delimiter row, not more.
+        assert_eq!(
+            tighten_spoilers("|| a ||\n\n|| b ||\n|-|\n|| c ||\n\n|| d ||"),
+            "||a||\n\n|| b ||\n|-|\n|| c ||\n\n||d||"
         );
     }
 
