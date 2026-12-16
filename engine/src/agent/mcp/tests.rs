@@ -1764,6 +1764,43 @@ async fn a_request_under_an_id_that_is_still_at_work_is_refused() {
     world.stop().await;
 }
 
+/// In a busy room a wait tells its progress as often as in a quiet one: what others
+/// say (which does not end the wait) does not put off the next notice.
+#[tokio::test]
+async fn a_wait_in_a_busy_room_tells_its_progress_on_time() {
+    let world = World::start("mcp-busy", Vec::new()).await;
+    let mut session = Session::start(world.socket(), Some(ANN));
+    let reads = world.reads();
+    let id = session
+        .ask(
+            "tools/call",
+            json!({
+                "name": "wait_for_message",
+                "arguments": { "timeout_seconds": 2 },
+                "_meta": { "progressToken": "tok-busy" }
+            }),
+        )
+        .await;
+    world.until_reads(reads + 1).await;
+    // Someone else speaks every 20 ms; the notices are due every 50 ms.
+    let chatter = async {
+        for n in 0u64.. {
+            world.post(message(&format!("$eve{n}"), EVE, "and another thing"));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let (answer, told) = tokio::select! {
+        answered = session.answer(id) => answered,
+        () = chatter => unreachable!("the chatter ends never"),
+    };
+    assert_eq!(answer["result"]["isError"], json!(false), "{answer}");
+    assert!(told.len() >= 10, "{} notices: {told:?}", told.len());
+    assert!(
+        told.iter()
+            .all(|notice| notice["method"] == "notifications/progress")
+    );
+}
+
 #[tokio::test]
 async fn a_wait_tells_that_it_is_waiting_and_can_be_cancelled() {
     let world = World::start("mcp-cancel", Vec::new()).await;

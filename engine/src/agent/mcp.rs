@@ -654,6 +654,7 @@ impl Server {
             self.saw_survivable
                 .store(true, std::sync::atomic::Ordering::Release);
         }
+        let began = Instant::now();
         let progress = Progress {
             token: params
                 .get("_meta")
@@ -662,7 +663,8 @@ impl Server {
                 .cloned(),
             out: out.clone(),
             every: self.progress,
-            began: Instant::now(),
+            began,
+            next: Mutex::new(began + self.progress),
         };
         match self.tool(params, &progress).await {
             Ok(Ok(payload)) => result_line(id, tool_result(&payload.to_string(), false)),
@@ -1372,6 +1374,10 @@ struct Progress {
     out: mpsc::Sender<String>,
     every: Duration,
     began: Instant,
+    /// When to tell next. Kept here, not in the waiting: a wait waits for the next
+    /// time anew after every message the room brings, and in a busy room it would
+    /// never come.
+    next: Mutex<Instant>,
 }
 
 impl Progress {
@@ -1380,7 +1386,9 @@ impl Progress {
         let Some(token) = &self.token else {
             return std::future::pending().await;
         };
-        tokio::time::sleep(self.every).await;
+        let next = *crate::locks::lock_or_recover(&self.next);
+        tokio::time::sleep_until(next).await;
+        *crate::locks::lock_or_recover(&self.next) = Instant::now() + self.every;
         let elapsed = (self.began.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
         let line = json!({
             "jsonrpc": "2.0",
