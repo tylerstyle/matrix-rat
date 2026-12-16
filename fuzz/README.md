@@ -25,7 +25,14 @@ Before a release every target runs for 30 minutes on the build machine. A findin
 copied into `regressions/<target>/`, and from then on the engine's tests replay it
 (`engine/src/fuzz_regressions.rs`) and fail until it is fixed. A finding that cannot be
 fixed at once is listed there in `OPEN`, with an ignored test of its own that says what it
-is; the fix removes both. To look at one finding:
+is; the fix removes both.
+
+`run.sh` exits with 1 when it found something new and with 3 when a run failed without a
+case that fails again (killed from outside, a flag or build it could not run, a fault that
+does not happen twice): such a run says nothing about the code, so look at its log in
+`work/<target>.log`. What a run leaves in `artifacts/<target>/` is removed when that target
+runs next. Its own tests (stand-ins for cargo and the targets, no Rust needed) run in the
+gate: `python3 -I -B fuzz/test_run.py`. To look at one finding:
 
 ```sh
 nix-shell fuzz/shell.nix --run 'cargo fuzz run --fuzz-dir fuzz --release --debug-assertions --sanitizer none <target> fuzz/regressions/<target>/<file>'

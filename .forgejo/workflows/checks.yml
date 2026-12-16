@@ -80,7 +80,7 @@ jobs:
           sh .forgejo/as-builder.sh cargo-deny --version
 
       # Before any crate code runs (it runs as builder, and could change builder's copy).
-      - name: web build, publish and release tool tests
+      - name: web build, publish, release and fuzz tool tests
         if: github.event_name != 'schedule'
         run: |
           set -eu
@@ -93,6 +93,7 @@ jobs:
           sh .forgejo/as-builder.sh cargo fetch --locked
           sh .forgejo/as-builder.sh python3 -I -B web/tools/test_tools.py
           sh .forgejo/as-builder.sh python3 -I -B .forgejo/test_release.py
+          sh .forgejo/as-builder.sh python3 -I -B fuzz/test_run.py
 
       - name: cargo fmt
         if: github.event_name != 'schedule'
