@@ -369,7 +369,7 @@ mod tests {
     #[cfg(not(target_family = "wasm"))]
     #[tokio::test]
     async fn unpanicked_suppresses_worker_panic_slot_during_poll() {
-        let saw_suppressed = Arc::new(AtomicBool::new(false));
+        let saw_suppressed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = Arc::clone(&saw_suppressed);
         let answer = unpanicked(
             async move {
