@@ -1063,7 +1063,12 @@ async fn commit_fresh_session<K: KeyringBackend>(
     let new_passphrase = generate_passphrase()?;
     let new_key = target.keyring_key(&paths.profile);
     let old = read_saved(paths);
-    let old_key = old.as_ref().map(|saved| saved_key(saved, &paths.profile));
+    // The keyring entry the old session keeps its passphrase in: none where its file
+    // holds it (an entry by that name is not the old session's to change).
+    let old_key = old
+        .as_ref()
+        .filter(|saved| saved.passphrase.is_none())
+        .map(|saved| saved_key(saved, &paths.profile));
     // Where the old store goes; with every name taken, nothing is changed.
     let aside = aside_for(paths)?;
     // A login that keeps its passphrase in a file writes over no entry. Where a copy
@@ -2265,6 +2270,48 @@ mod tests {
         assert_eq!(keyring.entries.lock().unwrap().len(), 1, "its entry stays");
         std::fs::write(aside.session_file(), kept).unwrap();
         assert!(!identity_in(&aside, &keyring, "DEV1").await.is_empty());
+        let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
+    }
+
+    /// A new login over a session without a store whose passphrase was in its file
+    /// deletes no keyring entry: the entry by that session's name is not one it used.
+    #[tokio::test]
+    async fn a_login_deletes_no_entry_the_session_it_replaces_did_not_use() {
+        let paths = temp_paths("fresh-file-entry");
+        let keyring = TestKeyring::default();
+        let old_target = logged_in_target("DEV0");
+        let old_entry = old_target.keyring_key(&paths.profile);
+        keyring
+            .entries
+            .lock()
+            .unwrap()
+            .insert(old_entry.clone(), "not the old session's".into());
+        let old = Saved {
+            homeserver: OFFLINE.into(),
+            passphrase: Some("in-the-file".into()),
+            soft_logout: false,
+            auth: SavedAuth::Reauth { target: old_target },
+            keyring_profile: None,
+        };
+        write_saved(&paths.session_file(), &old).unwrap();
+        assert!(!paths.store_dir().exists());
+        commit_fresh_session(
+            &paths,
+            logged_in("DEV1").await,
+            &WorkerOptions::agent(SecretStoreMode::Keyring),
+            &keyring,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            keyring
+                .entries
+                .lock()
+                .unwrap()
+                .get(&old_entry)
+                .map(String::as_str),
+            Some("not the old session's")
+        );
         let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
     }
 
