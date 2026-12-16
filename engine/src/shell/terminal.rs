@@ -837,6 +837,8 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     // converted videos created by this run.
     crate::audio::remove_leftovers(&paths.audio_dir());
     crate::transcode::remove_leftovers(&paths.video_dir());
+    // So do pictures pasted from the clipboard that a killed run left unsent.
+    crate::clipboard::remove_leftovers(&paths.compose_dir());
     app.set_audio_dir(paths.audio_dir());
     // The demo keeps no notes in a file, as it writes no settings.
     if !demo {
@@ -967,7 +969,9 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
             if let Some(request) = app.take_paste_request() {
                 // Off the UI thread: the tool may take its time (up to its limit), and the
                 // picture is decoded to check it. Messages and keys are handled meanwhile.
-                let dir = paths.runtime_dir.clone();
+                // The picture goes into the profile's private folder, swept at start and
+                // at the end.
+                let dir = paths.compose_dir();
                 let back = pasted.clone();
                 rt::spawn(async move {
                     let id = request.id;
@@ -1111,6 +1115,9 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
         Ok::<(), anyhow::Error>(())
     }
     .await;
+    // A clipboard tool (or ffmpeg asked what it can do) that still runs, on a blocking
+    // thread the runtime would wait for at its end, is killed now.
+    crate::clipboard::stop_tools();
     flush_images(&mut app, true);
     // What plays stops with the app, and its file goes; a player that does not end in
     // time is killed as its task is dropped.
@@ -1160,6 +1167,7 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     drop(app);
     crate::audio::remove_leftovers(&paths.audio_dir());
     crate::transcode::remove_leftovers(&paths.video_dir());
+    crate::clipboard::remove_leftovers(&paths.compose_dir());
     outcome
 }
 

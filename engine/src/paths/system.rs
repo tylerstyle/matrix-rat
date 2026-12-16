@@ -61,6 +61,9 @@ mod tests {
         assert_ne!(a.notify_icons_dir(), b.notify_icons_dir());
         assert_ne!(a.audio_dir(), b.audio_dir());
         assert!(a.audio_dir().starts_with(&a.runtime_dir));
+        assert_ne!(a.compose_dir(), b.compose_dir());
+        assert_ne!(a.compose_dir(), a.audio_dir());
+        assert!(a.compose_dir().starts_with(&a.runtime_dir));
         assert_ne!(a.video_dir(), b.video_dir());
         assert!(a.video_dir().starts_with(&a.data_dir));
         assert_ne!(a.agent_socket(), b.agent_socket());

@@ -28,7 +28,7 @@ use crate::images::human_size_down;
 use crate::upload::FALLBACK_LIMIT;
 
 #[cfg(not(target_family = "wasm"))]
-pub use system::{paste, run_tool, tools_from_env};
+pub use system::{paste, remove_leftovers, run_tool, stop_tools, tools_from_env};
 
 /// The desktop's clipboard tools.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -241,8 +241,9 @@ impl fmt::Debug for Ran {
     }
 }
 
-/// A pasted picture in a file of its own: owner-only, in the app's runtime folder, and
-/// gone when this is dropped (made and removed in [`system`]).
+/// A pasted picture in a file of its own: owner-only, in the profile's private folder of
+/// the app's runtime folder, and gone when this is dropped (made and removed in
+/// [`system`]); what a killed run left there is swept at the next start.
 pub struct TempPicture {
     path: PathBuf,
 }

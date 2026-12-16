@@ -734,14 +734,14 @@ There is no command that lists or removes profiles; a profile is its two folders
   for the picture: `wl-paste` from **wl-clipboard** on Wayland, else `xclip` on X11
   (install the one for your desktop; over SSH there is none to ask unless the X display
   is forwarded). PNG is taken if the clipboard offers it, else JPEG, WebP or GIF. The
-  picture is checked, put into a file readable by you only in
-  `$XDG_RUNTIME_DIR/matrix-rat/` (else under your state folder), named after the time in UTC
-  (`pasted-20261115-143012.png`, the name the room sees), and attached like a dropped
-  file: `Enter` sends it, its `✕` (or `Backspace` in an empty message) takes it off. The
-  file is removed once it is sent or taken off, and when matrix-rat ends (if it is
-  killed, the file stays behind in that private folder). The same size limit as for
-  other files applies, and a clipboard that does not answer within five seconds is given
-  up on.
+  picture is checked, put into a file readable by you only in the profile's private
+  folder in `$XDG_RUNTIME_DIR/matrix-rat/` (else under your state folder), named after the
+  time in UTC (`pasted-20261115-143012.png`, the name the room sees), and attached like a
+  dropped file: `Enter` sends it, its `✕` (or `Backspace` in an empty message) takes it
+  off. The file is removed once it is sent or taken off, and when matrix-rat ends (if it
+  is killed, the next start removes it). The same size limit as for other files applies,
+  and a clipboard that does not answer within five seconds is given up on (quitting does
+  not wait for it); what the clipboard tool starts ends with it.
 - **Code, the fine print** (how to use it: see [Code](#code) above): what `C` copies is
   the block's text as the sender wrote it, with its indentation and tabs and without the
   one newline that ends the block; control characters and text-direction marks are
