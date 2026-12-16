@@ -781,15 +781,16 @@ async fn closed_within(stream: &mut TcpStream, limit: Duration) -> bool {
         .is_ok()
 }
 
-/// A client that never finishes its request's headers, and a connection kept open and
-/// idle after its request, are closed once the header time is up: what the internet
-/// holds open costs a place for a while, not for good.
+/// A client that never finishes its request's headers, and one that sends nothing, are
+/// closed once the header time is up: what the internet holds open costs a place for
+/// a while, not for good. A connection carries one request: its answer says
+/// `Connection: close`, and the connection is closed after it at once.
 #[tokio::test]
-async fn unfinished_headers_and_idle_connections_are_closed_in_time() {
+async fn unfinished_headers_are_closed_in_time_and_a_connection_carries_one_request() {
     let service = PushService::start().await;
     let doors = Doors {
         connections: 8,
-        header: Duration::from_millis(300),
+        header: Duration::from_secs(1),
     };
     let gateway = Running::start_with(Allowlist::Local(service.port), doors).await;
     let address = gateway.base.trim_start_matches("http://").to_owned();
@@ -799,14 +800,26 @@ async fn unfinished_headers_and_idle_connections_are_closed_in_time() {
         .await
         .unwrap();
     let mut silent = TcpStream::connect(&address).await.unwrap();
-    let mut idle = TcpStream::connect(&address).await.unwrap();
-    idle.write_all(b"GET /nothing HTTP/1.1\r\nHost: gateway\r\n\r\n")
+    // Asked for one more, the connection is closed all the same, well before the
+    // header time is up.
+    let mut answered = TcpStream::connect(&address).await.unwrap();
+    answered
+        .write_all(b"GET /nothing HTTP/1.1\r\nHost: gateway\r\n\r\nGET /more HTTP/1.1\r\n")
         .await
         .unwrap();
-    let mut answer = [0u8; 12];
-    idle.read_exact(&mut answer).await.unwrap();
-    assert_eq!(&answer, b"HTTP/1.1 404");
-    for stream in [&mut unfinished, &mut silent, &mut idle] {
+    let mut answer = Vec::new();
+    tokio::time::timeout(
+        Duration::from_millis(500),
+        answered.read_to_end(&mut answer),
+    )
+    .await
+    .expect("closed after one answer")
+    .unwrap();
+    let answer = String::from_utf8_lossy(&answer).to_ascii_lowercase();
+    assert!(answer.starts_with("http/1.1 404"), "{answer}");
+    assert!(answer.contains("connection: close"), "{answer}");
+    assert_eq!(answer.matches("http/1.1").count(), 1, "{answer}");
+    for stream in [&mut unfinished, &mut silent] {
         assert!(closed_within(stream, Duration::from_secs(3)).await);
     }
     // And the gateway serves as before.

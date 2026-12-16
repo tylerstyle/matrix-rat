@@ -91,7 +91,7 @@ const DRAIN_TIME: Duration = Duration::from_secs(15);
 const ACCEPT_PAUSE: Duration = Duration::from_millis(200);
 
 /// The most a connection buffers of what comes in: the headers of a homeserver's
-/// request are a few hundred bytes, and the body is read on (hyper's least).
+/// request are a few hundred bytes, and the body is read on.
 const MAX_BUFFER: usize = 16 * 1024;
 
 /// Who gets in, and for how long: the gateway faces the internet.
@@ -99,8 +99,8 @@ const MAX_BUFFER: usize = 16 * 1024;
 struct Doors {
     /// Connections served at once; one more is closed at once, without a word.
     connections: usize,
-    /// How long a request's headers may take to arrive, and how long a connection
-    /// may sit idle between two requests. A homeserver sends its request at once.
+    /// How long a request's headers may take to arrive. A homeserver sends its request
+    /// at once. (A connection carries one request: none sits idle.)
     header: Duration,
 }
 
@@ -252,10 +252,10 @@ async fn serve(
     until_served(accept(listener, router(gateway), doors, stop), &stopping).await
 }
 
-/// Takes connections until `stop` ends and serves each with HTTP/1.1, as many at once
-/// as `doors` let in. A connection that sends no request in time (or never finishes
-/// its headers), or sits idle that long after one, is closed: what the internet
-/// holds open costs a place for a while, not for good. Once stopped, the connections
+/// Takes connections until `stop` ends and serves one HTTP/1.1 request on each, as
+/// many at once as `doors` let in. A connection that sends no request in time (or
+/// never finishes its headers) is closed: what the internet holds open costs a place
+/// for a while, not for good. Once stopped, the connections
 /// finish the request they are at and close; this ends when they all have.
 async fn accept(
     listener: TcpListener,
@@ -297,7 +297,13 @@ async fn accept(
         connections.spawn(async move {
             let _place = place;
             let mut http = http1::Builder::new();
+            // One request a connection, answered with `Connection: close`. Kept open,
+            // a connection would be closed by the gateway at some point while the
+            // homeserver (or a proxy before it) holds it for its next request, which
+            // then fails, and a notification is not sent again by every homeserver.
+            // A new connection costs little next to the push service's HTTPS.
             http.timer(TokioTimer::new())
+                .keep_alive(false)
                 .header_read_timeout(doors.header)
                 .max_buf_size(MAX_BUFFER);
             let connection = http.serve_connection(TokioIo::new(stream), service);
