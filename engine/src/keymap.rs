@@ -1096,6 +1096,15 @@ pub fn validate_binding(context: Context, code: KeyCode, mods: KeyModifiers) -> 
     Ok(())
 }
 
+/// What follows `name` and a dash at the start of `spec` (in any case), if a key follows.
+/// Not by slicing at the modifier's length: in `"alt-ü"` the fifth byte, where `"ctrl-"`
+/// would end, lies inside the `ü`.
+fn after_modifier<'a>(spec: &'a str, name: &str) -> Option<&'a str> {
+    let head = spec.get(..name.len())?;
+    let rest = spec.get(name.len()..)?.strip_prefix('-')?;
+    (head.eq_ignore_ascii_case(name) && !rest.is_empty()).then_some(rest)
+}
+
 /// Parses a key spec such as `"ctrl-q"`, `"alt-left"`, `"shift-enter"`, `"f5"`, or `"R"`.
 pub fn parse_key(context: Context, spec: &str) -> Result<(KeyCode, KeyModifiers), String> {
     let mut rest = spec.trim();
@@ -1104,23 +1113,17 @@ pub fn parse_key(context: Context, spec: &str) -> Result<(KeyCode, KeyModifiers)
     }
     let mut mods = KeyModifiers::NONE;
     loop {
-        let matched = if rest.len() > 5 && rest[..5].eq_ignore_ascii_case("ctrl-") {
-            Some((CTRL, "ctrl", 5))
-        } else if rest.len() > 4 && rest[..4].eq_ignore_ascii_case("alt-") {
-            Some((ALT, "alt", 4))
-        } else if rest.len() > 6 && rest[..6].eq_ignore_ascii_case("shift-") {
-            Some((SHIFT, "shift", 6))
-        } else {
-            None
-        };
-        let Some((flag, name, len)) = matched else {
+        let matched = [(CTRL, "ctrl"), (ALT, "alt"), (SHIFT, "shift")]
+            .into_iter()
+            .find_map(|(flag, name)| Some((flag, name, after_modifier(rest, name)?)));
+        let Some((flag, name, after)) = matched else {
             break;
         };
         if mods.contains(flag) {
             return Err(format!("duplicate modifier \"{name}\" in \"{spec}\""));
         }
         mods |= flag;
-        rest = &rest[len..];
+        rest = after;
     }
     if rest.is_empty() {
         return Err(format!("missing key name in \"{spec}\""));
@@ -1145,13 +1148,14 @@ pub fn parse_key(context: Context, spec: &str) -> Result<(KeyCode, KeyModifiers)
         "left" | "←" => KeyCode::Left,
         "right" | "→" => KeyCode::Right,
         other
-            if other.starts_with('f')
-                && other.len() >= 2
-                && other[1..].bytes().all(|b| b.is_ascii_digit()) =>
+            if other
+                .strip_prefix('f')
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) =>
         {
-            let n: u8 = other[1..]
-                .parse()
-                .map_err(|_| format!("invalid function key \"{rest}\""))?;
+            let n: u8 = other
+                .strip_prefix('f')
+                .and_then(|n| n.parse().ok())
+                .ok_or_else(|| format!("invalid function key \"{rest}\""))?;
             if !(1..=12).contains(&n) {
                 return Err(format!("function key F{n} out of supported range F1..F12"));
             }
@@ -2261,6 +2265,27 @@ mod tests {
             parse_key(Global, "shift-tab").unwrap(),
             (KeyCode::BackTab, NONE)
         );
+    }
+
+    /// A modifier was told by slicing the spec at its length, which panicked (at every
+    /// start, from `[keys]`) where that length fell inside a letter of a German keyboard.
+    #[test]
+    fn keys_with_letters_beyond_ascii_parse_or_are_refused_without_a_panic() {
+        assert_eq!(parse_key(Global, "alt-ü").unwrap(), (Char('ü'), ALT));
+        assert_eq!(parse_key(Global, "ALT-é").unwrap(), (Char('é'), ALT));
+        assert_eq!(parse_key(Global, "ctrl-ß").unwrap(), (Char('ß'), CTRL));
+        assert_eq!(parse_key(Global, "ö").unwrap(), (Char('ö'), NONE));
+        for bad in [
+            "strg-ö",
+            "shiftö",
+            "ctrlü-q",
+            "äöü",
+            "f\u{0661}",
+            "alt-",
+            "alt",
+        ] {
+            assert!(parse_key(Global, bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

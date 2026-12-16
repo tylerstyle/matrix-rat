@@ -101,12 +101,15 @@ fn parse_osc_rgb(color: &str) -> Option<(f64, f64, f64)> {
         let b = parse_hex_channel(parts.next()?)?;
         return Some((r, g, b));
     }
+    // Six bytes are not six digits: the reply may hold any text (`#aéaaa`), and a slice
+    // that ends inside a letter panics.
     if let Some(hex) = lower.strip_prefix('#')
         && hex.len() == 6
+        && hex.is_ascii()
     {
-        let r = parse_hex_channel(&hex[0..2])?;
-        let g = parse_hex_channel(&hex[2..4])?;
-        let b = parse_hex_channel(&hex[4..6])?;
+        let r = parse_hex_channel(hex.get(0..2)?)?;
+        let g = parse_hex_channel(hex.get(2..4)?)?;
+        let b = parse_hex_channel(hex.get(4..6)?)?;
         return Some((r, g, b));
     }
     None
@@ -579,6 +582,19 @@ mod tests {
             Some(ColorScheme::Dark)
         );
         assert_eq!(parse_osc11_payload(b"11;garbage"), None);
+    }
+
+    /// A `#` colour of six bytes was sliced into three pairs, which panicked at start
+    /// when a pair ended inside a letter (a reply mixed with typed or pasted text).
+    #[test]
+    fn an_osc_11_colour_with_letters_beyond_ascii_is_no_colour_and_no_panic() {
+        assert_eq!(parse_osc11_payload("11;#aéaaa".as_bytes()), None);
+        assert_eq!(parse_osc11_payload("11;#ééé".as_bytes()), None);
+        assert_eq!(parse_osc11_payload("11;rgb:é/f/f".as_bytes()), None);
+        assert_eq!(
+            parse("\x1b]11;#aéaaa\x07\x1b[?62;c".as_bytes()).background_scheme,
+            None
+        );
     }
 
     #[test]

@@ -89,13 +89,15 @@ fn checked_room(id: &str) -> Option<String> {
     if !clean_id(id) {
         return None;
     }
-    let body = &id[1..];
-    if id.starts_with('#') {
+    // By the sigil, not by slicing off a byte: an id from someone else's state event may
+    // start with a letter of more than one byte.
+    if let Some(body) = id.strip_prefix('#') {
         let (local, server) = body.split_once(':')?;
         (!local.is_empty() && !server.is_empty()).then_some(())?;
         return RoomAliasId::parse(id).ok().map(|alias| alias.to_string());
     }
-    if !id.starts_with('!') || body.contains(['#', '?', '/', '!', '@', '$']) {
+    let body = id.strip_prefix('!')?;
+    if body.contains(['#', '?', '/', '!', '@', '$']) {
         return None;
     }
     // Newer rooms have ids without a server part; where there is one, both parts count.
@@ -2362,6 +2364,19 @@ mod tests {
             target: target.to_owned(),
             via: via.iter().map(|s| (*s).to_owned()).collect(),
         })
+    }
+
+    /// The sigil was cut off as the first byte, which panicked on an id starting with
+    /// a letter of more than one byte (as from a tombstone's replacement room).
+    #[test]
+    fn a_room_id_starting_with_a_letter_beyond_ascii_is_refused_without_a_panic() {
+        assert_eq!(checked_room_id("é!abc:example.org"), None);
+        assert_eq!(checked_room("ü#room:example.org"), None);
+        assert_eq!(server_of_room("€x:example.org"), None);
+        assert_eq!(
+            checked_room_id("!abc:example.org"),
+            Some("!abc:example.org".to_owned())
+        );
     }
 
     #[test]

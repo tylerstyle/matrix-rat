@@ -1481,21 +1481,30 @@ fn parse_matrix_to_user(uri: &str) -> Option<String> {
     UserId::parse(&decoded).ok().map(|u| u.to_string())
 }
 
+/// Decodes `%xx` escapes byte by byte. The two digits are read as bytes, never as a slice
+/// of the text: after a `%` may come a letter of two or more bytes (`%aé`), and a slice
+/// that ends inside it panics.
 fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let Ok(byte) = u8::from_str_radix(&s[i + 1..i + 3], 16)
+    fn hex(byte: Option<&u8>) -> Option<u8> {
+        match *byte? {
+            digit @ b'0'..=b'9' => Some(digit - b'0'),
+            letter @ b'a'..=b'f' => Some(letter - b'a' + 10),
+            letter @ b'A'..=b'F' => Some(letter - b'A' + 10),
+            _ => None,
+        }
+    }
+    let mut out = Vec::with_capacity(s.len());
+    let mut bytes = s.as_bytes();
+    while let Some((&first, rest)) = bytes.split_first() {
+        if first == b'%'
+            && let (Some(high), Some(low)) = (hex(rest.first()), hex(rest.get(1)))
         {
-            out.push(byte);
-            i += 3;
+            out.push((high << 4) | low);
+            bytes = rest.get(2..).unwrap_or_default();
             continue;
         }
-        out.push(bytes[i]);
-        i += 1;
+        out.push(first);
+        bytes = rest;
     }
     String::from_utf8_lossy(&out).into_owned()
 }
@@ -1735,6 +1744,28 @@ mod tests {
                 MentionMark::user("Alice", "@alice:hs"),
                 MentionMark::room_link("#rust:hs", "https://matrix.to/#/%23rust:hs"),
             ]
+        );
+    }
+
+    /// The two digits after a `%` were sliced out of the text, which panicked where the
+    /// second one was the start of a letter of more than one byte (an edit of a message
+    /// with such a link, written by another client or a bridge).
+    #[test]
+    fn a_matrix_to_link_with_a_broken_escape_is_no_user_and_no_panic() {
+        assert_eq!(parse_matrix_to_user("https://matrix.to/#/%aé"), None);
+        assert_eq!(parse_matrix_to_user("https://matrix.to/#/%é"), None);
+        assert_eq!(parse_matrix_to_user("https://matrix.to/#/%"), None);
+        assert_eq!(
+            parse_matrix_to_user("https://matrix.to/#/%40alice%3ahs"),
+            Some("@alice:hs".to_owned())
+        );
+        assert_eq!(percent_decode("%4"), "%4");
+        assert_eq!(percent_decode("a%zzb%41"), "a%zzbA");
+        assert_eq!(percent_decode("%C3%A9%aé"), "é%aé");
+        let html = "<a href=\"https://matrix.to/#/%aé\">x</a>";
+        assert_eq!(
+            marks_from_message(Some(html), None),
+            vec![MentionMark::room_link("x", "https://matrix.to/#/%aé")]
         );
     }
 
