@@ -223,26 +223,32 @@ pub fn should_retry_image_small(probe: HeaderProbe, is_video: bool, data_len: u6
 /// Cumulative byte budget deciding whether each file in a picked/dropped/pasted batch
 /// may be read whole into wasm memory or should spill over to `Source::Picked`.
 ///
-/// Monotonic once a non-avatar file spills (`spilled = true`) so smaller files later in
-/// the same batch spill too rather than overtaking earlier spilled files (`H3-2`), and
-/// supports live re-syncing of `existing` bytes before each `arrayBuffer()` (`H3-4`).
+/// Monotonic once a file spills (`spilled = true`) so smaller files later in the same
+/// batch spill too rather than overtaking earlier spilled files (`H3-2`), supports live
+/// re-syncing of `existing` bytes before each `arrayBuffer()` (`H3-4`), and in
+/// avatar-picker mode reads at most ONE single-file picture (0 if the batch has `> 1`
+/// file, since `App::on_files` refuses multi-file avatar picks outright; `uploads N2`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BatchMemoryBudget {
     existing: u64,
     batch_read: u64,
     limit: u64,
     spilled: bool,
+    batch_len: usize,
+    avatar_read: bool,
 }
 
 impl BatchMemoryBudget {
     /// Creates a budget initialized with `existing_bytes` already held in memory by
-    /// pending/in-flight browser attachments.
-    pub fn new(existing_bytes: u64) -> Self {
+    /// pending/in-flight browser attachments for a batch of `batch_len` files.
+    pub fn new(existing_bytes: u64, batch_len: usize) -> Self {
         Self {
             existing: existing_bytes,
             batch_read: 0,
             limit: MAX_WHOLE_BATCH_BYTES,
             spilled: false,
+            batch_len,
+            avatar_read: false,
         }
     }
 
@@ -256,16 +262,23 @@ impl BatchMemoryBudget {
     /// Returns `true` and reserves `size` bytes if a file of `size` bytes fits both the
     /// single-file [`read_whole`] threshold and the cumulative batch budget; otherwise
     /// returns `false` so the caller keeps it as `Source::Picked` without calling
-    /// `File.arrayBuffer()`. In avatar-picker mode (`picking_avatar == true`), a single
-    /// `<= BIG_FILE` picture always reads whole because avatar fields require bytes.
+    /// `File.arrayBuffer()`.
+    ///
+    /// In avatar-picker mode (`picking_avatar == true`), multi-file batches (`batch_len > 1`)
+    /// read **0** files whole, and a single-file pick reads at most ONE `<= BIG_FILE`
+    /// picture whole (still accounted in `batch_read`; `uploads N2`).
     pub fn take_whole(&mut self, size: u64, picking_avatar: bool) -> bool {
         if !read_whole(size) {
-            if !picking_avatar {
-                self.spilled = true;
-            }
+            self.spilled = true;
             return false;
         }
         if picking_avatar {
+            if self.batch_len > 1 || self.avatar_read || size > self.limit {
+                self.spilled = true;
+                return false;
+            }
+            self.avatar_read = true;
+            self.batch_read = self.batch_read.saturating_add(size);
             return true;
         }
         if self.spilled {
@@ -476,7 +489,7 @@ mod tests {
 
     #[test]
     fn batch_memory_budget_spills_multi_file_overflow_monotonically_and_handles_live_resync() {
-        let mut budget = BatchMemoryBudget::new(0);
+        let mut budget = BatchMemoryBudget::new(0, 5);
         // Four 5 MB photos fit inside the 20 MB whole-read budget.
         for i in 1..=4 {
             assert!(budget.take_whole(5_000_000, false), "file {i} should fit");
@@ -488,29 +501,47 @@ mod tests {
 
         // Monotonic spill: once a file in a batch spills, a smaller file after it also
         // spills so pick order is preserved without overtaking (`H3-2`).
-        let mut partial = BatchMemoryBudget::new(15_000_000);
+        let mut partial = BatchMemoryBudget::new(15_000_000, 2);
         assert!(!partial.take_whole(6_000_000, false));
         assert!(!partial.take_whole(1_000_000, false));
 
         // Live re-sync: a concurrent voice note (15 MB) arriving mid-batch causes the
         // next 6 MB file to spill instead of reading whole and being dropped (`H3-4`).
-        let mut live = BatchMemoryBudget::new(0);
+        let mut live = BatchMemoryBudget::new(0, 2);
         assert!(live.take_whole(4_000_000, false));
         live.sync_existing(15_000_000);
         assert_eq!(live.used(), 19_000_000);
         assert!(!live.take_whole(6_000_000, false));
 
-        // Fail-closed existing = u64::MAX (when app borrow fails) always spills.
-        let mut closed = BatchMemoryBudget::new(u64::MAX);
+        // Fail-closed existing = u64::MAX (when app borrow fails) always spills non-avatar files.
+        let mut closed = BatchMemoryBudget::new(u64::MAX, 1);
         assert!(!closed.take_whole(1024, false));
 
-        // Avatar mode reads a <= BIG_FILE picture whole even if composer bytes are full,
-        // while still refusing > BIG_FILE.
-        assert!(closed.take_whole(BIG_FILE, true));
-        assert!(!closed.take_whole(BIG_FILE + 1, true));
+        // Avatar mode (`uploads N2`):
+        // - multi-file batch (> 1 file) reads 0 files whole (never reads 25 photos uncapped!).
+        let mut multi_avatar = BatchMemoryBudget::new(0, 2);
+        assert!(!multi_avatar.take_whole(5_000_000, true));
+        assert!(!multi_avatar.take_whole(5_000_000, true));
+        assert_eq!(multi_avatar.used(), 0);
+
+        // - single-file avatar pick reads at most ONE <= BIG_FILE picture whole, accounts
+        //   for it in `batch_read`, and refuses any second avatar read or > BIG_FILE.
+        let mut single_avatar = BatchMemoryBudget::new(0, 1);
+        assert!(single_avatar.take_whole(5_000_000, true));
+        assert_eq!(single_avatar.used(), 5_000_000);
+        assert!(
+            !single_avatar.take_whole(5_000_000, true),
+            "avatar mode must never read a second file whole"
+        );
+        let mut huge_avatar = BatchMemoryBudget::new(0, 1);
+        assert!(!huge_avatar.take_whole(BIG_FILE + 1, true));
+        // Even with composer full (`existing = u64::MAX`), a single <= BIG_FILE avatar fits.
+        let mut single_over_full = BatchMemoryBudget::new(u64::MAX, 1);
+        assert!(single_over_full.take_whole(BIG_FILE, true));
+        assert!(!single_over_full.take_whole(1024, true));
 
         // Grown-past-BIG_FILE release frees the reservation and marks the batch spilled.
-        let mut grown = BatchMemoryBudget::new(0);
+        let mut grown = BatchMemoryBudget::new(0, 2);
         assert!(grown.take_whole(10_000_000, false));
         assert_eq!(grown.used(), 10_000_000);
         grown.release_grown_spill(10_000_000);

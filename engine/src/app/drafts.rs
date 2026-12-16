@@ -555,8 +555,8 @@ impl App {
         if matches!(&self.drafts.seen, Some(((room, _), _)) if room == room_id) {
             self.drafts.seen = None;
         }
-        self.attach.forget_room(room_id);
         self.forget_big_uploads(room_id);
+        self.attach.forget_room_with(room_id, &self.big_uploads);
         self.forget_room_marks(room_id);
         self.send_matrix(MatrixCmd::ForgetDrafts {
             room_id: room_id.to_owned(),

@@ -12,8 +12,8 @@ use std::sync::Arc;
 
 use js_sys::Uint8Array;
 use matrix_rat_engine::engine::{
-    BrowserThumbnail, Instant, Picked, PickedFile, Source, check_browser_bitmap_header,
-    sleep_until, small_version_box,
+    BrowserThumbnail, Instant, Picked, PickedFile, SmallVersionProbe, Source,
+    probe_small_version_box, sleep_until, small_version_box,
 };
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
@@ -150,17 +150,17 @@ async fn extract_image_small(file: &File, size: u64) -> (Option<BrowserThumbnail
     };
     let head = Uint8Array::new(&buf).to_vec();
     drop(buf);
-    if let Some(wanted) = small_version_box(&head) {
-        drop(head);
-        let thumb = picture_small_dom::extract(file, wanted, orig_len).await;
-        return (thumb, HeaderProbe::Resolved);
+    match probe_small_version_box(&head, size) {
+        SmallVersionProbe::NeedsResize(wanted) => {
+            drop(head);
+            let thumb = picture_small_dom::extract(file, wanted, orig_len).await;
+            (thumb, HeaderProbe::Resolved)
+        }
+        SmallVersionProbe::FitsBox | SmallVersionProbe::Unsupported => {
+            (None, HeaderProbe::Resolved)
+        }
+        SmallVersionProbe::HeaderIncomplete => (None, HeaderProbe::HeaderMissing),
     }
-    let probe = if check_browser_bitmap_header(&head).is_ok() {
-        HeaderProbe::Resolved
-    } else {
-        HeaderProbe::HeaderMissing
-    };
-    (None, probe)
 }
 
 /// Reads one batch of `File` handles sequentially, checking size against what the app
@@ -177,13 +177,14 @@ async fn read_batch(weak: &Weak<Shell>, batch: Vec<File>) -> Vec<Picked> {
     else {
         return Vec::new();
     };
-    let mut budget = BatchMemoryBudget::new(existing_bytes);
-    let mut picked = Vec::with_capacity(batch.len());
+    let batch_len = batch.len();
+    let mut budget = BatchMemoryBudget::new(existing_bytes, batch_len);
+    let mut picked = Vec::with_capacity(batch_len);
     for file in batch {
-        let Some(limit) = weak
+        let Some((limit, picking_avatar_now)) = weak
             .upgrade()
             .filter(|shell| !shell.stopped())
-            .map(|shell| shell.send_limit())
+            .map(|shell| (shell.send_limit(), shell.picking_avatar()))
         else {
             return Vec::new();
         };
@@ -201,6 +202,14 @@ async fn read_batch(weak: &Weak<Shell>, batch: Vec<File>) -> Vec<Picked> {
                 picked.push(Picked::TooLarge { name, size: 0 });
             }
             SizeDecision::Read(size) => {
+                // Avatar fields accept at most one picture (`App::on_files` refuses
+                // multi-file batches outright): never extract thumbnails or read any file
+                // whole into wasm memory for a multi-file avatar drop/paste (`uploads N2`).
+                if picking_avatar_now && batch_len > 1 {
+                    let held = PickedFile::new(file, name, mime, size, None, None);
+                    picked.push(Picked::Read(Source::Picked(held)));
+                    continue;
+                }
                 // Extract video poster or pre-read image thumbnail *before* calling
                 // `arrayBuffer()` so the full file is never resident in wasm while
                 // browser decoders / canvases run.

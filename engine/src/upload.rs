@@ -859,6 +859,96 @@ pub struct SmallVersionBox {
     pub alpha: bool,
 }
 
+/// Result of probing leading image bytes (or a full file) for a browser-made small
+/// version (`H3-7`, `uploads N5`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SmallVersionProbe {
+    /// Image already fits within [`THUMBNAIL`] (it is its own small version); do not retry.
+    FitsBox,
+    /// Image exceeds [`THUMBNAIL`] and passes browser header limits; resize to this box.
+    NeedsResize(SmallVersionBox),
+    /// Supported image format whose header or orientation metadata was incomplete within
+    /// this prefix (for example a JPEG with large APPn metadata past 256 KiB, or a VP8X
+    /// extended WebP whose EXIF/XMP chunk sits past 256 KiB); retry once on the full file.
+    HeaderIncomplete,
+    /// Not a supported image format, corrupt header, or exceeds browser decode limits; do
+    /// not retry with the full file resident in wasm memory.
+    Unsupported,
+}
+
+/// Probes `bytes` (which may be a leading prefix of a file of `full_file_len` bytes) to
+/// decide whether the browser should make a small version, skip it as already fitting or
+/// unsupported, or retry once on the full file because the header was cut off (`uploads N5`).
+pub fn probe_small_version_box(bytes: &[u8], full_file_len: u64) -> SmallVersionProbe {
+    let truncated = (bytes.len() as u64) < full_file_len;
+    let Ok(format) = image::guess_format(bytes) else {
+        return SmallVersionProbe::Unsupported;
+    };
+    if !matches!(
+        format,
+        image::ImageFormat::Png
+            | image::ImageFormat::Jpeg
+            | image::ImageFormat::Gif
+            | image::ImageFormat::WebP
+            | image::ImageFormat::Bmp
+    ) {
+        return SmallVersionProbe::Unsupported;
+    }
+    let Some(Size { shown, alpha }) = size(bytes, format) else {
+        if !truncated {
+            return SmallVersionProbe::Unsupported;
+        }
+        // If `imagesize` already knows the dimensions exceed browser limits, refuse without
+        // retrying on full bytes.
+        match crate::images::check_browser_bitmap_header(bytes) {
+            Err(ref err) if err == crate::images::DecodeLimits::BROWSER_BITMAP.too_large_reason => {
+                return SmallVersionProbe::Unsupported;
+            }
+            Ok(hdr)
+                if hdr
+                    .oriented_dimensions
+                    .0
+                    .max(hdr.oriented_dimensions.1)
+                    <= THUMBNAIL.0.min(THUMBNAIL.1) =>
+            {
+                // Fits in the thumbnail box under any EXIF rotation.
+                return SmallVersionProbe::FitsBox;
+            }
+            Ok(_) | Err(_) => {}
+        }
+        // Formats whose header/orientation chunks can legitimately lie past a 256 KiB
+        // prefix (JPEG APPn metadata, VP8X extended WebP trailing EXIF/XMP, GIF extensions),
+        // or genuinely short prefixes (< 64 bytes).
+        if matches!(
+            format,
+            image::ImageFormat::Jpeg | image::ImageFormat::WebP | image::ImageFormat::Gif
+        ) || bytes.len() < 64
+        {
+            return SmallVersionProbe::HeaderIncomplete;
+        }
+        return SmallVersionProbe::Unsupported;
+    };
+    if fits_the_box(shown.0, shown.1) {
+        return SmallVersionProbe::FitsBox;
+    }
+    match crate::images::check_browser_bitmap_header(bytes) {
+        Ok(_) => {
+            let (width, height) = crate::images::fit_within(shown, THUMBNAIL);
+            SmallVersionProbe::NeedsResize(SmallVersionBox {
+                width,
+                height,
+                original: shown,
+                alpha,
+            })
+        }
+        Err(ref err) if err == crate::images::DecodeLimits::BROWSER_BITMAP.too_large_reason => {
+            SmallVersionProbe::Unsupported
+        }
+        Err(_) if truncated => SmallVersionProbe::HeaderIncomplete,
+        Err(_) => SmallVersionProbe::Unsupported,
+    }
+}
+
 /// What the browser makes a small version at for `bytes` ([`DECODE_HERE`]): only for a
 /// file sent as a picture (its [`size`] read as [`prepare_bytes`] reads it), larger than
 /// the box, and one the browser may decode outside wasm memory as it may a picture
@@ -868,19 +958,12 @@ pub struct SmallVersionBox {
 /// as far as its first frame reaches). `None` otherwise: the file goes without one.
 /// Reads the header only, and copies nothing.
 pub fn small_version_box(bytes: &[u8]) -> Option<SmallVersionBox> {
-    let format = image::guess_format(bytes).ok()?;
-    let Size { shown, alpha } = size(bytes, format)?;
-    if fits_the_box(shown.0, shown.1) {
-        return None;
+    match probe_small_version_box(bytes, bytes.len() as u64) {
+        SmallVersionProbe::NeedsResize(wanted) => Some(wanted),
+        SmallVersionProbe::FitsBox
+        | SmallVersionProbe::HeaderIncomplete
+        | SmallVersionProbe::Unsupported => None,
     }
-    crate::images::check_browser_bitmap_header(bytes).ok()?;
-    let (width, height) = crate::images::fit_within(shown, THUMBNAIL);
-    Some(SmallVersionBox {
-        width,
-        height,
-        original: shown,
-        alpha,
-    })
 }
 
 /// Types by the end of the file name, in alphabetical order (it is searched by halving).
@@ -2206,5 +2289,114 @@ pub(crate) mod tests {
         );
         assert!(!huge.is_image, "> BIG_FILE HEIC must remain m.file");
         assert!(huge.picture.is_none());
+    }
+
+    /// Discriminates `uploads N5`: a truncated VP8X extended WebP whose trailing EXIF chunk
+    /// sits past the 256 KiB prefix returns `HeaderIncomplete` (even though `imagesize`
+    /// reads the VP8X canvas dimensions), while already-small images return `FitsBox` and
+    /// unsupported/corrupt/oversized files return `Unsupported`.
+    #[test]
+    fn probe_small_version_box_classifies_vp8x_incomplete_fits_and_unsupported() {
+        // Build a valid 1000×800 lossless WebP, then wrap its VP8L chunk in a VP8X
+        // container advertising an EXIF chunk at the end.
+        let mut raw_webp = Vec::new();
+        let img = image::RgbaImage::from_pixel(1000, 800, image::Rgba([20, 40, 60, 255]));
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut Cursor::new(&mut raw_webp), image::ImageFormat::WebP)
+            .unwrap();
+        assert_eq!(&raw_webp[..4], b"RIFF");
+        assert_eq!(&raw_webp[8..12], b"WEBP");
+        let vp8_chunk = &raw_webp[12..];
+
+        // Minimal valid little-endian TIFF EXIF chunk (Orientation = 1).
+        let exif_payload: &[u8] = &[
+            b'I', b'I', 42, 0, 8, 0, 0, 0, // TIFF header, IFD0 at 8
+            1, 0, // 1 entry
+            0x12, 0x01, // tag 0x0112 (Orientation)
+            3, 0, // SHORT
+            1, 0, 0, 0, // count 1
+            1, 0, 0, 0, // value 1
+            0, 0, 0, 0, // next IFD = 0
+        ];
+        let mut body = Vec::new();
+        // VP8X chunk: flags = 0x08 (EXIF) | 0x10 (alpha), canvas 1000×800 (stored minus 1).
+        body.extend_from_slice(b"VP8X");
+        body.extend_from_slice(&10u32.to_le_bytes());
+        body.push(0x08 | 0x10);
+        body.extend_from_slice(&[0, 0, 0]);
+        body.extend_from_slice(&999u32.to_le_bytes()[..3]);
+        body.extend_from_slice(&799u32.to_le_bytes()[..3]);
+        body.extend_from_slice(vp8_chunk);
+        if body.len() % 2 == 1 {
+            body.push(0);
+        }
+        let exif_offset = 12 + body.len();
+        body.extend_from_slice(b"EXIF");
+        body.extend_from_slice(&(exif_payload.len() as u32).to_le_bytes());
+        body.extend_from_slice(exif_payload);
+
+        let mut vp8x = Vec::with_capacity(12 + body.len());
+        vp8x.extend_from_slice(b"RIFF");
+        vp8x.extend_from_slice(&((4 + body.len()) as u32).to_le_bytes());
+        vp8x.extend_from_slice(b"WEBP");
+        vp8x.extend_from_slice(&body);
+
+        // Truncated right before the trailing EXIF chunk: `imagesize` parses VP8X (1000×800),
+        // but `image-webp` cannot find EXIF -> MUST return `HeaderIncomplete` (triggers retry).
+        let prefix = &vp8x[..exif_offset];
+        assert!(crate::images::check_browser_bitmap_header(prefix).is_ok());
+        assert_eq!(
+            probe_small_version_box(prefix, vp8x.len() as u64),
+            SmallVersionProbe::HeaderIncomplete
+        );
+        // Full VP8X bytes resolve to NeedsResize(750×600).
+        assert_eq!(
+            probe_small_version_box(&vp8x, vp8x.len() as u64),
+            SmallVersionProbe::NeedsResize(SmallVersionBox {
+                width: 750,
+                height: 600,
+                original: (1000, 800),
+                alpha: true,
+            })
+        );
+
+        // JPEG cut before SOF returns HeaderIncomplete on prefix, NeedsResize on full bytes.
+        let large_jpg = jpeg_of(1200, 900);
+        let sof = large_jpg
+            .windows(2)
+            .position(|m| m == [0xff, 0xc0])
+            .unwrap();
+        assert_eq!(
+            probe_small_version_box(&large_jpg[..sof], large_jpg.len() as u64),
+            SmallVersionProbe::HeaderIncomplete
+        );
+        assert!(matches!(
+            probe_small_version_box(&large_jpg, large_jpg.len() as u64),
+            SmallVersionProbe::NeedsResize(_)
+        ));
+
+        // Already-small image returns FitsBox (no retry).
+        let small_jpg = jpeg_of(400, 300);
+        assert_eq!(
+            probe_small_version_box(&small_jpg, small_jpg.len() as u64),
+            SmallVersionProbe::FitsBox
+        );
+
+        // Non-image, corrupt, and decompression-bomb headers return Unsupported (no retry).
+        assert_eq!(
+            probe_small_version_box(b"%PDF-1.7 fake document", 1_000_000),
+            SmallVersionProbe::Unsupported
+        );
+        let mut bomb = Vec::new();
+        bomb.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        bomb.extend_from_slice(&13u32.to_be_bytes());
+        bomb.extend_from_slice(b"IHDR");
+        bomb.extend_from_slice(&20_000u32.to_be_bytes());
+        bomb.extend_from_slice(&20_000u32.to_be_bytes());
+        bomb.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            probe_small_version_box(&bomb, 1_000_000),
+            SmallVersionProbe::Unsupported
+        );
     }
 }

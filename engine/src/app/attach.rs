@@ -175,7 +175,19 @@ impl AttachState {
     pub fn forget_room(&mut self, room_id: &str) {
         self.pending.retain(|(room, _), _| room != room_id);
         self.stash.retain(|(room, _), _| room != room_id);
-        self.sweep();
+        self.sweep_with(None);
+    }
+
+    /// Like [`Self::forget_room`], preserving temporary files/voice notes still waiting in
+    /// other rooms' deferred sends (`uploads N3`).
+    pub(super) fn forget_room_with(
+        &mut self,
+        room_id: &str,
+        big_uploads: &super::big_upload::BigUploads,
+    ) {
+        self.pending.retain(|(room, _), _| room != room_id);
+        self.stash.retain(|(room, _), _| room != room_id);
+        self.sweep_with(Some(big_uploads));
     }
 
     /// Forgets everything (a logout), which stops the conversions going on.
@@ -191,9 +203,10 @@ impl AttachState {
 
     /// Stops the conversions whose chip is gone, and removes the files of ours (pasted
     /// pictures, voice messages, converted videos) that nothing needs any more: no chip
-    /// shows them, and the worker has answered every send (it may still be about to
-    /// read one that went). Called wherever a chip goes or a send is answered.
-    pub(super) fn sweep(&mut self) {
+    /// shows them, no deferred send holds them, and the worker has answered every send
+    /// (it may still be about to read one that went). Called wherever a chip goes or a
+    /// send is answered.
+    pub(super) fn sweep_with(&mut self, big_uploads: Option<&super::big_upload::BigUploads>) {
         let pending = &self.pending;
         self.conversions
             .retain(|conversion| conversion.waits_in(pending));
@@ -212,12 +225,14 @@ impl AttachState {
                 .values()
                 .flatten()
                 .any(|file| file.path() == Some(path))
+                || big_uploads.is_some_and(|uploads| uploads.holds_deferred_path(path))
         };
         let waits_voice = |voice: &super::voice::VoiceNote| {
             pending
                 .values()
                 .flatten()
                 .any(|file| voice.matches_source(&file.source))
+                || big_uploads.is_some_and(|uploads| uploads.holds_deferred_voice(voice))
         };
         self.pasted.retain(|picture| waits_path(picture.path()));
         self.voices.retain(waits_voice);
@@ -268,6 +283,12 @@ impl AttachState {
 }
 
 impl App {
+    /// Sweeps temporary attachment state while preserving any voice notes or temporary
+    /// files held inside deferred in-memory sends (`uploads N3`).
+    pub(super) fn sweep_attachments(&mut self) {
+        self.attach.sweep_with(Some(&self.big_uploads));
+    }
+
     /// Cumulative bytes of in-memory (`Source::Bytes`) attachments currently waiting in
     /// the composer or in-flight to the worker across all rooms. Used by the browser
     /// shell to spill additional picked files to `Source::Picked` before reading them
@@ -322,7 +343,7 @@ impl App {
         let mut refusal = None;
         let mut videos = Vec::new();
         let mut in_memory = if self.platform.is_browser() {
-            self.attach.in_memory_bytes()
+            self.pending_browser_bytes()
         } else {
             0
         };
@@ -412,7 +433,7 @@ impl App {
         {
             let removed = waiting.remove(index);
             self.stop_draft_audio_for(&super::voice::DraftKey::from_source(&removed.source));
-            self.attach.sweep();
+            self.sweep_attachments();
         }
     }
 
@@ -431,7 +452,7 @@ impl App {
         if had_files {
             self.stop_draft_audio();
         }
-        self.attach.sweep();
+        self.sweep_attachments();
         had_draft || had_files
     }
 
@@ -690,7 +711,9 @@ impl App {
             let mut next_reply = reply_to;
             let mut first_group = true;
             let mut last_send: Option<u64> = None;
-            let mut last_upload: Option<u64> = None;
+            // Chain onto any earlier queued/running `Picked` upload in the same scope so a
+            // later Send does not overtake spilled files from an earlier Send (`uploads N4`).
+            let mut last_upload: Option<u64> = self.last_pending_big_upload_in(&scope);
             let mut idx = 0usize;
             while idx < files.len() {
                 if matches!(files[idx].source, Source::Picked(_)) {
@@ -728,16 +751,16 @@ impl App {
                     let send_id = self.attach.sends;
                     last_send = Some(send_id);
                     if let Some(after_upload) = last_upload {
-                        self.defer_small_send(super::big_upload::DeferredSend {
+                        self.defer_small_send(
                             after_upload,
                             send_id,
-                            scope: scope.clone(),
-                            files: group,
+                            &scope,
+                            group,
                             outgoing,
-                            text: handed_text,
-                            caption: cap,
-                            reply_to: rep,
-                        });
+                            handed_text,
+                            cap,
+                            rep,
+                        );
                     } else {
                         self.send_matrix(MatrixCmd::SendFiles {
                             send: send_id,
@@ -792,8 +815,9 @@ impl App {
         }
         self.stop_draft_audio();
         self.attach.pending.remove(&scope);
-        // In the demo a pasted picture has been "sent" now; else it waits for the answer.
-        self.attach.sweep();
+        // In the demo a pasted picture has been "sent" now; else it waits for the answer
+        // (or in a deferred send behind a preceding big upload).
+        self.sweep_attachments();
         self.composer.take();
         self.clear_completion_marks();
         self.compose_mode = ComposeMode::Normal;
@@ -808,32 +832,46 @@ impl App {
     }
 
     /// Dispatches a deferred in-memory `SendFiles` batch once its preceding big upload
-    /// settles (`H3-2`).
+    /// settles (`H3-2`, `uploads N1`). Sends directly on `self.matrix` without passing
+    /// through `send_matrix` -> `in_thread` so the batch always lands in the room or
+    /// thread it was originally picked in.
     pub(super) fn dispatch_deferred_send(&mut self, item: super::big_upload::DeferredSend) {
-        if self.logged_out || !self.rooms.iter().any(|room| room.id == item.scope.0) {
+        if self.logged_out
+            || item.files.is_empty()
+            || !self.rooms.iter().any(|room| room.id == item.scope.0)
+        {
+            self.sweep_attachments();
             self.on_big_upload_send_finished(item.send_id);
             return;
+        }
+        let mut files = Vec::with_capacity(item.files.len());
+        let mut outgoing = Vec::with_capacity(item.files.len());
+        for entry in item.files {
+            files.push(entry.chosen);
+            outgoing.push(entry.outgoing);
         }
         let send_cmd = MatrixCmd::SendFiles {
             send: item.send_id,
             room_id: item.scope.0.clone(),
-            files: item.outgoing,
+            files: outgoing,
             caption: item.caption,
             reply_to: item.reply_to,
         };
-        let command = match &item.scope.1 {
+        let command = match item.thread_root {
             Some(root) => MatrixCmd::InThread {
-                root: root.clone(),
+                root,
                 command: Box::new(send_cmd),
             },
             None => send_cmd,
         };
-        self.send_matrix(command);
+        if let Some(matrix) = &self.matrix {
+            matrix.send(command);
+        }
         self.attach.handed.insert(
             item.send_id,
             Handed {
                 scope: item.scope,
-                files: item.files,
+                files,
                 text: item.text,
             },
         );
@@ -846,11 +884,11 @@ impl App {
         // Stale answers (already answered, or from before a logout) are ignored quietly
         // so they never flash an error toast over the login form.
         let Some(handed) = self.attach.handed.remove(&send) else {
-            self.attach.sweep();
+            self.sweep_attachments();
             return;
         };
         if self.logged_out {
-            self.attach.sweep();
+            self.sweep_attachments();
             return;
         }
         // A room that was left meanwhile has no composer for them to wait in.
@@ -867,7 +905,7 @@ impl App {
             }
         }
         // After the files are back: a pasted picture among them stays.
-        self.attach.sweep();
+        self.sweep_attachments();
         self.show_toast(format!("{reason}. Nothing was sent"));
         self.on_big_upload_send_finished(send);
     }
@@ -876,7 +914,7 @@ impl App {
     /// that no chip shows go, once no other send is out.
     pub(super) fn on_files_sent(&mut self, send: u64) {
         self.attach.handed.remove(&send);
-        self.attach.sweep();
+        self.sweep_attachments();
         self.on_big_upload_send_finished(send);
     }
 }

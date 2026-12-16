@@ -95,14 +95,16 @@ pub const fn browser_download_limit(phone: bool) -> u64 {
 /// from its disk, up to what the server takes.
 pub const BROWSER_SEND_LIMIT: u64 = 100 * 1024 * 1024;
 
-/// Files larger than this go the browser's own way (PLAN §6.1 item 10): read slice by
-/// slice, encrypted as they come, gathered outside the app's memory and uploaded around
-/// the SDK's send queue ([`PickedFile`], `matrix::big_upload`). Smaller ones are held
-/// whole and go through the send queue, which takes some five times a file's size at
-/// once (1.4.3 lost a 50 MB video's send on an iPhone; in the browser check a 50 MB file
-/// took the app's memory to 273 MB). 20 MB since 1.6.1, once a 79 MB file had gone out
-/// this way from an iPhone: it costs some 2 MB of memory, whatever the file's size. The
-/// price: a file over 20 MB is tried again only while the page stays open.
+/// Files larger than this (and any additional files in a browser batch that would push
+/// cumulative in-memory attachments past this 20 MB threshold) go the browser's own way
+/// (PLAN §6.1 item 10): read slice by slice, encrypted as they come, gathered outside the
+/// app's memory and uploaded around the SDK's send queue one at a time in pick order
+/// ([`PickedFile`], `matrix::big_upload`). Smaller in-memory files that fit within the
+/// 20 MB cumulative batch budget go through the send queue, which takes some five times
+/// a file's size at once (1.4.3 lost a 50 MB video's send on an iPhone; in the browser
+/// check a 50 MB file took the app's memory to 273 MB). 20 MB since 1.6.1, once a 79 MB
+/// file had gone out this way from an iPhone: it costs some 2 MB of memory, whatever the
+/// file's size. The price: a sliced upload is tried again only while the page stays open.
 pub const BIG_FILE: u64 = 20 * 1000 * 1000;
 
 /// A small version the browser made before upload, outside wasm memory: a video's poster
@@ -178,8 +180,9 @@ pub enum Source {
         /// in the browser no picture is decoded in wasm for one.
         small: Option<BrowserThumbnail>,
     },
-    /// A file larger than [`BIG_FILE`] that the browser picked: it holds the file, read
-    /// in slices only as it is sent.
+    /// A file held by the browser outside wasm memory — either larger than [`BIG_FILE`]
+    /// or spilled past the 20 MB cumulative in-memory batch budget — read in slices only
+    /// as it is sent.
     Picked(PickedFile),
 }
 
@@ -205,11 +208,12 @@ impl Source {
     }
 }
 
-/// A big file the browser's file picker (or a paste, or a drop) gave: more than
-/// [`BIG_FILE`], so not read into memory. The page holds the file itself (its `File`,
-/// which reads it from the disk when asked); this names it, with what the page said of
-/// it. Clones are the same file; the page lets go of it when the last one goes. Only
-/// while the page lives: a reload loses it, and the user picks it again.
+/// A file the browser's file picker (or a paste, or a drop) gave that is held outside
+/// wasm memory — either over [`BIG_FILE`] or spilled past the 20 MB cumulative in-memory
+/// batch budget. The page holds the file itself (its `File`, which reads it from the disk
+/// when asked); this names it, with what the page said of it. Clones are the same file;
+/// the page lets go of it when the last one goes. Only while the page lives: a reload
+/// loses it, and the user picks it again.
 #[derive(Clone)]
 pub struct PickedFile(Arc<HeldFile>);
 
