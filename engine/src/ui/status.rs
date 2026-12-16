@@ -2278,5 +2278,17 @@ mod tests {
         assert_eq!(monitor_with.len(), 11);
         assert_eq!(phone_with[10].hit, Some(HitId::CrashNoteView));
         assert_eq!(monitor_with[10].hit, Some(HitId::CrashNoteView));
+
+        // A session that could not be saved takes the note's place and keeps the crash
+        // item in both views.
+        app.session_unsaved = true;
+        for items in [browser_phone_items(&app), browser_monitor_items(&app)] {
+            assert_eq!(items.len(), 11);
+            assert_eq!(
+                items[8].short,
+                vec![("session not saved: trying again".to_owned(), Role::Banner)]
+            );
+            assert_eq!(items[10].hit, Some(HitId::CrashNoteView));
+        }
     }
 }
