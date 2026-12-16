@@ -2768,7 +2768,7 @@ impl Worker {
                 () = rooms_now => {
                     rooms_due.made();
                     self.emit(MatrixEvent::Rooms(
-                        summarize(&rooms, &mut previews, &ignored, left, &notification_settings, &mut own_members).await,
+                        summarize(&rooms, &previews, &ignored, left, &notification_settings, &mut own_members).await,
                     ));
                 }
                 () = timelines_idle => timelines.drop_idle(crate::time::Instant::now()),
@@ -2802,8 +2802,10 @@ impl Worker {
                 // is time to ask the server about one. (A space can be such a room, and
                 // the spaces leave out the rooms that were left: they are told again too.)
                 () = left.due() => {
-                    // One that is back has its latest message followed from now on.
+                    // One that is back has its latest message followed and hydrated from now on.
+                    let _ = own_members.ensure(&rooms, left);
                     previews.listen(client, &rooms, left);
+                    let _ = previews.hydrate(&rooms, left, &ignored);
                     rooms_due.soon(crate::time::Instant::now());
                     self.emit(MatrixEvent::Spaces(
                         spaces::summarize(client, &space_filters, left).await,
@@ -2824,31 +2826,47 @@ impl Worker {
                             diff.apply(&mut rooms);
                         }
                     }
-                    own_members.ensure(&rooms, left).await;
-                    // The SDK works out a room's latest message only for rooms it was
-                    // asked to; ask once for each (from the event cache).
-                    previews.listen(client, &rooms, left);
-                    _notices.arm();
+                    // Emit the first room list right away from in-memory metadata so
+                    // startup never blocks on per-room store reads (`OwnMembers` or
+                    // `Previews` profile loads).
                     if rooms_due.rooms_came(crate::time::Instant::now()) {
                         rooms_due.made();
                         self.emit(MatrixEvent::Rooms(
-                            summarize(&rooms, &mut previews, &ignored, left, &notification_settings, &mut own_members).await,
+                            summarize(&rooms, &previews, &ignored, left, &notification_settings, &mut own_members).await,
                         ));
                     }
+                    let more_own = own_members.ensure(&rooms, left);
+                    // The SDK works out a room's latest message only for rooms it was
+                    // asked to; ask once for each (from the event cache), then hydrate
+                    // preview lines in bounded background batches (top rooms first).
+                    previews.listen(client, &rooms, left);
+                    let more_previews = previews.hydrate(&rooms, left, &ignored);
+                    if more_own || more_previews {
+                        rooms_due.soon(crate::time::Instant::now());
+                    }
+                    _notices.arm();
                 }
                 // The timelines stay: the SDK clears every room's event cache in place
                 // when the list changes (each timeline, shown or kept, starts over from
                 // the same empty cache a new one would), and their forwarders, and any
                 // opened later, leave out who is ignored now.
                 Ok(()) = ignored.changed() => {
-                    previews.lines.clear();
+                    previews.invalidate();
+                    let _ = previews.hydrate(&rooms, left, &ignored);
                     rooms_due.soon(crate::time::Instant::now());
                 }
                 recount = own_members.finished() => {
-                    let more = own_members.ensure(&rooms, left).await;
+                    let more = own_members.ensure(&rooms, left);
                     // Our membership in a room with unread messages came: what came
                     // before it is counted now (see `OwnMembers::late_counts`).
                     if recount || more {
+                        rooms_due.soon(crate::time::Instant::now());
+                    }
+                }
+                done = previews.finished() => {
+                    let changed = previews.took(done, &rooms, left);
+                    let more = previews.hydrate(&rooms, left, &ignored);
+                    if changed || more {
                         rooms_due.soon(crate::time::Instant::now());
                     }
                 }
@@ -3013,9 +3031,9 @@ impl Worker {
                         client.send_queue().set_enabled(true).await;
                     }
                     Some(MatrixCmd::Previews(wanted)) => {
-                        if previews.enabled != wanted {
-                            previews.enabled = wanted;
+                        if previews.set_enabled(wanted) {
                             previews.listen(client, &rooms, left);
+                            let _ = previews.hydrate(&rooms, left, &ignored);
                             rooms_due.soon(crate::time::Instant::now());
                         }
                     }
@@ -3374,26 +3392,67 @@ fn recovery_status(state: RecoveryState) -> RecoveryStatus {
     }
 }
 
+type PreviewStamp = Option<matrix_sdk::ruma::MilliSecondsSinceUnixEpoch>;
+
+/// Outcome of one background preview hydration task.
+struct PreviewDone {
+    room_id: String,
+    stamp: PreviewStamp,
+    generation: u64,
+    line: Option<String>,
+}
+
 /// The latest-message lines of the room list. Working one out means loading a profile
-/// and reading (maybe decrypting) an event, so each is kept until that room's latest
-/// message changes, and nothing is done at all while the list does not show them.
+/// and reading (maybe decrypting) an event, so [`Self::cached`] is a pure in-memory
+/// lookup (never blocking the initial room list), [`Self::hydrate`] fills uncached or
+/// updated lines in bounded background batches (top rooms first), and results whose
+/// timestamp or generation changed meanwhile are dropped. Nothing is done while disabled.
 #[derive(Default)]
 struct Previews {
     enabled: bool,
+    /// Bumped when [`Self::lines`] is invalidated (e.g. ignored-user list changed) or
+    /// previews are turned off, so stale in-flight completions are dropped.
+    generation: u64,
     /// By room id: the time of the message the line was made from, and the line.
-    lines: std::collections::HashMap<
-        String,
-        (
-            Option<matrix_sdk::ruma::MilliSecondsSinceUnixEpoch>,
-            Option<String>,
-        ),
-    >,
+    lines: std::collections::HashMap<String, (PreviewStamp, Option<String>)>,
+    /// Rooms currently hydrating in [`Self::hydrating`], keyed by room id to the
+    /// latest-event timestamp requested.
+    in_flight: std::collections::HashMap<String, PreviewStamp>,
     /// Rooms the SDK has been asked to keep a latest message for.
     listening: std::collections::HashSet<matrix_sdk::ruma::OwnedRoomId>,
     tasks: rt::JoinSet<()>,
+    hydrating: rt::JoinSet<PreviewDone>,
 }
 
 impl Previews {
+    /// Bounded concurrent preview reads so top-of-list rooms fill quickly without
+    /// flooding the store or starving `OpenRoom`.
+    const HYDRATE_AT_ONCE: usize = 4;
+
+    /// Enables or disables previews, returning `true` when the setting changed.
+    /// Turning previews off aborts in-flight hydration tasks and bumps [`Self::generation`].
+    fn set_enabled(&mut self, wanted: bool) -> bool {
+        if self.enabled == wanted {
+            return false;
+        }
+        self.enabled = wanted;
+        if !wanted {
+            self.generation = self.generation.wrapping_add(1);
+            self.in_flight.clear();
+            self.hydrating = rt::JoinSet::new();
+        }
+        true
+    }
+
+    /// Drops all cached and in-flight previews (for example when the ignored-user set
+    /// changes) so no stale line can slip back into [`Self::lines`].
+    fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.lines.clear();
+        self.in_flight.clear();
+        self.hydrating = rt::JoinSet::new();
+    }
+
     /// Asks the SDK, in the background, to track the latest message of the rooms at
     /// the top of the list that it does not track yet.
     fn listen(&mut self, client: &Client, rooms: &Vector<RoomListItem>, left: &left::LeftRooms) {
@@ -3430,25 +3489,125 @@ impl Previews {
         });
     }
 
-    async fn line(
-        &mut self,
-        room: &RoomListItem,
-        direct: bool,
-        ignored: &tokio::sync::watch::Receiver<safety::IgnoredSet>,
-    ) -> Option<String> {
+    /// Returns the last cached preview line for `room` without doing any store I/O.
+    /// Keeps showing the previous line while a newer timestamp hydrates so busy rooms
+    /// never blink blank on each arriving message; [`Self::invalidate`] clears `lines`
+    /// so ignored senders disappear immediately.
+    fn cached(&self, room: &RoomListItem) -> Option<String> {
         if !self.enabled {
             return None;
         }
-        let stamp = room.latest_event_timestamp();
-        let id = room.room_id().as_str();
-        if let Some((seen, line)) = self.lines.get(id)
-            && *seen == stamp
-        {
-            return line.clone();
+        self.lines
+            .get(room.room_id().as_str())
+            .and_then(|(_, line)| line.clone())
+    }
+
+    /// Resolves when one background preview hydration task finishes; never resolves while
+    /// idle so it can sit directly in `tokio::select!`.
+    async fn finished(&mut self) -> Option<PreviewDone> {
+        if self.hydrating.is_empty() {
+            std::future::pending::<()>().await;
         }
-        let line = latest_message(room, direct, ignored).await;
-        self.lines.insert(id.to_owned(), (stamp, line.clone()));
-        line
+        self.hydrating.join_next().await.and_then(Result::ok)
+    }
+
+    /// Applies one finished background hydration result against the current `rooms` list,
+    /// dropping results whose generation or latest-event timestamp no longer matches.
+    /// Returns `true` when the displayed preview line for that room changed.
+    fn took(
+        &mut self,
+        done: Option<PreviewDone>,
+        rooms: &Vector<RoomListItem>,
+        left: &left::LeftRooms,
+    ) -> bool {
+        let Some(done) = done else {
+            return false;
+        };
+        let current_stamp = rooms
+            .iter()
+            .find(|room| room.room_id().as_str() == done.room_id && !left.gone(room))
+            .map(|room| room.latest_event_timestamp());
+        self.apply_done(done, current_stamp)
+    }
+
+    /// Pure state transition for [`Self::took`], kept separate so unit tests can drive
+    /// stale-stamp and generation-mismatch cases directly.
+    fn apply_done(&mut self, done: PreviewDone, current_stamp: Option<PreviewStamp>) -> bool {
+        if !self.enabled || done.generation != self.generation {
+            return false;
+        }
+        if self.in_flight.get(&done.room_id) == Some(&done.stamp) {
+            self.in_flight.remove(&done.room_id);
+        }
+        let Some(now_stamp) = current_stamp else {
+            return false;
+        };
+        if now_stamp != done.stamp {
+            return false;
+        }
+        let prev_visible = self
+            .lines
+            .get(&done.room_id)
+            .and_then(|(_, line)| line.as_deref());
+        let changed = prev_visible != done.line.as_deref();
+        self.lines.insert(done.room_id, (now_stamp, done.line));
+        changed
+    }
+
+    /// Drains any already-finished background hydration tasks and spawns up to
+    /// [`Self::HYDRATE_AT_ONCE`] new tasks in room-list order (top rooms first, bounded
+    /// by [`LATEST_ROOMS`]). Returns `true` if any drained result changed a displayed
+    /// preview line. Never awaits store I/O on the session loop.
+    fn hydrate(
+        &mut self,
+        rooms: &Vector<RoomListItem>,
+        left: &left::LeftRooms,
+        ignored: &tokio::sync::watch::Receiver<safety::IgnoredSet>,
+    ) -> bool {
+        let mut changed = false;
+        while let Some(ended) = self.hydrating.try_join_next() {
+            changed |= self.took(ended.ok(), rooms, left);
+        }
+        if self.hydrating.is_empty() {
+            self.in_flight.clear();
+        }
+        if !self.enabled {
+            return changed;
+        }
+        let generation = self.generation;
+        for room in rooms
+            .iter()
+            .filter(|room| !left.gone(room))
+            .filter(|room| !room.is_space() && room.state() == RoomState::Joined)
+            .take(LATEST_ROOMS)
+        {
+            if self.hydrating.len() >= Self::HYDRATE_AT_ONCE {
+                break;
+            }
+            let stamp = room.latest_event_timestamp();
+            let id = room.room_id().as_str();
+            if self.lines.get(id).is_some_and(|(seen, _)| *seen == stamp) {
+                continue;
+            }
+            if self.in_flight.get(id) == Some(&stamp) {
+                continue;
+            }
+            let room_id = id.to_owned();
+            self.in_flight.insert(room_id.clone(), stamp);
+            let room = room.clone();
+            let ignored = ignored.clone();
+            self.hydrating.spawn(async move {
+                let direct = room.is_direct().await.unwrap_or(false);
+                let line = latest_message(&room, direct, &ignored).await;
+                PreviewDone {
+                    room_id,
+                    stamp,
+                    generation,
+                    line,
+                }
+            });
+        }
+        changed
     }
 }
 
@@ -3480,7 +3639,7 @@ fn room_display_name(room: &matrix_sdk_base::Room) -> String {
 /// `the_future_of_the_session_loop_stays_small`).
 fn summarize<'a>(
     rooms: &'a Vector<RoomListItem>,
-    previews: &'a mut Previews,
+    previews: &'a Previews,
     ignored: &'a tokio::sync::watch::Receiver<safety::IgnoredSet>,
     left: &'a left::LeftRooms,
     notify_settings: &'a matrix_sdk::notification_settings::NotificationSettings,
@@ -3498,7 +3657,7 @@ fn summarize<'a>(
 
 async fn summarize_rooms(
     rooms: &Vector<RoomListItem>,
-    previews: &mut Previews,
+    previews: &Previews,
     ignored: &tokio::sync::watch::Receiver<safety::IgnoredSet>,
     left: &left::LeftRooms,
     notify_settings: &matrix_sdk::notification_settings::NotificationSettings,
@@ -3582,7 +3741,7 @@ async fn summarize_rooms(
             name: crate::text::sanitize_line(&name),
             category,
             notifications,
-            preview: previews.line(room, direct, ignored).await,
+            preview: previews.cached(room),
             server_notifications: room.unread_notification_counts().notification_count,
             mention: mentions > 0,
             mentions,
@@ -3849,6 +4008,295 @@ mod tests {
         previews.listen(&client, &rooms, &left);
         assert!(previews.listening.contains(kept));
         assert!(!previews.listening.contains(gone));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn first_summarize_comes_before_any_preview_read_then_background_pass_fills_lines() {
+        use super::spaces::fake;
+        let mut chat = fake::joined(false, vec![]);
+        chat["timeline"]["events"] = serde_json::json!([{
+            "type": "m.room.message",
+            "event_id": "$m1",
+            "sender": "@bob:localhost",
+            "origin_server_ts": 1_700_000_000_000u64,
+            "content": { "msgtype": "m.text", "body": "hello from sync" },
+        }]);
+        let server = fake::Server::start(serde_json::json!({
+            "join": { "!chat:localhost": chat },
+        }))
+        .await;
+        let client = fake::client(&server).await;
+        let rooms: Vector<RoomListItem> =
+            client.rooms().into_iter().map(RoomListItem::from).collect();
+        assert_eq!(rooms.len(), 1);
+        let (_ignore, ignored) = tokio::sync::watch::channel(safety::IgnoredSet::default());
+        let left = left::LeftRooms::default();
+        let settings = client.notification_settings().await;
+        let mut own_members = notify::OwnMembers::default();
+        let mut previews = Previews {
+            enabled: true,
+            ..Previews::default()
+        };
+
+        // First summary emits immediately from in-memory metadata without awaiting any
+        // preview store read, even when previews are already enabled.
+        let first = summarize(
+            &rooms,
+            &previews,
+            &ignored,
+            &left,
+            &settings,
+            &mut own_members,
+        )
+        .await;
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].id, "!chat:localhost");
+        assert_eq!(first[0].preview, None);
+        assert!(previews.lines.is_empty());
+        assert!(previews.hydrating.is_empty());
+
+        // Background hydration computes the preview off the loop and updates the cache.
+        let _ = previews.hydrate(&rooms, &left, &ignored);
+        assert_eq!(previews.hydrating.len(), 1);
+        let done = previews.finished().await;
+        assert!(previews.took(done, &rooms, &left));
+        assert!(previews.in_flight.is_empty());
+
+        let second = summarize(
+            &rooms,
+            &previews,
+            &ignored,
+            &left,
+            &settings,
+            &mut own_members,
+        )
+        .await;
+        assert_eq!(second[0].preview.as_deref(), Some("bob: hello from sync"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn preview_keeps_previous_line_while_new_stamp_hydrates() {
+        use super::spaces::fake;
+        use matrix_sdk::ruma::MilliSecondsSinceUnixEpoch;
+
+        let mut chat = fake::joined(false, vec![]);
+        chat["timeline"]["events"] = serde_json::json!([{
+            "type": "m.room.message",
+            "event_id": "$m2",
+            "sender": "@bob:localhost",
+            "origin_server_ts": 1_700_000_002_000u64,
+            "content": { "msgtype": "m.text", "body": "newest message" },
+        }]);
+        let server = fake::Server::start(serde_json::json!({
+            "join": { "!chat:localhost": chat },
+        }))
+        .await;
+        let client = fake::client(&server).await;
+        let rooms: Vector<RoomListItem> =
+            client.rooms().into_iter().map(RoomListItem::from).collect();
+        let (_ignore, ignored) = tokio::sync::watch::channel(safety::IgnoredSet::default());
+        let left = left::LeftRooms::default();
+        let settings = client.notification_settings().await;
+        let mut own_members = notify::OwnMembers::default();
+        let mut previews = Previews {
+            enabled: true,
+            ..Previews::default()
+        };
+        // Seed an older stamp and line (as from the previous message before the new one).
+        let old_stamp = Some(MilliSecondsSinceUnixEpoch(1_000u32.into()));
+        assert_ne!(rooms[0].latest_event_timestamp(), old_stamp);
+        previews.lines.insert(
+            "!chat:localhost".into(),
+            (old_stamp, Some("alice: earlier".into())),
+        );
+
+        // Before the background pass finishes, the room keeps showing its previous line
+        // rather than blinking blank.
+        let before = summarize(
+            &rooms,
+            &previews,
+            &ignored,
+            &left,
+            &settings,
+            &mut own_members,
+        )
+        .await;
+        assert_eq!(before[0].preview.as_deref(), Some("alice: earlier"));
+
+        // Hydrating the new stamp replaces it with the new message's line.
+        let _ = previews.hydrate(&rooms, &left, &ignored);
+        let done = previews.finished().await;
+        assert!(previews.took(done, &rooms, &left));
+        let after = summarize(
+            &rooms,
+            &previews,
+            &ignored,
+            &left,
+            &settings,
+            &mut own_members,
+        )
+        .await;
+        assert_eq!(after[0].preview.as_deref(), Some("bob: newest message"));
+    }
+
+    #[test]
+    fn stale_preview_stamp_and_invalidated_generation_are_dropped() {
+        use matrix_sdk::ruma::MilliSecondsSinceUnixEpoch;
+
+        let t1 = Some(MilliSecondsSinceUnixEpoch(1_000u32.into()));
+        let t2 = Some(MilliSecondsSinceUnixEpoch(2_000u32.into()));
+        let mut previews = Previews {
+            enabled: true,
+            ..Previews::default()
+        };
+
+        // Fresh matching stamp populates `lines` and reports a visible change.
+        previews.in_flight.insert("!r:localhost".into(), t1);
+        assert!(previews.apply_done(
+            PreviewDone {
+                room_id: "!r:localhost".into(),
+                stamp: t1,
+                generation: previews.generation,
+                line: Some("bob: first".into()),
+            },
+            Some(t1),
+        ));
+        assert_eq!(
+            previews.lines.get("!r:localhost"),
+            Some(&(t1, Some("bob: first".into())))
+        );
+        assert!(previews.in_flight.is_empty());
+
+        // A room with no preview caches `(stamp, None)` without triggering a redraw.
+        assert!(!previews.apply_done(
+            PreviewDone {
+                room_id: "!empty:localhost".into(),
+                stamp: None,
+                generation: previews.generation,
+                line: None,
+            },
+            Some(None),
+        ));
+        assert_eq!(previews.lines.get("!empty:localhost"), Some(&(None, None)));
+
+        // Stale stamp (`t1` finishing after room moved on to `t2`) is dropped and leaves
+        // both the cached entry and the newer `in_flight` marker intact.
+        previews.in_flight.insert("!r:localhost".into(), t2);
+        assert!(!previews.apply_done(
+            PreviewDone {
+                room_id: "!r:localhost".into(),
+                stamp: t1,
+                generation: previews.generation,
+                line: Some("bob: stale".into()),
+            },
+            Some(t2),
+        ));
+        assert_eq!(
+            previews.lines.get("!r:localhost"),
+            Some(&(t1, Some("bob: first".into())))
+        );
+        assert_eq!(previews.in_flight.get("!r:localhost"), Some(&t2));
+
+        // Replacing a visible line with `None` (e.g. latest message redacted/ignored)
+        // reports a visible change so the old line is cleared.
+        assert!(previews.apply_done(
+            PreviewDone {
+                room_id: "!r:localhost".into(),
+                stamp: t2,
+                generation: previews.generation,
+                line: None,
+            },
+            Some(t2),
+        ));
+        assert_eq!(previews.lines.get("!r:localhost"), Some(&(t2, None)));
+
+        // Room vanished or left (`current_stamp == None`): result is dropped.
+        assert!(!previews.apply_done(
+            PreviewDone {
+                room_id: "!gone:localhost".into(),
+                stamp: t1,
+                generation: previews.generation,
+                line: Some("bob: gone".into()),
+            },
+            None,
+        ));
+        assert!(!previews.lines.contains_key("!gone:localhost"));
+
+        // Invalidating (e.g. ignored list changed) bumps generation so an older
+        // completion cannot write back into `lines`.
+        let old_gen = previews.generation;
+        previews.invalidate();
+        assert!(previews.lines.is_empty());
+        assert!(!previews.apply_done(
+            PreviewDone {
+                room_id: "!r:localhost".into(),
+                stamp: t2,
+                generation: old_gen,
+                line: Some("ignored: spam".into()),
+            },
+            Some(t2),
+        ));
+        assert!(!previews.lines.contains_key("!r:localhost"));
+
+        // Turning previews off drops completions cleanly.
+        let active_gen = previews.generation;
+        assert!(previews.set_enabled(false));
+        assert!(!previews.apply_done(
+            PreviewDone {
+                room_id: "!r:localhost".into(),
+                stamp: t2,
+                generation: active_gen,
+                line: Some("bob: late".into()),
+            },
+            Some(t2),
+        ));
+        assert!(!previews.lines.contains_key("!r:localhost"));
+    }
+
+    #[tokio::test]
+    async fn preview_hydration_is_bounded_prioritizes_list_order_and_skips_left_rooms() {
+        use matrix_sdk::ruma::room_id;
+
+        let gone = room_id!("!gone:localhost");
+        let client = left::testing::Server {
+            joined: vec![
+                gone.as_str(),
+                "!p0:localhost",
+                "!p1:localhost",
+                "!p2:localhost",
+                "!p3:localhost",
+                "!p4:localhost",
+                "!p5:localhost",
+            ],
+            ..left::testing::Server::default()
+        }
+        .client()
+        .await;
+        let rooms: Vector<RoomListItem> =
+            client.rooms().into_iter().map(RoomListItem::from).collect();
+        let left = left::LeftRooms::default();
+        left.mark(gone);
+        let (_ignore, ignored) = tokio::sync::watch::channel(safety::IgnoredSet::default());
+        let mut previews = Previews {
+            enabled: true,
+            ..Previews::default()
+        };
+
+        let _ = previews.hydrate(&rooms, &left, &ignored);
+        assert_eq!(previews.hydrating.len(), Previews::HYDRATE_AT_ONCE);
+        assert!(!previews.in_flight.contains_key(gone.as_str()));
+        let expected_top: Vec<String> = rooms
+            .iter()
+            .filter(|r| !left.gone(r))
+            .take(Previews::HYDRATE_AT_ONCE)
+            .map(|r| r.room_id().to_string())
+            .collect();
+        for id in &expected_top {
+            assert!(
+                previews.in_flight.contains_key(id),
+                "expected top room {id} in first hydration batch"
+            );
+        }
     }
 
     #[test]
@@ -4661,7 +5109,7 @@ mod tests {
         let settings = client.notification_settings().await;
         let mut listed: Vec<(String, RoomCategory)> = summarize(
             &rooms,
-            &mut Previews::default(),
+            &Previews::default(),
             &ignored,
             &left::LeftRooms::default(),
             &settings,
@@ -4851,7 +5299,7 @@ mod tests {
         let settings = client.notification_settings().await;
         let summaries = summarize(
             &rooms,
-            &mut Previews::default(),
+            &Previews::default(),
             &ignored,
             &left::LeftRooms::default(),
             &settings,
