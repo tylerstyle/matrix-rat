@@ -7,12 +7,19 @@
 //! It is killed, with everything it started, when its owner says so and when this is
 //! dropped (the task was: the runtime shutting down, a panic that unwinds); the kernel
 //! kills it when the app dies any other way (`PR_SET_PDEATHSIG`, on Linux).
+//!
+//! The terminal's Ctrl-Z does not reach a process group of its own: the programs that
+//! should stop with the app are held by [`Holds`] (see [`hold_programs`]), and the
+//! while the app was stopped does not count against their time ([`Holds::limit`]).
 
 use std::io;
 use std::process::ExitStatus;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::io::AsyncReadExt;
+
+use crate::time::Instant;
 
 /// How long the rest of a program's output is read for once it has ended: something it
 /// started and left behind may hold the output open for as long as it likes.
@@ -27,6 +34,8 @@ pub(crate) struct Group {
     group: libc::pid_t,
     /// It was waited for: its number may be another's from now on.
     reaped: bool,
+    /// Where it is held while the app is stopped, and its place there.
+    held: Option<(&'static Holds, u64)>,
 }
 
 impl Group {
@@ -74,6 +83,7 @@ impl Group {
             child,
             group,
             reaped: false,
+            held: None,
         })
     }
 
@@ -81,6 +91,22 @@ impl Group {
     /// waited for: whoever signals it by this number stops before ([`Group::wait`]).
     pub fn id(&self) -> libc::pid_t {
         self.group
+    }
+
+    /// Has the program, with all it starts, stop with the app (Ctrl-Z) and go on with
+    /// it, by `holds`: at once if the app is stopped now. Until it is waited for.
+    pub fn hold_with(&mut self, holds: &'static Holds) {
+        if self.held.is_none() && !self.reaped {
+            self.held = Some((holds, holds.add(self.group)));
+        }
+    }
+
+    /// No longer held with the app. Called with nothing awaited between the wait and
+    /// this (see [`Group::wait`]).
+    fn unhold(&mut self) {
+        if let Some((holds, key)) = self.held.take() {
+            holds.remove(key);
+        }
     }
 
     /// Sends `signal` to the program and all it started, unless it was waited for.
@@ -117,6 +143,7 @@ impl Group {
             // group its number stays taken; if nothing is, the number is free from
             // here on, and that it is given out again within this instant is as good
             // as impossible (numbers are handed out in a long round).
+            self.unhold();
             // SAFETY: a plain system call.
             unsafe { libc::kill(-self.group, libc::SIGKILL) };
         }
@@ -134,6 +161,7 @@ impl Drop for Group {
     fn drop(&mut self) {
         // Dropped before its end (the task was): nothing of it stays.
         self.kill();
+        self.unhold();
     }
 }
 
@@ -158,5 +186,204 @@ pub(crate) async fn read_bounded(
                 kept.extend_from_slice(&buffer[..count]);
             }
         }
+    }
+}
+
+/// The programs that stop with the app and go on with it (Ctrl-Z). In a process group
+/// of their own, the terminal's stop does not reach them: without this they would go
+/// on working while the app is stopped, and their time would run out meanwhile.
+pub(crate) struct Holds {
+    state: Mutex<HoldState>,
+}
+
+struct HoldState {
+    /// The app is stopped.
+    on: bool,
+    /// Since when, while it is.
+    since: Option<Instant>,
+    /// How long it was stopped before `since`, in all.
+    before: Duration,
+    /// The process groups held, each under a key of its own. A group is here only
+    /// while its leader is not waited for (until then its number is its own).
+    groups: Vec<(u64, libc::pid_t)>,
+    next: u64,
+}
+
+impl Holds {
+    pub const fn new() -> Self {
+        Self {
+            state: Mutex::new(HoldState {
+                on: false,
+                since: None,
+                before: Duration::ZERO,
+                groups: Vec::new(),
+                next: 0,
+            }),
+        }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, HoldState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The app stops (`on`) or is back: so do the programs held here.
+    pub fn hold(&self, on: bool) {
+        let mut state = self.state();
+        if state.on == on {
+            return;
+        }
+        state.on = on;
+        if on {
+            state.since = Some(Instant::now());
+        } else if let Some(since) = state.since.take() {
+            state.before += since.elapsed();
+        }
+        let signal = if on { libc::SIGSTOP } else { libc::SIGCONT };
+        for (_, group) in &state.groups {
+            // SAFETY: a plain system call. The groups here are not waited for yet, so
+            // their numbers are theirs; and above zero (`Group::spawn`), never this
+            // app's own group or all of the user's.
+            unsafe { libc::kill(-*group, signal) };
+        }
+    }
+
+    fn add(&self, group: libc::pid_t) -> u64 {
+        let mut state = self.state();
+        let key = state.next;
+        state.next += 1;
+        state.groups.push((key, group));
+        if state.on {
+            // SAFETY: as in `hold`: the group's leader is not waited for yet.
+            unsafe { libc::kill(-group, libc::SIGSTOP) };
+        }
+        key
+    }
+
+    fn remove(&self, key: u64) {
+        self.state().groups.retain(|(held, _)| *held != key);
+    }
+
+    /// How long the app was stopped in all, so far.
+    fn stopped_for(&self) -> Duration {
+        let state = self.state();
+        state.before + state.since.map_or(Duration::ZERO, |since| since.elapsed())
+    }
+
+    /// Ends once `time` has passed while the app was not stopped: a while the app was
+    /// stopped (and with it the programs held here) is given back.
+    pub async fn limit(&self, time: Duration) {
+        let mut left = time;
+        loop {
+            let before = self.stopped_for();
+            crate::rt::sleep(left).await;
+            let stopped = self.stopped_for().saturating_sub(before);
+            if stopped.is_zero() {
+                return;
+            }
+            // Never less than a moment: the app may still be stopped.
+            left = stopped.max(Duration::from_millis(10));
+        }
+    }
+}
+
+/// The app's own: the programs run for a message and the summary command.
+pub(crate) static PROGRAMS: Holds = Holds::new();
+
+/// The app stops (`on`, Ctrl-Z) or is back: the programs run for a message and the
+/// summary command stop with it and go on with it, and the while does not count
+/// against their time.
+pub fn hold_programs(on: bool) {
+    PROGRAMS.hold(on);
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::path::Path;
+
+    use super::*;
+
+    /// The state letter of a process from `/proc/<pid>/stat` (`S`, `T`, `Z`, …), if it
+    /// is there.
+    pub(crate) fn state_of(pid: libc::pid_t) -> Option<char> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        stat.rsplit_once(')')?.1.trim_start().chars().next()
+    }
+
+    /// Waits up to ten seconds for `pid` to be in a state that `wanted` takes.
+    pub(crate) async fn becomes(pid: libc::pid_t, wanted: impl Fn(Option<char>) -> bool) -> bool {
+        let wait = async {
+            while !wanted(state_of(pid)) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), wait)
+            .await
+            .is_ok()
+    }
+
+    /// Whether no process has this number any more, not even a zombie.
+    pub(crate) fn reaped(pid: libc::pid_t) -> bool {
+        !Path::new(&format!("/proc/{pid}")).exists()
+    }
+
+    fn sleeper() -> Group {
+        let mut command = std::process::Command::new("sleep");
+        command.arg("30");
+        Group::spawn(command).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_held_program_stops_with_the_app_and_goes_on_with_it() {
+        static OWN: Holds = Holds::new();
+        let mut program = sleeper();
+        let pid = program.id();
+        program.hold_with(&OWN);
+        OWN.hold(true);
+        assert!(becomes(pid, |state| state == Some('T')).await, "stopped");
+        // One started while the app is stopped stops at once.
+        let mut late = sleeper();
+        late.hold_with(&OWN);
+        assert!(becomes(late.id(), |state| state == Some('T')).await);
+        OWN.hold(false);
+        assert!(becomes(pid, |state| state == Some('S')).await, "going on");
+        assert!(becomes(late.id(), |state| state == Some('S')).await);
+        // Waited for, it is held no longer: its number may be another's.
+        program.put_down().await;
+        late.put_down().await;
+        assert!(OWN.state().groups.is_empty());
+        assert!(reaped(pid));
+    }
+
+    #[tokio::test]
+    async fn a_dropped_program_is_held_no_longer() {
+        static OWN: Holds = Holds::new();
+        let mut program = sleeper();
+        program.hold_with(&OWN);
+        assert_eq!(OWN.state().groups.len(), 1);
+        drop(program);
+        assert!(OWN.state().groups.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_while_the_app_was_stopped_does_not_count_against_the_time() {
+        static OWN: Holds = Holds::new();
+        let started = Instant::now();
+        let limit = tokio::spawn(OWN.limit(Duration::from_millis(300)));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        OWN.hold(true);
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(!limit.is_finished(), "not while the app is stopped");
+        OWN.hold(false);
+        limit.await.unwrap();
+        // 100 ms before, 600 stopped, then the 200 that were left.
+        assert!(
+            started.elapsed() >= Duration::from_millis(850),
+            "{:?}",
+            started.elapsed()
+        );
+        // Without a stop, the time is the time.
+        let started = Instant::now();
+        OWN.limit(Duration::from_millis(100)).await;
+        assert!(started.elapsed() < Duration::from_millis(600));
     }
 }

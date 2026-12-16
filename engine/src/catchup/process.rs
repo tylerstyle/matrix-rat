@@ -12,7 +12,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 
 use super::{Command, Done, Failure, NoCommand, OUTPUT_MAX, Outcome, Request, TIME_LIMIT, clean};
-use crate::audio::{Group, READ_GRACE, read_bounded};
+use crate::audio::{Group, Holds, PROGRAMS, READ_GRACE, read_bounded};
 
 /// The command for a `summary_command` setting: a command line split into words as a
 /// shell would (no shell runs it). Its program is looked up on `path` (the `PATH`
@@ -55,8 +55,14 @@ pub fn choose_here(setting: &str) -> Result<Command, NoCommand> {
 }
 
 /// Runs the command of `request` on its text and tells `done` how it ended. Run it as
-/// a task of its own.
+/// a task of its own. The command stops with the app (Ctrl-Z, `audio::hold_programs`),
+/// and that while does not count against its time.
 pub async fn run(request: Request, done: UnboundedSender<Done>) {
+    run_with(request, done, &PROGRAMS).await;
+}
+
+/// [`run`], with the command held by `holds` (a test's own).
+async fn run_with(request: Request, done: UnboundedSender<Done>, holds: &'static Holds) {
     let Request {
         id,
         command,
@@ -64,7 +70,7 @@ pub async fn run(request: Request, done: UnboundedSender<Done>) {
         mut stop,
     } = request;
     let outcome = match Running::start(&command) {
-        Ok(mut running) => running.talk(input.as_bytes(), &mut stop).await,
+        Ok(mut running) => running.talk(input.as_bytes(), &mut stop, holds).await,
         Err(err) => {
             tracing::debug!(why = %crate::logsafe::kind(&err), "could not start the summary command");
             Outcome::Failed(Failure::Start)
@@ -98,12 +104,19 @@ impl Running {
     }
 
     /// Gives the command its text, takes what it says, and waits for its end; all of
-    /// it within [`TIME_LIMIT`], and only until `stop` says so. The end of the command
+    /// it within [`TIME_LIMIT`] (a while it was held with the app not counted, see
+    /// `holds`), and only until `stop` says so. The end of the command
     /// counts, not the end of its output: something it started and left behind can
     /// hold the output open for as long as it likes, and the summary is there all the
     /// same. Whatever happens, the command and what it started are gone and waited for
     /// afterwards.
-    async fn talk(&mut self, input: &[u8], stop: &mut oneshot::Receiver<()>) -> Outcome {
+    async fn talk(
+        &mut self,
+        input: &[u8],
+        stop: &mut oneshot::Receiver<()>,
+        holds: &'static Holds,
+    ) -> Outcome {
+        self.group.hold_with(holds);
         let stdin = self.group.take_stdin();
         let Some(mut stdout) = self.group.take_stdout() else {
             self.group.put_down().await;
@@ -159,9 +172,9 @@ impl Running {
             }
         };
         let outcome = tokio::select! {
-            ended = tokio::time::timeout(TIME_LIMIT, work) => {
-                ended.unwrap_or(Outcome::Failed(Failure::TimedOut))
-            }
+            outcome = work => outcome,
+            // A while the app was stopped (and the command with it) does not count.
+            () = holds.limit(TIME_LIMIT) => Outcome::Failed(Failure::TimedOut),
             // Told to stop, or the app's end of it is gone.
             _ = stop => Outcome::Stopped,
         };
@@ -370,6 +383,40 @@ mod tests {
         assert!(stops_running(left).await, "what it left behind is gone");
         let pid = number(&dir.0.join("pid")).await;
         assert!(reaped(pid), "the command was waited for");
+    }
+
+    /// A6-11: Ctrl-Z stops the app, and the summary command with it (in a process
+    /// group of its own the terminal's stop does not reach it). Before, it went on
+    /// working while the app was stopped.
+    #[tokio::test]
+    async fn the_command_stops_with_the_app() {
+        static OWN: Holds = Holds::new();
+        let dir = Dir::new("hold");
+        let (_stop, stopped) = oneshot::channel();
+        let (done, mut answers) = unbounded_channel();
+        let request = Request {
+            id: 8,
+            command: fake(&dir, "cat > /dev/null\nsleep 1\necho caught up"),
+            input: "text\n".to_owned(),
+            stop: stopped,
+        };
+        let task = tokio::spawn(run_with(request, done, &OWN));
+        let pid = number(&dir.0.join("pid")).await;
+        OWN.hold(true);
+        assert!(
+            crate::audio::becomes(pid, |state| state == Some('T')).await,
+            "the command stopped"
+        );
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(answers.try_recv().is_err(), "nothing ended meanwhile");
+        OWN.hold(false);
+        let answer = tokio::time::timeout(WAIT, answers.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(answer.outcome, Outcome::Summary("caught up".to_owned()));
+        task.await.unwrap();
+        assert!(reaped(pid));
     }
 
     #[tokio::test]

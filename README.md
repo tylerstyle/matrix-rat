@@ -797,7 +797,8 @@ There is no command that lists or removes profiles; a profile is its two folders
   room with fewer messages gives all it has, which the result says too; it looks no
   further back than the room's newest 600 events. Anything else
   after `/catchup` is refused. `c` copies the summary, `Esc` closes it and stops the
-  program if it still runs (it is given 3 minutes). matrix-rat has no service of its
+  program if it still runs (it is given 3 minutes; it stops with matrix-rat on
+  `Ctrl-Z`, and that while does not count). matrix-rat has no service of its
   own for this and starts nothing until you set a command and ask for a summary.
   **With a command that sends its input to an online service, the text of the room
   leaves your machine, also that of an encrypted room**: decide for yourself whom you
@@ -863,8 +864,8 @@ There is no command that lists or removes profiles; a profile is its two folders
   `Ctrl-P`. The same again while the program runs stops it (so does `Esc` on that
   message), on a finished text hides it, and once more shows it again without running
   anything. One program runs per message and two at once. A program gets 15 minutes to
-  transcribe and 2 minutes to translate, and what it writes is cut after 8000
-  characters. Until a program is set up there is no button, and the entry in `Ctrl-P`
+  transcribe and 2 minutes to translate (it stops with matrix-rat on `Ctrl-Z`, and that
+  while does not count), and what it writes is cut after 8000 characters. Until a program is set up there is no button, and the entry in `Ctrl-P`
   is greyed and says what is missing; the doctor (see below) says it too.
   - **Transcribing (`W`)** happens on your machine. Install whisper.cpp (its program
     is `whisper-cli`; in nixpkgs the package is `whisper-cpp`), fetch a model (the

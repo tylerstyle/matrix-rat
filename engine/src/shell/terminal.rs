@@ -912,9 +912,13 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                 // never resumed; they are sent again when drawn.
                 flush_images(&mut app, true);
                 // A video being converted is not given up: its ffmpeg (a process group
-                // of its own, too) stops with us and goes on when we are back.
+                // of its own, too) stops with us and goes on when we are back. So do
+                // the programs run for a message (transcribing, translating) and the
+                // summary command, whose time waits meanwhile.
                 crate::transcode::hold(true);
+                crate::audio::hold_programs(true);
                 let suspended = suspend(&mut terminal);
+                crate::audio::hold_programs(false);
                 crate::transcode::hold(false);
                 suspended?;
                 // The shell's title was put back meanwhile.

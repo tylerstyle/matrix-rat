@@ -12,11 +12,17 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 
 use super::{BadCommand, Command, Done, Failure, Output, Request, Step, expand_home};
-use crate::audio::{Group, READ_GRACE, read_bounded};
+use crate::audio::{Group, Holds, PROGRAMS, READ_GRACE, read_bounded};
 
 /// Runs the programs of `request` and tells `events` how it went. Run it as a task of
-/// its own.
+/// its own. The programs stop with the app (Ctrl-Z, `audio::hold_programs`), and that
+/// while does not count against their time.
 pub async fn run(request: Request, events: UnboundedSender<Done>) {
+    run_with(request, events, &PROGRAMS).await;
+}
+
+/// [`run`], with the programs held by `holds` (a test's own).
+async fn run_with(request: Request, events: UnboundedSender<Done>, holds: &'static Holds) {
     let Request {
         id,
         steps,
@@ -25,7 +31,7 @@ pub async fn run(request: Request, events: UnboundedSender<Done>) {
     } = request;
     let mut result = Err(Failure::Start);
     for step in steps {
-        result = run_step(step, &mut cancel).await;
+        result = run_step(step, &mut cancel, holds).await;
         if result.is_err() {
             break;
         }
@@ -36,7 +42,11 @@ pub async fn run(request: Request, events: UnboundedSender<Done>) {
     let _ = events.send(Done { id, result });
 }
 
-async fn run_step(step: Step, cancel: &mut oneshot::Receiver<()>) -> Result<Output, Failure> {
+async fn run_step(
+    step: Step,
+    cancel: &mut oneshot::Receiver<()>,
+    holds: &'static Holds,
+) -> Result<Output, Failure> {
     let Step {
         mut command,
         time,
@@ -47,9 +57,11 @@ async fn run_step(step: Step, cancel: &mut oneshot::Receiver<()>) -> Result<Outp
         tracing::debug!(why = %crate::logsafe::kind(&err), "could not start a program for a message");
         Failure::Start
     })?;
+    running.group.hold_with(holds);
     let result = tokio::select! {
         result = running.talk(input, max_output) => result,
-        () = tokio::time::sleep(time) => Err(Failure::TimedOut),
+        // A while the app was stopped (and the program with it) does not count.
+        () = holds.limit(time) => Err(Failure::TimedOut),
         // A word, or the app gone: both mean stop.
         _ = cancel => Err(Failure::Cancelled),
     };
@@ -180,6 +192,7 @@ mod tests {
 
     use super::*;
     use crate::audio::TempAudio;
+    use crate::audio::becomes;
     use crate::textcmd::MAX_OUTPUT;
     use crate::textcmd::tests::{Dir, LONG, step};
 
@@ -422,6 +435,54 @@ mod tests {
         task.await.unwrap();
         assert!(reaped(pid), "the program was waited for");
         assert!(stops_running(started).await, "what it started is gone too");
+    }
+
+    /// A6-11: Ctrl-Z stops the app, and the programs run for a message with it (in a
+    /// process group of their own the terminal's stop does not reach them); the while
+    /// does not count against their time. Before, a transcription went on working
+    /// while the app was stopped, and failed as timed out on its return.
+    #[tokio::test]
+    async fn a_program_stops_with_the_app_and_its_time_waits_too() {
+        static OWN: Holds = Holds::new();
+        let dir = Dir::new("hold");
+        let child = dir.0.join("child");
+        let body = format!(
+            "sleep 1 &\necho $! > '{}'\nwait\necho transcribed",
+            child.display()
+        );
+        let (cancel, cancelled) = oneshot::channel();
+        let (events, mut done) = unbounded_channel();
+        let request = Request {
+            id: 7,
+            steps: vec![Step {
+                command: dir.script("slow", &body),
+                time: Duration::from_millis(1500),
+                max_output: MAX_OUTPUT,
+            }],
+            files: Vec::new(),
+            cancel: cancelled,
+        };
+        let task = tokio::spawn(run_with(request, events, &OWN));
+        let pid = number(&dir.0.join("slow.pid")).await;
+        let started = number(&child).await;
+        OWN.hold(true);
+        let stopped = |state| state == Some('T');
+        assert!(becomes(pid, stopped).await, "the program stopped");
+        assert!(becomes(started, stopped).await, "and what it started");
+        // Longer than its time, and than what it has to do.
+        tokio::time::sleep(Duration::from_millis(2000)).await;
+        assert!(done.try_recv().is_err(), "nothing ended meanwhile");
+        OWN.hold(false);
+        assert_eq!(
+            outcome(&mut done).await,
+            Ok(Output {
+                text: "transcribed\n".into(),
+                truncated: false
+            })
+        );
+        task.await.unwrap();
+        drop(cancel);
+        assert!(reaped(pid));
     }
 
     #[tokio::test]
