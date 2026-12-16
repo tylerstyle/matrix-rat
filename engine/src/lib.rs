@@ -41,6 +41,8 @@ mod editor;
 mod emoji;
 mod files;
 mod format;
+#[cfg(test)]
+mod fuzz_regressions;
 // The fuzzers' way in (the crate in fuzz/, outside the workspace, turns the feature on),
 // and in tests the same checks replay what they found. Not part of what a shell uses.
 #[cfg(any(test, feature = "fuzzing"))]
