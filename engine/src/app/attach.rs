@@ -958,6 +958,35 @@ impl App {
         self.draft_queued(super::drafts::Hand::Files(send));
         self.on_big_upload_send_finished(send);
     }
+
+    /// A send stopped (the session ended) after its first files were in the send queue:
+    /// those go, and their caption with the first, so it is no draft any more. The files
+    /// from `from` on were not sent: they wait in the composer again.
+    pub(super) fn on_files_partly_sent(&mut self, send: u64, from: usize, reason: &str) {
+        let Some(handed) = self.attach.handed.remove(&send) else {
+            self.sweep_attachments();
+            return;
+        };
+        self.draft_queued(super::drafts::Hand::Files(send));
+        let count = handed.files.len();
+        // Not after a logout, nor in a room that was left meanwhile.
+        let back = !self.logged_out && self.rooms.iter().any(|room| room.id == handed.scope.0);
+        if back {
+            let waiting = self.attach.pending.entry(handed.scope).or_default();
+            for file in handed.files.into_iter().skip(from) {
+                if !waiting.iter().any(|other| other.source == file.source) {
+                    waiting.push(file);
+                }
+            }
+        }
+        // After the files are back: a pasted picture among them stays.
+        self.sweep_attachments();
+        if back {
+            self.show_toast(format!(
+                "{reason}: {from} of {count} files went, the others wait to be sent again"
+            ));
+        }
+    }
 }
 
 /// Catches duplicate browser picks even when one or both copies spilled past the in-memory
@@ -1710,6 +1739,41 @@ mod tests {
         app.on_event(key(KeyCode::Enter));
         assert!(app.attachments().is_empty());
         assert!(sent(&mut commands).is_empty());
+    }
+
+    /// A send stopped after its first file was in the send queue: the files after it
+    /// wait in the composer again, the caption (gone with the first) does not come
+    /// back, and the user is told how many went.
+    #[test]
+    fn files_not_reached_when_a_send_stopped_come_back() {
+        let scratch = Scratch::new("app-partly");
+        let one = scratch.file("one.txt", b"one");
+        let two = scratch.file("two.txt", b"two");
+        let three = scratch.file("three.txt", b"three");
+        let (mut app, mut commands) = connected();
+        app.on_event(InputEvent::Paste(format!(
+            "{}\n{}\n{}",
+            one.display(),
+            two.display(),
+            three.display()
+        )));
+        type_text(&mut app, "the caption");
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(sent(&mut commands).len(), 1);
+        assert!(app.attachments().is_empty() && app.composer.is_empty());
+
+        app.on_matrix(MatrixEvent::FilesPartlySent {
+            send: app.attach.last_send(),
+            from: 1,
+            reason: "The connection stopped before it was sent".to_owned(),
+        });
+        assert_eq!(paths(&app), [two, three]);
+        assert_eq!(app.composer.text(), "");
+        assert_eq!(
+            toast(&app),
+            "The connection stopped before it was sent: 1 of 3 files went, the others wait \
+             to be sent again"
+        );
     }
 
     #[test]

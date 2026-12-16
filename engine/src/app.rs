@@ -6300,6 +6300,9 @@ impl App {
             MatrixEvent::UploadLimit(bytes) => self.attach.limit = Some(bytes),
             MatrixEvent::FilesNotSent { send, reason } => self.on_files_not_sent(send, reason),
             MatrixEvent::FilesSent(send) => self.on_files_sent(send),
+            MatrixEvent::FilesPartlySent { send, from, reason } => {
+                self.on_files_partly_sent(send, from, &reason);
+            }
             MatrixEvent::TextQueued(send) => self.draft_queued(drafts::Hand::Text(send)),
             MatrixEvent::TextNotSent { send, reason } => {
                 self.draft_not_sent(drafts::Hand::Text(send), &reason);

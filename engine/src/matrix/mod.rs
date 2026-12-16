@@ -1305,8 +1305,17 @@ pub enum MatrixEvent {
     /// The files of a [`MatrixCmd::SendFiles`] were read and handed to the send queue,
     /// which keeps its own copy (a later file that could not be was reported on its
     /// own): none of them is needed on disk any more. Every `SendFiles` is answered by
-    /// this or by [`MatrixEvent::FilesNotSent`].
+    /// this, by [`MatrixEvent::FilesNotSent`] or by [`MatrixEvent::FilesPartlySent`].
     FilesSent(u64),
+    /// A [`MatrixCmd::SendFiles`] stopped part-way (the session ended) after its first
+    /// file, with the caption and the reply, was in the send queue: what is there goes
+    /// out, and the files from `from` on (in the order they were given) were not sent.
+    /// Carries the reason.
+    FilesPartlySent {
+        send: u64,
+        from: usize,
+        reason: String,
+    },
     /// The message of a [`MatrixCmd::Send`] (by its number) is in the send queue, which
     /// keeps it across a restart: its text is no draft any more.
     TextQueued(u64),
@@ -1690,6 +1699,9 @@ impl MatrixEvent {
             // The reason names a file.
             Self::FilesNotSent { .. } => ("FilesNotSent", vec![]),
             Self::FilesSent(_) => ("FilesSent", vec![]),
+            Self::FilesPartlySent { from, .. } => {
+                ("FilesPartlySent", vec![Some(format!("from {from}"))])
+            }
             Self::TextQueued(send) => ("TextQueued", vec![Some(format!("send {send}"))]),
             // The reason may be the server's words.
             Self::TextNotSent { send, reason } => (
@@ -5201,6 +5213,13 @@ mod tests {
             event.describe(),
             "DraftNotSaved(!room:example.org, $root:example.org)"
         );
+        // Files stopped part-way: how far, never the reason (it may name a file).
+        let event = MatrixEvent::FilesPartlySent {
+            send: 3,
+            from: 1,
+            reason: "notes.txt: stopped".into(),
+        };
+        assert_eq!(format!("{event:?}"), "FilesPartlySent(from 1)");
         let bridges_ev = MatrixEvent::RoomBridges {
             room_id: "!room:example.org".into(),
             networks: vec!["Signal".into()],

@@ -7965,6 +7965,94 @@ mod tests {
         assert_eq!(answer.1, "The connection stopped before it was sent");
     }
 
+    /// Files whose send the session stops after the first, with the caption, is in the
+    /// send queue: the files not reached yet are answered as not sent, from the second
+    /// on, so that they wait in the composer again. Before, the answer said that all of
+    /// them were sent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn files_stopped_after_the_first_is_queued_are_answered_as_partly_sent() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        use crate::matrix::left::LeftRooms;
+        use crate::matrix::spaces::fake;
+        use crate::matrix::{MatrixCmd, MatrixEvent};
+
+        const ROOM: &str = "!partly:localhost";
+        let server = fake::Server::start(
+            serde_json::json!({ "join": { ROOM: fake::joined(false, vec![]) } }),
+        )
+        .await;
+        let client = fake_client_with_cache(&server.url).await;
+        let (mut timelines, mut events, _watches) =
+            live_timelines_of(client.clone(), &LeftRooms::default());
+        // The second file is made ready only once the test lets it: the session ends
+        // while it waits.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let made = Arc::new(AtomicUsize::new(0));
+        timelines.uploads.prepare_with(Arc::new({
+            let made = Arc::clone(&made);
+            move |file, limit| {
+                if made.fetch_add(1, Ordering::SeqCst) == 1 {
+                    let _ = held.lock().unwrap().recv();
+                }
+                super::super::upload::ready(file, limit)
+            }
+        }));
+        timelines
+            .handle(MatrixCmd::OpenRoom {
+                room_id: ROOM.to_owned(),
+                generation: 1,
+            })
+            .await;
+        timeline_where(&mut events, ROOM, 1, |_| true).await;
+        let scratch = crate::upload::tests::Scratch::new("partly-sent");
+        let files = ["one.txt", "two.txt", "three.txt"]
+            .into_iter()
+            .map(|name| scratch.file(name, name.as_bytes()).into())
+            .collect();
+        timelines
+            .handle(MatrixCmd::SendFiles {
+                send: 5,
+                room_id: ROOM.to_owned(),
+                files,
+                caption: Some(crate::format::parse("the caption")),
+                reply_to: None,
+            })
+            .await;
+        // The first is in the send queue once the second is being made ready.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while made.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the second file is made ready");
+        // The session ends.
+        drop(timelines);
+        let answer = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match events.recv().await {
+                    Some(MatrixEvent::FilesPartlySent { send, from, reason }) => {
+                        return (send, from, reason);
+                    }
+                    Some(MatrixEvent::FilesSent(_)) => panic!("not all of them were sent"),
+                    Some(MatrixEvent::FilesNotSent { .. }) => panic!("the first was sent"),
+                    Some(_) => {}
+                    None => panic!("no answer"),
+                }
+            }
+        })
+        .await
+        .expect("files stopped part-way are answered");
+        let _ = release.send(());
+        assert_eq!(
+            answer,
+            (5, 1, "The connection stopped before it was sent".to_owned())
+        );
+    }
+
     /// A file on its way shows in the room at once as ours and being sent, with how much
     /// of it has gone (what the line under it is made from), and nothing of its message
     /// goes out before the file is up. The stand-in server takes the upload and never

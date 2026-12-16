@@ -633,6 +633,7 @@ impl Hub {
             | MatrixEvent::UploadLimit(_)
             | MatrixEvent::FilesNotSent { .. }
             | MatrixEvent::FilesSent(_)
+            | MatrixEvent::FilesPartlySent { .. }
             | MatrixEvent::TextQueued(_)
             | MatrixEvent::TextNotSent { .. }
             | MatrixEvent::BigUpload(_)

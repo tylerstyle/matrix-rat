@@ -140,9 +140,18 @@ impl PartialEq<PathBuf> for OutgoingFile {
     }
 }
 
+/// A file made ready for the send queue: how it is named to the user, and what the SDK
+/// takes.
+type Ready = (String, AttachmentSource, mime::Mime, AttachmentConfig);
+
+/// What makes a file ready ([`ready`]); a test puts in one that waits.
+pub(super) type Prepare =
+    Arc<dyn Fn(OutgoingFile, Option<u64>) -> Result<Ready, String> + Send + Sync>;
+
 pub struct Uploads {
     client: Client,
     events: UnboundedSender<MatrixEvent>,
+    prepare: Prepare,
     /// The background loop that learns the server's size limit; stopped immediately on
     /// exit so an offline retry sleep never delays shutdown.
     limit_task: JoinSet<()>,
@@ -192,9 +201,16 @@ impl Uploads {
         Self {
             client,
             events,
+            prepare: Arc::new(ready),
             limit_task,
             sends: JoinSet::new(),
         }
+    }
+
+    /// Files are made ready by `prepare` from now on.
+    #[cfg(test)]
+    pub(super) fn prepare_with(&mut self, prepare: Prepare) {
+        self.prepare = prepare;
     }
 
     /// Waits up to `wait` for files already handed to `send` to reach the send queue,
@@ -207,7 +223,9 @@ impl Uploads {
     /// Sends `files` in order. The caption and the reply belong to the first: if that
     /// one cannot be sent, none is ([`MatrixEvent::FilesNotSent`]). A later file that
     /// cannot be read is reported and the rest still goes, and then
-    /// [`MatrixEvent::FilesSent`] says that the files are not needed any more.
+    /// [`MatrixEvent::FilesSent`] says that the files are not needed any more. Stopped
+    /// after the first is in the send queue, the files not reached yet are answered as
+    /// not sent ([`MatrixEvent::FilesPartlySent`]).
     pub fn send(
         &mut self,
         send: u64,
@@ -219,6 +237,8 @@ impl Uploads {
         while self.sends.try_join_next().is_some() {}
         let client = self.client.clone();
         let events = self.events.clone();
+        let prepare = Arc::clone(&self.prepare);
+        let count = files.len();
         // Stopped before the first file is in the send queue (the session ends): none
         // was sent, and they and their caption go back to the composer.
         let mut answer = super::Owed::new(
@@ -239,10 +259,13 @@ impl Uploads {
             let mut reply_to = reply_to;
             for (n, file) in files.into_iter().enumerate() {
                 #[cfg(not(target_family = "wasm"))]
-                let ready = tokio::task::spawn_blocking(move || ready(file, limit)).await;
+                let ready = {
+                    let prepare = Arc::clone(&prepare);
+                    tokio::task::spawn_blocking(move || prepare(file, limit)).await
+                };
                 // The browser has the page's thread only: the work is done in place.
                 #[cfg(target_family = "wasm")]
-                let ready = Ok::<_, rt::JoinError>(ready(file, limit));
+                let ready = Ok::<_, rt::JoinError>(prepare(file, limit));
                 let outcome = match ready {
                     Ok(Ok((told, source, mime, mut config))) => {
                         // Only ever with the first file.
@@ -269,11 +292,7 @@ impl Uploads {
                     }
                 };
                 match outcome {
-                    Ok(()) => {
-                        // The first is in the send queue, with the caption: stopped
-                        // from here on, the send is over for the app all the same.
-                        answer.owe(MatrixEvent::FilesSent(send));
-                    }
+                    Ok(()) => {}
                     Err(reason) if n == 0 => {
                         answer.give(MatrixEvent::FilesNotSent { send, reason });
                         return;
@@ -282,6 +301,17 @@ impl Uploads {
                         let _ = events.send(MatrixEvent::ActionFailed(reason));
                     }
                 }
+                // The first is in the send queue, with the caption: stopped from here
+                // on, the files after this one were not sent, and wait to be sent again.
+                answer.owe(if n + 1 < count {
+                    MatrixEvent::FilesPartlySent {
+                        send,
+                        from: n + 1,
+                        reason: super::STOPPED.to_owned(),
+                    }
+                } else {
+                    MatrixEvent::FilesSent(send)
+                });
                 // What belonged to the first file goes with no other.
                 caption = None;
                 caption_mentions = None;
@@ -318,10 +348,7 @@ pub(super) fn caption_content(
 /// A file read (or taken from memory) and ready for the SDK, under the name the user
 /// is told about it; or why it cannot be sent, as a sentence for the user. Reads the
 /// file, decodes a picture: not for the worker's loop.
-fn ready(
-    file: OutgoingFile,
-    limit: Option<u64>,
-) -> Result<(String, AttachmentSource, mime::Mime, AttachmentConfig), String> {
+pub(super) fn ready(file: OutgoingFile, limit: Option<u64>) -> Result<Ready, String> {
     let prepared = match file.voice {
         // The file of a recording has a name of this app's making.
         Some(_) => upload::prepare_source_as(&file.source, VOICE_TOLD.to_owned(), limit)?,
