@@ -158,20 +158,13 @@ fn resolvable() -> Option<(Promise, Function)> {
 }
 
 /// Non-blocking microtask probe checking whether `ends` (the `mr.page` lock promise) has
-/// ALREADY rejected (i.e. stolen by another tab while this tab was frozen).
+/// ALREADY rejected (i.e. stolen by another tab while this tab was frozen). Uses native
+/// `Promise.race([ends, Promise.resolve("pending")])` so zero Rust closures attach to `ends`.
 async fn probe_promise_rejected(ends: Promise) -> bool {
-    let on_ok = Closure::once_into_js(|_: JsValue| JsValue::from_str("ok"));
-    let on_err = Closure::once_into_js(|_: JsValue| JsValue::from_str("stolen"));
-    let inspected = ends.then2(on_ok.unchecked_ref(), on_err.unchecked_ref());
-    let pending = Promise::resolve(&JsValue::from_str("pending"));
-    let race_items = Array::new();
-    race_items.push(&inspected);
-    race_items.push(&pending);
-    let outcome = JsFuture::from(Promise::race(&race_items))
-        .await
-        .ok()
-        .and_then(|v| v.as_string());
-    outcome.as_deref() == Some("stolen")
+    let items = Array::new();
+    items.push(&ends);
+    items.push(&Promise::resolve(&JsValue::from_str("pending")));
+    JsFuture::from(Promise::race(&items)).await.is_err()
 }
 
 /// Asks for the lock `name` with `ifAvailable` or `steal`.
