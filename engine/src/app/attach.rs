@@ -16,6 +16,12 @@ use crate::model::RoomKind;
 use crate::model::{ItemRef, Message, OWN_NAME};
 use crate::upload::{self, Chosen, Source};
 
+/// Defensive ceiling on cumulative in-memory (`Source::Bytes`) attachments waiting in the
+/// composer or handed to the worker across all rooms on the browser. Files spilled to
+/// `Source::Picked` live in browser `File` handles outside wasm memory and do not count
+/// against this cap.
+pub(crate) const BROWSER_MAX_PENDING_BYTES: u64 = 32 * 1024 * 1024;
+
 /// Where files wait: a room, or one thread of it (room id and what names the thread).
 /// Like drafts, they belong to the conversation they were attached in.
 pub type Scope = (String, Option<String>);
@@ -218,6 +224,26 @@ impl AttachState {
         self.converted.retain(|video| waits_path(video.path()));
     }
 
+    /// Cumulative bytes of `Source::Bytes` attachments currently held in memory across
+    /// every room's composer and in-flight worker sends (`Source::Picked` files stay
+    /// outside wasm memory and count as 0).
+    pub(crate) fn in_memory_bytes(&self) -> u64 {
+        let sum_slice = |files: &[Chosen]| -> u64 {
+            files
+                .iter()
+                .filter_map(|file| match &file.source {
+                    Source::Bytes { data, .. } => Some(data.len() as u64),
+                    Source::Path(_) | Source::Picked(_) => None,
+                })
+                .fold(0u64, u64::saturating_add)
+        };
+        self.pending
+            .values()
+            .map(|files| sum_slice(files))
+            .chain(self.handed.values().map(|handed| sum_slice(&handed.files)))
+            .fold(0u64, u64::saturating_add)
+    }
+
     /// A send was handed to the worker and not answered yet.
     pub(crate) fn sends_out(&self) -> bool {
         !self.handed.is_empty()
@@ -242,6 +268,14 @@ impl AttachState {
 }
 
 impl App {
+    /// Cumulative bytes of in-memory (`Source::Bytes`) attachments currently waiting in
+    /// the composer or in-flight to the worker across all rooms. Used by the browser
+    /// shell to spill additional picked files to `Source::Picked` before reading them
+    /// whole into wasm linear memory.
+    pub fn pending_browser_bytes(&self) -> u64 {
+        self.attach.in_memory_bytes()
+    }
+
     /// A send was handed to the worker and not answered yet: at the end, the shell
     /// gives the worker longer to finish.
     pub fn sends_out(&self) -> bool {
@@ -285,8 +319,17 @@ impl App {
         let mut taken = 0;
         let mut refusal = None;
         let mut videos = Vec::new();
+        let mut in_memory = if self.platform.is_browser() {
+            self.attach.in_memory_bytes()
+        } else {
+            0
+        };
         for file in files {
             let too_large = self.size_refusal(&file.name, file.size);
+            let bytes_len = match &file.source {
+                Source::Bytes { data, .. } => Some(data.len() as u64),
+                Source::Path(_) | Source::Picked(_) => None,
+            };
             let waiting = self.attach.pending.entry(scope.clone()).or_default();
             // The same file, or a video converted from it.
             let converted = &self.attach.converted;
@@ -298,7 +341,17 @@ impl App {
                 refusal = Some(format!("{} is already attached", file.name));
             } else if let Some(reason) = too_large {
                 refusal = Some(reason);
+            } else if self.platform.is_browser()
+                && let Some(len) = bytes_len
+                && in_memory.saturating_add(len) > BROWSER_MAX_PENDING_BYTES
+            {
+                refusal = Some(
+                    "Too many files waiting in memory — send or remove some first".to_owned(),
+                );
             } else {
+                if let Some(len) = bytes_len {
+                    in_memory = in_memory.saturating_add(len);
+                }
                 if let Some(path) = file.path() {
                     videos.push((path.to_owned(), file.name.clone()));
                 }
@@ -1694,5 +1747,46 @@ mod tests {
         });
         assert!(app.attachments().is_empty());
         assert!(app.composer.is_empty());
+    }
+
+    #[test]
+    fn browser_caps_pending_in_memory_bytes_while_allowing_picked_files() {
+        use crate::files::PickedFile;
+        use crate::platform::Platform;
+
+        let (mut app, _commands) = connected();
+        app.platform = Platform::Browser;
+
+        let make_bytes = |name: &str, len: usize| Chosen {
+            source: Source::Bytes {
+                name: name.to_owned(),
+                mime: "application/octet-stream".to_owned(),
+                data: vec![1u8; len].into(),
+                video: None,
+                small: None,
+            },
+            name: name.to_owned(),
+            size: len as u64,
+        };
+
+        // Two 16 MiB in-memory attachments hit the 32 MiB browser cap cleanly.
+        assert_eq!(app.attach_files(vec![make_bytes("a.bin", 16 * 1024 * 1024)]), 1);
+        assert_eq!(app.pending_browser_bytes(), 16 * 1024 * 1024);
+        assert_eq!(app.attach_files(vec![make_bytes("b.bin", 16 * 1024 * 1024)]), 1);
+        assert_eq!(app.pending_browser_bytes(), 32 * 1024 * 1024);
+
+        // One more in-memory byte is refused even in another room.
+        app.open_room(1);
+        assert_eq!(app.attach_files(vec![make_bytes("c.bin", 1)]), 0);
+        assert!(toast(&app).contains("Too many files waiting in memory"), "{}", toast(&app));
+
+        // Spilled-over `Source::Picked` files stay outside wasm memory and are still accepted.
+        let picked = Chosen {
+            source: Source::Picked(PickedFile::sized("d.bin", "application/octet-stream", 15_000_000)),
+            name: "d.bin".to_owned(),
+            size: 15_000_000,
+        };
+        assert_eq!(app.attach_files(vec![picked]), 1);
+        assert_eq!(app.pending_browser_bytes(), 32 * 1024 * 1024);
     }
 }

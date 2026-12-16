@@ -593,15 +593,19 @@ fn video_details(video: Option<&VideoMeta>, movie: Option<Movie>) -> Option<Vide
     }
 }
 
-/// What the message about a big file says, which is read in slices
-/// (`matrix::big_upload`): its name and type are those of any file that is no picture
-/// (one this large is sent as a file, never decoded), from its name, the type it was
-/// given (`hint`) and its first bytes (`head`). A video's size and length are found as
-/// for any video, from what the browser found (`video`) and its boxes (`movie`); and a
-/// QuickTime one that an MP4 holds goes as an MP4, `head` rewritten in place.
+/// What the message about a big file (or a multi-file spillover held by the page) says,
+/// which is read in slices (`matrix::big_upload`): its name and type come from its name,
+/// the type it was given (`hint`) and its first bytes (`head`). A picture strictly larger
+/// than [`crate::files::BIG_FILE`] is sent as a file (never decoded); a smaller picture
+/// that spilled out of the browser's in-memory batch keeps its header dimensions and
+/// browser-made thumbnail so it still goes as an image message. A video's size and length
+/// are found as for any video, from what the browser found (`video`) and its boxes
+/// (`movie`); and a QuickTime one that an MP4 holds goes as an MP4, `head` rewritten in
+/// place.
 pub struct BigFile {
     pub name: String,
     pub mime: String,
+    pub picture: Option<Picture>,
     pub video: Option<Video>,
     /// `head` was rewritten: it goes out in place of the file's first bytes.
     pub rewritten: bool,
@@ -614,15 +618,38 @@ pub fn big_file_type(name: &str, hint: &str, head: &[u8]) -> String {
     mime_type(name, head, Some(hint))
 }
 
-/// [`BigFile`] for a file of type `mime` (as [`big_file_type`] found).
+/// [`BigFile`] for a file of `size` bytes and type `mime` (as [`big_file_type`] found).
 pub fn big_file(
     mut name: String,
     mut mime: String,
+    size: u64,
     head: &mut [u8],
     movie: Option<Movie>,
     video: Option<&VideoMeta>,
+    small: Option<&BrowserThumbnail>,
 ) -> BigFile {
-    let is_video = mime.starts_with("video/");
+    let picture = if size <= crate::files::BIG_FILE {
+        let format = image::guess_format(head).ok();
+        let pic = format.and_then(|format| {
+            picture(head, format, false).map(|mut pic| {
+                if !fits_the_box(pic.width, pic.height) {
+                    pic.thumbnail = small
+                        .and_then(validated_thumbnail)
+                        .filter(|thumb| (thumb.bytes.len() as u64) < size);
+                }
+                pic
+            })
+        });
+        if pic.is_some()
+            && let Some(format) = format
+        {
+            mime = format.to_mime_type().to_owned();
+        }
+        pic
+    } else {
+        None
+    };
+    let is_video = picture.is_none() && mime.starts_with("video/");
     let mp4 = if is_video {
         as_mp4(head, movie, &mut name)
     } else {
@@ -632,6 +659,7 @@ pub fn big_file(
         mime = mp4.to_owned();
     }
     BigFile {
+        picture,
         video: is_video.then(|| video_details(video, movie)).flatten(),
         name,
         mime,
@@ -1160,9 +1188,55 @@ pub(crate) mod tests {
             "application/octet-stream"
         );
         let mut head = vec![0x89, b'P', b'N', b'G'];
-        let picture = big_file("huge.png".into(), "image/png".into(), &mut head, None, None);
+        let picture = big_file(
+            "huge.png".into(),
+            "image/png".into(),
+            crate::files::BIG_FILE + 1,
+            &mut head,
+            None,
+            None,
+            None,
+        );
         assert_eq!(picture.mime, "image/png");
-        assert!(picture.video.is_none() && !picture.rewritten);
+        assert!(picture.picture.is_none() && picture.video.is_none() && !picture.rewritten);
+
+        // A <= BIG_FILE picture that spilled out of a multi-file browser batch keeps its
+        // header dimensions and validated browser thumbnail; a > BIG_FILE picture stays a file.
+        let mut full_png = png(1600, 1200);
+        let thumb_bytes = png(320, 240);
+        let small = BrowserThumbnail {
+            bytes: thumb_bytes.into(),
+            mime: "image/png",
+            width: 320,
+            height: 240,
+        };
+        let spilled = big_file(
+            "photo.dat".into(),
+            "application/octet-stream".into(),
+            crate::files::BIG_FILE,
+            &mut full_png,
+            None,
+            None,
+            Some(&small),
+        );
+        assert_eq!(spilled.mime, "image/png");
+        let pic = spilled.picture.expect("spilled <= BIG_FILE photo stays a picture");
+        assert_eq!((pic.width, pic.height), (1600, 1200));
+        assert_eq!(
+            pic.thumbnail.as_ref().map(|t| (t.width, t.height, t.mime)),
+            Some((320, 240, "image/png"))
+        );
+
+        let oversized = big_file(
+            "huge.png".into(),
+            "image/png".into(),
+            crate::files::BIG_FILE + 1,
+            &mut full_png,
+            None,
+            None,
+            Some(&small),
+        );
+        assert!(oversized.picture.is_none());
     }
 
     /// An iPhone's QuickTime video goes as an MP4 on the big files' way too: the brand
@@ -1175,7 +1249,15 @@ pub(crate) mod tests {
         let mut head = file[..64].to_vec();
         let mime = big_file_type("IMG_0042.MOV", "video/quicktime", &head);
         assert_eq!(mime, "video/quicktime");
-        let big = big_file("IMG_0042.MOV".into(), mime, &mut head, movie, None);
+        let big = big_file(
+            "IMG_0042.MOV".into(),
+            mime,
+            file.len() as u64,
+            &mut head,
+            movie,
+            None,
+            None,
+        );
         assert_eq!(big.name, "IMG_0042.mp4");
         assert_eq!(big.mime, "video/mp4");
         assert!(big.rewritten);
@@ -1194,9 +1276,11 @@ pub(crate) mod tests {
         let big = big_file(
             "clip.mov".into(),
             "video/quicktime".into(),
+            file.len() as u64,
             &mut head,
             movie,
             Some(&given),
+            None,
         );
         let video = big.video.unwrap();
         assert_eq!((video.width, video.height), (640, 360));
@@ -1206,7 +1290,9 @@ pub(crate) mod tests {
         let big = big_file(
             "a.mov".into(),
             "video/quicktime".into(),
+            file.len() as u64,
             &mut head,
+            None,
             None,
             None,
         );

@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use js_sys::Uint8Array;
 use matrix_rat_engine::engine::{
-    Instant, Picked, PickedFile, Source, sleep_until, small_version_box,
+    BrowserThumbnail, Instant, Picked, PickedFile, Source, sleep_until, small_version_box,
 };
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
@@ -23,7 +23,7 @@ use web_sys::{
 
 use crate::audio_dom::blob_from_bytes;
 use crate::dom;
-use crate::files::{self, PendingDownloadUrls, SizeDecision};
+use crate::files::{self, BatchMemoryBudget, PendingDownloadUrls, SizeDecision};
 use crate::shell::{Shell, Work};
 use crate::{picture_small_dom, video_poster, video_poster_dom};
 
@@ -126,12 +126,42 @@ async fn drain_batches(weak: &Weak<Shell>) {
     }
 }
 
+/// Reads only the leading [`files::IMAGE_HEADER_SLICE_BYTES`] prefix of `file` to parse
+/// image dimensions and extract a browser-made small version *before* reading the full
+/// file into wasm memory (avoiding overlapping wasm bytes with canvas/bitmap decode, and
+/// preserving thumbnails for `<= BIG_FILE` photos that spill over to `Source::Picked`).
+async fn extract_image_small(file: &File, size: u64) -> Option<BrowserThumbnail> {
+    let head_len = size.min(files::IMAGE_HEADER_SLICE_BYTES);
+    if head_len == 0 {
+        return None;
+    }
+    let orig_len = usize::try_from(size).ok()?;
+    let slice = file.slice_with_f64_and_f64(0.0, head_len as f64).ok()?;
+    let buf = JsFuture::from(slice.array_buffer()).await.ok()?;
+    let head = Uint8Array::new(&buf).to_vec();
+    drop(buf);
+    let wanted = small_version_box(&head)?;
+    drop(head);
+    picture_small_dom::extract(file, wanted, orig_len).await
+}
+
 /// Reads one batch of `File` handles sequentially, checking size against what the app
 /// sends of one file (`App::send_limit`: 100 MiB, or the server's limit where that is
 /// smaller) BEFORE calling `arrayBuffer()` and re-checking the returned buffer length
-/// before copying into WASM memory. A file larger than `BIG_FILE` (20 MB) is not
-/// read at all: the page holds it, and the app reads it in slices as it sends it.
+/// before copying into WASM memory. A file larger than `BIG_FILE` (20 MB), or one that
+/// would push cumulative in-memory attachments past [`files::MAX_WHOLE_BATCH_BYTES`], is
+/// kept as `Source::Picked` and read in 2 MiB slices as it is sent.
 async fn read_batch(weak: &Weak<Shell>, batch: Vec<File>) -> Vec<Picked> {
+    let Some(existing_bytes) = weak.upgrade().filter(|shell| !shell.stopped()).map(|shell| {
+        if shell.picking_avatar() {
+            0
+        } else {
+            shell.pending_browser_bytes()
+        }
+    }) else {
+        return Vec::new();
+    };
+    let mut budget = BatchMemoryBudget::new(existing_bytes);
     let mut picked = Vec::with_capacity(batch.len());
     for file in batch {
         let Some(limit) = weak
@@ -154,21 +184,10 @@ async fn read_batch(weak: &Weak<Shell>, batch: Vec<File>) -> Vec<Picked> {
                 // calling `arrayBuffer()`.
                 picked.push(Picked::TooLarge { name, size: 0 });
             }
-            SizeDecision::Read(size) if !files::read_whole(size) => {
-                let video = if video_poster::is_video_candidate(&mime, &name) {
-                    video_poster_dom::extract(&file).await
-                } else {
-                    None
-                };
-                if weak.upgrade().is_none_or(|shell| shell.stopped()) {
-                    return Vec::new();
-                }
-                let held = PickedFile::new(file, name, mime, size, video);
-                picked.push(Picked::Read(Source::Picked(held)));
-            }
-            SizeDecision::Read(_) => {
-                // A video's poster first: while a `<video>` and its canvases decode it,
-                // the file is not held in wasm memory as well.
+            SizeDecision::Read(size) => {
+                // Extract video poster or pre-read image thumbnail *before* calling
+                // `arrayBuffer()` so the full file is never resident in wasm while
+                // browser decoders / canvases run.
                 let is_video = video_poster::is_video_candidate(&mime, &name);
                 let video = if is_video {
                     video_poster_dom::extract(&file).await
@@ -177,6 +196,19 @@ async fn read_batch(weak: &Weak<Shell>, batch: Vec<File>) -> Vec<Picked> {
                 };
                 if weak.upgrade().is_none_or(|shell| shell.stopped()) {
                     return Vec::new();
+                }
+                let small = if !is_video && files::read_whole(size) {
+                    extract_image_small(&file, size).await
+                } else {
+                    None
+                };
+                if weak.upgrade().is_none_or(|shell| shell.stopped()) {
+                    return Vec::new();
+                }
+                if !budget.take_whole(size) {
+                    let held = PickedFile::new(file, name, mime, size, video, small);
+                    picked.push(Picked::Read(Source::Picked(held)));
+                    continue;
                 }
                 match JsFuture::from(file.array_buffer()).await {
                     Ok(buffer) => {
@@ -190,18 +222,32 @@ async fn read_batch(weak: &Weak<Shell>, batch: Vec<File>) -> Vec<Picked> {
                                 name,
                                 size: actual_len,
                             });
-                        } else {
-                            let data = to_shared(&array);
-                            // The JS copy is not kept while a picture's small version is
-                            // made.
+                        } else if !files::read_whole(actual_len) {
+                            // The file grew past BIG_FILE between `file.size()` and read:
+                            // spill to `PickedFile` without copying into wasm memory.
                             drop(array);
                             drop(buffer);
-                            // A large picture's small version, made by the browser from
-                            // the file: no picture is decoded in wasm memory to send it.
-                            let wanted = (!is_video).then(|| small_version_box(&data)).flatten();
-                            let small = match wanted {
-                                Some(wanted) => {
-                                    picture_small_dom::extract(&file, wanted, data.len()).await
+                            let held = PickedFile::new(file, name, mime, actual_len, video, small);
+                            picked.push(Picked::Read(Source::Picked(held)));
+                        } else {
+                            let data = to_shared(&array);
+                            // The JS copy is not kept after copying into wasm memory.
+                            drop(array);
+                            drop(buffer);
+                            // Rare fallback for images whose header extended past the
+                            // leading 256 KiB prefix.
+                            let small = match small {
+                                Some(thumb) => Some(thumb),
+                                None if !is_video
+                                    && (data.len() as u64) > files::IMAGE_HEADER_SLICE_BYTES =>
+                                {
+                                    match small_version_box(&data) {
+                                        Some(wanted) => {
+                                            picture_small_dom::extract(&file, wanted, data.len())
+                                                .await
+                                        }
+                                        None => None,
+                                    }
                                 }
                                 None => None,
                             };

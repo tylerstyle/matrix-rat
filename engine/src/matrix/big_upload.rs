@@ -27,10 +27,11 @@ use std::sync::Arc;
 use matrix_sdk::Client;
 use matrix_sdk::encryption::MediaEncryptionInfo;
 use matrix_sdk::ruma::events::room::message::{
-    AudioInfo, AudioMessageEventContent, FileInfo, FileMessageEventContent, MessageType,
-    RoomMessageEventContent, TextMessageEventContent, VideoInfo, VideoMessageEventContent,
+    AudioInfo, AudioMessageEventContent, FileInfo, FileMessageEventContent, ImageMessageEventContent,
+    MessageType, RoomMessageEventContent, TextMessageEventContent, VideoInfo,
+    VideoMessageEventContent,
 };
-use matrix_sdk::ruma::events::room::{EncryptedFile, MediaSource, ThumbnailInfo};
+use matrix_sdk::ruma::events::room::{EncryptedFile, ImageInfo, MediaSource, ThumbnailInfo};
 use matrix_sdk::ruma::{EventId, OwnedMxcUri, UInt};
 use matrix_sdk_base::crypto::AttachmentEncryptor;
 use matrix_sdk_ui::timeline::Timeline;
@@ -414,12 +415,19 @@ async fn send(
         ))),
         None => MediaSource::Plain(uri),
     };
-    let poster = match gathered
+    let small_version = gathered
         .big
-        .video
+        .picture
         .as_ref()
-        .and_then(|v| v.thumbnail.as_ref())
-    {
+        .and_then(|p| p.thumbnail.as_ref())
+        .or_else(|| {
+            gathered
+                .big
+                .video
+                .as_ref()
+                .and_then(|v| v.thumbnail.as_ref())
+        });
+    let poster = match small_version {
         Some(small) => poster(client, encrypted, small).await,
         None => None,
     };
@@ -536,6 +544,21 @@ fn message_type(
     };
     let size = UInt::new(size);
     let mimetype = Some(big.mime.clone());
+    if let Some(picture) = &big.picture {
+        let (thumbnail_source, thumbnail_info) = poster.unzip();
+        let mut info = ImageInfo::new();
+        info.mimetype = mimetype;
+        info.size = size;
+        info.width = Some(picture.width.into());
+        info.height = Some(picture.height.into());
+        info.thumbnail_source = thumbnail_source;
+        info.thumbnail_info = thumbnail_info;
+        let mut content = ImageMessageEventContent::new(body, source);
+        content.info = Some(Box::new(info));
+        content.formatted = formatted;
+        content.filename = filename;
+        return MessageType::Image(content);
+    }
     match big.mime.split('/').next() {
         Some("video") => {
             let (thumbnail_source, thumbnail_info) = poster.unzip();
@@ -648,7 +671,15 @@ async fn gather<I: Io>(io: &mut I, file: &PickedFile, encrypted: bool) -> Result
     } else {
         None
     };
-    let big = upload::big_file(name, mime, &mut slice, movie, file.video());
+    let big = upload::big_file(
+        name,
+        mime,
+        size,
+        &mut slice,
+        movie,
+        file.video(),
+        file.small(),
+    );
     if !encrypted {
         if big.rewritten {
             io.keep(&slice)?;
@@ -1620,6 +1651,7 @@ mod tests {
         let video = BigFile {
             name: "clip.mp4".into(),
             mime: "video/mp4".into(),
+            picture: None,
             video: Some(upload::Video {
                 width: 1920,
                 height: 1080,
@@ -1669,6 +1701,38 @@ mod tests {
         assert_eq!(sent["body"], "huge.png");
         assert!(sent.get("filename").is_none());
         assert_eq!(sent["info"]["mimetype"], "image/png");
+
+        // A <= BIG_FILE photo spilled into big_upload keeps `m.image` with dimensions and thumbnail.
+        let spilled_photo = BigFile {
+            name: "holiday.png".into(),
+            mime: "image/png".into(),
+            picture: Some(crate::upload::Picture {
+                width: 1600,
+                height: 1200,
+                thumbnail: None,
+            }),
+            video: None,
+            rewritten: false,
+        };
+        let sent = json(message_type(
+            &spilled_photo,
+            5_000_000,
+            source.clone(),
+            None,
+            Some((
+                MediaSource::Plain(OwnedMxcUri::from("mxc://example.org/small")),
+                Box::new(ThumbnailInfo::new()),
+            )),
+        ));
+        assert_eq!(sent["msgtype"], "m.image");
+        assert_eq!(sent["body"], "holiday.png");
+        assert_eq!(sent["info"]["mimetype"], "image/png");
+        assert_eq!(sent["info"]["size"], 5_000_000);
+        assert_eq!(
+            (sent["info"]["w"].clone(), sent["info"]["h"].clone()),
+            (1600.into(), 1200.into())
+        );
+        assert_eq!(sent["info"]["thumbnail_url"], "mxc://example.org/small");
 
         file.mime = "audio/flac".into();
         let sent = json(message_type(&file, 60_000_000, source, None, None));

@@ -75,6 +75,21 @@ impl App {
         }
     }
 
+    /// Whether an avatar picker modal (own profile or room picture) is open and idle so
+    /// the next chosen picture belongs to an avatar field (which requires `Source::Bytes`
+    /// rather than spilling to `Source::Picked`).
+    pub fn picking_avatar(&self) -> bool {
+        matches!(
+            &self.modal,
+            Some(Modal::OwnProfile(form)) if form.busy.is_none()
+        ) || matches!(
+            &self.modal,
+            Some(Modal::RoomInfo(info))
+                if info.busy.is_none()
+                    && matches!(info.setting_view, Some(SettingSubview::Picture { .. }))
+        )
+    }
+
     /// The most one file the browser sends, on a phone or tablet as on a computer:
     /// [`crate::files::BROWSER_SEND_LIMIT`] (100 MiB), or the server's limit where that is
     /// smaller. The shell reads no larger file, and none larger than

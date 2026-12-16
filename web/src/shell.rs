@@ -852,6 +852,22 @@ impl Shell {
             .map_or(BROWSER_SEND_LIMIT, |app| app.send_limit())
     }
 
+    /// Bytes currently held in wasm memory by pending/in-flight browser attachments
+    /// (`App::pending_browser_bytes`). Defaults to 0 if the app is busy.
+    pub(crate) fn pending_browser_bytes(&self) -> u64 {
+        self.app
+            .try_borrow()
+            .map_or(0, |app| app.pending_browser_bytes())
+    }
+
+    /// Whether an avatar picker modal is open (`App::picking_avatar`), in which case a
+    /// single `<= BIG_FILE` picture must be read as `Source::Bytes`.
+    pub(crate) fn picking_avatar(&self) -> bool {
+        self.app
+            .try_borrow()
+            .is_ok_and(|app| app.picking_avatar())
+    }
+
     #[cfg(feature = "bench-pictures")]
     pub(crate) fn with_app_mut<R>(&self, f: impl FnOnce(&mut App) -> R) -> R {
         let mut app = self.app.borrow_mut();

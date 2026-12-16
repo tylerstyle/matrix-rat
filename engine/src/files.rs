@@ -225,6 +225,9 @@ struct HeldFile {
     size: u64,
     /// What the browser found of a video (its size, length and a poster frame).
     video: Option<VideoMeta>,
+    /// A large picture's small version, made by the browser before spilling a `<= BIG_FILE`
+    /// photo out of wasm memory (none for files larger than `BIG_FILE` or non-pictures).
+    small: Option<BrowserThumbnail>,
     /// The file itself, natively: only tests make one there.
     #[cfg(not(target_family = "wasm"))]
     bytes: Arc<[u8]>,
@@ -253,7 +256,7 @@ impl std::fmt::Debug for PickedFile {
 
 impl PickedFile {
     /// The browser's `file`, called `name`, of type `mime`, `size` bytes long, with what
-    /// was found of it if it is a video.
+    /// was found of it if it is a video or a spilled-over picture thumbnail.
     #[cfg(target_family = "wasm")]
     pub fn new(
         file: web_sys::File,
@@ -261,6 +264,7 @@ impl PickedFile {
         mime: String,
         size: u64,
         video: Option<VideoMeta>,
+        small: Option<BrowserThumbnail>,
     ) -> Self {
         let id = held::keep(file);
         Self(Arc::new(HeldFile {
@@ -269,6 +273,7 @@ impl PickedFile {
             mime,
             size,
             video,
+            small,
         }))
     }
 
@@ -281,6 +286,7 @@ impl PickedFile {
             mime: mime.to_owned(),
             size: bytes.len() as u64,
             video: None,
+            small: None,
             bytes: bytes.into(),
         }))
     }
@@ -295,6 +301,7 @@ impl PickedFile {
             mime: mime.to_owned(),
             size,
             video: None,
+            small: None,
             bytes: Vec::new().into(),
         }))
     }
@@ -309,6 +316,22 @@ impl PickedFile {
             mime: held.mime.clone(),
             size: held.size,
             video: Some(video),
+            small: held.small.clone(),
+            bytes: Arc::clone(&held.bytes),
+        }))
+    }
+
+    /// The same, with a browser-made picture thumbnail.
+    #[cfg(test)]
+    pub(crate) fn with_small(self, small: BrowserThumbnail) -> Self {
+        let held = &self.0;
+        Self(Arc::new(HeldFile {
+            id: held::next(),
+            name: held.name.clone(),
+            mime: held.mime.clone(),
+            size: held.size,
+            video: held.video.clone(),
+            small: Some(small),
             bytes: Arc::clone(&held.bytes),
         }))
     }
@@ -335,6 +358,11 @@ impl PickedFile {
     /// What the browser found of it, if it is a video.
     pub fn video(&self) -> Option<&VideoMeta> {
         self.0.video.as_ref()
+    }
+
+    /// A large picture's small version made by the browser, if any.
+    pub fn small(&self) -> Option<&BrowserThumbnail> {
+        self.0.small.as_ref()
     }
 
     /// The browser's file, while the page holds it (as long as this lives).

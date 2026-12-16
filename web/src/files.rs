@@ -125,11 +125,60 @@ pub fn check_size(size: f64, limit: u64) -> SizeDecision {
     SizeDecision::Read(size.trunc() as u64)
 }
 
+/// Maximum cumulative bytes read whole (`File.arrayBuffer()`) into wasm memory across a
+/// browser file batch and already-waiting composer attachments. Any further file within
+/// `App::send_limit` spills over to `Source::Picked` (read in 2 MiB slices on upload).
+pub const MAX_WHOLE_BATCH_BYTES: u64 = matrix_rat_engine::engine::BIG_FILE;
+
+/// Leading byte prefix read from a `File` via `Blob.slice(0, ..)` to inspect image
+/// headers and build browser-side thumbnails before reading the full file into wasm.
+pub const IMAGE_HEADER_SLICE_BYTES: u64 = 256 * 1024;
+
 /// Whether a file of `size` bytes (within what the app sends) is read into memory whole:
 /// up to `BIG_FILE` (20 MB). A larger one is not read here at all: the page holds
 /// it (`PickedFile`), and the app reads it in slices as it sends it.
 pub fn read_whole(size: u64) -> bool {
     size <= matrix_rat_engine::engine::BIG_FILE
+}
+
+/// Cumulative byte budget deciding whether each file in a picked/dropped/pasted batch
+/// may be read whole into wasm memory or should spill over to `Source::Picked`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatchMemoryBudget {
+    used: u64,
+    limit: u64,
+}
+
+impl BatchMemoryBudget {
+    /// Creates a budget initialized with `existing_bytes` already held in memory by
+    /// pending/in-flight browser attachments.
+    pub fn new(existing_bytes: u64) -> Self {
+        Self {
+            used: existing_bytes,
+            limit: MAX_WHOLE_BATCH_BYTES,
+        }
+    }
+
+    /// Returns `true` and reserves `size` bytes if a file of `size` bytes fits both the
+    /// single-file [`read_whole`] threshold and the cumulative batch budget; otherwise
+    /// returns `false` so the caller keeps it as `Source::Picked` without calling
+    /// `File.arrayBuffer()`.
+    pub fn take_whole(&mut self, size: u64) -> bool {
+        if !read_whole(size) {
+            return false;
+        }
+        let next = self.used.saturating_add(size);
+        if next > self.limit {
+            return false;
+        }
+        self.used = next;
+        true
+    }
+
+    /// Bytes currently accounted for against the budget.
+    pub fn used(&self) -> u64 {
+        self.used
+    }
 }
 
 /// Whether an actual byte count returned by `arrayBuffer()` exceeds `limit` (as for
@@ -311,6 +360,30 @@ mod tests {
         assert!(!read_whole(30_000_000));
         assert!(!read_whole(50_000_000));
         assert!(!read_whole(70_000_000));
+    }
+
+    #[test]
+    fn batch_memory_budget_spills_multi_file_overflow_to_picked() {
+        let mut budget = BatchMemoryBudget::new(0);
+        // Four 5 MB photos fit inside the 20 MB whole-read budget.
+        for i in 1..=4 {
+            assert!(budget.take_whole(5_000_000), "file {i} should fit");
+        }
+        assert_eq!(budget.used(), 20_000_000);
+        // The 5th 5 MB photo spills to `Source::Picked` instead of growing wasm RAM.
+        assert!(!budget.take_whole(5_000_000));
+        assert_eq!(budget.used(), 20_000_000);
+
+        // Pre-existing composer bytes reduce the remaining room for new batches.
+        let mut partial = BatchMemoryBudget::new(15_000_000);
+        assert!(!partial.take_whole(6_000_000));
+        assert!(partial.take_whole(5_000_000));
+        assert!(!partial.take_whole(1));
+
+        // Files above BIG_FILE never read whole even on an empty budget.
+        let mut fresh = BatchMemoryBudget::new(0);
+        assert!(!fresh.take_whole(BIG_FILE + 1));
+        assert_eq!(fresh.used(), 0);
     }
 
     #[test]
