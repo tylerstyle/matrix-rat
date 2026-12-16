@@ -1,0 +1,115 @@
+# The fuzzers: one cargo-fuzz target per reader of what others wrote (fuzz/README.md).
+# A workspace of its own, with its own Cargo.lock, outside the app's (the root Cargo.toml
+# excludes it): libFuzzer, its C++ build and the `fuzzing` feature never reach the app's
+# build, its lock, `cargo deny` or scripts/check.sh. Run it with fuzz/run.sh.
+[package]
+name = "matrix-rat-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+members = ["."]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+matrix-rat-engine = { path = "../engine", features = ["fuzzing"] }
+
+# Line numbers in what a crash prints.
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "rich_html"
+path = "fuzz_targets/rich_html.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rich_plain"
+path = "fuzz_targets/rich_plain.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "text"
+path = "fuzz_targets/text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "format"
+path = "fuzz_targets/format.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "images"
+path = "fuzz_targets/images.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "highlight"
+path = "fuzz_targets/highlight.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "syntax_pack"
+path = "fuzz_targets/syntax_pack.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "addresses"
+path = "fuzz_targets/addresses.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "json"
+path = "fuzz_targets/json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "events"
+path = "fuzz_targets/events.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "keys"
+path = "fuzz_targets/keys.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "edit_marks"
+path = "fuzz_targets/edit_marks.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "osc11"
+path = "fuzz_targets/osc11.rs"
+test = false
+doc = false
+bench = false

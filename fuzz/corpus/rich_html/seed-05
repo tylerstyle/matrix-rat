@@ -1,0 +1,4 @@
+<pre><code class="language-rust">fn main() {
+    let x = 1;
+}
+</code></pre>

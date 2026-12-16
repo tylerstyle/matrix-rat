@@ -1,0 +1,5 @@
+4key: value
+list:
+  - a
+  - {b: 1}
+# c
