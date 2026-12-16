@@ -5,6 +5,24 @@
 //! spinners or feature guards permanently wedged.
 
 use std::future::Future;
+use std::time::Duration;
+
+/// Backoff steps between respawns of a panicked long-lived worker background task (`A4-5`).
+pub(crate) const TASK_RESTART_BACKOFFS: [Duration; 5] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+    Duration::from_secs(30),
+];
+
+/// Returns the backoff delay for 0-based `attempt`, clamping at the final step.
+pub(crate) fn backoff_for(attempt: usize) -> Duration {
+    TASK_RESTART_BACKOFFS
+        .get(attempt)
+        .copied()
+        .unwrap_or(Duration::from_secs(30))
+}
 
 /// Runs a fallback closure on drop unless disarmed via [`Self::disarm`].
 ///
@@ -52,6 +70,146 @@ where
     if panicked {
         tracing::warn!(task = task_label, "request task panicked");
         on_panic();
+    }
+}
+
+/// Runs a long-lived background task inside a [`crate::rt::JoinSet`], observing panics
+/// when polled in a `select!` loop and respawning with bounded backoff (`A4-5`).
+pub(crate) struct SupervisedTask<S> {
+    label: &'static str,
+    tasks: crate::rt::JoinSet<()>,
+    restarts: usize,
+    restart_at: Option<crate::time::Instant>,
+    exhausted: bool,
+    backoffs: &'static [Duration],
+    spawn_fn: S,
+}
+
+impl<S> SupervisedTask<S>
+where
+    S: FnMut(&mut crate::rt::JoinSet<()>, bool),
+{
+    pub(crate) fn new(label: &'static str, spawn_fn: S) -> Self {
+        Self::with_backoffs(label, &TASK_RESTART_BACKOFFS, spawn_fn)
+    }
+
+    pub(crate) fn with_backoffs(
+        label: &'static str,
+        backoffs: &'static [Duration],
+        mut spawn_fn: S,
+    ) -> Self {
+        let mut tasks = crate::rt::JoinSet::new();
+        spawn_fn(&mut tasks, false);
+        Self {
+            label,
+            tasks,
+            restarts: 0,
+            restart_at: None,
+            exhausted: false,
+            backoffs,
+            spawn_fn,
+        }
+    }
+
+    /// Polls either the running task for exit/panic or the pending restart backoff timer.
+    /// Parks forever once the task exits cleanly or exhausts its restart budget so it can
+    /// sit directly inside `tokio::select!`.
+    pub(crate) async fn step(&mut self) {
+        if self.exhausted {
+            std::future::pending::<()>().await;
+        }
+        if let Some(at) = self.restart_at {
+            crate::rt::sleep_until(at).await;
+            self.restart_at = None;
+            (self.spawn_fn)(&mut self.tasks, true);
+            return;
+        }
+        if self.tasks.is_empty() {
+            std::future::pending::<()>().await;
+        }
+        if let Some(res) = self.tasks.join_next().await {
+            match res {
+                Err(err) if err.is_panic() => {
+                    if let Some(&delay) = self.backoffs.get(self.restarts) {
+                        self.restarts += 1;
+                        tracing::warn!(
+                            task = self.label,
+                            restart = self.restarts,
+                            delay_ms = delay.as_millis() as u64,
+                            "background worker task panicked; scheduling restart"
+                        );
+                        self.restart_at = Some(crate::time::Instant::now() + delay);
+                    } else {
+                        tracing::error!(
+                            task = self.label,
+                            restarts = self.restarts,
+                            "background worker task stopped after repeated panics"
+                        );
+                        self.exhausted = true;
+                    }
+                }
+                Ok(()) | Err(_) => {
+                    self.exhausted = true;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn abort_all(&mut self) {
+        self.restart_at = None;
+        self.exhausted = true;
+        self.tasks.abort_all();
+    }
+
+    pub(crate) async fn shutdown(&mut self) {
+        self.abort_all();
+        while self.tasks.join_next().await.is_some() {}
+    }
+
+    #[cfg(test)]
+    pub(crate) fn restarts(&self) -> usize {
+        self.restarts
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_exhausted(&self) -> bool {
+        self.exhausted
+    }
+}
+
+/// Runs a long-lived async loop created by `make_loop`, catching panics via
+/// [`crate::crash::catch_unwind_future`] and restarting with bounded backoff (`A4-5`).
+/// Returns when `make_loop` exits normally or once the restart budget is exhausted.
+pub(crate) async fn supervise_background_loop<F, Fut>(label: &'static str, mut make_loop: F)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let mut restarts = 0usize;
+    loop {
+        let panicked = {
+            let fut = crate::crash::catch_unwind_future(make_loop());
+            fut.await.is_err()
+        };
+        if !panicked {
+            return;
+        }
+        let Some(&delay) = TASK_RESTART_BACKOFFS.get(restarts) else {
+            tracing::error!(
+                task = label,
+                restarts,
+                "background worker task stopped after repeated panics"
+            );
+            return;
+        };
+        restarts += 1;
+        tracing::warn!(
+            task = label,
+            restart = restarts,
+            delay_ms = delay.as_millis() as u64,
+            "background worker task panicked; scheduling restart"
+        );
+        crate::rt::sleep(delay).await;
     }
 }
 
@@ -120,5 +278,64 @@ mod tests {
         let _ = handle.await;
         assert!(!busy.load(Ordering::SeqCst));
         assert!(!panicked_reply.load(Ordering::SeqCst));
+    }
+
+    /// A4-5: `SupervisedTask` observes a background task panic, respawns with bounded
+    /// backoff, passes `is_restart = true` so the respawned task can recover, and stops
+    /// cleanly once its restart budget is exhausted.
+    #[tokio::test]
+    async fn supervised_task_restarts_on_panic_and_stops_when_budget_exhausted() {
+        use std::sync::atomic::AtomicUsize;
+
+        static FAST: [Duration; 2] = [Duration::from_millis(5), Duration::from_millis(5)];
+
+        let runs = Arc::new(AtomicUsize::new(0));
+        let recovered = Arc::new(AtomicBool::new(false));
+        let runs_c = Arc::clone(&runs);
+        let rec_c = Arc::clone(&recovered);
+
+        let mut sup =
+            SupervisedTask::with_backoffs("test::token_saver", &FAST, move |set, restart| {
+                let n = runs_c.fetch_add(1, Ordering::SeqCst);
+                let rec = Arc::clone(&rec_c);
+                set.spawn(async move {
+                    if n == 0 {
+                        assert!(!restart);
+                        panic!("synthetic token_saver panic");
+                    }
+                    assert!(restart);
+                    rec.store(true, Ordering::SeqCst);
+                });
+            });
+
+        // Step 1 observes panic and schedules backoff.
+        sup.step().await;
+        assert_eq!(sup.restarts(), 1);
+        assert!(!sup.is_exhausted());
+
+        // Step 2 sleeps the backoff and spawns run #2.
+        sup.step().await;
+        // Step 3 observes run #2 finishing cleanly.
+        sup.step().await;
+        assert!(recovered.load(Ordering::SeqCst));
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        assert!(sup.is_exhausted());
+
+        // Budget exhaustion: 3 consecutive panics against a 2-restart budget stops respawning.
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_c = Arc::clone(&attempts);
+        let mut looping = SupervisedTask::with_backoffs("test::exhaust", &FAST, move |set, _| {
+            attempts_c.fetch_add(1, Ordering::SeqCst);
+            set.spawn(async move {
+                panic!("persistent panic");
+            });
+        });
+        // Panic 1 -> backoff 1 -> spawn 2 -> panic 2 -> backoff 2 -> spawn 3 -> panic 3 -> exhausted.
+        for _ in 0..5 {
+            looping.step().await;
+        }
+        assert_eq!(looping.restarts(), 2);
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        assert!(looping.is_exhausted());
     }
 }

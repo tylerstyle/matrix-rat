@@ -78,43 +78,63 @@ impl IgnoreTracker {
         let (ops, mut op_rx) = unbounded_channel::<IgnoreOp>();
 
         let task = rt::spawn(async move {
-            let mut stream = client.subscribe_to_ignore_user_list_changes();
             let mut local_content: Option<(Instant, IgnoredUserListEventContent)> = None;
+            let mut panics = 0usize;
 
             loop {
-                tokio::select! {
-                    op = op_rx.recv() => {
-                        let Some(op) = op else { break };
-                        let IgnoreOp::Set { user_id, ignore } = op;
-                        handle_ignore_op(
-                            &client,
-                            &events,
-                            &tx,
-                            &mut local_content,
-                            user_id,
-                            ignore,
-                        )
-                        .await;
-                    }
-                    sync_list = stream.next() => {
-                        let Some(ids) = sync_list else { break };
-                        let synced: HashSet<OwnedUserId> = ids.into_iter().collect();
-                        if let Some((at, ref pending)) = local_content {
-                            let pending_set: HashSet<OwnedUserId> =
-                                pending.ignored_users.keys().cloned().collect();
-                            if synced != pending_set && at.elapsed() < LOCAL_IGNORE_GRACE {
-                                // An in-flight `/sync` from before our PUT: wait for the echo.
-                                continue;
+                let run_once = async {
+                    let mut stream = client.subscribe_to_ignore_user_list_changes();
+                    loop {
+                        tokio::select! {
+                            op = op_rx.recv() => {
+                                let Some(op) = op else { break };
+                                let IgnoreOp::Set { user_id, ignore } = op;
+                                handle_ignore_op(
+                                    &client,
+                                    &events,
+                                    &tx,
+                                    &mut local_content,
+                                    user_id,
+                                    ignore,
+                                )
+                                .await;
                             }
-                            local_content = None;
-                        }
-                        if **tx.borrow() != synced {
-                            let ids = sorted_ids(&synced);
-                            let _ = tx.send(Arc::new(synced));
-                            let _ = events.send(MatrixEvent::IgnoredUsers(ids));
+                            sync_list = stream.next() => {
+                                let Some(ids) = sync_list else { break };
+                                let synced: HashSet<OwnedUserId> = ids.into_iter().collect();
+                                if let Some((at, ref pending)) = local_content {
+                                    let pending_set: HashSet<OwnedUserId> =
+                                        pending.ignored_users.keys().cloned().collect();
+                                    if synced != pending_set && at.elapsed() < LOCAL_IGNORE_GRACE {
+                                        // An in-flight `/sync` from before our PUT: wait for the echo.
+                                        continue;
+                                    }
+                                    local_content = None;
+                                }
+                                if **tx.borrow() != synced {
+                                    let ids = sorted_ids(&synced);
+                                    let _ = tx.send(Arc::new(synced));
+                                    let _ = events.send(MatrixEvent::IgnoredUsers(ids));
+                                }
+                            }
                         }
                     }
+                };
+                if crate::crash::catch_unwind_future(run_once).await.is_ok() {
+                    break;
                 }
+                if panics >= crate::reply_guard::TASK_RESTART_BACKOFFS.len() {
+                    tracing::error!(panics, "ignore tracker stopped after repeated panics");
+                    break;
+                }
+                let delay = crate::reply_guard::backoff_for(panics);
+                panics += 1;
+                tracing::warn!(
+                    restart = panics,
+                    delay_ms = delay.as_millis() as u64,
+                    "ignore tracker panicked; restarting"
+                );
+                rt::sleep(delay).await;
             }
         });
 

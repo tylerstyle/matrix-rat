@@ -614,29 +614,48 @@ impl EmoteManager {
         let task_state = state.clone();
         let task_poke = poke.clone();
         let task = rt::spawn(async move {
+            let mut panics = 0usize;
             loop {
                 task_poke.notified().await;
-                let (requested, active_room) = {
-                    let guard = lock(&task_state);
-                    (guard.requested, guard.active_room.clone())
+                let step = async {
+                    let (requested, active_room) = {
+                        let guard = lock(&task_state);
+                        (guard.requested, guard.active_room.clone())
+                    };
+                    if !requested {
+                        return;
+                    }
+                    let catalog = load_catalog(
+                        &task_client,
+                        &left,
+                        &space_service,
+                        &task_state,
+                        active_room.as_deref(),
+                    )
+                    .await;
+                    // Tagged with the room: the UI drops it if another room was opened
+                    // while it was being loaded.
+                    let _ = task_events.send(MatrixEvent::EmotePacks {
+                        room_id: active_room,
+                        catalog,
+                    });
                 };
-                if !requested {
-                    continue;
+                if crate::crash::catch_unwind_future(step).await.is_err() {
+                    if panics >= crate::reply_guard::TASK_RESTART_BACKOFFS.len() {
+                        tracing::error!(panics, "emote catalog task stopped after repeated panics");
+                        break;
+                    }
+                    let delay = crate::reply_guard::backoff_for(panics);
+                    panics += 1;
+                    tracing::warn!(
+                        restart = panics,
+                        delay_ms = delay.as_millis() as u64,
+                        "emote catalog task panicked; backing off"
+                    );
+                    rt::sleep(delay).await;
+                } else {
+                    panics = 0;
                 }
-                let catalog = load_catalog(
-                    &task_client,
-                    &left,
-                    &space_service,
-                    &task_state,
-                    active_room.as_deref(),
-                )
-                .await;
-                // Tagged with the room: the UI drops it if another room was opened
-                // while it was being loaded.
-                let _ = task_events.send(MatrixEvent::EmotePacks {
-                    room_id: active_room,
-                    catalog,
-                });
             }
         });
         Self {

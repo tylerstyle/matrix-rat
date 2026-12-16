@@ -2879,11 +2879,13 @@ impl Worker {
             notify::watch(client, self.events.clone(), ignored.clone(), left.clone()).await;
         let mut session_changes = client.subscribe_to_session_changes();
         let mut session_open = true;
-        // In a set, which aborts it when dropped: it holds the client, and a session
-        // that fails to start (an early return below) must not leave it running.
-        let mut token_saver = rt::JoinSet::new();
-        {
-            let changes = client.subscribe_to_session_changes();
+        // Supervised in a set that aborts on drop: it holds the client, and a session
+        // that fails to start (an early return below) must not leave it running. If it
+        // panics, `run_session`'s loop observes it and respawns with bounded backoff,
+        // saving once immediately on recovery so no rotated token is lost (`A4-5`), while
+        // preserving H1's async off-thread save, retry timer, and `SessionSaved` notice.
+        let mut token_saver = {
+            let client = client.clone();
             let saving = TokenSave {
                 paths: self.paths.clone(),
                 client: client.clone(),
@@ -2893,35 +2895,42 @@ impl Worker {
             };
             let fenced = std::sync::Arc::clone(&self.fenced);
             let events = self.events.clone();
-            token_saver.spawn(keep_tokens_saved(
-                changes,
-                move || {
-                    let saving = saving.clone();
-                    let fenced = std::sync::Arc::clone(&fenced);
-                    async move {
-                        if fenced.load(std::sync::atomic::Ordering::SeqCst)
-                            || is_browser_write_fenced_any()
-                        {
-                            return true;
-                        }
-                        match saving.save().await {
-                            Ok(()) => true,
-                            Err(err) => {
-                                tracing::error!(
-                                    why = %crate::logsafe::kind_any(&err),
-                                    "could not save refreshed tokens"
-                                );
-                                false
+            crate::reply_guard::SupervisedTask::new("session::token_saver", move |set, save_now| {
+                let changes = client.subscribe_to_session_changes();
+                let saving = saving.clone();
+                let events = events.clone();
+                let fenced = std::sync::Arc::clone(&fenced);
+                set.spawn(keep_tokens_saved_with_initial(
+                    changes,
+                    save_now,
+                    move || {
+                        let saving = saving.clone();
+                        let fenced = std::sync::Arc::clone(&fenced);
+                        async move {
+                            if fenced.load(std::sync::atomic::Ordering::SeqCst)
+                                || is_browser_write_fenced_any()
+                            {
+                                return true;
+                            }
+                            match saving.save().await {
+                                Ok(()) => true,
+                                Err(err) => {
+                                    tracing::error!(
+                                        why = %crate::logsafe::kind_any(&err),
+                                        "could not save refreshed tokens"
+                                    );
+                                    false
+                                }
                             }
                         }
-                    }
-                },
-                move |saved| {
-                    let _ = events.send(MatrixEvent::SessionSaved(saved));
-                },
-                TOKENS_RETRY,
-            ));
-        }
+                    },
+                    move |saved| {
+                        let _ = events.send(MatrixEvent::SessionSaved(saved));
+                    },
+                    TOKENS_RETRY,
+                ));
+            })
+        };
 
         // Without the SDK's offline mode: that starts the sync again the moment the server
         // answers `/versions`, as often as it fails (`sync_retry`; on the iPhone it failed in
@@ -3011,27 +3020,13 @@ impl Worker {
         let own_refresh = std::sync::Arc::new(tokio::sync::watch::Sender::new(0u64));
         let own_room_names = people::OwnRoomNames::default();
         let bridges = bridge::BridgeStates::default();
-        let mut bridge_tasks = rt::JoinSet::new();
-        let bridge_fetcher = bridges.start_fetcher(
+        let (bridge_fetcher, mut bridge_tasks) = bridges.start_supervised_tasks(
             client.clone(),
             left.clone(),
             self.events.clone(),
             own_refresh.clone(),
-            &mut bridge_tasks,
-        );
-        bridge_tasks.spawn(bridge::follow_bridges(
             bridge_updates,
-            client.clone(),
-            left.clone(),
-            bridges.clone(),
-            self.events.clone(),
-            own_refresh.clone(),
-        ));
-        bridge_tasks.spawn(bridge::follow_bot_devices(
-            client.clone(),
-            bridges.clone(),
-            own_refresh.clone(),
-        ));
+        );
         // Big uploads a closed or killed page cut off: told once, before an upload of
         // this session's own begins.
         let (uploads, more) = big_upload::take_interrupted(client, &self.fenced).await;
@@ -3190,17 +3185,30 @@ impl Worker {
             },
         );
         // Member events, read from each sync response as a whole (`people::follow_members`
-        // says why). In a set, which aborts it when dropped, as the token saver above.
-        let mut member_follower = rt::JoinSet::new();
-        member_follower.spawn(people::follow_members(
-            room_updates,
-            client.user_id().map(ToOwned::to_owned),
-            own_room_names,
-            people_mgr.shared_checks(),
-            manager.refresh_signal(),
-            own_refresh.clone(),
-            people_mgr.sync_poke(),
-        ));
+        // says why). Supervised so a panic logs and respawns with bounded backoff (`A4-5`).
+        let mut member_follower = {
+            let mut initial = Some(room_updates);
+            let client = client.clone();
+            let user_id = client.user_id().map(ToOwned::to_owned);
+            let shared_checks = people_mgr.shared_checks();
+            let refresh = manager.refresh_signal();
+            let own_refresh = own_refresh.clone();
+            let sync_poke = people_mgr.sync_poke();
+            crate::reply_guard::SupervisedTask::new("people::follow_members", move |set, _| {
+                let updates = initial
+                    .take()
+                    .unwrap_or_else(|| client.subscribe_to_all_room_updates());
+                set.spawn(people::follow_members(
+                    updates,
+                    user_id.clone(),
+                    own_room_names.clone(),
+                    shared_checks.clone(),
+                    refresh.clone(),
+                    own_refresh.clone(),
+                    sync_poke.clone(),
+                ));
+            })
+        };
         let room_state_handlers = [
             watch_room_state::<matrix_sdk::ruma::events::room::join_rules::SyncRoomJoinRulesEvent>(
                 client,
@@ -3395,7 +3403,10 @@ impl Worker {
                             rooms_due.soon(crate::time::Instant::now());
                         }
                     }
-                    Some(opened) = timelines.next_opened() => timelines.on_opened(opened).await,
+                    () = token_saver.step() => {}
+                    () = bridge_tasks.step() => {}
+                    () = member_follower.step() => {}
+                    bg = timelines.next_background() => timelines.on_background(bg).await,
                     () = &mut beat => {
                         beat.set(client.wait_for_sync());
                         let now = crate::time::Instant::now();
@@ -3770,8 +3781,7 @@ impl Worker {
         // On `Abandoned` (lost `mr.worker` on freeze takeover, JS trap, or panic), stop the
         // token saver, send queue, and active sync FIRST before tearing down local state.
         if matches!(end, SessionEnd::Abandoned) {
-            token_saver.abort_all();
-            while token_saver.join_next().await.is_some() {}
+            token_saver.shutdown().await;
             client.send_queue().set_enabled(false).await;
             let _ = rt::timeout(Duration::from_secs(2), sync.stop()).await;
         }
@@ -3822,10 +3832,9 @@ impl Worker {
         if !matches!(end, SessionEnd::Abandoned) {
             let _ = rt::timeout(Duration::from_secs(2), sync.stop()).await;
         }
-        token_saver.abort_all();
         // Waited for: a save that is running must not write the session file again
         // after the session was forgotten.
-        while token_saver.join_next().await.is_some() {}
+        token_saver.shutdown().await;
         // Once more on the way out, in case a refresh happened during the shutdown
         // (never on `Abandoned` or while fenced).
         let saving = TokenSave {
@@ -3877,8 +3886,22 @@ impl TokenSave {
     }
 }
 
+#[cfg(test)]
 async fn keep_tokens_saved<F: Future<Output = bool>>(
+    changes: tokio::sync::broadcast::Receiver<SessionChange>,
+    save: impl FnMut() -> F,
+    tell: impl Fn(bool),
+    retry: Duration,
+) {
+    keep_tokens_saved_with_initial(changes, false, save, tell, retry).await;
+}
+
+/// Runs the token-saver loop, saving immediately when `save_now` is true (after a
+/// supervised restart, `A4-5`), on every `TokensRefreshed`/`Lagged` broadcast, and every
+/// `retry` after a failed save (`H1`).
+async fn keep_tokens_saved_with_initial<F: Future<Output = bool>>(
     mut changes: tokio::sync::broadcast::Receiver<SessionChange>,
+    mut save_now: bool,
     mut save: impl FnMut() -> F,
     tell: impl Fn(bool),
     retry: Duration,
@@ -3886,17 +3909,21 @@ async fn keep_tokens_saved<F: Future<Output = bool>>(
     use tokio::sync::broadcast::error::RecvError;
     let mut unsaved = false;
     loop {
-        let change = if unsaved {
-            // The time to try again is a reason to save as good as news.
-            rt::timeout(retry, changes.recv()).await.ok()
+        if save_now {
+            save_now = false;
         } else {
-            Some(changes.recv().await)
-        };
-        match change {
-            // Having missed news means tokens may have changed: save.
-            Some(Ok(SessionChange::TokensRefreshed) | Err(RecvError::Lagged(_))) | None => {}
-            Some(Ok(SessionChange::UnknownToken { .. })) => continue,
-            Some(Err(RecvError::Closed)) => break,
+            let change = if unsaved {
+                // The time to try again is a reason to save as good as news.
+                rt::timeout(retry, changes.recv()).await.ok()
+            } else {
+                Some(changes.recv().await)
+            };
+            match change {
+                // Having missed news means tokens may have changed: save.
+                Some(Ok(SessionChange::TokensRefreshed) | Err(RecvError::Lagged(_))) | None => {}
+                Some(Ok(SessionChange::UnknownToken { .. })) => continue,
+                Some(Err(RecvError::Closed)) => break,
+            }
         }
         let saved = save().await;
         if saved == unsaved {
@@ -5199,6 +5226,84 @@ mod tests {
             "uncaught hydration panic must not respawn in a tight loop"
         );
         assert_eq!(previews.lines.get("!a:example"), Some(&(stamp, None)));
+    }
+
+    /// A4-5(b): A panic inside `token_saver` is observed by its supervisor, respawns with
+    /// backoff, saves immediately on recovery, and continues saving subsequent refreshes.
+    #[tokio::test]
+    async fn token_saver_panic_triggers_supervised_restart_and_saves_tokens() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static FAST: [Duration; 3] = [
+            Duration::from_millis(5),
+            Duration::from_millis(5),
+            Duration::from_millis(5),
+        ];
+
+        let (tx, _) = tokio::sync::broadcast::channel::<SessionChange>(8);
+        let saves = Arc::new(AtomicUsize::new(0));
+        let attempts = Arc::new(AtomicUsize::new(0));
+
+        let tx_spawn = tx.clone();
+        let saves_spawn = Arc::clone(&saves);
+        let attempts_spawn = Arc::clone(&attempts);
+        let mut sup = crate::reply_guard::SupervisedTask::with_backoffs(
+            "session::token_saver",
+            &FAST,
+            move |set, save_now| {
+                let rx = tx_spawn.subscribe();
+                let saves = Arc::clone(&saves_spawn);
+                let attempts = Arc::clone(&attempts_spawn);
+                set.spawn(keep_tokens_saved_with_initial(
+                    rx,
+                    save_now,
+                    move || {
+                        let saves = Arc::clone(&saves);
+                        let attempts = Arc::clone(&attempts);
+                        async move {
+                            let n = attempts.fetch_add(1, Ordering::SeqCst);
+                            if n == 0 {
+                                panic!("synthetic token_saver panic");
+                            }
+                            saves.fetch_add(1, Ordering::SeqCst);
+                            true
+                        }
+                    },
+                    |_| {},
+                    TOKENS_RETRY,
+                ));
+            },
+        );
+
+        // Trigger the first token refresh -> panics inside run #1.
+        tx.send(SessionChange::TokensRefreshed).unwrap();
+        // Step 1 observes panic and arms backoff.
+        sup.step().await;
+        assert_eq!(sup.restarts(), 1);
+        assert_eq!(saves.load(Ordering::SeqCst), 0);
+
+        // Step 2 sleeps the backoff and respawns with `save_now = true` (saving immediately).
+        sup.step().await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while saves.load(Ordering::SeqCst) < 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("respawned token_saver must save immediately on recovery");
+
+        // A subsequent refresh is also saved by the respawned task.
+        tx.send(SessionChange::TokensRefreshed).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while saves.load(Ordering::SeqCst) < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("respawned token_saver must handle subsequent refreshes");
+
+        sup.shutdown().await;
     }
 
     #[test]

@@ -167,6 +167,9 @@ struct Cache {
     /// Monotonic counter bumped only on `RecvError::Lagged`, allowing open timelines to
     /// re-queue their bridge lookup without retrying failed fetches in a loop.
     lag_epoch: u64,
+    /// Set `true` whenever the fetch loop is down (panic/exit/exhaustion) so `enqueue`
+    /// fails closed instead of marking rooms `pending` forever and hiding `⚠` shields.
+    fetcher_dead: bool,
 }
 
 impl Cache {
@@ -302,6 +305,9 @@ impl Cache {
     }
 
     fn enqueue(&mut self, room_id: OwnedRoomId) -> (bool, bool) {
+        if self.fetcher_dead {
+            return (false, false);
+        }
         let key = room_id.as_str();
         if self.fetched.contains_key(key) {
             return (false, false);
@@ -444,13 +450,179 @@ impl Drop for PendingGuard {
     }
 }
 
+/// Clears all pending/queued rooms fail-closed if `run_fetch_loop` exits or panics, so
+/// `Shield::SenderMismatch` (`⚠`) warnings are never silently suppressed (`A4-5`).
+struct FetcherAliveGuard {
+    states: BridgeStates,
+    own_refresh: Arc<watch::Sender<u64>>,
+}
+
+impl Drop for FetcherAliveGuard {
+    fn drop(&mut self) {
+        self.states.fail_closed(&self.own_refresh);
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+type BridgeSpawnFn = Box<dyn FnMut(&mut rt::JoinSet<()>, bool) + Send>;
+#[cfg(target_family = "wasm")]
+type BridgeSpawnFn = Box<dyn FnMut(&mut rt::JoinSet<()>, bool)>;
+
+/// Supervised long-lived bridge tasks for one session (`run_fetch_loop`,
+/// `follow_bridges`, and `follow_bot_devices`), polled from `run_session`'s `select!`.
+pub(super) struct BridgeTasks {
+    fetch_loop: crate::reply_guard::SupervisedTask<BridgeSpawnFn>,
+    follow_bridges: crate::reply_guard::SupervisedTask<BridgeSpawnFn>,
+    follow_bot_devices: crate::reply_guard::SupervisedTask<BridgeSpawnFn>,
+}
+
+impl BridgeTasks {
+    pub(super) async fn step(&mut self) {
+        tokio::select! {
+            () = self.fetch_loop.step() => {}
+            () = self.follow_bridges.step() => {}
+            () = self.follow_bot_devices.step() => {}
+        }
+    }
+
+    pub(super) fn abort_all(&mut self) {
+        self.fetch_loop.abort_all();
+        self.follow_bridges.abort_all();
+        self.follow_bot_devices.abort_all();
+    }
+}
+
 impl BridgeStates {
     fn lock(&self) -> MutexGuard<'_, Cache> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Fails closed when the bridge fetch loop dies: clears every queued/pending room,
+    /// refuses new `pending` marks while down, and bumps `own_refresh` so open timelines
+    /// stop suppressing `Shield::SenderMismatch` warnings immediately.
+    pub(super) fn fail_closed(&self, own_refresh: &watch::Sender<u64>) {
+        let mut cache = self.lock();
+        let had_pending = !cache.pending.is_empty() || !cache.queue.is_empty();
+        cache.pending.clear();
+        cache.queue.clear();
+        cache.fetcher_dead = true;
+        drop(cache);
+        if had_pending {
+            own_refresh.send_modify(|n| *n = n.wrapping_add(1));
+        }
+    }
+
+    /// Marks the bridge fetch loop live again after a supervised respawn and advances
+    /// `lag_epoch` + `own_refresh` so open timelines re-request their bridge state.
+    pub(super) fn mark_fetcher_alive(&self, own_refresh: &watch::Sender<u64>) {
+        let mut cache = self.lock();
+        cache.fetcher_dead = false;
+        cache.lag_epoch = cache.lag_epoch.wrapping_add(1);
+        drop(cache);
+        own_refresh.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    /// Starts the three supervised bridge tasks (`run_fetch_loop`, `follow_bridges`, and
+    /// `follow_bot_devices`) and returns the [`BridgeFetcher`] handle plus supervisor.
+    pub(super) fn start_supervised_tasks(
+        &self,
+        client: Client,
+        left: LeftRooms,
+        events: UnboundedSender<MatrixEvent>,
+        own_refresh: Arc<watch::Sender<u64>>,
+        initial_updates: tokio::sync::broadcast::Receiver<matrix_sdk::sync::RoomUpdates>,
+    ) -> (BridgeFetcher, BridgeTasks) {
+        let notify = Arc::new(Notify::new());
+        let fetcher = BridgeFetcher {
+            states: self.clone(),
+            client: client.clone(),
+            left: left.clone(),
+            notify: notify.clone(),
+            own_refresh: own_refresh.clone(),
+        };
+
+        let fetch_loop = {
+            let states = self.clone();
+            let client = client.clone();
+            let left = left.clone();
+            let notify = notify.clone();
+            let events = events.clone();
+            let own_refresh = own_refresh.clone();
+            let spawn: BridgeSpawnFn =
+                Box::new(move |set: &mut rt::JoinSet<()>, is_restart: bool| {
+                    if is_restart {
+                        states.mark_fetcher_alive(&own_refresh);
+                    } else {
+                        states.lock().fetcher_dead = false;
+                    }
+                    set.spawn(run_fetch_loop(
+                        states.clone(),
+                        client.clone(),
+                        left.clone(),
+                        notify.clone(),
+                        events.clone(),
+                        own_refresh.clone(),
+                    ));
+                });
+            crate::reply_guard::SupervisedTask::new("bridge::fetch_loop", spawn)
+        };
+
+        let follow_bridges = {
+            let mut initial = Some(initial_updates);
+            let states = self.clone();
+            let client = client.clone();
+            let left = left.clone();
+            let events = events.clone();
+            let own_refresh = own_refresh.clone();
+            let spawn: BridgeSpawnFn =
+                Box::new(move |set: &mut rt::JoinSet<()>, is_restart: bool| {
+                    let updates = initial
+                        .take()
+                        .unwrap_or_else(|| client.subscribe_to_all_room_updates());
+                    if is_restart {
+                        states.clear_live();
+                        own_refresh.send_modify(|n| *n = n.wrapping_add(1));
+                    }
+                    set.spawn(follow_bridges(
+                        updates,
+                        client.clone(),
+                        left.clone(),
+                        states.clone(),
+                        events.clone(),
+                        own_refresh.clone(),
+                    ));
+                });
+            crate::reply_guard::SupervisedTask::new("bridge::follow_bridges", spawn)
+        };
+
+        let follow_bot_devices = {
+            let states = self.clone();
+            let client = client.clone();
+            let own_refresh = own_refresh.clone();
+            let spawn: BridgeSpawnFn =
+                Box::new(move |set: &mut rt::JoinSet<()>, _is_restart: bool| {
+                    set.spawn(follow_bot_devices(
+                        client.clone(),
+                        states.clone(),
+                        own_refresh.clone(),
+                    ));
+                });
+            crate::reply_guard::SupervisedTask::new("bridge::follow_bot_devices", spawn)
+        };
+
+        (
+            fetcher,
+            BridgeTasks {
+                fetch_loop,
+                follow_bridges,
+                follow_bot_devices,
+            },
+        )
+    }
+
     /// Starts the single serialized MSC4186 lookup worker on `tasks` and returns a handle
     /// used to enqueue rooms synchronously before opening their timelines or room info.
+    #[cfg(test)]
     pub(super) fn start_fetcher(
         &self,
         client: Client,
@@ -459,6 +631,7 @@ impl BridgeStates {
         own_refresh: Arc<watch::Sender<u64>>,
         tasks: &mut rt::JoinSet<()>,
     ) -> BridgeFetcher {
+        self.lock().fetcher_dead = false;
         let notify = Arc::new(Notify::new());
         let fetcher = BridgeFetcher {
             states: self.clone(),
@@ -598,6 +771,10 @@ async fn run_fetch_loop(
     events: UnboundedSender<MatrixEvent>,
     own_refresh: Arc<watch::Sender<u64>>,
 ) {
+    let _alive = FetcherAliveGuard {
+        states: states.clone(),
+        own_refresh: own_refresh.clone(),
+    };
     loop {
         let next = states.lock().queue.pop_back();
         let Some(room_id) = next else {
@@ -1954,5 +2131,103 @@ mod tests {
         if let Err(panic) = outcome {
             std::panic::resume_unwind(panic);
         }
+    }
+
+    /// A4-5(a): If the bridge fetch loop panics while rooms are queued, `FetcherAliveGuard`
+    /// fails closed: all queued rooms' `pending` flags clear, `own_refresh` bumps so open
+    /// timelines stop suppressing `Shield::SenderMismatch` (`⚠`), and new `request()` calls
+    /// while the fetch loop is down do not set `pending = true`.
+    #[tokio::test]
+    async fn fetch_loop_panic_clears_pending_fail_closed() {
+        use matrix_sdk::ruma::room_id;
+
+        use super::super::spaces::fake;
+
+        let server = fake::Server::start(json!({
+            "join": {
+                "!r1:localhost": fake::joined(false, vec![]),
+                "!r2:localhost": fake::joined(false, vec![]),
+                "!r3:localhost": fake::joined(false, vec![]),
+            }
+        }))
+        .await;
+        let client = fake::client(&server).await;
+        let left = LeftRooms::default();
+        let states = BridgeStates::default();
+        let own_refresh = Arc::new(watch::Sender::new(0u64));
+        let refresh_rx = own_refresh.subscribe();
+        let notify = Arc::new(Notify::new());
+        let fetcher = BridgeFetcher {
+            states: states.clone(),
+            client: client.clone(),
+            left: left.clone(),
+            notify: notify.clone(),
+            own_refresh: own_refresh.clone(),
+        };
+
+        // Queue two rooms before the fetch loop panics.
+        fetcher.request("!r1:localhost");
+        fetcher.request("!r2:localhost");
+        assert!(
+            states
+                .for_room(&client.get_room(room_id!("!r1:localhost")).unwrap())
+                .await
+                .pending
+        );
+        assert!(
+            states
+                .for_room(&client.get_room(room_id!("!r2:localhost")).unwrap())
+                .await
+                .pending
+        );
+
+        // Simulate the fetch loop task holding `FetcherAliveGuard` and panicking.
+        let s = states.clone();
+        let r = own_refresh.clone();
+        let handle = tokio::spawn(async move {
+            let _alive = FetcherAliveGuard {
+                states: s,
+                own_refresh: r,
+            };
+            panic!("synthetic bridge fetch_loop panic");
+        });
+        assert!(handle.await.unwrap_err().is_panic());
+
+        // Fail-closed: both queued rooms now report `pending == false`, queue is empty,
+        // `own_refresh` was bumped, and requesting a third room does not suppress shields.
+        assert!(
+            !states
+                .for_room(&client.get_room(room_id!("!r1:localhost")).unwrap())
+                .await
+                .pending
+        );
+        assert!(
+            !states
+                .for_room(&client.get_room(room_id!("!r2:localhost")).unwrap())
+                .await
+                .pending
+        );
+        assert!(refresh_rx.has_changed().unwrap());
+
+        fetcher.request("!r3:localhost");
+        assert!(
+            !states
+                .for_room(&client.get_room(room_id!("!r3:localhost")).unwrap())
+                .await
+                .pending,
+            "new rooms must fail closed (pending=false) while bridge fetcher is dead"
+        );
+
+        // Marking fetcher alive again restores queueing and bumps lag_epoch.
+        let prev_lag = states.lag_epoch();
+        states.mark_fetcher_alive(&own_refresh);
+        assert_eq!(states.lag_epoch(), prev_lag + 1);
+        fetcher.request("!r3:localhost");
+        assert!(
+            states
+                .for_room(&client.get_room(room_id!("!r3:localhost")).unwrap())
+                .await
+                .pending
+        );
     }
 }

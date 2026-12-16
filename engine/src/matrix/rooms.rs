@@ -73,6 +73,12 @@ struct Cached {
     last_used: Instant,
 }
 
+pub(super) enum TimelineBackground {
+    Opened(OpenedTimeline),
+    ForwarderPanicked,
+    ForwarderRestartDue,
+}
+
 pub(super) enum OpenedTimeline {
     Detached {
         room_id: String,
@@ -132,6 +138,10 @@ pub struct Timelines {
     shown: Vec<String>,
     /// Forwards the open room's timeline to the UI.
     forwarder: Option<JoinHandle<()>>,
+    /// Number of times the active view's forwarder was restarted after a panic.
+    forwarder_restarts: usize,
+    /// When the next forwarder restart is due after a panic.
+    forwarder_restart_at: Option<Instant>,
     /// The running request for older messages, if any, and the generation it answers.
     paginator: Option<(u64, Paging)>,
     /// The running request for newer messages on a detached timeline, if any.
@@ -206,6 +216,8 @@ impl Timelines {
             cache: VecDeque::new(),
             shown: Vec::new(),
             forwarder: None,
+            forwarder_restarts: 0,
+            forwarder_restart_at: None,
             paginator: None,
             forward_paginator: None,
             active: None,
@@ -257,6 +269,82 @@ impl Timelines {
         }
     }
 
+    /// Polls background timeline work (`OpenEvent` completions and `forwarder` panics /
+    /// restart timers) in one `select!`-friendly method so `run_session` holds a single
+    /// `&mut Timelines` borrow.
+    pub(super) async fn next_background(&mut self) -> TimelineBackground {
+        let restart_due = until_opt(self.forwarder_restart_at);
+        tokio::pin!(restart_due);
+        loop {
+            tokio::select! {
+                opened = self.open_rx.recv() => {
+                    if let Some(opened) = opened {
+                        return TimelineBackground::Opened(opened);
+                    }
+                    std::future::pending::<()>().await;
+                }
+                () = &mut restart_due => {
+                    self.forwarder_restart_at = None;
+                    return TimelineBackground::ForwarderRestartDue;
+                }
+                res = async {
+                    match self.forwarder.as_mut() {
+                        Some(handle) => handle.await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    self.forwarder = None;
+                    if let Err(err) = res
+                        && err.is_panic()
+                        && self.active.is_some()
+                    {
+                        return TimelineBackground::ForwarderPanicked;
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn on_background<'a>(
+        &'a mut self,
+        event: TimelineBackground,
+    ) -> matrix_sdk::BoxFuture<'a, ()> {
+        Box::pin(async move {
+            match event {
+                TimelineBackground::Opened(opened) => self.on_opened(opened).await,
+                TimelineBackground::ForwarderPanicked => {
+                    const MAX_FORWARDER_RESTARTS: usize = 3;
+                    if self.forwarder_restarts < MAX_FORWARDER_RESTARTS {
+                        let delay = crate::reply_guard::backoff_for(self.forwarder_restarts);
+                        self.forwarder_restarts += 1;
+                        tracing::warn!(
+                            restart = self.forwarder_restarts,
+                            delay_ms = delay.as_millis() as u64,
+                            "timeline forwarder panicked; scheduling restart"
+                        );
+                        self.forwarder_restart_at = Some(Instant::now() + delay);
+                    } else {
+                        tracing::error!(
+                            restarts = self.forwarder_restarts,
+                            "timeline forwarder stopped after repeated panics"
+                        );
+                        let _ = self.events.send(MatrixEvent::ActionFailed(
+                            "Live updates stopped for this room; reopen it to try again."
+                                .to_owned(),
+                        ));
+                    }
+                }
+                TimelineBackground::ForwarderRestartDue => {
+                    let restarts = self.forwarder_restarts;
+                    let view = self.active.take();
+                    self.restore(view).await;
+                    self.forwarder_restarts = restarts;
+                }
+            }
+        })
+    }
+
+    #[cfg(test)]
     pub(super) async fn next_opened(&mut self) -> Option<OpenedTimeline> {
         self.open_rx.recv().await
     }
@@ -272,6 +360,8 @@ impl Timelines {
         self.cancel_open_event();
         self.active = None;
         self.before_jump = None;
+        self.forwarder_restarts = 0;
+        self.forwarder_restart_at = None;
         // What was shown until now was in use until now.
         let now = Instant::now();
         for key in std::mem::take(&mut self.shown) {
@@ -2948,41 +3038,60 @@ impl UnreadFlags {
                 matrix_sdk::ruma::OwnedRoomId,
                 (bool, crate::time::Instant),
             > = Default::default();
+            let mut panics = 0usize;
             while let Some((room, unread)) = wanted.recv().await {
-                if !is_joined(&room, &left) {
-                    continue;
-                }
-                sent.retain(|_, (_, at)| at.elapsed() < Self::TRUST_SENT);
-                let synced = room.is_marked_unread();
-                // Skipping is only to spare the server a request that changes
-                // nothing, so it needs both witnesses to agree: the last sync, and
-                // what was last sent from here if the sync may not have caught up
-                // with it. When they differ (our own request still on its way back,
-                // or another client changed the flag meanwhile) the request goes
-                // out: once too often does no harm, once too rarely leaves the room
-                // marked the wrong way.
-                let ours = sent.get(room.room_id()).map(|(ours, _)| *ours);
-                if !Self::needs_request(synced, ours, unread) {
-                    continue;
-                }
-                match room
-                    .set_account_data(MarkedUnreadEventContent::new(unread))
-                    .await
-                {
-                    Ok(_) => {
-                        let at = crate::time::Instant::now();
-                        sent.insert(room.room_id().to_owned(), (unread, at));
+                let step = async {
+                    if !is_joined(&room, &left) {
+                        return;
                     }
-                    Err(err) => {
-                        tracing::warn!(why = %logsafe::kind(&err), "could not change the unread mark");
-                        // Only the mark itself is worth a word: taking one back is
-                        // a side effect of reading, which went fine.
-                        if unread {
-                            let _ = events.send(MatrixEvent::ActionFailed(format!(
-                                "Could not mark the room as unread: {err}"
-                            )));
+                    sent.retain(|_, (_, at)| at.elapsed() < Self::TRUST_SENT);
+                    let synced = room.is_marked_unread();
+                    // Skipping is only to spare the server a request that changes
+                    // nothing, so it needs both witnesses to agree: the last sync, and
+                    // what was last sent from here if the sync may not have caught up
+                    // with it. When they differ (our own request still on its way back,
+                    // or another client changed the flag meanwhile) the request goes
+                    // out: once too often does no harm, once too rarely leaves the room
+                    // marked the wrong way.
+                    let ours = sent.get(room.room_id()).map(|(ours, _)| *ours);
+                    if !Self::needs_request(synced, ours, unread) {
+                        return;
+                    }
+                    match room
+                        .set_account_data(MarkedUnreadEventContent::new(unread))
+                        .await
+                    {
+                        Ok(_) => {
+                            let at = crate::time::Instant::now();
+                            sent.insert(room.room_id().to_owned(), (unread, at));
+                        }
+                        Err(err) => {
+                            tracing::warn!(why = %logsafe::kind(&err), "could not change the unread mark");
+                            // Only the mark itself is worth a word: taking one back is
+                            // a side effect of reading, which went fine.
+                            if unread {
+                                let _ = events.send(MatrixEvent::ActionFailed(format!(
+                                    "Could not mark the room as unread: {err}"
+                                )));
+                            }
                         }
                     }
+                };
+                if crate::crash::catch_unwind_future(step).await.is_err() {
+                    if panics >= crate::reply_guard::TASK_RESTART_BACKOFFS.len() {
+                        tracing::error!(panics, "unread-flag worker stopped after repeated panics");
+                        break;
+                    }
+                    let delay = crate::reply_guard::backoff_for(panics);
+                    panics += 1;
+                    tracing::warn!(
+                        restart = panics,
+                        delay_ms = delay.as_millis() as u64,
+                        "unread-flag worker panicked; backing off"
+                    );
+                    rt::sleep(delay).await;
+                } else {
+                    panics = 0;
                 }
             }
         });

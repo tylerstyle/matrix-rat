@@ -646,13 +646,35 @@ impl Verifier {
             async move { poke.notify_one() }
         });
         let mut tasks = JoinSet::new();
-        tasks.spawn(watch_security(
-            client.clone(),
-            events.clone(),
-            refresh.clone(),
-            askable,
-        ));
-        tasks.spawn(send_queued(client.clone(), wake));
+        {
+            let client = client.clone();
+            let events = events.clone();
+            let refresh = refresh.clone();
+            let askable = askable.clone();
+            tasks.spawn(async move {
+                crate::reply_guard::supervise_background_loop(
+                    "verify::watch_security",
+                    move || {
+                        watch_security(
+                            client.clone(),
+                            events.clone(),
+                            refresh.clone(),
+                            askable.clone(),
+                        )
+                    },
+                )
+                .await;
+            });
+        }
+        {
+            let client = client.clone();
+            tasks.spawn(async move {
+                crate::reply_guard::supervise_background_loop("verify::send_queued", move || {
+                    send_queued(client.clone(), wake.clone())
+                })
+                .await;
+            });
+        }
         Self {
             client: client.clone(),
             events,
