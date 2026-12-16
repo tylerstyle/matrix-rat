@@ -941,9 +941,7 @@ pub(crate) fn take_event_cache_reset(
         session.remove(crate::crash::RESET_EVENT_CACHE_KEY);
     }
     let loop_raw = session.get(crate::crash::CRASH_LOOP_KEY);
-    let Some(now) = now_secs else {
-        return None;
-    };
+    let now = now_secs?;
     if crate::crash::is_rapid_crash_loop(loop_raw.as_deref(), now) {
         session.remove(crate::crash::CRASH_LOOP_KEY);
         return Some(EventCacheReset::CrashLoop);

@@ -15936,17 +15936,20 @@ if (part("crash-note")) {
       const actions = document.getElementById('overlay-actions');
       const copyBtn = document.getElementById('overlay-copy');
       const clearBtn = document.getElementById('overlay-clear');
+      const resetBtn = document.getElementById('overlay-reset-cache');
       const api = window.__mrCrashOverlay;
       return {
         overlayHidden: !!o && o.hidden,
         overlayRole: o?.getAttribute('role') ?? '',
-        hasAll: !!(note && hint && actions && copyBtn && clearBtn),
-        allHidden: !!(note?.hidden && hint?.hidden && actions?.hidden),
+        hasAll: !!(note && hint && actions && copyBtn && clearBtn && resetBtn),
+        allHidden: !!(note?.hidden && hint?.hidden && actions?.hidden && resetBtn?.hidden),
         hintText: hint?.textContent ?? '',
         apiFrozen: !!api && Object.isFrozen(api) &&
+          api.recordCrash === undefined &&
           typeof api.isValidNote === 'function' &&
           typeof api.trapNote === 'function' &&
-          typeof api.recordCrash === 'function' &&
+          typeof api.recordTrap === 'function' &&
+          typeof api.teardown === 'function' &&
           typeof api.showNote === 'function' &&
           typeof api.hideNote === 'function' &&
           typeof api.saveNote === 'function' &&
@@ -15961,13 +15964,13 @@ if (part("crash-note")) {
       initial.hintText.includes("closes the tab for memory"),
       JSON.stringify(initial));
 
-    // 2. Pure-JS allowlist, first-note-wins, Copy & Clear, and focus movement (#4, #21).
+    // 2. Pure-JS allowlist, closed recordTrap (N3), first-note-wins, Copy & Clear, and focus movement (#4, #21).
     const shown = await page.eval(`(() => {
       const api = window.__mrCrashOverlay;
-      const n = ${JSON.stringify(sampleNote)};
       const hostileRejected = !api.saveNote("draft: secret") && !api.showNote("https://evil.invalid/a");
-      const recorded = api.recordCrash("matrix-rat stopped.", n);
-      const secondBlocked = !api.recordCrash("overwrite", api.trapNote("wasm-trap"));
+      const recorded = api.recordTrap("wasm-oom-or-trap");
+      const secondBlocked = !api.recordTrap("js-error");
+      const stored = localStorage.getItem('mr.crash_note') || '';
       const rectOf = (id) => {
         const r = document.getElementById(id).getBoundingClientRect();
         return [r.left + r.width / 2, r.top + r.height / 2];
@@ -15976,11 +15979,13 @@ if (part("crash-note")) {
         hostileRejected,
         recorded,
         secondBlocked,
-        stored: localStorage.getItem('mr.crash_note'),
+        stored,
         overlayShown: !document.getElementById('overlay').hidden,
+        overlayText: document.getElementById('overlay-text').textContent || '',
         noteShown: !document.getElementById('overlay-note').hidden,
         hintShown: !document.getElementById('overlay-hint').hidden,
         actionsShown: !document.getElementById('overlay-actions').hidden,
+        resetShown: !document.getElementById('overlay-reset-cache').hidden,
         noteText: document.getElementById('overlay-note').textContent,
         activeAfterShow: document.activeElement?.id ?? '',
         copyPos: rectOf('overlay-copy'),
@@ -16000,19 +16005,21 @@ if (part("crash-note")) {
       noteHidden: !!document.getElementById('overlay-note')?.hidden,
       hintHidden: !!document.getElementById('overlay-hint')?.hidden,
       actionsHidden: !!document.getElementById('overlay-actions')?.hidden,
+      resetHidden: !!document.getElementById('overlay-reset-cache')?.hidden,
       noteText: document.getElementById('overlay-note')?.textContent ?? 'x',
       activeAfterClear: document.activeElement?.id ?? '',
     }))()`);
-    ok("crash-note: pure-JS #overlay validates allowlist, locks first note, copies, clears, and moves focus Copy -> Reload",
+    ok("crash-note: pure-JS #overlay validates allowlist, locks first note via closed recordTrap, copies, clears, and moves focus Copy -> Reload",
       shown.hostileRejected && shown.recorded && shown.secondBlocked &&
-      shown.stored === sampleNote && shown.overlayShown && shown.noteShown &&
-      shown.hintShown && shown.actionsShown && shown.noteText === sampleNote &&
+      shown.stored.includes("part: js-trap\n") && shown.stored.includes("where: wasm-oom-or-trap\n") &&
+      shown.overlayShown && shown.overlayText === "matrix-rat stopped." && shown.noteShown &&
+      shown.hintShown && shown.actionsShown && shown.resetShown && shown.noteText === shown.stored &&
       shown.activeAfterShow === "overlay-copy" &&
-      afterCopy.btnText === "Copied" && afterCopy.clip === sampleNote &&
+      afterCopy.btnText === "Copied" && afterCopy.clip === shown.stored &&
       afterClear.stored === null && afterClear.noteHidden && afterClear.hintHidden &&
-      afterClear.actionsHidden && afterClear.noteText === "" &&
+      afterClear.actionsHidden && afterClear.resetHidden && afterClear.noteText === "" &&
       afterClear.activeAfterClear === "overlay-link",
-      `hostile=${shown.hostileRejected}, lock=${shown.secondBlocked}, focus=${shown.activeAfterShow}->${afterClear.activeAfterClear}, copy=${afterCopy.btnText}/${afterCopy.clip === sampleNote}`);
+      `hostile=${shown.hostileRejected}, lock=${shown.secondBlocked}, focus=${shown.activeAfterShow}->${afterClear.activeAfterClear}, copy=${afterCopy.btnText}/${afterCopy.clip === shown.stored}`);
 
     // 3. Finding #19: corrupt/unparseable mr.crash_note is purged on non-demo startup.
     await page.eval(`localStorage.setItem('mr.crash_note', 'corrupt @alice:secret.org')`);
@@ -16164,6 +16171,7 @@ if (part("crash-note")) {
         note.hidden = false;
         hint.hidden = false;
         actions.hidden = false;
+        document.getElementById('overlay-reset-cache').hidden = false;
         overlay.setAttribute('data-crash-recorded', '1');
       })()`);
       secondTab = await Page.open("crash-note-takeover", sessionUrl, 1280, 800, "dark", live.browserContextId);
@@ -16177,12 +16185,14 @@ if (part("crash-note")) {
         noteHidden: !!document.getElementById('overlay-note')?.hidden,
         hintHidden: !!document.getElementById('overlay-hint')?.hidden,
         actionsHidden: !!document.getElementById('overlay-actions')?.hidden,
+        resetHidden: !!document.getElementById('overlay-reset-cache')?.hidden,
         noteText: document.getElementById('overlay-note')?.textContent ?? 'x',
         recordedAttr: document.getElementById('overlay')?.getAttribute('data-crash-recorded'),
       }))()`);
-      ok("crash-note: non-crash dom::show_overlay hides and clears any stale #overlay-note",
+      ok("crash-note: non-crash dom::show_overlay hides and clears any stale #overlay-note and #overlay-reset-cache",
         !!tookOver?.shown && staleHidden.noteHidden && staleHidden.hintHidden &&
-        staleHidden.actionsHidden && staleHidden.noteText === "" && staleHidden.recordedAttr === null,
+        staleHidden.actionsHidden && staleHidden.resetHidden && staleHidden.noteText === "" &&
+        staleHidden.recordedAttr === null,
         JSON.stringify(staleHidden));
     } finally {
       if (secondTab) await secondTab.close().catch(() => {});
@@ -16219,6 +16229,12 @@ if (only === "crash-note-panic") {
     const hasHook = await page.eval("typeof window.wasmBindings?.test_crash_hook_panic === 'function'");
     ok("crash-note-panic: build exposes opt-in test_crash_hook_panic()", hasHook);
     if (hasHook) {
+      await page.eval(`(() => {
+        const fld = document.getElementById('field');
+        const sec = document.getElementById('field-secret');
+        if (fld) fld.hidden = false;
+        if (sec) { sec.hidden = false; sec.value = 'CANARY_FIELD_SECRET_PANIC'; sec.focus(); }
+      })()`);
       const trapped = await page.eval(`(() => {
         try {
           window.wasmBindings.test_crash_hook_panic();
@@ -16248,7 +16264,7 @@ if (only === "crash-note-panic") {
           return [r.left + r.width / 2, r.top + r.height / 2];
         };
         const api = window.__mrCrashOverlay;
-        const overwriteBlocked = !api.recordCrash("second", api.trapNote("wasm-trap"));
+        const overwriteBlocked = !api.recordTrap("wasm-oom-or-trap");
         return {
           overlayShown: !document.getElementById('overlay').hidden,
           overlayRole: document.getElementById('overlay').getAttribute('role') || '',
@@ -16256,9 +16272,13 @@ if (only === "crash-note-panic") {
           noteShown: !document.getElementById('overlay-note').hidden,
           hintShown: !document.getElementById('overlay-hint').hidden,
           actionsShown: !document.getElementById('overlay-actions').hidden,
+          resetShown: !document.getElementById('overlay-reset-cache').hidden,
+          fieldHidden: !!document.getElementById('field')?.hidden,
+          secretVal: document.getElementById('field-secret')?.value ?? 'x',
           noteText: document.getElementById('overlay-note').textContent || '',
           hintText: document.getElementById('overlay-hint').textContent || '',
           stored: localStorage.getItem('mr.crash_note'),
+          crashLoop: sessionStorage.getItem('mr.crash_loop') || '',
           activeId: document.activeElement?.id || '',
           overwriteBlocked,
           copyPos: rectOf('overlay-copy'),
@@ -16281,6 +16301,7 @@ if (only === "crash-note-panic") {
         noteHidden: !!document.getElementById('overlay-note')?.hidden,
         hintHidden: !!document.getElementById('overlay-hint')?.hidden,
         actionsHidden: !!document.getElementById('overlay-actions')?.hidden,
+        resetHidden: !!document.getElementById('overlay-reset-cache')?.hidden,
         activeId: document.activeElement?.id || '',
       }))()`);
 
@@ -16288,15 +16309,18 @@ if (only === "crash-note-panic") {
         /^\[log\] matrix-rat: stopped by a panic at web\/src\/start\.rs:\d+$/.test(l));
       const noCanary = !afterPanic.noteText.includes("CANARY_WASM_PANIC_SECRET") &&
         !afterPanic.noteText.includes("@alice") &&
-        !afterPanic.noteText.includes("/home/alice");
+        !afterPanic.noteText.includes("/home/alice") &&
+        !afterPanic.noteText.includes("CANARY_FIELD_SECRET_PANIC");
 
-      ok("crash-note-panic: real Rust panic saves note, double-panic keeps first note byte-for-byte & 1 log line, Copy/Clear work with dead Wasm",
+      ok("crash-note-panic: real Rust panic saves note, wipes #field-secret, hides #field, keeps first note byte-for-byte & 1 log line, Copy/Clear work with dead Wasm",
         trapped.trapped && trapped.name === "RuntimeError" &&
         trapped2.trapped && trapped2.name === "RuntimeError" &&
         firstStored === afterPanic.stored && firstStored === afterPanic.noteText &&
         afterPanic.overlayShown && afterPanic.overlayRole === "alert" &&
         afterPanic.recordedAttr === "1" && afterPanic.noteShown && afterPanic.hintShown &&
-        afterPanic.actionsShown &&
+        afterPanic.actionsShown && afterPanic.resetShown &&
+        afterPanic.fieldHidden && afterPanic.secretVal === "" &&
+        /^[0-9]+$/.test(afterPanic.crashLoop) &&
         afterPanic.noteText.startsWith("matrix-rat crash note\n") &&
         afterPanic.noteText.includes("part: web-shell\n") &&
         afterPanic.noteText.includes("where: web/src/start.rs:") &&
@@ -16305,15 +16329,56 @@ if (only === "crash-note-panic") {
         noCanary &&
         afterCopy.btnText === "Copied" && afterCopy.clip === afterPanic.stored &&
         afterClear.stored === null && afterClear.noteHidden && afterClear.hintHidden &&
-        afterClear.actionsHidden && afterClear.activeId === "overlay-link" &&
+        afterClear.actionsHidden && afterClear.resetHidden && afterClear.activeId === "overlay-link" &&
         sanitizedLogs.length === 1,
-        `trapped=${trapped.name}/${trapped2.name}, sameNote=${firstStored === afterPanic.stored}, focus=${afterPanic.activeId}->${afterClear.activeId}, copy=${afterCopy.btnText}/${afterCopy.clip === afterPanic.stored}, logs=${sanitizedLogs.length}`);
+        `trapped=${trapped.name}/${trapped2.name}, sameNote=${firstStored === afterPanic.stored}, fieldHidden=${afterPanic.fieldHidden}, secretEmpty=${afterPanic.secretVal === ""}, loop=${afterPanic.crashLoop}, logs=${sanitizedLogs.length}`);
     }
   } finally {
     await page.close().catch(() => {});
   }
 
-  // 2. Real Wasm panic when localStorage.setItem throws (quota / private mode, Finding #18):
+  // 2. Browser N4 symmetric first-note-wins (JS -> Rust): a JS trap recorded FIRST is
+  //    preserved byte-for-byte when a subsequent Rust panic runs, while Rust STILL wipes #field-secret.
+  const jsFirstPage = await Page.open("crash-note-js-then-rust", pageUrl, 1280, 800);
+  try {
+    await jsFirstPage.waitText("Log in to Matrix", 30000);
+    const logsBefore = consoleLines.filter((l) => /stopped by a panic/.test(l)).length;
+    const jsNote = await jsFirstPage.eval(`(() => {
+      window.__mrCrashOverlay.recordTrap("js-error");
+      return localStorage.getItem('mr.crash_note') || '';
+    })()`);
+    await sleep(1100);
+    const afterRust = await jsFirstPage.eval(`(() => {
+      const fld = document.getElementById('field');
+      const sec = document.getElementById('field-secret');
+      if (fld) fld.hidden = false;
+      if (sec) { sec.hidden = false; sec.value = 'CANARY_JS_THEN_RUST_SECRET'; }
+      let trapped = false;
+      try {
+        window.wasmBindings.test_crash_hook_panic();
+      } catch (_) {
+        trapped = true;
+      }
+      return {
+        trapped,
+        stored: localStorage.getItem('mr.crash_note') || '',
+        noteText: document.getElementById('overlay-note')?.textContent || '',
+        fieldHidden: !!document.getElementById('field')?.hidden,
+        secretVal: document.getElementById('field-secret')?.value ?? 'x',
+      };
+    })()`);
+    const logsAfter = consoleLines.filter((l) => /stopped by a panic/.test(l)).length;
+    ok("crash-note-panic: Browser N4 JS-then-Rust preserves first JS-trap note byte-for-byte while still wiping #field-secret",
+      afterRust.trapped && jsNote.includes("where: js-error\n") &&
+      afterRust.stored === jsNote && afterRust.noteText === jsNote &&
+      afterRust.fieldHidden && afterRust.secretVal === "" &&
+      logsAfter === logsBefore,
+      `trapped=${afterRust.trapped}, preserved=${afterRust.stored === jsNote}, wiped=${afterRust.secretVal === ""}, panicLogsDelta=${logsAfter - logsBefore}`);
+  } finally {
+    await jsFirstPage.close().catch(() => {});
+  }
+
+  // 3. Real Wasm panic when localStorage.setItem throws (quota / private mode, Finding #18):
   //    overlay still displays the sanitized note with honest "Not saved locally ... copy it now" hint.
   const quotaPage = await Page.open("crash-note-panic-quota", pageUrl, 1280, 800);
   try {
@@ -16351,7 +16416,7 @@ if (only === "crash-note-panic") {
     await quotaPage.close().catch(() => {});
   }
 
-  // 3. Browser N1 / L2: a panic occurring AFTER `STOPPED` was already set (e.g. during
+  // 4. Browser N1 / L2: a panic occurring AFTER `STOPPED` was already set (e.g. during
   //    worker shutdown after a failed startup) must STILL record `mr.crash_note` and
   //    release all Web Locks (`lock::let_go_of_all()`) so a second tab can take over
   //    without hanging on unreleased `mr.page`/`mr.worker` locks.
@@ -16424,6 +16489,351 @@ if (only === "crash-note-panic") {
   } finally {
     if (secondTab) await secondTab.close().catch(() => {});
     await stoppedPage.close().catch(() => {});
+  }
+}
+
+// --- H4: browser-crash-safety (A7-8, A7-9, A1-7, A1-8, A1-9) ---------------------
+
+if (part("browser-crash-safety")) {
+  secret("CANARY_H4_SECRET", "CANARY_H4_OOM", "CANARY_H4_REJ", "@h4secret:evil.invalid");
+
+  // 1. A7-8 + A7-9: Synthetic WebAssembly.RuntimeError while holding mr.page/mr.worker +
+  //    canary in #field-secret + #bar-reload pure-JS SW fallback + 2nd tab immediate takeover.
+  {
+    const tabA = await Page.open("h4-trap-a", pageUrl, 1280, 800);
+    let tabB = null;
+    try {
+      await tabA.waitText("Log in to Matrix", 30000);
+      const beforeLocks = await tabA.eval(`navigator.locks.query().then((s) => (s.held || []).map((l) => l.name).sort())`);
+      const trapRes = await tabA.eval(`(() => {
+        const fld = document.getElementById('field');
+        const sec = document.getElementById('field-secret');
+        const vo = document.getElementById('video-overlay');
+        if (fld) fld.hidden = false;
+        if (sec) { sec.hidden = false; sec.value = 'CANARY_H4_SECRET'; sec.focus(); }
+        if (vo) vo.hidden = false;
+        window.dispatchEvent(new ErrorEvent("error", {
+          error: new WebAssembly.RuntimeError("CANARY_H4_OOM @h4secret:evil.invalid"),
+          filename: "https://evil.invalid/secret.js",
+        }));
+        return {
+          overlayShown: !document.getElementById('overlay')?.hidden,
+          noteText: document.getElementById('overlay-note')?.textContent || '',
+          stored: localStorage.getItem('mr.crash_note') || '',
+          fieldHidden: !!document.getElementById('field')?.hidden,
+          secretVal: document.getElementById('field-secret')?.value ?? 'x',
+          videoHidden: !!document.getElementById('video-overlay')?.hidden,
+          resetShown: !document.getElementById('overlay-reset-cache')?.hidden,
+          crashLoop: sessionStorage.getItem('mr.crash_loop') || '',
+        };
+      })()`);
+      await sleep(150);
+      const afterLocks = await tabA.eval(`navigator.locks.query().then((s) => (s.held || []).map((l) => l.name).sort())`);
+      // Second tab in the same browser context takes over immediately without hanging on mr.worker.
+      const t0 = Date.now();
+      tabB = await Page.open("h4-trap-b", pageUrl, 1280, 800, "dark", tabA.browserContextId);
+      const tabBStarted = await tabB.waitText("Log in to Matrix", 15000);
+      const tabBElapsed = Date.now() - t0;
+      const noCanary = !trapRes.stored.includes("CANARY_H4") &&
+        !trapRes.stored.includes("h4secret") &&
+        !trapRes.stored.includes("evil.invalid");
+      ok("browser-crash-safety: WebAssembly.RuntimeError releases mr.page/mr.worker, wipes #field-secret, saves sanitized note, and tab B starts without deadlock",
+        beforeLocks.includes("mr.page") && beforeLocks.includes("mr.worker") &&
+        afterLocks.length === 0 &&
+        trapRes.overlayShown && trapRes.noteText.includes("where: wasm-oom-or-trap\n") &&
+        trapRes.stored === trapRes.noteText && noCanary &&
+        trapRes.fieldHidden && trapRes.secretVal === "" && trapRes.videoHidden &&
+        trapRes.resetShown && /^[0-9]+$/.test(trapRes.crashLoop) &&
+        tabBStarted && tabBElapsed < 15000,
+        `before=${JSON.stringify(beforeLocks)}, after=${JSON.stringify(afterLocks)}, wiped=${trapRes.secretVal === ""}, tabB=${tabBStarted} (${tabBElapsed}ms)`);
+    } finally {
+      if (tabB) await tabB.close().catch(() => {});
+      await tabA.close().catch(() => {});
+    }
+  }
+
+  // 2. A7-8 + A7-9: Synthetic unhandledrejection (RangeError -> stack-overflow) + pure-JS
+  //    #bar-reload activating a waiting SW without entering dead Wasm.
+  {
+    const tab = await Page.open("h4-rej-sw", pageUrl, 1280, 800);
+    try {
+      await tab.waitText("Log in to Matrix", 30000);
+      const swCheck = await tab.eval(`(async () => {
+        let activated = 0;
+        let deadWasmClickCalled = false;
+        const barReload = document.getElementById('bar-reload');
+        barReload.addEventListener('click', () => { deadWasmClickCalled = true; });
+        const fakeSw = {
+          _listeners: [],
+          addEventListener(ev, fn) { if (ev === 'controllerchange') this._listeners.push(fn); },
+          getRegistration() {
+            return Promise.resolve({
+              waiting: {
+                postMessage(msg) {
+                  if (msg === 'activate') {
+                    activated += 1;
+                    // Mark before controllerchange fires (do not actually reload in this eval).
+                    window.__swActivated = activated;
+                  }
+                },
+              },
+            });
+          },
+        };
+        Object.defineProperty(navigator, 'serviceWorker', { configurable: true, get: () => fakeSw });
+        const fld = document.getElementById('field');
+        const sec = document.getElementById('field-secret');
+        if (fld) fld.hidden = false;
+        if (sec) { sec.hidden = false; sec.value = 'CANARY_H4_SECRET'; }
+        window.dispatchEvent(new PromiseRejectionEvent("unhandledrejection", {
+          promise: Promise.resolve(),
+          reason: new RangeError("CANARY_H4_REJ @h4secret:evil.invalid"),
+        }));
+        await new Promise((r) => setTimeout(r, 100));
+        const barShown = !document.getElementById('bar-update')?.hidden && !barReload.hidden;
+        barReload.click();
+        await new Promise((r) => setTimeout(r, 100));
+        return {
+          overlayShown: !document.getElementById('overlay')?.hidden,
+          stored: localStorage.getItem('mr.crash_note') || '',
+          secretVal: sec?.value ?? 'x',
+          fieldHidden: !!fld?.hidden,
+          barShown,
+          activated: window.__swActivated || 0,
+          deadWasmClickCalled,
+        };
+      })()`);
+      ok("browser-crash-safety: unhandledrejection records stack-overflow without leaks and #bar-reload activates waiting SW in pure JS without dead Wasm",
+        swCheck.overlayShown && swCheck.stored.includes("where: stack-overflow\n") &&
+        !swCheck.stored.includes("CANARY_H4") && !swCheck.stored.includes("evil.invalid") &&
+        swCheck.secretVal === "" && swCheck.fieldHidden &&
+        swCheck.barShown && swCheck.activated === 1 && !swCheck.deadWasmClickCalled,
+        JSON.stringify(swCheck));
+    } finally {
+      await tab.close().catch(() => {});
+    }
+  }
+
+  // 3. Live-session checks: A1-7 (crash-loop & #overlay-reset-cache), A1-8 + A1-9 (CDP freeze
+  //    takeover in <5 s without unfreezing Tab A, and clean resume detection), and
+  //    navigator.locks=undefined BroadcastChannel fallback across two tabs.
+  if (!sessionUrl) {
+    info("browser-crash-safety live session checks need a session page URL: skipped");
+  } else {
+    const homeserver = new URL(sessionUrl).origin;
+    const live = await Page.open("h4-live-a", sessionUrl, 1280, 800);
+    let sessionToken = "";
+    let tabB = null;
+    let bgSpacer = null;
+    try {
+      await live.waitText("Log in to Matrix", 60000);
+      secret("bobpass");
+      await live.clearField();
+      await live.type(homeserver);
+      await live.key("Tab", "Tab", 9);
+      await live.type("bob");
+      await live.key("Tab", "Tab", 9);
+      await live.type("bobpass");
+      await live.key("Enter", "Enter", 13);
+      const syncedFirst = await live.waitFor((t) => isSyncedScreen(t), "h4 live login", 60000) &&
+        (await afterLogin(live, "bob"));
+      const before = await live.eval(`(async () => {
+        const rec = JSON.parse(localStorage.getItem('mr.session'));
+        const pass = localStorage.getItem('mr.passphrase');
+        const dbs = (await indexedDB.databases()).map((d) => d.name).sort();
+        return { rec, pass, dbs };
+      })()`);
+      if (before.rec) {
+        secret(before.rec.store, before.rec.tokens?.access, before.rec.tokens?.refresh);
+        secrets.push(before.rec.user, before.rec.device);
+        sessionToken = before.rec.tokens?.access ?? "";
+      }
+      const store = before.rec?.store ?? "";
+      const eventCacheDb = `${store}::event_cache`;
+      const cryptoDb = `${store}::matrix-sdk-crypto`;
+
+      // 3a. A1-7 rapid crash-loop (2nd crash within 60 s) resets ONLY {store}::event_cache
+      //     and restores cleanly without re-login while preserving crypto DB & session.
+      const loopLogsBefore = consoleLines.filter((l) => l.includes("message cache reset after repeated crash")).length;
+      await live.eval(`(() => {
+        const prior = String(Math.floor(Date.now() / 1000) - 10);
+        sessionStorage.setItem('mr.crash_loop', prior);
+        window.dispatchEvent(new ErrorEvent("error", { error: new WebAssembly.RuntimeError("CANARY_H4_OOM") }));
+        return sessionStorage.getItem('mr.crash_loop');
+      })()`);
+      await live.navigate(sessionUrl);
+      const syncedAfterLoop = await live.waitFor((t) => isSyncedScreen(t), "h4 session after rapid crash-loop reset", 60000) &&
+        (await afterLogin(live, "bob"));
+      const afterLoop = await live.eval(`(async () => ({
+        rec: JSON.parse(localStorage.getItem('mr.session')),
+        pass: localStorage.getItem('mr.passphrase'),
+        loopKey: sessionStorage.getItem('mr.crash_loop'),
+        resetKey: sessionStorage.getItem('mr.reset_event_cache'),
+        dbs: (await indexedDB.databases()).map((d) => d.name).sort(),
+      }))()`);
+      const loopLogsAfter = consoleLines.filter((l) => l.includes("message cache reset after repeated crash")).length;
+      ok("browser-crash-safety: A1-7 2nd crash within 60 s resets only {store}::event_cache while keeping crypto DB, mr.session, and mr.passphrase intact",
+        syncedFirst && syncedAfterLoop &&
+        before.dbs.includes(eventCacheDb) && before.dbs.includes(cryptoDb) &&
+        afterLoop.dbs.includes(eventCacheDb) && afterLoop.dbs.includes(cryptoDb) &&
+        afterLoop.rec?.device === before.rec?.device &&
+        afterLoop.rec?.store === store &&
+        afterLoop.pass === before.pass &&
+        afterLoop.loopKey === null && afterLoop.resetKey === null &&
+        loopLogsAfter > loopLogsBefore,
+        `synced=${syncedAfterLoop}, logs=${loopLogsAfter - loopLogsBefore}, sameDevice=${afterLoop.rec?.device === before.rec?.device}, hasEventCache=${afterLoop.dbs.includes(eventCacheDb)}, hasCrypto=${afterLoop.dbs.includes(cryptoDb)}`);
+
+      // 3b. A1-7 clicking #overlay-reset-cache sets mr.reset_event_cache="1", reloads, and
+      //     rebuilds event cache while keeping login and device keys intact.
+      const reqLogsBefore = consoleLines.filter((l) => l.includes("message cache reset as requested")).length;
+      const resetPos = await live.eval(`(() => {
+        window.__mrCrashOverlay.recordTrap("js-error");
+        const btn = document.getElementById('overlay-reset-cache');
+        if (!btn || btn.hidden) return null;
+        const r = btn.getBoundingClientRect();
+        return [r.left + r.width / 2, r.top + r.height / 2];
+      })()`);
+      await live.eval("window.__beforeResetClick = 1");
+      if (resetPos) await live.click(resetPos[0], resetPos[1]);
+      let resetReloaded = false;
+      for (let i = 0; i < 150 && !resetReloaded; i++) {
+        await sleep(100);
+        resetReloaded = (await live.eval("document.readyState === 'complete' && window.__beforeResetClick === undefined").catch(() => false)) === true;
+      }
+      const syncedAfterBtn = resetReloaded &&
+        (await live.waitFor((t) => isSyncedScreen(t), "h4 session after #overlay-reset-cache click", 60000)) &&
+        (await afterLogin(live, "bob"));
+      const afterBtn = await live.eval(`(() => ({
+        rec: JSON.parse(localStorage.getItem('mr.session')),
+        pass: localStorage.getItem('mr.passphrase'),
+        resetKey: sessionStorage.getItem('mr.reset_event_cache'),
+      }))()`);
+      const reqLogsAfter = consoleLines.filter((l) => l.includes("message cache reset as requested")).length;
+      ok("browser-crash-safety: A1-7 clicking #overlay-reset-cache resets message cache and restores session without re-login",
+        !!resetPos && resetReloaded && syncedAfterBtn &&
+        afterBtn.rec?.device === before.rec?.device &&
+        afterBtn.rec?.store === store &&
+        afterBtn.pass === before.pass &&
+        afterBtn.resetKey === null &&
+        reqLogsAfter > reqLogsBefore,
+        `reloaded=${resetReloaded}, synced=${syncedAfterBtn}, logs=${reqLogsAfter - reqLogsBefore}`);
+
+      // 3c. A1-8 + A1-9: Freeze Tab A via CDP Page.setWebLifecycleState({ state: "frozen" })
+      //     (in same window so Tab A is backgrounded), open Tab B, click "Use here" -> Tab B
+      //     acquires mr.worker & starts in <5 s WITHOUT unfreezing Tab A; unfreezing Tab A
+      //     transitions cleanly to taken-over overlay without resuming sync.
+      const freezeLogsBefore = consoleLines.filter((l) => l.includes("page frozen: paused sync and released worker lock")).length;
+      const resumeLogsBefore = consoleLines.filter((l) => l.includes("page resumed: re-acquired worker lock")).length;
+      // Open Tab B in the SAME browser window (newWindow=false) so Chromium backgrounds Tab A
+      // and permits CDP Page.setWebLifecycleState({ state: "frozen" }).
+      await live.cmd("Emulation.setFocusEmulationEnabled", { enabled: false });
+      tabB = await Page.open("h4-freeze-b", "", 1280, 800, "dark", live.browserContextId, false);
+      await sleep(200);
+      await live.cmd("Page.setWebLifecycleState", { state: "frozen" });
+      await sleep(300);
+      const freezeLogsAfter = consoleLines.filter((l) => l.includes("page frozen: paused sync and released worker lock")).length;
+
+      // Navigate Tab B to sessionUrl while Tab A stays FROZEN.
+      await tabB.navigate(sessionUrl);
+      const choiceB = await tabB.waitOverlay((o) => o.shown && o.button === "Use here", "Use here on frozen Tab A", 20000);
+      const takeStart = Date.now();
+      if (choiceB?.button === "Use here") {
+        await tabB.clickOverlayButton();
+      }
+      // Assert Tab B acquires mr.worker and hides overlay within 5 s WITHOUT unfreezing Tab A!
+      let overlayHiddenAt = -1;
+      for (let i = 0; i < 100; i++) {
+        const ov = await tabB.overlay().catch(() => ({ shown: true }));
+        if (!ov.shown) {
+          overlayHiddenAt = Date.now() - takeStart;
+          break;
+        }
+        await sleep(50);
+      }
+      const tabBSynced = await tabB.waitFor((t) => isSyncedScreen(t), "Tab B synced while Tab A frozen", 60000) &&
+        (await afterLogin(tabB, "bob"));
+
+      // Now unfreeze Tab A: it must detect takeover cleanly WITHOUT logging a sync resume!
+      await live.cmd("Page.setWebLifecycleState", { state: "active" });
+      const tabAStopped = await live.waitOverlay((o) => o.shown && o.text.includes("this page stopped"),
+        "Tab A taken-over overlay after unfreeze", 15000);
+      await sleep(300);
+      const resumeLogsAfter = consoleLines.filter((l) => l.includes("page resumed: re-acquired worker lock")).length;
+      ok("browser-crash-safety: A1-8/A1-9 frozen Tab A releases mr.worker so Tab B takes over in <5 s without unfreezing; unfreezing Tab A stops cleanly without touching IDB",
+        freezeLogsAfter > freezeLogsBefore &&
+        choiceB?.button === "Use here" &&
+        overlayHiddenAt >= 0 && overlayHiddenAt < 5000 &&
+        tabBSynced && !!tabAStopped?.shown &&
+        resumeLogsAfter === resumeLogsBefore,
+        `freezeLog=${freezeLogsAfter - freezeLogsBefore}, takeoverMs=${overlayHiddenAt}, tabBSynced=${tabBSynced}, tabAStopped=${!!tabAStopped?.shown}, resumeLogs=${resumeLogsAfter - resumeLogsBefore}`);
+
+      // Also verify freeze -> unfreeze WITHOUT takeover cleanly re-acquires mr.worker and resumes sync!
+      await tabB.cmd("Emulation.setFocusEmulationEnabled", { enabled: false });
+      bgSpacer = await Page.open("h4-freeze-spacer", "about:blank", 1280, 800, "dark", live.browserContextId, false);
+      await sleep(200);
+      const freeze2Before = consoleLines.filter((l) => l.includes("page frozen: paused sync and released worker lock")).length;
+      const resume2Before = consoleLines.filter((l) => l.includes("page resumed: re-acquired worker lock and resumed sync")).length;
+      await tabB.cmd("Page.setWebLifecycleState", { state: "frozen" });
+      await sleep(250);
+      await tabB.cmd("Page.setWebLifecycleState", { state: "active" });
+      let resumedOk = false;
+      for (let i = 0; i < 60 && !resumedOk; i++) {
+        resumedOk = consoleLines.filter((l) => l.includes("page resumed: re-acquired worker lock and resumed sync")).length > resume2Before;
+        if (!resumedOk) await sleep(100);
+      }
+      const freeze2After = consoleLines.filter((l) => l.includes("page frozen: paused sync and released worker lock")).length;
+      const tabBStillRunning = !(await tabB.overlay()).shown;
+      ok("browser-crash-safety: A1-9 freeze -> unfreeze without takeover re-acquires mr.worker and resumes sync",
+        freeze2After > freeze2Before && resumedOk && tabBStillRunning,
+        `freeze=${freeze2After - freeze2Before}, resumed=${resumedOk}, stillRunning=${tabBStillRunning}`);
+    } finally {
+      if (bgSpacer) await bgSpacer.close().catch(() => {});
+      if (tabB) await tabB.close().catch(() => {});
+      if (sessionToken) {
+        await fetch(`${homeserver}/_matrix/client/v3/logout`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${sessionToken}`, "Content-Type": "application/json" },
+          body: "{}",
+          signal: AbortSignal.timeout(10000),
+        }).catch(() => {});
+      }
+      await live.close().catch(() => {});
+    }
+
+    // 4. A1-8 fallback when navigator.locks is absent (BroadcastChannel("mr.tab") coordination):
+    //    Tab A owns session -> Tab B sees "Open elsewhere" / "Use here" -> clicking "Use here"
+    //    stops Tab A cleanly before Tab B opens IndexedDB!
+    const hideLocksScript = `Object.defineProperty(Navigator.prototype, "locks", { configurable: true, get: () => undefined });`;
+    const noLockA = await Page.open("h4-nolocks-a", "", 1280, 800);
+    let noLockB = null;
+    try {
+      await noLockA.cmd("Page.addScriptToEvaluateOnNewDocument", { source: hideLocksScript });
+      const fallbackLogsBefore = consoleLines.filter((l) => l.includes("using tab channel fallback")).length;
+      await noLockA.navigate(sessionUrl);
+      const tabAReady = await noLockA.waitText("Log in to Matrix", 30000);
+      const fallbackLogsAfter = consoleLines.filter((l) => l.includes("using tab channel fallback")).length;
+
+      noLockB = await Page.open("h4-nolocks-b", "", 1280, 800, "dark", noLockA.browserContextId);
+      await noLockB.cmd("Page.addScriptToEvaluateOnNewDocument", { source: hideLocksScript });
+      await noLockB.navigate(sessionUrl);
+      const choice = await noLockB.waitOverlay((o) => o.shown && o.button === "Use here",
+        "Use here via BroadcastChannel fallback", 15000);
+      if (choice?.button === "Use here") {
+        await noLockB.clickOverlayButton();
+      }
+      const tabAStopped = await noLockA.waitOverlay((o) => o.shown && o.text.includes("this page stopped"),
+        "Tab A stopped via BroadcastChannel steal", 15000);
+      const tabBReady = await noLockB.waitText("Log in to Matrix", 30000);
+      ok("browser-crash-safety: A1-8 navigator.locks=undefined falls back to BroadcastChannel takeover across two tabs without concurrent IDB access",
+        tabAReady && fallbackLogsAfter > fallbackLogsBefore &&
+        choice?.shown && choice.text.includes("open in another tab or window") &&
+        choice.button === "Use here" && !choice.grid &&
+        !!tabAStopped?.shown && tabBReady && !(await noLockB.overlay()).shown,
+        `fallbackLogs=${fallbackLogsAfter - fallbackLogsBefore}, choice=${choice?.button}, tabAStopped=${!!tabAStopped?.shown}, tabBReady=${tabBReady}`);
+    } finally {
+      if (noLockB) await noLockB.close().catch(() => {});
+      await noLockA.close().catch(() => {});
+    }
   }
 }
 
