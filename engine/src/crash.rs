@@ -751,13 +751,12 @@ mod native {
 
     impl WorkerPanicSlot {
         const fn new() -> Self {
-            const ZERO: AtomicU8 = AtomicU8::new(0);
             Self {
                 seq: AtomicU64::new(0),
                 len: AtomicUsize::new(0),
                 when_secs: AtomicU64::new(0),
                 has_when: AtomicBool::new(false),
-                location: [ZERO; MAX_WHERE_LEN],
+                location: [const { AtomicU8::new(0) }; MAX_WHERE_LEN],
             }
         }
 

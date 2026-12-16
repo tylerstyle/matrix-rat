@@ -519,6 +519,8 @@ pub struct PaletteContext {
     pub target: Option<(String, crate::model::RoomKind)>,
     /// Whether a browser service-worker update is waiting (`UpdateBanner::Offer`).
     pub update_offer: bool,
+    /// Whether a validated local crash note from a previous run is available to view.
+    pub has_crash_note: bool,
     /// Whether opening a call link is currently possible (active room call or ringing call).
     pub can_open_call: bool,
     /// Whether an incoming call is currently ringing.
@@ -582,6 +584,7 @@ impl std::fmt::Debug for PaletteContext {
             .field("themes", &self.themes.len())
             .field("filter_unread", &self.filter_unread)
             .field("filter_people", &self.filter_people)
+            .field("has_crash_note", &self.has_crash_note)
             .field("all_spaces_unread", &self.all_spaces_unread)
             .field("all_spaces_active", &self.all_spaces_active)
             .field("spaces", &self.spaces)
@@ -850,6 +853,25 @@ fn collect_actions(ctx: &PaletteContext, out: &mut Vec<Entry>) {
             None,
             "Reload for new build",
             &["reload", "update", "new build", "refresh"],
+            true,
+            0,
+        );
+    }
+    if ctx.has_crash_note {
+        push_entry(
+            out,
+            Target::Action(Action::ShowCrashNote),
+            Category::Action,
+            "View last crash note",
+            None,
+            "View last crash note",
+            &[
+                "crash",
+                "crash note",
+                "last crash",
+                "bug report",
+                "diagnostics",
+            ],
             true,
             0,
         );
@@ -1507,6 +1529,7 @@ fn include_keymap_action(action: Action) -> ActionInclusion {
         | Action::Newline
         | Action::SeekAudio(_)
         // "Reload for new build" is pushed in `collect_actions` only when offered.
+        | Action::ShowCrashNote
         | Action::ApplyUpdate => ActionInclusion::Skip,
         Action::Quit
         | Action::Suspend
@@ -1690,6 +1713,7 @@ fn action_enabled(action: Action, ctx: &PaletteContext) -> bool {
         Action::Search => ctx.has_room && !in_pending,
         Action::SpaceNext | Action::SpacePrev => !ctx.spaces.is_empty(),
         Action::ApplyUpdate => ctx.platform.is_browser() && ctx.update_offer,
+        Action::ShowCrashNote => ctx.has_crash_note,
         Action::OpenCall => ctx.can_open_call,
         Action::DeclineCall => ctx.ringing_call,
         Action::IdentityChanges => ctx.identity.is_some(),
@@ -2019,6 +2043,7 @@ fn action_meta<'a>(
         | Action::Doctor
         | Action::ArchiveRoom
         | Action::CatchUp
+        | Action::ShowCrashNote
         | Action::ApplyUpdate => (Cow::Borrowed(description), &[]),
         Action::Save => (
             Cow::Borrowed(description),
@@ -3020,6 +3045,7 @@ mod tests {
             ignored_users: 0,
             target: Some(("rust".to_owned(), crate::model::RoomKind::Room)),
             update_offer: false,
+            has_crash_note: false,
             can_open_call: false,
             ringing_call: false,
             identity: None,

@@ -14,6 +14,9 @@ use crate::theme::Role;
 
 const OPEN_PILL: &str = " Open → ";
 const RELOAD_PILL: &str = " Reload ";
+const VIEW_PILL: &str = " View ";
+const CRASH_NOTICE: &str = "Last run crashed";
+const CRASH_NOTICE_SHORT: &str = "Crashed";
 const UPDATE_OFFER: &str = "Update available";
 const UPDATE_OFFER_SHORT: &str = "New build";
 /// The browser's offer to load the page anew when the sync keeps failing there.
@@ -41,10 +44,12 @@ struct FullWidthToast {
 }
 
 /// Layout for a status-line notice (verification/encryption alert, recording, DND, due
-/// reminder) that would be cut off by the right-side buttons.
+/// reminder, or local crash note) that would be cut off by the right-side buttons.
 enum FullWidthNotice {
     /// Right-side buttons give way so the left status prefix and notice fit uncut on one row.
     WithPrefix,
+    /// Prefix also gives way so the crash-note pill fits cleanly on one row.
+    CrashPill,
     /// Prefix also gives way so the notice gets the full status width and wraps up to two rows.
     Wrapped {
         mark: Option<(&'static str, Role)>,
@@ -52,6 +57,10 @@ enum FullWidthNotice {
         lines: Vec<String>,
         hit: Option<HitId>,
     },
+}
+
+fn show_crash_pill(app: &App) -> bool {
+    app.has_crash_note() && !matches!(app.modal, Some(crate::modal::Modal::CrashNote(_)))
 }
 
 fn right_buttons(app: &App) -> [(Button, String, String); 3] {
@@ -398,10 +407,23 @@ fn full_width_notice(app: &App, area_width: u16, max_rows: u16) -> Option<FullWi
     }
 
     let due = app.reminders_due();
-    let has_other =
-        app.recording().is_some() || app.do_not_disturb || due > 0 || app.page_note.is_some();
+    let has_crash = show_crash_pill(app);
+    let has_other = app.recording().is_some()
+        || app.do_not_disturb
+        || due > 0
+        || app.page_note.is_some()
+        || has_crash;
     if !has_other {
         return None;
+    }
+    if has_crash {
+        let short_w = width(CRASH_NOTICE_SHORT) + 1 + width(VIEW_PILL);
+        if prefix_width(app, right) + short_w > usize::from(right) {
+            if prefix_width(app, area_width) + short_w <= full {
+                return Some(FullWidthNotice::WithPrefix);
+            }
+            return Some(FullWidthNotice::CrashPill);
+        }
     }
     let (_, _, sync_text) = sync_label(app);
     let mut min_cols = 3 + width(sync_text) + 2;
@@ -474,7 +496,7 @@ pub fn height(app: &App, area_width: u16, area_height: u16) -> u16 {
         Some(FullWidthNotice::Wrapped { lines, .. }) => {
             u16::try_from(lines.len()).unwrap_or(1).clamp(1, 2)
         }
-        Some(FullWidthNotice::WithPrefix) | None => 1,
+        Some(FullWidthNotice::WithPrefix | FullWidthNotice::CrashPill) | None => 1,
     }
 }
 
@@ -505,6 +527,10 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     }
 
     let notice_layout = full_width_notice(app, area.width, area.height);
+    if matches!(notice_layout, Some(FullWidthNotice::CrashPill)) {
+        render_full_row_crash_pill(frame, app, area);
+        return;
+    }
     if let Some(FullWidthNotice::Wrapped {
         mark,
         text_role,
@@ -587,6 +613,35 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         Rect::new(area.x, area.y, right - area.x, 1),
         &mut spans,
     );
+    if app.toast.is_none() && app.banner() == UpdateBanner::None && show_crash_pill(app) {
+        let start = area.x + spans.iter().map(|s| width(&s.content) as u16).sum::<u16>();
+        let avail = usize::from(right.saturating_sub(start));
+        let pill_w = width(VIEW_PILL);
+        let label = if width(CRASH_NOTICE) + 1 + pill_w <= avail {
+            Some(format!("{CRASH_NOTICE} "))
+        } else if width(CRASH_NOTICE_SHORT) + 1 + pill_w <= avail {
+            Some(format!("{CRASH_NOTICE_SHORT} "))
+        } else {
+            None
+        };
+        if let Some(label) = label {
+            let pill_x = start + width(&label) as u16;
+            spans.push(Span::styled(label, theme.style(Role::Banner)));
+            spans.push(Span::styled(
+                VIEW_PILL,
+                theme
+                    .style(Role::Pill)
+                    .add_modifier(ratatui::style::Modifier::BOLD),
+            ));
+            app.hits.add(
+                Rect::new(pill_x, area.y, pill_w as u16, 1),
+                HitId::CrashNoteView,
+            );
+            if usize::from(pill_x) + pill_w + 2 <= usize::from(right) {
+                spans.push(Span::styled("  ", status));
+            }
+        }
+    }
     if let Some((text, _)) = &app.toast {
         spans.push(Span::styled(format!(" {text} "), theme.style(Role::Toast)));
         if let Some((room_id, _)) = &app.toast_room
@@ -975,6 +1030,41 @@ fn render_full_row_update(
     }
 }
 
+fn render_full_row_crash_pill(frame: &mut Frame, app: &mut App, area: Rect) {
+    let theme = &app.theme;
+    let row_rect = Rect::new(area.x, area.y, area.width, 1);
+    let full = usize::from(area.width);
+    let pill_w = width(VIEW_PILL);
+    let prefix = if 1 + width(CRASH_NOTICE) + 1 + pill_w <= full {
+        format!(" {CRASH_NOTICE} ")
+    } else if 1 + width(CRASH_NOTICE_SHORT) + 1 + pill_w <= full {
+        format!(" {CRASH_NOTICE_SHORT} ")
+    } else if full > pill_w + 2 {
+        format!(" {} ", truncate(CRASH_NOTICE_SHORT, full - pill_w - 2))
+    } else {
+        String::new()
+    };
+    let mut spans = Vec::new();
+    let used = width(&prefix) as u16;
+    if !prefix.is_empty() {
+        spans.push(Span::styled(prefix, theme.style(Role::Banner)));
+    }
+    let pill_x = area.x + used;
+    if pill_x + pill_w as u16 <= area.right() {
+        spans.push(Span::styled(
+            VIEW_PILL,
+            theme
+                .style(Role::Pill)
+                .add_modifier(ratatui::style::Modifier::BOLD),
+        ));
+        app.hits.add(
+            Rect::new(pill_x, area.y, pill_w as u16, 1),
+            HitId::CrashNoteView,
+        );
+    }
+    frame.render_widget(Line::from(spans), row_rect);
+}
+
 fn render_wrapped_notice(
     frame: &mut Frame,
     app: &mut App,
@@ -1159,7 +1249,11 @@ fn render_packed_items(
         }
         let item_w = segs_width(&item.segs) as u16;
         for (text, role) in item.segs {
-            spans.push(Span::styled(text, theme.style(role)));
+            let mut style = theme.style(role);
+            if role == Role::Pill {
+                style = style.add_modifier(ratatui::style::Modifier::BOLD);
+            }
+            spans.push(Span::styled(text, style));
         }
         item_spans.push((x, item_w));
         item_hits.push(item.hit);
@@ -1315,6 +1409,17 @@ fn browser_phone_items(app: &App) -> Vec<ActivityItem> {
             hit: Some(HitId::Do(notice.action)),
         });
     }
+    if show_crash_pill(app) {
+        let segs = vec![
+            (format!("{CRASH_NOTICE_SHORT} "), Role::Banner),
+            (VIEW_PILL.to_owned(), Role::Pill),
+        ];
+        items.push(ActivityItem {
+            long: segs.clone(),
+            short: segs,
+            hit: Some(HitId::CrashNoteView),
+        });
+    }
     items
 }
 
@@ -1443,6 +1548,19 @@ fn browser_monitor_items(app: &App) -> Vec<ActivityItem> {
             hit: Some(HitId::Do(notice.action)),
         });
     }
+    if show_crash_pill(app) {
+        items.push(ActivityItem {
+            long: vec![
+                (format!("{CRASH_NOTICE} "), Role::Banner),
+                (VIEW_PILL.to_owned(), Role::Pill),
+            ],
+            short: vec![
+                (format!("{CRASH_NOTICE_SHORT} "), Role::Banner),
+                (VIEW_PILL.to_owned(), Role::Pill),
+            ],
+            hit: Some(HitId::CrashNoteView),
+        });
+    }
     items
 }
 
@@ -1537,8 +1655,9 @@ fn monitor_notice_layout(app: &App, area_width: u16, max_rows: u16) -> Option<Fu
     if app.toast.is_some() || app.banner() != UpdateBanner::None || area_width == 0 {
         return None;
     }
-    let has_notice =
-        app.page_note.is_some() || super::verify::status_notice(&app.verify, &app.modal).is_some();
+    let has_notice = app.page_note.is_some()
+        || show_crash_pill(app)
+        || super::verify::status_notice(&app.verify, &app.modal).is_some();
     if !has_notice {
         return None;
     }
@@ -1596,7 +1715,7 @@ fn browser_height(app: &App, area_width: u16, area_height: u16) -> u16 {
         Some(FullWidthNotice::Wrapped { lines, .. }) => {
             u16::try_from(lines.len()).unwrap_or(1).clamp(1, 2)
         }
-        Some(FullWidthNotice::WithPrefix) | None => 1,
+        Some(FullWidthNotice::WithPrefix | FullWidthNotice::CrashPill) | None => 1,
     }
 }
 
@@ -2069,5 +2188,23 @@ mod tests {
                 Some(HitId::Do(Action::StartVerification)),
             ]
         );
+
+        // Adding a validated crash note appends it in shared urgency order in both views.
+        let note = crate::crash::format_note(
+            Platform::Browser,
+            crate::crash::CrashPart::WebShell,
+            Some("1.7.0+717c556"),
+            Some("wasm32-unknown-unknown"),
+            Some("web/src/shell.rs"),
+            Some(42),
+            Some(1_797_430_925),
+        );
+        app.set_crash_note(Some(note));
+        let phone_with = browser_phone_items(&app);
+        let monitor_with = browser_monitor_items(&app);
+        assert_eq!(phone_with.len(), 11);
+        assert_eq!(monitor_with.len(), 11);
+        assert_eq!(phone_with[10].hit, Some(HitId::CrashNoteView));
+        assert_eq!(monitor_with[10].hit, Some(HitId::CrashNoteView));
     }
 }

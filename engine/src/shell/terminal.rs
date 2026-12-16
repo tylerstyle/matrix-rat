@@ -447,13 +447,18 @@ fn open_in_browser(url: &str) {
 }
 
 /// Does what the app asked of the desktop. `notice_icons`: the icon files of desktop
-/// notifications.
-fn carry_out(requests: Vec<OsRequest>, notice_icons: &icon_cache::IconCache) {
+/// notifications; `crash_note_file`: `<log_dir>/last-crash.txt` cleared on request.
+fn carry_out(
+    requests: Vec<OsRequest>,
+    notice_icons: &icon_cache::IconCache,
+    crash_note_file: &std::path::Path,
+) {
     for request in requests {
         match request {
             OsRequest::Open(target) => open_in_browser(&target),
             OsRequest::RaiseWindow(command) => crate::focus::raise_window(&command),
             OsRequest::ClearNoticeIcons => notice_icons.clear(),
+            OsRequest::ClearCrashNote => crate::crash::remove_note_file(crash_note_file),
             // Never asked here: the terminal takes paths, writes into its download
             // folder, and has no such permission.
             OsRequest::RequestNotificationPermission
@@ -768,11 +773,14 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     // As the terminal answered before the event stream existed: never asked again.
     app.set_keyboard_enhanced(guard.keyboard_enhanced());
     // The demo is for looking around: what is changed there is not written into the
-    // real configuration.
+    // real configuration, and any local crash note from a real run is not loaded.
     if !demo {
         app.set_config_stored(true);
         // Read when a session is up: whose list it is must be known first.
         app.set_saved_stored(true);
+        app.set_crash_note(
+            crate::crash::read_note_file(&paths.crash_note_file()).map(|note| note.format()),
+        );
     }
     app.set_startup_target(target);
     // Copies of sounds and mpv's sockets, and converted videos; what an earlier run left
@@ -836,7 +844,11 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     let outcome = async {
         while !app.should_quit() {
             // What the app asked of the desktop, as soon as it asked.
-            carry_out(app.take_os_requests(), &notify_icons);
+            carry_out(
+                app.take_os_requests(),
+                &notify_icons,
+                &paths.crash_note_file(),
+            );
             if app.suspend_requested {
                 app.suspend_requested = false;
                 // What played or recorded was told to stop: wait for them to end, and abort
@@ -1373,8 +1385,18 @@ mod tests {
         };
         let epoch = cache.epoch();
         assert!(cache.ensure_file(&tile, epoch).is_some());
-        super::carry_out(vec![crate::app::OsRequest::ClearNoticeIcons], &cache);
+        let crash_file = root.0.join("last-crash.txt");
+        std::fs::write(&crash_file, "note").unwrap();
+        super::carry_out(
+            vec![
+                crate::app::OsRequest::ClearNoticeIcons,
+                crate::app::OsRequest::ClearCrashNote,
+            ],
+            &cache,
+            &crash_file,
+        );
         assert!(!dir.exists());
+        assert!(!crash_file.exists());
         assert_eq!(cache.ensure_file(&tile, epoch), None);
         assert!(!dir.exists());
     }

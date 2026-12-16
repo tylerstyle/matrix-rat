@@ -60,6 +60,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         Modal::Keywords(popup) => super::keywords::draw(frame, app, area, popup),
         Modal::Identities(popup) => super::identity::draw(frame, app, area, popup),
         Modal::Doctor(popup) => super::doctor::draw(frame, app, area, popup),
+        Modal::CrashNote(popup) => super::crash::draw(frame, app, area, popup),
         Modal::Saved(popup) => super::saved::draw(frame, app, area, popup),
         Modal::Collect(popup) => super::collect::draw(frame, app, area, popup),
         Modal::Gallery(list) => super::gallery::draw(frame, app, area, list),

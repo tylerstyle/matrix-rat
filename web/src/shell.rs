@@ -613,6 +613,9 @@ impl Shell {
             app.set_config_stored(true);
             // Read when a session is up: whose list it is must be known first.
             app.set_saved_stored(true);
+            app.set_crash_note(dom::local_get(
+                matrix_rat_engine::engine::crash::STORAGE_KEY,
+            ));
             // Not on a page on plain http elsewhere than this machine: the login
             // screen says so.
             app.set_browser_login_offered(browser_login_offered());
@@ -2288,6 +2291,9 @@ impl Shell {
                 OsRequest::RaiseWindow(_) => dom::raise(),
                 // There is no cache of icon files in the browser.
                 OsRequest::ClearNoticeIcons => {}
+                OsRequest::ClearCrashNote => {
+                    dom::local_remove(matrix_rat_engine::engine::crash::STORAGE_KEY);
+                }
                 // "Allow notifications" in the settings: asked now, inside the key or
                 // the tap that chose it.
                 OsRequest::RequestNotificationPermission => {

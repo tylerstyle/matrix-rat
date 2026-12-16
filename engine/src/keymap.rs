@@ -136,6 +136,7 @@ macro_rules! action_table {
                 | Action::SelectTheme(_)
                 | Action::Setting(_)
                 | Action::SeekAudio(Dir::Up | Dir::Down)
+                | Action::ShowCrashNote
                 | Action::ApplyUpdate => None,
             }
         }

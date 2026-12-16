@@ -250,7 +250,10 @@ fn main() -> Result<std::process::ExitCode> {
         Some(Command::Doctor) => {
             crash::set_part(crash::CrashPart::Doctor);
             // Before anything is made or locked: strictly read-only.
-            print!("{}", doctor::command_line(&paths.config_file()));
+            print!(
+                "{}",
+                doctor::command_line(&paths.config_file(), &paths.crash_note_file())
+            );
             return Ok(std::process::ExitCode::SUCCESS);
         }
         Some(Command::Serve) => {

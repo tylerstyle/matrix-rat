@@ -5,6 +5,7 @@ mod audio;
 mod collect;
 mod complete;
 mod composer;
+mod crash;
 mod details;
 mod devices;
 mod doctor;

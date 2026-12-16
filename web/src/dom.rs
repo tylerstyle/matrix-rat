@@ -319,6 +319,13 @@ pub(crate) fn local_set(key: &str, value: &str) {
     }
 }
 
+/// Removes a single key from `localStorage`, silently ignoring refusals or missing storage.
+pub(crate) fn local_remove(key: &str) {
+    if let Some(storage) = window().and_then(|w| w.local_storage().ok()).flatten() {
+        let _ = storage.remove_item(key);
+    }
+}
+
 /// The media query of a coarse primary pointer (phone / tablet touch screen).
 pub(crate) fn coarse_query() -> Option<web_sys::MediaQueryList> {
     window()?.match_media("(pointer: coarse)").ok().flatten()
