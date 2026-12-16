@@ -10,8 +10,7 @@ use ratatui::widgets::{Block, BorderType, Clear};
 use ratatui_image::sliced::{SignedPosition, SlicedImage, SlicedProtocol};
 
 use super::hit::HitId;
-use crate::app::App;
-use crate::gallery::GalleryView;
+use crate::app::{App, ViewerNav};
 use crate::images::{
     AvatarKind, BrowserAvatarGuard, Encoded, ImageStore, SavedAvatarCell, ViewerContent, fit_cells,
     human_size,
@@ -521,19 +520,22 @@ pub fn draw_viewer(frame: &mut Frame, app: &mut App, area: Rect) {
         return;
     };
     let theme = &app.theme;
-    let gallery = app.gallery_view();
+    let nav = app.viewer_nav();
     // From the gallery, the entry's own name and size: a video's, not its still
-    // picture's.
-    let (name, size, can_download) = match app.gallery_viewed() {
-        Some(item) => (item.name.clone(), item.size, item.attachment().is_some()),
-        None => (
+    // picture's; from the timeline, the picture's exact name, size and attachment.
+    let (name, size, can_download) = if let Some(item) = app.gallery_viewed() {
+        (item.name.clone(), item.size, item.attachment().is_some())
+    } else if let Some(tv) = app.timeline_viewed() {
+        (tv.name.clone(), tv.size, tv.attachment.is_some())
+    } else {
+        (
             viewer.info.name.clone(),
             viewer.info.size,
             viewer.info.attachment().is_some(),
-        ),
+        )
     };
-    let mut title = match gallery {
-        Some(view) => format!("{}/{} · {name}", view.at, view.of),
+    let mut title = match nav {
+        Some(nav) => format!("{}/{} · {name}", nav.at, nav.of),
         None => name.clone(),
     };
     if let Some((w, h)) = viewer.original {
@@ -574,8 +576,8 @@ pub fn draw_viewer(frame: &mut Frame, app: &mut App, area: Rect) {
         }
         None => max_hint,
     };
-    let hint = if let Some(view) = gallery {
-        gallery_hint(view, save_key, open_key, max_hint)
+    let hint = if let Some(nav) = nav {
+        viewer_nav_hint(nav, save_key, open_key, max_hint)
     } else if crate::text::width(&full_hint) <= max_hint {
         full_hint
     } else if let (Some(save), Some(open)) = (save_key, open_key) {
@@ -626,7 +628,7 @@ pub fn draw_viewer(frame: &mut Frame, app: &mut App, area: Rect) {
         return;
     }
 
-    let play = gallery.is_some_and(|view| view.video);
+    let play = nav.is_some_and(|nav| nav.video);
     let show_buttons = (can_download || play) && inner.height >= 3 && inner.width >= 12;
     let mut pic_area = if show_buttons {
         Rect::new(inner.x, inner.y, inner.width, inner.height - 1)
@@ -636,10 +638,10 @@ pub fn draw_viewer(frame: &mut Frame, app: &mut App, area: Rect) {
     if show_buttons {
         viewer_buttons(frame, app, inner, can_download, play);
     }
-    if let Some(view) = gallery
+    if let Some(nav) = nav
         && pic_area.width >= 4 * SIDE
     {
-        pic_area = viewer_sides(frame, app, pic_area, view);
+        pic_area = viewer_sides(frame, app, pic_area, nav);
     }
 
     let covered = app.modal.is_some() || app.help_open;
@@ -708,26 +710,32 @@ pub fn draw_viewer(frame: &mut Frame, app: &mut App, area: Rect) {
     }
 }
 
-/// Columns of each side of the viewer opened from the gallery: what is clicked (or
-/// tapped) to step to the next picture or video.
+/// Columns of each side of the viewer when stepping is available: what is clicked (or
+/// tapped) to step to the older (`‹`) or newer (`›`) picture or video.
 const SIDE: u16 = 3;
 
-/// The viewer's hint when it was opened from the gallery: the arrows, Play for a
-/// video, then as much of saving as fits `max` columns; Esc goes back to the list.
-fn gallery_hint(
-    view: GalleryView,
+/// The viewer's hint when stepping is active: the arrows, Play for a gallery video, then
+/// as much of saving as fits `max` columns; Esc returns to the gallery list (`Esc back`)
+/// or straight to the chat (`Esc close`).
+fn viewer_nav_hint(
+    nav: ViewerNav,
     save_key: Option<&str>,
     open_key: Option<&str>,
     max: usize,
 ) -> String {
-    let start = if view.video {
+    let start = if nav.video {
         "← → · Enter play"
     } else {
         "← →"
     };
+    let esc = if nav.from_gallery {
+        "Esc back"
+    } else {
+        "Esc close"
+    };
     // A video's Play is the system's viewer (the desktop's player) where there is
     // one: it is not named twice.
-    let open_key = open_key.filter(|_| !view.video);
+    let open_key = open_key.filter(|_| !nav.video);
     let long = [
         save_key.map(|key| format!("{key} download")),
         open_key.map(|key| format!("{key} system viewer")),
@@ -739,7 +747,7 @@ fn gallery_hint(
     let joined = |middle: &[Option<String>]| {
         let parts: Vec<&str> = std::iter::once(start)
             .chain(middle.iter().flatten().map(String::as_str))
-            .chain(std::iter::once("Esc back"))
+            .chain(std::iter::once(esc))
             .collect();
         format!(" {} ", parts.join(" · "))
     };
@@ -747,7 +755,7 @@ fn gallery_hint(
         joined(&long),
         joined(&short),
         joined(&[]),
-        " Esc back ".to_owned(),
+        format!(" {esc} "),
     ]
     .into_iter()
     .find(|hint| width(hint) <= max)
@@ -798,14 +806,14 @@ fn viewer_buttons(frame: &mut Frame, app: &mut App, inner: Rect, download: bool,
     }
 }
 
-/// The viewer's sides when it was opened from the gallery: a click or a tap on the
-/// left shows the newer picture or video, on the right the older one; a side with
-/// nothing more that way is dimmed. Gives what is left for the picture.
-fn viewer_sides(frame: &mut Frame, app: &mut App, area: Rect, view: GalleryView) -> Rect {
+/// The viewer's sides when stepping is active: a click or a tap on the left (`‹`) shows
+/// the older picture (or video in the gallery), on the right (`›`) the newer one; a side
+/// with nothing more that way is dimmed. Gives what is left for the picture.
+fn viewer_sides(frame: &mut Frame, app: &mut App, area: Rect, nav: ViewerNav) -> Rect {
     let middle = area.y + area.height / 2;
     for (x, older, mark, there) in [
-        (area.x, false, "‹", view.newer),
-        (area.right() - SIDE, true, "›", view.older),
+        (area.x, true, "‹", nav.older),
+        (area.right() - SIDE, false, "›", nav.newer),
     ] {
         let role = if there {
             Role::TitleFocused
@@ -2324,5 +2332,90 @@ mod tests {
         assert_eq!(filled, usize::from(area.width) * usize::from(area.height));
         assert_eq!(hb_buf.cell((area.x, area.y - 1)).unwrap().symbol(), " ");
         assert_eq!(hb_buf.cell((area.x, area.bottom())).unwrap().symbol(), " ");
+    }
+
+    #[test]
+    fn viewer_arrows_hits_styles_and_hints_at_desktop_and_phone_widths() {
+        use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
+        use crate::model::{ItemRef, Message, Room, RoomKind};
+        use crate::platform::Platform;
+
+        let pic = |id: &str, name: &str| {
+            let mut info = remote_image(&format!("mxc://example.org/{id}"), Some((320, 200)));
+            info.name = name.to_owned();
+            Message {
+                id: id.to_owned(),
+                item: Some(ItemRef::Event(format!("${id}"))),
+                sender: "alice".into(),
+                time: "10:00".into(),
+                day: "Today".into(),
+                body: format!("🖼  {name}"),
+                image: Some(info),
+                ..Message::default()
+            }
+        };
+
+        let mut app = App::demo();
+        app.images = ImageStore::new(crate::images::Graphics::halfblocks());
+        let mut room = Room::new("!v", "Viewer", RoomKind::Room);
+        room.messages = vec![pic("1", "oldest.png"), pic("2", "newest.png")];
+        app.rooms = vec![room];
+        app.active = 0;
+        app.timeline.selected = Some(1);
+        app.perform(crate::action::Action::Open);
+        assert!(app.viewer_open());
+
+        // At newest (2/2): left `‹` is TitleFocused (older available), right `›` is Muted.
+        for (width, height, platform) in [
+            (80u16, 24u16, Platform::Terminal),
+            (41u16, 24u16, Platform::Browser),
+        ] {
+            app.set_platform(platform);
+            let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+            term.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+            let buf = term.backend().buffer();
+            let screen = format!("{}", term.backend());
+            assert!(screen.contains("2/2 · newest.png"), "{screen}");
+            assert!(screen.contains("Esc close"), "{screen}");
+            assert!(!screen.contains("Esc back"), "{screen}");
+            assert_eq!(app.hits.at(2, height / 2), Some(HitId::ViewerStep(true)));
+            assert_eq!(
+                app.hits.at(width - 3, height / 2),
+                Some(HitId::ViewerStep(false))
+            );
+            // `inner` is `y = 1..height-1`; with the Download button row at the bottom,
+            // `pic_area` is `y = 1..height-2` (`height - 3` rows) so `middle = 1 + (height - 3) / 2`.
+            let arrow_y = 1 + (height - 3) / 2;
+            // Left arrow cell `‹` uses TitleFocused fg; right arrow cell `›` uses Muted fg.
+            let left_cell = &buf[(2, arrow_y)];
+            let right_cell = &buf[(width - 3, arrow_y)];
+            assert_eq!(left_cell.symbol(), "‹");
+            assert_eq!(right_cell.symbol(), "›");
+            assert_eq!(
+                left_cell.fg,
+                app.theme.style(Role::TitleFocused).fg.unwrap()
+            );
+            assert_eq!(right_cell.fg, app.theme.style(Role::Muted).fg.unwrap());
+        }
+
+        // Step left to oldest (1/2): now `‹` is Muted and `›` is TitleFocused!
+        app.on_event(InputEvent::Key(KeyEvent::new(
+            KeyCode::Left,
+            KeyModifiers::NONE,
+        )));
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        term.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        let buf = term.backend().buffer();
+        let arrow_y = 1 + (24u16 - 3) / 2;
+        assert_eq!(buf[(2, arrow_y)].symbol(), "‹");
+        assert_eq!(buf[(77, arrow_y)].symbol(), "›");
+        assert_eq!(
+            buf[(2, arrow_y)].fg,
+            app.theme.style(Role::Muted).fg.unwrap()
+        );
+        assert_eq!(
+            buf[(77, arrow_y)].fg,
+            app.theme.style(Role::TitleFocused).fg.unwrap()
+        );
     }
 }

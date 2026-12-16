@@ -1396,6 +1396,11 @@ impl App {
                 KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
                 KeyFrom::BarEnter,
             ),
+            ShellCommand::ViewerStep(older) => {
+                if self.viewer_interactive() {
+                    self.step_viewer(older);
+                }
+            }
         }
     }
 }

@@ -580,6 +580,9 @@ pub struct ImageStore {
     /// Changes whenever the space a picture takes in the timeline may have changed.
     pub layout_rev: u64,
     pub viewer: Option<Viewer>,
+    /// Monotonic counter incremented each time the viewer opens or switches entries so
+    /// the browser resets zoom/pan immediately (even while the next image is loading).
+    viewer_seq: u64,
     spinner: usize,
     /// A loading indicator was drawn in the current frame.
     animating: bool,
@@ -682,6 +685,7 @@ impl ImageStore {
             frame: 0,
             layout_rev: 0,
             viewer: None,
+            viewer_seq: 0,
             spinner: 0,
             animating: false,
             unverified: Vec::new(),
@@ -2679,9 +2683,15 @@ impl ImageStore {
         self.viewer.is_some()
     }
 
+    /// Monotonic generation of the currently open viewer entry, or `None` when closed.
+    pub fn viewer_generation(&self) -> Option<u64> {
+        self.viewer.is_some().then_some(self.viewer_seq)
+    }
+
     /// Opens the full-window view and asks for the whole file.
     pub fn open_viewer(&mut self, info: &ImageInfo) {
         self.close_viewer();
+        self.viewer_seq = self.viewer_seq.wrapping_add(1).max(1);
         let mut viewer = Viewer {
             info: info.clone(),
             state: ViewerState::Loading,
@@ -2731,6 +2741,7 @@ impl ImageStore {
     /// without a still picture): it shows its name and `why`.
     pub fn open_viewer_without_picture(&mut self, info: &ImageInfo, why: &str) {
         self.close_viewer();
+        self.viewer_seq = self.viewer_seq.wrapping_add(1).max(1);
         self.viewer = Some(Viewer {
             info: info.clone(),
             state: ViewerState::Failed(why.to_owned()),

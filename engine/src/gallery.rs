@@ -399,10 +399,11 @@ pub enum ViewerChange {
 /// buttons.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GalleryView {
-    /// The entry's place among the pictures and videos found so far, from 1.
+    /// The entry's chronological place among the pictures and videos found so far,
+    /// from 1 (oldest) to `of` (newest).
     pub at: usize,
     pub of: usize,
-    /// Whether there is one to step to, towards newer and towards older ones.
+    /// Whether there is one to step to, towards newer (`→`) and towards older (`←`) ones.
     pub newer: bool,
     pub older: bool,
     pub video: bool,
@@ -478,13 +479,14 @@ impl GalleryPopup {
         self.found.get(self.found.position(id)?)
     }
 
-    /// Where the entry the viewer shows is among the pictures and videos.
+    /// Where the entry the viewer shows is among the pictures and videos (1 = oldest,
+    /// `of` = newest, matching `←` older / `→` newer).
     pub fn view(&self) -> Option<GalleryView> {
         let at = self.found.position(self.viewing.as_deref()?)?;
         let items = self.found.items();
         let viewable = |item: &&Item| item.kind.viewable();
         Some(GalleryView {
-            at: items[..at].iter().filter(viewable).count() + 1,
+            at: items[at + 1..].iter().filter(viewable).count() + 1,
             of: items.iter().filter(viewable).count(),
             newer: self.found.step(at, false).is_some(),
             older: self.found.step(at, true).is_some(),

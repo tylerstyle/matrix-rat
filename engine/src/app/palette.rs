@@ -308,6 +308,7 @@ impl App {
         );
         if self.images.viewer_open() && !keeps_viewer {
             self.images.close_viewer();
+            self.timeline_viewer = None;
         }
         if self.video_open() && !keeps_viewer {
             self.drop_video();
@@ -317,6 +318,7 @@ impl App {
         // showed went meanwhile).
         if !keeps_viewer {
             self.gallery_behind = None;
+            self.timeline_viewer = None;
         }
         match entry.target {
             Target::Action(action) => self.perform(action),

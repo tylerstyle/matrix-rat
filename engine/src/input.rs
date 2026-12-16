@@ -81,6 +81,9 @@ pub enum ShellCommand {
     /// The phone key bar's opt-in voice record chip (`Rec` / `■`): shown only when
     /// `"Record voice messages"` is on (or a recording is running); toggles recording.
     RecordVoice,
+    /// Horizontal touch swipe inside the browser picture viewer at `1.0x` zoom: steps to
+    /// the older (`true`, swipe right / `←`) or newer (`false`, swipe left / `→`) entry.
+    ViewerStep(bool),
 }
 
 /// Never prints what was pasted or typed: it may be a password or a recovery key.

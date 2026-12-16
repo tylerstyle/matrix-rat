@@ -57,6 +57,7 @@ mod voice;
 
 pub use attach::AttachState;
 pub(crate) use attach::Scope;
+pub(crate) use media::ViewerNav;
 pub use playback::{AudioState, AudioView};
 pub use text_field::{EnterHint, TextFocus, TextKind};
 pub use transcode::ConvertView;
@@ -905,6 +906,9 @@ pub struct App {
     /// The gallery's list while the picture viewer shows one of its entries: it comes
     /// back when the viewer closes, and ← / → step through it meanwhile.
     gallery_behind: Option<Box<crate::gallery::GalleryPopup>>,
+    /// State for stepping through pictures when the viewer was opened from a chat
+    /// message (the active room's or open thread's loaded pictures, pictures only).
+    timeline_viewer: Option<media::TimelineViewer>,
     /// Incoming call (`m.rtc.notification`) currently ringing.
     pub(crate) ringing_call: Option<crate::matrix::RingingCall>,
     /// What the machine has (colours, programs, SSH), asked of the shell's probes at
@@ -934,6 +938,7 @@ impl std::fmt::Debug for App {
             .field("help_open", &self.help_open)
             .field("modal", &self.modal)
             .field("gallery_behind", &self.gallery_behind)
+            .field("timeline_viewer", &self.timeline_viewer)
             .field("connected", &self.matrix.is_some())
             .field("sync", &self.sync)
             .field("logged_in", &self.user_id.is_some())
@@ -1357,6 +1362,7 @@ impl App {
             notes: Default::default(),
             collect: Default::default(),
             gallery_behind: None,
+            timeline_viewer: None,
             ringing_call: None,
             probes,
             os_requests: Vec::new(),
@@ -1999,6 +2005,11 @@ impl App {
     /// by Help or a popup such as the Command Palette).
     pub fn viewer_open(&self) -> bool {
         self.images.viewer_open()
+    }
+
+    /// Monotonic generation of the currently open viewer entry, or `None` when closed.
+    pub fn viewer_generation(&self) -> Option<u64> {
+        self.images.viewer_generation()
     }
 
     /// Whether the full-window picture viewer is open and topmost (not covered by Help or a
@@ -3082,6 +3093,7 @@ impl App {
         // A video makes way too, the gallery's or one of the timeline's (playing over
         // the room the notification is about, or over the saved messages it opens).
         self.gallery_behind = None;
+        self.timeline_viewer = None;
         self.end_lost_gallery_walk();
         self.drop_video();
         if let Some((event_id, _)) = &event
@@ -3338,6 +3350,7 @@ impl App {
             self.modal = None;
         }
         self.gallery_behind = None;
+        self.timeline_viewer = None;
         self.toast = None;
         self.toast_truncated = false;
         self.toast_room = None;
@@ -3444,6 +3457,7 @@ impl App {
         // begun in.
         self.stop_audio();
         self.close_room_video();
+        self.close_timeline_viewer();
         self.stop_recording();
         if self.typing_sent.take().is_some()
             && let Some(room_id) = self.room_id()
@@ -4519,6 +4533,7 @@ impl App {
         } else {
             self.remap_compose_mode_by_item(compose_item.as_ref());
         }
+        self.sync_timeline_viewer();
     }
 
     /// The user's own latest message that can be edited, if the composer is free for
@@ -5057,8 +5072,13 @@ impl App {
                 let opened = match self.timeline.selected {
                     Some(i) => {
                         // A file or playable media message is about its file, even with
-                        // a video thumbnail or a link in the caption.
-                        let has_file = self.messages().get(i).is_some_and(|m| m.file.is_some());
+                        // a video thumbnail or a link in the caption (pictures sent as a
+                        // file still open in the picture viewer).
+                        let has_file = self.messages().get(i).is_some_and(|m| {
+                            m.file
+                                .as_ref()
+                                .is_some_and(|f| f.kind != crate::model::MediaKind::Picture)
+                        });
                         let votable = self.messages().get(i).is_some_and(|m| {
                             m.poll.is_some()
                                 && m.kind != MsgKind::Redacted
@@ -6434,6 +6454,7 @@ impl App {
                 // vanished room has nowhere to go.
                 self.auto_opened = true;
                 self.threads.open = None;
+                self.close_timeline_viewer();
                 self.active = self
                     .rooms
                     .iter()
@@ -7552,7 +7573,7 @@ impl App {
                     Some(HitId::ThreadsMine) => self.toggle_threads_mine(),
                     Some(HitId::GalleryRow(index)) => self.click_gallery_row(index),
                     Some(HitId::GalleryMore) => self.walk_gallery_on(),
-                    Some(HitId::ViewerStep(older)) => self.step_gallery_viewer(older),
+                    Some(HitId::ViewerStep(older)) => self.step_viewer(older),
                     Some(HitId::ViewerPlay) => self.play_gallery_video(),
                     Some(HitId::KeywordRow(index)) => self.click_keyword_row(index),
                     Some(HitId::KeywordRemove(index)) => self.remove_keyword(Some(index)),
@@ -7956,6 +7977,7 @@ impl App {
         // Also after a window closed by itself (`on_event` sees the others close).
         self.gallery_back();
         self.end_lost_gallery_walk();
+        self.sync_timeline_viewer();
         self.maybe_open_startup_target();
         self.recovery_prompt_tick();
         self.recovery_tick();

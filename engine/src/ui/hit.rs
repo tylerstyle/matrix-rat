@@ -212,8 +212,9 @@ pub enum HitId {
     GalleryRow(usize),
     /// The gallery's last row: goes on with the walk back where it stopped.
     GalleryMore,
-    /// A side of the picture viewer opened from the gallery: the next picture or
-    /// video towards older ones (`true`) or newer ones.
+    /// A side of the picture viewer (opened from a message or the gallery): the next
+    /// picture (or video in the gallery) towards older ones (`true`, left `‹`) or newer
+    /// ones (`false`, right `›`).
     ViewerStep(bool),
     /// "Play" under a video's still picture in the viewer.
     ViewerPlay,

@@ -340,6 +340,7 @@ impl App {
         self.cancel_pending_jump();
         self.composer.set_selection(None);
         self.help_open = false;
+        self.timeline_viewer = None;
         self.images.close_viewer();
         // A video of the timeline is none of the gallery's: closing it does not go back
         // to a gallery waiting behind the viewer, which goes (as for a picture of the

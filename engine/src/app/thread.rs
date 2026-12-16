@@ -251,6 +251,7 @@ impl App {
 
         // A recording begun in the room ends and waits there, at once; a waiting note
         // previewing in the room composer stops too (timeline playback stays on).
+        self.close_timeline_viewer();
         self.stop_recording();
         self.stop_draft_audio();
         // The room's unsent text goes to the store while it still is the open draft.
@@ -315,6 +316,7 @@ impl App {
         if self.thread_open() {
             return;
         }
+        self.close_timeline_viewer();
         self.stop_recording();
         self.stop_draft_audio();
         self.save_draft();
@@ -377,6 +379,7 @@ impl App {
         if self.thread_open() {
             // A recording begun in the thread ends and waits there, at once; a waiting
             // note previewing in the thread composer stops too.
+            self.close_timeline_viewer();
             self.stop_recording();
             self.stop_draft_audio();
             // The thread's unsent text goes to the store while it still is the open draft.

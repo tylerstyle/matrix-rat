@@ -120,6 +120,9 @@ impl App {
             self.show_toast("That room is gone: the recording was discarded");
         }
         self.close_gallery_of(room_id);
+        if self.timeline_viewer_in(room_id) {
+            self.close_timeline_viewer();
+        }
     }
 
     /// Something of the user's is on its way to room `room_id`: a voice message being

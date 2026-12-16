@@ -410,6 +410,8 @@ impl App {
         if let Some(list) = &mut self.gallery_behind {
             list.viewing = Some(item.id.clone());
         }
+        self.timeline_viewer = None;
+        self.confirm_large = None;
         self.cancel_pending_jump();
         self.composer.set_selection(None);
         match why {
@@ -437,20 +439,18 @@ impl App {
         self.gallery_behind.as_ref()?.view()
     }
 
-    /// The viewer's keys that are the gallery's: ← and → step, Enter plays a video.
-    /// True if the key was one of them.
-    pub(super) fn on_gallery_viewer_key(&mut self, code: KeyCode, mods: KeyModifiers) -> bool {
-        let plain = !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+    /// The viewer's keys that are the gallery's alone: Enter plays a video.
+    /// (`←`/`→` and `h`/`l` step in both viewers through `App::step_viewer`.)
+    /// True if the key was handled here.
+    pub(super) fn on_gallery_viewer_key(&mut self, code: KeyCode, _mods: KeyModifiers) -> bool {
         let video = self
             .gallery_viewed()
             .is_some_and(|item| item.kind == Kind::Video);
-        match (code, plain) {
-            (KeyCode::Left, true) => self.step_gallery_viewer(false),
-            (KeyCode::Right, true) => self.step_gallery_viewer(true),
-            (KeyCode::Enter, _) if video => self.play_gallery_video(),
-            _ => return false,
+        if code == KeyCode::Enter && video {
+            self.play_gallery_video();
+            return true;
         }
-        true
+        false
     }
 
     /// Shows the next picture or video of the gallery, towards older ones (`older`)
@@ -770,20 +770,21 @@ mod tests {
         assert!(app.modal.is_none());
         assert_eq!(shown_key(&app), Some("mxc://example.org/$p2.png"));
         // The file is stepped over; the video shows by its still picture.
-        app.on_event(key(KeyCode::Right));
+        // Left = older, Right = newer (both viewers agree).
+        app.on_event(key(KeyCode::Left));
         assert_eq!(shown_key(&app), Some("mxc://example.org/$v-still.jpg"));
-        app.on_event(key(KeyCode::Right));
+        app.on_event(key(KeyCode::Left));
         assert_eq!(shown_key(&app), Some("mxc://example.org/$p1.png"));
-        app.on_event(key(KeyCode::Right));
+        app.on_event(key(KeyCode::Left));
         assert_eq!(shown_key(&app), Some("mxc://example.org/$p1.png"));
         assert_eq!(toast(&app), "Still looking further back…");
-        app.on_event(key(KeyCode::Left));
-        app.on_event(key(KeyCode::Left));
-        app.on_event(key(KeyCode::Left));
+        app.on_event(key(KeyCode::Right));
+        app.on_event(key(KeyCode::Right));
+        app.on_event(key(KeyCode::Right));
         assert_eq!(shown_key(&app), Some("mxc://example.org/$p2.png"));
         assert_eq!(toast(&app), "This is the newest picture or video");
         // Back in the list, on the entry shown last.
-        app.on_event(key(KeyCode::Right));
+        app.on_event(key(KeyCode::Left));
         app.on_event(key(KeyCode::Esc));
         assert!(!app.images.viewer_open());
         assert_eq!(list(&app).selected, 2);
@@ -811,10 +812,10 @@ mod tests {
         );
         assert!(!shown.contains("system viewer"), "{shown}");
         // For a picture it is.
-        app.on_event(key(KeyCode::Right));
+        app.on_event(key(KeyCode::Left));
         let shown = screen(&mut app, 120);
         assert!(shown.contains("system viewer"), "{shown}");
-        app.on_event(key(KeyCode::Left));
+        app.on_event(key(KeyCode::Right));
         // Enter plays the video (not its still picture); the viewer stays.
         app.on_event(key(KeyCode::Enter));
         assert_eq!(
@@ -1047,7 +1048,7 @@ mod tests {
         assert_eq!(shown_key(&app), Some("mxc://example.org/$v-still.jpg"));
         assert_eq!(toast(&app), "That message is a file now");
         let view = app.gallery_view().unwrap();
-        assert_eq!((view.at, view.of, view.newer), (1, 2, false));
+        assert_eq!((view.at, view.of, view.newer), (2, 2, false));
         assert_eq!(app.gallery_behind.as_ref().unwrap().selected, 2);
         // Deleted while shown.
         page(&mut app, 1, Vec::new(), &["$v"]);
@@ -1283,11 +1284,11 @@ mod tests {
         assert!(app.modal.is_none());
         assert_eq!(shown_key(&app), Some("mxc://example.org/$v-still.jpg"));
         let view = app.gallery_view().unwrap();
-        assert_eq!((view.at, view.of), (2, 4));
-        // ← and → step from it as before.
-        app.on_event(key(KeyCode::Right));
-        assert_eq!(shown_key(&app), Some("mxc://example.org/$p1.png"));
+        assert_eq!((view.at, view.of), (3, 4));
+        // ← (older) and → (newer) step from it as before.
         app.on_event(key(KeyCode::Left));
+        assert_eq!(shown_key(&app), Some("mxc://example.org/$p1.png"));
+        app.on_event(key(KeyCode::Right));
 
         // A click outside the video.
         app.on_event(key(KeyCode::Enter));
@@ -1957,14 +1958,31 @@ mod tests {
         app.on_event(key(KeyCode::Enter));
         let shown = screen(&mut app, 80);
         insta::assert_snapshot!("gallery_viewer_80", shown);
-        // The sides are clicked (or tapped) to step; the right one is the end here.
+        // The sides are clicked (or tapped) to step: left is older (the end here),
+        // right is newer ($sunset).
         let (width, height) = (80, 24);
         let at = |x: u16| app.hits.at(x, height / 2);
-        assert_eq!(at(2), Some(crate::ui::hit::HitId::ViewerStep(false)));
-        assert_eq!(at(width - 3), Some(crate::ui::hit::HitId::ViewerStep(true)));
+        assert_eq!(at(2), Some(crate::ui::hit::HitId::ViewerStep(true)));
+        assert_eq!(
+            at(width - 3),
+            Some(crate::ui::hit::HitId::ViewerStep(false))
+        );
+        // Clicking the left (older) side at the oldest loaded entry stays and says so.
         app.on_event(InputEvent::Mouse(crate::input::MouseEvent {
             kind: crate::input::MouseEventKind::Down(crate::input::MouseButton::Left),
             column: 2,
+            row: height / 2,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert_eq!(shown_key(&app), Some("mxc://example.org/$trip.bin"));
+        assert_eq!(
+            toast(&app),
+            "The oldest found so far: the list's last row looks further back"
+        );
+        // Clicking the right (newer) side steps to the newer picture.
+        app.on_event(InputEvent::Mouse(crate::input::MouseEvent {
+            kind: crate::input::MouseEventKind::Down(crate::input::MouseButton::Left),
+            column: width - 3,
             row: height / 2,
             modifiers: KeyModifiers::NONE,
         }));
@@ -2083,5 +2101,45 @@ mod tests {
         app.date_style = crate::dates::DateStyle::Off;
         let off = row(&mut app);
         assert!(off.contains("erin · 16 Dec "), "no day lines here: {off}");
+    }
+
+    #[test]
+    fn gallery_viewer_steps_older_with_left_h_and_swipe_and_newer_with_right_l_and_swipe() {
+        let (mut app, _commands) = app_with(held());
+        app.perform(Action::OpenGallery);
+        done(&mut app, 1, None, None);
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(shown_key(&app), Some("mxc://example.org/$p2.png"));
+        assert_eq!(
+            app.gallery_view().map(|v| (v.at, v.of, v.older, v.newer)),
+            Some((3, 3, true, false))
+        );
+        // `h` steps older (skips file to video), swipe-right (`ViewerStep(true)`) steps older to $p1.
+        app.on_event(key(KeyCode::Char('h')));
+        assert_eq!(shown_key(&app), Some("mxc://example.org/$v-still.jpg"));
+        app.on_event(InputEvent::Shell(crate::input::ShellCommand::ViewerStep(
+            true,
+        )));
+        assert_eq!(shown_key(&app), Some("mxc://example.org/$p1.png"));
+        assert_eq!(
+            app.gallery_view().map(|v| (v.at, v.of, v.older, v.newer)),
+            Some((1, 3, false, true))
+        );
+        // Walk reached Start: stepping left at oldest says so.
+        app.on_event(key(KeyCode::Left));
+        assert_eq!(toast(&app), "This is the oldest picture or video");
+        // `l` and swipe-left (`ViewerStep(false)`) step newer.
+        app.on_event(key(KeyCode::Char('l')));
+        assert_eq!(shown_key(&app), Some("mxc://example.org/$v-still.jpg"));
+        app.on_event(InputEvent::Shell(crate::input::ShellCommand::ViewerStep(
+            false,
+        )));
+        assert_eq!(shown_key(&app), Some("mxc://example.org/$p2.png"));
+        app.on_event(key(KeyCode::Right));
+        assert_eq!(toast(&app), "This is the newest picture or video");
+        // Esc still returns to the Gallery list.
+        app.on_event(key(KeyCode::Esc));
+        assert!(!app.images.viewer_open());
+        assert!(matches!(app.modal, Some(Modal::Gallery(_))));
     }
 }

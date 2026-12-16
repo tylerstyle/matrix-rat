@@ -2487,6 +2487,39 @@ mod tests {
         for &(w, h) in &sizes {
             draw(&mut completed, w, h);
         }
+        // Also exercise the stepping picture viewer (timeline and gallery) across all tiny sizes.
+        let mut tv_app = App::demo();
+        tv_app.images = crate::images::ImageStore::new(crate::images::Graphics::halfblocks());
+        let mut room = crate::model::Room::new("!tiny", "Tiny", crate::model::RoomKind::Room);
+        for id in ["p1", "p2"] {
+            room.messages.push(crate::model::Message {
+                id: id.into(),
+                item: Some(crate::model::ItemRef::Event(format!("${id}"))),
+                sender: "alice".into(),
+                body: format!("🖼  {id}.png"),
+                image: Some(crate::images::testing::remote_image(
+                    &format!("mxc://example.org/{id}"),
+                    Some((640, 480)),
+                )),
+                ..crate::model::Message::default()
+            });
+        }
+        tv_app.rooms = vec![room];
+        tv_app.active = 0;
+        tv_app.timeline.selected = Some(1);
+        tv_app.perform(Action::Open);
+        assert!(tv_app.viewer_nav().is_some());
+        for &(w, h) in &sizes {
+            draw(&mut tv_app, w, h);
+        }
+        // Gallery viewer with video Play button + arrows across all tiny sizes.
+        tv_app.on_event(key(KeyCode::Esc));
+        tv_app.perform(Action::OpenGallery);
+        tv_app.on_event(key(KeyCode::Enter));
+        assert!(tv_app.viewer_nav().is_some_and(|n| n.from_gallery));
+        for &(w, h) in &sizes {
+            draw(&mut tv_app, w, h);
+        }
     }
 
     #[test]
