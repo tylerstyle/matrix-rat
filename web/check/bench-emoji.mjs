@@ -12,7 +12,10 @@
 // app's, then a MessageChannel task, which runs after style, layout and paint). The parts:
 // the app's input handler, the wait for the frame, the app's draw, and the browser's
 // rendering. Long tasks, long animation frames and Event Timing entries (to presentation,
-// raster included) come with each input.
+// raster included) come with each input. Raster runs off the main thread, after all that:
+// Chromium leaves out some Event Timing entries (at 1920x1080 none came for search keys or
+// PageDown), so the trace pass reports raster CPU time and when the last raster task ended.
+// The CDP metric deltas ("cdp") include the bench's own wait for Event Timing.
 //
 // Optional passes: a trace per input (main-thread self time by kind, raster time),
 // a CPU profile of steps 1-3 at 1920x1080, and a CSS A/B of the wide cells (BENCH_EXPERIMENTS).
@@ -73,27 +76,29 @@ if (process.argv[2] === "--compare") {
       }
     }
   }
-  console.log("\n| build | viewport | grid cols x rows | picker cells (.mr-wide open / closed) | grid spans | DOM nodes open / closed | JS heap MB open | burst rAF interval p50/p95/max ms | colour emoji |");
+  console.log("\n| build | viewport | grid cols x rows | .mr-wide cells open / closed | grid spans | DOM nodes open / closed | JS heap MB open | burst: interval p50/p95/max ms, busy p50/p95 ms, changed frames, >20 ms | colour emoji |");
   console.log("|---|---|---|---|---|---|---|---|---|");
   for (const r of all) {
     for (const vp of Object.values(r.viewports)) {
       const d = vp.dom;
       const b = vp.summary?.burst;
+      const bb = vp.summary?.burstBusy;
+      const bf = vp.summary?.burstFrames;
       console.log(
         `| ${r.label} | ${vp.viewport.name} | ${vp.grid.columns}x${vp.grid.rows} | ${d.open.wide} / ${d.closed.wide} | ${d.open.spans} | ` +
           `${d.open.nodes} / ${d.closed.nodes} | ${(d.open.heapUsed / 1048576).toFixed(1)} | ` +
-          `${b ? `${fmt(b.p50)}/${fmt(b.p95)}/${fmt(b.max)}` : "-"} | ${vp.colorEmoji} |`
+          `${b ? `${fmt(b.p50)}/${fmt(b.p95)}/${fmt(b.max)}, ${fmt(bb?.p50)}/${fmt(bb?.p95)}, ${bf?.changed}, ${bf?.over20ms}` : "-"} | ${vp.colorEmoji} |`
       );
     }
   }
   for (const r of all) {
     for (const [vk, t] of Object.entries(r.traces ?? {})) {
       console.log(`\nTrace ${r.label} ${vk}: median ms per input (main-thread self time by kind; raster on tile workers)`);
-      console.log("| step | n | handler | draw (rAF) | style | layout | paint | gc | other | main total | raster | gpu |");
+      console.log("| step | n | handler | draw (rAF) | style | layout | paint | gc | other | main total | raster CPU | input to raster done |");
       console.log("|---|---|---|---|---|---|---|---|---|---|---|---|");
       for (const [step, s] of Object.entries(t ?? {})) {
         console.log(
-          `| ${step} | ${s.n} | ${s.handler} | ${s.draw} | ${s.style} | ${s.layout} | ${s.paint} | ${s.gc} | ${s.other} | ${s.main} | ${s.raster} | ${s.gpu} |`
+          `| ${step} | ${s.n} | ${s.handler} | ${s.draw} | ${s.style} | ${s.layout} | ${s.paint} | ${s.gc} | ${s.other} | ${s.main} | ${s.raster} | ${s.rasterDone} |`
         );
       }
     }
@@ -118,10 +123,12 @@ if (!pageUrl || !debugPort || !label) {
 }
 const DEBUG = `http://127.0.0.1:${debugPort}`;
 const RUNS = Math.max(3, Number(process.env.BENCH_RUNS || 10));
-const VIEWPORT_KEYS = (process.env.BENCH_VIEWPORTS || "d1920,d1366,p412").split(",");
+const VIEWPORT_KEYS = (process.env.BENCH_VIEWPORTS ?? "d1920,d1366,p412").split(",").filter(Boolean);
 const TRACE = process.env.BENCH_TRACE === "1";
 const PROFILE = process.env.BENCH_PROFILE === "1";
 const EXPERIMENTS = process.env.BENCH_EXPERIMENTS === "1";
+// How long to wait for an input's Event Timing entry (it comes after presentation).
+const ET_WAIT = Number(process.env.BENCH_ET_WAIT || 700);
 const GRID = "document.getElementById('term_ratzilla_grid')";
 const QUERY = "smile";
 const ALT = 1;
@@ -362,7 +369,10 @@ class BenchPage {
     return Object.fromEntries(metrics.map((x) => [x.name, x.value]));
   }
   // Arms the page for one input, sends it, and waits for the frame that shows its result.
-  async measure(kind, dispatch, { marker = null, gone = false, mark = null, settle = 120 } = {}) {
+  async measure(kind, dispatch, { marker = null, gone = false, mark: given = null, settle = 120 } = {}) {
+    // In a traced pass every input is marked, so each one's window ends at the next.
+    this.marks = (this.marks ?? 0) + 1;
+    const mark = given ?? (this.autoMark ? `mrb:auto:${this.marks}` : null);
     await this.eval(`(() => { const a = { kind: ${JSON.stringify(kind)}, marker: ${JSON.stringify(marker)},
       gone: ${gone}, mark: ${JSON.stringify(mark)} };
       a.promise = new Promise((r) => { a.resolve = r; });
@@ -372,7 +382,14 @@ class BenchPage {
     const a = await this.eval(`(() => { const a = window.__mrBench.armed;
       return Promise.race([a.promise, new Promise((r) => setTimeout(r, 5000))]).then(() => {
         const { promise, resolve, ...plain } = a; return plain; }); })()`);
-    // Event Timing entries arrive after presentation.
+    // Event Timing entries (16 ms and longer) arrive after presentation, which waits for
+    // raster: wait for this input's entry (or BENCH_ET_WAIT ms), then the settle time.
+    await this.eval(`new Promise((resolve) => { const B = window.__mrBench; const a = B.armed; const t0 = performance.now();
+      const check = () => {
+        const found = B.events.some((e) => Math.abs(e.start - (a.stamp ?? -1e9)) < 1.5 && e.name === a.kind);
+        if (found || a.stamp === undefined || performance.now() - t0 > ${ET_WAIT}) resolve(true); else setTimeout(check, 10);
+      };
+      check(); })`);
     await sleep(settle);
     const after = await this.metrics();
     const extra = await this.eval(`(() => { const B = window.__mrBench; const a = B.armed;
@@ -443,10 +460,23 @@ async function typeQuery(page, out, opts = {}) {
   }
 }
 
-// Times continuous scrolling: rAF intervals while inputs arrive every ~16 ms and after.
+// Times continuous scrolling while inputs arrive every ~16 ms and after: per frame, the
+// interval to the previous one and the main thread's busy time from the start of the frame
+// (a callback queued before the app's draw) to after paint; frames whose grid text changed
+// are told apart (a MutationObserver on text and children, not on styles, to stay light).
 async function burst(page, inputs, tail = 400) {
-  await page.eval(`(() => { const B = window.__mrBench; B.raf = []; B.rafOn = true;
-    const tick = (t) => { B.raf.push(t); if (B.rafOn) requestAnimationFrame(tick); };
+  await page.eval(`(() => { const B = window.__mrBench; B.frames = []; B.rafOn = true; B.mut = 0;
+    const g = document.getElementById("term_ratzilla_grid");
+    if (B.obs) B.obs.disconnect();
+    B.obs = new MutationObserver((list) => { B.mut += list.length; });
+    if (g) B.obs.observe(g, { subtree: true, childList: true, characterData: true });
+    const tick = (t) => {
+      const start = performance.now(); const mutBefore = B.mut;
+      const channel = new MessageChannel();
+      channel.port1.onmessage = () => { B.frames.push({ t, busy: performance.now() - start, changed: B.mut !== mutBefore }); };
+      channel.port2.postMessage(0);
+      if (B.rafOn) requestAnimationFrame(tick);
+    };
     requestAnimationFrame(tick); return true; })()`);
   const t0 = await page.eval("performance.now()");
   for (const input of inputs) {
@@ -454,12 +484,20 @@ async function burst(page, inputs, tail = 400) {
     await sleep(16);
   }
   await sleep(tail);
-  const out = await page.eval(`(() => { const B = window.__mrBench; B.rafOn = false;
+  const out = await page.eval(`(() => { const B = window.__mrBench; B.rafOn = false; B.obs.disconnect();
     const lt = B.longtasks.filter((t) => t.start >= ${t0}).map((t) => t.dur);
-    return { raf: B.raf, lt }; })()`);
+    return { frames: B.frames, lt }; })()`);
   const intervals = [];
-  for (let i = 1; i < out.raf.length; i++) intervals.push(out.raf[i] - out.raf[i - 1]);
-  return { intervals, longTasks: out.lt };
+  for (let i = 1; i < out.frames.length; i++) intervals.push(out.frames[i].t - out.frames[i - 1].t);
+  const changed = out.frames.filter((f) => f.changed);
+  return {
+    intervals,
+    busy: changed.map((f) => f.busy),
+    changedFrames: changed.length,
+    frames: out.frames.length,
+    longFrames: intervals.filter((d) => d > 20).length,
+    longTasks: out.lt,
+  };
 }
 
 function summarize(runs) {
@@ -593,10 +631,7 @@ async function benchViewport(key) {
       }
       const inputs = [];
       for (let i = 0; i < 30; i++) inputs.push(() => page.wheel(at.x, at.y, i < 15 ? 120 : -120));
-      const before = await page.text();
-      const b = await burst(page, inputs);
-      b.moved = (await page.text()) !== before;
-      bursts.push(b);
+      bursts.push(await burst(page, inputs));
     } else if (at) {
       // A swipe up over the grid and back down, a touch point every ~16 ms.
       const id = 7;
@@ -607,17 +642,21 @@ async function benchViewport(key) {
         inputs.push(() => page.cmd("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: at.x, y, id }] }));
       }
       inputs.push(() => page.cmd("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] }));
-      const before = await page.text();
-      const b = await burst(page, inputs, 800);
-      b.moved = (await page.text()) !== before;
-      bursts.push(b);
+      bursts.push(await burst(page, inputs, 800));
     }
     await closePicker(page, OPEN.marker);
     await sleep(80);
   }
   result.runs.pageKeys = pageKeys;
   result.runs.wheel = wheels;
-  result.runs.bursts = bursts.map((b) => ({ moved: b.moved, intervals: stats(b.intervals), longTasks: b.longTasks }));
+  result.runs.bursts = bursts.map((b) => ({
+    frames: b.frames,
+    changedFrames: b.changedFrames,
+    longFrames: b.longFrames,
+    intervals: stats(b.intervals),
+    busy: stats(b.busy),
+    longTasks: b.longTasks,
+  }));
 
   const s = result.summary;
   s.openComposerCold = summarize(open.slice(0, 1));
@@ -631,10 +670,15 @@ async function benchViewport(key) {
   s.pageDownWarm = summarize(pageKeys.filter((r) => r.moved && r.pass > 0));
   s.wheel = summarize(wheels.filter((r) => r.moved));
   s.burst = stats(bursts.flatMap((b) => b.intervals));
+  s.burstBusy = stats(bursts.flatMap((b) => b.busy));
+  s.burstFrames = {
+    frames: bursts.reduce((a, b) => a + b.frames, 0),
+    changed: bursts.reduce((a, b) => a + b.changedFrames, 0),
+    over20ms: bursts.reduce((a, b) => a + b.longFrames, 0),
+  };
   s.burstLongTasks = bursts.flatMap((b) => b.longTasks);
   s.pageKeysMoved = `${pageKeys.filter((r) => r.moved).length}/${pageKeys.length}`;
   s.wheelMoved = `${wheels.filter((r) => r.moved).length}/${wheels.length}`;
-  s.burstMoved = bursts.map((b) => b.moved);
 
   console.log(`  grid ${result.grid.columns}x${result.grid.rows}, colour emoji: ${result.colorEmoji}`);
   console.log(`  DOM closed: ${JSON.stringify(result.dom.closed)}`);
@@ -658,8 +702,10 @@ async function benchViewport(key) {
     if (s[k].total.n) console.log(line(name, s[k]));
   }
   console.log(
-    `  burst rAF intervals: median ${s.burst.p50} ms, p95 ${s.burst.p95}, max ${s.burst.max} (n=${s.burst.n}); ` +
-      `long tasks ${s.burstLongTasks.length}; moved keys ${s.pageKeysMoved}, wheel ${s.wheelMoved}, burst ${s.burstMoved}`
+    `  ${vp.touch ? "swipe" : "wheel burst"}: frame interval median ${s.burst.p50} ms, p95 ${s.burst.p95}, max ${s.burst.max}; ` +
+      `busy per changed frame median ${s.burstBusy.p50} ms, p95 ${s.burstBusy.p95}, max ${s.burstBusy.max}; ` +
+      `frames ${s.burstFrames.frames}, changed ${s.burstFrames.changed}, intervals over 20 ms ${s.burstFrames.over20ms}; ` +
+      `long tasks ${s.burstLongTasks.length}; moved keys ${s.pageKeysMoved}, wheel ${s.wheelMoved}`
   );
   const coldLoaf = open[0]?.loaf ?? [];
   if (coldLoaf.length) console.log(`  cold open long frames: ${JSON.stringify(coldLoaf)}`);
@@ -744,20 +790,32 @@ function analyzeTrace(events, runs) {
   for (const e of events) {
     if (typeof e.name === "string" && e.name.startsWith("mrb:") && !marks.has(e.name)) marks.set(e.name, e.ts);
   }
+  const markTimes = [...marks.values()].sort((a, b) => a - b);
   const perRun = [];
   for (const run of runs) {
     const t0 = marks.get(run.mark);
     if (t0 === undefined || run.total === null) continue;
-    const t1 = t0 + (run.total + 150) * 1000;
+    // Raster can finish well after the main thread: the window runs 900 ms past it, or
+    // to the next input.
+    const next = markTimes.find((t) => t > t0) ?? Infinity;
+    const t1 = Math.min(t0 + (run.total + 900) * 1000, next);
     const sums = { handler: 0, draw: 0, style: 0, layout: 0, paint: 0, gc: 0, other: 0 };
     for (const iv of intervals) {
       if (iv.start >= t0 && iv.start < t1) sums[iv.kind] = (sums[iv.kind] ?? 0) + iv.self / 1000;
     }
+    // Raster CPU time, and when the last raster task ended (from the input): no frame
+    // with this input's result can be shown before that.
     let rasterMs = 0;
-    for (const e of raster) if (e.ts >= t0 && e.ts < t1) rasterMs += e.dur / 1000;
+    let rasterDone = null;
+    for (const e of raster) {
+      if (e.ts >= t0 && e.ts < t1) {
+        rasterMs += e.dur / 1000;
+        rasterDone = Math.max(rasterDone ?? 0, (e.ts + e.dur - t0) / 1000);
+      }
+    }
     let gpuMs = 0;
     for (const e of gpu) if (e.ts >= t0 && e.ts < t1) gpuMs += e.dur / 1000;
-    perRun.push({ step: run.step, ...sums, raster: rasterMs, gpu: gpuMs });
+    perRun.push({ step: run.step, ...sums, raster: rasterMs, rasterDone, gpu: gpuMs });
   }
   const bySteps = {};
   for (const step of [...new Set(perRun.map((r) => r.step))]) {
@@ -772,17 +830,20 @@ function analyzeTrace(events, runs) {
       paint: med("paint"),
       gc: med("gc"),
       other: med("other"),
-      main: stats(rows.map((r) => r.handler + r.draw + r.style + r.layout + r.paint + r.gc + r.other)).p50,
+      // Without "other": it holds the bench's own timers (the Event Timing wait).
+      main: stats(rows.map((r) => r.handler + r.draw + r.style + r.layout + r.paint + r.gc)).p50,
       raster: med("raster"),
+      rasterDone: med("rasterDone"),
       gpu: med("gpu"),
     };
   }
   return { threads: { main: threadName.get(mainKey) ?? mainKey, pid: mainPid }, steps: bySteps };
 }
 
-async function tracePass(key) {
+async function tracePass(key, pageOptions = {}, name = "") {
   const vp = VIEWPORTS[key];
-  const page = await BenchPage.open(vp);
+  const page = await BenchPage.open(vp, pageOptions);
+  page.autoMark = true;
   const events = [];
   let complete;
   const done = new Promise((r) => (complete = r));
@@ -798,7 +859,7 @@ async function tracePass(key) {
   });
   const runs = [];
   const n = 5;
-  const opts = (step, i) => ({ mark: `mrb:${step}:${i}`, settle: 300 });
+  const opts = (step, i) => ({ mark: `mrb:${step}:${i}`, settle: 500 });
   // A first open and close, not counted: the cold one is in the timed pass.
   await openComposerPicker(page, { settle: 300 });
   await closePicker(page, OPEN.marker, { settle: 300 });
@@ -819,7 +880,7 @@ async function tracePass(key) {
   for (let pass = 0; pass < 3; pass++) {
     await openComposerPicker(page, { settle: 300 });
     const keys = [];
-    await typeQuery(page, keys, { mark: `mrb:typing:${pass}`, settle: 300 });
+    await typeQuery(page, keys, { mark: `mrb:typing:${pass}`, settle: 500 });
     keys.forEach((r) => runs.push({ step: `typing${r.position}`, ...r, mark: `mrb:typing:${pass}-${r.position}` }));
     await closePicker(page, OPEN.marker, { settle: 300 });
   }
@@ -834,7 +895,7 @@ async function tracePass(key) {
   listeners.delete(listener);
   await page.close();
   const analysis = analyzeTrace(events, runs);
-  console.log(`\n--- trace ${label} ${vp.name}: median ms per input (${events.length} trace events) ---`);
+  console.log(`\n--- trace ${label} ${vp.name}${name ? ` ${name}` : ""}: median ms per input (${events.length} trace events) ---`);
   if (analysis) {
     for (const [step, s] of Object.entries(analysis.steps)) console.log(`  ${step.padEnd(14)} ${JSON.stringify(s)}`);
   }
@@ -884,7 +945,7 @@ async function profilePass() {
     total += dt;
     if (cf.functionName === "(program)") kinds.program += dt;
     else if (cf.functionName === "(garbage collector)") kinds.gc += dt;
-    else if (cf.url.startsWith("wasm://")) kinds.wasm += dt;
+    else if (cf.url.startsWith("wasm://") || cf.url.endsWith(".wasm")) kinds.wasm += dt;
     else kinds.js += dt;
   }
   const top = [...self.entries()]
@@ -932,7 +993,16 @@ async function experimentPass() {
       await closePicker(page, OPEN.marker);
     }
     await page.close();
-    const pick = (s) => ({ p50: s.total.p50, p95: s.total.p95, render: s.render.p50, draw: s.draw.p50, handler: s.handler.p50, LT: s.longTasks.count });
+    const pick = (s) => ({
+      p50: s.total.p50,
+      p95: s.total.p95,
+      render: s.render.p50,
+      draw: s.draw.p50,
+      handler: s.handler.p50,
+      eventTiming: s.eventTiming.p50,
+      eventTimingN: s.eventTiming.n,
+      LT: s.longTasks.count,
+    });
     out[name] = {
       openCold: pick(summarize(open.slice(0, 1))),
       open: pick(summarize(open.slice(1))),
@@ -940,6 +1010,7 @@ async function experimentPass() {
       pageKeys: pick(summarize(pageKeys)),
     };
     console.log(`\n--- experiment ${label} ${name}: ${JSON.stringify(out[name])}`);
+    if (TRACE) out[name].trace = await tracePass("d1920", { bypassCsp: true, css }, name);
   }
   return out;
 }
