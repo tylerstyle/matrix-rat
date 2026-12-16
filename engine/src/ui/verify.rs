@@ -144,7 +144,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup_state: &mut Veri
         if at.y >= inner.y + body_stop {
             break;
         }
-        frame.render_widget(line, at);
+        crate::ui::draw_line(frame.buffer_mut(), at, &line);
         body_drawn = n as u16 + 1;
     }
     if has_field {

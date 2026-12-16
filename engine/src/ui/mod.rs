@@ -576,6 +576,28 @@ mod tests {
     use crate::app::App;
     use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
 
+    /// The sidebar drew a room's row with ratatui's `Line`, which counts "لا" as one
+    /// column though it takes two cells: the call mark after the name began early and
+    /// covered the end of the name (found in review).
+    #[test]
+    fn a_mark_after_an_arabic_room_name_in_the_sidebar_leaves_the_name_whole() {
+        let mut app = App::demo();
+        let open = app.open_index().expect("a room is open");
+        app.rooms[open].name = "لا لا".into();
+        app.rooms[open].call_participants = 1;
+        let (width, height) = (120, 30);
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let rows: Vec<String> = (0..height)
+            .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
+            .collect();
+        assert!(
+            rows.iter().any(|row| row.contains("لا لا ● call")),
+            "{rows:#?}"
+        );
+    }
+
     /// Each span starts where the one before it ended on the screen, also after "لا",
     /// which ratatui's `Line` counts as one column; the line's style is under all of the
     /// row, and a centred line is centred by the columns it takes.

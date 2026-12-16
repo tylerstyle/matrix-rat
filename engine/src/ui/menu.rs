@@ -81,7 +81,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, menu: &Menu) {
                 },
             ),
         ]);
-        frame.render_widget(line, row);
+        crate::ui::draw_line(frame.buffer_mut(), row, &line);
         app.hits.add(row, HitId::Menu(index));
     }
 }

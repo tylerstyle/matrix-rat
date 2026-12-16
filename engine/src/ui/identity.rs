@@ -100,7 +100,7 @@ pub(super) fn draw_banner(
             theme.style(Role::Banner),
         ));
     }
-    frame.render_widget(Line::from(spans), text_area);
+    crate::ui::draw_line(frame.buffer_mut(), text_area, &Line::from(spans));
     hits.add(text_area, HitId::Do(Action::IdentityChanges));
     frame.render_widget(
         Line::from(Span::styled(wording.button, theme.style(Role::Pill))),
@@ -326,7 +326,7 @@ fn draw_row(
         spans.push(Span::styled(truncate(&id, left), theme.style(Role::Muted)));
     }
     let text = Rect::new(at.x, at.y, text_w, 1);
-    frame.render_widget(Line::from(spans), text);
+    crate::ui::draw_line(frame.buffer_mut(), text, &Line::from(spans));
     hits.add(text, HitId::Do(Action::Identity(Click::Details(index))));
     if shows_button {
         let button = Rect::new(at.right() - button_w, at.y, button_w, 1);

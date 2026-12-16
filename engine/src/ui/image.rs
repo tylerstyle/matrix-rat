@@ -695,14 +695,15 @@ pub fn draw_viewer(frame: &mut Frame, app: &mut App, area: Rect) {
         let text = truncate(&text, usize::from(pic_area.width));
         let line =
             Line::from(Span::styled(text, app.theme.style(role))).alignment(Alignment::Center);
-        frame.render_widget(
-            line,
+        crate::ui::draw_line(
+            frame.buffer_mut(),
             Rect::new(
                 pic_area.x,
                 pic_area.y + pic_area.height / 2,
                 pic_area.width,
                 1,
             ),
+            &line,
         );
     }
 }

@@ -90,14 +90,15 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         let rect = Rect::new(left, y, block_width as u16, 1);
         let pad = " ".repeat(key_width - width(&key));
         let room = block_width.saturating_sub(key_width + 2);
-        frame.render_widget(
-            Line::from(vec![
+        crate::ui::draw_line(
+            frame.buffer_mut(),
+            rect,
+            &Line::from(vec![
                 Span::raw(pad),
                 Span::styled(key, key_style),
                 Span::raw("  "),
                 Span::styled(truncate(text, room), text_style),
             ]),
-            rect,
         );
         // The mouse's way: a click on a line does what its key does.
         app.hits.add(rect, HitId::Do(action));

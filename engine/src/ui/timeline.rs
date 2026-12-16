@@ -2021,7 +2021,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
         frame.render_widget(block, area);
         app.hits.add(area, HitId::Pane(Pane::Timeline));
         let line = Line::from(Span::styled(" No rooms yet.", app.theme.style(Role::Muted)));
-        frame.render_widget(line, inner);
+        crate::ui::draw_line(frame.buffer_mut(), inner, &line);
         return;
     };
     let prefix = if room.direct { "@" } else { "#" };
@@ -2130,7 +2130,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
             )
         };
         let line = Line::from(Span::styled(prompt, theme.style(Role::Muted)));
-        frame.render_widget(line, inner);
+        crate::ui::draw_line(frame.buffer_mut(), inner, &line);
         if inner.height > 2 {
             let mut x = inner.x + 1;
             for &(label, action) in actions {

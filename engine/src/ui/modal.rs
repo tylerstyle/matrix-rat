@@ -253,7 +253,7 @@ pub(super) fn field(
         Span::raw(view.text),
         Span::styled(underline, theme.style(Role::Border)),
     ]);
-    frame.render_widget(line, rect);
+    crate::ui::draw_line(frame.buffer_mut(), rect, &line);
     let value_rect = Rect::new(
         rect.x + FIELD_LABEL as u16,
         rect.y,
@@ -908,12 +908,13 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
                 let marker = if selected { "› " } else { "  " };
                 let label_text = truncate(setting.label(), rect.width.saturating_sub(2) as usize);
                 app.hits.add(rect, HitId::Setting(*index, 0));
-                frame.render_widget(
-                    Line::from(vec![
+                crate::ui::draw_line(
+                    frame.buffer_mut(),
+                    rect,
+                    &Line::from(vec![
                         Span::styled(marker, theme.style(Role::TitleFocused)),
                         Span::styled(label_text, label_style),
                     ]),
-                    rect,
                 );
                 continue;
             }
@@ -928,7 +929,7 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
                     value,
                     widths.wrap_w,
                 ));
-                frame.render_widget(Line::from(spans), rect);
+                crate::ui::draw_line(frame.buffer_mut(), rect, &Line::from(spans));
                 continue;
             }
             SettingVisual::WrappedNotify {
@@ -948,17 +949,18 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
                     *role,
                     *allow_btn,
                 ));
-                frame.render_widget(Line::from(spans), rect);
+                crate::ui::draw_line(frame.buffer_mut(), rect, &Line::from(spans));
                 continue;
             }
             SettingVisual::WrappedText { index, text, role } => {
                 app.hits.add(rect, HitId::Setting(*index, 0));
-                frame.render_widget(
-                    Line::from(vec![
+                crate::ui::draw_line(
+                    frame.buffer_mut(),
+                    rect,
+                    &Line::from(vec![
                         Span::raw(" ".repeat(CONT_INDENT as usize)),
                         Span::styled(text.clone(), theme.style(*role)),
                     ]),
-                    rect,
                 );
                 continue;
             }
@@ -979,7 +981,7 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
                     *text_role,
                     widths.wrap_w,
                 ));
-                frame.render_widget(Line::from(spans), rect);
+                crate::ui::draw_line(frame.buffer_mut(), rect, &Line::from(spans));
                 continue;
             }
             SettingVisual::Inline { index, setting } => {
@@ -1125,7 +1127,7 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
                         spans.push(Span::styled(truncate(&text, room), theme.style(role)));
                     }
                 }
-                frame.render_widget(Line::from(spans), rect);
+                crate::ui::draw_line(frame.buffer_mut(), rect, &Line::from(spans));
             }
         }
     }
@@ -1163,7 +1165,7 @@ fn fixed_field(frame: &mut Frame, theme: &Theme, rect: Rect, label: &str, value:
         Span::styled(format!("{label:<LABEL$}"), theme.style(Role::Muted)),
         Span::raw(shown),
     ]);
-    frame.render_widget(line, rect);
+    crate::ui::draw_line(frame.buffer_mut(), rect, &line);
 }
 
 fn login_button(
@@ -2026,7 +2028,7 @@ fn emoji(frame: &mut Frame, app: &mut App, area: Rect, picker: &mut EmojiPicker)
             Span::raw(view.text),
         ])
     };
-    frame.render_widget(line, search);
+    crate::ui::draw_line(frame.buffer_mut(), search, &line);
     frame.set_cursor_position(Position::new(
         (search.x + 2 + view.cursor_col as u16).min(search.right().saturating_sub(1)),
         search.y,
@@ -2175,7 +2177,7 @@ fn emoji(frame: &mut Frame, app: &mut App, area: Rect, picker: &mut EmojiPicker)
                 if touch && cell.width >= 4 {
                     frame.render_widget(Line::from(format!(" {}", emoji.as_str())), draw_row);
                 } else {
-                    frame.render_widget(Line::from(emoji.as_str()), draw_row);
+                    crate::ui::draw_line(frame.buffer_mut(), draw_row, &Line::from(emoji.as_str()));
                 }
             }
             Pick::Custom(at) => {
@@ -2252,13 +2254,14 @@ fn emoji(frame: &mut Frame, app: &mut App, area: Rect, picker: &mut EmojiPicker)
             let shown_name = truncate(&name, name_w);
             let pad =
                 (info_rect.width as usize).saturating_sub(crate::text::width(&shown_name) + pill_w);
-            frame.render_widget(
-                Line::from(vec![
+            crate::ui::draw_line(
+                frame.buffer_mut(),
+                info_rect,
+                &Line::from(vec![
                     Span::styled(shown_name, theme.style(Role::Muted)),
                     Span::raw(" ".repeat(pad)),
                     Span::styled(pill, theme.style(Role::Pill)),
                 ]),
-                info_rect,
             );
             let pill_rect = Rect::new(
                 info_rect.right().saturating_sub(pill_w as u16),
@@ -2408,7 +2411,7 @@ fn ignored_users(
                 Span::styled(marker, theme.style(Role::TitleFocused)),
                 Span::styled(truncate(&user, label_max), text_style),
             ];
-            frame.render_widget(Line::from(spans), rect);
+            crate::ui::draw_line(frame.buffer_mut(), rect, &Line::from(spans));
             app.hits.add(rect, HitId::IgnoredRow(index));
 
             if show_button && rect.width > button_w + 4 {
@@ -2530,8 +2533,10 @@ fn report(frame: &mut Frame, app: &mut App, area: Rect, form: &mut ReportForm) {
             } else {
                 theme.style(Role::Text)
             };
-            frame.render_widget(
-                Line::from(vec![
+            crate::ui::draw_line(
+                frame.buffer_mut(),
+                rect,
+                &Line::from(vec![
                     Span::styled(
                         format!("{mark} "),
                         theme.style(if form.also_ignore {
@@ -2542,7 +2547,6 @@ fn report(frame: &mut Frame, app: &mut App, area: Rect, form: &mut ReportForm) {
                     ),
                     Span::styled("Also ignore this user", label_style),
                 ]),
-                rect,
             );
             app.hits.add(rect, HitId::ReportIgnoreToggle);
         }
@@ -2672,9 +2676,10 @@ fn pinned(frame: &mut Frame, app: &mut App, area: Rect, popup_state: &mut Pinned
                 bg_style.patch(theme.style(Role::Muted)),
             ));
         }
-        frame.render_widget(
-            Line::from(head_spans),
+        crate::ui::draw_line(
+            frame.buffer_mut(),
             Rect::new(inner.x, y, inner.width.saturating_sub(unpin_w), 1),
+            &Line::from(head_spans),
         );
 
         if popup_state.can_pin && inner.width > unpin_w + 4 {
@@ -2701,9 +2706,10 @@ fn pinned(frame: &mut Frame, app: &mut App, area: Rect, popup_state: &mut Pinned
             } else {
                 bg_style.patch(theme.style(Role::Text))
             };
-            frame.render_widget(
-                Line::from(vec![Span::raw("  "), Span::styled(snippet, sstyle)]),
+            crate::ui::draw_line(
+                frame.buffer_mut(),
                 Rect::new(inner.x, y + 1, inner.width, 1),
+                &Line::from(vec![Span::raw("  "), Span::styled(snippet, sstyle)]),
             );
         }
     }
@@ -2833,12 +2839,13 @@ fn reason_confirm(frame: &mut Frame, app: &mut App, area: Rect, form: &mut Reaso
     } else {
         theme.style(Role::Text)
     };
-    frame.render_widget(
-        Line::from(vec![
+    crate::ui::draw_line(
+        frame.buffer_mut(),
+        reason_rect,
+        &Line::from(vec![
             Span::styled(format!("{label:<FIELD_LABEL$}"), label_style),
             Span::styled(shown, val_style),
         ]),
-        reason_rect,
     );
     if input_w > 0 {
         let input_rect = Rect::new(input_x, reason_rect.y, input_w as u16, 1);

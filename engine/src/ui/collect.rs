@@ -192,7 +192,7 @@ fn draw_archive(frame: &mut Frame, app: &mut App, area: Rect, archive: &ArchiveP
     let shown = inner.height.saturating_sub(2) as usize;
     for (n, (line, click)) in rows.into_iter().take(shown).enumerate() {
         let rect = Rect::new(inner.x, inner.y + n as u16, inner.width, 1);
-        frame.render_widget(line, rect);
+        crate::ui::draw_line(frame.buffer_mut(), rect, &line);
         if let Some(click) = click {
             app.hits.add(rect, HitId::Collect(click));
         }
@@ -348,7 +348,11 @@ fn draw_catch_up(frame: &mut Frame, app: &mut App, area: Rect, catch_up: &mut Ca
     let shown = inner.height.saturating_sub(2) as usize;
     let body = body.into_iter().skip(catch_up.scroll).take(page);
     for (n, (line, _)) in head.into_iter().chain(body).take(shown).enumerate() {
-        frame.render_widget(line, Rect::new(inner.x, inner.y + n as u16, inner.width, 1));
+        crate::ui::draw_line(
+            frame.buffer_mut(),
+            Rect::new(inner.x, inner.y + n as u16, inner.width, 1),
+            &line,
+        );
     }
     draw_buttons(frame, app, &theme, inner, buttons);
 }

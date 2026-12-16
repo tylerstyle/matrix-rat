@@ -212,7 +212,7 @@ fn draw_labelled(frame: &mut Frame, app: &mut App, area: Rect, label: &str) {
             Span::styled(initial(&room.name), tile_style(theme, &room.name)),
             Span::styled(count.as_str(), theme.style(badge_role(room.mention))),
         ]);
-        frame.render_widget(&line, rect);
+        crate::ui::draw_line(frame.buffer_mut(), rect, &line);
         // The room's picture goes over the tile where the terminal can show one.
         if rect.width >= TILE
             && let Some(url) = &room.avatar

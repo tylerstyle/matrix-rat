@@ -133,8 +133,10 @@ fn draw_entry(
     } else {
         String::new()
     };
-    frame.render_widget(
-        Line::from(vec![
+    crate::ui::draw_line(
+        frame.buffer_mut(),
+        Rect::new(at.x, at.y, head_w as u16, 1),
+        &Line::from(vec![
             Span::styled(
                 crate::model::fit_name(&who, head_w - width(&saved)),
                 base.patch(theme.style(Role::TitleFocused))
@@ -142,7 +144,6 @@ fn draw_entry(
             ),
             Span::styled(saved, base.patch(theme.style(Role::Muted))),
         ]),
-        Rect::new(at.x, at.y, head_w as u16, 1),
     );
     if marks {
         let remove = Rect::new(at.right() - remove_w, at.y, remove_w, 1);
@@ -199,7 +200,11 @@ fn draw_entry(
             .add_modifier(Modifier::ITALIC)
     };
     spans.push(Span::styled(truncate(&text, room_left), style));
-    frame.render_widget(Line::from(spans), Rect::new(at.x, at.y + 1, at.width, 1));
+    crate::ui::draw_line(
+        frame.buffer_mut(),
+        Rect::new(at.x, at.y + 1, at.width, 1),
+        &Line::from(spans),
+    );
 }
 
 fn draw_form(frame: &mut Frame, app: &mut App, area: Rect, state: &mut SavedPopup) {
@@ -295,13 +300,14 @@ fn draw_form(frame: &mut Frame, app: &mut App, area: Rect, state: &mut SavedPopu
                 break;
             }
             let at = row(inner, y);
-            frame.render_widget(
-                Line::from(vec![
+            crate::ui::draw_line(
+                frame.buffer_mut(),
+                at,
+                &Line::from(vec![
                     mark(selected),
                     Span::styled(preset.label(), choice_style(selected)),
                     Span::styled(when.as_str(), theme.style(Role::Muted)),
                 ]),
-                at,
             );
             app.hits.add(at, HitId::ReminderChoice(index));
             y += 1;
@@ -330,7 +336,7 @@ fn draw_form(frame: &mut Frame, app: &mut App, area: Rect, state: &mut SavedPopu
                     ));
                     when_placed = true;
                 }
-                frame.render_widget(Line::from(spans), at);
+                crate::ui::draw_line(frame.buffer_mut(), at, &Line::from(spans));
                 app.hits.add(at, HitId::ReminderChoice(index));
                 y += 1;
             }
@@ -340,12 +346,13 @@ fn draw_form(frame: &mut Frame, app: &mut App, area: Rect, state: &mut SavedPopu
                         break;
                     }
                     let at = row(inner, y);
-                    frame.render_widget(
-                        Line::from(vec![
+                    crate::ui::draw_line(
+                        frame.buffer_mut(),
+                        at,
+                        &Line::from(vec![
                             Span::raw(prefix),
                             Span::styled(part, theme.style(Role::Muted)),
                         ]),
-                        at,
                     );
                     app.hits.add(at, HitId::ReminderChoice(index));
                     y += 1;
@@ -357,7 +364,7 @@ fn draw_form(frame: &mut Frame, app: &mut App, area: Rect, state: &mut SavedPopu
     let typed = form.selected == RemindForm::TYPED;
     let cursor = if y < inner.height {
         let at = row(inner, y);
-        frame.render_widget(Line::from(mark(typed)), at);
+        crate::ui::draw_line(frame.buffer_mut(), at, &Line::from(mark(typed)));
         app.hits.add(at, HitId::ReminderChoice(RemindForm::TYPED));
         let (cursor, input) = field(
             frame,
@@ -394,12 +401,13 @@ fn draw_form(frame: &mut Frame, app: &mut App, area: Rect, state: &mut SavedPopu
                 break;
             }
             let at = row(inner, y);
-            frame.render_widget(
-                Line::from(vec![
+            crate::ui::draw_line(
+                frame.buffer_mut(),
+                at,
+                &Line::from(vec![
                     Span::styled(prefix, theme.style(Role::TitleFocused)),
                     Span::styled(part, choice_style(selected)),
                 ]),
-                at,
             );
             app.hits.add(at, HitId::ReminderChoice(RemindForm::CLEAR));
             y += 1;
