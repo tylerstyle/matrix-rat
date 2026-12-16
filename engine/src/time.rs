@@ -285,4 +285,44 @@ mod tests {
         assert_eq!(format!("{:?}", berlin()), "Given");
         assert_eq!(format!("{:?}", Zone::Local), "Local");
     }
+
+    /// The browser's clippy configuration bans std's clocks, which this module replaces
+    /// there; on the terminal they are the same types, so the ban lives in a file of its
+    /// own. That file must stay the workspace's rules plus the two bans: a rule added to
+    /// clippy.toml alone would go unchecked for the browser.
+    #[test]
+    fn the_browser_clippy_rules_are_the_workspace_rules_and_the_clock_bans() {
+        fn rules(text: &str) -> Vec<&str> {
+            text.lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                .collect()
+        }
+        let workspace = rules(include_str!("../../clippy.toml"));
+        let mut browser = rules(include_str!("../../scripts/wasm32/clippy.toml"));
+        let methods = browser
+            .iter()
+            .position(|line| *line == "disallowed-methods = [")
+            .expect("a list of banned methods");
+        let end = methods
+            + browser
+                .iter()
+                .skip(methods)
+                .position(|line| *line == "]")
+                .expect("the end of the list");
+        for clock in ["std::time::Instant::now", "std::time::SystemTime::now"] {
+            let ban = format!("{{ path = \"{clock}\",");
+            let at = browser
+                .iter()
+                .position(|line| line.starts_with(&ban))
+                .unwrap_or_else(|| panic!("no ban of {clock}"));
+            assert!(
+                methods < at && at < end,
+                "{clock} is banned outside the methods"
+            );
+            browser.remove(at);
+        }
+        assert_eq!(browser, workspace);
+        assert!(!workspace.iter().any(|line| line.contains("std::time::")));
+    }
 }

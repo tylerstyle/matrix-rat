@@ -25,7 +25,7 @@ cargo metadata --locked --format-version 1 >/dev/null  # Cargo.lock matches ever
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo clippy --target wasm32-unknown-unknown -p matrix-rat-engine -p matrix-rat-web --lib -- -D warnings
+CLIPPY_CONF_DIR=scripts/wasm32 cargo clippy --target wasm32-unknown-unknown -p matrix-rat-engine -p matrix-rat-web --lib -- -D warnings  # + ban on std clocks
 cargo deny --all-features --workspace check
 # Server-backed ignored tests — run against Continuwuity and Tuwunel 2.1 before each release:
 #   scripts/dev-homeserver.sh              # Continuwuity (default; data in target/dev-homeserver)
