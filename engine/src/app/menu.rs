@@ -1215,7 +1215,16 @@ mod tests {
         assert_eq!(sent(&mut commands), [format!("Retry({ROOM})")]);
         right_click(&mut app, &mut terminal, "did not make it");
         choose(&mut app, &mut terminal, "Discard");
-        assert_eq!(sent(&mut commands), [format!("Redact({ROOM})")]);
+        // Its text comes back into the composer, and is stored (C3-13).
+        assert_eq!(
+            sent(&mut commands)[..2],
+            [
+                format!("Redact({ROOM})"),
+                format!("SaveDraft({ROOM}, 15 bytes)")
+            ]
+        );
+        assert_eq!(app.composer.text(), "did not make it");
+        app.composer.take();
 
         // Who has read it: a list in place of the menu, about the same message.
         right_click(&mut app, &mut terminal, "seen");

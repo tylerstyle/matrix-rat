@@ -11083,11 +11083,13 @@ mod tests {
         type_text(&mut app, "x");
         app.on_event(key(KeyCode::Enter));
         let seen = drain(&mut commands);
+        // The stored draft stays until the send queue holds the message (C3-2).
         assert_eq!(
-            seen[seen.len() - 3..],
-            ["Send(!b)", "SaveDraft(!b, 0 bytes)", "Typing(!b, false)"],
+            seen[seen.len() - 2..],
+            ["Send(!b)", "Typing(!b, false)"],
             "{seen:?}"
         );
+        assert!(!seen.iter().any(|seen| seen.starts_with("SaveDraft")));
 
         // A failed message offers retry on Enter and discard on Delete.
         let mut failed = remote("9", "me", "did not go");
@@ -11100,12 +11102,16 @@ mod tests {
         find(&terminal, "try again");
         app.on_event(key(KeyCode::Enter));
         app.on_event(key(KeyCode::Delete));
-        assert_eq!(drain(&mut commands), ["Retry(!b)", "Redact(!b)"]);
+        // Discarded, its text comes back into the composer (C3-13).
+        assert_eq!(drain(&mut commands)[..2], ["Retry(!b)", "Redact(!b)"]);
+        assert_eq!(app.composer.text(), "did not go");
         assert_eq!(app.compose_mode, ComposeMode::Normal);
+        app.composer.take();
+        app.on_event(key(KeyCode::Esc));
+        drain(&mut commands);
 
         // Switched off in the config: no notices at all.
         app.typing_notices = false;
-        app.on_event(key(KeyCode::Esc));
         type_text(&mut app, "quiet");
         assert!(drain(&mut commands).is_empty());
     }
