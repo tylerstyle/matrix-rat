@@ -62,6 +62,7 @@ fn snapshot_of(event: &MatrixEvent) -> Option<Snapshot<'_>> {
         | MatrixEvent::BrowserLoginBack { .. }
         | MatrixEvent::LoggedIn { .. }
         | MatrixEvent::LoggedOut
+        | MatrixEvent::WorkerCrashed
         | MatrixEvent::Sync(_)
         | MatrixEvent::SyncTrouble(_)
         | MatrixEvent::CaughtUp
@@ -165,6 +166,7 @@ impl HeldEvents {
                 | MatrixEvent::NeedReauth { .. }
                 | MatrixEvent::LoggedIn { .. }
                 | MatrixEvent::LoggedOut
+                | MatrixEvent::WorkerCrashed
         )
     }
 

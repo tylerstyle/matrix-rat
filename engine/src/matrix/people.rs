@@ -955,6 +955,13 @@ impl People {
     }
 }
 
+impl Drop for People {
+    fn drop(&mut self) {
+        self.sync_task.abort();
+        self.tasks.abort_all();
+    }
+}
+
 /// Reads the live global account profile and current synced per-room display names.
 pub(super) async fn load_own_profile(
     client: &Client,

@@ -266,6 +266,7 @@ pub fn is_session_ended(event: &MatrixEvent) -> bool {
             | MatrixEvent::NeedLogin { .. }
             | MatrixEvent::Blocked { .. }
             | MatrixEvent::NeedReauth { .. }
+            | MatrixEvent::WorkerCrashed
     )
 }
 

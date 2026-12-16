@@ -522,6 +522,8 @@ pub struct PaletteContext {
     pub update_offer: bool,
     /// Whether a validated local crash note from a previous run is available to view.
     pub has_crash_note: bool,
+    /// Whether the Matrix worker stopped unexpectedly and can be restarted manually.
+    pub worker_can_restart: bool,
     /// Whether opening a call link is currently possible (active room call or ringing call).
     pub can_open_call: bool,
     /// Whether an incoming call is currently ringing.
@@ -587,6 +589,7 @@ impl std::fmt::Debug for PaletteContext {
             .field("filter_unread", &self.filter_unread)
             .field("filter_people", &self.filter_people)
             .field("has_crash_note", &self.has_crash_note)
+            .field("worker_can_restart", &self.worker_can_restart)
             .field("all_spaces_unread", &self.all_spaces_unread)
             .field("all_spaces_active", &self.all_spaces_active)
             .field("spaces", &self.spaces)
@@ -900,6 +903,26 @@ fn collect_actions(ctx: &PaletteContext, out: &mut Vec<Entry>) {
             None,
             "Reload for new build",
             &["reload", "update", "new build", "refresh"],
+            true,
+            0,
+        );
+    }
+    if ctx.worker_can_restart {
+        push_entry(
+            out,
+            Target::Action(Action::RestartWorker),
+            Category::Action,
+            "Restart connection",
+            None,
+            "Restart connection",
+            &[
+                "restart",
+                "reconnect",
+                "connection",
+                "worker",
+                "stopped",
+                "crash",
+            ],
             true,
             0,
         );
@@ -1577,6 +1600,7 @@ fn include_keymap_action(action: Action) -> ActionInclusion {
         | Action::SeekAudio(_)
         // "Reload for new build" is pushed in `collect_actions` only when offered.
         | Action::ShowCrashNote
+        | Action::RestartWorker
         | Action::ApplyUpdate => ActionInclusion::Skip,
         Action::Quit
         | Action::Suspend
@@ -1762,6 +1786,7 @@ fn action_enabled(action: Action, ctx: &PaletteContext) -> bool {
         Action::SpaceNext | Action::SpacePrev => !ctx.spaces.is_empty(),
         Action::ApplyUpdate => ctx.platform.is_browser() && ctx.update_offer,
         Action::ShowCrashNote => ctx.has_crash_note,
+        Action::RestartWorker => ctx.worker_can_restart,
         Action::OpenCall => ctx.can_open_call,
         Action::DeclineCall => ctx.ringing_call,
         Action::IdentityChanges => ctx.identity.is_some(),
@@ -2091,6 +2116,7 @@ fn action_meta<'a>(
         | Action::ArchiveRoom
         | Action::CatchUp
         | Action::ShowCrashNote
+        | Action::RestartWorker
         | Action::ApplyUpdate => (Cow::Borrowed(description), &[]),
         Action::ContextMenu => (
             if ctx.focus == Pane::Timeline && !ctx.selection.has_selection {
@@ -3116,6 +3142,7 @@ mod tests {
             target: Some(("rust".to_owned(), crate::model::RoomKind::Room)),
             update_offer: false,
             has_crash_note: false,
+            worker_can_restart: false,
             can_open_call: false,
             ringing_call: false,
             identity: None,

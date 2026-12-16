@@ -759,13 +759,16 @@ mod input {
 /// Drains already-queued worker events through [`external_editor::HeldEvents`] snapshot
 /// coalescing (reusing the exact `Rooms`/`Spaces`/`Timeline`/`Typing`/`DetachedNew` rules)
 /// before handing coalesced events to `app` within [`DRAIN_BUDGET`].
+///
+/// Returns `true` if [`MatrixEvent::WorkerCrashed`] was encountered, stopping the drain
+/// immediately so the shell can run its bounded worker-restart handler (`A4-1`).
 fn drain_matrix_events(
     first: MatrixEvent,
     held: &mut external_editor::HeldEvents,
     events: Option<&mut tokio::sync::mpsc::UnboundedReceiver<MatrixEvent>>,
     app: &mut App,
-) {
-    drain_matrix_events_with(first, held, events, app, DRAIN_MAX_MATRIX, DRAIN_BUDGET);
+) -> bool {
+    drain_matrix_events_with(first, held, events, app, DRAIN_MAX_MATRIX, DRAIN_BUDGET)
 }
 
 fn drain_matrix_events_with(
@@ -775,7 +778,10 @@ fn drain_matrix_events_with(
     app: &mut App,
     max_events: usize,
     budget: Duration,
-) {
+) -> bool {
+    if matches!(first, MatrixEvent::WorkerCrashed) {
+        return true;
+    }
     let started = Instant::now();
     let mut applied = 0usize;
     if held.is_empty() {
@@ -803,8 +809,97 @@ fn drain_matrix_events_with(
         let Some(event) = held.pop() else {
             break;
         };
+        if matches!(event, MatrixEvent::WorkerCrashed) {
+            return true;
+        }
         app.on_matrix(event);
         applied += 1;
+    }
+    false
+}
+
+/// Sliding-window restart budget for unexpected Matrix worker exits (`A4-1`): at most 3
+/// automatic restarts within 5 minutes with exponential backoff `2 s -> 5 s -> 15 s`.
+const WORKER_RESTART_WINDOW: Duration = Duration::from_secs(300);
+const WORKER_RESTART_BACKOFFS: [Duration; 3] = [
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+];
+
+#[derive(Default)]
+struct WorkerRestartBudget {
+    recent: VecDeque<Instant>,
+}
+
+impl WorkerRestartBudget {
+    /// Records a worker crash at `now` and returns the backoff delay before the next
+    /// automatic restart, or `None` once 3 restarts have already occurred inside the
+    /// sliding 5-minute window.
+    fn record_crash(&mut self, now: Instant) -> Option<Duration> {
+        while self
+            .recent
+            .front()
+            .is_some_and(|at| now.saturating_duration_since(*at) >= WORKER_RESTART_WINDOW)
+        {
+            self.recent.pop_front();
+        }
+        let delay = *WORKER_RESTART_BACKOFFS.get(self.recent.len())?;
+        self.recent.push_back(now);
+        Some(delay)
+    }
+
+    fn reset(&mut self) {
+        self.recent.clear();
+    }
+}
+
+struct WorkerLoopState {
+    matrix: Option<matrix::MatrixHandle>,
+    events: Option<tokio::sync::mpsc::UnboundedReceiver<MatrixEvent>>,
+    alive: bool,
+    held: external_editor::HeldEvents,
+    budget: WorkerRestartBudget,
+    restart_at: Option<Instant>,
+}
+
+impl WorkerLoopState {
+    fn on_crash(&mut self, paths: &Paths, app: &mut App, now: Instant) {
+        self.matrix = None;
+        self.events = None;
+        self.alive = false;
+        self.held = external_editor::HeldEvents::default();
+        app.reload_crash_note_if_new(
+            crate::crash::read_note_file(&paths.crash_note_file()).map(|note| note.format()),
+        );
+        match self.budget.record_crash(now) {
+            Some(delay) => {
+                self.restart_at = Some(now + delay);
+                app.on_worker_crashed(true);
+            }
+            None => {
+                self.restart_at = None;
+                app.on_worker_crashed(false);
+            }
+        }
+    }
+
+    fn respawn(
+        &mut self,
+        paths: &Paths,
+        secret_store: crate::matrix::SecretStoreMode,
+        app: &mut App,
+    ) {
+        self.restart_at = None;
+        let options = matrix::WorkerOptions::app(secret_store, app.search_history_enabled());
+        let (handle, rx) = matrix::spawn_with(paths.clone(), options);
+        self.matrix = Some(handle.clone());
+        self.events = Some(rx);
+        self.alive = true;
+        app.attach_worker(handle);
+        app.reload_crash_note_if_new(
+            crate::crash::read_note_file(&paths.crash_note_file()).map(|note| note.format()),
+        );
     }
 }
 
@@ -825,7 +920,7 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     // Spawn the Matrix worker before D-Bus portal and stdin terminal queries so keyring,
     // SQLite store opens, and SyncService setup overlap with OS/SSH round-trips. Any
     // startup error below explicitly shuts the worker down before returning.
-    let (matrix, mut matrix_events) = if demo {
+    let (matrix, matrix_events) = if demo {
         (None, None)
     } else {
         // The app always has the back-pagination queue; the setting says only whether
@@ -973,8 +1068,15 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     // And how the looks at attached videos, and their conversions, go.
     let (video_news, mut video_back) = tokio::sync::mpsc::unbounded_channel();
     let mut conversions = rt::JoinSet::new();
-    // What the worker said while the external editor had the terminal.
-    let mut held_events = external_editor::HeldEvents::default();
+    // Worker handle, event receiver, `$EDITOR`-held events, and bounded restart budget.
+    let mut worker = WorkerLoopState {
+        alive: matrix_events.is_some(),
+        matrix,
+        events: matrix_events,
+        held: external_editor::HeldEvents::default(),
+        budget: WorkerRestartBudget::default(),
+        restart_at: None,
+    };
     // Coalesced input events paused mid-batch while a single-slot shell hand-off runs.
     let mut pending_input: VecDeque<CrosstermEvent> = VecDeque::new();
 
@@ -985,6 +1087,10 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     // the app, but not before the draft is saved (see `save_draft_after_panic`).
     let outcome = catching_panic(async {
         while !app.should_quit() {
+            if !demo && app.take_worker_restart_request() {
+                worker.budget.reset();
+                worker.respawn(paths, config.secret_store, &mut app);
+            }
             // What the app asked of the desktop, as soon as it asked.
             if let Some(cleared) = carry_out(
                 app.take_os_requests(),
@@ -1063,8 +1169,8 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                         asked,
                         external_editor::EDITOR_GRACE,
                     ),
-                    matrix_events.as_mut(),
-                    &mut held_events,
+                    worker.events.as_mut(),
+                    &mut worker.held,
                 )
                 .await;
                 let (outcome, kept) = outcome.unwrap_or((
@@ -1257,10 +1363,25 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                         Some(InputEnd::Failed(err)) => return Err(err.into()),
                     }
                 }
-                Some(event) = external_editor::next_matrix_event(
-                    &mut held_events,
-                    matrix_events.as_mut(),
-                ) => drain_matrix_events(event, &mut held_events, matrix_events.as_mut(), &mut app),
+                event = external_editor::next_matrix_event(
+                    &mut worker.held,
+                    worker.events.as_mut(),
+                ), if worker.alive => match event {
+                    Some(event) => {
+                        if drain_matrix_events(
+                            event,
+                            &mut worker.held,
+                            worker.events.as_mut(),
+                            &mut app,
+                        ) {
+                            worker.on_crash(paths, &mut app, Instant::now());
+                        }
+                    }
+                    None => worker.on_crash(paths, &mut app, Instant::now()),
+                },
+                () = wait_deadline(worker.restart_at), if !demo => {
+                    worker.respawn(paths, config.secret_store, &mut app);
+                }
                 Some(click) = clicked.recv() => app.on_matrix(MatrixEvent::NoticeClicked {
                     room_id: click.room_id,
                     event: click.event,
@@ -1295,7 +1416,7 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(panic) => {
-            save_draft_after_panic(&mut app, matrix.as_ref(), PANIC_SAVE_WAIT).await;
+            save_draft_after_panic(&mut app, worker.matrix.as_ref(), PANIC_SAVE_WAIT).await;
             std::panic::resume_unwind(panic);
         }
     };
@@ -1324,20 +1445,20 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     // Let the worker finish handing any queued files to the send queue and stop
     // syncing cleanly, while `app` stays alive so temporary voice and picture files
     // stay on disk until the worker has read them.
-    if let (Some(matrix), Some(mut events)) = (matrix, matrix_events) {
+    if let (Some(matrix), Some(mut events)) = (worker.matrix, worker.events) {
         let wait = if app.sends_out() {
             Duration::from_secs(7)
         } else {
             Duration::from_secs(3)
         };
-        wait_for_text_answers(&mut app, &mut held_events, &mut events, TEXT_ANSWER_WAIT).await;
+        wait_for_text_answers(&mut app, &mut worker.held, &mut events, TEXT_ANSWER_WAIT).await;
         // The worker takes commands in order: the draft is written before it stops.
         app.shut_down_worker();
         // Close every command sender so the worker also sees the channel end.
         drop(matrix);
         let _ = rt::timeout(
             wait,
-            drain_at_close(&mut app, &mut held_events, &mut events),
+            drain_at_close(&mut app, &mut worker.held, &mut events),
         )
         .await;
     }
@@ -2585,5 +2706,74 @@ mod tests {
                 event: crate::transcode::Event::Failed
             }
         ));
+    }
+
+    #[test]
+    fn worker_restart_budget_enforces_three_per_five_minutes_backoff_and_reset() {
+        use super::{Duration, Instant};
+        let mut budget = super::WorkerRestartBudget::default();
+        let t0 = Instant::now();
+        assert_eq!(budget.record_crash(t0), Some(Duration::from_secs(2)));
+        assert_eq!(
+            budget.record_crash(t0 + Duration::from_secs(10)),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(
+            budget.record_crash(t0 + Duration::from_secs(20)),
+            Some(Duration::from_secs(15))
+        );
+        // 4th crash inside 5 minutes exhausts the budget.
+        assert_eq!(budget.record_crash(t0 + Duration::from_secs(30)), None);
+        // Still exhausted at 299s from t0.
+        assert_eq!(budget.record_crash(t0 + Duration::from_secs(299)), None);
+        // At 300s from t0, the t0 entry ages out so one restart slot reopens (3rd-level 15s backoff).
+        assert_eq!(
+            budget.record_crash(t0 + Duration::from_secs(300)),
+            Some(Duration::from_secs(15))
+        );
+        // Once all entries age past 5 minutes, backoff resets back to 2s.
+        assert_eq!(
+            budget.record_crash(t0 + Duration::from_secs(601)),
+            Some(Duration::from_secs(2))
+        );
+        // Explicit manual reset clears the window immediately.
+        budget.reset();
+        assert_eq!(
+            budget.record_crash(t0 + Duration::from_secs(602)),
+            Some(Duration::from_secs(2))
+        );
+    }
+
+    #[test]
+    fn drain_matrix_events_stops_and_reports_worker_crashed() {
+        use super::{App, Config, MatrixEvent};
+        let (handle, _cmds) = crate::matrix::MatrixHandle::for_test();
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(handle),
+            crate::theme::ColorScheme::Dark,
+        );
+        let mut held = super::external_editor::HeldEvents::default();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+        // Direct WorkerCrashed returns true immediately.
+        assert!(super::drain_matrix_events(
+            MatrixEvent::WorkerCrashed,
+            &mut held,
+            Some(&mut rx),
+            &mut app,
+        ));
+
+        // Queued WorkerCrashed behind another event applies earlier events then returns true.
+        tx.send(MatrixEvent::WorkerCrashed).unwrap();
+        assert!(super::drain_matrix_events(
+            MatrixEvent::Sync(crate::matrix::SyncStatus::Offline),
+            &mut held,
+            Some(&mut rx),
+            &mut app,
+        ));
+        assert_eq!(app.sync, Some(crate::matrix::SyncStatus::Offline));
     }
 }

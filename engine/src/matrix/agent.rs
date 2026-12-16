@@ -275,7 +275,15 @@ impl Agent {
             watcher.abort();
         }
     }
+}
 
+impl Drop for Agent {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+impl Agent {
     fn emit(&self, event: AgentEvent) {
         let _ = self.events.send(MatrixEvent::Agent(event));
     }

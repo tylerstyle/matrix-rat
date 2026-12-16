@@ -14,6 +14,20 @@ impl App {
         self.dirty = true;
     }
 
+    /// Surfaces a newly written crash note from disk (e.g. after a background worker crash
+    /// during the current run) without re-showing an identical note the user already hid.
+    pub fn reload_crash_note_if_new(&mut self, raw: Option<String>) {
+        let Some(parsed) = raw.as_deref().and_then(CrashNote::parse) else {
+            return;
+        };
+        if self.crash_note.as_ref() == Some(&parsed) {
+            return;
+        }
+        self.crash_note = Some(parsed);
+        self.crash_pill_hidden = false;
+        self.dirty = true;
+    }
+
     /// Whether a validated local crash note from a previous run is currently held.
     pub fn has_crash_note(&self) -> bool {
         self.crash_note.is_some()
@@ -540,6 +554,146 @@ mod tests {
         assert!(
             matches!(app.modal, Some(Modal::CrashNote(_))),
             "clicking wrapped crash item must open Modal::CrashNote"
+        );
+    }
+
+    #[test]
+    fn worker_crash_preserves_draft_surfaces_clickable_pill_and_reattaches_cleanly() {
+        use crate::action::Action;
+        use crate::config::Config;
+        use crate::matrix::{MatrixCmd, MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
+        use crate::ui;
+
+        let (handle1, mut cmds1) = MatrixHandle::for_test();
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(handle1),
+            crate::theme::ColorScheme::Dark,
+        );
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        app.on_matrix(MatrixEvent::Rooms(vec![RoomSummary {
+            id: "!a:x".to_owned(),
+            name: "Room A".to_owned(),
+            category: RoomCategory::Room,
+            notifications: 0,
+            preview: None,
+            server_notifications: 0,
+            mention: false,
+            mentions: 0,
+            unread: false,
+            marked_unread: false,
+            avatar: None,
+            alias: None,
+            direct: false,
+            muted: false,
+            encrypted: false,
+            call_participants: 0,
+            lineage: Default::default(),
+        }]));
+        app.composer.set_text("important unsent draft");
+        app.saving.insert("save-key".to_owned());
+        app.timeline.loading_older = true;
+        let gen_before = app.generation;
+        while cmds1.try_recv().is_ok() {}
+
+        // Crash with auto-restart enabled: old handle dropped, draft preserved, guards cleared.
+        app.on_worker_crashed(true);
+        assert!(app.saving.is_empty());
+        assert!(!app.timeline.loading_older);
+        assert_eq!(app.composer.text(), "important unsent draft");
+        assert!(app.worker_restarting());
+        assert!(!app.worker_stopped());
+        // Old handle was dropped so its command channel is closed.
+        assert!(cmds1.try_recv().is_err());
+
+        // Exhausted crash: persistent fail-visible status pill `✕ connection stopped  Restart`.
+        app.on_worker_crashed(false);
+        assert!(app.worker_stopped());
+        app.toast = None; // After toast expires, the persistent status pill remains visible.
+
+        // Renders cleanly at 80x24 and narrow/tiny widths without panicking, registering WorkerRestart.
+        for (w, h, must_have_hit) in [(80, 24, true), (36, 12, true), (22, 8, true), (5, 3, false)]
+        {
+            let backend = TestBackend::new(w, h);
+            let mut term = Terminal::new(backend).unwrap();
+            term.draw(|frame| ui::draw(frame, &mut app)).unwrap();
+            if must_have_hit {
+                let rect = app
+                    .hits
+                    .rect_of(HitId::WorkerRestart)
+                    .unwrap_or_else(|| panic!("expected WorkerRestart hit at {w}x{h}"));
+                assert!(rect.width >= 9, "Restart pill width at {w}x{h}: {rect:?}");
+            }
+        }
+
+        // Draw at 80x24 and click the `[ Restart ]` pill -> requests manual worker restart.
+        let backend = TestBackend::new(80, 24);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|frame| ui::draw(frame, &mut app)).unwrap();
+        let pill = app
+            .hits
+            .rect_of(HitId::WorkerRestart)
+            .expect("WorkerRestart hit at 80x24");
+        // Verify rendered status bar text contains both `connection stopped` and `Restart`.
+        let status_row: String = (0..80)
+            .map(|x| term.backend().buffer()[(x, 23)].symbol())
+            .collect();
+        assert!(
+            status_row.contains("connection stopped"),
+            "status bar missing 'connection stopped': {status_row:?}"
+        );
+        assert!(
+            status_row.contains("Restart"),
+            "status bar missing 'Restart' pill: {status_row:?}"
+        );
+
+        // Command palette exposes `Action::RestartWorker` ("Restart connection") while stopped.
+        let palette_ctx = app.palette_context();
+        assert!(palette_ctx.worker_can_restart);
+        let mut palette = crate::palette::Palette::open(palette_ctx);
+        palette.set_query("restart connection".to_owned());
+        assert!(
+            matches!(
+                palette.selected_entry().map(|e| &e.target),
+                Some(crate::palette::Target::Action(Action::RestartWorker))
+            ),
+            "command palette must surface Restart connection when worker is stopped"
+        );
+
+        app.on_event(click(pill.x, pill.y));
+        assert!(
+            app.take_worker_restart_request(),
+            "clicking [ Restart ] pill must request worker restart"
+        );
+        assert!(!app.take_worker_restart_request());
+
+        // Attach a fresh worker and receive LoggedIn: re-sends Previews + OpenRoom with bumped generation, keeps draft.
+        let (handle2, mut cmds2) = MatrixHandle::for_test();
+        app.attach_worker(handle2);
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        assert_eq!(app.composer.text(), "important unsent draft");
+        assert!(app.generation > gen_before);
+        let mut emitted = Vec::new();
+        while let Ok(cmd) = cmds2.try_recv() {
+            emitted.push(cmd);
+        }
+        assert!(
+            emitted.iter().any(|c| matches!(c, MatrixCmd::Previews(_))),
+            "respawned worker must receive MatrixCmd::Previews: {emitted:?}"
+        );
+        assert!(
+            emitted.iter().any(|c| matches!(
+                c,
+                MatrixCmd::OpenRoom { room_id, generation }
+                    if room_id == "!a:x" && *generation == app.generation
+            )),
+            "respawned worker must re-open active room with bumped generation: {emitted:?}"
         );
     }
 }

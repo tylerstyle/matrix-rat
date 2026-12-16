@@ -216,6 +216,10 @@ pub enum Action {
     /// Open the local crash note saved from a previous run (`Modal::CrashNote`).
     /// Offered only when a valid crash note exists.
     ShowCrashNote,
+    /// Restart the stopped Matrix connection worker immediately (resets the automatic
+    /// restart budget). Offered in the command palette and status-bar pill when the
+    /// worker stopped unexpectedly.
+    RestartWorker,
     /// Write the messages of the room (the open one; in the room list the one under
     /// the cursor) to a Markdown file: asks how far back first, and says that it is
     /// text only.
@@ -389,6 +393,7 @@ impl Action {
             // About the app and the terminal, not about a room.
             | Action::Doctor
             | Action::ShowCrashNote
+            | Action::RestartWorker
             | Action::ApplyUpdate
             // Calls can ring session-wide (even across rooms or when chat is closed).
             | Action::OpenCall

@@ -418,16 +418,11 @@ impl Timelines {
                 cached.last_used = now;
             }
         }
-        for task in [
-            self.forwarder.take(),
-            self.paginator.take().map(|(_, paging)| paging.task),
-            self.forward_paginator.take().map(|paging| paging.task),
-        ]
-        .into_iter()
-        .flatten()
-        {
+        if let Some(task) = self.forwarder.take() {
             task.abort();
         }
+        drop(self.paginator.take());
+        drop(self.forward_paginator.take());
         // The member lists being loaded are left to finish: the UI asks for a room's
         // list right before it opens the room (which closes the one before), asks once,
         // and files the answer under its room.
@@ -466,7 +461,15 @@ impl Timelines {
         // A big file being sent goes no further: its page keeps it, for another try.
         self.big_uploads.stop().await;
     }
+}
 
+impl Drop for Timelines {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+impl Timelines {
     /// Starts `work` among [`Self::actions`], letting go of those that are done.
     fn spawn_action(&mut self, work: impl Future<Output = ()> + SendOutsideWasm + 'static) {
         while self.actions.try_join_next().is_some() {}
@@ -3253,11 +3256,21 @@ async fn fallback_latest_event_id(room: &Room) -> Option<matrix_sdk::ruma::Owned
 /// what was sent from here a moment ago. So what was last sent is remembered for a
 /// while as a second witness, and a request is only skipped when nothing speaks
 /// against the room being that way already.
+/// Aborts the unread-flags background task when the last [`UnreadFlags`] clone drops,
+/// guaranteeing unwind cleanup even if [`UnreadFlags::stop`] was never called (`A4-1`).
+struct UnreadTaskGuard(rt::AbortHandle);
+
+impl Drop for UnreadTaskGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 #[derive(Clone)]
 struct UnreadFlags {
     queue: UnboundedSender<(Room, bool)>,
-    /// The task that sends them; stopped with the session.
-    task: rt::AbortHandle,
+    /// The task that sends them; stopped with the session or when the last clone drops.
+    task: Arc<UnreadTaskGuard>,
 }
 
 impl UnreadFlags {
@@ -3332,7 +3345,7 @@ impl UnreadFlags {
         });
         Self {
             queue,
-            task: task.abort_handle(),
+            task: Arc::new(UnreadTaskGuard(task.abort_handle())),
         }
     }
 
@@ -3342,7 +3355,7 @@ impl UnreadFlags {
 
     /// At the end of the session: the marks not sent yet are not sent any more.
     fn stop(&self) {
-        self.task.abort();
+        self.task.0.abort();
     }
 
     /// Whether asking for `wanted` changes anything, given what the last sync said

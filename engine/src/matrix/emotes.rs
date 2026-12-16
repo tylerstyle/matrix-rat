@@ -738,7 +738,7 @@ impl EmoteManager {
     pub fn register_handlers(
         &self,
         client: &Client,
-    ) -> [matrix_sdk::event_handler::EventHandlerHandle; 2] {
+    ) -> [matrix_sdk::event_handler::EventHandlerDropGuard; 2] {
         use matrix_sdk::ruma::events::{AnyGlobalAccountDataEvent, AnySyncStateEvent};
         use matrix_sdk::ruma::serde::Raw;
 
@@ -808,7 +808,10 @@ impl EmoteManager {
                 }
             });
 
-        [global_handle, room_handle]
+        [
+            client.event_handler_drop_guard(global_handle),
+            client.event_handler_drop_guard(room_handle),
+        ]
     }
 
     pub fn stop(&mut self) {
@@ -816,6 +819,12 @@ impl EmoteManager {
             task.abort();
         }
         self.tasks.abort_all();
+    }
+}
+
+impl Drop for EmoteManager {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 

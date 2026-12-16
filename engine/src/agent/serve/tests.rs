@@ -1310,3 +1310,73 @@ async fn accepted_connections_run_inside_survivable_task_scope() {
     );
     fake.stop().await;
 }
+
+/// When the worker crashes (`MatrixEvent::WorkerCrashed`) or its event channel ends
+/// unexpectedly (`None`), `serve` notifies active listeners and pending requests with
+/// `Code::Stopping` (never `Code::TooSlow`) and returns `End::WorkerGone` (`A7-6`, `A4-1`).
+#[tokio::test]
+async fn worker_crashed_and_eof_refuse_listeners_and_requests_with_stopping() {
+    for send_crash_event in [true, false] {
+        let (matrix, _commands) = MatrixHandle::for_test();
+        let (events_tx, events_rx) = unbounded_channel();
+        let (_closing, closed) = watch::channel(false);
+        let (mut hub, handle) = Hub::new(matrix, events_rx, quick(), closed);
+
+        events_tx
+            .send(MatrixEvent::LoggedIn {
+                user_id: "@bot:example.org".into(),
+            })
+            .unwrap();
+        events_tx
+            .send(MatrixEvent::Rooms(vec![room(ROOM, ROOM_NAME)]))
+            .unwrap();
+        events_tx.send(MatrixEvent::CaughtUp).unwrap();
+
+        let hub_task = tokio::spawn(async move {
+            hub.logged_in().await.unwrap();
+            hub.run().await
+        });
+
+        // Start a listener and wait for its baseline so it is live when the worker dies.
+        let listen_fut = tokio::spawn({
+            let handle = handle.clone();
+            async move { handle.listen(ROOM.to_owned()).await }
+        });
+        // Feed baseline watch snapshot so `listen` completes.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        events_tx
+            .send(MatrixEvent::Agent(AgentEvent::Watched {
+                room_id: ROOM.into(),
+                messages: Vec::new(),
+            }))
+            .unwrap();
+        let mut listener = listen_fut.await.unwrap().expect("listener started");
+
+        // Also put an in-flight read request on the hub.
+        let read_fut = tokio::spawn({
+            let handle = handle.clone();
+            async move { handle.read(ROOM.to_owned(), 5).await }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        if send_crash_event {
+            events_tx.send(MatrixEvent::WorkerCrashed).unwrap();
+        }
+        drop(events_tx);
+
+        let end = hub_task.await.unwrap();
+        assert_eq!(end, Some(End::WorkerGone));
+
+        let read_res = read_fut.await.unwrap();
+        let err = read_res.expect_err("in-flight read must fail with Stopping");
+        assert_eq!(err.code, Code::Stopping);
+
+        let heard = listener.news.recv().await;
+        match heard {
+            Some(News::End(refusal)) => assert_eq!(refusal.code, Code::Stopping),
+            Some(News::Message(_)) => panic!("expected News::End(Code::Stopping), got Message"),
+            Some(News::Changed(_)) => panic!("expected News::End(Code::Stopping), got Changed"),
+            None => panic!("expected News::End(Code::Stopping), got channel close"),
+        }
+    }
+}

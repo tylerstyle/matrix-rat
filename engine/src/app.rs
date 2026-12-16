@@ -303,6 +303,20 @@ pub enum OsRequest {
     },
 }
 
+/// Lifecycle state of the background Matrix worker as shown in the status bar (`A4-1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum WorkerState {
+    /// Normal operation (or `--demo`, which has no worker).
+    #[default]
+    Running,
+    /// The worker crashed and the shell is waiting out the backoff before respawning it,
+    /// or a manual restart is in flight.
+    Restarting,
+    /// The automatic restart budget was exhausted (>3 crashes in 5 minutes); the user must
+    /// click `[ Restart ]` or run `Restart connection` from the command palette.
+    Stopped,
+}
+
 /// What the browser's status line says about a new build from the service worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UpdateBanner {
@@ -659,6 +673,12 @@ pub struct App {
     /// How many stores set aside at earlier logins of this account are kept here: a
     /// logout deletes them, and its confirmation says so ([`MatrixEvent::EarlierStores`]).
     pub(crate) earlier_stores: usize,
+    /// Current lifecycle state of the background Matrix worker (`A4-1`).
+    pub(crate) worker_state: WorkerState,
+    /// Set once a worker crash occurs so the next `LoggedIn` always runs restart recovery.
+    worker_restarted: bool,
+    /// Set when the user clicks `[ Restart ]` or invokes `Action::RestartWorker`.
+    worker_restart_requested: bool,
     /// Bounded queue of `(request_id, active text target)` pairs recorded when async
     /// `OsRequest::ReadClipboard { id }` calls were issued, so late or out-of-order
     /// clipboard reads are matched by ID, never mis-paired after a dropped/hung read,
@@ -998,6 +1018,7 @@ impl std::fmt::Debug for App {
             .field("crash_note", &self.crash_note.is_some())
             .field("session_unsaved", &self.session_unsaved)
             .field("earlier_stores", &self.earlier_stores)
+            .field("worker_state", &self.worker_state)
             .field("notify_mode", &self.notify_mode)
             .field("notify_auto", &self.notify_auto)
             .field("notification_permission", &self.notification_permission)
@@ -1250,6 +1271,9 @@ impl App {
             crash_pill_hidden: false,
             session_unsaved: false,
             earlier_stores: 0,
+            worker_state: WorkerState::Running,
+            worker_restarted: false,
+            worker_restart_requested: false,
             pending_pastes: std::collections::VecDeque::new(),
             next_paste_id: 1,
             rooms,
@@ -3324,6 +3348,74 @@ impl App {
     /// Clears all in-flight worker request guards and modal busy flags while preserving
     /// user-visible UI state (`composer`, `drafts`, `rooms`, `active`, `threads`, open
     /// modals). Shared by both session restart (`A4-4`) and worker crash recovery (`A4-1`).
+    pub(crate) fn worker_restarting(&self) -> bool {
+        self.worker_state == WorkerState::Restarting
+    }
+
+    pub(crate) fn worker_stopped(&self) -> bool {
+        self.worker_state == WorkerState::Stopped
+    }
+
+    pub(crate) fn worker_can_restart(&self) -> bool {
+        self.worker_state != WorkerState::Running && !self.platform.is_browser()
+    }
+
+    /// Called by the terminal shell when the background Matrix worker dies unexpectedly
+    /// (`MatrixEvent::WorkerCrashed` or unexpected event-channel EOF). Drops the dead
+    /// handle, clears every in-flight guard/spinner, preserves drafts/composer/rooms/active
+    /// room, and surfaces either restarting or persistent fail-visible stopped state (`A4-1`).
+    pub fn on_worker_crashed(&mut self, auto_restarting: bool) {
+        self.matrix = None;
+        self.clear_in_flight_for_restart();
+        self.worker_restarted = true;
+        self.worker_restart_requested = false;
+        if auto_restarting {
+            self.worker_state = WorkerState::Restarting;
+            self.sync = Some(SyncStatus::Connecting);
+            self.show_toast("Connection stopped unexpectedly; restarting…");
+        } else {
+            self.worker_state = WorkerState::Stopped;
+            self.sync = Some(SyncStatus::Stopped);
+            self.show_toast("Connection stopped unexpectedly");
+        }
+        self.dirty = true;
+    }
+
+    /// Attaches a newly spawned background Matrix worker after a crash or manual restart.
+    /// Does not disturb demo mode (`--demo` never calls this).
+    pub fn attach_worker(&mut self, handle: MatrixHandle) {
+        self.matrix = Some(handle);
+        self.worker_state = WorkerState::Running;
+        self.worker_restart_requested = false;
+        self.sync = Some(SyncStatus::Connecting);
+        self.send_matrix(MatrixCmd::SearchHistory {
+            enabled: self.search_history,
+        });
+        self.dirty = true;
+    }
+
+    /// Requests an immediate manual worker restart (resets the shell's restart budget).
+    pub(crate) fn request_worker_restart(&mut self) {
+        if !self.worker_can_restart() {
+            return;
+        }
+        self.worker_restart_requested = true;
+        self.worker_state = WorkerState::Restarting;
+        self.sync = Some(SyncStatus::Connecting);
+        self.show_toast("Restarting connection…");
+        self.dirty = true;
+    }
+
+    /// Returns `true` once when the user clicked `[ Restart ]` or ran `Restart connection`.
+    pub fn take_worker_restart_request(&mut self) -> bool {
+        std::mem::take(&mut self.worker_restart_requested)
+    }
+
+    /// Current live `search_history` toggle, used when respawning a crashed worker.
+    pub fn search_history_enabled(&self) -> bool {
+        self.search_history
+    }
+
     pub(crate) fn clear_in_flight_for_restart(&mut self) {
         self.saving.clear();
         self.confirm_large = None;
@@ -5613,6 +5705,7 @@ impl App {
             Action::MessageDetails => self.open_message_details(),
             Action::Doctor => self.open_doctor(),
             Action::ShowCrashNote => self.open_crash_note(),
+            Action::RestartWorker => self.request_worker_restart(),
             Action::ApplyUpdate => self.apply_update(),
             Action::OpenCall => self.open_call(),
             Action::GoToNewRoom => self.go_to_new_room(),
@@ -6224,15 +6317,19 @@ impl App {
                     form.browser_url = Some(url);
                 }
             }
+            MatrixEvent::WorkerCrashed => self.on_worker_crashed(false),
             MatrixEvent::LoggedIn { user_id } => {
-                let restarted = self.user_id.is_some();
+                let first_login = self.user_id.is_none();
+                let restarted = !first_login || self.worker_restarted;
+                self.worker_restarted = false;
+                self.worker_state = WorkerState::Running;
                 if restarted {
                     self.clear_in_flight_for_restart();
                 }
                 if matches!(self.modal, Some(Modal::Login(_))) {
                     self.modal = None;
                 }
-                if !restarted {
+                if first_login {
                     if self.bookmarks.stored {
                         self.load_saved(&user_id);
                         self.recent_emoji =
@@ -8001,6 +8098,7 @@ impl App {
                     Some(HitId::StatusRecording) => self.stop_recording(),
                     Some(HitId::StatusUpload) => self.click_status_upload(),
                     Some(HitId::UpdateReload) => self.apply_update(),
+                    Some(HitId::WorkerRestart) => self.perform(Action::RestartWorker),
                     // Between two marks: neither of them, and not the row.
                     Some(HitId::SavedGap | HitId::KeyBar(_)) => {}
                     Some(HitId::ComposerSend) => {

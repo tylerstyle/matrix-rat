@@ -516,7 +516,10 @@ impl Hub {
     pub async fn logged_in(&mut self) -> Result<(), End> {
         loop {
             match self.events.recv().await {
-                None => return Err(End::WorkerGone),
+                None => {
+                    self.session_over(&Refusal::new(Code::Stopping, "the Matrix side has stopped"));
+                    return Err(End::WorkerGone);
+                }
                 Some(event) => {
                     if let Some(end) = self.on_event(event) {
                         return Err(end);
@@ -538,7 +541,13 @@ impl Hub {
         loop {
             tokio::select! {
                 event = self.events.recv() => match event {
-                    None => return Some(End::WorkerGone),
+                    None => {
+                        self.session_over(&Refusal::new(
+                            Code::Stopping,
+                            "the Matrix side has stopped",
+                        ));
+                        return Some(End::WorkerGone);
+                    }
                     Some(event) => {
                         if let Some(end) = self.on_event(event) {
                             return Some(end);
@@ -572,6 +581,10 @@ impl Hub {
                     "the account's session could not be opened",
                 ));
                 return Some(End::Held(hold));
+            }
+            MatrixEvent::WorkerCrashed => {
+                self.session_over(&Refusal::new(Code::Stopping, "the Matrix side has stopped"));
+                return Some(End::WorkerGone);
             }
             MatrixEvent::LoggedIn { .. } => {
                 if self.logged_in {

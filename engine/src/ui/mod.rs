@@ -486,7 +486,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         complete::draw(frame, app, area, composer_area.y, keybar_top);
     }
     status::draw(frame, app, status_area);
-    let update_reload_rect = app.hits.rect_of(HitId::UpdateReload);
+    let pinned_status_hits = [
+        (HitId::UpdateReload, app.hits.rect_of(HitId::UpdateReload)),
+        (HitId::WorkerRestart, app.hits.rect_of(HitId::WorkerRestart)),
+    ];
     let bottom_active = bottom_band.map(|b_band| {
         let [top_margin_area, bottom_kb_area] = Layout::vertical([
             Constraint::Length(b_band.top_margin),
@@ -565,30 +568,32 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     } else if let Some(active) = bottom_active {
         keybar::draw(frame, app, active.kb);
     }
-    if let Some(reload_rect) = update_reload_rect
-        && app
-            .hits
-            .at_rect(reload_rect.x, reload_rect.y)
-            .is_some_and(|(_, id)| id == HitId::Backdrop)
-    {
-        if app.platform.is_browser() {
-            undim_backdrop(app, status_area);
-        } else {
-            let buf = frame.buffer_mut();
-            for col in status_area.x..status_area.right() {
-                for row in status_area.y..status_area.bottom() {
-                    if app
-                        .hits
-                        .at_rect(col, row)
-                        .is_some_and(|(_, id)| id == HitId::Backdrop)
-                        && let Some(cell) = buf.cell_mut((col, row))
-                    {
-                        cell.modifier.remove(ratatui::style::Modifier::DIM);
+    for (hit_id, rect) in pinned_status_hits {
+        if let Some(pill_rect) = rect
+            && app
+                .hits
+                .at_rect(pill_rect.x, pill_rect.y)
+                .is_some_and(|(_, id)| id == HitId::Backdrop)
+        {
+            if app.platform.is_browser() {
+                undim_backdrop(app, status_area);
+            } else {
+                let buf = frame.buffer_mut();
+                for col in status_area.x..status_area.right() {
+                    for row in status_area.y..status_area.bottom() {
+                        if app
+                            .hits
+                            .at_rect(col, row)
+                            .is_some_and(|(_, id)| id == HitId::Backdrop)
+                            && let Some(cell) = buf.cell_mut((col, row))
+                        {
+                            cell.modifier.remove(ratatui::style::Modifier::DIM);
+                        }
                     }
                 }
             }
+            app.hits.add(pill_rect, hit_id);
         }
-        app.hits.add(reload_rect, HitId::UpdateReload);
     }
     image::verify(frame, app);
 }

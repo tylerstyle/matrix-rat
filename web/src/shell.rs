@@ -815,6 +815,11 @@ impl Shell {
                 loop {
                     if held.is_empty() {
                         let Some(first) = events.recv().await else {
+                            if let Some(shell) = weak.upgrade()
+                                && !shell.stopped()
+                            {
+                                shell.stop("matrix-rat stopped unexpectedly.");
+                            }
                             return;
                         };
                         held.push(first);
@@ -1846,6 +1851,7 @@ impl Shell {
         let mut logged_in = false;
         let mut reconnected = false;
         let mut room_changed = false;
+        let mut worker_crashed = false;
         let effects = {
             let mut app = self.app.borrow_mut();
             let _ = page::apply_matrix_batch(
@@ -1853,6 +1859,10 @@ impl Shell {
                 dom::now_ms,
                 page::MATRIX_BATCH_BUDGET_MS,
                 |event| {
+                    if matches!(event, MatrixEvent::WorkerCrashed) {
+                        worker_crashed = true;
+                        return true;
+                    }
                     if matches!(event, MatrixEvent::LoggedIn { .. }) {
                         logged_in = true;
                     }
@@ -1868,6 +1878,11 @@ impl Shell {
             );
             self.take_effects(&mut app)
         };
+        if worker_crashed {
+            self.busy.set(false);
+            self.stop("matrix-rat stopped unexpectedly.");
+            return false;
+        }
         if room_changed {
             self.cancel_composition_state();
         }

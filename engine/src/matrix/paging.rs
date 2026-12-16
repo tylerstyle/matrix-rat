@@ -53,6 +53,12 @@ impl Paging {
     }
 }
 
+impl Drop for Paging {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 /// How often a page that is loading is looked at again, for a panic that another task
 /// took (see [`backwards`]).
 const LOOK_AGAIN: Duration = Duration::from_secs(1);

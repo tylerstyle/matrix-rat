@@ -1535,6 +1535,9 @@ pub enum MatrixEvent {
         room_id: String,
         result: Result<String, DateJumpError>,
     },
+    /// The background Matrix worker task panicked and unwound; its `Client` and stores
+    /// have already been dropped and the event channel will close immediately after this.
+    WorkerCrashed,
 }
 
 /// Hand-written so that no message text, no error text (it can name rooms, people
@@ -1584,6 +1587,7 @@ impl MatrixEvent {
             Self::LoggedIn { user_id } => ("LoggedIn", vec![id(user_id)]),
             Self::EarlierStores(count) => ("EarlierStores", vec![Some(count.to_string())]),
             Self::LoggedOut => ("LoggedOut", vec![]),
+            Self::WorkerCrashed => ("WorkerCrashed", vec![]),
             Self::Sync(status) => ("Sync", vec![Some(format!("{status:?}"))]),
             Self::SyncTrouble(trouble) => ("SyncTrouble", vec![Some(format!("{trouble:?}"))]),
             Self::CaughtUp => ("CaughtUp", vec![]),
@@ -2159,6 +2163,31 @@ pub fn spawn_with(
     let worker_fenced = std::sync::Arc::clone(&fenced);
     let worker_notify = std::sync::Arc::clone(&fence_notify);
     let active_guard = WorkerActiveGuard::enter();
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let events_for_supervisor = events.clone();
+        let inner = rt::spawn(crate::crash::supervise_worker_task(async move {
+            let _active_guard = active_guard;
+            Worker {
+                paths,
+                options,
+                commands: command_rx,
+                events,
+                fenced: worker_fenced,
+                fence_notify: worker_notify,
+            }
+            .run()
+            .await;
+        }));
+        rt::spawn(supervise_spawned_worker(
+            inner,
+            events_for_supervisor,
+            || {
+                let _ = crate::crash::record_worker_panic();
+            },
+        ));
+    }
+    #[cfg(target_family = "wasm")]
     rt::spawn(async move {
         let _active_guard = active_guard;
         Worker {
@@ -2180,6 +2209,27 @@ pub fn spawn_with(
         },
         event_rx,
     )
+}
+
+/// Awaits the inner worker task and, if it panicked, records the crash note and emits
+/// [`MatrixEvent::WorkerCrashed`] after the worker (and its `Client`/SQLite stores) has
+/// already finished unwinding (`A4-1`). A clean `Ok(())` exit closes the channel silently.
+#[cfg(not(target_family = "wasm"))]
+async fn supervise_spawned_worker(
+    inner: rt::JoinHandle<()>,
+    events: UnboundedSender<MatrixEvent>,
+    record_panic: impl FnOnce() + Send,
+) {
+    match inner.await {
+        Ok(()) => {}
+        Err(err) if err.is_panic() => {
+            tracing::error!("matrix worker task panicked");
+            record_panic();
+            let _ = events.send(MatrixEvent::WorkerCrashed);
+        }
+        Err(_) => {}
+    }
+    drop(events);
 }
 
 /// The browser's, right after the login screen was asked for: what a login by the
@@ -3175,7 +3225,7 @@ impl Worker {
         );
         let rtc_notify_handler = calls.register_handler();
         let call_relist = relist.clone();
-        let call_member_handler = client.add_event_handler(
+        let call_member_handler = client.event_handler_drop_guard(client.add_event_handler(
             move |ev: matrix_sdk::ruma::serde::Raw<matrix_sdk::ruma::events::AnySyncStateEvent>| {
                 let relist = call_relist.clone();
                 async move {
@@ -3187,11 +3237,11 @@ impl Worker {
                     }
                 }
             },
-        );
+        ));
         let power_events = self.events.clone();
         let manage_refresh = manager.refresh_signal();
         let power_spaces_poke = spaces_poke.clone();
-        let power_handler = client.add_event_handler(
+        let power_handler = client.event_handler_drop_guard(client.add_event_handler(
             move |_ev: matrix_sdk::ruma::events::room::power_levels::SyncRoomPowerLevelsEvent,
                   room: matrix_sdk::Room| {
                 let events = power_events.clone();
@@ -3205,12 +3255,12 @@ impl Worker {
                     }
                 }
             },
-        );
+        ));
         let child_refresh = manager.refresh_signal();
         let child_spaces_poke = spaces_poke.clone();
         // Raw: a room taken out of a space leaves an event with empty content, which
         // the typed event cannot read, and the handler would not be called for it.
-        let space_child_handler = client.add_event_handler(
+        let space_child_handler = client.event_handler_drop_guard(client.add_event_handler(
             move |_ev: matrix_sdk::ruma::serde::Raw<
                 matrix_sdk::ruma::events::space::child::SyncSpaceChildEvent,
             >,
@@ -3222,7 +3272,7 @@ impl Worker {
                     spaces_poke.notify_one();
                 }
             },
-        );
+        ));
         // Member events, read from each sync response as a whole (`people::follow_members`
         // says why). Supervised so a panic logs and respawns with bounded backoff (`A4-5`).
         let mut member_follower = {
@@ -3935,18 +3985,14 @@ impl Worker {
             client.send_queue().set_enabled(false).await;
             let _ = rt::timeout(Duration::from_secs(2), sync.stop()).await;
         }
-        client.remove_event_handler(power_handler);
-        client.remove_event_handler(space_child_handler);
-        client.remove_event_handler(rtc_notify_handler);
-        client.remove_event_handler(call_member_handler);
+        drop(power_handler);
+        drop(space_child_handler);
+        drop(rtc_notify_handler);
+        drop(call_member_handler);
         member_follower.abort_all();
         bridge_tasks.abort_all();
-        for handler in emote_handlers {
-            client.remove_event_handler(handler);
-        }
-        for handler in room_state_handlers {
-            client.remove_event_handler(handler);
-        }
+        drop(emote_handlers);
+        drop(room_state_handlers);
         if matches!(end, SessionEnd::Abandoned) {
             verifier.abandon().await;
         } else {
@@ -4429,17 +4475,18 @@ async fn latest_message(
 fn watch_room_state<Ev>(
     client: &Client,
     refresh: &std::sync::Arc<manage::Refresh>,
-) -> matrix_sdk::event_handler::EventHandlerHandle
+) -> matrix_sdk::event_handler::EventHandlerDropGuard
 where
     Ev: matrix_sdk::event_handler::SyncEvent + serde::de::DeserializeOwned + Send + Sync + 'static,
 {
     let refresh = refresh.clone();
-    client.add_event_handler(move |_ev: Ev, room: matrix_sdk::Room| {
+    let handle = client.add_event_handler(move |_ev: Ev, room: matrix_sdk::Room| {
         let refresh = refresh.clone();
         async move {
             manage::bump_refresh(&refresh, room.room_id().as_str());
         }
-    })
+    });
+    client.event_handler_drop_guard(handle)
 }
 
 /// Whether the room list has had an answer from the server in this state.
@@ -9077,5 +9124,162 @@ mod tests {
         handle.send(MatrixCmd::Shutdown);
         handle.stopped().await;
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `supervise_spawned_worker` records a crash note, emits `MatrixEvent::WorkerCrashed`,
+    /// and closes `events` when the worker task panics — and stays silent on clean `Ok(())`.
+    #[tokio::test]
+    async fn supervise_spawned_worker_emits_worker_crashed_only_on_panic() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // 1. Panicking inner task -> record_panic called + WorkerCrashed + channel closes.
+        let (events_tx, mut events_rx) = unbounded_channel();
+        let recorded = Arc::new(AtomicBool::new(false));
+        let recorded_flag = Arc::clone(&recorded);
+        let worker_events = events_tx.clone();
+        let inner = rt::spawn(async move {
+            let _hold = worker_events;
+            panic!("synthetic worker panic");
+        });
+        supervise_spawned_worker(inner, events_tx, move || {
+            recorded_flag.store(true, Ordering::SeqCst);
+        })
+        .await;
+        assert!(recorded.load(Ordering::SeqCst), "panic must be recorded");
+        assert!(matches!(
+            events_rx.recv().await,
+            Some(MatrixEvent::WorkerCrashed)
+        ));
+        assert!(
+            events_rx.recv().await.is_none(),
+            "event channel must close right after WorkerCrashed"
+        );
+
+        // 2. Clean Ok(()) exit -> record_panic NOT called, NO WorkerCrashed, channel closes.
+        let (events_tx, mut events_rx) = unbounded_channel();
+        let recorded = Arc::new(AtomicBool::new(false));
+        let recorded_flag = Arc::clone(&recorded);
+        let worker_events = events_tx.clone();
+        let inner = rt::spawn(async move {
+            let _hold = worker_events;
+        });
+        supervise_spawned_worker(inner, events_tx, move || {
+            recorded_flag.store(true, Ordering::SeqCst);
+        })
+        .await;
+        assert!(
+            !recorded.load(Ordering::SeqCst),
+            "clean exit must not record a worker panic"
+        );
+        assert!(
+            events_rx.recv().await.is_none(),
+            "clean exit must close events without WorkerCrashed"
+        );
+    }
+
+    /// Unwinding a task that owns session managers and event handler drop guards drops
+    /// `Client` (no `Calls` handler `Arc` cycle) and aborts every background task so
+    /// `events` closes immediately without calling `.stop()` (`A4-1`).
+    #[tokio::test]
+    async fn worker_unwind_drops_client_and_closes_events_without_calling_stop() {
+        let client = Client::builder()
+            .homeserver_url("http://127.0.0.1:1")
+            .build()
+            .await
+            .unwrap();
+        let weak_client = client.downgrade();
+        let (events_tx, mut events_rx) = unbounded_channel();
+
+        let task = rt::spawn(async move {
+            let (_ignored_tx, ignored) = tokio::sync::watch::channel(safety::IgnoredSet::default());
+            let own_refresh = std::sync::Arc::new(tokio::sync::watch::Sender::new(0u64));
+            let own_room_names = people::OwnRoomNames::default();
+            let left = left::LeftRooms::default();
+            let notification_settings = client.notification_settings().await;
+            let space_service =
+                std::sync::Arc::new(matrix_sdk_ui::spaces::SpaceService::new(client.clone()).await);
+            let people = people::People::start(
+                client.clone(),
+                events_tx.clone(),
+                own_refresh.clone(),
+                own_room_names.clone(),
+                left.clone(),
+            );
+            let relist = std::sync::Arc::new(tokio::sync::Notify::new());
+            let manager = manage::Manager::new(
+                client.clone(),
+                events_tx.clone(),
+                own_room_names.clone(),
+                people.sync_poke(),
+                own_refresh.clone(),
+                left.clone(),
+                notification_settings.clone(),
+                relist,
+                std::sync::Arc::clone(&space_service),
+            );
+            let manage_refresh = manager.refresh_signal();
+
+            let _timelines = rooms::Timelines::new(
+                client.clone(),
+                events_tx.clone(),
+                ignored.clone(),
+                own_refresh.subscribe(),
+                own_room_names,
+                left.clone(),
+            );
+            let _people = people;
+            let _manager = manager;
+            let calls = calls::Calls::new(
+                client.clone(),
+                events_tx.clone(),
+                ignored.clone(),
+                left.clone(),
+                true,
+                notification_settings,
+            );
+            let _rtc_guard = calls.register_handler();
+            let emote_mgr = emotes::EmoteManager::new(
+                client.clone(),
+                events_tx.clone(),
+                left.clone(),
+                space_service,
+                manage_refresh.clone(),
+            );
+            let _emote_guards = emote_mgr.register_handlers(&client);
+            let _state_guard = watch_room_state::<
+                matrix_sdk::ruma::events::room::name::SyncRoomNameEvent,
+            >(&client, &manage_refresh);
+            let _agent = agent::Agent::new(client.clone(), events_tx.clone(), ignored, left);
+
+            // Simulate an unexpected panic in the session loop — `.stop()` is never called.
+            panic!("simulated mid-session unwind");
+        });
+
+        let join_err = task.await.expect_err("task should panic");
+        assert!(join_err.is_panic());
+
+        // Drain any initial event (`OwnProfile`) until EOF; must close promptly.
+        let closed = rt::timeout(Duration::from_secs(3), async {
+            while events_rx.recv().await.is_some() {}
+        })
+        .await;
+        assert!(
+            closed.is_ok(),
+            "all background tasks holding events_tx must abort on unwind"
+        );
+
+        // Give aborted tasks a brief turn to release their dropped futures and `Client` clones.
+        let released = rt::timeout(Duration::from_secs(3), async {
+            while weak_client.get().is_some() {
+                tokio::task::yield_now().await;
+                rt::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            released.is_ok(),
+            "Client must drop on unwind with zero Arc cycle in event handlers"
+        );
     }
 }
