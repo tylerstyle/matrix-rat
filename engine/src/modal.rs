@@ -3029,7 +3029,9 @@ pub(crate) mod tests {
             Modal::Threads(threads),
             Modal::Keywords(keywords),
             Modal::Identities(crate::identity::IdentitiesPopup::new()),
-            Modal::Doctor(crate::doctor::Popup::new(&crate::doctor::sample())),
+            Modal::Doctor(Box::new(
+                crate::doctor::Popup::new(&crate::doctor::sample()),
+            )),
             Modal::Collect(crate::app::collect::Popup::Archive(
                 crate::app::collect::ArchivePopup {
                     room_id: "!secret-room:example.org".into(),
@@ -3082,6 +3084,18 @@ pub(crate) mod tests {
             Modal::Toast(ToastPopup {
                 text: "alice said a secret thing that did not fit on one row".into(),
             }),
+            Modal::CrashNote(CrashNotePopup::new(
+                crate::crash::CrashNote::parse(&crate::crash::format_note(
+                    crate::platform::Platform::Terminal,
+                    crate::crash::CrashPart::Ui,
+                    Some("717c556 (release)"),
+                    Some("x86_64-unknown-linux-gnu"),
+                    Some("engine/src/ui/timeline.rs"),
+                    Some(412),
+                    Some(1_797_430_925),
+                ))
+                .expect("valid crash note fixture"),
+            )),
         ];
         // A new kind of popup is added above: the names here are all there are.
         let kinds: std::collections::BTreeSet<&str> = popups.iter().map(kind).collect();
@@ -3090,7 +3104,7 @@ pub(crate) mod tests {
     }
 
     /// How many kinds of popup [`kind`] names.
-    const KINDS: usize = 32;
+    const KINDS: usize = 33;
 
     /// The kind of `modal`, matched without a wildcard: a new kind breaks the build here
     /// until [`every_popup`] has one of it (and [`KINDS`] counts it).
@@ -3128,6 +3142,7 @@ pub(crate) mod tests {
             Modal::Collect(_) => "Collect",
             Modal::Gallery(_) => "Gallery",
             Modal::Toast(_) => "Toast",
+            Modal::CrashNote(_) => "CrashNote",
         }
     }
 
