@@ -17,6 +17,8 @@ use p256::ecdsa::{Signature, VerifyingKey};
 use p256::elliptic_curve::Generate;
 use p256::elliptic_curve::sec1::ToSec1Point;
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::TcpStream;
 
 use super::notify::tests::tuwunel_notify;
 use super::*;
@@ -37,7 +39,10 @@ struct Seen {
 /// `busy` asks to wait (429), `unauthorized` and `forbidden` refuse the gateway's
 /// token (401, 403), `broken` fails (500), `moved` points elsewhere (307),
 /// `slow` takes it after half a second, `large` answers with a megabyte, `stall`
-/// answers with as much as the gateway reads of an answer and then nothing more.
+/// answers with as much as the gateway reads of an answer and then nothing more,
+/// `flaky` is unavailable the first time a path is asked (503, try again at once) and
+/// takes it the next, `patient` asks to be left alone for half a minute (429), `dated`
+/// until a date (503).
 struct PushService {
     port: u16,
     seen: Arc<Mutex<Vec<Seen>>>,
@@ -53,11 +58,15 @@ impl PushService {
             let log = Arc::clone(&log);
             async move {
                 let path = uri.path().to_owned();
-                log.lock().unwrap().push(Seen {
-                    path: path.clone(),
-                    headers,
-                    body: body.to_vec(),
-                });
+                let asked = {
+                    let mut log = log.lock().unwrap();
+                    log.push(Seen {
+                        path: path.clone(),
+                        headers,
+                        body: body.to_vec(),
+                    });
+                    log.iter().filter(|seen| seen.path == path).count()
+                };
                 let first = path.trim_start_matches('/').split('/').next().unwrap_or("");
                 match first {
                     "ok" => StatusCode::CREATED.into_response(),
@@ -67,6 +76,19 @@ impl PushService {
                     "unauthorized" => StatusCode::UNAUTHORIZED.into_response(),
                     "forbidden" => StatusCode::FORBIDDEN.into_response(),
                     "broken" => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                    "flaky" if asked == 1 => (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        [(header::RETRY_AFTER, "0")],
+                    )
+                        .into_response(),
+                    "flaky" => StatusCode::CREATED.into_response(),
+                    "patient" => (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "30")])
+                        .into_response(),
+                    "dated" => (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        [(header::RETRY_AFTER, "Wed, 21 Oct 2037 07:28:00 GMT")],
+                    )
+                        .into_response(),
                     "moved" => (
                         StatusCode::TEMPORARY_REDIRECT,
                         [(header::LOCATION, "/ok/elsewhere")],
@@ -154,13 +176,17 @@ struct Running {
 
 impl Running {
     async fn start(allow: Allowlist) -> Self {
+        Self::start_with(allow, Doors::default()).await
+    }
+
+    async fn start_with(allow: Allowlist, doors: Doors) -> Self {
         let key = VapidKey::generate().unwrap();
         let public_key = key.public_key().to_owned();
         let gateway = Arc::new(Gateway::new(key, SUBJECT.to_owned(), allow).unwrap());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-        let done = tokio::spawn(serve(listener, Arc::clone(&gateway), async move {
+        let done = tokio::spawn(serve(listener, Arc::clone(&gateway), doors, async move {
             let _ = stopped.await;
         }));
         Self {
@@ -280,10 +306,13 @@ async fn push_services_answers_map_to_the_rejected_pushkeys() {
 
     let mut paths: Vec<String> = service.seen().into_iter().map(|seen| seen.path).collect();
     paths.sort();
+    // A busy (429) or broken (500) push service is asked twice.
     assert_eq!(
         paths,
         [
             "/broken/1",
+            "/broken/1",
+            "/busy/1",
             "/busy/1",
             "/gone/1",
             "/missing/1",
@@ -303,6 +332,79 @@ async fn push_services_answers_map_to_the_rejected_pushkeys() {
         rejected(&answer),
         std::slice::from_ref(&browsers[1].pushkey)
     );
+}
+
+/// A push service that is busy for a moment gets the message when it is asked again,
+/// after the pause it named; one that asks for a longer pause than a notification has
+/// (or one it does not name in seconds) is not asked again; and the second try is
+/// the same message.
+#[tokio::test]
+async fn a_push_service_busy_for_a_moment_is_asked_once_more() {
+    let service = PushService::start().await;
+    let gateway = Running::start(Allowlist::Local(service.port)).await;
+    let browsers: Vec<Browser> = (0..3).map(|_| Browser::new()).collect();
+    let devices = json!([
+        browsers[0].device(&service.endpoint("flaky/1")),
+        browsers[1].device(&service.endpoint("patient/1")),
+        browsers[2].device(&service.endpoint("dated/1")),
+    ]);
+    let began = std::time::Instant::now();
+    let (status, answer) = gateway.post(&tuwunel_notify(devices)).await;
+    assert_eq!((status, rejected(&answer)), (200, Vec::<String>::new()));
+    assert!(began.elapsed() < RETRY_MAX, "{:?}", began.elapsed());
+    let seen = service.seen();
+    let flaky: Vec<&Seen> = seen.iter().filter(|seen| seen.path == "/flaky/1").collect();
+    assert_eq!(flaky.len(), 2);
+    assert_eq!(
+        browsers[0].read(&flaky[0].body),
+        browsers[0].read(&flaky[1].body)
+    );
+    // Neither a long pause nor one that is not a number of seconds is guessed at.
+    for left_alone in ["/patient/1", "/dated/1"] {
+        let asked = seen.iter().filter(|seen| seen.path == left_alone).count();
+        assert_eq!(asked, 1, "{left_alone}");
+    }
+}
+
+/// A push service that cannot be reached is worth one more try (nothing was sent);
+/// one that took the message and did not answer in time is not (it may show it, and a
+/// second try would show it twice).
+#[tokio::test]
+async fn an_unreachable_push_service_is_worth_a_retry_and_a_late_one_is_not() {
+    let key = VapidKey::generate().unwrap();
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_millis(300))
+        .build()
+        .unwrap();
+    let browser = Browser::new();
+    let message = Message {
+        payload: b"{}",
+        topic: None,
+        urgent: false,
+    };
+    let subscription = |port: u16| {
+        let device = browser.device(&format!("http://127.0.0.1:{port}/ok/1"));
+        Subscription::of(
+            APP_ID,
+            device["pushkey"].as_str().unwrap(),
+            Some(device["data"].clone()),
+            Allowlist::Local(port),
+        )
+        .unwrap()
+    };
+    // Nobody listens on this port any more.
+    let gone = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = gone.local_addr().unwrap().port();
+    drop(gone);
+    let outcome = deliver::send(&http, &key, SUBJECT, &subscription(port), &message).await;
+    assert_eq!(outcome, Outcome::Busy(None));
+    // This one takes the connection and the message and never answers.
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = silent.local_addr().unwrap().port();
+    let outcome = deliver::send(&http, &key, SUBJECT, &subscription(port), &message).await;
+    assert_eq!(outcome, Outcome::Failed);
+    drop(silent);
 }
 
 /// A push service that refuses the gateway's token (a wrong key file) costs nobody
@@ -720,6 +822,162 @@ async fn what_the_headers_refuse_waits_for_no_turn() {
     let response = waiting.await.unwrap().unwrap();
     assert_eq!(response.status().as_u16(), 200);
     assert_eq!(service.seen().len(), 1);
+}
+
+/// Whether the other side has closed `stream` (or reset it) within `limit`: it reads
+/// to its end in time.
+async fn closed_within(stream: &mut TcpStream, limit: Duration) -> bool {
+    let mut read = Vec::new();
+    tokio::time::timeout(limit, stream.read_to_end(&mut read))
+        .await
+        .is_ok()
+}
+
+/// A client that never finishes its request's headers, and one that sends nothing, are
+/// closed once the header time is up: what the internet holds open costs a place for
+/// a while, not for good. A connection carries one request: its answer says
+/// `Connection: close`, and the connection is closed after it at once.
+#[tokio::test]
+async fn unfinished_headers_are_closed_in_time_and_a_connection_carries_one_request() {
+    let service = PushService::start().await;
+    let doors = Doors {
+        connections: 8,
+        header: Duration::from_secs(1),
+    };
+    let gateway = Running::start_with(Allowlist::Local(service.port), doors).await;
+    let address = gateway.base.trim_start_matches("http://").to_owned();
+    let mut unfinished = TcpStream::connect(&address).await.unwrap();
+    unfinished
+        .write_all(format!("POST {NOTIFY_PATH} HTTP/1.1\r\nHost: gateway\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut silent = TcpStream::connect(&address).await.unwrap();
+    // Asked for one more, the connection is closed all the same, well before the
+    // header time is up.
+    let mut answered = TcpStream::connect(&address).await.unwrap();
+    answered
+        .write_all(b"GET /nothing HTTP/1.1\r\nHost: gateway\r\n\r\nGET /more HTTP/1.1\r\n")
+        .await
+        .unwrap();
+    let mut answer = Vec::new();
+    tokio::time::timeout(
+        Duration::from_millis(500),
+        answered.read_to_end(&mut answer),
+    )
+    .await
+    .expect("closed after one answer")
+    .unwrap();
+    let answer = String::from_utf8_lossy(&answer).to_ascii_lowercase();
+    assert!(answer.starts_with("http/1.1 404"), "{answer}");
+    assert!(answer.contains("connection: close"), "{answer}");
+    assert_eq!(answer.matches("http/1.1").count(), 1, "{answer}");
+    for stream in [&mut unfinished, &mut silent] {
+        assert!(closed_within(stream, Duration::from_secs(3)).await);
+    }
+    // And the gateway serves as before.
+    let browser = Browser::new();
+    let notify = tuwunel_notify(json!([browser.device(&service.endpoint("ok/1"))]));
+    let (status, answer) = gateway.post(&notify).await;
+    assert_eq!((status, rejected(&answer)), (200, Vec::<String>::new()));
+}
+
+/// Beyond the cap, a connection is closed at once; those let in are closed when their
+/// header time is up; then a notification gets through as before.
+#[tokio::test]
+async fn connections_beyond_the_cap_are_closed_and_a_notification_still_gets_through() {
+    let service = PushService::start().await;
+    let doors = Doors {
+        connections: 8,
+        header: Duration::from_millis(1500),
+    };
+    let gateway = Running::start_with(Allowlist::Local(service.port), doors).await;
+    let address = gateway.base.trim_start_matches("http://").to_owned();
+    let mut held = Vec::new();
+    for _ in 0..doors.connections + 50 {
+        let mut stream = TcpStream::connect(&address).await.unwrap();
+        // Refused already, the write may fail: the read below says.
+        let _ = stream
+            .write_all(format!("POST {NOTIFY_PATH} HTTP/1.1\r\n").as_bytes())
+            .await;
+        held.push(stream);
+    }
+    let soon = futures::future::join_all(
+        held.iter_mut()
+            .map(|stream| closed_within(stream, Duration::from_millis(500))),
+    )
+    .await;
+    let closed_at_once = soon.iter().filter(|closed| **closed).count();
+    assert_eq!(closed_at_once, 50, "{soon:?}");
+    let later = futures::future::join_all(
+        held.iter_mut()
+            .map(|stream| closed_within(stream, Duration::from_secs(5))),
+    )
+    .await;
+    assert!(later.iter().all(|closed| *closed), "{later:?}");
+    let browser = Browser::new();
+    let notify = tuwunel_notify(json!([browser.device(&service.endpoint("ok/1"))]));
+    let (status, answer) = gateway.post(&notify).await;
+    assert_eq!((status, rejected(&answer)), (200, Vec::<String>::new()));
+}
+
+/// Bodies that are slow to come hold no turn of a notification: one that comes whole
+/// is served at once while every turn's worth of them trickles.
+#[tokio::test]
+async fn slow_bodies_hold_no_turn_of_a_notification() {
+    let service = PushService::start().await;
+    let gateway = Running::start(Allowlist::Local(service.port)).await;
+    let address = gateway.base.trim_start_matches("http://").to_owned();
+    let mut trickling = Vec::new();
+    for _ in 0..MAX_NOTIFIES {
+        let mut stream = TcpStream::connect(&address).await.unwrap();
+        let head = format!(
+            "POST {NOTIFY_PATH} HTTP/1.1\r\nHost: gateway\r\nContent-Type: application/json\r\n\
+             Content-Length: 1000\r\n\r\n{{\"notif"
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        trickling.push(stream);
+    }
+    // They have all reached the handler.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let browser = Browser::new();
+    let notify = tuwunel_notify(json!([browser.device(&service.endpoint("ok/1"))]));
+    let (status, answer) = tokio::time::timeout(Duration::from_secs(3), gateway.post(&notify))
+        .await
+        .expect("a whole notification waited behind bodies that trickle");
+    assert_eq!((status, rejected(&answer)), (200, Vec::<String>::new()));
+    assert_eq!(service.seen().len(), 1);
+    drop(trickling);
+}
+
+/// Taking a connection that fails for a moment (it went before it was taken, too
+/// many files are open) is tried again; a failure of the listener itself ends the
+/// gateway, so that its service manager starts it anew.
+#[test]
+fn a_failing_listener_ends_the_gateway_and_a_passing_trouble_does_not() {
+    use std::io::{Error, ErrorKind};
+    for passing_trouble in [
+        Error::from(ErrorKind::ConnectionAborted),
+        Error::from(ErrorKind::ConnectionReset),
+        Error::from(ErrorKind::Interrupted),
+        Error::from_raw_os_error(libc::EMFILE),
+        Error::from_raw_os_error(libc::ENFILE),
+        Error::from_raw_os_error(libc::ENOBUFS),
+        Error::from_raw_os_error(libc::ENOMEM),
+        Error::from_raw_os_error(libc::ECONNABORTED),
+        Error::from_raw_os_error(libc::EPROTO),
+        Error::from_raw_os_error(libc::ENETUNREACH),
+    ] {
+        assert!(passing(&passing_trouble), "{passing_trouble:?}");
+    }
+    for failure in [
+        Error::from_raw_os_error(libc::EBADF),
+        Error::from_raw_os_error(libc::EINVAL),
+        Error::from_raw_os_error(libc::ENOTSOCK),
+        Error::from_raw_os_error(libc::EFAULT),
+        Error::other("the listener broke"),
+    ] {
+        assert!(!passing(&failure), "{failure:?}");
+    }
 }
 
 /// A server that fails ends `run` with an error, so that the service manager starts the

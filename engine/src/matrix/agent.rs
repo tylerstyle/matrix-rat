@@ -46,6 +46,26 @@ pub const WATCH_TAIL: usize = 100;
 /// how long (well within the time a `listen` waits to be let in).
 const WATCH_LOAD_PAGES: usize = 3;
 const WATCH_LOAD_BUDGET: Duration = Duration::from_secs(10);
+/// How many of a timeline's newest items are looked at for its newest messages. They
+/// are among them unless nearly all of the room's last items are something else (who
+/// joined, what was set, the days); what a long timeline holds before them is not
+/// looked at, so a look costs the same on a watch's first day and after weeks.
+const SCAN: usize = 10 * WATCH_TAIL;
+/// How much of a room's timeline a watch keeps: a live timeline holds all that comes
+/// while it is open, and `serve` runs for weeks.
+#[derive(Clone, Copy)]
+struct Keep {
+    /// Once the timeline holds more items than this (and more than twice what it held
+    /// when it was opened), it is let go of and opened anew.
+    items: usize,
+    /// How long the room is not followed in between: the SDK trims what it keeps of
+    /// a room to its newest part once nothing follows the room.
+    pause: Duration,
+}
+const WATCH_KEEP: Keep = Keep {
+    items: 2 * SCAN,
+    pause: Duration::from_secs(1),
+};
 /// Rooms watched at once.
 pub const MAX_WATCHED: usize = 16;
 /// Sends and reads running at once.
@@ -434,7 +454,23 @@ async fn watch_room(
     room: Room,
     room_id: String,
     events: UnboundedSender<MatrixEvent>,
+    ignored: watch::Receiver<IgnoredSet>,
+) {
+    watch_room_keeping(room, room_id, events, ignored, WATCH_KEEP, || {}).await;
+}
+
+/// [`watch_room`], keeping `keep` of the room's timeline: one that has grown beyond it
+/// is let go of, and after a pause the room is followed in a new one. Nothing is
+/// missed meanwhile: the new timeline holds the room's newest messages, and `serve`
+/// tells apart what it has told already from what is new. `opening` is called before
+/// each timeline is opened.
+async fn watch_room_keeping(
+    room: Room,
+    room_id: String,
+    events: UnboundedSender<MatrixEvent>,
     mut ignored: watch::Receiver<IgnoredSet>,
+    keep: Keep,
+    mut opening: impl FnMut(),
 ) {
     let ended = |reason: &str| {
         let _ = events.send(MatrixEvent::Agent(AgentEvent::WatchEnded {
@@ -442,13 +478,39 @@ async fn watch_room(
             reason: reason.to_owned(),
         }));
     };
-    let timeline = match open(&room).await {
-        Ok(timeline) => timeline,
-        Err(err) => {
-            tracing::warn!(why = %logsafe::kind_any(&err), "agent: could not watch a room");
-            return ended(&format!("{err:#}"));
-        }
+    let tell = |messages| {
+        events
+            .send(MatrixEvent::Agent(AgentEvent::Watched {
+                room_id: room_id.clone(),
+                messages,
+            }))
+            .is_ok()
     };
+    loop {
+        opening();
+        match watch_timeline(&room, &mut ignored, keep.items, &tell).await {
+            Ok(Followed::Grown) => {}
+            Ok(Followed::Ended) => return ended("the room's messages are no longer followed"),
+            Ok(Followed::Gone) => return,
+            Err(err) => {
+                tracing::warn!(why = %logsafe::kind_any(&err), "agent: could not watch a room");
+                return ended(&format!("{err:#}"));
+            }
+        }
+        tracing::debug!("agent: a watched room's timeline is opened anew");
+        rt::sleep(keep.pause).await;
+    }
+}
+
+/// Follows `room` in a timeline of its own (see [`follow`]) until it ends, nobody
+/// listens, or it holds more than `keep` items. The timeline is let go of on return.
+async fn watch_timeline(
+    room: &Room,
+    ignored: &mut watch::Receiver<IgnoredSet>,
+    keep: usize,
+    tell: impl FnMut(Vec<Msg>) -> bool,
+) -> Result<Followed> {
+    let timeline = open(room).await?;
     let own = room.own_user_id().to_owned();
     let (mut items, changes) = timeline.subscribe().await;
     pin_mut!(changes);
@@ -495,29 +557,41 @@ async fn watch_room(
             diff.apply(&mut items);
         }
     }
-    let tell = |messages| {
-        events
-            .send(MatrixEvent::Agent(AgentEvent::Watched {
-                room_id: room_id.clone(),
-                messages,
-            }))
-            .is_ok()
-    };
-    if follow(items, changes, &own, &mut ignored, tell).await {
-        ended("the room's messages are no longer followed");
-    }
+    let keep = kept(keep, items.len());
+    Ok(follow(items, changes, &own, ignored, keep, tell).await)
+}
+
+/// How many items a timeline opened with `opened` of them may grow to before it is let
+/// go of: `keep`, or twice what it was opened with. A timeline the SDK opens with much
+/// of the room in it (while something else follows the room, its cache is not
+/// trimmed) is not opened anew at once again.
+fn kept(keep: usize, opened: usize) -> usize {
+    keep.max(opened.saturating_mul(2))
+}
+
+/// How following a watched room's timeline came to an end.
+#[derive(Debug, PartialEq, Eq)]
+enum Followed {
+    /// The timeline's changes ended: the room can no longer be followed.
+    Ended,
+    /// What is told is no longer taken, or the session is over.
+    Gone,
+    /// The timeline holds more items than a watch keeps.
+    Grown,
 }
 
 /// Tells (`tell`) the newest messages among `items` now, and again whenever
-/// `changes` or the ignore list change them, until the changes end (`true`) or what
-/// is told is no longer taken (`false`).
+/// `changes` or the ignore list change them, until the changes end, what is told is no
+/// longer taken, or `items` holds more than `keep` (what is told then is what it held
+/// at that point; the changes not taken in go with the timeline).
 async fn follow(
     mut items: Vector<Arc<TimelineItem>>,
     mut changes: impl Stream<Item = Vec<VectorDiff<Arc<TimelineItem>>>> + Unpin,
     own: &UserId,
     ignored: &mut watch::Receiver<IgnoredSet>,
+    keep: usize,
     mut tell: impl FnMut(Vec<Msg>) -> bool,
-) -> bool {
+) -> Followed {
     // What was told last. Most changes of a timeline change no message as it is
     // handed out (a read receipt, a date divider, an ignored user who said nothing
     // here): those are not told.
@@ -528,23 +602,27 @@ async fn follow(
         let newest = messages(&items, own, &ignored.borrow(), WATCH_TAIL);
         if told.as_ref() != Some(&newest) {
             if !tell(newest.clone()) {
-                return false;
+                return Followed::Gone;
             }
             told = Some(newest);
         }
         if ended {
-            return true;
+            return Followed::Ended;
+        }
+        if items.len() > keep {
+            return Followed::Grown;
         }
         tokio::select! {
             diffs = changes.next() => {
                 let Some(diffs) = diffs else {
-                    return true;
+                    return Followed::Ended;
                 };
                 for diff in diffs {
                     diff.apply(&mut items);
                 }
-                // What came meanwhile is taken in with it: one look for all of it.
-                loop {
+                // What came meanwhile is taken in with it: one look for all of it,
+                // up to what a watch keeps.
+                while items.len() <= keep {
                     match changes.next().now_or_never() {
                         Some(Some(diffs)) => {
                             for diff in diffs {
@@ -561,7 +639,7 @@ async fn follow(
             }
             changed = ignored.changed() => {
                 if changed.is_err() {
-                    return false;
+                    return Followed::Gone;
                 }
             }
         }
@@ -586,7 +664,10 @@ pub(super) fn messages(
 ) -> Vec<Msg> {
     let now = crate::time::Zone::Local.now();
     let mut left_out = 0usize;
-    let mut messages: Vec<Msg> = events_once(items)
+    // The newest [`SCAN`] items, oldest first, without walking the rest.
+    let mut newest: Vec<&Arc<TimelineItem>> = items.iter().rev().take(SCAN).collect();
+    newest.reverse();
+    let mut messages: Vec<Msg> = events_once(newest)
         .into_iter()
         .rev()
         .filter_map(|item| {
@@ -650,7 +731,9 @@ pub(super) fn messages(
 /// decryption reaches the copy the SDK finds first; the app keeps them the same way
 /// (`convert::EventDedup`). Told twice, the stale copy would pass for a message changed
 /// back, and the trailing one for a message that is new.
-fn events_once(items: &Vector<Arc<TimelineItem>>) -> Vec<&TimelineItem> {
+fn events_once<'a>(
+    items: impl IntoIterator<Item = &'a Arc<TimelineItem>>,
+) -> Vec<&'a TimelineItem> {
     let mut events: Vec<&TimelineItem> = Vec::new();
     let mut at: HashMap<&EventId, usize> = HashMap::new();
     for item in items {
@@ -1156,6 +1239,14 @@ mod tests {
     async fn room_holding(
         events: Vec<serde_json::Value>,
     ) -> (crate::matrix::spaces::fake::Server, Room) {
+        room_answering(events, Box::new(|_| None)).await
+    }
+
+    /// [`room_holding`], on a server where `answer` has the first say on every request.
+    async fn room_answering(
+        events: Vec<serde_json::Value>,
+        answer: crate::matrix::spaces::fake::Answer,
+    ) -> (crate::matrix::spaces::fake::Server, Room) {
         use matrix_sdk::authentication::SessionTokens;
         use matrix_sdk::authentication::matrix::MatrixSession;
         use matrix_sdk::config::SyncSettings;
@@ -1171,7 +1262,7 @@ mod tests {
             ] },
             "timeline": { "events": events, "limited": false },
         });
-        let server = fake::Server::start(json!({ "join": { SAID: room } })).await;
+        let server = fake::Server::answering(json!({ "join": { SAID: room } }), answer).await;
         let client = Client::builder()
             .homeserver_url(&server.url)
             .build()
@@ -1363,9 +1454,178 @@ mod tests {
             told.push(messages);
             true
         };
-        assert!(follow(Vector::new(), changes, &own, &mut ignored, tell).await);
+        assert_eq!(
+            follow(Vector::new(), changes, &own, &mut ignored, usize::MAX, tell).await,
+            Followed::Ended
+        );
         let told: Vec<_> = told.iter().map(|messages| said(messages)).collect();
         assert_eq!(told, [vec![], vec![("$a", "hello")]]);
+    }
+
+    /// A timeline is kept to twice what it was opened with, and so much as can be
+    /// counted at most.
+    #[test]
+    fn a_timeline_is_kept_to_twice_what_it_was_opened_with() {
+        assert_eq!(kept(2000, 10), 2000);
+        assert_eq!(kept(2000, 1500), 3000);
+        assert_eq!(kept(2000, usize::MAX), usize::MAX);
+    }
+
+    /// Of a timeline that holds more than a look takes in, only its newest part is
+    /// looked at: a look costs the same after weeks of a watch as on its first day.
+    #[tokio::test]
+    async fn only_the_newest_part_of_a_long_timeline_is_looked_at() {
+        let event = |items: Vector<Arc<TimelineItem>>| {
+            items
+                .into_iter()
+                .find(|item| item.as_event().is_some())
+                .expect("an event")
+        };
+        let old = event(shown(&[("$old", "long ago")]).await);
+        let new = event(shown(&[("$new", "now")]).await);
+        let own = UserId::parse(crate::matrix::spaces::fake::ME).unwrap();
+        let none = IgnoredSet::default();
+        // A message, and after it the newest SCAN items (here one event shown over
+        // and over, which counts once).
+        let mut items = Vector::new();
+        items.push_back(old.clone());
+        for _ in 0..SCAN {
+            items.push_back(new.clone());
+        }
+        assert_eq!(
+            said(&messages(&items, &own, &none, WATCH_TAIL)),
+            [("$new", "now")]
+        );
+        // One item less after it, and it is among what is looked at.
+        items.pop_back();
+        assert_eq!(
+            said(&messages(&items, &own, &none, WATCH_TAIL)),
+            [("$old", "long ago"), ("$new", "now")]
+        );
+    }
+
+    /// A watched timeline that has grown beyond what a watch keeps is let go of: what
+    /// it held then is told, and what else came is not taken in (the new timeline
+    /// has it).
+    #[tokio::test]
+    async fn a_timeline_that_has_grown_beyond_what_a_watch_keeps_is_let_go_of() {
+        let item = shown(&[("$a", "hello")])
+            .await
+            .into_iter()
+            .find(|item| item.as_event().is_some())
+            .expect("an event");
+        let (_ignore, mut ignored) = watch::channel(IgnoredSet::default());
+        let own = UserId::parse(crate::matrix::spaces::fake::ME).unwrap();
+        // Ten thousand changes are there at once, each an item more.
+        let taken = std::cell::Cell::new(0usize);
+        let changes = futures::stream::iter((0..10_000).map(|_| {
+            vec![VectorDiff::PushBack {
+                value: item.clone(),
+            }]
+        }))
+        .inspect(|_| taken.set(taken.get() + 1));
+        let mut told = Vec::new();
+        let tell = |messages| {
+            told.push(messages);
+            true
+        };
+        let followed = follow(Vector::new(), changes, &own, &mut ignored, 50, tell).await;
+        assert_eq!(followed, Followed::Grown);
+        assert_eq!(taken.get(), 51, "taken in beyond what is kept");
+        let told: Vec<_> = told.iter().map(|messages| said(messages)).collect();
+        assert_eq!(told, [vec![], vec![("$a", "hello")]]);
+    }
+
+    /// A watched room whose timeline grew beyond what the watch keeps is followed in a
+    /// new timeline, and what comes after that is told as before.
+    #[tokio::test]
+    async fn a_watched_room_whose_timeline_grew_is_followed_in_a_new_one() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use matrix_sdk::config::SyncSettings;
+
+        use crate::matrix::spaces::fake::{Answer, Reply, Request};
+
+        const BOB: &str = "@bob:localhost";
+        // Each sync after the first brings twenty more messages of Bob's.
+        let syncs = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&syncs);
+        let answer: Answer = Box::new(move |request: &Request| {
+            if !request.path.ends_with("/sync") || !request.query.contains("since=") {
+                return None;
+            }
+            let at = counted.fetch_add(1, Ordering::SeqCst) as u64;
+            let events: Vec<_> = (0..20u64)
+                .map(|n| text_event(&format!("$m{at}-{n}"), BOB, "more", 100 + at * 20 + n))
+                .collect();
+            let sync = serde_json::json!({
+                "next_batch": format!("s{}", at + 2),
+                "rooms": { "join": { SAID: { "timeline": { "events": events, "limited": false } } } },
+            });
+            Some(Reply::Json(sync.to_string()))
+        });
+        let (_server, room) =
+            room_answering(vec![text_event("$a", BOB, "hello", 10)], answer).await;
+        let (events, mut told) = unbounded_channel();
+        let (_ignore, ignored) = watch::channel(IgnoredSet::default());
+        let opened = Arc::new(AtomicUsize::new(0));
+        let opening = {
+            let opened = Arc::clone(&opened);
+            move || {
+                opened.fetch_add(1, Ordering::SeqCst);
+            }
+        };
+        // It keeps less than one sync brings.
+        let keep = Keep {
+            items: 2,
+            pause: Duration::from_millis(50),
+        };
+        let watching = tokio::spawn(watch_room_keeping(
+            room.clone(),
+            SAID.to_owned(),
+            events,
+            ignored,
+            keep,
+            opening,
+        ));
+        /// The next list of messages told that ends with `event_id`.
+        async fn until_told(told: &mut UnboundedReceiver<MatrixEvent>, event_id: &str) -> Vec<Msg> {
+            loop {
+                match next(told).await {
+                    AgentEvent::Watched { messages, .. }
+                        if messages
+                            .last()
+                            .is_some_and(|last| last.event_id == event_id) =>
+                    {
+                        return messages;
+                    }
+                    AgentEvent::Watched { .. } => {}
+                    other => panic!("not watched: {other:?}"),
+                }
+            }
+        }
+        until_told(&mut told, "$a").await;
+        assert_eq!(opened.load(Ordering::SeqCst), 1);
+        room.client()
+            .sync_once(SyncSettings::default())
+            .await
+            .unwrap();
+        until_told(&mut told, "$m0-19").await;
+        for _ in 0..500 {
+            if opened.load(Ordering::SeqCst) >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(opened.load(Ordering::SeqCst) >= 2, "never opened anew");
+        room.client()
+            .sync_once(SyncSettings::default())
+            .await
+            .unwrap();
+        let messages = until_told(&mut told, "$m1-19").await;
+        assert!(messages.iter().any(|message| message.event_id == "$m1-0"));
+        assert!(!watching.is_finished());
+        watching.abort();
     }
 
     // ----- against a real homeserver ----------------------------------------------------

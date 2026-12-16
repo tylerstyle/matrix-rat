@@ -269,6 +269,10 @@ pub enum Outcome {
     Gone,
     /// It did not get through this time: counted and logged, the pusher stays.
     Failed,
+    /// It did not get through, and trying once more soon may help: the push service
+    /// was busy or failed (429, 5xx), or could not be reached. With the pause it asked
+    /// for (`Retry-After` in seconds), if it named one.
+    Busy(Option<Duration>),
 }
 
 /// What goes into one message: the payload (JSON, not yet encrypted), its topic, and
@@ -324,13 +328,24 @@ pub async fn send(
         Ok(response) => response,
         Err(err) => {
             tracing::warn!(service, why = %logsafe::kind(&err), "push gateway: no answer from the push service");
-            return Outcome::Failed;
+            // Not reached, it has nothing: worth another try. One that took the
+            // message and did not answer in time may show it, and a second try
+            // would show it twice.
+            return if err.is_connect() {
+                Outcome::Busy(None)
+            } else {
+                Outcome::Failed
+            };
         }
     };
     let status = response.status();
+    let wait = retry_after(response.headers());
     drain(response).await;
-    let outcome = outcome(status);
-    if outcome == Outcome::Failed {
+    let outcome = match outcome(status) {
+        Outcome::Busy(_) => Outcome::Busy(wait),
+        outcome @ (Outcome::Delivered | Outcome::Gone | Outcome::Failed) => outcome,
+    };
+    if matches!(outcome, Outcome::Failed | Outcome::Busy(_)) {
         tracing::warn!(
             service,
             status = status.as_u16(),
@@ -338,6 +353,20 @@ pub async fn send(
         );
     }
     outcome
+}
+
+/// The pause an answer asks for before the next try: `Retry-After` in seconds. One
+/// that is there and is not a number of seconds that can be counted (a date, a number
+/// beyond any clock, anything else) asks for an unknown pause: taken for longer than
+/// any retry waits, so that the push service is not asked again too soon.
+pub fn retry_after(headers: &header::HeaderMap) -> Option<Duration> {
+    let asked = headers.get(header::RETRY_AFTER)?;
+    let seconds = asked.to_str().ok().map(str::trim);
+    Some(
+        seconds
+            .and_then(|seconds| seconds.parse::<u64>().ok())
+            .map_or(Duration::MAX, Duration::from_secs),
+    )
 }
 
 /// What an answer of a push service means for the pusher. A redirect is not followed
@@ -349,11 +378,16 @@ pub async fn send(
 /// one wrong key file would have the homeserver delete every user's pusher at once.
 /// They count as failures, and the pushers stay until the key is right again (the
 /// browser app registers its pusher anew on each start in any case).
+///
+/// A busy push service (429) and one that failed (5xx) may take the message when
+/// asked again (`Busy`).
 pub fn outcome(status: StatusCode) -> Outcome {
     if status.is_success() {
         Outcome::Delivered
     } else if matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE) {
         Outcome::Gone
+    } else if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+        Outcome::Busy(None)
     } else {
         Outcome::Failed
     }
@@ -659,12 +693,50 @@ mod tests {
                 Outcome::Gone
             );
         }
-        for status in [301, 307, 400, 401, 403, 413, 429, 500, 502, 503] {
+        for status in [301, 307, 400, 401, 403, 413] {
             assert_eq!(
                 outcome(StatusCode::from_u16(status).unwrap()),
                 Outcome::Failed,
                 "{status}"
             );
         }
+        for status in [429, 500, 502, 503, 504] {
+            assert_eq!(
+                outcome(StatusCode::from_u16(status).unwrap()),
+                Outcome::Busy(None),
+                "{status}"
+            );
+        }
+    }
+
+    /// The pause a push service asks for is read in seconds; anything else names none.
+    #[test]
+    fn the_pause_a_push_service_asks_for_is_read_in_seconds() {
+        let asked = |value: &str| {
+            let mut headers = header::HeaderMap::new();
+            headers.insert(header::RETRY_AFTER, value.parse().unwrap());
+            retry_after(&headers)
+        };
+        assert_eq!(asked("0"), Some(Duration::ZERO));
+        assert_eq!(asked("3"), Some(Duration::from_secs(3)));
+        assert_eq!(asked(" 120 "), Some(Duration::from_secs(120)));
+        // Asked for a pause that cannot be told: longer than any retry waits.
+        for unknown in [
+            "Wed, 21 Oct 2015 07:28:00 GMT",
+            "-1",
+            "1.5",
+            "99999999999999999999999",
+            "",
+        ] {
+            assert_eq!(asked(unknown), Some(Duration::MAX), "{unknown}");
+        }
+        let mut headers = header::HeaderMap::new();
+        headers.insert(
+            header::RETRY_AFTER,
+            header::HeaderValue::from_bytes(b"\xff").unwrap(),
+        );
+        assert_eq!(retry_after(&headers), Some(Duration::MAX));
+        // Not asked for one: the gateway's own pause.
+        assert_eq!(retry_after(&header::HeaderMap::new()), None);
     }
 }

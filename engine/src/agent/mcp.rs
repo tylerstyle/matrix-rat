@@ -24,11 +24,12 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
-use tokio::task::{AbortHandle, JoinSet};
+use tokio::task::{self, AbortHandle, JoinError, JoinSet};
 use tokio::time::Instant;
 
 use super::client::{ClientError, Conn};
-use super::proto::{self, LineReader, Msg, Read, Standing, Trust};
+use super::proto::{self, Code, LineReader, Msg, Read, Standing, Trust};
+use crate::locks::lock_or_recover;
 
 /// The protocol revisions spoken, newest first.
 pub const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -48,12 +49,16 @@ const WAIT_MESSAGES: usize = 20;
 const PART_SETUP: Duration = Duration::from_secs(2);
 /// How long a wait pauses when a later part of it could not begin.
 const PART_RETRY: Duration = Duration::from_secs(5);
+/// How long a line may take to be written: a client that no longer reads what it is
+/// told (it hangs, or has gone without closing its end) ends the server.
+const WRITE_STALL: Duration = Duration::from_secs(10);
 
 // JSON-RPC's error codes.
 const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
+const INTERNAL_ERROR: i64 = -32603;
 
 /// What the command line set. Nothing a tool is given can change it.
 #[derive(Clone)]
@@ -266,6 +271,8 @@ pub struct Server {
     /// `serve` does not tell a listener: an answer missed in a gap of the sync that
     /// was loaded since.
     relook: Duration,
+    /// How long a line may take to be written ([`WRITE_STALL`]).
+    stall: Duration,
     #[cfg(test)]
     saw_survivable: std::sync::atomic::AtomicBool,
 }
@@ -285,6 +292,45 @@ enum Action {
 /// Why a tool call has no result: a mistake in the call itself.
 struct Invalid(String);
 
+/// A tool call at work: how to stop it, and the id of its request as it came.
+struct Call {
+    handle: AbortHandle,
+    id: Value,
+}
+
+/// A tool call has ended (`done`), and its id is free again. One that failed without
+/// a word (it panicked) is answered with an internal error, so that the client does
+/// not wait for its answer for good; one that was cancelled is not answered.
+fn ended(
+    done: Result<(task::Id, ()), JoinError>,
+    running: &mut HashMap<String, Call>,
+) -> Option<String> {
+    let (task, panicked) = match &done {
+        Ok((task, ())) => (*task, false),
+        Err(err) => (err.id(), err.is_panic()),
+    };
+    // Found by its task, not by the id of its request: a cancelled call's id may be
+    // taken by a new request already.
+    let name = running
+        .iter()
+        .find(|(_, call)| call.handle.id() == task)
+        .map(|(name, _)| name.clone())?;
+    let call = running.remove(&name)?;
+    panicked.then(|| error_line(&call.id, INTERNAL_ERROR, "Internal error"))
+}
+
+/// Why a part of a wait could not look at the room, or broke off: what the agent is
+/// told, whether trying again cannot help, and whether the part had looked at the
+/// room before.
+struct Broken {
+    told: String,
+    lasting: bool,
+    looked: bool,
+}
+
+/// What a wait says when `serve` did not answer before the wait's end.
+const NO_ANSWER: &str = "matrix-rat serve did not answer in time; try again";
+
 impl Server {
     pub fn new(config: Config) -> Self {
         Self {
@@ -295,6 +341,7 @@ impl Server {
             grace: Duration::from_secs(10),
             progress: Duration::from_secs(15),
             relook: Duration::from_secs(60),
+            stall: WRITE_STALL,
             #[cfg(test)]
             saw_survivable: std::sync::atomic::AtomicBool::new(false),
         }
@@ -319,7 +366,15 @@ impl Server {
         self
     }
 
-    /// Reads requests from `input` and writes answers to `output` until `input` ends.
+    #[cfg(test)]
+    pub fn with_stall(mut self, stall: Duration) -> Self {
+        self.stall = stall;
+        self
+    }
+
+    /// Reads requests from `input` and writes answers to `output` until `input` ends,
+    /// or `output` cannot be written to (it is closed, or takes no line for
+    /// [`WRITE_STALL`]): then nobody would hear the answers.
     pub async fn run<R, W>(self: Arc<Self>, input: R, output: W)
     where
         R: AsyncRead + Unpin,
@@ -327,20 +382,25 @@ impl Server {
     {
         // One writer: answers of calls that end at the same time stay whole lines.
         let (out, mut written) = mpsc::channel::<String>(64);
-        let writer = tokio::spawn(async move {
+        let stall = self.stall;
+        let mut writer = tokio::spawn(async move {
             let mut output = output;
             while let Some(line) = written.recv().await {
                 let line = format!("{line}\n");
-                if output.write_all(line.as_bytes()).await.is_err() || output.flush().await.is_err()
-                {
+                let wrote = tokio::time::timeout(stall, async {
+                    output.write_all(line.as_bytes()).await?;
+                    output.flush().await
+                })
+                .await;
+                if !matches!(wrote, Ok(Ok(()))) {
                     break;
                 }
             }
         });
         let mut lines = LineReader::new(input, MAX_LINE);
         // The calls that run, by the id of their request.
-        let mut calls: JoinSet<String> = JoinSet::new();
-        let mut running: HashMap<String, AbortHandle> = HashMap::new();
+        let mut calls: JoinSet<()> = JoinSet::new();
+        let mut running: HashMap<String, Call> = HashMap::new();
         loop {
             let action = tokio::select! {
                 line = lines.next(None, None) => match line {
@@ -358,12 +418,12 @@ impl Server {
                     // The client closed the input: the sign to end.
                     _ => break,
                 },
-                Some(done) = calls.join_next() => {
-                    if let Ok(id) = done {
-                        running.remove(&id);
-                    }
-                    Action::Nothing
-                }
+                Some(done) = calls.join_next_with_id() => match ended(done, &mut running) {
+                    Some(line) => Action::Reply(line),
+                    None => Action::Nothing,
+                },
+                // The writer has given up: what is asked now could not be answered.
+                () = out.closed() => break,
             };
             match action {
                 Action::Reply(line) => {
@@ -373,10 +433,16 @@ impl Server {
                 }
                 Action::Call { id, params } => {
                     // What has ended meanwhile no longer counts, nor holds its id.
-                    while let Some(done) = calls.try_join_next() {
-                        if let Ok(id) = done {
-                            running.remove(&id);
+                    let mut heard = true;
+                    while let Some(done) = calls.try_join_next_with_id() {
+                        if let Some(line) = ended(done, &mut running) {
+                            heard &= out.send(line).await.is_ok();
                         }
+                    }
+                    // The writer has given up: nobody would hear this call's answer,
+                    // and it is not begun.
+                    if !heard || out.is_closed() {
+                        break;
                     }
                     let name = key(&id);
                     // An id names one request at a time: a second one under an id
@@ -401,20 +467,23 @@ impl Server {
                         continue;
                     }
                     let (server, out) = (self.clone(), out.clone());
-                    let call = calls.spawn(crate::crash::scope_survivable_task({
-                        let name = name.clone();
-                        async move {
-                            let line = server.call(&id, &params, &out).await;
-                            let _ = out.send(line).await;
-                            name
-                        }
+                    let answer_to = id.clone();
+                    let handle = calls.spawn(crate::crash::scope_survivable_task(async move {
+                        let line = server.call(&id, &params, &out).await;
+                        let _ = out.send(line).await;
                     }));
-                    running.insert(name, call);
+                    running.insert(
+                        name,
+                        Call {
+                            handle,
+                            id: answer_to,
+                        },
+                    );
                 }
                 Action::Cancel(id) => {
                     // A cancelled request gets no answer.
                     if let Some(call) = running.remove(&id) {
-                        call.abort();
+                        call.handle.abort();
                     }
                 }
                 Action::Nothing => {}
@@ -423,7 +492,11 @@ impl Server {
         calls.abort_all();
         while calls.join_next().await.is_some() {}
         drop(out);
-        let _ = writer.await;
+        // What is still to be written gets as long as one line does; then the writer
+        // is stopped where it is.
+        if tokio::time::timeout(stall, &mut writer).await.is_err() {
+            writer.abort();
+        }
     }
 
     /// What one line asks for. Everything but a tool call is answered here.
@@ -644,6 +717,7 @@ impl Server {
             self.saw_survivable
                 .store(true, std::sync::atomic::Ordering::Release);
         }
+        let began = Instant::now();
         let progress = Progress {
             token: params
                 .get("_meta")
@@ -652,7 +726,8 @@ impl Server {
                 .cloned(),
             out: out.clone(),
             every: self.progress,
-            began: Instant::now(),
+            began,
+            next: Mutex::new(began + self.progress),
         };
         match self.tool(params, &progress).await {
             Ok(Ok(payload)) => result_line(id, tool_result(&payload.to_string(), false)),
@@ -686,6 +761,9 @@ impl Server {
             "send_message" => self.send_message(arguments).await,
             "read_messages" => self.read_messages(arguments).await,
             "wait_for_message" => self.wait_for_message(arguments, progress).await,
+            // A call that fails without a word, for the tests of what follows.
+            #[cfg(test)]
+            "fail_for_test" => panic!("a tool call that fails on purpose"),
             other => {
                 return Err(Invalid(format!(
                     "Unknown tool: {}",
@@ -699,14 +777,30 @@ impl Server {
         err.message(&self.config.profile)
     }
 
+    /// What a part of a wait is told, and whether it is for good: `serve` refused
+    /// the room itself, or the request. Anything else (no `serve`, one that is
+    /// stopping, busy or not ready, a listener it dropped) can be over in a moment.
+    fn broken(&self, err: ClientError) -> Broken {
+        let lasting = matches!(
+            &err,
+            ClientError::Refused(refusal) if matches!(
+                refusal.code,
+                Code::NotFound | Code::Ambiguous | Code::BadRequest | Code::TooLong
+            )
+        );
+        Broken {
+            told: self.told(err),
+            lasting,
+            looked: false,
+        }
+    }
+
     fn seen(&self) -> Option<Anchor> {
-        self.seen.lock().ok().and_then(|seen| seen.clone())
+        lock_or_recover(&self.seen).clone()
     }
 
     fn set_seen(&self, anchor: Anchor) {
-        if let Ok(mut seen) = self.seen.lock() {
-            *seen = Some(anchor);
-        }
+        *lock_or_recover(&self.seen) = Some(anchor);
     }
 
     /// A look at the room showed `messages` (its newest, oldest first): they are
@@ -714,9 +808,7 @@ impl Server {
     /// looked at before: not known, and standing after one that was. (Older messages
     /// loaded for the first time stand before all that is known: history.)
     fn look(&self, messages: &[Msg]) -> Vec<bool> {
-        let Ok(mut ledger) = self.ledger.lock() else {
-            return vec![false; messages.len()];
-        };
+        let mut ledger = lock_or_recover(&self.ledger);
         let mut after_known = false;
         messages
             .iter()
@@ -732,44 +824,36 @@ impl Server {
 
     /// Whether any look at the room has shown a message yet.
     fn ever_looked(&self) -> bool {
-        self.ledger
-            .lock()
-            .is_ok_and(|ledger| !ledger.known.kept.is_empty())
+        !lock_or_recover(&self.ledger).known.kept.is_empty()
     }
 
     /// Which of `messages` a look at the room has shown before.
     fn known(&self, messages: &[Msg]) -> Vec<bool> {
-        match self.ledger.lock() {
-            Ok(ledger) => messages
-                .iter()
-                .map(|message| ledger.known.has(&message.event_id))
-                .collect(),
-            Err(_) => vec![true; messages.len()],
-        }
+        let ledger = lock_or_recover(&self.ledger);
+        messages
+            .iter()
+            .map(|message| ledger.known.has(&message.event_id))
+            .collect()
     }
 
     /// Whether `message`, wherever it stands, is news: handed over saying something
     /// else, or owed and the user's word (or, with no user set up, anyone's) now.
     fn reopened(&self, message: &Msg) -> bool {
-        let Ok(ledger) = self.ledger.lock() else {
-            return false;
-        };
+        let ledger = lock_or_recover(&self.ledger);
         ledger.changed(message)
             || (ledger.owed.has(&message.event_id) && self.weigh(message).is_ok())
     }
 
     /// Whether the agent has `message` saying what it says now.
     fn has_as_it_is(&self, message: &Msg) -> bool {
-        self.ledger
-            .lock()
-            .is_ok_and(|ledger| ledger.handed.has(&message.event_id) && !ledger.changed(message))
+        let ledger = lock_or_recover(&self.ledger);
+        ledger.handed.has(&message.event_id) && !ledger.changed(message)
     }
 
     /// The agent is owed this message: it is news until it is handed over.
     fn owe(&self, message: &Msg) {
-        if let Ok(mut ledger) = self.ledger.lock()
-            && !ledger.handed.has(&message.event_id)
-        {
+        let mut ledger = lock_or_recover(&self.ledger);
+        if !ledger.handed.has(&message.event_id) {
             ledger.owed.put(&message.event_id, ());
         }
     }
@@ -777,10 +861,9 @@ impl Server {
     /// The messages `ids` are not owed any more: a wait left them out of a long
     /// backlog, and they count as seen.
     fn release(&self, ids: &[String]) {
-        if let Ok(mut ledger) = self.ledger.lock() {
-            for id in ids {
-                ledger.owed.take(id);
-            }
+        let mut ledger = lock_or_recover(&self.ledger);
+        for id in ids {
+            ledger.owed.take(id);
         }
     }
 
@@ -788,11 +871,10 @@ impl Server {
     /// agent has (it was the user's when handed over: deleted since, or no longer
     /// trusted) is not told again for what it says now; any other is owed.
     fn doubt(&self, message: &Msg) {
-        if let Ok(mut ledger) = self.ledger.lock() {
-            match ledger.handed.kept.get_mut(&message.event_id) {
-                Some(said) => *said = said_by(message),
-                None => ledger.owed.put(&message.event_id, ()),
-            }
+        let mut ledger = lock_or_recover(&self.ledger);
+        match ledger.handed.kept.get_mut(&message.event_id) {
+            Some(said) => *said = said_by(message),
+            None => ledger.owed.put(&message.event_id, ()),
         }
     }
 
@@ -804,14 +886,13 @@ impl Server {
                 self.doubt(message);
                 continue;
             }
-            if let Ok(mut ledger) = self.ledger.lock() {
-                ledger.owed.take(&message.event_id);
-                let said = said_by(message);
-                ledger.handed.put(&message.event_id, said);
-                // `put` keeps what is there: what it says now is what was handed.
-                if let Some(kept) = ledger.handed.kept.get_mut(&message.event_id) {
-                    *kept = said;
-                }
+            let mut ledger = lock_or_recover(&self.ledger);
+            ledger.owed.take(&message.event_id);
+            let said = said_by(message);
+            ledger.handed.put(&message.event_id, said);
+            // `put` keeps what is there: what it says now is what was handed.
+            if let Some(kept) = ledger.handed.kept.get_mut(&message.event_id) {
+                *kept = said;
             }
         }
     }
@@ -819,18 +900,15 @@ impl Server {
     /// The room as `serve` is asked for it: by its id once that is known, until
     /// then by what the command line says.
     fn room(&self) -> String {
-        self.room_id
-            .lock()
-            .ok()
-            .and_then(|room_id| room_id.clone())
+        lock_or_recover(&self.room_id)
+            .clone()
             .unwrap_or_else(|| self.config.room.clone())
     }
 
     /// `serve` said which room is meant: from now on it is that one.
     fn pin(&self, room_id: &str) {
-        if let Ok(mut pinned) = self.room_id.lock()
-            && pinned.is_none()
-        {
+        let mut pinned = lock_or_recover(&self.room_id);
+        if pinned.is_none() {
             *pinned = Some(room_id.to_owned());
         }
     }
@@ -1018,25 +1096,41 @@ impl Server {
         let mut found: Vec<Msg>;
         let mut doubted: Vec<String> = Vec::new();
         let mut first = true;
+        // What kept the latest part from looking at the room, if it could not: a wait
+        // that ends while `serve` is gone says so, not that nothing came. (Every part
+        // sets it.)
+        let mut failing: Option<String>;
         loop {
             let part = (Instant::now() + self.relook).min(deadline);
             let looked = self.wait_part(after, first, part, deadline, seconds, progress);
-            let (part_found, part_doubted) = if first {
-                looked.await?
-            } else {
-                // A later part that cannot begin (the connection to Matrix is
-                // being started again, `serve` is busy) does not end a wait that
-                // went well so far: it is tried again. And it is given no more
-                // time than the wait has.
+            // No part waits for `serve` longer than the wait has (each of its
+            // requests would wait minutes for a slow one).
+            let (part_found, part_doubted) =
                 match tokio::time::timeout_at(deadline + PART_SETUP, looked).await {
-                    Ok(Ok(part)) => part,
-                    Ok(Err(_)) => {
+                    Ok(Ok(part)) => {
+                        failing = None;
+                        part
+                    }
+                    // Before the room was looked at there is nothing to wait on, and
+                    // what cannot get better (the room is not the account's) does not
+                    // get better by trying again: said at once.
+                    Ok(Err(broken)) if (first && !broken.looked) || broken.lasting => {
+                        return Err(broken.told);
+                    }
+                    // Once the room was looked at, a part that breaks off or cannot
+                    // begin (the connection to Matrix is being started again, `serve`
+                    // is busy or restarting) does not end a wait that went well so
+                    // far: it is tried again until the wait's end.
+                    Ok(Err(broken)) => {
+                        failing = Some(broken.told);
                         tokio::time::sleep_until((Instant::now() + PART_RETRY).min(deadline)).await;
                         (Vec::new(), Vec::new())
                     }
-                    Err(_) => (Vec::new(), Vec::new()),
-                }
-            };
+                    Err(_) => {
+                        failing = Some(NO_ANSWER.to_owned());
+                        (Vec::new(), Vec::new())
+                    }
+                };
             first = false;
             found = part_found;
             for (id, _) in part_doubted {
@@ -1047,6 +1141,11 @@ impl Server {
             if !found.is_empty() || Instant::now() >= deadline {
                 break;
             }
+        }
+        if found.is_empty()
+            && let Some(told) = failing
+        {
+            return Err(told);
         }
         // What an earlier part could not take and a later one hands over is not
         // counted as left out.
@@ -1091,22 +1190,22 @@ impl Server {
         deadline: Instant,
         seconds: u64,
         progress: &Progress,
-    ) -> Result<(Vec<Msg>, Vec<(String, String)>), String> {
+    ) -> Result<(Vec<Msg>, Vec<(String, String)>), Broken> {
         // Listening comes first, so that nothing is missed between looking at what
         // is there and waiting for more.
         let mut listener = Conn::open(&self.config.socket)
             .await
-            .map_err(|err| self.told(err))?
+            .map_err(|err| self.broken(err))?
             .listen(&self.room())
             .await
-            .map_err(|err| self.told(err))?;
+            .map_err(|err| self.broken(err))?;
         self.pin(listener.room_id());
         let (_, latest) = Conn::open(&self.config.socket)
             .await
-            .map_err(|err| self.told(err))?
+            .map_err(|err| self.broken(err))?
             .read(listener.room_id(), proto::READ_MAX)
             .await
-            .map_err(|err| self.told(err))?;
+            .map_err(|err| self.broken(err))?;
 
         // Where a message stands in the room: what was read, in its order, and
         // behind it what is heard that was not read, as it comes.
@@ -1159,11 +1258,15 @@ impl Server {
             Some(after) => match place(after, &heard) {
                 Some(at) => at + 1,
                 None => {
-                    return Err(format!(
-                        "\"after_event_id\" is not among the latest {} messages of the \
-                         room; call read_messages and use an event_id from there",
-                        proto::READ_MAX
-                    ));
+                    return Err(Broken {
+                        told: format!(
+                            "\"after_event_id\" is not among the latest {} messages of \
+                             the room; call read_messages and use an event_id from there",
+                            proto::READ_MAX
+                        ),
+                        lasting: true,
+                        looked: true,
+                    });
                 }
             },
             // No look has ever shown anything (the first one failed, and the point
@@ -1255,7 +1358,11 @@ impl Server {
             let until = settle.map_or(part, |settle| settle.min(deadline));
             tokio::select! {
                 next = listener.next_told() => {
-                    let (message, changed) = next.map_err(|err| self.told(err))?;
+                    // The room was looked at: there is something to wait on.
+                    let (message, changed) = next.map_err(|err| Broken {
+                        looked: true,
+                        ..self.broken(err)
+                    })?;
                     let at = place(&message.event_id, &heard);
                     // Without a place, and told because it changed (`serve` had it
                     // before), or owed or handed over before: not at the room's end,
@@ -1323,6 +1430,10 @@ struct Progress {
     out: mpsc::Sender<String>,
     every: Duration,
     began: Instant,
+    /// When to tell next. Kept here, not in the waiting: a wait waits for the next
+    /// time anew after every message the room brings, and in a busy room it would
+    /// never come.
+    next: Mutex<Instant>,
 }
 
 impl Progress {
@@ -1331,7 +1442,9 @@ impl Progress {
         let Some(token) = &self.token else {
             return std::future::pending().await;
         };
-        tokio::time::sleep(self.every).await;
+        let next = *crate::locks::lock_or_recover(&self.next);
+        tokio::time::sleep_until(next).await;
+        *crate::locks::lock_or_recover(&self.next) = Instant::now() + self.every;
         let elapsed = (self.began.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
         let line = json!({
             "jsonrpc": "2.0",

@@ -1,11 +1,25 @@
 //! File logging. A TUI must never write logs to stdout or stderr; the push gateway, a
 //! service without a screen, logs to stderr.
 
-use anyhow::Result;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context as _, Result};
 use tracing_appender::non_blocking::WorkerGuard;
+use tracing_appender::rolling::{RollingFileAppender, Rotation};
 use tracing_subscriber::EnvFilter;
 
 use crate::paths::Paths;
+
+/// How many daily log files are kept, today's among them: a program that runs for
+/// weeks (`serve`) does not fill the disk with them. Older ones are deleted when
+/// logging starts and when a new day begins.
+const KEEP_LOGS: usize = 14;
+
+/// The start of every log file's name; a day's file has its date after it
+/// (`matrix-rat.log.2026-12-17`, the day in UTC).
+const LOG_NAME: &str = "matrix-rat.log";
 
 /// What is logged unless `MATRIX_RAT_LOG` says otherwise: this program's own notes, and
 /// nothing from the libraries. Most of the SDK's warnings and errors carry room, user,
@@ -15,13 +29,13 @@ use crate::paths::Paths;
 /// handles itself, by kind and without those.
 const DEFAULT_FILTER: &str = "off,matrix_rat=info";
 
-/// Starts logging to `<log_dir>/matrix-rat.log` (rotated daily).
+/// Starts logging to `<log_dir>/matrix-rat.log` (rotated daily, the last [`KEEP_LOGS`]
+/// days kept).
 /// Level comes from `MATRIX_RAT_LOG` (e.g. `matrix_rat=debug`, `matrix_rat=info,matrix_sdk=warn`);
 /// default [`DEFAULT_FILTER`]. What a library writes then goes in as it came, ids and all.
 /// Keep the returned guard alive: dropping it flushes and stops the writer.
 pub fn init(paths: &Paths) -> Result<WorkerGuard> {
-    let appender = tracing_appender::rolling::daily(&paths.log_dir, "matrix-rat.log");
-    let (writer, guard) = tracing_appender::non_blocking(appender);
+    let (writer, guard) = tracing_appender::non_blocking(appender(&paths.log_dir)?);
     let filter = EnvFilter::try_from_env("MATRIX_RAT_LOG")
         .unwrap_or_else(|_| EnvFilter::new(DEFAULT_FILTER));
     tracing_subscriber::fmt()
@@ -31,6 +45,99 @@ pub fn init(paths: &Paths) -> Result<WorkerGuard> {
         .try_init()
         .map_err(|err| anyhow::anyhow!("could not start logging: {err}"))?;
     Ok(guard)
+}
+
+/// The daily log files in `dir`, of which the last [`KEEP_LOGS`] are kept. (Their
+/// names are those `tracing_appender::rolling::daily` gave them before.)
+fn appender(dir: &Path) -> Result<DailyLogs> {
+    // Not with the appender's own `max_log_files`: it counts before today's file is
+    // opened (a second start on one day keeps a day less), goes by when a file was
+    // made rather than the day in its name, and says on standard error, path and all,
+    // what it could not delete.
+    let appender = RollingFileAppender::builder()
+        .rotation(Rotation::DAILY)
+        .filename_prefix(LOG_NAME)
+        .build(dir)
+        .context("could not open the log file")?;
+    // Today's file is open: it is among those kept.
+    prune(dir, KEEP_LOGS);
+    Ok(DailyLogs {
+        appender,
+        dir: dir.to_owned(),
+        day: utc_day(),
+    })
+}
+
+/// The daily log files, pruned again on the first line of each new day (the line
+/// that opens its file).
+struct DailyLogs {
+    appender: RollingFileAppender,
+    dir: PathBuf,
+    /// The day (in UTC, counted from 1970) they were last pruned on.
+    day: u64,
+}
+
+impl io::Write for DailyLogs {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let written = self.appender.write(buf)?;
+        let today = utc_day();
+        if today != self.day {
+            self.day = today;
+            prune(&self.dir, KEEP_LOGS);
+        }
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.appender.flush()
+    }
+}
+
+/// Today, in days since 1970 in UTC: when the appender begins a new file.
+fn utc_day() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs() / 86_400)
+}
+
+/// Deletes the oldest daily log files in `dir` beyond the newest `keep`, by the date
+/// in their names. Nothing else in the folder is touched. What cannot be deleted is
+/// left without a word (it is tried again the next day): logging writes nothing on the
+/// screen and names no path.
+fn prune(dir: &Path, keep: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut days: Vec<(String, PathBuf)> = entries
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let name = entry.file_name().into_string().ok()?;
+            let date = name.strip_prefix(LOG_NAME)?.strip_prefix('.')?;
+            if !is_date(date) || !entry.file_type().ok()?.is_file() {
+                return None;
+            }
+            Some((date.to_owned(), entry.path()))
+        })
+        .collect();
+    if days.len() <= keep {
+        return;
+    }
+    // `YYYY-MM-DD` sorts as the days do.
+    days.sort();
+    let excess = days.len() - keep;
+    for (_, path) in days.into_iter().take(excess) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Whether `text` is a date as the daily files are named by: `YYYY-MM-DD`.
+fn is_date(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() == 10
+        && bytes.iter().enumerate().all(|(at, byte)| match at {
+            4 | 7 => *byte == b'-',
+            _ => byte.is_ascii_digit(),
+        })
 }
 
 /// Starts logging to standard error, for `matrix-rat push-gateway`: a service whose
@@ -55,7 +162,111 @@ mod tests {
 
     use tracing_subscriber::EnvFilter;
 
-    use super::DEFAULT_FILTER;
+    use super::{DEFAULT_FILTER, KEEP_LOGS, appender};
+    use crate::notify::tests::TempDir;
+
+    /// The names of the daily log files in `dir`, in order.
+    fn daily_logs(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.starts_with("matrix-rat.log."))
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn today() -> String {
+        format!(
+            "matrix-rat.log.{}",
+            jiff::Timestamp::now().strftime("%Y-%m-%d")
+        )
+    }
+
+    /// Of the daily log files, the last [`KEEP_LOGS`] days are kept, today's among
+    /// them, chosen by the date in their names (here the newest were made first), and
+    /// nothing else in the folder is touched.
+    #[test]
+    fn only_the_last_two_weeks_of_logs_are_kept() {
+        let dir = TempDir::new("log-retention");
+        // Twenty days of logs, newest first, and what is not a day's log.
+        for day in (1..=20).rev() {
+            let name = format!("matrix-rat.log.2020-01-{day:02}");
+            std::fs::write(dir.0.join(name), "a day's log\n").unwrap();
+        }
+        for other in ["last-crash.txt", "matrix-rat.log", "matrix-rat.log.notes"] {
+            std::fs::write(dir.0.join(other), "kept\n").unwrap();
+        }
+        std::fs::create_dir(dir.0.join("matrix-rat.log.2019-01-01")).unwrap();
+        let mut log = appender(&dir.0).unwrap();
+        log.write_all(b"today\n").unwrap();
+        log.flush().unwrap();
+        let mut kept: Vec<String> = (8..=20)
+            .map(|day| format!("matrix-rat.log.2020-01-{day:02}"))
+            .collect();
+        kept.push(today());
+        kept.push("matrix-rat.log.2019-01-01".to_owned());
+        kept.push("matrix-rat.log.notes".to_owned());
+        kept.sort();
+        assert_eq!(daily_logs(&dir.0), kept);
+        assert_eq!(KEEP_LOGS, 14);
+        assert!(dir.0.join("last-crash.txt").exists());
+        assert!(dir.0.join("matrix-rat.log").exists());
+    }
+
+    /// A second start on the same day keeps the same two weeks: today's file counts
+    /// once.
+    #[test]
+    fn a_second_start_on_one_day_keeps_two_weeks() {
+        let dir = TempDir::new("log-same-day");
+        for day in 1..=13 {
+            let name = format!("matrix-rat.log.2020-01-{day:02}");
+            std::fs::write(dir.0.join(name), "a day's log\n").unwrap();
+        }
+        for _ in 0..2 {
+            let mut log = appender(&dir.0).unwrap();
+            log.write_all(b"started\n").unwrap();
+            log.flush().unwrap();
+            assert_eq!(daily_logs(&dir.0).len(), KEEP_LOGS);
+        }
+        assert!(daily_logs(&dir.0).contains(&today()));
+    }
+
+    /// A file that cannot be deleted is left as it is, without a panic (and without a
+    /// word: nothing here writes to the screen).
+    #[test]
+    fn a_log_that_cannot_be_deleted_is_left_quietly() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = TempDir::new("log-locked");
+        for day in 1..=20 {
+            let name = format!("matrix-rat.log.2020-01-{day:02}");
+            std::fs::write(dir.0.join(name), "a day's log\n").unwrap();
+        }
+        let locked = std::fs::Permissions::from_mode(0o555);
+        std::fs::set_permissions(&dir.0, locked).unwrap();
+        super::prune(&dir.0, KEEP_LOGS);
+        let left = daily_logs(&dir.0).len();
+        std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(left, 20);
+        super::prune(&dir.0, KEEP_LOGS);
+        assert_eq!(daily_logs(&dir.0).len(), KEEP_LOGS);
+    }
+
+    #[test]
+    fn only_a_date_is_a_days_name() {
+        assert!(super::is_date("2026-12-17"));
+        for not in [
+            "2026-12-1",
+            "2026-12-17x",
+            "2026_12_17",
+            "notes",
+            "",
+            "２０２６-12-17",
+        ] {
+            assert!(!super::is_date(not), "{not}");
+        }
+    }
 
     /// What was written to the log, kept in memory.
     #[derive(Clone, Default)]

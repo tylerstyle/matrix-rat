@@ -43,10 +43,14 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use futures::StreamExt as _;
+use hyper::server::conn::http1;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::service::TowerToHyperService;
 use matrix_sdk::reqwest;
 use tokio::net::TcpListener;
 use tokio::signal::unix::{Signal, SignalKind, signal};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
+use tokio::task::JoinSet;
 
 use self::deliver::{Allowlist, Message, Outcome, Subscription};
 use self::vapid::VapidKey;
@@ -71,8 +75,43 @@ const QUEUE_TIME: Duration = Duration::from_secs(30);
 const MAX_SENDING: usize = 32;
 const DELIVER_TIME: Duration = Duration::from_secs(20);
 
+/// How long a message waits before it is tried again when its push service was busy
+/// and named no pause of its own.
+const RETRY_PAUSE: Duration = Duration::from_secs(1);
+
+/// The longest pause a push service may ask for and the message still be tried again
+/// (within [`DELIVER_TIME`]); one that asks for more is not asked again.
+const RETRY_MAX: Duration = Duration::from_secs(5);
+
 /// How long the requests that are open get to finish once the gateway is told to stop.
 const DRAIN_TIME: Duration = Duration::from_secs(15);
+
+/// How long the gateway pauses when it could not take a connection for a moment (out
+/// of file descriptors, say), so that it does not spin.
+const ACCEPT_PAUSE: Duration = Duration::from_millis(200);
+
+/// The most a connection buffers of what comes in: the headers of a homeserver's
+/// request are a few hundred bytes, and the body is read on.
+const MAX_BUFFER: usize = 16 * 1024;
+
+/// Who gets in, and for how long: the gateway faces the internet.
+#[derive(Clone, Copy, Debug)]
+struct Doors {
+    /// Connections served at once; one more is closed at once, without a word.
+    connections: usize,
+    /// How long a request's headers may take to arrive. A homeserver sends its request
+    /// at once. (A connection carries one request: none sits idle.)
+    header: Duration,
+}
+
+impl Default for Doors {
+    fn default() -> Self {
+        Self {
+            connections: 128,
+            header: Duration::from_secs(10),
+        }
+    }
+}
 
 /// base64url, with or without its padding (browsers write it either way).
 mod b64 {
@@ -129,7 +168,7 @@ pub fn keygen_hint() -> String {
     )
 }
 
-/// `matrix-rat push-gateway run`: serves until SIGTERM or `Ctrl-C`, then lets the
+/// `matrix-rat push-gateway run`: serves until SIGTERM, SIGHUP or `Ctrl-C`, then lets the
 /// requests that are open finish (for [`DRAIN_TIME`] at most). Says one line on
 /// standard error when it listens. Should the server fail, it ends with an error, so
 /// that the service manager starts it again (`Restart=on-failure`).
@@ -149,7 +188,8 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         "push gateway: listening"
     );
     eprintln!("matrix-rat push-gateway: listening");
-    stopped(serve(listener, gateway, async move { signals.stop().await }).await)
+    let stop = async move { signals.stop().await };
+    stopped(serve(listener, gateway, Doors::default(), stop).await)
 }
 
 /// How `run` ends once the server has: cleanly when it was told to stop, with an error
@@ -167,10 +207,12 @@ fn stopped(served: std::io::Result<()>) -> anyhow::Result<()> {
     }
 }
 
-/// The signals that end the gateway.
+/// The signals that end the gateway (those that end `serve` too: a hangup ends a
+/// program without a terminal that does not handle it, without its drain).
 struct Signals {
     terminate: Signal,
     interrupt: Signal,
+    hangup: Signal,
 }
 
 impl Signals {
@@ -178,6 +220,7 @@ impl Signals {
         Ok(Self {
             terminate: signal(SignalKind::terminate())?,
             interrupt: signal(SignalKind::interrupt())?,
+            hangup: signal(SignalKind::hangup())?,
         })
     }
 
@@ -185,26 +228,145 @@ impl Signals {
         tokio::select! {
             _ = self.terminate.recv() => {}
             _ = self.interrupt.recv() => {}
+            _ = self.hangup.recv() => {}
         }
     }
 }
 
-/// Serves on `listener` until `stop` ends; then no new connection is taken, and the
-/// open requests get [`DRAIN_TIME`] to finish. The server's error, should it fail, is
-/// handed on.
+/// Serves on `listener`, through `doors`, until `stop` ends; then no new connection
+/// is taken, and the open requests get [`DRAIN_TIME`] to finish. The server's error,
+/// should it fail, is handed on.
 async fn serve(
     listener: TcpListener,
     gateway: Arc<Gateway>,
+    doors: Doors,
     stop: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
     let stopping = Arc::new(tokio::sync::Notify::new());
     let told = Arc::clone(&stopping);
-    let server = axum::serve(listener, router(gateway)).with_graceful_shutdown(async move {
+    let stop = async move {
         stop.await;
         tracing::info!("push gateway: stopping");
         told.notify_one();
-    });
-    until_served(server.into_future(), &stopping).await
+    };
+    until_served(accept(listener, router(gateway), doors, stop), &stopping).await
+}
+
+/// Takes connections until `stop` ends and serves one HTTP/1.1 request on each, as
+/// many at once as `doors` let in. A connection that sends no request in time (or
+/// never finishes its headers) is closed: what the internet holds open costs a place
+/// for a while, not for good. Once stopped, the connections
+/// finish the request they are at and close; this ends when they all have.
+async fn accept(
+    listener: TcpListener,
+    app: Router,
+    doors: Doors,
+    stop: impl Future<Output = ()>,
+) -> std::io::Result<()> {
+    let places = Arc::new(Semaphore::new(doors.connections));
+    let (closing, closed) = watch::channel(false);
+    let mut connections = JoinSet::new();
+    // Said once while connections are turned away, not once for each.
+    let mut full = false;
+    tokio::pin!(stop);
+    loop {
+        let accepted = tokio::select! {
+            accepted = listener.accept() => accepted,
+            () = &mut stop => break,
+        };
+        while connections.try_join_next().is_some() {}
+        let stream = match accepted {
+            Ok((stream, _)) => stream,
+            Err(err) if passing(&err) => {
+                tracing::warn!(why = %logsafe::Why::Io(err.kind()), "push gateway: could not take a connection");
+                tokio::select! {
+                    () = tokio::time::sleep(ACCEPT_PAUSE) => continue,
+                    () = &mut stop => break,
+                }
+            }
+            // The listener itself has failed: the gateway ends with the error, and
+            // its service manager starts it anew.
+            Err(err) => return Err(err),
+        };
+        let Ok(place) = Arc::clone(&places).try_acquire_owned() else {
+            if !full {
+                tracing::warn!("push gateway: too many connections at once; more are closed");
+                full = true;
+            }
+            drop(stream);
+            continue;
+        };
+        full = false;
+        let service = TowerToHyperService::new(app.clone());
+        let mut closed = closed.clone();
+        connections.spawn(async move {
+            let _place = place;
+            let mut http = http1::Builder::new();
+            // One request a connection, answered with `Connection: close`. Kept open,
+            // a connection would be closed by the gateway at some point while the
+            // homeserver (or a proxy before it) holds it for its next request, which
+            // then fails, and a notification is not sent again by every homeserver.
+            // A new connection costs little next to the push service's HTTPS.
+            http.timer(TokioTimer::new())
+                .keep_alive(false)
+                .header_read_timeout(doors.header)
+                .max_buf_size(MAX_BUFFER);
+            let connection = http.serve_connection(TokioIo::new(stream), service);
+            tokio::pin!(connection);
+            tokio::select! {
+                // How it ended (closed by the other side, timed out, not HTTP) is
+                // nothing to log for each connection.
+                _ = connection.as_mut() => {}
+                () = closing_time(&mut closed) => {
+                    connection.as_mut().graceful_shutdown();
+                    let _ = connection.await;
+                }
+            }
+        });
+    }
+    drop(listener);
+    let _ = closing.send(true);
+    while connections.join_next().await.is_some() {}
+    Ok(())
+}
+
+/// Whether taking a connection failed for a moment, and taking the next one may work:
+/// the connection went before it was taken (Linux hands on its network errors too),
+/// or the process or the system is short of file descriptors or memory. Anything else
+/// is a failure of the listener itself.
+fn passing(err: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        err.kind(),
+        ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::Interrupted
+            | ErrorKind::WouldBlock
+            | ErrorKind::TimedOut
+            | ErrorKind::OutOfMemory
+    ) || err.raw_os_error().is_some_and(|code| {
+        [
+            libc::EMFILE,
+            libc::ENFILE,
+            libc::ENOBUFS,
+            libc::ENOMEM,
+            libc::EPROTO,
+            libc::EPERM,
+            libc::ENETDOWN,
+            libc::ENOPROTOOPT,
+            libc::EHOSTDOWN,
+            libc::ENONET,
+            libc::EHOSTUNREACH,
+            libc::EOPNOTSUPP,
+            libc::ENETUNREACH,
+        ]
+        .contains(&code)
+    })
+}
+
+/// Waits until the gateway is stopping (or whoever would say so is gone).
+async fn closing_time(closed: &mut watch::Receiver<bool>) {
+    let _ = closed.wait_for(|closed| *closed).await;
 }
 
 /// Waits for `server` to end, and once it was told to stop (`stopping`), for
@@ -318,7 +480,7 @@ impl Gateway {
                     gone += 1;
                     reject(pushkey);
                 }
-                Outcome::Failed => failed += 1,
+                Outcome::Failed | Outcome::Busy(_) => failed += 1,
             }
         }
         tracing::info!(
@@ -330,6 +492,15 @@ impl Gateway {
             "push gateway: notified"
         );
         rejected
+    }
+
+    /// Sends `message` once, in a turn of its own: a message that waits for its second
+    /// try holds none.
+    async fn send_in_turn(&self, subscription: &Subscription, message: &Message<'_>) -> Outcome {
+        let Ok(_turn) = self.sending.acquire().await else {
+            return Outcome::Failed;
+        };
+        deliver::send(&self.http, &self.key, &self.subject, subscription, message).await
     }
 
     async fn send_one(
@@ -344,13 +515,24 @@ impl Gateway {
             topic: room_id.map(|room_id| subscription.topic(room_id)),
             urgent,
         };
+        // A push service that was busy or could not be reached is asked once more,
+        // after the pause it asked for: a moment's trouble does not cost a
+        // notification. The homeserver is not asked to send it again instead: how a
+        // homeserver handles an error answer differs from one server to the next.
         let sending = async {
-            let Ok(_turn) = self.sending.acquire().await else {
-                return Outcome::Failed;
+            let first = self.send_in_turn(subscription, &message).await;
+            let Outcome::Busy(wait) = first else {
+                return first;
             };
-            deliver::send(&self.http, &self.key, &self.subject, subscription, &message).await
+            let pause = wait.unwrap_or(RETRY_PAUSE);
+            if pause > RETRY_MAX {
+                return Outcome::Failed;
+            }
+            tokio::time::sleep(pause).await;
+            self.send_in_turn(subscription, &message).await
         };
         match tokio::time::timeout(DELIVER_TIME, sending).await {
+            Ok(Outcome::Busy(_)) => Outcome::Failed,
             Ok(outcome) => outcome,
             Err(_) => {
                 tracing::warn!(
@@ -364,7 +546,9 @@ impl Gateway {
 }
 
 /// `POST /_matrix/push/v1/notify`. What the headers alone refuse is refused at once,
-/// without waiting for a turn; the body is read in a turn.
+/// without waiting for a turn; the body is read before the turn is waited for, so that
+/// a body that is slow to come holds none (how many bodies are read at once is
+/// bounded by the connections let in).
 async fn notified(State(gateway): State<Arc<Gateway>>, headers: HeaderMap, body: Body) -> Response {
     if !may_be_json(&headers) {
         tracing::warn!("push gateway: refused a body that is not JSON by its type");
@@ -381,14 +565,6 @@ async fn notified(State(gateway): State<Arc<Gateway>>, headers: HeaderMap, body:
     if declared.is_some_and(|length| length > MAX_BODY as u64) {
         return too_large();
     }
-    let Ok(Ok(_turn)) = tokio::time::timeout(QUEUE_TIME, gateway.notifies.acquire()).await else {
-        tracing::warn!("push gateway: too many notifications at once");
-        return error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "M_LIMIT_EXCEEDED",
-            "too many notifications at once",
-        );
-    };
     let body = match tokio::time::timeout(READ_TIME, read_body(body)).await {
         Ok(Ok(body)) => body,
         Ok(Err(BodyError::TooLarge)) => return too_large(),
@@ -408,6 +584,14 @@ async fn notified(State(gateway): State<Arc<Gateway>>, headers: HeaderMap, body:
                 "the body took too long",
             );
         }
+    };
+    let Ok(Ok(_turn)) = tokio::time::timeout(QUEUE_TIME, gateway.notifies.acquire()).await else {
+        tracing::warn!("push gateway: too many notifications at once");
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "M_LIMIT_EXCEEDED",
+            "too many notifications at once",
+        );
     };
     match notify::parse(&body) {
         Err(refused) => {

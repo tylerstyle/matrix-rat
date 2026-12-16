@@ -70,7 +70,7 @@ The socket lives at `$XDG_RUNTIME_DIR/matrix-rat/<profile>.sock` (or `~/.local/s
 
 ## For a coding agent (MCP)
 
-`matrix-rat mcp` exposes three tools scoped to a single room: `send_message` (prefixed with `[N] `), `read_messages`, and `wait_for_message` (waits 5 minutes by default, 10 minutes max). The room is fixed on the command line; no tool accepts a room parameter, and any attempt to pass one is refused.
+`matrix-rat mcp` exposes three tools scoped to a single room: `send_message` (prefixed with `[N] `), `read_messages`, and `wait_for_message` (waits 5 minutes by default, 10 minutes max). The room is fixed on the command line; no tool accepts a room parameter, and any attempt to pass one is refused. `mcp` ends when its standard input ends, and also when its answers are not taken: a line that cannot be written within 10 seconds (or a closed standard output) ends it, so a host that hangs or went away leaves no `mcp` behind. A tool call that fails unexpectedly is answered with the JSON-RPC error `-32603` ("Internal error"), and the next calls are served as before.
 
 `wait_for_message` treats as new only what arrived after the agent's first message, its last read, or the last message handed over (older room history before the agent first looked is not news). It returns at most 20 messages and reports `"earlier_messages_not_shown"` if more exist (`read_messages` retrieves them). It also surfaces two updates to older messages (check each message's timestamp): a previously delivered message that was edited, and a message from you that newly became verified or decrypted. In a brand-new empty room, have the agent send something first: what is written before that may not reach it.
 
@@ -117,7 +117,7 @@ Rejected messages from a `--from` account are not silently hidden: `mcp` returns
 - **Socket access = bot account access.** The socket sits in a user-private directory with mode `0600` and peer-UID checks, so only processes running as your user can connect — still, use a dedicated bot account limited to the rooms it needs.
 - **Whoever can write in the room can talk to your agent.** Pin `--room` by room ID (`!…`), keep `--from` strict (without `--allow-unverified`), and keep rooms private.
 - **Agent `[N]` prefixes are conventions, not cryptographic identities.** All agents share the bot account (`"own": true`); they cannot wake each other's `wait_for_message` and never count as `--from`.
-- **Minimal surface.** `serve` only sends, reads, and listens — it never joins, leaves, or creates rooms, changes settings, or marks rooms read when reading (a message the bot sends counts as read up to itself, as with any Matrix client). Its log (`~/.local/state/matrix-rat/<profile>/`) stores no message text, room IDs, or user IDs.
+- **Minimal surface.** `serve` only sends, reads, and listens — it never joins, leaves, or creates rooms, changes settings, or marks rooms read when reading (a message the bot sends counts as read up to itself, as with any Matrix client). Its log (`~/.local/state/matrix-rat/<profile>/`, one file a day, the last 14 kept) stores no message text, room IDs, or user IDs.
 
 ---
 

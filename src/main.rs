@@ -480,6 +480,11 @@ fn client_command(
                 from,
                 trust: trust(allow_unverified),
             }));
+            // Standard input and output are read and written on threads of the
+            // runtime that cannot be stopped. One still in a read (the input is open
+            // while nobody takes the answers) or a write (nobody reads them) would
+            // hold the end of the program for good when the runtime is dropped.
+            runtime.shutdown_timeout(std::time::Duration::from_secs(1));
             Ok(())
         }
         Command::Doctor | Command::Serve | Command::PushGateway(_) => return exit::USAGE,

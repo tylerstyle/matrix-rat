@@ -1764,6 +1764,44 @@ async fn a_request_under_an_id_that_is_still_at_work_is_refused() {
     world.stop().await;
 }
 
+/// In a busy room a wait tells its progress as often as in a quiet one: what others
+/// say (which does not end the wait) does not put off the next notice.
+#[tokio::test]
+async fn a_wait_in_a_busy_room_tells_its_progress_on_time() {
+    let world = World::start("mcp-busy", Vec::new()).await;
+    let mut session = Session::start(world.socket(), Some(ANN));
+    let reads = world.reads();
+    let id = session
+        .ask(
+            "tools/call",
+            json!({
+                "name": "wait_for_message",
+                "arguments": { "timeout_seconds": 2 },
+                "_meta": { "progressToken": "tok-busy" }
+            }),
+        )
+        .await;
+    world.until_reads(reads + 1).await;
+    // Someone else speaks every 20 ms (for far longer than the wait); the notices are
+    // due every 50 ms.
+    let chatter = async {
+        for n in 0..10_000u64 {
+            world.post(message(&format!("$eve{n}"), EVE, "and another thing"));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let (answer, told) = tokio::select! {
+        answered = session.answer(id) => answered,
+        () = chatter => unreachable!("the chatter outlasts the wait"),
+    };
+    assert_eq!(answer["result"]["isError"], json!(false), "{answer}");
+    assert!(told.len() >= 10, "{} notices: {told:?}", told.len());
+    assert!(
+        told.iter()
+            .all(|notice| notice["method"] == "notifications/progress")
+    );
+}
+
 #[tokio::test]
 async fn a_wait_tells_that_it_is_waiting_and_can_be_cancelled() {
     let world = World::start("mcp-cancel", Vec::new()).await;
@@ -2378,4 +2416,271 @@ async fn tool_calls_run_inside_survivable_task_scope() {
         "MCP calls.spawn must wrap tool calls in crash::scope_survivable_task"
     );
     session.end().await;
+}
+
+/// A wait whose `serve` stops after it began says so when its time is up: told
+/// "nothing new", an agent would take a channel that is gone for a quiet room.
+#[tokio::test]
+async fn a_wait_whose_serve_stops_says_so_and_not_that_nothing_came() {
+    let world = World::start("mcp-gone", vec![message("$first", EVE, "hi")]).await;
+    let mut session =
+        Session::start_relooking(world.socket(), Some(ANN), Duration::from_millis(50));
+    let reads = world.reads();
+    let id = session
+        .begin("wait_for_message", json!({ "timeout_seconds": 1 }))
+        .await;
+    // The first part has looked at the room, and a later one has begun.
+    world.until_reads(reads + 2).await;
+    world.stop().await;
+    let (failed, told) = session.result(id).await;
+    assert!(failed, "{told}");
+    assert!(told.as_str().unwrap().contains("serve"), "{told}");
+    session.end().await;
+}
+
+/// A wait whose `serve` stops while its first part listens (the room was looked at)
+/// waits on, trying again, as a later part would: `serve` may be back in a moment.
+/// Only at the wait's end does it say that `serve` is gone.
+#[tokio::test]
+async fn a_wait_whose_serve_stops_while_it_first_listens_waits_on_to_its_end() {
+    let world = World::start("mcp-gone-first", vec![message("$first", EVE, "hi")]).await;
+    // One part for the whole wait.
+    let mut session = Session::start(world.socket(), Some(ANN));
+    let began = std::time::Instant::now();
+    let id = session
+        .ask(
+            "tools/call",
+            json!({
+                "name": "wait_for_message",
+                "arguments": { "timeout_seconds": 2 },
+                "_meta": { "progressToken": "tok-first" }
+            }),
+        )
+        .await;
+    // A wait tells its progress only while it listens, once it has read the room.
+    let notice = session.hear().await;
+    assert_eq!(notice["method"], "notifications/progress", "{notice}");
+    world.stop().await;
+    let (failed, told) = session.result(id).await;
+    assert!(failed, "{told}");
+    assert!(told.as_str().unwrap().contains("serve"), "{told}");
+    assert!(
+        began.elapsed() >= Duration::from_millis(1800),
+        "gave up at once: {:?}",
+        began.elapsed()
+    );
+    session.end().await;
+}
+
+/// A room that is no longer the account's is not waited on until the wait's end:
+/// that does not get better by trying again. What can (no `serve`, one that is
+/// stopping or busy) is tried again.
+#[tokio::test]
+async fn a_wait_ends_at_once_when_the_room_is_no_longer_the_accounts() {
+    let world = World::start("mcp-left", vec![message("$first", EVE, "hi")]).await;
+    let mut session =
+        Session::start_relooking(world.socket(), Some(ANN), Duration::from_millis(50));
+    let reads = world.reads();
+    let id = session
+        .begin("wait_for_message", json!({ "timeout_seconds": 600 }))
+        .await;
+    world.until_reads(reads + 2).await;
+    // The account has left the room.
+    world
+        .fake
+        .tell(MatrixEvent::Rooms(vec![room(OTHER_ROOM, OTHER_ROOM_NAME)]));
+    let (failed, told) = session.result(id).await;
+    assert!(failed, "{told}");
+    assert!(told.as_str().unwrap().contains("not_found"), "{told}");
+
+    let server = &session.server_ref;
+    for (code, lasting) in [
+        (Code::NotFound, true),
+        (Code::Ambiguous, true),
+        (Code::BadRequest, true),
+        (Code::TooLong, true),
+        (Code::Stopping, false),
+        (Code::Busy, false),
+        (Code::NotReady, false),
+        (Code::TooSlow, false),
+        (Code::Timeout, false),
+        (Code::Failed, false),
+    ] {
+        let refused = ClientError::Refused(proto::Refusal::new(code, "no"));
+        assert_eq!(server.broken(refused).lasting, lasting, "{}", code.as_str());
+    }
+    assert!(!server.broken(ClientError::NotRunning).lasting);
+    session.end().await;
+    world.stop().await;
+}
+
+/// A `serve` that takes the connection and never answers holds no wait past its end
+/// (each of its requests would otherwise wait minutes).
+#[tokio::test]
+async fn a_wait_ends_on_time_also_when_serve_does_not_answer() {
+    let dir = Dir::new("mcp-silent");
+    let socket = dir.path().join("t.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let silent = tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            open.push(stream);
+        }
+    });
+    let mut session = Session::start(socket, None);
+    let began = std::time::Instant::now();
+    let (failed, told) = session
+        .call("wait_for_message", json!({ "timeout_seconds": 1 }))
+        .await;
+    assert!(failed, "{told}");
+    assert_eq!(told, NO_ANSWER);
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        began.elapsed()
+    );
+    silent.abort();
+    session.end().await;
+}
+
+/// A server for the room by its name whose `serve` is nowhere: for what it does
+/// without one.
+fn lone_server(dir: &Dir) -> Server {
+    Server::new(Config {
+        socket: dir.path().join("none.sock"),
+        profile: "bot".into(),
+        room: ROOM_NAME.into(),
+        name: "builder".into(),
+        from: Vec::new(),
+        trust: Trust::Verified,
+    })
+}
+
+/// A client that takes none of the answers and closes its input does not keep the
+/// server: what is left to write gets its time, then the server ends.
+#[tokio::test]
+async fn a_client_that_reads_no_answers_does_not_keep_the_server() {
+    let dir = Dir::new("mcp-stalled");
+    let server = Arc::new(lone_server(&dir).with_stall(Duration::from_millis(200)));
+    let (mut input, server_input) = tokio::io::duplex(64 * 1024);
+    // Room for less than one answer, and never read.
+    let (server_output, _unread) = tokio::io::duplex(16);
+    let running = tokio::spawn(server.run(server_input, server_output));
+    for id in 0..10 {
+        let ping = json!({ "jsonrpc": "2.0", "id": id, "method": "ping" });
+        input
+            .write_all(format!("{ping}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+    drop(input);
+    tokio::time::timeout(Duration::from_secs(3), running)
+        .await
+        .expect("the server ended")
+        .unwrap();
+}
+
+/// A client that hangs (it takes no answers and keeps its input open) does not keep
+/// the server: once a line has waited its time to be written, the server ends.
+#[tokio::test]
+async fn a_client_that_hangs_with_its_input_open_does_not_keep_the_server() {
+    let dir = Dir::new("mcp-hung");
+    let server = Arc::new(lone_server(&dir).with_stall(Duration::from_millis(200)));
+    let (mut input, server_input) = tokio::io::duplex(64 * 1024);
+    // Room for less than one answer, and never read.
+    let (server_output, _unread) = tokio::io::duplex(16);
+    let running = tokio::spawn(server.run(server_input, server_output));
+    let ping = json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" });
+    input
+        .write_all(format!("{ping}\n").as_bytes())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), running)
+        .await
+        .expect("the server ended")
+        .unwrap();
+    drop(input);
+}
+
+/// A client that has gone without closing its input does not keep the server either:
+/// once an answer cannot be written, the server ends.
+#[tokio::test]
+async fn a_client_whose_end_of_the_answers_is_closed_does_not_keep_the_server() {
+    let dir = Dir::new("mcp-deaf");
+    let server = Arc::new(lone_server(&dir));
+    let (mut input, server_input) = tokio::io::duplex(64 * 1024);
+    let (server_output, output) = tokio::io::duplex(64 * 1024);
+    drop(output);
+    let running = tokio::spawn(server.run(server_input, server_output));
+    // A tool call is answered by the call (here: no such tool), not where the input
+    // is read.
+    let call = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": "no_such_tool", "arguments": {} }
+    });
+    input
+        .write_all(format!("{call}\n").as_bytes())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), running)
+        .await
+        .expect("the server ended")
+        .unwrap();
+    drop(input);
+}
+
+/// A tool call that fails without a word (it panics) is answered with an internal
+/// error, and its id is free again for the next request.
+#[tokio::test]
+async fn a_call_that_fails_unexpectedly_is_answered_and_frees_its_id() {
+    let world = World::start("mcp-fails", vec![message("$hi", EVE, "hi")]).await;
+    let mut session = Session::start(world.socket(), None);
+    let id = session.begin("fail_for_test", json!({})).await;
+    let (answer, _) = session.answer(id).await;
+    assert_eq!(
+        answer["error"],
+        json!({ "code": -32603, "message": "Internal error" }),
+        "{answer}"
+    );
+    // A new request under the same id is served, not refused as still at work.
+    session
+        .say(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": "read_messages", "arguments": {} }
+        }))
+        .await;
+    let (answer, _) = session.answer(id).await;
+    assert_eq!(answer["result"]["isError"], json!(false), "{answer}");
+    session.end().await;
+    world.stop().await;
+}
+
+/// The locks a call that panicked held stay usable: what is handed over, owed, seen
+/// and pinned afterwards is kept as before (a poisoned lock made each a no-op).
+#[test]
+fn what_the_server_keeps_survives_a_call_that_panicked_holding_it() {
+    let dir = Dir::new("mcp-poisoned");
+    let server = lone_server(&dir);
+    crate::locks::poison(&server.ledger);
+    crate::locks::poison(&server.seen);
+    crate::locks::poison(&server.room_id);
+
+    let said = message("$said", EVE, "hello");
+    server.hand(std::slice::from_ref(&said));
+    assert!(server.has_as_it_is(&said));
+    let owed = message("$owed", EVE, "later");
+    server.owe(&owed);
+    assert!(server.reopened(&owed));
+    assert!(!server.ever_looked());
+    server.look(std::slice::from_ref(&owed));
+    assert!(server.ever_looked());
+    assert_eq!(server.known(std::slice::from_ref(&said)), [false]);
+    server.set_seen(Anchor::After("$said".into()));
+    assert!(matches!(server.seen(), Some(Anchor::After(id)) if id == "$said"));
+    server.pin(ROOM);
+    assert_eq!(server.room(), ROOM);
 }
