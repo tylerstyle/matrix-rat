@@ -105,12 +105,17 @@ fn install_panic_hook() {
             )),
             _ => dom::log_kind("stopped by a panic"),
         }
-        let note = page::format_crash_note(
-            dom::meta("build").as_deref(),
-            file,
-            line,
-            crash::now_utc_secs(),
-        );
+        let now = crash::now_utc_secs();
+        // Record this crash timestamp in `sessionStorage` (`mr.crash_loop`) so a second
+        // crash within 60 s triggers a safe event-cache-only reset on next load (`A1-7`).
+        if let Some(now_secs) = now {
+            let updated = crash::record_crash_loop(
+                dom::session_get(crash::CRASH_LOOP_KEY).as_deref(),
+                now_secs,
+            );
+            let _ = dom::session_set(crash::CRASH_LOOP_KEY, &updated);
+        }
+        let note = page::format_crash_note(dom::meta("build").as_deref(), file, line, now);
         // Quota/private-mode safe: returns `false` on `localStorage` error so the overlay
         // tells the user the note was not saved and to copy it now (Finding #18).
         let saved = dom::local_set(crash::STORAGE_KEY, &note);

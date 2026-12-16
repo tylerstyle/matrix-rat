@@ -24,6 +24,23 @@ use crate::platform::Platform;
 pub const NOTE_HEADER: &str = "matrix-rat crash note";
 /// Browser `localStorage` key storing the latest sanitized crash note.
 pub const STORAGE_KEY: &str = "mr.crash_note";
+/// Browser `sessionStorage` key storing recent crash UTC epoch seconds for rapid
+/// crash-loop detection (`A1-7`; tiny bounded comma-separated integer timestamps only).
+pub const CRASH_LOOP_KEY: &str = "mr.crash_loop";
+/// Browser `sessionStorage` flag set by `#overlay-reset-cache` ("Reload & reset message
+/// cache") to delete ONLY `{store}::event_cache` before IndexedDB opens (`A1-7`).
+pub const RESET_EVENT_CACHE_KEY: &str = "mr.reset_event_cache";
+/// Sliding window (seconds) in which [`CRASH_LOOP_THRESHOLD`] crashes trigger an
+/// automatic message-cache reset on the next startup.
+pub const CRASH_LOOP_WINDOW_SECS: u64 = 60;
+/// Number of crashes within [`CRASH_LOOP_WINDOW_SECS`] that trigger a message-cache reset.
+pub const CRASH_LOOP_THRESHOLD: usize = 2;
+/// Maximum number of timestamps retained in [`CRASH_LOOP_KEY`].
+pub const CRASH_LOOP_MAX_ENTRIES: usize = 4;
+/// Maximum age (seconds) since the most recent crash for [`CRASH_LOOP_KEY`] to stay active.
+pub const CRASH_LOOP_STALE_SECS: u64 = 300;
+/// Hard byte cap accepted when reading [`CRASH_LOOP_KEY`] from `sessionStorage`.
+pub const CRASH_LOOP_MAX_RAW_BYTES: usize = 128;
 /// Maximum byte length emitted when formatting a crash note.
 pub const MAX_NOTE_WRITE_BYTES: usize = 512;
 /// Maximum byte length accepted when reading a crash note from disk or `localStorage`.
@@ -676,6 +693,89 @@ fn is_valid_when(s: &str) -> bool {
         && hour <= 23
         && minute <= 59
         && second <= 60
+}
+
+// --- Rapid crash-loop tracking (`A1-7`) -------------------------------------------------
+
+fn parse_crash_loop_timestamps(raw: Option<&str>) -> Option<Vec<u64>> {
+    let raw = raw?.trim();
+    if raw.is_empty() || raw.len() > CRASH_LOOP_MAX_RAW_BYTES {
+        return None;
+    }
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        if part.is_empty() || part.len() > 20 || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let ts = part.parse::<u64>().ok()?;
+        out.push(ts);
+        if out.len() > CRASH_LOOP_MAX_ENTRIES * 2 {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// Appends `now_secs` to an existing `mr.crash_loop` value, pruning timestamps older than
+/// [`CRASH_LOOP_WINDOW_SECS`] (or in the future) and capping the list to
+/// [`CRASH_LOOP_MAX_ENTRIES`]. Malformed prior values are discarded cleanly.
+pub fn record_crash_loop(existing: Option<&str>, now_secs: u64) -> String {
+    let mut recent: Vec<u64> = parse_crash_loop_timestamps(existing)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|&ts| ts <= now_secs && now_secs.saturating_sub(ts) <= CRASH_LOOP_WINDOW_SECS)
+        .collect();
+    recent.push(now_secs);
+    if recent.len() > CRASH_LOOP_MAX_ENTRIES {
+        let drop_n = recent.len() - CRASH_LOOP_MAX_ENTRIES;
+        recent.drain(..drop_n);
+    }
+    let mut out = String::new();
+    for (idx, ts) in recent.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{ts}");
+    }
+    out
+}
+
+/// Returns `true` when `raw` (`mr.crash_loop`) records at least [`CRASH_LOOP_THRESHOLD`]
+/// crashes within [`CRASH_LOOP_WINDOW_SECS`] (with the latest crash within
+/// [`CRASH_LOOP_STALE_SECS`] of `now_secs`). Rejects corrupt, oversized, or stale values.
+pub fn is_rapid_crash_loop(raw: Option<&str>, now_secs: u64) -> bool {
+    let Some(all) = parse_crash_loop_timestamps(raw) else {
+        return false;
+    };
+    let valid: Vec<u64> = all
+        .into_iter()
+        .filter(|&ts| ts <= now_secs.saturating_add(5))
+        .collect();
+    if valid.len() < CRASH_LOOP_THRESHOLD {
+        return false;
+    }
+    let Some(&latest) = valid.iter().max() else {
+        return false;
+    };
+    if now_secs.saturating_sub(latest) > CRASH_LOOP_STALE_SECS {
+        return false;
+    }
+    let in_window = valid
+        .iter()
+        .filter(|&&ts| latest.saturating_sub(ts) <= CRASH_LOOP_WINDOW_SECS)
+        .count();
+    in_window >= CRASH_LOOP_THRESHOLD
+}
+
+/// Whether `raw` (`mr.crash_loop`) is valid and still has at least one recent crash
+/// timestamp worth keeping for this tab session (within [`CRASH_LOOP_STALE_SECS`]).
+pub fn is_recent_crash_loop_entry(raw: Option<&str>, now_secs: u64) -> bool {
+    let Some(all) = parse_crash_loop_timestamps(raw) else {
+        return false;
+    };
+    all.into_iter().any(|ts| {
+        ts <= now_secs.saturating_add(5) && now_secs.saturating_sub(ts) <= CRASH_LOOP_STALE_SECS
+    })
 }
 
 // --- Zero-alloc stack buffer ------------------------------------------------------------

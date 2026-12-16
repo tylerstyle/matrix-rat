@@ -1402,11 +1402,14 @@ class PrecompressTests(unittest.TestCase):
         # trapNote(kind), closed recordTrap(kind) (N3), teardown, SW fallback, and __mrCrashOverlay.
         for required in (
             "mr.crash_note",
+            "mr.crash_loop",
+            "mr.reset_event_cache",
             "overlay-note",
             "overlay-hint",
             "overlay-actions",
             "overlay-copy",
             "overlay-clear",
+            "overlay-reset-cache",
             "navigator.clipboard",
             "cb.writeText",
             "localStorage.removeItem",
@@ -1428,7 +1431,7 @@ class PrecompressTests(unittest.TestCase):
         ):
             self.assertIn(required, wrapped)
         # Browser N3: free-text/free-note `recordCrash` must NOT exist on the scaffold.
-        self.assertNotIn("recordCrash", wrapped)
+        self.assertIsNone(re.search(r"\brecordCrash\b", wrapped))
 
         # Finding #20: `node --check` MUST run in the gate (never silently skipped).
         node = shutil.which("node")
@@ -1466,7 +1469,8 @@ function runScaffold({ buildMeta = "1.7.0+717c556", failStorage = false, waiting
   const consoleLogs = [];
   const initiallyHidden = new Set([
     "bar", "bar-update", "bar-reload", "video-overlay",
-    "overlay", "overlay-note", "overlay-hint", "overlay-actions", "overlay-link", "overlay-button",
+    "overlay", "overlay-note", "overlay-hint", "overlay-actions", "overlay-reset-cache",
+    "overlay-link", "overlay-button",
   ]);
   const makeEl = (id) => {
     const attrs = new Map();
@@ -1520,7 +1524,8 @@ function runScaffold({ buildMeta = "1.7.0+717c556", failStorage = false, waiting
     "field", "field-text", "field-secret",
     "video-overlay", "video-player",
     "overlay", "overlay-text", "overlay-note", "overlay-hint",
-    "overlay-actions", "overlay-copy", "overlay-clear", "overlay-link", "overlay-button",
+    "overlay-actions", "overlay-copy", "overlay-clear", "overlay-reset-cache",
+    "overlay-link", "overlay-button",
   ];
   for (const id of ids) makeEl(id);
 
@@ -1532,6 +1537,15 @@ function runScaffold({ buildMeta = "1.7.0+717c556", failStorage = false, waiting
       storage.set(k, String(v));
     },
     removeItem(k) { storage.delete(k); },
+  };
+  const sessionStore = new Map();
+  const sessionStorage = {
+    getItem(k) { return sessionStore.has(k) ? sessionStore.get(k) : null; },
+    setItem(k, v) {
+      if (failStorage) throw new Error("QuotaExceededError");
+      sessionStore.set(k, String(v));
+    },
+    removeItem(k) { sessionStore.delete(k); },
   };
   let clipboardText = null;
   const domMedia = [attrsMap.get("video-player"), makeEl("extra-audio")];
@@ -1605,6 +1619,7 @@ function runScaffold({ buildMeta = "1.7.0+717c556", failStorage = false, waiting
     window: windowObj,
     document,
     localStorage,
+    sessionStorage,
     console: { log(msg) { consoleLogs.push(String(msg)); } },
     setTimeout(fn) { return 1; },
     location: {
@@ -1624,6 +1639,7 @@ function runScaffold({ buildMeta = "1.7.0+717c556", failStorage = false, waiting
     windowObj,
     byId: (id) => attrsMap.get(id),
     storage,
+    sessionStore,
     consoleLogs,
     getActive: () => activeElement,
     getFocusOpts: () => lastFocusOpts,
@@ -1694,34 +1710,49 @@ const validNote = [
   assert.strictEqual(storage.get("mr.crash_note"), undefined);
   assert.strictEqual(byId("overlay-note").hidden, true);
   // Browser N3: arbitrary message passed to showStopped collapses to static "matrix-rat stopped."
+  // And non-crash showStopped (without note) MUST keep #overlay-reset-cache hidden (A1-7).
   assert.strictEqual(api.showStopped("SECRET @alice:evil.org raw err.message", ""), true);
   assert.strictEqual(byId("overlay-text").textContent, "matrix-rat stopped.");
+  assert.strictEqual(byId("overlay-reset-cache").hidden, true);
 }
 
 // 2. First crash note wins, recordTrap uses closed kind & static message, focus uses preventScroll (#21).
+//    Also verifies A1-7: #overlay-reset-cache revealed ONLY on crash, sets mr.reset_event_cache on click,
+//    hidden by hideNote/Clear, and mr.crash_loop records at most one timestamp per page run.
 {
-  const { api, byId, storage, consoleLogs, getActive, getFocusOpts } = runScaffold();
+  const { api, byId, storage, sessionStore, consoleLogs, getActive, getFocusOpts, getReloadCount } = runScaffold();
+  assert.strictEqual(byId("overlay-reset-cache").hidden, true);
   assert.strictEqual(api.recordTrap("wasm-oom-or-trap"), true);
   const firstNote = storage.get("mr.crash_note");
   assert.ok(firstNote && firstNote.includes("where: wasm-oom-or-trap\n"), firstNote);
   assert.strictEqual(byId("overlay-text").textContent, "matrix-rat stopped.");
   assert.strictEqual(byId("overlay-note").textContent, firstNote);
+  assert.strictEqual(byId("overlay-reset-cache").hidden, false);
   assert.strictEqual(byId("overlay").getAttribute("data-crash-recorded"), "1");
   assert.strictEqual(getActive().id, "overlay-copy");
   assert.strictEqual(getFocusOpts()?.preventScroll, true);
   assert.deepStrictEqual(consoleLogs, ["matrix-rat: stopped by a trap (wasm-oom-or-trap)"]);
+  const loopVal = sessionStore.get("mr.crash_loop") || "";
+  assert.ok(/^[0-9]+$/.test(loopVal), "expected 1 timestamp in mr.crash_loop: " + loopVal);
 
-  // Follow-up trap CANNOT overwrite the first note, storage, or console.
+  // Follow-up trap CANNOT overwrite the first note, storage, console, or double-count mr.crash_loop.
   assert.strictEqual(api.recordTrap("js-error"), false);
   assert.strictEqual(api.showStopped("matrix-rat stopped.", validNote), false);
   assert.strictEqual(storage.get("mr.crash_note"), firstNote);
   assert.strictEqual(byId("overlay-note").textContent, firstNote);
+  assert.strictEqual(sessionStore.get("mr.crash_loop"), loopVal);
   assert.strictEqual(consoleLogs.length, 1);
 
-  // Clear erases storage, hides note, and moves focus to Reload (#overlay-link) with preventScroll.
+  // Clicking #overlay-reset-cache sets mr.reset_event_cache="1" and reloads.
+  byId("overlay-reset-cache").click();
+  assert.strictEqual(sessionStore.get("mr.reset_event_cache"), "1");
+  assert.strictEqual(getReloadCount(), 1);
+
+  // Clear erases storage, hides note & #overlay-reset-cache, and moves focus to Reload (#21).
   byId("overlay-clear").click();
   assert.strictEqual(storage.has("mr.crash_note"), false);
   assert.strictEqual(byId("overlay-note").hidden, true);
+  assert.strictEqual(byId("overlay-reset-cache").hidden, true);
   assert.strictEqual(getActive().id, "overlay-link");
   assert.strictEqual(getFocusOpts()?.preventScroll, true);
 }
@@ -1881,7 +1912,8 @@ async function runLoaderCatch(err) {
     "bar", "bar-update", "bar-update-text", "bar-reload",
     "field", "field-secret", "video-overlay", "video-player",
     "overlay", "overlay-text", "overlay-note", "overlay-hint",
-    "overlay-actions", "overlay-copy", "overlay-clear", "overlay-link", "overlay-button",
+    "overlay-actions", "overlay-copy", "overlay-clear", "overlay-reset-cache",
+    "overlay-link", "overlay-button",
   ]) {
     makeEl(id, id !== "overlay-text");
   }
@@ -1970,6 +2002,10 @@ async function runLoaderCatch(err) {
         self.assertEqual(by_id["overlay-copy"][1].get("type"), "button")
         self.assertEqual(by_id["overlay-clear"][0], "button")
         self.assertEqual(by_id["overlay-clear"][1].get("type"), "button")
+        self.assertEqual(by_id["overlay-reset-cache"][0], "button")
+        self.assertEqual(by_id["overlay-reset-cache"][1].get("type"), "button")
+        self.assertIn("hidden", by_id["overlay-reset-cache"][1])
+        self.assertIn("Reload &amp; reset message cache", html)
 
         # Finding #22: exact single-source-of-truth match across index.html, crash.rs, and post_build.py.
         hint_match = re.search(r'<p id="overlay-hint"[^>]*>([^<]+)</p>', html)

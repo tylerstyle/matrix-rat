@@ -158,10 +158,12 @@ pub mod engine {
     pub use crate::config::Config;
     pub mod crash {
         pub use crate::crash::{
-            BROWSER_HINT, BROWSER_UNSAVED_HINT, BuildInfo, CrashNote, CrashPart,
-            MAX_NOTE_READ_BYTES, MAX_NOTE_WRITE_BYTES, MAX_WHERE_LEN, NOTE_HEADER, RAW_PANIC_ENV,
-            STORAGE_KEY, TERMINAL_HINT, catch_unwind_future, catch_unwind_sync, format_note,
-            format_note_with_where, now_utc_secs, place,
+            BROWSER_HINT, BROWSER_UNSAVED_HINT, BuildInfo, CRASH_LOOP_KEY, CRASH_LOOP_MAX_ENTRIES,
+            CRASH_LOOP_STALE_SECS, CRASH_LOOP_THRESHOLD, CRASH_LOOP_WINDOW_SECS, CrashNote,
+            CrashPart, MAX_NOTE_READ_BYTES, MAX_NOTE_WRITE_BYTES, MAX_WHERE_LEN, NOTE_HEADER,
+            RAW_PANIC_ENV, RESET_EVENT_CACHE_KEY, STORAGE_KEY, TERMINAL_HINT, catch_unwind_future,
+            catch_unwind_sync, format_note, format_note_with_where, is_rapid_crash_loop,
+            is_recent_crash_loop_entry, now_utc_secs, place, record_crash_loop,
         };
         #[cfg(not(target_family = "wasm"))]
         pub use crate::crash::{

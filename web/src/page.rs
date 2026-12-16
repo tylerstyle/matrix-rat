@@ -743,4 +743,37 @@ mod tests {
         assert!(should_record_rust_panic(&fresh, false));
         assert!(!should_record_rust_panic(&fresh, false));
     }
+
+    #[test]
+    fn crash_loop_tracker_triggers_only_on_two_crashes_within_60_seconds() {
+        // First crash at t = 1000 does not trigger.
+        let first = crash::record_crash_loop(None, 1000);
+        assert_eq!(first, "1000");
+        assert!(!crash::is_rapid_crash_loop(Some(&first), 1005));
+
+        // Second crash 61 s later prunes the first crash -> still does not trigger.
+        let late = crash::record_crash_loop(Some(&first), 1061);
+        assert_eq!(late, "1061");
+        assert!(!crash::is_rapid_crash_loop(Some(&late), 1065));
+
+        // Second crash within 60 s (exactly 60 s or 25 s) -> triggers rapid crash-loop reset.
+        let rapid_edge = crash::record_crash_loop(Some(&first), 1060);
+        assert_eq!(rapid_edge, "1000,1060");
+        assert!(crash::is_rapid_crash_loop(Some(&rapid_edge), 1070));
+
+        let rapid = crash::record_crash_loop(Some(&late), 1086);
+        assert_eq!(rapid, "1061,1086");
+        assert!(crash::is_rapid_crash_loop(Some(&rapid), 1100));
+
+        // Stale loop older than 5 minutes does not trigger on a much later session.
+        assert!(!crash::is_rapid_crash_loop(Some(&rapid), 1500));
+
+        // Corrupt or oversized inputs are safely rejected.
+        assert!(!crash::is_rapid_crash_loop(Some("not,numbers"), 1100));
+        assert!(!crash::is_rapid_crash_loop(
+            Some("1000,@alice:evil.org"),
+            1100
+        ));
+        assert!(!crash::is_rapid_crash_loop(Some(&"1,".repeat(100)), 1100));
+    }
 }

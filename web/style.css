@@ -790,14 +790,16 @@ body {
   justify-content: center;
   margin: 0 0 8px;
 }
-#overlay-clear {
+#overlay-clear,
+#overlay-reset-cache {
   color: var(--mr-fg);
   background: var(--mr-surface-high);
   border: 1px solid var(--mr-outline);
 }
 @media (pointer: coarse) {
   #overlay-copy,
-  #overlay-clear {
+  #overlay-clear,
+  #overlay-reset-cache {
     min-height: 44px;
     padding: 0 16px;
   }

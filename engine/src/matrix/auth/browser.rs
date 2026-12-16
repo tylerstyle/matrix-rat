@@ -98,6 +98,10 @@ const RELOGIN_NOT_KEPT: &str = "The login again was not kept: the saved session 
 const NO_WHOAMI: &str = "Could not reach the homeserver; try again here.";
 const WHOAMI_REFUSED: &str = "The homeserver refused the new login; try again here.";
 const NOT_CONFIRMED: &str = "The homeserver did not confirm the new login; try again here.";
+const EVENT_CACHE_RESET_LOOP: &str =
+    "Message cache was reset after repeated crashes; login and encryption keys were kept.";
+const EVENT_CACHE_RESET_REQUESTED: &str =
+    "Message cache was reset; login and encryption keys were kept.";
 
 /// How long a request of the login's own (the token request, `whoami`, giving tokens
 /// back) may take.
@@ -832,6 +836,10 @@ async fn restore_here(options: &WorkerOptions) -> RestoreOutcome {
         databases
     };
 
+    let reset_event_cache = session_storage
+        .as_ref()
+        .and_then(|session| record::take_event_cache_reset(session, crate::crash::now_utc_secs()));
+
     match record::read(&local) {
         Saved::None => note.map_or(RestoreOutcome::NoSession, RestoreOutcome::Note),
         Saved::OtherVersion => {
@@ -842,7 +850,9 @@ async fn restore_here(options: &WorkerOptions) -> RestoreOutcome {
             page::log_kind("the saved session could not be read: kept");
             blocked(Hold::Unusable, note, DAMAGED)
         }
-        Saved::Record(saved) => restore_record(&local, saved, note, databases, options).await,
+        Saved::Record(saved) => {
+            restore_record(&local, saved, note, databases, reset_event_cache, options).await
+        }
     }
 }
 
@@ -862,6 +872,7 @@ async fn restore_record(
     saved: Record,
     note: Option<String>,
     databases: Option<Vec<String>>,
+    reset_event_cache: Option<record::EventCacheReset>,
     options: &WorkerOptions,
 ) -> RestoreOutcome {
     // The server ended it: the login screen, as with no session; the record keeps its
@@ -892,6 +903,25 @@ async fn restore_record(
         None => {
             page::log_kind("the saved session's stores could not be checked: kept");
             return blocked(Hold::Unreadable, note, STORES_NOT_CHECKED);
+        }
+    }
+    let mut note = note;
+    // Before `store_client` opens IndexedDB: delete ONLY `{store}::event_cache` on rapid
+    // crash-loop recovery or user-requested cache reset (`A1-7`), preserving crypto keys,
+    // state store, `mr.session`, and `mr.passphrase`.
+    if let Some(reason) = reset_event_cache {
+        for db in record::event_cache_reset_databases(&saved.store) {
+            page::delete_database(&db).await;
+        }
+        match reason {
+            record::EventCacheReset::CrashLoop => {
+                page::log_kind("message cache reset after repeated crash");
+                note = Some(join(note, EVENT_CACHE_RESET_LOOP));
+            }
+            record::EventCacheReset::Requested => {
+                page::log_kind("message cache reset as requested");
+                note = Some(join(note, EVENT_CACHE_RESET_REQUESTED));
+            }
         }
     }
     let target = saved.target();

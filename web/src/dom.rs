@@ -97,7 +97,7 @@ fn hide_overlay_crash_note() {
         note.set_text_content(Some(""));
         let _ = note.set_attribute("hidden", "");
     }
-    for id in ["overlay-hint", "overlay-actions"] {
+    for id in ["overlay-hint", "overlay-actions", "overlay-reset-cache"] {
         if let Some(el) = element(id) {
             let _ = el.set_attribute("hidden", "");
         }
@@ -262,7 +262,7 @@ pub(crate) fn show_stopped_with_note(text: &str, note_text: &str, saved: bool) {
             matrix_rat_engine::engine::crash::BROWSER_UNSAVED_HINT
         },
     );
-    for id in ["overlay-hint", "overlay-actions"] {
+    for id in ["overlay-hint", "overlay-actions", "overlay-reset-cache"] {
         if let Some(el) = element(id) {
             let _ = el.remove_attribute("hidden");
         }
@@ -446,6 +446,26 @@ pub(crate) fn local_remove(key: &str) -> bool {
         .and_then(|w| w.local_storage().ok())
         .flatten()
         .is_some_and(|storage| storage.remove_item(key).is_ok())
+}
+
+/// Reads a single key from `sessionStorage`, returning `None` when storage is missing,
+/// refused, or the key is unset.
+pub(crate) fn session_get(key: &str) -> Option<String> {
+    window()?
+        .session_storage()
+        .ok()??
+        .get_item(key)
+        .ok()
+        .flatten()
+}
+
+/// Writes a single key to `sessionStorage`, returning `true` iff `set_item` succeeded.
+/// Never throws or panics on quota, security, or private-mode refusals (panic-hook safe).
+pub(crate) fn session_set(key: &str, value: &str) -> bool {
+    window()
+        .and_then(|w| w.session_storage().ok())
+        .flatten()
+        .is_some_and(|storage| storage.set_item(key, value).is_ok())
 }
 
 /// The media query of a coarse primary pointer (phone / tablet touch screen).

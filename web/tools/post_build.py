@@ -327,6 +327,10 @@ LOADER_OLD_BROWSER_MSG = (
 )
 LOADER_GENERIC_ERROR_MSG = "matrix-rat could not start. Reload the page to try again."
 CRASH_NOTE_STORAGE_KEY = "mr.crash_note"
+CRASH_LOOP_STORAGE_KEY = "mr.crash_loop"
+RESET_EVENT_CACHE_STORAGE_KEY = "mr.reset_event_cache"
+CRASH_LOOP_WINDOW_SECS = 60
+CRASH_LOOP_MAX_ENTRIES = 4
 CRASH_NOTE_HEADER = "matrix-rat crash note"
 CRASH_NOTE_SAVED_HINT = (
     "Saved locally in this browser only — nothing is sent automatically. "
@@ -375,6 +379,10 @@ CRASH_STOPPED_MESSAGES = (
 # - First crash note of a run wins symmetrically (`runNoteLocked` + `#overlay[data-crash-recorded="1"]`),
 #   while safe `teardown()` ALWAYS runs BEFORE that early return on every trap or panic.
 CRASH_OVERLAY_SCAFFOLD_JS = f"""const CRASH_NOTE_KEY = {json.dumps(CRASH_NOTE_STORAGE_KEY)};
+const CRASH_LOOP_KEY = {json.dumps(CRASH_LOOP_STORAGE_KEY)};
+const RESET_EVENT_CACHE_KEY = {json.dumps(RESET_EVENT_CACHE_STORAGE_KEY)};
+const CRASH_LOOP_WINDOW_SECS = {CRASH_LOOP_WINDOW_SECS};
+const CRASH_LOOP_MAX_ENTRIES = {CRASH_LOOP_MAX_ENTRIES};
 const CRASH_NOTE_HEADER = {json.dumps(CRASH_NOTE_HEADER)};
 const CRASH_NOTE_SAVED_HINT = {json.dumps(CRASH_NOTE_SAVED_HINT)};
 const CRASH_NOTE_UNSAVED_HINT = {json.dumps(CRASH_NOTE_UNSAVED_HINT)};
@@ -676,6 +684,7 @@ const crashOverlay = (() => {{
     const note = byId("overlay-note");
     const hint = byId("overlay-hint");
     const actions = byId("overlay-actions");
+    const resetBtn = byId("overlay-reset-cache");
     const copyBtn = byId("overlay-copy");
     if (note) {{
       note.textContent = "";
@@ -686,6 +695,7 @@ const crashOverlay = (() => {{
       hint.hidden = true;
     }}
     if (actions) actions.hidden = true;
+    if (resetBtn) resetBtn.hidden = true;
     if (copyBtn) copyBtn.textContent = "Copy note";
   }};
 
@@ -701,6 +711,7 @@ const crashOverlay = (() => {{
     const note = byId("overlay-note");
     const hint = byId("overlay-hint");
     const actions = byId("overlay-actions");
+    const resetBtn = byId("overlay-reset-cache");
     const copyBtn = byId("overlay-copy");
     if (note) {{
       note.textContent = noteText;
@@ -711,9 +722,38 @@ const crashOverlay = (() => {{
       hint.hidden = false;
     }}
     if (actions) actions.hidden = false;
+    if (resetBtn) resetBtn.hidden = false;
     if (copyBtn) copyBtn.textContent = "Copy note";
     focusEl(copyBtn);
     return true;
+  }};
+
+  const recordCrashLoop = (nowSecs) => {{
+    try {{
+      if (typeof sessionStorage === "undefined" || !sessionStorage) return "";
+      const now =
+        typeof nowSecs === "number" && Number.isFinite(nowSecs) && nowSecs >= 0
+          ? Math.floor(nowSecs)
+          : Math.floor(Date.now() / 1000);
+      const raw = sessionStorage.getItem(CRASH_LOOP_KEY) || "";
+      const recent = [];
+      if (raw.length > 0 && raw.length <= 128 && /^[0-9,]+$/.test(raw)) {{
+        const parts = raw.split(",");
+        for (let i = 0; i < parts.length && i < CRASH_LOOP_MAX_ENTRIES * 2; i++) {{
+          const ts = Number(parts[i]);
+          if (Number.isInteger(ts) && ts <= now && now - ts <= CRASH_LOOP_WINDOW_SECS) {{
+            recent.push(ts);
+          }}
+        }}
+      }}
+      recent.push(now);
+      while (recent.length > CRASH_LOOP_MAX_ENTRIES) recent.shift();
+      const next = recent.join(",");
+      sessionStorage.setItem(CRASH_LOOP_KEY, next);
+      return next;
+    }} catch (_) {{
+      return "";
+    }}
   }};
 
   const saveNote = (noteText) => {{
@@ -774,6 +814,7 @@ const crashOverlay = (() => {{
   const recordTrap = (kind) => {{
     teardown();
     if (isCrashRecorded()) return false;
+    recordCrashLoop();
     const safeKind = typeof kind === "string" && CRASH_TRAP_KINDS.has(kind) ? kind : "unknown";
     const note = trapNote(safeKind);
     try {{
@@ -832,6 +873,19 @@ const crashOverlay = (() => {{
   if (clearBtn) {{
     clearBtn.addEventListener("click", clearNote);
   }}
+  const resetCacheBtn = byId("overlay-reset-cache");
+  if (resetCacheBtn) {{
+    resetCacheBtn.addEventListener("click", () => {{
+      try {{
+        if (typeof sessionStorage !== "undefined" && sessionStorage) {{
+          sessionStorage.setItem(RESET_EVENT_CACHE_KEY, "1");
+        }}
+      }} catch (_) {{}}
+      try {{
+        location.reload();
+      }} catch (_) {{}}
+    }});
+  }}
   const barReload = byId("bar-reload");
   if (barReload) {{
     barReload.addEventListener(
@@ -879,6 +933,7 @@ const crashOverlay = (() => {{
     clearNote,
     showStopped,
     recordTrap,
+    recordCrashLoop,
     teardown,
     registerLock,
     unregisterLock,
