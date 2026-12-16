@@ -195,6 +195,8 @@ pub enum HitId {
     CrashNoteView,
     /// "[ Copy ]" button inside `Modal::CrashNote`.
     CrashNoteCopy,
+    /// "[ Hide ]" button inside `Modal::CrashNote` (hides status pill for this session).
+    CrashNoteHide,
     /// "[ Clear ]" button inside `Modal::CrashNote`.
     CrashNoteClear,
     /// "Paste text" button in a browser modal (e.g. Recovery key): issues

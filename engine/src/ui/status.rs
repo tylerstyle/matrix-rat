@@ -44,12 +44,10 @@ struct FullWidthToast {
 }
 
 /// Layout for a status-line notice (verification/encryption alert, recording, DND, due
-/// reminder, or local crash note) that would be cut off by the right-side buttons.
+/// reminder) that would be cut off by the right-side buttons.
 enum FullWidthNotice {
     /// Right-side buttons give way so the left status prefix and notice fit uncut on one row.
     WithPrefix,
-    /// Prefix also gives way so the crash-note pill fits cleanly on one row.
-    CrashPill,
     /// Prefix also gives way so the notice gets the full status width and wraps up to two rows.
     Wrapped {
         mark: Option<(&'static str, Role)>,
@@ -60,7 +58,7 @@ enum FullWidthNotice {
 }
 
 fn show_crash_pill(app: &App) -> bool {
-    app.has_crash_note() && !matches!(app.modal, Some(crate::modal::Modal::CrashNote(_)))
+    app.show_crash_pill()
 }
 
 fn right_buttons(app: &App) -> [(Button, String, String); 3] {
@@ -407,23 +405,10 @@ fn full_width_notice(app: &App, area_width: u16, max_rows: u16) -> Option<FullWi
     }
 
     let due = app.reminders_due();
-    let has_crash = show_crash_pill(app);
-    let has_other = app.recording().is_some()
-        || app.do_not_disturb
-        || due > 0
-        || app.page_note.is_some()
-        || has_crash;
+    let has_other =
+        app.recording().is_some() || app.do_not_disturb || due > 0 || app.page_note.is_some();
     if !has_other {
         return None;
-    }
-    if has_crash {
-        let short_w = width(CRASH_NOTICE_SHORT) + 1 + width(VIEW_PILL);
-        if prefix_width(app, right) + short_w > usize::from(right) {
-            if prefix_width(app, area_width) + short_w <= full {
-                return Some(FullWidthNotice::WithPrefix);
-            }
-            return Some(FullWidthNotice::CrashPill);
-        }
     }
     let (_, _, sync_text) = sync_label(app);
     let mut min_cols = 3 + width(sync_text) + 2;
@@ -496,7 +481,7 @@ pub fn height(app: &App, area_width: u16, area_height: u16) -> u16 {
         Some(FullWidthNotice::Wrapped { lines, .. }) => {
             u16::try_from(lines.len()).unwrap_or(1).clamp(1, 2)
         }
-        Some(FullWidthNotice::WithPrefix | FullWidthNotice::CrashPill) | None => 1,
+        Some(FullWidthNotice::WithPrefix) | None => 1,
     }
 }
 
@@ -527,10 +512,6 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     }
 
     let notice_layout = full_width_notice(app, area.width, area.height);
-    if matches!(notice_layout, Some(FullWidthNotice::CrashPill)) {
-        render_full_row_crash_pill(frame, app, area);
-        return;
-    }
     if let Some(FullWidthNotice::Wrapped {
         mark,
         text_role,
@@ -617,7 +598,12 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         let start = area.x + spans.iter().map(|s| width(&s.content) as u16).sum::<u16>();
         let avail = usize::from(right.saturating_sub(start));
         let pill_w = width(VIEW_PILL);
-        let label = if width(CRASH_NOTICE) + 1 + pill_w <= avail {
+        let palette_key = app.keymap.label_for(Action::OpenPalette).unwrap_or("");
+        let hint_and_palette = usize::from(button_width(palette_key, "palette")) + 14;
+        // Lowest priority on terminal: never displaces sync/recording/DND/reminders/buttons,
+        // uses the compact label whenever the long label would crowd out pane hints/palette,
+        // and disappears altogether when even the compact pill cannot fit (palette stays in).
+        let label = if width(CRASH_NOTICE) + 1 + pill_w + 2 + hint_and_palette <= avail {
             Some(format!("{CRASH_NOTICE} "))
         } else if width(CRASH_NOTICE_SHORT) + 1 + pill_w <= avail {
             Some(format!("{CRASH_NOTICE_SHORT} "))
@@ -1030,41 +1016,6 @@ fn render_full_row_update(
     }
 }
 
-fn render_full_row_crash_pill(frame: &mut Frame, app: &mut App, area: Rect) {
-    let theme = &app.theme;
-    let row_rect = Rect::new(area.x, area.y, area.width, 1);
-    let full = usize::from(area.width);
-    let pill_w = width(VIEW_PILL);
-    let prefix = if 1 + width(CRASH_NOTICE) + 1 + pill_w <= full {
-        format!(" {CRASH_NOTICE} ")
-    } else if 1 + width(CRASH_NOTICE_SHORT) + 1 + pill_w <= full {
-        format!(" {CRASH_NOTICE_SHORT} ")
-    } else if full > pill_w + 2 {
-        format!(" {} ", truncate(CRASH_NOTICE_SHORT, full - pill_w - 2))
-    } else {
-        String::new()
-    };
-    let mut spans = Vec::new();
-    let used = width(&prefix) as u16;
-    if !prefix.is_empty() {
-        spans.push(Span::styled(prefix, theme.style(Role::Banner)));
-    }
-    let pill_x = area.x + used;
-    if pill_x + pill_w as u16 <= area.right() {
-        spans.push(Span::styled(
-            VIEW_PILL,
-            theme
-                .style(Role::Pill)
-                .add_modifier(ratatui::style::Modifier::BOLD),
-        ));
-        app.hits.add(
-            Rect::new(pill_x, area.y, pill_w as u16, 1),
-            HitId::CrashNoteView,
-        );
-    }
-    frame.render_widget(Line::from(spans), row_rect);
-}
-
 fn render_wrapped_notice(
     frame: &mut Frame,
     app: &mut App,
@@ -1110,6 +1061,22 @@ fn render_wrapped_notice(
             let hit_w = line_w.min(area.right().saturating_sub(start_x));
             if hit_w > 0 {
                 app.hits.add(Rect::new(start_x, y, hit_w, 1), hit_id);
+            }
+        }
+        // On wrapped browser rows with multiple items (`offline  Crashed  View `), give
+        // `" View "` (or `"View"` when wrap trimmed edge spaces) its own topmost hit.
+        if show_crash_pill(app)
+            && let Some((byte_idx, matched)) = line
+                .find(VIEW_PILL)
+                .map(|i| (i, VIEW_PILL))
+                .or_else(|| line.find("View").map(|i| (i, "View")))
+        {
+            let col_offset = width(&line[..byte_idx]) as u16;
+            let pill_x = start_x.saturating_add(col_offset);
+            let pill_w = (width(matched) as u16).min(area.right().saturating_sub(pill_x));
+            if pill_w > 0 {
+                app.hits
+                    .add(Rect::new(pill_x, y, pill_w, 1), HitId::CrashNoteView);
             }
         }
     }
@@ -1690,7 +1657,11 @@ fn monitor_notice_layout(app: &App, area_width: u16, max_rows: u16) -> Option<Fu
         .map(|it| it.short.iter().map(|(s, _)| s.as_str()).collect::<String>())
         .collect::<Vec<_>>()
         .join("  ");
-    let hit = (items.len() == 1).then(|| items[0].hit).flatten();
+    let mut clickable = items.iter().filter_map(|it| it.hit);
+    let hit = match (clickable.next(), clickable.next()) {
+        (Some(only), None) => Some(only),
+        _ => None,
+    };
     Some(FullWidthNotice::Wrapped {
         mark: None,
         text_role: Role::Banner,
@@ -1715,7 +1686,7 @@ fn browser_height(app: &App, area_width: u16, area_height: u16) -> u16 {
         Some(FullWidthNotice::Wrapped { lines, .. }) => {
             u16::try_from(lines.len()).unwrap_or(1).clamp(1, 2)
         }
-        Some(FullWidthNotice::WithPrefix | FullWidthNotice::CrashPill) | None => 1,
+        Some(FullWidthNotice::WithPrefix) | None => 1,
     }
 }
 

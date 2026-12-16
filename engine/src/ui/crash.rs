@@ -18,8 +18,9 @@ use crate::theme::{Role, Theme};
 /// Popup target width when the screen allows it.
 const WIDTH: u16 = 66;
 const TITLE: &str = "Last crash note";
-const FOOTER: &str = "↑↓ scroll · c copy · d clear · Esc close";
+const FOOTER: &str = "↑↓ scroll · c copy · h hide · d clear · Esc close";
 const COPY: &str = " Copy ";
+const HIDE: &str = " Hide ";
 const CLEAR: &str = " Clear ";
 
 pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, modal: &mut CrashNotePopup) {
@@ -130,7 +131,25 @@ fn draw_buttons(frame: &mut Frame, app: &mut App, theme: &Theme, row: Rect) {
     );
     app.hits.add(copy_rect, HitId::CrashNoteCopy);
 
-    let clear_x = row.x.saturating_add(copy_w).saturating_add(2);
+    let hide_x = row.x.saturating_add(copy_w).saturating_add(2);
+    let after_copy = row.right().saturating_sub(hide_x);
+    let hide_w = if after_copy > 0 {
+        let w = (width(HIDE) as u16).min(after_copy);
+        let hide_rect = Rect::new(hide_x, row.y, w, 1);
+        frame.render_widget(
+            Line::from(Span::styled(
+                truncate(HIDE, w as usize),
+                theme.style(Role::Pill),
+            )),
+            hide_rect,
+        );
+        app.hits.add(hide_rect, HitId::CrashNoteHide);
+        w
+    } else {
+        0
+    };
+
+    let clear_x = hide_x.saturating_add(hide_w).saturating_add(2);
     let left = row.right().saturating_sub(clear_x);
     if left > 0 {
         let clear_w = (width(CLEAR) as u16).min(left);

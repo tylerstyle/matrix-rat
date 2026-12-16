@@ -10,12 +10,20 @@ impl App {
     /// `localStorage` `mr.crash_note`). Invalid, oversized, or tampered text is ignored.
     pub fn set_crash_note(&mut self, raw: Option<String>) {
         self.crash_note = raw.as_deref().and_then(CrashNote::parse);
+        self.crash_pill_hidden = false;
         self.dirty = true;
     }
 
     /// Whether a validated local crash note from a previous run is currently held.
     pub fn has_crash_note(&self) -> bool {
         self.crash_note.is_some()
+    }
+
+    /// Whether the non-blocking crash status pill should be offered in the status line.
+    pub(crate) fn show_crash_pill(&self) -> bool {
+        self.crash_note.is_some()
+            && !self.crash_pill_hidden
+            && !matches!(self.modal, Some(Modal::CrashNote(_)))
     }
 
     /// Opens `Modal::CrashNote` if a local crash note is present and no other modal is open
@@ -50,6 +58,7 @@ impl App {
             KeyCode::Home => popup.scroll = 0,
             KeyCode::End => popup.scroll = usize::MAX,
             KeyCode::Char('c') if plain => self.copy_crash_note(),
+            KeyCode::Char('h') if plain => self.hide_crash_pill(),
             KeyCode::Char('d') if plain => self.clear_crash_note(),
             _ => {}
         }
@@ -71,15 +80,38 @@ impl App {
         self.show_toast("Copied the crash note");
     }
 
-    /// Clears the local crash note in memory, closes `Modal::CrashNote`, and asks the shell
-    /// to delete `last-crash.txt` (terminal) or `mr.crash_note` (browser).
-    pub(super) fn clear_crash_note(&mut self) {
-        self.crash_note = None;
+    /// Hides the status-bar crash pill for the remainder of this session while keeping the
+    /// local crash note on disk/storage (still accessible via the palette and Doctor).
+    pub(super) fn hide_crash_pill(&mut self) {
+        self.crash_pill_hidden = true;
         if matches!(self.modal, Some(Modal::CrashNote(_))) {
             self.modal = None;
         }
+        self.show_toast("Crash pill hidden for this session");
+        self.dirty = true;
+    }
+
+    /// Requests that the shell remove `last-crash.txt` (terminal) or `mr.crash_note`
+    /// (browser). The shell reports success or failure via [`App::finish_clear_crash_note`].
+    pub(super) fn clear_crash_note(&mut self) {
         self.os_requests.push(OsRequest::ClearCrashNote);
-        self.show_toast("Cleared the crash note");
+        self.dirty = true;
+    }
+
+    /// Completes `OsRequest::ClearCrashNote`: clears in-memory state and closes
+    /// `Modal::CrashNote` only when removal actually succeeded; otherwise keeps the note
+    /// and reports the failure cleanly without leaking paths or raw error strings.
+    pub fn finish_clear_crash_note(&mut self, cleared: bool) {
+        if cleared {
+            self.crash_note = None;
+            self.crash_pill_hidden = false;
+            if matches!(self.modal, Some(Modal::CrashNote(_))) {
+                self.modal = None;
+            }
+            self.show_toast("Cleared the crash note");
+        } else {
+            self.show_toast("Could not clear the crash note");
+        }
         self.dirty = true;
     }
 }
@@ -153,16 +185,31 @@ mod tests {
         app.set_crash_note(Some("tampered @alice:secret.org".to_owned()));
         assert!(!app.has_crash_note());
 
-        // With a valid note: non-blocking pill shows at 80x24 alongside right buttons,
-        // and palette offers "View last crash note".
+        // With a valid note: at 80x24 uses the compact pill so pane hints & right buttons
+        // stay visible (Finding #16), and at 120x24 shows the full "Last run crashed" label
+        // alongside pane hints and the Ctrl-P palette button.
         let note = sample_note(Platform::Terminal, CrashPart::Ui);
         app.set_crash_note(Some(note.clone()));
         assert!(app.has_crash_note());
         assert!(app.modal.is_none(), "must never hijack startup focus/modal");
 
-        let screen = draw_screen(&mut app, &mut terminal);
-        assert!(screen.contains("Last run crashed"), "{screen}");
-        assert!(screen.contains("View"), "{screen}");
+        let screen_80 = draw_screen(&mut app, &mut terminal);
+        assert!(screen_80.contains("Crashed"), "{screen_80}");
+        assert!(screen_80.contains("View"), "{screen_80}");
+        assert!(
+            screen_80.contains("Enter send"),
+            "pane hint must stay visible at 80x24: {screen_80}"
+        );
+        assert!(screen_80.contains("F1 help"), "{screen_80}");
+        assert!(screen_80.contains("F2 settings"), "{screen_80}");
+        assert!(screen_80.contains("F3 rat-dark"), "{screen_80}");
+
+        let mut wide = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        let screen_wide = draw_screen(&mut app, &mut wide);
+        assert!(screen_wide.contains("Last run crashed"), "{screen_wide}");
+        assert!(screen_wide.contains("View"), "{screen_wide}");
+        assert!(screen_wide.contains("Enter send"), "{screen_wide}");
+        assert!(screen_wide.contains("palette"), "{screen_wide}");
         let pill = app
             .hits
             .rect_of(HitId::CrashNoteView)
@@ -190,6 +237,7 @@ mod tests {
             "{modal_screen}"
         );
         assert!(modal_screen.contains("Copy"), "{modal_screen}");
+        assert!(modal_screen.contains("Hide"), "{modal_screen}");
         assert!(modal_screen.contains("Clear"), "{modal_screen}");
         assert!(modal_screen.contains("Esc close"), "{modal_screen}");
 
@@ -202,18 +250,83 @@ mod tests {
             .to_owned();
         assert_eq!(copied, note);
 
-        // `d` clears the note, closes the modal, clears the pill, and emits ClearCrashNote.
+        // Clicking `[ Copy ]` (`HitId::CrashNoteCopy`) also copies the exact note (Finding #23).
+        let _ = draw_screen(&mut app, &mut terminal);
+        let copy_rect = app
+            .hits
+            .rect_of(HitId::CrashNoteCopy)
+            .expect("Copy hit registered");
+        app.on_event(click(copy_rect.x, copy_rect.y));
+        let copied_click = app
+            .take_pending_copy()
+            .expect("pending_copy populated on click")
+            .as_str()
+            .to_owned();
+        assert_eq!(copied_click, note);
+
+        // Clicking `[ Hide ]` (`HitId::CrashNoteHide`) hides the pill for this session while
+        // keeping the note file (no ClearCrashNote) and restoring Ctrl-P palette at 80x24!
+        let hide_rect = app
+            .hits
+            .rect_of(HitId::CrashNoteHide)
+            .expect("Hide hit registered");
+        app.on_event(click(hide_rect.x, hide_rect.y));
+        assert!(app.modal.is_none());
+        assert!(app.has_crash_note());
+        assert!(app.take_os_requests().is_empty());
+        // Expire toast so status bar draws hints + palette cleanly.
+        app.toast = None;
+        let hidden_80 = draw_screen(&mut app, &mut terminal);
+        assert!(!hidden_80.contains("Crashed"), "{hidden_80}");
+        assert!(hidden_80.contains("palette"), "{hidden_80}");
+        assert!(app.hits.rect_of(HitId::CrashNoteView).is_none());
+
+        // Running the palette entry ("View last crash note") re-opens Modal::CrashNote (#23).
+        app.perform(Action::OpenPalette);
+        for ch in "view last crash note".chars() {
+            app.on_event(key(KeyCode::Char(ch)));
+        }
+        app.on_event(key(KeyCode::Enter));
+        assert!(
+            matches!(app.modal, Some(Modal::CrashNote(_))),
+            "palette Enter must execute Action::ShowCrashNote"
+        );
+
+        // Finding #6: `d` emits ClearCrashNote; if deletion FAILS, note stays and toast says so.
         app.on_event(key(KeyCode::Char('d')));
+        assert_eq!(app.take_os_requests(), vec![OsRequest::ClearCrashNote]);
+        app.finish_clear_crash_note(false);
+        assert!(app.has_crash_note(), "failed delete must keep crash note");
+        assert!(matches!(app.modal, Some(Modal::CrashNote(_))));
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|(t, _)| t.contains("Could not clear")),
+            "failed delete must report failure toast: {:?}",
+            app.toast
+        );
+
+        // When deletion succeeds, note is cleared, modal closes, pill stays gone, toast confirms.
+        app.on_event(key(KeyCode::Char('d')));
+        assert_eq!(app.take_os_requests(), vec![OsRequest::ClearCrashNote]);
+        app.finish_clear_crash_note(true);
         assert!(app.modal.is_none());
         assert!(!app.has_crash_note());
-        assert_eq!(app.take_os_requests(), vec![OsRequest::ClearCrashNote]);
-        let after = draw_screen(&mut app, &mut terminal);
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|(t, _)| t.contains("Cleared the crash note")),
+            "{:?}",
+            app.toast
+        );
+        app.toast = None;
+        let after = draw_screen(&mut app, &mut wide);
         assert!(!after.contains("Last run crashed"), "{after}");
         assert!(app.hits.rect_of(HitId::CrashNoteView).is_none());
     }
 
     #[test]
-    fn crash_note_never_hijacks_login_or_recovery_and_scrolls_on_short_screens() {
+    fn crash_note_never_hijacks_login_or_recovery_and_scrolls_with_keys_and_wheel() {
         let mut app = App::demo();
         let note = sample_note(Platform::Browser, CrashPart::WebShell);
         app.set_crash_note(Some(note));
@@ -224,14 +337,59 @@ mod tests {
         app.perform(Action::ShowCrashNote);
         assert!(matches!(app.modal, Some(Modal::Login(_))));
 
-        // Close Login, open CrashNote on a tiny 40x12 phone screen -> scrolls & keeps footer.
+        // Close Login, open CrashNote on a tiny 40x12 phone screen -> scrolls with j/k,
+        // PageDown/PageUp, Home/End, and mouse wheel while keeping footer & buttons.
         app.modal = None;
         app.perform(Action::ShowCrashNote);
         let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
         let top = draw_screen(&mut app, &mut terminal);
         assert!(top.contains("Esc close"), "{top}");
         assert!(top.contains("Copy"), "{top}");
+        assert!(top.contains("Hide"), "{top}");
         assert!(top.contains("Clear"), "{top}");
+
+        let scroll_of = |app: &App| match &app.modal {
+            Some(Modal::CrashNote(p)) => p.scroll,
+            _ => panic!("expected Modal::CrashNote"),
+        };
+        assert_eq!(scroll_of(&app), 0);
+
+        // `j` / `k` scroll down/up by 1 line.
+        app.on_event(key(KeyCode::Char('j')));
+        let _ = draw_screen(&mut app, &mut terminal);
+        assert_eq!(scroll_of(&app), 1);
+        app.on_event(key(KeyCode::Char('k')));
+        let _ = draw_screen(&mut app, &mut terminal);
+        assert_eq!(scroll_of(&app), 0);
+
+        // PageDown / PageUp scroll by page.
+        app.on_event(key(KeyCode::PageDown));
+        let _ = draw_screen(&mut app, &mut terminal);
+        let after_pgdn = scroll_of(&app);
+        assert!(after_pgdn >= 2, "PageDown scroll={after_pgdn}");
+        app.on_event(key(KeyCode::PageUp));
+        let _ = draw_screen(&mut app, &mut terminal);
+        assert_eq!(scroll_of(&app), 0);
+
+        // Mouse wheel scrolls down and up inside the modal (#23).
+        app.on_event(InputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 20,
+            row: 6,
+            modifiers: KeyModifiers::NONE,
+        }));
+        let _ = draw_screen(&mut app, &mut terminal);
+        let after_wheel_down = scroll_of(&app);
+        assert!(after_wheel_down > 0, "wheel down scroll={after_wheel_down}");
+        app.on_event(InputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 20,
+            row: 6,
+            modifiers: KeyModifiers::NONE,
+        }));
+        let _ = draw_screen(&mut app, &mut terminal);
+        assert_eq!(scroll_of(&app), 0);
+
         app.on_event(key(KeyCode::End));
         let bottom = draw_screen(&mut app, &mut terminal);
         assert!(bottom.contains("Esc close"), "{bottom}");
@@ -242,14 +400,86 @@ mod tests {
             "{bottom}"
         );
 
-        // Click Clear button directly.
+        // Click Clear button directly, then confirm shell completion.
         let clear_rect = app
             .hits
             .rect_of(HitId::CrashNoteClear)
             .expect("Clear hit registered");
         app.on_event(click(clear_rect.x, clear_rect.y));
+        assert_eq!(app.take_os_requests(), vec![OsRequest::ClearCrashNote]);
+        app.finish_clear_crash_note(true);
         assert!(app.modal.is_none());
         assert!(!app.has_crash_note());
-        assert_eq!(app.take_os_requests(), vec![OsRequest::ClearCrashNote]);
+    }
+
+    /// Finding #2 & #16: on narrow terminals, the crash pill is lowest priority and NEVER
+    /// displaces sync state, recording (`● 0:05`), DND, reminders, or narrow-pane `☰ rooms` /
+    /// F2 / F3 buttons.
+    #[test]
+    fn narrow_terminal_never_drops_sync_recording_dnd_or_buttons_for_crash_pill() {
+        let note = sample_note(Platform::Terminal, CrashPart::Ui);
+
+        // 1. 40 cols with offline + DND + crash note: DND stays visible.
+        let mut app = App::demo();
+        app.sync = Some(crate::matrix::SyncStatus::Offline);
+        app.do_not_disturb = true;
+        app.set_crash_note(Some(note.clone()));
+        let mut t40 = Terminal::new(TestBackend::new(40, 24)).unwrap();
+        let s40 = draw_screen(&mut app, &mut t40);
+        assert!(
+            s40.contains("do not disturb"),
+            "DND must survive crash note at 40 cols: {s40}"
+        );
+        assert!(
+            s40.contains("offline"),
+            "sync state must survive crash note at 40 cols: {s40}"
+        );
+
+        // 2. 32 cols with active recording ("● 0:05") + crash note: recording MUST stay visible.
+        let mut rec_app = App::demo();
+        let _rec_rx = rec_app.start_test_recording(std::time::Duration::from_secs(5));
+        rec_app.set_crash_note(Some(note.clone()));
+        let mut t32 = Terminal::new(TestBackend::new(32, 24)).unwrap();
+        let s32 = draw_screen(&mut rec_app, &mut t32);
+        assert!(
+            s32.contains("● 0:05"),
+            "recording indicator must survive crash note at 32 cols: {s32}"
+        );
+
+        // 3. 50 cols (one-pane mode): F2/F3 buttons and `☰ rooms` stay intact.
+        let mut narrow = App::demo();
+        narrow.focus = super::Pane::Timeline;
+        narrow.set_crash_note(Some(note));
+        let mut t50 = Terminal::new(TestBackend::new(50, 24)).unwrap();
+        let s50 = draw_screen(&mut narrow, &mut t50);
+        assert!(s50.contains("F2 settings"), "{s50}");
+        assert!(s50.contains("F3 rat-dark"), "{s50}");
+        assert!(s50.contains("rooms"), "{s50}");
+    }
+
+    /// Finding #17: on a wrapped browser monitor status row with multiple items (`offline` +
+    /// `Crashed  View `), clicking `"View"` still hits `HitId::CrashNoteView`.
+    #[test]
+    fn browser_wrapped_status_row_keeps_clickable_view_hit_with_multiple_items() {
+        let mut app = App::demo();
+        app.set_platform(Platform::Browser);
+        app.sync = Some(crate::matrix::SyncStatus::Offline);
+        app.do_not_disturb = true;
+        app.set_crash_note(Some(sample_note(Platform::Browser, CrashPart::WebShell)));
+
+        // Narrow desktop monitor width (28 cols) forces `monitor_notice_layout` into
+        // `FullWidthNotice::Wrapped` with multiple items (`offline`, `DND`, `Crashed  View `).
+        let mut terminal = Terminal::new(TestBackend::new(28, 20)).unwrap();
+        let screen = draw_screen(&mut app, &mut terminal);
+        assert!(screen.contains("View"), "{screen}");
+        let view_rect = app
+            .hits
+            .rect_of(HitId::CrashNoteView)
+            .expect("wrapped multi-item browser row must register CrashNoteView hit");
+        app.on_event(click(view_rect.x, view_rect.y));
+        assert!(
+            matches!(app.modal, Some(Modal::CrashNote(_))),
+            "clicking wrapped View pill must open Modal::CrashNote"
+        );
     }
 }

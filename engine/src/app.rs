@@ -603,6 +603,8 @@ pub struct App {
     pub(crate) page_note: Option<&'static str>,
     /// Validated local crash note loaded from a previous run (`last-crash.txt` / `mr.crash_note`).
     pub(crate) crash_note: Option<crate::crash::CrashNote>,
+    /// User dismissed the crash-note status pill for this session while keeping the note file.
+    pub(crate) crash_pill_hidden: bool,
     /// Bounded queue of `(request_id, active text target)` pairs recorded when async
     /// `OsRequest::ReadClipboard { id }` calls were issued, so late or out-of-order
     /// clipboard reads are matched by ID, never mis-paired after a dropped/hung read,
@@ -1167,6 +1169,7 @@ impl App {
             update_banner: UpdateBanner::None,
             page_note: None,
             crash_note: None,
+            crash_pill_hidden: false,
             pending_pastes: std::collections::VecDeque::new(),
             next_paste_id: 1,
             rooms,
@@ -7352,6 +7355,7 @@ impl App {
                     Some(HitId::DoctorCopy) => self.copy_doctor(),
                     Some(HitId::CrashNoteView) => self.open_crash_note(),
                     Some(HitId::CrashNoteCopy) => self.copy_crash_note(),
+                    Some(HitId::CrashNoteHide) => self.hide_crash_pill(),
                     Some(HitId::CrashNoteClear) => self.clear_crash_note(),
                     Some(HitId::PasteText) => {
                         if self.current_paste_target().is_none() {
