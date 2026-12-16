@@ -2892,18 +2892,48 @@ impl App {
         }
     }
 
+    /// What the "Log out" of the login screen (of a session to log in to again) says:
+    /// what it loses, and the stores of earlier logins it deletes too.
+    pub(crate) fn logout_offer(&self) -> String {
+        let offer = LoginForm::LOGOUT_OFFER;
+        match self.earlier_stores_lost() {
+            Some(earlier) => format!("{offer} {earlier}"),
+            None => offer.to_owned(),
+        }
+    }
+
+    /// What a logout also deletes: the stores set aside at earlier logins of the
+    /// account ([`MatrixEvent::EarlierStores`]), if any.
+    pub(crate) fn earlier_stores_lost(&self) -> Option<String> {
+        match self.earlier_stores {
+            0 => None,
+            1 => Some(LOGOUT_EARLIER_STORE.to_owned()),
+            count => Some(format!(
+                "Logging out also deletes the {count} stores kept here from earlier logins \
+                 of this account, with their keys."
+            )),
+        }
+    }
+
     /// What a logout loses that the user may not know of, for its confirmation:
     /// messages not sent yet (or a change to one, or a file on its way), where key
     /// backup is known not to be on, the keys of what can be read here, and the stores
     /// set aside at earlier logins of the account. None when it loses only what the
     /// setting's hint says.
     pub(crate) fn logout_losses(&self) -> Option<String> {
+        let waiting = |messages: &[crate::model::Message]| {
+            messages
+                .iter()
+                .any(|message| message.state == SendState::Sending || message.failed_any())
+        };
+        // A room whose thread is open keeps its own messages beside the thread's.
         let unsent = self.sends_out()
-            || self.rooms.iter().any(|room| {
-                room.messages
-                    .iter()
-                    .any(|message| message.state == SendState::Sending || message.failed_any())
-            });
+            || self.rooms.iter().any(|room| waiting(&room.messages))
+            || self
+                .threads
+                .open
+                .as_ref()
+                .is_some_and(|view| waiting(view.room_messages()));
         let no_backup = self.verify.security.is_some_and(|security| {
             !matches!(
                 security.backup,
@@ -2916,15 +2946,7 @@ impl App {
             (false, true) => Some(LOGOUT_NO_BACKUP),
             (true, true) => Some(LOGOUT_UNSENT_NO_BACKUP),
         };
-        let earlier = match self.earlier_stores {
-            0 => None,
-            1 => Some(LOGOUT_EARLIER_STORE.to_owned()),
-            count => Some(format!(
-                "Logging out also deletes the {count} stores kept here from earlier logins \
-                 of this account, with their keys."
-            )),
-        };
-        match (lost, earlier) {
+        match (lost, self.earlier_stores_lost()) {
             (None, None) => None,
             (Some(lost), None) => Some(lost.to_owned()),
             (None, Some(earlier)) => Some(earlier),
@@ -5329,7 +5351,7 @@ impl App {
             return;
         }
         form.error = None;
-        form.busy = Some("Trying again…".to_owned());
+        form.busy = Some(LoginForm::TRYING_AGAIN.to_owned());
         self.send_matrix(MatrixCmd::RetryRestore);
     }
 
@@ -5357,6 +5379,9 @@ impl App {
     /// the offer back).
     fn close_modal(&mut self) {
         match &mut self.modal {
+            // Opening the saved session again cannot be stopped (the worker is not
+            // waiting for a login then): what comes of it replaces the form.
+            Some(Modal::Login(form)) if form.retrying() => {}
             Some(Modal::Login(form)) => {
                 if form.busy.take().is_some() {
                     form.browser_url = None;

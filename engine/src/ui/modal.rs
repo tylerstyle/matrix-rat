@@ -1229,9 +1229,7 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
             Role::Muted,
         )],
         (None, Some(busy)) => vec![(sanitize(busy), Role::Muted)],
-        (None, None) if form.logout_offered => {
-            vec![(LoginForm::LOGOUT_OFFER.to_owned(), Role::Error)]
-        }
+        (None, None) if form.logout_offered => vec![(app.logout_offer(), Role::Error)],
         (None, None) => match &form.error {
             Some(error) => vec![(sanitize(error), Role::Error)],
             None => Vec::new(),
@@ -1249,6 +1247,7 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
     if form.busy.is_none()
         && form.browser_url.is_none()
         && !form.logout_offered
+        && form.offers_login()
         && let Some(why) = form.no_browser
     {
         note_lines.push((why.to_owned(), Role::Muted));
@@ -1301,6 +1300,9 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
             .unwrap_or("Ctrl-Q")
     });
     let footer = match (form.busy.is_some(), quit) {
+        // Opening the saved session again cannot be stopped.
+        (true, Some(quit)) if form.retrying() => format!("{quit} quit"),
+        (true, None) if form.retrying() => "Wait a moment".to_owned(),
         (true, Some(quit)) => format!("Esc cancel · {quit} quit"),
         (true, None) => "Esc cancel".to_owned(),
         (false, quit) => {
@@ -1460,13 +1462,15 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
             );
         }
         let offered = if form.no_browser.is_some() { 1 } else { 2 };
+        let mut line = buttons;
         for (label, slot, action) in labels.into_iter().take(offered) {
-            let slice = Rect::new(
-                x,
-                buttons.y,
-                buttons.right().saturating_sub(x),
-                buttons.height,
-            );
+            // One that does not fit after the others (a narrow phone, with "Try
+            // again" first) goes on the line under them, which is free.
+            if x > line.x && x.saturating_add(width(label) as u16) > line.right() {
+                line = row(inner, 8);
+                x = line.x;
+            }
+            let slice = Rect::new(x, line.y, line.right().saturating_sub(x), line.height);
             x = login_button(frame, app, slice, label, slot, action, form);
         }
         9
@@ -1540,8 +1544,17 @@ fn login_short(
         if !form.offers_login() {
             (Vec::new(), try_again, None)
         } else if form.can_try_again() {
-            // Trying again first; the login by password after it (the browser's has
-            // no room here).
+            // Trying again first; a login after it: by password, or by the browser
+            // while that has the focus (there is room for one of them only).
+            let login = if form.focus == LoginForm::BROWSER_BUTTON {
+                (
+                    " Log in with browser ",
+                    LoginForm::BROWSER_BUTTON,
+                    Action::LoginBrowser,
+                )
+            } else {
+                (" Log in ", LoginForm::PASSWORD_BUTTON, Action::LoginSubmit)
+            };
             (
                 vec![
                     FieldSlot::HomeserverEdit,
@@ -1549,7 +1562,7 @@ fn login_short(
                     FieldSlot::PasswordEdit,
                 ],
                 try_again,
-                Some((" Log in ", LoginForm::PASSWORD_BUTTON, Action::LoginSubmit)),
+                Some(login),
             )
         } else if let Some(reauth) = &form.reauth {
             match reauth.kind {

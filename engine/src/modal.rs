@@ -122,6 +122,15 @@ impl LoginForm {
         self.blocked.is_some()
     }
 
+    /// What the form says while the saved session is opened again ("Try again").
+    pub const TRYING_AGAIN: &str = "Trying again…";
+
+    /// Whether the saved session is being opened again: that cannot be stopped, and
+    /// what comes of it replaces the form.
+    pub fn retrying(&self) -> bool {
+        self.busy.as_deref() == Some(Self::TRYING_AGAIN)
+    }
+
     /// Whether the form offers a login at all: not on a profile a newer matrix-rat wrote.
     pub fn offers_login(&self) -> bool {
         self.blocked != Some(Hold::Newer)
