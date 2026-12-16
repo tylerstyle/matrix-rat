@@ -922,18 +922,11 @@ impl Shell {
         self.ask_frame();
     }
 
-    /// A send was handed to the worker and not answered yet: leaving the page now
-    /// would lose it, so the browser asks first (`beforeunload`).
-    pub(crate) fn sends_out(&self) -> bool {
-        self.app.try_borrow().is_ok_and(|app| app.sends_out())
-    }
-
-    /// A recovery key is shown, waits to be, or is being made: leaving the page now
-    /// would lose it, so the browser asks first (`beforeunload`), as for a send.
-    pub(crate) fn recovery_at_stake(&self) -> bool {
-        self.app
-            .try_borrow()
-            .is_ok_and(|app| app.recovery_at_stake())
+    /// Leaving the page now would lose something (`App::reload_held`: a send on its
+    /// way, a recovery key, a voice message recorded here, an archive being made), so
+    /// the browser asks first (`beforeunload`).
+    pub(crate) fn reload_held(&self) -> bool {
+        self.app.try_borrow().is_ok_and(|app| app.reload_held())
     }
 
     /// Whether nothing more is to be done: the app quit, or the module stopped.
@@ -2115,7 +2108,7 @@ impl Shell {
             (
                 app.take_dirty(),
                 deadline,
-                app.sends_out(),
+                app.reload_held(),
                 theme_update,
                 scheme_colors,
                 text_size_update,
@@ -2130,7 +2123,8 @@ impl Shell {
             dom::apply_text_size(px);
             dom::dispatch_resize();
         }
-        // An update waits while something is being sent.
+        // An update waits while something is being sent, or anything else a reload
+        // would lose (also one that another tab's Reload started).
         service_worker::sending(sending);
         if dirty {
             self.ask_frame();

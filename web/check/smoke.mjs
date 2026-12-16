@@ -14383,6 +14383,23 @@ if (sessionUrl && part("voice")) {
         running: recRunning, chip: draftChip, tracks: afterStop?.trackStates,
         msTitle: afterStop?.msTitle, msState: afterStop?.msState,
       }));
+    // C3-8 / A1-10: a voice message waiting to be sent is lost with the page, so loading
+    // it again (or closing it) asks first; staying keeps the message.
+    const leaveAsked = waitEvent(
+      "Page.javascriptDialogOpening",
+      (d) => d.sessionId === deskPage.sessionId && d.params.type === "beforeunload",
+      8000,
+    ).catch(() => null);
+    deskPage.cmd("Page.reload").catch(() => {});
+    const asked = await leaveAsked;
+    if (asked) await deskPage.cmd("Page.handleJavaScriptDialog", { accept: false }).catch(() => {});
+    const keptAfterAsking = asked
+      ? await deskPage.waitFor((t) => t.includes("Voice message · 0:0"), "the voice message still waits", 5000)
+      : false;
+    ok("voice: a voice message waiting to be sent makes reloading the page ask first, and staying keeps it",
+      !!asked && keptAfterAsking,
+      JSON.stringify({ asked: !!asked, kept: keptAfterAsking }));
+
     const lastGum = afterStop?.gumConstraints?.at(-1) || null;
     const lastMr = afterStop?.mrOptions?.at(-1) || null;
     const rawMicOk = !!lastGum && lastGum.audioType === "object" && !lastGum.hasVideo &&

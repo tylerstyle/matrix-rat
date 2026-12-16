@@ -1745,8 +1745,11 @@ impl App {
             return;
         }
         // The page that loads again would not have the recovery key that is shown, or
-        // waits to be, or is being made: it is not shown again.
-        if self.recovery_holds_leaving(crate::recovery::Leave::Reload) {
+        // waits to be, or is being made: it is not shown again. Nor the voice message
+        // recorded here.
+        if self.recovery_holds_leaving(crate::recovery::Leave::Reload)
+            || self.voice_holds_leaving(crate::recovery::Leave::Reload)
+        {
             return;
         }
         match self.banner() {
@@ -1780,7 +1783,7 @@ impl App {
     /// What the status line offers with its Reload pill, or says about an update: the
     /// service worker's news first; else, in the browser, a reload when the sync keeps
     /// failing with what the server sends (it ended such a loop on an iPhone). Not while
-    /// something is being sent: a reload would cut it off.
+    /// a reload would lose something ([`Self::reload_held`]: a send, a voice message).
     pub(crate) fn banner(&self) -> UpdateBanner {
         if self.update_banner != UpdateBanner::None {
             return self.update_banner;
@@ -1789,7 +1792,7 @@ impl App {
             .sync_trouble
             .as_ref()
             .is_some_and(|trouble| trouble.reload);
-        if self.platform.is_browser() && stuck && !self.sends_out() {
+        if self.platform.is_browser() && stuck && !self.reload_held() {
             UpdateBanner::SyncReload
         } else {
             UpdateBanner::None
@@ -1891,10 +1894,13 @@ impl App {
 
     /// The user asked to quit (a key, the palette, a command, a menu). Quitting would
     /// throw a recovery key away unseen: one on screen is saved first, and one being
-    /// made is left only when asked twice. (The shell ending the app, by a signal or a
-    /// closed window, is not held up: [`Self::quit`].)
+    /// made is left only when asked twice. So is a voice message recorded here and not
+    /// sent. (The shell ending the app, by a signal or a closed window, is not held up:
+    /// [`Self::quit`].)
     pub(super) fn quit_asked(&mut self) {
-        if !self.recovery_holds_leaving(crate::recovery::Leave::Quit) {
+        if !self.recovery_holds_leaving(crate::recovery::Leave::Quit)
+            && !self.voice_holds_leaving(crate::recovery::Leave::Quit)
+        {
             self.should_quit = true;
         }
     }

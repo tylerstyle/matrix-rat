@@ -57,6 +57,12 @@ pub struct AudioState {
     pub(super) recorder: Result<Recorder, NoRecorder>,
     /// The recording that runs, if one does (see `voice.rs`).
     pub(super) take: Option<super::voice::Take>,
+    /// When leaving (quit, or a reload of the page) was last held up because it would
+    /// lose a voice message recorded here (see `voice.rs`).
+    pub(super) leave_asked: Option<(crate::recovery::Leave, Instant)>,
+    /// The user chose to leave anyway: what was recorded no longer holds a reload.
+    /// Cleared when a new recording begins.
+    pub(super) leaving_anyway: bool,
     /// A recording to start; the event loop takes it (see [`App::take_record_start`]).
     pub(super) record_start: Option<audio::record::RecordRequest>,
     /// Over SSH a sound would play on the far machine, and its microphone would
@@ -94,6 +100,8 @@ impl Default for AudioState {
             recorder_setting: "auto".to_owned(),
             recorder: Err(NoRecorder::NoMicrophone),
             take: None,
+            leave_asked: None,
+            leaving_anyway: false,
             record_start: None,
             ssh: false,
             dir: None,
@@ -120,6 +128,8 @@ impl fmt::Debug for AudioState {
             .field("recorder_auto", &audio::is_auto(&self.recorder_setting))
             .field("recorder", &self.recorder)
             .field("recording", &self.take)
+            .field("leave_asked", &self.leave_asked.is_some())
+            .field("leaving_anyway", &self.leaving_anyway)
             .field("record_start", &self.record_start.is_some())
             .field("ssh", &self.ssh)
             .field("dir", &self.dir.is_some())

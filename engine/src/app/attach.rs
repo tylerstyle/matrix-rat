@@ -301,6 +301,15 @@ impl App {
         self.attach.sends_out() || self.big_uploads.running() || self.drafts.texts_out()
     }
 
+    /// Whether loading the browser's page again now would lose something: a send on
+    /// its way, a recovery key, a voice message recorded here, or a room archive being
+    /// made. The browser asks before the page goes (`beforeunload`), and an update that
+    /// would load it again waits (`service_worker::sending`), also one that another tab
+    /// started.
+    pub fn reload_held(&self) -> bool {
+        self.sends_out() || self.recovery_at_stake() || self.voice_at_stake() || self.archive_runs()
+    }
+
     /// A message was handed to the worker and not answered yet: its draft is cleared
     /// only once the answer says the send queue holds it, so the shell waits a moment
     /// for that answer before it stops the worker.

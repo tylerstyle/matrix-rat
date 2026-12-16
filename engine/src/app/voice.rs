@@ -409,6 +409,50 @@ impl App {
         self.audio.record_start.take()
     }
 
+    /// Whether leaving now would lose a voice message recorded here: one that runs, or
+    /// one that waits to be sent (or is on its way: the worker has not read it yet).
+    /// The recordings are files of ours, removed at the next start.
+    pub(crate) fn voice_at_stake(&self) -> bool {
+        (self.audio.take.is_some() || !self.attach.voices.is_empty()) && !self.audio.leaving_anyway
+    }
+
+    /// Whether leaving now (quitting, or loading the browser's page again) waits, and
+    /// why, in a toast: a voice message recorded here would be lost. It holds once: a
+    /// second try within [`crate::recovery::LEAVE_AGAIN`] goes ahead (and the page's
+    /// update then too, see [`App::reload_held`]).
+    pub(super) fn voice_holds_leaving(&mut self, how: crate::recovery::Leave) -> bool {
+        use crate::recovery::{LEAVE_AGAIN, Leave};
+        if !self.voice_at_stake() {
+            self.audio.leave_asked = None;
+            return false;
+        }
+        let now = Instant::now();
+        let again = self.audio.leave_asked.is_some_and(|(asked, at)| {
+            asked == how && now.saturating_duration_since(at) < LEAVE_AGAIN
+        });
+        if again {
+            self.audio.leave_asked = None;
+            // Chosen: an update that waits for it goes ahead, and the page no longer
+            // asks before it goes.
+            self.audio.leaving_anyway = true;
+            return false;
+        }
+        self.audio.leave_asked = Some((how, now));
+        let what = if self.audio.take.is_some() {
+            "A voice message is being recorded"
+        } else {
+            "A voice message is not sent yet"
+        };
+        let again = match how {
+            Leave::Quit => "Quit",
+            Leave::Reload => "Reload",
+        };
+        self.show_toast(format!(
+            "{what}. {again} again to leave anyway: it would be lost."
+        ));
+        true
+    }
+
     /// What the composer shows of a recording begun in the open conversation.
     pub(crate) fn recording_here(&self) -> Option<RecordingView> {
         let scope = self.attach_scope()?;
@@ -509,6 +553,8 @@ impl App {
             self.stop_audio();
             self.drain_audio_controls();
             self.drain_record_controls();
+            // A new recording: an earlier "leave anyway" was not about this one.
+            self.audio.leaving_anyway = false;
             self.audio.next_id += 1;
             let id = self.audio.next_id;
             let (control, receiver) = unbounded_channel();
@@ -554,6 +600,8 @@ impl App {
         self.drop_video();
         self.gallery_behind = None;
         self.stop_audio();
+        // A new recording: an earlier "leave anyway" was not about this one.
+        self.audio.leaving_anyway = false;
         self.audio.next_id += 1;
         let id = self.audio.next_id;
         let limits = Limits::default();
@@ -1392,6 +1440,82 @@ mod tests {
         assert!(path.exists());
         drop(app);
         assert!(!path.exists());
+    }
+
+    /// C3-8: quitting throws away a voice message recorded here and not sent (its file
+    /// goes at the next start), and one being recorded: the first Quit says so and
+    /// waits, a second one within a few seconds goes ahead. Before, Quit left at once.
+    #[test]
+    fn quitting_with_a_voice_message_not_sent_asks_first() {
+        let dir = Bin::new("quit", &[]);
+        let mut app = offered();
+        app.set_focus(Pane::Composer);
+        app.perform(Action::Quit);
+        assert!(app.should_quit(), "nothing recorded: Quit goes at once");
+
+        let mut app = offered();
+        app.set_focus(Pane::Composer);
+        app.perform(Action::RecordVoice);
+        let _request = recording(&mut app);
+        assert!(app.voice_at_stake() && app.reload_held());
+        app.perform(Action::Quit);
+        assert!(!app.should_quit());
+        assert!(toast(&app).starts_with("A voice message is being recorded. Quit again"));
+
+        let _path = done(&mut app, &dir, 12);
+        assert_eq!(app.attachments().len(), 1);
+        app.audio.leave_asked = None;
+        app.perform(Action::Quit);
+        assert!(!app.should_quit());
+        assert_eq!(
+            toast(&app),
+            "A voice message is not sent yet. Quit again to leave anyway: it would be lost."
+        );
+        app.perform(Action::Quit);
+        assert!(app.should_quit(), "asked twice: it goes");
+    }
+
+    /// A1-10: loading the browser's page again (an update another tab started, or the
+    /// page closed) loses a voice message waiting to be sent: the page holds the reload
+    /// and asks before it goes, as it does for a send on its way. Before, only sends and
+    /// a recovery key held it.
+    #[test]
+    fn a_voice_message_not_sent_holds_a_reload_of_the_page() {
+        let dir = Bin::new("reload", &[]);
+        let mut app = offered();
+        app.set_focus(Pane::Composer);
+        assert!(!app.reload_held());
+        app.perform(Action::RecordVoice);
+        let _request = recording(&mut app);
+        let _path = done(&mut app, &dir, 3);
+        assert!(app.reload_held() && !app.sends_out());
+        // Taken off the composer: nothing to lose any more.
+        app.remove_attachment(0);
+        assert!(!app.reload_held());
+
+        // The Reload pill asks first; asked twice, the update goes ahead and the page
+        // no longer holds it.
+        let mut app = offered();
+        app.set_focus(Pane::Composer);
+        app.perform(Action::RecordVoice);
+        let _request = recording(&mut app);
+        let _path = done(&mut app, &dir, 3);
+        // Recorded as in a terminal (the fake programs), then looked at as a page.
+        app.set_platform(crate::platform::Platform::Browser);
+        app.set_update_banner(super::super::UpdateBanner::Offer);
+        app.perform(Action::ApplyUpdate);
+        assert!(app.take_os_requests().is_empty());
+        assert_eq!(
+            toast(&app),
+            "A voice message is not sent yet. Reload again to leave anyway: it would be lost."
+        );
+        assert!(app.reload_held());
+        app.perform(Action::ApplyUpdate);
+        assert_eq!(
+            app.take_os_requests(),
+            [super::super::OsRequest::ApplyUpdate]
+        );
+        assert!(!app.reload_held());
     }
 
     #[test]
