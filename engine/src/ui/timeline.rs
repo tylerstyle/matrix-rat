@@ -905,10 +905,16 @@ fn message_rows(i: usize, message: &Message, before: Before, lay: &Lay, out: &mu
             let date = dates
                 .zip(message.date)
                 .and_then(|(dates, date)| dates.beside_time(date));
+            // A message without a time (none that the worker makes) gets its date
+            // alone, and with neither no gap after the name.
             let stamp = date
-                .map(|date| format!("{} - {date}", message.time))
+                .map(|date| match message.time.as_str() {
+                    "" => date,
+                    time => format!("{time} - {date}"),
+                })
                 .filter(|stamp| fits(stamp))
-                .or_else(|| fits(&message.time).then(|| message.time.clone()));
+                .or_else(|| fits(&message.time).then(|| message.time.clone()))
+                .filter(|stamp| !stamp.is_empty());
             // A name told apart by its ID keeps the ID (see `fit_name`).
             let name = crate::model::fit_name(
                 &sender,
@@ -4626,6 +4632,21 @@ mod tests {
         let rows = dated_rows(&room, 60, on(tomorrow, DateStyle::DayMonth));
         assert_eq!(header_rows(&rows), ["● alice  00:05"], "{rows:#?}");
         assert!(line(&rows).contains(" Today "), "{rows:#?}");
+    }
+
+    /// agy's L1: without a time, the date stands alone (no dash), and with neither
+    /// nothing follows the name.
+    #[test]
+    fn a_header_without_a_time_has_its_date_alone_or_nothing_after_the_name() {
+        use crate::dates::DateStyle;
+        let yesterday = TODAY.yesterday().unwrap();
+        let mut room = demo_rooms().remove(0);
+        room.messages = vec![dated("alice", "", yesterday, "timeless")];
+        let rows = dated_rows(&room, 60, on(TODAY, DateStyle::DayMonth));
+        assert_eq!(header_rows(&rows), ["● alice  15 Dec"], "{rows:#?}");
+        room.messages[0].date = None;
+        let rows = dated_rows(&room, 60, on(TODAY, DateStyle::DayMonth));
+        assert_eq!(header_rows(&rows), ["● alice"], "{rows:#?}");
     }
 
     #[test]
