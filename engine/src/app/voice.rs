@@ -250,6 +250,7 @@ fn failure_text(failure: Failure, browser: bool) -> &'static str {
         Failure::Unsupported => {
             "This browser cannot record voice messages (needs MediaRecorder with WebM/Opus)"
         }
+        Failure::Unexpected => "Recording stopped unexpectedly",
     }
 }
 

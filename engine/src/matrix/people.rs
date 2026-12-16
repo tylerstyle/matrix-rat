@@ -869,19 +869,32 @@ impl People {
         let shared_cooldown = self.shared_cooldown.clone();
         let shared_checks = self.shared_checks.clone();
         let left = self.left.clone();
+        let events_fail = events.clone();
         self.tasks.spawn(async move {
-            let result = fetch_user_profile(
-                &client,
-                &left,
-                &user_id,
-                room_id.as_deref(),
-                &own_room_names,
-                &shared_cooldown,
-                &shared_checks,
+            crate::reply_guard::run_or_reply_on_panic(
+                "people::fetch_user_profile",
+                async move {
+                    let result = fetch_user_profile(
+                        &client,
+                        &left,
+                        &user_id,
+                        room_id.as_deref(),
+                        &own_room_names,
+                        &shared_cooldown,
+                        &shared_checks,
+                    )
+                    .await
+                    .map(Box::new);
+                    let _ = events.send(MatrixEvent::UserProfile { request, result });
+                },
+                move || {
+                    let _ = events_fail.send(MatrixEvent::UserProfile {
+                        request,
+                        result: Err("Could not load that profile.".to_owned()),
+                    });
+                },
             )
-            .await
-            .map(Box::new);
-            let _ = events.send(MatrixEvent::UserProfile { request, result });
+            .await;
         });
     }
 
@@ -889,16 +902,29 @@ impl People {
         self.reap();
         let client = self.client.clone();
         let events = self.events.clone();
+        let events_fail = events.clone();
         let poke = self.sync_poke.clone();
         self.tasks.spawn(async move {
-            let result = set_display_name(&client, name).await;
-            if result.is_ok() {
-                poke.notify_one();
-            }
-            let _ = events.send(MatrixEvent::OwnProfileResult {
-                what: OwnProfileAction::DisplayName,
-                result,
-            });
+            crate::reply_guard::run_or_reply_on_panic(
+                "people::set_display_name",
+                async move {
+                    let result = set_display_name(&client, name).await;
+                    if result.is_ok() {
+                        poke.notify_one();
+                    }
+                    let _ = events.send(MatrixEvent::OwnProfileResult {
+                        what: OwnProfileAction::DisplayName,
+                        result,
+                    });
+                },
+                move || {
+                    let _ = events_fail.send(MatrixEvent::OwnProfileResult {
+                        what: OwnProfileAction::DisplayName,
+                        result: Err("Could not update your display name.".to_owned()),
+                    });
+                },
+            )
+            .await;
         });
     }
 
@@ -906,16 +932,29 @@ impl People {
         self.reap();
         let client = self.client.clone();
         let events = self.events.clone();
+        let events_fail = events.clone();
         let poke = self.sync_poke.clone();
         self.tasks.spawn(async move {
-            let result = set_avatar(&client, source).await;
-            if result.is_ok() {
-                poke.notify_one();
-            }
-            let _ = events.send(MatrixEvent::OwnProfileResult {
-                what: OwnProfileAction::Avatar,
-                result,
-            });
+            crate::reply_guard::run_or_reply_on_panic(
+                "people::set_avatar",
+                async move {
+                    let result = set_avatar(&client, source).await;
+                    if result.is_ok() {
+                        poke.notify_one();
+                    }
+                    let _ = events.send(MatrixEvent::OwnProfileResult {
+                        what: OwnProfileAction::Avatar,
+                        result,
+                    });
+                },
+                move || {
+                    let _ = events_fail.send(MatrixEvent::OwnProfileResult {
+                        what: OwnProfileAction::Avatar,
+                        result: Err("Could not update your profile picture.".to_owned()),
+                    });
+                },
+            )
+            .await;
         });
     }
 
@@ -923,16 +962,29 @@ impl People {
         self.reap();
         let client = self.client.clone();
         let events = self.events.clone();
+        let events_fail = events.clone();
         let poke = self.sync_poke.clone();
         self.tasks.spawn(async move {
-            let result = remove_avatar(&client).await;
-            if result.is_ok() {
-                poke.notify_one();
-            }
-            let _ = events.send(MatrixEvent::OwnProfileResult {
-                what: OwnProfileAction::RemoveAvatar,
-                result,
-            });
+            crate::reply_guard::run_or_reply_on_panic(
+                "people::remove_avatar",
+                async move {
+                    let result = remove_avatar(&client).await;
+                    if result.is_ok() {
+                        poke.notify_one();
+                    }
+                    let _ = events.send(MatrixEvent::OwnProfileResult {
+                        what: OwnProfileAction::RemoveAvatar,
+                        result,
+                    });
+                },
+                move || {
+                    let _ = events_fail.send(MatrixEvent::OwnProfileResult {
+                        what: OwnProfileAction::RemoveAvatar,
+                        result: Err("Could not remove your profile picture.".to_owned()),
+                    });
+                },
+            )
+            .await;
         });
     }
 

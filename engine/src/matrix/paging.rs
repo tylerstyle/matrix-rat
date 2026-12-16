@@ -35,12 +35,24 @@ impl Paging {
         events: crate::matrix::MatrixEventTx,
         load: impl Future<Output = MatrixEvent> + SendOutsideWasm + 'static,
     ) -> Self {
+        Self::spawn_with(load, move |answer| {
+            let _ = events.send(answer);
+        })
+    }
+
+    /// Loads the page with `load` and delivers the answer through `deliver` (used by
+    /// `rooms.rs` to route `Paginated*` through the open room's forwarder so held
+    /// `Timeline` snapshots always flush first — `Pass 2 M2`).
+    pub(super) fn spawn_with(
+        load: impl Future<Output = MatrixEvent> + SendOutsideWasm + 'static,
+        deliver: impl FnOnce(MatrixEvent) + SendOutsideWasm + 'static,
+    ) -> Self {
         let answered = Arc::new(AtomicBool::new(false));
         let done = answered.clone();
         let task = rt::spawn(async move {
             let answer = load.await;
             done.store(true, Ordering::Release);
-            let _ = events.send(answer);
+            deliver(answer);
         });
         Self { task, answered }
     }
@@ -101,7 +113,7 @@ pub(super) async fn backwards(timeline: &Timeline, count: u16) -> Result<bool, P
     // One process holds one account at a time; a logout and a login within the bound
     // share it, which only delays a clear.
     static LAST_CLEAR: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
-    match unpanicked(page, LOOK_AGAIN).await {
+    match unpanicked_dir(page, LOOK_AGAIN, "older").await {
         Err(PageError::Panicked { .. }) => {
             let cleared = clear_due(&LAST_CLEAR, Instant::now())
                 && clear_caches(timeline.room().client()).await;
@@ -112,12 +124,25 @@ pub(super) async fn backwards(timeline: &Timeline, count: u16) -> Result<bool, P
 }
 
 /// Loads up to `count` newer events into a detached `timeline`, catching any SDK panic
-/// via [`unpanicked`] so `timeline.loading_newer` in the UI never stays wedged.
+/// via [`forwards_with`] so `timeline.loading_newer` in the UI never stays wedged.
 pub(super) async fn forwards(timeline: &Timeline, count: u16) -> Result<bool, PageError> {
     if timeline.room().state() != matrix_sdk::RoomState::Joined {
         return Ok(true);
     }
-    unpanicked(timeline.paginate_forwards(count), LOOK_AGAIN).await
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the one place it is called, with its panic caught"
+    )]
+    let page = timeline.paginate_forwards(count);
+    forwards_with(page, LOOK_AGAIN).await
+}
+
+/// Inner testable seam for [`forwards`] (`Pass 2 L2`).
+pub(super) async fn forwards_with(
+    page: impl Future<Output = Result<bool, TimelineError>>,
+    look_again: Duration,
+) -> Result<bool, PageError> {
+    unpanicked_dir(page, look_again, "newer").await
 }
 
 /// Clears all rooms' event caches after a panic: the room's events in memory and in the
@@ -168,9 +193,18 @@ fn clear_due(last: &std::sync::Mutex<Option<Instant>>, now: Instant) -> bool {
 /// `page`'s answer, or [`PageError::Panicked`] if it panicked, looked at again every
 /// `look_again` while it loads. Nothing of the panic is kept: its message can quote what
 /// it failed on.
+#[cfg(test)]
 pub(super) async fn unpanicked(
     page: impl Future<Output = Result<bool, TimelineError>>,
     look_again: Duration,
+) -> Result<bool, PageError> {
+    unpanicked_dir(page, look_again, "older").await
+}
+
+async fn unpanicked_dir(
+    page: impl Future<Output = Result<bool, TimelineError>>,
+    look_again: Duration,
+    direction: &'static str,
 ) -> Result<bool, PageError> {
     let page = crate::crash::catch_unwind_future(page);
     pin_mut!(page);
@@ -188,7 +222,8 @@ pub(super) async fn unpanicked(
             let err = PageError::Panicked { cleared: false };
             tracing::warn!(
                 why = %logsafe::kind(&err),
-                "could not load older messages: taken as a failed load"
+                direction,
+                "could not load {direction} messages: taken as a failed load"
             );
             Err(err)
         }
@@ -406,19 +441,20 @@ mod tests {
         );
     }
 
-    /// A4-6: A panic inside `PaginateForwards` wrapped in `paging::unpanicked` is converted
-    /// into `MatrixEvent::PaginatedForwards { reached_end: true }` so `loading_newer` clears.
+    /// A4-6 / Pass 2 L2: A panic inside `paging::forwards_with` (the real `forwards`
+    /// seam) is caught and converted into `MatrixEvent::PaginatedForwards { reached_end: true }`
+    /// so `loading_newer` clears instead of wedging forever.
     #[tokio::test]
     async fn paginate_forwards_panic_emits_paginated_forwards_and_clears_loading() {
         use std::sync::atomic::AtomicBool;
 
-        use super::{MatrixEvent, Paging};
+        use super::{MatrixEvent, Paging, forwards_with};
 
         let (tx, mut rx) = crate::matrix::matrix_event_channel();
         let reached_end_flag = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&reached_end_flag);
         let paging = Paging::spawn(tx, async move {
-            let reached_end = unpanicked(
+            let reached_end = forwards_with(
                 async {
                     panic!("synthetic paginate_forwards panic");
                 },

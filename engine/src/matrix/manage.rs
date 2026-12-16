@@ -1029,13 +1029,22 @@ impl Manager {
         }
     }
 
-    /// Starts `work` among [`Self::tasks`], letting go of those that are done.
-    fn spawn_task(
+    /// Starts `work` among [`Self::tasks`] under `run_or_reply_on_panic` so a panic always
+    /// delivers `fallback` (clearing modal `busy` state — `Pass 2 L1`).
+    fn spawn_guarded_task(
         &mut self,
+        label: &'static str,
         work: impl std::future::Future<Output = ()> + SendOutsideWasm + 'static,
+        fallback: ManageEvent,
     ) {
         while self.tasks.try_join_next().is_some() {}
-        self.tasks.spawn(work);
+        let events = self.events.clone();
+        self.tasks.spawn(async move {
+            crate::reply_guard::run_or_reply_on_panic(label, work, move || {
+                let _ = events.send(MatrixEvent::Manage(fallback));
+            })
+            .await;
+        });
     }
 
     /// Every command runs in a task of its own: none of them may hold up the session.
@@ -1053,35 +1062,56 @@ impl Manager {
                 via,
             } => {
                 let left = self.left.clone();
-                self.spawn_task(async move {
-                    let result = join(&client, &left, &target, &via).await;
-                    // Joined (again): no longer a room that was left.
-                    if let Ok(room_id) = &result
-                        && let Ok(room_id) = <&RoomId>::try_from(room_id.as_str())
-                    {
-                        left.clear(room_id);
-                    }
-                    emit(ManageEvent::Opened { request, result });
-                });
+                self.spawn_guarded_task(
+                    "manage::join",
+                    async move {
+                        let result = join(&client, &left, &target, &via).await;
+                        // Joined (again): no longer a room that was left.
+                        if let Ok(room_id) = &result
+                            && let Ok(room_id) = <&RoomId>::try_from(room_id.as_str())
+                        {
+                            left.clear(room_id);
+                        }
+                        emit(ManageEvent::Opened { request, result });
+                    },
+                    ManageEvent::Opened {
+                        request,
+                        result: Err("Could not join the room.".to_owned()),
+                    },
+                );
             }
             ManageCmd::FollowTombstone { request, room_id } => {
                 let left = self.left.clone();
-                self.spawn_task(async move {
-                    let result = follow_tombstone(&client, &left, &room_id).await;
-                    if let Ok(room_id) = &result
-                        && let Ok(room_id) = <&RoomId>::try_from(room_id.as_str())
-                    {
-                        left.clear(room_id);
-                    }
-                    emit(ManageEvent::Opened { request, result });
-                });
+                self.spawn_guarded_task(
+                    "manage::follow_tombstone",
+                    async move {
+                        let result = follow_tombstone(&client, &left, &room_id).await;
+                        if let Ok(room_id) = &result
+                            && let Ok(room_id) = <&RoomId>::try_from(room_id.as_str())
+                        {
+                            left.clear(room_id);
+                        }
+                        emit(ManageEvent::Opened { request, result });
+                    },
+                    ManageEvent::Opened {
+                        request,
+                        result: Err("Could not open the replacement room.".to_owned()),
+                    },
+                );
             }
             ManageCmd::Upgrade { request, room_id } => {
                 let bridges = self.bridges.clone();
-                self.spawn_task(async move {
-                    let result = upgrade(&client, &bridges, &room_id).await;
-                    emit(ManageEvent::Opened { request, result });
-                });
+                self.spawn_guarded_task(
+                    "manage::upgrade",
+                    async move {
+                        let result = upgrade(&client, &bridges, &room_id).await;
+                        emit(ManageEvent::Opened { request, result });
+                    },
+                    ManageEvent::Opened {
+                        request,
+                        result: Err("Could not upgrade the room.".to_owned()),
+                    },
+                );
             }
             ManageCmd::DirectChat {
                 request,
@@ -1089,19 +1119,26 @@ impl Manager {
                 create,
             } => {
                 let left = self.left.clone();
-                self.spawn_task(async move {
-                    emit(match direct_chat(&client, &left, &user_id, create).await {
-                        Ok(Some(room_id)) => ManageEvent::Opened {
-                            request,
-                            result: Ok(room_id),
-                        },
-                        Ok(None) => ManageEvent::NoDirectChat { request, user_id },
-                        Err(error) => ManageEvent::Opened {
-                            request,
-                            result: Err(error),
-                        },
-                    });
-                });
+                self.spawn_guarded_task(
+                    "manage::direct_chat",
+                    async move {
+                        emit(match direct_chat(&client, &left, &user_id, create).await {
+                            Ok(Some(room_id)) => ManageEvent::Opened {
+                                request,
+                                result: Ok(room_id),
+                            },
+                            Ok(None) => ManageEvent::NoDirectChat { request, user_id },
+                            Err(error) => ManageEvent::Opened {
+                                request,
+                                result: Err(error),
+                            },
+                        });
+                    },
+                    ManageEvent::Opened {
+                        request,
+                        result: Err("Could not open the direct chat.".to_owned()),
+                    },
+                );
             }
             ManageCmd::Create {
                 request,
@@ -1110,24 +1147,39 @@ impl Manager {
                 alias,
                 encrypted,
             } => {
-                self.spawn_task(async move {
-                    let result = create(&client, name, topic, alias, encrypted).await;
-                    emit(ManageEvent::Opened { request, result });
-                });
+                self.spawn_guarded_task(
+                    "manage::create",
+                    async move {
+                        let result = create(&client, name, topic, alias, encrypted).await;
+                        emit(ManageEvent::Opened { request, result });
+                    },
+                    ManageEvent::Opened {
+                        request,
+                        result: Err("Could not create the room.".to_owned()),
+                    },
+                );
             }
             ManageCmd::Leave { room_id } => {
                 let left = self.left.clone();
-                self.spawn_task(async move {
-                    let result = leave(&client, &room_id).await;
-                    // Remembered, so that a sync answer that was on its way cannot
-                    // bring the room back as one the user is in.
-                    if result.is_ok()
-                        && let Ok(room_id) = <&RoomId>::try_from(room_id.as_str())
-                    {
-                        left.mark(room_id);
-                    }
-                    emit(ManageEvent::Left { room_id, result });
-                });
+                let room_fail = room_id.clone();
+                self.spawn_guarded_task(
+                    "manage::leave",
+                    async move {
+                        let result = leave(&client, &room_id).await;
+                        // Remembered, so that a sync answer that was on its way cannot
+                        // bring the room back as one the user is in.
+                        if result.is_ok()
+                            && let Ok(room_id) = <&RoomId>::try_from(room_id.as_str())
+                        {
+                            left.mark(room_id);
+                        }
+                        emit(ManageEvent::Left { room_id, result });
+                    },
+                    ManageEvent::Left {
+                        room_id: room_fail,
+                        result: Err("Could not leave the room.".to_owned()),
+                    },
+                );
             }
             ManageCmd::Preview {
                 request,
@@ -1135,12 +1187,19 @@ impl Manager {
                 via,
             } => {
                 let left = self.left.clone();
-                self.spawn_task(async move {
-                    let result = super::directory::fetch_preview(&client, &left, &target, via)
-                        .await
-                        .map(Box::new);
-                    emit(ManageEvent::Preview { request, result });
-                });
+                self.spawn_guarded_task(
+                    "manage::preview",
+                    async move {
+                        let result = super::directory::fetch_preview(&client, &left, &target, via)
+                            .await
+                            .map(Box::new);
+                        emit(ManageEvent::Preview { request, result });
+                    },
+                    ManageEvent::Preview {
+                        request,
+                        result: Err("Could not load the room preview.".to_owned()),
+                    },
+                );
             }
             ManageCmd::Knock {
                 request,
@@ -1148,10 +1207,17 @@ impl Manager {
                 via,
                 reason,
             } => {
-                self.spawn_task(async move {
-                    let result = super::directory::knock(&client, &target, via, reason).await;
-                    emit(ManageEvent::Knocked { request, result });
-                });
+                self.spawn_guarded_task(
+                    "manage::knock",
+                    async move {
+                        let result = super::directory::knock(&client, &target, via, reason).await;
+                        emit(ManageEvent::Knocked { request, result });
+                    },
+                    ManageEvent::Knocked {
+                        request,
+                        result: Err("Could not ask to join the room.".to_owned()),
+                    },
+                );
             }
             ManageCmd::Info { room_id } => {
                 self.stop_info();
@@ -1205,18 +1271,30 @@ impl Manager {
             }
             ManageCmd::StopInfo => self.stop_info(),
             ManageCmd::Invite { room_id, user_id } => {
-                self.spawn_task(async move {
-                    let result =
-                        with_member(&client, &room_id, &user_id, "invite", async |room, user| {
-                            room.invite_user_by_id(user).await
-                        })
+                let room_fail = room_id.clone();
+                self.spawn_guarded_task(
+                    "manage::invite",
+                    async move {
+                        let result = with_member(
+                            &client,
+                            &room_id,
+                            &user_id,
+                            "invite",
+                            async |room, user| room.invite_user_by_id(user).await,
+                        )
                         .await;
-                    emit(ManageEvent::Done {
-                        room_id,
+                        emit(ManageEvent::Done {
+                            room_id,
+                            change: Change::Invite,
+                            result,
+                        });
+                    },
+                    ManageEvent::Done {
+                        room_id: room_fail,
                         change: Change::Invite,
-                        result,
-                    });
-                });
+                        result: Err("Could not invite that person.".to_owned()),
+                    },
+                );
             }
             ManageCmd::Kick {
                 room_id,
@@ -1299,96 +1377,136 @@ impl Manager {
             } => {
                 let refresh = self.refresh.clone();
                 let events_tx = self.events.clone();
-                self.spawn_task(async move {
-                    let result = match Int::new(level) {
-                        None => Err("Could not change role: power level out of range.".to_owned()),
-                        Some(lvl) => {
-                            let ok_room = room(&client, &room_id);
-                            let res = with_member(
-                                &client,
-                                &room_id,
-                                &user_id,
-                                "change that member's role",
-                                async |room, user| {
-                                    room.update_power_levels(vec![(user, lvl)])
-                                        .await
-                                        .map(|_| ())
-                                },
-                            )
-                            .await;
-                            if res.is_ok()
-                                && let Ok(r) = ok_room
-                            {
-                                emit_room_power(&events_tx, &r).await;
-                                bump_refresh(&refresh, &room_id);
+                let room_fail = room_id.clone();
+                self.spawn_guarded_task(
+                    "manage::set_role",
+                    async move {
+                        let result = match Int::new(level) {
+                            None => {
+                                Err("Could not change role: power level out of range.".to_owned())
                             }
-                            res
-                        }
-                    };
-                    emit(ManageEvent::Done {
-                        room_id,
+                            Some(lvl) => {
+                                let ok_room = room(&client, &room_id);
+                                let res = with_member(
+                                    &client,
+                                    &room_id,
+                                    &user_id,
+                                    "change that member's role",
+                                    async |room, user| {
+                                        room.update_power_levels(vec![(user, lvl)])
+                                            .await
+                                            .map(|_| ())
+                                    },
+                                )
+                                .await;
+                                if res.is_ok()
+                                    && let Ok(r) = ok_room
+                                {
+                                    emit_room_power(&events_tx, &r).await;
+                                    bump_refresh(&refresh, &room_id);
+                                }
+                                res
+                            }
+                        };
+                        emit(ManageEvent::Done {
+                            room_id,
+                            change: Change::SetRole,
+                            result,
+                        });
+                    },
+                    ManageEvent::Done {
+                        room_id: room_fail,
                         change: Change::SetRole,
-                        result,
-                    });
-                });
+                        result: Err("Could not change that member's role.".to_owned()),
+                    },
+                );
             }
             ManageCmd::SetName { room_id, name } => {
-                self.spawn_task(async move {
-                    let result = match room(&client, &room_id) {
-                        Ok(room) => room
-                            .set_name(sanitize_line(&name))
-                            .await
-                            .map(|_| ())
-                            .map_err(|err| failed("rename the room", &err)),
-                        Err(err) => Err(err),
-                    };
-                    emit(ManageEvent::Done {
-                        room_id,
+                let room_fail = room_id.clone();
+                self.spawn_guarded_task(
+                    "manage::set_name",
+                    async move {
+                        let result = match room(&client, &room_id) {
+                            Ok(room) => room
+                                .set_name(sanitize_line(&name))
+                                .await
+                                .map(|_| ())
+                                .map_err(|err| failed("rename the room", &err)),
+                            Err(err) => Err(err),
+                        };
+                        emit(ManageEvent::Done {
+                            room_id,
+                            change: Change::Name,
+                            result,
+                        });
+                    },
+                    ManageEvent::Done {
+                        room_id: room_fail,
                         change: Change::Name,
-                        result,
-                    });
-                });
+                        result: Err("Could not rename the room.".to_owned()),
+                    },
+                );
             }
             ManageCmd::SetOwnName { room_id, name } => {
                 let refresh = self.refresh.clone();
                 let own_room_names = self.own_room_names.clone();
                 let people_poke = self.people_poke.clone();
                 let own_refresh = self.own_refresh.clone();
-                self.spawn_task(async move {
-                    let result =
-                        match super::people::set_room_display_name(&client, &room_id, name).await {
-                            Ok(applied) => {
-                                own_room_names.set(&room_id, applied);
-                                bump_refresh(&refresh, &room_id);
-                                own_refresh.send_modify(|n| *n = n.wrapping_add(1));
-                                people_poke.notify_one();
-                                Ok(())
-                            }
-                            Err(err) => Err(err),
-                        };
-                    emit(ManageEvent::Done {
-                        room_id,
+                let room_fail = room_id.clone();
+                self.spawn_guarded_task(
+                    "manage::set_own_name",
+                    async move {
+                        let result =
+                            match super::people::set_room_display_name(&client, &room_id, name)
+                                .await
+                            {
+                                Ok(applied) => {
+                                    own_room_names.set(&room_id, applied);
+                                    bump_refresh(&refresh, &room_id);
+                                    own_refresh.send_modify(|n| *n = n.wrapping_add(1));
+                                    people_poke.notify_one();
+                                    Ok(())
+                                }
+                                Err(err) => Err(err),
+                            };
+                        emit(ManageEvent::Done {
+                            room_id,
+                            change: Change::OwnName,
+                            result,
+                        });
+                    },
+                    ManageEvent::Done {
+                        room_id: room_fail,
                         change: Change::OwnName,
-                        result,
-                    });
-                });
+                        result: Err("Could not update your room display name.".to_owned()),
+                    },
+                );
             }
             ManageCmd::SetTopic { room_id, topic } => {
-                self.spawn_task(async move {
-                    let result = match room(&client, &room_id) {
-                        Ok(room) => room
-                            .set_room_topic(&sanitize(&topic))
-                            .await
-                            .map(|_| ())
-                            .map_err(|err| failed("change the topic", &err)),
-                        Err(err) => Err(err),
-                    };
-                    emit(ManageEvent::Done {
-                        room_id,
+                let room_fail = room_id.clone();
+                self.spawn_guarded_task(
+                    "manage::set_topic",
+                    async move {
+                        let result = match room(&client, &room_id) {
+                            Ok(room) => room
+                                .set_room_topic(&sanitize(&topic))
+                                .await
+                                .map(|_| ())
+                                .map_err(|err| failed("change the topic", &err)),
+                            Err(err) => Err(err),
+                        };
+                        emit(ManageEvent::Done {
+                            room_id,
+                            change: Change::Topic,
+                            result,
+                        });
+                    },
+                    ManageEvent::Done {
+                        room_id: room_fail,
                         change: Change::Topic,
-                        result,
-                    });
-                });
+                        result: Err("Could not change the topic.".to_owned()),
+                    },
+                );
             }
             ManageCmd::SetFavourite { room_id, on } => {
                 self.spawn_tag(
@@ -1409,20 +1527,29 @@ impl Manager {
             ManageCmd::SetNotify { room_id, level } => {
                 let settings = self.notify.clone();
                 let relist = self.relist.clone();
-                self.spawn_task(async move {
-                    let result = set_notify(&settings, &client, &room_id, level).await;
-                    // The room list shows whether a room is muted. `settings` knows the
-                    // change at once, but says nothing of it: only a change that comes
-                    // with a sync is announced, and that can take a while.
-                    if result.is_ok() {
-                        relist.notify_one();
-                    }
-                    emit(ManageEvent::Done {
-                        room_id,
+                let room_fail = room_id.clone();
+                self.spawn_guarded_task(
+                    "manage::set_notify",
+                    async move {
+                        let result = set_notify(&settings, &client, &room_id, level).await;
+                        // The room list shows whether a room is muted. `settings` knows the
+                        // change at once, but says nothing of it: only a change that comes
+                        // with a sync is announced, and that can take a while.
+                        if result.is_ok() {
+                            relist.notify_one();
+                        }
+                        emit(ManageEvent::Done {
+                            room_id,
+                            change: Change::Notify,
+                            result,
+                        });
+                    },
+                    ManageEvent::Done {
+                        room_id: room_fail,
                         change: Change::Notify,
-                        result,
-                    });
-                });
+                        result: Err("Could not update room notifications.".to_owned()),
+                    },
+                );
             }
             ManageCmd::SetJoinRule { room_id, rule } => {
                 self.spawn_setting(room_id, Change::JoinRule, move |_, room| async move {
@@ -1560,24 +1687,33 @@ impl Manager {
                 let events = self.events.clone();
                 let refresh = self.refresh.clone();
                 let client = self.client.clone();
-                self.spawn_task(async move {
-                    let result = match room(&client, &room_id) {
-                        Ok(room) => {
-                            let res = set_room_permissions(&room, &permissions).await;
-                            if res.is_ok() {
-                                emit_room_power(&events, &room).await;
-                                bump_refresh(&refresh, &room_id);
+                let room_fail = room_id.clone();
+                self.spawn_guarded_task(
+                    "manage::set_permissions",
+                    async move {
+                        let result = match room(&client, &room_id) {
+                            Ok(room) => {
+                                let res = set_room_permissions(&room, &permissions).await;
+                                if res.is_ok() {
+                                    emit_room_power(&events, &room).await;
+                                    bump_refresh(&refresh, &room_id);
+                                }
+                                res
                             }
-                            res
-                        }
-                        Err(err) => Err(err),
-                    };
-                    let _ = events.send(MatrixEvent::Manage(ManageEvent::Done {
-                        room_id,
+                            Err(err) => Err(err),
+                        };
+                        let _ = events.send(MatrixEvent::Manage(ManageEvent::Done {
+                            room_id,
+                            change: Change::Permissions,
+                            result,
+                        }));
+                    },
+                    ManageEvent::Done {
+                        room_id: room_fail,
                         change: Change::Permissions,
-                        result,
-                    }));
-                });
+                        result: Err("Could not update room permissions.".to_owned()),
+                    },
+                );
             }
             ManageCmd::CreateSpace {
                 request,
@@ -1585,14 +1721,21 @@ impl Manager {
                 topic,
                 alias,
             } => {
-                self.spawn_task(super::spaces::answer_create(
-                    self.client.clone(),
-                    self.events.clone(),
-                    request,
-                    name,
-                    topic,
-                    alias,
-                ));
+                self.spawn_guarded_task(
+                    "manage::create_space",
+                    super::spaces::answer_create(
+                        self.client.clone(),
+                        self.events.clone(),
+                        request,
+                        name,
+                        topic,
+                        alias,
+                    ),
+                    ManageEvent::SpaceCreated {
+                        request,
+                        result: Err("Could not create the space.".to_owned()),
+                    },
+                );
             }
             ManageCmd::EditSpace {
                 request,
@@ -1600,15 +1743,27 @@ impl Manager {
                 child_id,
                 edit,
             } => {
-                self.spawn_task(super::spaces::answer_edit(
-                    self.client.clone(),
-                    self.left.clone(),
-                    self.events.clone(),
-                    request,
-                    space_id,
-                    child_id,
-                    edit,
-                ));
+                let space_fail = space_id.clone();
+                let child_fail = child_id.clone();
+                self.spawn_guarded_task(
+                    "manage::edit_space",
+                    super::spaces::answer_edit(
+                        self.client.clone(),
+                        self.left.clone(),
+                        self.events.clone(),
+                        request,
+                        space_id,
+                        child_id,
+                        edit,
+                    ),
+                    ManageEvent::SpaceEdited {
+                        request,
+                        space_id: space_fail,
+                        child_id: child_fail,
+                        edit,
+                        result: Err("Could not update the space.".to_owned()),
+                    },
+                );
             }
         }
     }
@@ -1621,20 +1776,29 @@ impl Manager {
         let client = self.client.clone();
         let events = self.events.clone();
         let refresh = self.refresh.clone();
-        self.spawn_task(async move {
-            let result = match room(&client, &room_id) {
-                Ok(room) => work(client, room).await,
-                Err(err) => Err(err),
-            };
-            if result.is_ok() {
-                bump_refresh(&refresh, &room_id);
-            }
-            let _ = events.send(MatrixEvent::Manage(ManageEvent::Done {
-                room_id,
+        let room_fail = room_id.clone();
+        self.spawn_guarded_task(
+            "manage::setting",
+            async move {
+                let result = match room(&client, &room_id) {
+                    Ok(room) => work(client, room).await,
+                    Err(err) => Err(err),
+                };
+                if result.is_ok() {
+                    bump_refresh(&refresh, &room_id);
+                }
+                let _ = events.send(MatrixEvent::Manage(ManageEvent::Done {
+                    room_id,
+                    change,
+                    result,
+                }));
+            },
+            ManageEvent::Done {
+                room_id: room_fail,
                 change,
-                result,
-            }));
-        });
+                result: Err("Could not save that room setting.".to_owned()),
+            },
+        );
     }
 
     fn spawn_tag<F, Fut>(&mut self, room_id: String, what: &'static str, change: Change, work: F)
@@ -1644,17 +1808,26 @@ impl Manager {
     {
         let client = self.client.clone();
         let events = self.events.clone();
-        self.spawn_task(async move {
-            let result = match room(&client, &room_id) {
-                Ok(room) => work(room).await.map_err(|err| failed(what, &err)),
-                Err(err) => Err(err),
-            };
-            let _ = events.send(MatrixEvent::Manage(ManageEvent::Done {
-                room_id,
+        let room_fail = room_id.clone();
+        self.spawn_guarded_task(
+            "manage::tag",
+            async move {
+                let result = match room(&client, &room_id) {
+                    Ok(room) => work(room).await.map_err(|err| failed(what, &err)),
+                    Err(err) => Err(err),
+                };
+                let _ = events.send(MatrixEvent::Manage(ManageEvent::Done {
+                    room_id,
+                    change,
+                    result,
+                }));
+            },
+            ManageEvent::Done {
+                room_id: room_fail,
                 change,
-                result,
-            }));
-        });
+                result: Err("Could not update that room tag.".to_owned()),
+            },
+        );
     }
 
     fn spawn_member_action<F, Fut>(
@@ -1671,20 +1844,29 @@ impl Manager {
         let client = self.client.clone();
         let events = self.events.clone();
         let refresh = self.refresh.clone();
-        self.spawn_task(async move {
-            let result = with_member(&client, &room_id, &user_id, what, async |room, user| {
-                work(room.clone(), user.to_owned()).await
-            })
-            .await;
-            if result.is_ok() {
-                bump_refresh(&refresh, &room_id);
-            }
-            let _ = events.send(MatrixEvent::Manage(ManageEvent::Done {
-                room_id,
+        let room_fail = room_id.clone();
+        self.spawn_guarded_task(
+            "manage::member_action",
+            async move {
+                let result = with_member(&client, &room_id, &user_id, what, async |room, user| {
+                    work(room.clone(), user.to_owned()).await
+                })
+                .await;
+                if result.is_ok() {
+                    bump_refresh(&refresh, &room_id);
+                }
+                let _ = events.send(MatrixEvent::Manage(ManageEvent::Done {
+                    room_id,
+                    change,
+                    result,
+                }));
+            },
+            ManageEvent::Done {
+                room_id: room_fail,
                 change,
-                result,
-            }));
-        });
+                result: Err("Could not complete that member action.".to_owned()),
+            },
+        );
     }
 }
 
@@ -3289,10 +3471,17 @@ pub(super) mod tests {
             space_service,
         );
         let (held, released) = tokio::sync::oneshot::channel::<()>();
-        manager.spawn_task(async move {
-            let _held = held;
-            std::future::pending::<()>().await;
-        });
+        manager.spawn_guarded_task(
+            "manage::test_hold",
+            async move {
+                let _held = held;
+                std::future::pending::<()>().await;
+            },
+            ManageEvent::Opened {
+                request: 1,
+                result: Err("unexpected".to_owned()),
+            },
+        );
         // Opening and closing the room info view leave it running: what was started on
         // the server carries on (a leave, a kick, a new name).
         manager.handle(ManageCmd::Info {
@@ -3314,6 +3503,51 @@ pub(super) mod tests {
             .await
             .expect("the work was given up");
         assert!(outcome.is_err(), "it ended without finishing");
+    }
+
+    /// Pass 2 L1: a panic inside a `Manager::spawn_guarded_task` delivers its fallback
+    /// `ManageEvent` so modal `busy` state clears instead of spinning forever.
+    #[tokio::test]
+    async fn panicking_manage_task_delivers_fallback_event() {
+        let client = crate::matrix::left::testing::Server::default()
+            .client()
+            .await;
+        let settings = client.notification_settings().await;
+        let space_service =
+            Arc::new(matrix_sdk_ui::spaces::SpaceService::new(client.clone()).await);
+        let (events, mut received) = crate::matrix::matrix_event_channel();
+        let mut manager = Manager::new(
+            client,
+            events,
+            crate::matrix::people::OwnRoomNames::default(),
+            Arc::new(Notify::new()),
+            Arc::new(watch::Sender::new(0)),
+            LeftRooms::default(),
+            settings,
+            Arc::new(Notify::new()),
+            space_service,
+        );
+        manager.spawn_guarded_task(
+            "manage::join",
+            async {
+                panic!("synthetic manage join panic");
+            },
+            ManageEvent::Opened {
+                request: 55,
+                result: Err("Could not join the room.".to_owned()),
+            },
+        );
+        let ev = tokio::time::timeout(Duration::from_secs(2), received.recv())
+            .await
+            .expect("timed out waiting for manage fallback")
+            .expect("events closed");
+        assert!(matches!(
+            ev,
+            MatrixEvent::Manage(ManageEvent::Opened {
+                request: 55,
+                result: Err(_),
+            })
+        ));
     }
 
     /// The room list's notification levels come from what the store has. A room whose

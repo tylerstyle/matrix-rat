@@ -715,7 +715,7 @@ impl Verifier {
     fn busy(&self) -> bool {
         self.running
             .as_ref()
-            .is_some_and(|r| !r.finished.load(Ordering::SeqCst))
+            .is_some_and(|r| !r.finished.load(Ordering::SeqCst) && !r.task.is_finished())
     }
 
     pub async fn on_incoming(&mut self, incoming: Incoming) {
@@ -878,8 +878,10 @@ impl Verifier {
             Target::Device(device) => (sanitize_line(device.as_str()), true, true),
             Target::Own => ("your other devices".to_owned(), true, true),
         };
+        let flow_id = self.next_flow;
+        let peer_fail = peer.clone();
         let flow = Flow {
-            id: self.next_flow,
+            id: flow_id,
             events: self.events.clone(),
             refresh: self.refresh.clone(),
             finished: finished.clone(),
@@ -891,13 +893,51 @@ impl Verifier {
             last: None,
         };
         let client = self.client.clone();
-        let task = rt::spawn(flow.run(client, request, answer_rx));
+        let task = spawn_guarded_flow(
+            flow_id,
+            peer_fail,
+            own,
+            this_device,
+            self.events.clone(),
+            finished.clone(),
+            flow.run(client, request, answer_rx),
+        );
         self.running = Some(Running {
-            flow: self.next_flow,
+            flow: flow_id,
             answers,
             finished,
             task,
         });
+    }
+
+    #[cfg(test)]
+    fn launch_for_test(
+        &mut self,
+        work: impl std::future::Future<Output = ()> + SendOutsideWasm + 'static,
+    ) -> u64 {
+        if let Some(old) = self.running.take() {
+            old.task.abort();
+        }
+        self.next_flow += 1;
+        let flow_id = self.next_flow;
+        let (answers, _answer_rx) = unbounded_channel();
+        let finished = Arc::new(AtomicBool::new(false));
+        let task = spawn_guarded_flow(
+            flow_id,
+            "peer".to_owned(),
+            true,
+            true,
+            self.events.clone(),
+            finished.clone(),
+            work,
+        );
+        self.running = Some(Running {
+            flow: flow_id,
+            answers,
+            finished,
+            task,
+        });
+        flow_id
     }
 
     fn remove_handlers(&mut self) {
@@ -936,6 +976,41 @@ impl Verifier {
         }
         self.tasks.shutdown().await;
     }
+}
+
+/// Spawns a verification flow guarded by both `ReplyOnDrop` (clears `finished` even on
+/// abort/cancel) and `run_or_reply_on_panic` (sends a final `Cancelled` stage on panic so
+/// the popup and `Verifier::busy()` never wedge — `Pass 2 M3`).
+fn spawn_guarded_flow(
+    flow_id: u64,
+    peer: String,
+    own: bool,
+    this_device: bool,
+    events: crate::matrix::MatrixEventTx,
+    finished: Arc<AtomicBool>,
+    work: impl std::future::Future<Output = ()> + SendOutsideWasm + 'static,
+) -> JoinHandle<()> {
+    let finished_drop = Arc::clone(&finished);
+    let finished_fail = Arc::clone(&finished);
+    rt::spawn(async move {
+        let _mark_done = crate::reply_guard::ReplyOnDrop::new(move || {
+            finished_drop.store(true, Ordering::SeqCst);
+        });
+        crate::reply_guard::run_or_reply_on_panic("verify::flow", work, move || {
+            finished_fail.store(true, Ordering::SeqCst);
+            let _ = events.send(MatrixEvent::Verification(VerifyUpdate {
+                flow: flow_id,
+                peer,
+                own,
+                this_device,
+                peer_verified: false,
+                stage: VerifyStage::Cancelled {
+                    reason: "Verification failed unexpectedly.".to_owned(),
+                },
+            }));
+        })
+        .await;
+    })
 }
 
 impl Drop for Verifier {
@@ -3401,5 +3476,45 @@ pub(super) mod tests {
             !saw_cancel_abandon.load(Ordering::SeqCst),
             "abandon must abort locally without delivering Answer::Cancel"
         );
+    }
+
+    /// Pass 2 M3: a panic inside a verification flow clears `busy()` (`finished` becomes
+    /// true and the task ends) and emits a final `VerifyStage::Cancelled` update so the
+    /// verification popup and session never wedge permanently.
+    #[tokio::test]
+    async fn panicking_verification_flow_clears_busy_and_emits_cancelled() {
+        let client = Client::builder()
+            .homeserver_url("http://127.0.0.1:1")
+            .build()
+            .await
+            .unwrap();
+        let (tx, mut rx) = crate::matrix::matrix_event_channel();
+        let mut verifier = Verifier::start(&client, tx);
+        let flow_id = verifier.launch_for_test(async {
+            panic!("synthetic verification flow panic");
+        });
+
+        let update = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match rx.recv().await {
+                    Some(MatrixEvent::Verification(u)) if u.flow == flow_id => break u,
+                    Some(_) => continue,
+                    None => panic!("events closed before verification failure arrived"),
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for VerifyStage::Cancelled");
+
+        assert!(
+            matches!(update.stage, VerifyStage::Cancelled { ref reason } if reason.contains("unexpectedly")),
+            "expected Cancelled stage, got {:?}",
+            update.stage
+        );
+        assert!(
+            !verifier.busy(),
+            "panicking verification flow must release Verifier::busy()"
+        );
+        verifier.stop().await;
     }
 }

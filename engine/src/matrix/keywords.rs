@@ -228,21 +228,37 @@ async fn watch(
 }
 
 /// Runs one request and tells its outcome; the open popup is then sent the list as
-/// it is now.
+/// it is now. Guarded with `run_or_reply_on_panic` so a panic never wedges `popup.pending`
+/// (`Pass 2 L1`).
 async fn answer(
     events: crate::matrix::MatrixEventTx,
     refresh: Arc<Notify>,
     request: u64,
     work: impl Future<Output = Result<(), String>>,
 ) {
-    let result = work.await;
-    let _ = events.send(MatrixEvent::Keywords(KeywordsEvent::Done {
-        request,
-        result,
-    }));
-    // Also after a failure: a keyword can be added and then fail to be marked as a
-    // mention, and the list must show it for it to be removed.
-    refresh.notify_one();
+    let events_fail = events.clone();
+    let refresh_fail = refresh.clone();
+    crate::reply_guard::run_or_reply_on_panic(
+        "keywords::request",
+        async move {
+            let result = work.await;
+            let _ = events.send(MatrixEvent::Keywords(KeywordsEvent::Done {
+                request,
+                result,
+            }));
+            // Also after a failure: a keyword can be added and then fail to be marked as a
+            // mention, and the list must show it for it to be removed.
+            refresh.notify_one();
+        },
+        move || {
+            let _ = events_fail.send(MatrixEvent::Keywords(KeywordsEvent::Done {
+                request,
+                result: Err("Could not update the keyword.".to_owned()),
+            }));
+            refresh_fail.notify_one();
+        },
+    )
+    .await;
 }
 
 async fn add(
@@ -428,5 +444,24 @@ mod tests {
         handle.send(MatrixCmd::Shutdown);
         while events.recv().await.is_some() {}
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Pass 2 L1: a panic inside `keywords::answer` delivers `KeywordsEvent::Done(Err)`
+    /// and notifies `refresh` so `popup.pending` clears instead of staying wedged.
+    #[tokio::test]
+    async fn panicking_keyword_request_delivers_done_error() {
+        let (tx, mut rx) = crate::matrix::matrix_event_channel();
+        let refresh = Arc::new(Notify::new());
+        answer(tx, refresh, 77, async {
+            panic!("synthetic keyword request panic");
+        })
+        .await;
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(MatrixEvent::Keywords(KeywordsEvent::Done {
+                request: 77,
+                result: Err(_),
+            }))
+        ));
     }
 }

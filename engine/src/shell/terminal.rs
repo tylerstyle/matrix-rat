@@ -1312,7 +1312,7 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                     move || crate::audio::record::RecordUpdate {
                         id,
                         event: crate::audio::record::RecordEvent::Failed(
-                            crate::audio::record::Failure::Capture,
+                            crate::audio::record::Failure::Unexpected,
                         ),
                     },
                 ));
@@ -1355,7 +1355,7 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                     news_fail,
                     move || crate::textcmd::Done {
                         id,
-                        result: Err(crate::textcmd::Failure::Exit(None)),
+                        result: Err(crate::textcmd::Failure::Unexpected),
                     },
                 ));
             }

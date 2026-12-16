@@ -3240,7 +3240,7 @@ impl ImageStore {
     }
 }
 
-/// Runs a viewer image-encoding job on its own OS thread with a [`ReplyOnDrop`] guard and
+/// Runs a viewer image-encoding job on its own OS thread with
 /// [`crate::crash::catch_unwind_sync`] so a panic inside image encoding never wedges
 /// `Viewer::encoding` in `"Preparing…"` or pollutes `WORKER_PANIC_SLOT`.
 #[cfg(any(not(target_family = "wasm"), test))]
@@ -3251,15 +3251,6 @@ fn spawn_viewer_encode(
     work: impl FnOnce() -> Option<Encoded> + Send + 'static,
 ) {
     std::thread::spawn(move || {
-        let sender_fail = sender.clone();
-        let key_fail = key.clone();
-        let mut guard = crate::reply_guard::ReplyOnDrop::new(move || {
-            let _ = sender_fail.send(EncodeDone {
-                key: key_fail,
-                size,
-                encoded: None,
-            });
-        });
         let encoded = match crate::crash::catch_unwind_sync(work) {
             Ok(encoded) => encoded,
             Err(_) => {
@@ -3267,7 +3258,6 @@ fn spawn_viewer_encode(
                 None
             }
         };
-        guard.disarm();
         let _ = sender.send(EncodeDone { key, size, encoded });
     });
 }

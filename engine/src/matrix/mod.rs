@@ -4109,26 +4109,9 @@ impl Worker {
                         }
                         let client = client.clone();
                         let events = self.events.clone();
-                        let events_fail = events.clone();
                         while session_tasks.try_join_next().is_some() {}
                         measuring = Some(session_tasks.spawn(async move {
-                            crate::reply_guard::run_or_reply_on_panic(
-                                "session::measure_stores",
-                                async move {
-                                    measure_stores(client, events, generation).await;
-                                },
-                                move || {
-                                    let _ = events_fail.send(MatrixEvent::DoctorStoreSizes {
-                                        generation,
-                                        sizes: None,
-                                    });
-                                    let _ = events_fail.send(MatrixEvent::DoctorMediaMetrics {
-                                        generation,
-                                        metrics: None,
-                                    });
-                                },
-                            )
-                            .await;
+                            measure_stores(client, events, generation).await;
                         }));
                     }
                     Some(MatrixCmd::DeclineCall { room_id, event_id }) => {
