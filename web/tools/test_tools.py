@@ -1499,6 +1499,10 @@ function runScaffold({ buildMeta = "1.7.0+717c556", failStorage = false, waiting
       },
       focus(opts) { activeElement = el; lastFocusOpts = opts ?? null; },
       blur() { el.blurred = true; if (activeElement === el) activeElement = null; },
+      contains(other) {
+        if (id !== "overlay" || !other) return false;
+        return other === el || String(other.id || "").startsWith("overlay-");
+      },
       pause() { el.paused = true; },
       click() {
         let stoppedNow = false;
@@ -1735,13 +1739,15 @@ const validNote = [
   const loopVal = sessionStore.get("mr.crash_loop") || "";
   assert.ok(/^[0-9]+$/.test(loopVal), "expected 1 timestamp in mr.crash_loop: " + loopVal);
 
-  // Follow-up trap CANNOT overwrite the first note, storage, console, or double-count mr.crash_loop.
+  // Follow-up trap CANNOT overwrite the first note, storage, console, double-count mr.crash_loop,
+  // or steal focus off #overlay-copy when teardown() runs before the first-note-wins guard.
   assert.strictEqual(api.recordTrap("js-error"), false);
   assert.strictEqual(api.showStopped("matrix-rat stopped.", validNote), false);
   assert.strictEqual(storage.get("mr.crash_note"), firstNote);
   assert.strictEqual(byId("overlay-note").textContent, firstNote);
   assert.strictEqual(sessionStore.get("mr.crash_loop"), loopVal);
   assert.strictEqual(consoleLogs.length, 1);
+  assert.strictEqual(getActive().id, "overlay-copy");
 
   // Clicking #overlay-reset-cache sets mr.reset_event_cache="1" and reloads.
   byId("overlay-reset-cache").click();

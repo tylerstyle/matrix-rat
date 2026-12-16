@@ -194,7 +194,11 @@ pub(crate) fn js_crash_teardown() {
         .and_then(|doc| doc.active_element())
         .and_then(|el| el.dyn_into::<HtmlElement>().ok())
     {
-        let _ = active.blur();
+        let inside_overlay =
+            element("overlay").is_some_and(|overlay| overlay.contains(Some(active.as_ref())));
+        if !inside_overlay {
+            let _ = active.blur();
+        }
     }
     if let Some(field) = element("field") {
         let _ = field.set_attribute("hidden", "");

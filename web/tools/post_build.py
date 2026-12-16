@@ -581,7 +581,10 @@ const crashOverlay = (() => {{
     }} catch (_) {{}}
     try {{
       const active = document.activeElement;
-      if (active && typeof active.blur === "function") active.blur();
+      const overlay = byId("overlay");
+      const insideOverlay =
+        overlay && active && typeof overlay.contains === "function" && overlay.contains(active);
+      if (active && !insideOverlay && typeof active.blur === "function") active.blur();
     }} catch (_) {{}}
     try {{
       const field = byId("field");
