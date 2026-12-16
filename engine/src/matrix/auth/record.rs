@@ -914,6 +914,48 @@ pub(crate) fn event_cache_reset_databases(store: &str) -> Vec<String> {
     event_cache_database(store).into_iter().collect()
 }
 
+/// Outcome of a time-bounded IndexedDB database delete (`M2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeleteOutcome {
+    Deleted,
+    Blocked,
+    Failed,
+    TimedOut,
+}
+
+/// Maps a startup event-cache reset reason and its real delete outcome to `(console_kind,
+/// user_notice)` (`M2`): never reports `"reset"` when the delete was blocked, timed out,
+/// or failed.
+pub(crate) fn event_cache_reset_outcome(
+    reason: EventCacheReset,
+    outcome: DeleteOutcome,
+) -> (&'static str, &'static str) {
+    match outcome {
+        DeleteOutcome::Deleted => match reason {
+            EventCacheReset::CrashLoop => (
+                "message cache reset after repeated crash",
+                "Message cache was reset after repeated crashes; login and encryption keys were kept.",
+            ),
+            EventCacheReset::Requested => (
+                "message cache reset as requested",
+                "Message cache was reset; login and encryption keys were kept.",
+            ),
+        },
+        DeleteOutcome::Blocked => (
+            "message cache reset skipped: another tab holds the cache open",
+            "Couldn't reset the message cache while another tab uses it.",
+        ),
+        DeleteOutcome::TimedOut => (
+            "message cache reset timed out",
+            "Couldn't reset the message cache in time.",
+        ),
+        DeleteOutcome::Failed => (
+            "message cache reset failed",
+            "Couldn't reset the message cache.",
+        ),
+    }
+}
+
 /// Why startup is resetting `{store}::event_cache` before opening IndexedDB (`A1-7`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EventCacheReset {
@@ -2238,5 +2280,36 @@ mod tests {
             local.get(PASSPHRASE).as_deref(),
             Some("keep-this-passphrase")
         );
+    }
+
+    #[test]
+    fn event_cache_reset_outcome_reports_real_result_and_never_claims_reset_on_failure() {
+        let (log_req, note_req) =
+            event_cache_reset_outcome(EventCacheReset::Requested, DeleteOutcome::Deleted);
+        assert_eq!(log_req, "message cache reset as requested");
+        assert!(note_req.contains("Message cache was reset"));
+
+        let (log_loop, note_loop) =
+            event_cache_reset_outcome(EventCacheReset::CrashLoop, DeleteOutcome::Deleted);
+        assert_eq!(log_loop, "message cache reset after repeated crash");
+        assert!(note_loop.contains("after repeated crashes"));
+
+        for reason in [EventCacheReset::Requested, EventCacheReset::CrashLoop] {
+            let (log_blk, note_blk) = event_cache_reset_outcome(reason, DeleteOutcome::Blocked);
+            assert!(log_blk.contains("skipped"), "{log_blk}");
+            assert_eq!(
+                note_blk,
+                "Couldn't reset the message cache while another tab uses it."
+            );
+            assert!(!note_blk.contains("was reset"), "{note_blk}");
+
+            for outcome in [DeleteOutcome::TimedOut, DeleteOutcome::Failed] {
+                let (log, note) = event_cache_reset_outcome(reason, outcome);
+                assert!(!log.contains("after repeated crash"), "{log}");
+                assert!(!log.contains("as requested"), "{log}");
+                assert!(!note.contains("was reset"), "{note}");
+                assert!(note.starts_with("Couldn't reset"), "{note}");
+            }
+        }
     }
 }

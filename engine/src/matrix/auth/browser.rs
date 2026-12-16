@@ -99,10 +99,6 @@ const RELOGIN_NOT_KEPT: &str = "The login again was not kept: the saved session 
 const NO_WHOAMI: &str = "Could not reach the homeserver; try again here.";
 const WHOAMI_REFUSED: &str = "The homeserver refused the new login; try again here.";
 const NOT_CONFIRMED: &str = "The homeserver did not confirm the new login; try again here.";
-const EVENT_CACHE_RESET_LOOP: &str =
-    "Message cache was reset after repeated crashes; login and encryption keys were kept.";
-const EVENT_CACHE_RESET_REQUESTED: &str =
-    "Message cache was reset; login and encryption keys were kept.";
 
 /// How long a request of the login's own (the token request, `whoami`, giving tokens
 /// back) may take.
@@ -413,6 +409,7 @@ async fn store_client(
     passphrase: &str,
     back_pagination: bool,
 ) -> Result<Client, StoresNotOpen> {
+    page::hold_idb_shared_lock().await;
     let stores = IndexeddbStores::open(store, Some(passphrase))
         .await
         .map_err(|err| {
@@ -924,22 +921,43 @@ async fn restore_record(
     }
     let mut note = note;
     // Before `store_client` opens IndexedDB: delete ONLY `{store}::event_cache` on rapid
-    // crash-loop recovery or user-requested cache reset (`A1-7`), preserving crypto keys,
-    // state store, `mr.session`, and `mr.passphrase`.
+    // crash-loop recovery or user-requested cache reset (`A1-7`, `M2`), preserving crypto
+    // keys, state store, `mr.session`, and `mr.passphrase`. Time-bounded and guarded by an
+    // exclusive `mr.idb` probe so another open/stopped/crashed tab holding IndexedDB never
+    // causes a queued `deleteDatabase` hang; reports the real outcome.
     if let Some(reason) = reset_event_cache {
-        for db in record::event_cache_reset_databases(&saved.store) {
-            page::delete_database(&db).await;
-        }
-        match reason {
-            record::EventCacheReset::CrashLoop => {
-                page::log_kind("message cache reset after repeated crash");
-                note = Some(join(note, EVENT_CACHE_RESET_LOOP));
+        let dbs = record::event_cache_reset_databases(&saved.store);
+        let outcome = if dbs.is_empty() {
+            record::DeleteOutcome::Failed
+        } else {
+            match page::try_exclusive_idb_lock().await {
+                page::ExclusiveIdb::Busy => record::DeleteOutcome::Blocked,
+                page::ExclusiveIdb::Held(guard) => {
+                    let mut final_outcome = record::DeleteOutcome::Deleted;
+                    for db in &dbs {
+                        final_outcome = page::delete_database(db).await;
+                        if final_outcome != record::DeleteOutcome::Deleted {
+                            break;
+                        }
+                    }
+                    drop(guard);
+                    final_outcome
+                }
+                page::ExclusiveIdb::Unsupported => {
+                    let mut final_outcome = record::DeleteOutcome::Deleted;
+                    for db in &dbs {
+                        final_outcome = page::delete_database(db).await;
+                        if final_outcome != record::DeleteOutcome::Deleted {
+                            break;
+                        }
+                    }
+                    final_outcome
+                }
             }
-            record::EventCacheReset::Requested => {
-                page::log_kind("message cache reset as requested");
-                note = Some(join(note, EVENT_CACHE_RESET_REQUESTED));
-            }
-        }
+        };
+        let (log_kind, notice) = record::event_cache_reset_outcome(reason, outcome);
+        page::log_kind(log_kind);
+        note = Some(join(note, notice));
     }
     let target = saved.target();
     if saved.needs_reauth() {
@@ -1016,7 +1034,7 @@ async fn clean_leftovers(
     leftovers::remove_keys(local, session_kv);
     for name in &found.databases {
         // A browser that does not answer one is not asked about the rest now.
-        if !page::delete_database(name).await {
+        if page::delete_database(name).await == record::DeleteOutcome::TimedOut {
             break;
         }
     }
@@ -1124,7 +1142,7 @@ async fn delete_databases(unused: &[String]) -> (bool, bool) {
     for name in unused {
         // A browser that does not answer one is not asked about the rest now: they go
         // at a later start.
-        if !page::delete_database(name).await {
+        if page::delete_database(name).await == record::DeleteOutcome::TimedOut {
             return (deleted, false);
         }
         deleted = true;
