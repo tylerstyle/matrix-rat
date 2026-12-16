@@ -185,9 +185,31 @@ fn read_at_most(path: &Path, max: u64) -> io::Result<Vec<u8>> {
 /// `SIGHUP`) can be passed on to it. Clones share it.
 #[derive(Clone, Default)]
 pub struct Editor {
+    running: Arc<Mutex<State>>,
+}
+
+#[derive(Clone, Copy, Default)]
+enum State {
+    /// Not started yet.
+    #[default]
+    Starting,
     /// Its process, from its start until it has ended and is about to be waited for:
     /// while it is here, its number is its own.
-    running: Arc<Mutex<Option<libc::pid_t>>>,
+    Running(libc::pid_t),
+    /// Ended, or could not be started, or cannot be sent signals (see
+    /// [`wait_without_reaping`]).
+    Ended,
+}
+
+/// What became of a signal for the editor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sent {
+    /// It was sent.
+    Yes,
+    /// The editor is not running yet: it may be a moment later.
+    NotYet,
+    /// The editor will not be running any more (or cannot be sent signals).
+    Never,
 }
 
 /// Hand-written: no process number in `Debug` output.
@@ -198,22 +220,23 @@ impl fmt::Debug for Editor {
 }
 
 impl Editor {
-    fn running(&self) -> std::sync::MutexGuard<'_, Option<libc::pid_t>> {
+    fn running(&self) -> std::sync::MutexGuard<'_, State> {
         self.running.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Sends `signal` to the editor if it still runs. False if it does not (any more).
-    pub fn signal(&self, signal: libc::c_int) -> bool {
+    /// Sends `signal` to the editor if it runs.
+    pub fn signal(&self, signal: libc::c_int) -> Sent {
         // Under the lock: the editor is not waited for meanwhile, so its number is its
         // own.
         let running = self.running();
         match *running {
-            Some(pid) => {
+            State::Running(pid) => {
                 // SAFETY: a plain system call, to a process of ours not waited for yet.
                 unsafe { libc::kill(pid, signal) };
-                true
+                Sent::Yes
             }
-            None => false,
+            State::Starting => Sent::NotYet,
+            State::Ended => Sent::Never,
         }
     }
 
@@ -229,14 +252,25 @@ impl Editor {
             .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
         // In the app's own process group: the editor has the terminal, its keys and
         // `Ctrl-Z`, as the app had them.
-        let mut child = Command::new(program).args(args).arg(file).spawn()?;
-        if let Ok(pid) = libc::pid_t::try_from(child.id()) {
-            *self.running() = Some(pid);
+        let spawned = Command::new(program).args(args).arg(file).spawn();
+        let mut child = match spawned {
+            Ok(child) => child,
+            Err(err) => {
+                *self.running() = State::Ended;
+                return Err(err);
+            }
+        };
+        // Never 0 or below: `kill` would take that for a whole group.
+        if let Some(pid) = libc::pid_t::try_from(child.id())
+            .ok()
+            .filter(|pid| *pid > 0)
+        {
+            *self.running() = State::Running(pid);
             wait_without_reaping(pid);
         }
         // From here on no signal is sent to its number: once waited for, it may be
         // another's.
-        *self.running() = None;
+        *self.running() = State::Ended;
         Ok(child.wait()?.success())
     }
 }

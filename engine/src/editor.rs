@@ -18,7 +18,7 @@ use std::io;
 #[cfg(test)]
 pub use run::command;
 #[cfg(not(target_family = "wasm"))]
-pub use run::{Editor, command_from_env, edit, edit_keeping, remove_leftovers};
+pub use run::{Editor, Sent, command_from_env, edit, edit_keeping, remove_leftovers};
 
 /// What to run and what to start the file with.
 #[derive(Clone, PartialEq, Eq)]

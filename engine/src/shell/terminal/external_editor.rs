@@ -14,7 +14,7 @@ use std::time::Duration;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::app::App;
-use crate::editor::{Editor, Outcome};
+use crate::editor::{Editor, Outcome, Sent};
 use crate::matrix::MatrixEvent;
 use crate::rt;
 pub use crate::shell::held_events::HeldEvents;
@@ -43,11 +43,19 @@ pub async fn end_on_signal<T>(
         signal = &mut asked => signal,
     };
     let pass_on = async {
-        // Until the editor runs (it may be starting just now); once it has ended,
-        // the round trip ends too, a moment later.
-        while !editor.signal(signal) {
-            rt::sleep(LOOK_AGAIN).await;
+        loop {
+            match editor.signal(signal) {
+                Sent::Yes => break,
+                // It may be starting just now.
+                Sent::NotYet => rt::sleep(LOOK_AGAIN).await,
+                // It has ended (the round trip ends too, a moment later), or cannot
+                // be told: then it is waited for as it is.
+                Sent::Never => std::future::pending::<()>().await,
+            }
         }
+        // One stopped (suspended from within) wakes to save and end; for one that
+        // runs, this is nothing.
+        editor.signal(libc::SIGCONT);
         rt::sleep(grace).await;
         editor.signal(libc::SIGKILL);
         std::future::pending::<()>().await;
@@ -171,18 +179,21 @@ mod tests {
     }
 
     /// Runs the "editor" `sh -c script` (the file is `$1`; it writes its number into
-    /// `$dir/pid` once it has set itself up) on a draft, as the terminal does, and sends
-    /// the app `signal` once it runs. Returns the outcome, whether the app was asked to
-    /// end, how long it took after the signal, and the editor's number.
+    /// `$dir/pid` once it has set itself up, and then stops itself if `stopped`) on a
+    /// draft, as the terminal does, and sends the app `signal` once it runs (or is
+    /// stopped). Returns the outcome, whether the app was asked to end, how long it took
+    /// after the signal, and the editor's number.
     async fn edit_and_signal(
         dir: &Scratch,
         script: &str,
+        stopped: bool,
         signal: libc::c_int,
         grace: Duration,
     ) -> (Outcome, bool, Duration, libc::pid_t) {
         let pid = dir.0.join("pid");
+        let stop = if stopped { "kill -STOP $$" } else { "" };
         let script = format!(
-            "{script}\necho $$ > '{}'\nwhile :; do sleep 0.05; done",
+            "{script}\necho $$ > '{}'\n{stop}\nwhile :; do sleep 0.05; done",
             pid.display()
         );
         let request = Request {
@@ -201,6 +212,9 @@ mod tests {
                 if let Ok(text) = std::fs::read_to_string(&pid)
                     && let Ok(pid) = text.trim().parse::<libc::pid_t>()
                 {
+                    if stopped {
+                        assert!(crate::audio::becomes(pid, |state| state == Some('T')).await);
+                    }
                     let _ = number.set((pid, crate::time::Instant::now()));
                     return signal;
                 }
@@ -227,7 +241,7 @@ mod tests {
         let dir = Scratch::new("editor-term");
         let script = "trap 'printf saved > \"$1\"; exit 0' TERM";
         let (outcome, asked_to_end, took, pid) =
-            edit_and_signal(&dir, script, libc::SIGTERM, Duration::from_secs(20)).await;
+            edit_and_signal(&dir, script, false, libc::SIGTERM, Duration::from_secs(20)).await;
         assert!(asked_to_end);
         assert_eq!(outcome, Outcome::Text("saved".to_owned()));
         assert!(took < Duration::from_secs(10), "{took:?}");
@@ -241,11 +255,48 @@ mod tests {
         let dir = Scratch::new("editor-hup");
         let grace = Duration::from_millis(500);
         let (outcome, asked_to_end, took, pid) =
-            edit_and_signal(&dir, "trap '' TERM HUP", libc::SIGHUP, grace).await;
+            edit_and_signal(&dir, "trap '' TERM HUP", false, libc::SIGHUP, grace).await;
         assert!(asked_to_end);
         assert_eq!(outcome, Outcome::Failed(Failure::Exit));
         assert!(took >= grace && took < Duration::from_secs(10), "{took:?}");
         assert!(crate::audio::becomes(pid, |state| state.is_none()).await);
+    }
+
+    /// Review L3: an editor that was stopped (suspended from within) is woken when
+    /// told to end, so that it saves and ends. Before, the signal waited in the
+    /// stopped editor until it was killed after the grace, and what it would have
+    /// saved was lost.
+    #[tokio::test]
+    async fn a_stopped_editor_told_to_end_wakes_and_saves() {
+        let dir = Scratch::new("editor-stopped");
+        let grace = Duration::from_secs(5);
+        let script = "trap 'printf saved > \"$1\"; exit 0' TERM";
+        let (outcome, asked_to_end, took, pid) =
+            edit_and_signal(&dir, script, true, libc::SIGTERM, grace).await;
+        assert!(asked_to_end);
+        assert_eq!(outcome, Outcome::Text("saved".to_owned()));
+        assert!(took < grace, "{took:?}");
+        assert!(crate::audio::becomes(pid, |state| state.is_none()).await);
+    }
+
+    /// Review L3: an editor that ended (or never started) is not looked for again and
+    /// again: it says so, and the round trip is waited for as it is.
+    #[test]
+    fn an_editor_says_whether_it_can_still_be_told() {
+        let editor = Editor::default();
+        assert_eq!(editor.signal(0), Sent::NotYet);
+        let dir = Scratch::new("editor-states");
+        let file = dir.0.join("file");
+        std::fs::write(&file, "").unwrap();
+        assert!(
+            editor
+                .run(&["matrix-rat-no-such-editor".to_owned()], &file)
+                .is_err()
+        );
+        assert_eq!(editor.signal(0), Sent::Never);
+        let ended = Editor::default();
+        assert!(ended.run(&["true".to_owned()], &file).unwrap());
+        assert_eq!(ended.signal(0), Sent::Never);
     }
 
     /// Review M2: told to end while the editor was open, the app takes what the editor
