@@ -165,6 +165,13 @@ const SYNC_NUDGE_STALE: Duration = Duration::from_secs(10);
 /// How long after a start the sync is stopped at the soonest (on the terminal), and how
 /// often a stop that has not ended is told again to the room list's loop ([`stop_sync`]).
 const SYNC_STOP_AGAIN: Duration = Duration::from_millis(50);
+/// A sync that runs and has had no answer of the server for this long has stalled, and
+/// is started again (C5-1, C5-2): a long poll comes back within 30 s however quiet the
+/// account, the room list's and the encryption's alike. Without this the bar said
+/// "Synced" while nothing came: in the browser for good (nothing ends a request there),
+/// natively for about three minutes (the SDK gives a sync request 60 s and three tries),
+/// or twice the `retry_after` of a 429 (20 minutes for 600 s): a stall caps that wait.
+pub const SYNC_STALL: Duration = Duration::from_secs(90);
 
 fn should_restart_running_sync(since_last_response: Duration, stale: Duration) -> bool {
     since_last_response >= stale
@@ -2133,6 +2140,9 @@ pub struct WorkerOptions {
     /// ([`DevicesEvent::RecoveryHint`]): a request to the server, and a wait of up to two
     /// minutes. Only where someone can see the offer.
     pub recovery_hint: bool,
+    /// How long a running sync may go without an answer before it counts as stalled
+    /// ([`SYNC_STALL`]; shorter in tests).
+    pub sync_stall: Duration,
 }
 
 impl WorkerOptions {
@@ -2144,6 +2154,7 @@ impl WorkerOptions {
             back_pagination: true,
             search_history,
             recovery_hint: true,
+            sync_stall: SYNC_STALL,
         }
     }
 
@@ -2156,6 +2167,7 @@ impl WorkerOptions {
             back_pagination: false,
             search_history: false,
             recovery_hint: false,
+            sync_stall: SYNC_STALL,
         }
     }
 }
@@ -3741,6 +3753,7 @@ impl Worker {
                 let timelines_idle = timelines.idle_due();
                 let retry_due = until(retry.next_due());
                 let rooms_now = until(rooms_due.at);
+                let stall_due = until(Some(last_sync_response + self.options.sync_stall));
                 tokio::select! {
                         () = wait_panic_abandon() => {
                             self.fenced.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -3891,6 +3904,52 @@ impl Worker {
                         let now = crate::time::Instant::now();
                         last_sync_response = now;
                         retry.answered(now);
+                    }
+                    // Running, and no answer for long: the request hangs (a black-holed
+                    // network, a hung server, a 429 with a long wait). Stopped and started
+                    // again as after a failure, which `retry` paces and tells. Looked at again
+                    // a stall from now on, whatever the state. Not while paused or fenced:
+                    // nothing may start the sync then.
+                    () = stall_due, if !sync_paused && !self.is_fenced() => {
+                        let now = crate::time::Instant::now();
+                        last_sync_response = now;
+                        if matches!(sync.state().get(), State::Running) {
+                            let failed = retry.stalled(now);
+                            tracing::warn!(
+                                in_a_row = failed.in_a_row,
+                                pause_s = failed.pause.as_secs(),
+                                "the sync stalled"
+                            );
+                            if failed.went_down {
+                                history.offline();
+                            }
+                            if failed.went_offline {
+                                self.emit(MatrixEvent::Sync(SyncStatus::Offline));
+                            }
+                            let told = SyncTrouble {
+                                why: crate::logsafe::TIMED_OUT.to_string(),
+                                at: crate::time::Zone::Local.now().strftime("%H:%M").to_string(),
+                                in_a_row: failed.in_a_row,
+                                reload: failed.reload,
+                            };
+                            self.emit(MatrixEvent::SyncTrouble(told.clone()));
+                            trouble = Some(told);
+                            let start_now = failed.pause.is_zero();
+                            if start_now {
+                                retry.started();
+                            }
+                            let sync = sync.clone();
+                            sync_ops.enqueue(async move {
+                                if rt::timeout(SYNC_STOP_TIMEOUT, sync.stop()).await.is_err() {
+                                    tracing::warn!("sync.stop timed out after a stall");
+                                }
+                                if start_now
+                                    && rt::timeout(SYNC_START_TIMEOUT, sync.start()).await.is_err()
+                                {
+                                    tracing::warn!("sync.start timed out after a stall");
+                                }
+                            });
+                        }
                     }
                     () = retry_due, if !sync_paused && !self.is_fenced() => {
                         let due = retry.due(crate::time::Instant::now());
@@ -8691,6 +8750,8 @@ mod tests {
         expire_hard: std::sync::Arc<std::sync::atomic::AtomicBool>,
         /// Every sync is answered with what the client cannot read.
         bad_sync: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        /// Every sync gets no answer, ever: a hung server.
+        stall_sync: std::sync::Arc<std::sync::atomic::AtomicBool>,
         /// Sync requests so far.
         syncs: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         /// Sync requests are held, never answered, as a long poll that does not end:
@@ -8729,6 +8790,7 @@ mod tests {
             let expire_soft = Arc::new(AtomicBool::new(false));
             let expire_hard = Arc::new(AtomicBool::new(false));
             let bad_sync = Arc::new(AtomicBool::new(false));
+            let stall_sync = Arc::new(AtomicBool::new(false));
             let syncs = Arc::new(AtomicUsize::new(0));
             let hold_sync = Arc::new(AtomicBool::new(false));
             let held_syncs = Arc::new(AtomicUsize::new(0));
@@ -8738,6 +8800,7 @@ mod tests {
             let es = expire_soft.clone();
             let eh = expire_hard.clone();
             let bad = bad_sync.clone();
+            let stall = stall_sync.clone();
             let counted = syncs.clone();
             let hold = hold_sync.clone();
             let held = held_syncs.clone();
@@ -8750,6 +8813,7 @@ mod tests {
                     let es = es.clone();
                     let eh = eh.clone();
                     let bad = bad.clone();
+                    let stall = stall.clone();
                     let counted = counted.clone();
                     let hold = hold.clone();
                     let held = held.clone();
@@ -8778,6 +8842,12 @@ mod tests {
                             })
                         });
 
+                        if path.contains("sync") && stall.load(Ordering::SeqCst) {
+                            counted.fetch_add(1, Ordering::SeqCst);
+                            // Held open, never answered.
+                            let _stream = stream;
+                            return std::future::pending::<()>().await;
+                        }
                         let (status, body) = if path == "/_matrix/client/versions" {
                             (
                                 "200 OK",
@@ -8863,6 +8933,7 @@ mod tests {
                 expire_soft,
                 expire_hard,
                 bad_sync,
+                stall_sync,
                 syncs,
                 hold_sync,
                 held_syncs,
@@ -9632,6 +9703,120 @@ mod tests {
             sent.is_ok(),
             "the message kept from the earlier run was not sent"
         );
+    }
+
+    /// C5-1, C5-2: a sync whose requests get no answer (a hung server, a black-holed
+    /// network) is noticed: the app is told it timed out, the sync starts again (with
+    /// pauses that grow), and the bar says offline after the grace. Before, it said
+    /// "Synced" all along: for good in the browser, natively for about three minutes. Once
+    /// the server answers again, synced.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stalled_sync_is_noticed_and_started_again() {
+        use std::sync::atomic::Ordering;
+
+        let server = MockMatrixServer::start(false).await;
+        let root = std::env::temp_dir().join(format!("matrix-rat-stall-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            log_dir: root.join("log"),
+            runtime_dir: root.join("run"),
+            profile: "stalltest".into(),
+        };
+        paths.create_dirs().unwrap();
+        let options = WorkerOptions {
+            sync_stall: Duration::from_secs(2),
+            ..WorkerOptions::agent(SecretStoreMode::File)
+        };
+        let (handle, mut events) = spawn_with(paths.clone(), options);
+        assert!(matches!(
+            events.recv().await.unwrap(),
+            MatrixEvent::NeedLogin { .. }
+        ));
+        handle.send(MatrixCmd::LoginPassword {
+            homeserver: server.base_url.clone(),
+            username: "alice".into(),
+            password: String::from("pw").into(),
+        });
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                match events.recv().await.expect("worker stopped") {
+                    MatrixEvent::LoginFailed(e) | MatrixEvent::Error(e) => panic!("{e}"),
+                    MatrixEvent::Sync(SyncStatus::Synced) => return,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for initial sync");
+        let _ = tokio::time::timeout(Duration::from_millis(500), async {
+            loop {
+                events.recv().await.expect("worker stopped");
+            }
+        })
+        .await;
+
+        server.stall_sync.store(true, Ordering::SeqCst);
+        let trouble = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                match events.recv().await.expect("worker stopped") {
+                    MatrixEvent::SyncTrouble(trouble) => return trouble,
+                    MatrixEvent::LoginFailed(e) | MatrixEvent::Error(e) => panic!("{e}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("a sync that gets no answer is noticed");
+        assert_eq!(trouble.why, "timed out");
+        assert_eq!(trouble.in_a_row, 1);
+        assert!(!trouble.reload, "a stall is not the app's own: {trouble:?}");
+        // Started again: new requests come (and hang too).
+        let asked = server.syncs.load(Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while server.syncs.load(Ordering::SeqCst) <= asked {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the stalled sync is started again");
+        // Still nothing: offline, said once, and more failures told.
+        let mut troubles = vec![trouble];
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match events.recv().await.expect("worker stopped") {
+                    MatrixEvent::Sync(SyncStatus::Offline) => return,
+                    MatrixEvent::Sync(other) => panic!("{other:?} while it stalls"),
+                    MatrixEvent::SyncTrouble(trouble) => troubles.push(trouble),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("offline after the grace");
+
+        // The server answers again: synced once the sync has held.
+        server.stall_sync.store(false, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(25), async {
+            loop {
+                match events.recv().await.expect("worker stopped") {
+                    MatrixEvent::Sync(SyncStatus::Synced) => return,
+                    MatrixEvent::SyncTrouble(trouble) => troubles.push(trouble),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("synced again once the server answers");
+        for (n, trouble) in troubles.iter().enumerate() {
+            assert_eq!(trouble.why, "timed out", "{trouble:?}");
+            assert_eq!(trouble.in_a_row, u32::try_from(n + 1).unwrap());
+            assert!(!trouble.reload, "{trouble:?}");
+        }
+
+        handle.send(MatrixCmd::Shutdown);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test(flavor = "multi_thread")]

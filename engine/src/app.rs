@@ -780,6 +780,11 @@ pub struct App {
     room_history: Vec<String>,
     /// False while the terminal window is in the background.
     window_focused: bool,
+    /// When the terminal window went to the background, while it is there.
+    focus_lost_at: Option<Instant>,
+    /// Both clocks at the last tick, to tell a sleep of the machine or a stop of the app
+    /// ([`Self::clock_tick`]).
+    clock_seen: Option<(Instant, crate::time::SystemTime)>,
     /// The draft that was in the composer when an edit started.
     edit_stash: Option<String>,
     /// When we last told the room we are typing, if we did.
@@ -1381,6 +1386,8 @@ impl App {
             mention_from: None,
             room_history: Vec::new(),
             window_focused: true,
+            focus_lost_at: None,
+            clock_seen: None,
             edit_stash: None,
             typing_sent: None,
             typing_from: None,
@@ -7570,6 +7577,17 @@ impl App {
                 self.dirty = true;
             }
             InputEvent::FocusGained => {
+                // Back after a while: a sync that stalled meanwhile is seen to now, not
+                // after the worker's watchdog (C5-2). The browser has its own (page shown
+                // again, back online).
+                if self
+                    .focus_lost_at
+                    .take()
+                    .is_some_and(|at| at.elapsed() >= AWAY_NUDGE)
+                    && !self.platform.is_browser()
+                {
+                    self.nudge_sync();
+                }
                 self.window_focused = true;
                 self.found.focus_reports = true;
                 if let Some(room_id) = self.open_room_at_main_bottom().map(str::to_owned) {
@@ -7586,6 +7604,7 @@ impl App {
                     self.stop_recording();
                 }
                 self.window_focused = false;
+                self.focus_lost_at.get_or_insert_with(Instant::now);
                 self.found.focus_reports = true;
                 if self.composer.set_selection(None) {
                     self.dirty = true;
@@ -8916,6 +8935,7 @@ impl App {
     }
 
     pub fn on_tick(&mut self) {
+        self.clock_tick(Instant::now(), crate::time::SystemTime::now());
         self.date_tick();
         self.tick_fs_queries();
         self.older_retry_tick(crate::time::Instant::now());
@@ -8959,6 +8979,23 @@ impl App {
         self.hide_left_replaced();
     }
 
+    /// The terminal asks the worker to see to the sync when the clocks say the machine
+    /// slept (the wall clock went on, the monotonic one stood still, and with it every
+    /// timer of the worker, its watchdog's too) or the app was stopped (Ctrl-Z): both went
+    /// on, but no tick came for long (C5-2). A wall clock set back says nothing.
+    fn clock_tick(&mut self, mono: Instant, wall: crate::time::SystemTime) {
+        let Some((last_mono, last_wall)) = self.clock_seen.replace((mono, wall)) else {
+            return;
+        };
+        let mono_gap = mono.saturating_duration_since(last_mono);
+        let wall_gap = wall.duration_since(last_wall).unwrap_or_default();
+        let woke = mono_gap >= CLOCK_JUMP || wall_gap.saturating_sub(mono_gap) >= CLOCK_JUMP;
+        if woke && !self.platform.is_browser() {
+            tracing::info!("the clock jumped: seeing to the sync");
+            self.nudge_sync();
+        }
+    }
+
     /// Older history that could not be loaded is asked for again once its pause is over
     /// (if it is still on screen and the view is not full; else scrolling up asks): the
     /// view may fill itself once more.
@@ -8993,6 +9030,13 @@ impl App {
 }
 
 const PATH_OPTIONS_SHOWN: usize = 6;
+
+/// Away from the terminal window this long, the sync is seen to when it comes back
+/// (`MatrixCmd::NudgeSync`: started again if no answer came for a while).
+const AWAY_NUDGE: Duration = Duration::from_secs(30);
+/// Ticks come four times a second; one that comes this much later, by either clock,
+/// follows a sleep of the machine or a stop of the app.
+const CLOCK_JUMP: Duration = Duration::from_secs(30);
 
 /// How long after the `failures`th failure in a row older history is asked for again by
 /// itself: 5 s, 15 s, 45 s, then a minute each time.
@@ -16140,6 +16184,47 @@ mod tests {
         assert!(app.is_logged_out());
         app.nudge_sync();
         assert!(commands.try_recv().is_err());
+    }
+
+    /// C5-2: the terminal asks the worker to see to the sync when its window comes back
+    /// after a while away, and when the clocks say the machine slept or the app was
+    /// stopped (the worker's timers, its watchdog's too, stood still meanwhile); not for a
+    /// short blur, a steady clock, or a wall clock set back.
+    #[test]
+    fn the_terminal_sees_to_the_sync_after_time_away_and_after_a_sleep() {
+        let (mut app, _terminal, mut commands) = connected();
+        let nudges = |commands: &mut tokio::sync::mpsc::UnboundedReceiver<MatrixCmd>| {
+            drain(commands)
+                .iter()
+                .filter(|command| *command == "NudgeSync")
+                .count()
+        };
+        nudges(&mut commands);
+        app.on_event(InputEvent::FocusLost);
+        app.on_event(InputEvent::FocusGained);
+        assert_eq!(nudges(&mut commands), 0, "a short blur");
+        app.on_event(InputEvent::FocusLost);
+        app.focus_lost_at = Instant::now().checked_sub(Duration::from_secs(31));
+        assert!(app.focus_lost_at.is_some());
+        app.on_event(InputEvent::FocusGained);
+        assert_eq!(nudges(&mut commands), 1, "back after half a minute");
+
+        let mono = Instant::now();
+        let wall = crate::time::SystemTime::now();
+        let ms = Duration::from_millis;
+        app.clock_seen = None;
+        app.clock_tick(mono, wall);
+        app.clock_tick(mono + ms(250), wall + ms(250));
+        assert_eq!(nudges(&mut commands), 0, "a steady clock");
+        // The machine slept ten minutes: the monotonic clock stood still.
+        app.clock_tick(mono + ms(500), wall + Duration::from_secs(600));
+        assert_eq!(nudges(&mut commands), 1, "after a sleep");
+        // The app was stopped for a minute: both clocks went on, no tick came.
+        app.clock_tick(mono + ms(60_500), wall + Duration::from_secs(660));
+        assert_eq!(nudges(&mut commands), 1, "after a stop");
+        // The wall clock was set back an hour.
+        app.clock_tick(mono + ms(60_750), wall);
+        assert_eq!(nudges(&mut commands), 0, "a clock set back");
     }
 
     #[test]

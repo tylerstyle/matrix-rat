@@ -130,6 +130,17 @@ impl Retry {
         }
     }
 
+    /// The sync stalled at `now`: it runs, and has had no answer for long (the session
+    /// loop's watchdog). A failure like one that got no answer: answers before it say
+    /// nothing of the app, so it is never the app's own ([`local`]) and brings neither a
+    /// repair nor the offer of a reload.
+    pub(super) fn stalled(&mut self, now: Instant) -> Failed {
+        // What holding brought before the stall still counts (the pauses start small).
+        self.steady(now);
+        self.answered_at = None;
+        self.failed(logsafe::TIMED_OUT, now)
+    }
+
     /// The SDK took in an answer of the server at `now`.
     pub(super) fn answered(&mut self, now: Instant) {
         self.answered_at.get_or_insert(now);
@@ -560,5 +571,63 @@ mod tests {
         retry.answered(Instant::now());
         assert_eq!(retry.next_due(), None);
         assert!(!retry.down());
+    }
+
+    /// A sync that stalls (a hung server, a black-holed network): each stall is a failure
+    /// that slows the starts down and says offline after the grace, as one that got no
+    /// answer does. Never the app's own, even with answers before it (they would count a
+    /// timeout as the app's): no repair, no reload offered.
+    #[test]
+    fn a_stalled_sync_fails_like_one_without_an_answer_and_is_never_the_apps_own() {
+        const STALL: Duration = Duration::from_secs(90);
+        let t0 = Instant::now();
+        let mut retry = Retry::default();
+        // It held for a while, then nothing came.
+        retry.answered(t0);
+        let mut now = t0 + Duration::from_secs(1);
+        retry.answered(now);
+        now += STALL;
+        let mut pauses = Vec::new();
+        let mut offline = false;
+        for n in 1..=6_u32 {
+            let failed = retry.stalled(now);
+            assert_eq!(failed.in_a_row, n);
+            assert_eq!(failed.went_down, n == 1);
+            assert!(!failed.repair && !failed.reload, "{failed:?}");
+            offline |= failed.went_offline;
+            pauses.push(failed.pause.as_secs());
+            if !failed.pause.is_zero() {
+                loop {
+                    let at = retry.next_due().expect("a start waits");
+                    let due = retry.due(at);
+                    offline |= due.went_offline;
+                    assert!(!due.came_back);
+                    if due.start {
+                        now = at;
+                        break;
+                    }
+                }
+            }
+            retry.started();
+            // The grace ends while the next start hangs.
+            if let Some(at) = retry.next_due() {
+                offline |= retry.due(at).went_offline;
+            }
+            now += STALL;
+        }
+        assert_eq!(pauses, [0, 1, 2, 4, 8, 16]);
+        assert!(offline && retry.offline() && !retry.reload());
+
+        // Answers came since the start, and it stalls once more: still not the app's.
+        retry.answered(now);
+        let failed = retry.stalled(now + STALL);
+        assert!(!failed.repair && !failed.reload, "{failed:?}");
+
+        // After the sync held STEADY, a stall is a first failure again.
+        let mut held = Retry::default();
+        held.answered(t0);
+        let failed = held.stalled(t0 + STEADY + STALL);
+        assert_eq!((failed.in_a_row, failed.pause), (1, Duration::ZERO));
+        assert!(failed.went_down);
     }
 }
