@@ -75,5 +75,6 @@ fn bound_copy(text: &str) -> Option<Function> {
         .ok()?
         .dyn_into::<Function>()
         .ok()?;
-    Some(write.bind1(&clipboard, &JsValue::from_str(text)))
+    let bound = write.bind1(&clipboard, &JsValue::from_str(text));
+    Some(bound.unchecked_into::<Function>())
 }
