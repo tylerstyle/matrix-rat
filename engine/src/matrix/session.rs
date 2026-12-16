@@ -1506,6 +1506,8 @@ mod tests {
         /// Writes to the entries of this profile keep something else and fail (a
         /// keyring that breaks half way through a write).
         garble_profile: Mutex<Option<String>>,
+        /// The same for the entries of stores set aside (`<profile>/store.previous.…`).
+        garble_set_asides: std::sync::atomic::AtomicBool,
         entries: Mutex<HashMap<KeyringKey, String>>,
     }
 
@@ -1538,7 +1540,13 @@ mod tests {
             if self.locked {
                 return Err(KeyringError::Locked("keyring locked".into()));
             }
-            if self.garble_profile.lock().unwrap().as_deref() == Some(key.profile.as_str()) {
+            let set_aside = self
+                .garble_set_asides
+                .load(std::sync::atomic::Ordering::Relaxed)
+                && key.profile.contains("/store.previous.");
+            if set_aside
+                || self.garble_profile.lock().unwrap().as_deref() == Some(key.profile.as_str())
+            {
                 self.entries
                     .lock()
                     .unwrap()
@@ -2136,6 +2144,58 @@ mod tests {
             "the store stayed in place"
         );
         assert_eq!(identity_in(&paths, &keyring, "DEV1").await, identity);
+        let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
+    }
+
+    /// With `auto`, a login over the same device whose copy of the old passphrase cannot
+    /// go into the keyring keeps its own passphrase in its file and writes over nothing:
+    /// the old passphrase stays in its entry, never in a file, and the store set aside
+    /// opens with it.
+    #[tokio::test]
+    async fn an_auto_login_that_cannot_copy_the_old_key_writes_it_into_no_file() {
+        let paths = temp_paths("aside-auto-no-copy");
+        let keyring = TestKeyring {
+            auto_allowed: true,
+            ..TestKeyring::default()
+        };
+        let options = WorkerOptions::agent(SecretStoreMode::Auto);
+        let first = commit_fresh_session(&paths, logged_in("DEV1").await, &options, &keyring)
+            .await
+            .unwrap();
+        assert!(first.in_keyring);
+        let identity = first.client.encryption().ed25519_key().await.unwrap();
+        drop(first);
+        let entry = logged_in_target("DEV1").keyring_key(&paths.profile);
+        let old = keyring
+            .entries
+            .lock()
+            .unwrap()
+            .get(&entry)
+            .cloned()
+            .unwrap();
+        keyring
+            .garble_set_asides
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let second = commit_fresh_session(&paths, logged_in("DEV1").await, &options, &keyring)
+            .await
+            .unwrap();
+        assert!(!second.in_keyring);
+        drop(second);
+        keyring
+            .garble_set_asides
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        let aside = &set_aside_paths(&paths)[0];
+        let kept = read_saved(aside).unwrap();
+        assert!(
+            kept.passphrase.is_none(),
+            "the old passphrase went into a file"
+        );
+        assert!(kept.keyring_profile.is_none());
+        assert_eq!(
+            keyring.entries.lock().unwrap().get(&entry).cloned(),
+            Some(old)
+        );
+        assert_eq!(identity_in(aside, &keyring, "DEV1").await, identity);
         let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
     }
 
