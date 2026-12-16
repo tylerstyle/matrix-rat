@@ -10,7 +10,7 @@
 use std::collections::VecDeque;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -247,88 +247,114 @@ const RETRY_AFTER: Duration = Duration::from_secs(60);
 const WAITING_MOST: usize = 32;
 
 /// The desktop notifications waiting to be shown, and the thread that shows them.
-static DESKTOP: Desktop = Desktop::new();
+static DESKTOP: Desktop = Desktop::new(on_session_bus);
 
 /// One thread shows all desktop notifications, one after the other: the service may be
 /// slow or absent, which must not hold up the interface, and a burst must not start a
 /// thread and a bus connection each. The same thread hears of clicks on them.
 struct Desktop {
-    waiting: Mutex<VecDeque<DesktopJob>>,
+    state: Mutex<Waiting>,
     /// Told when something was added (it keeps the news if the thread is busy).
     added: tokio::sync::Notify,
-    /// Whether the thread runs; it is started again if it ended (a panic).
-    running: AtomicBool,
+    /// What the thread does ([`show_all`], on a bus).
+    work: fn(&'static Desktop),
+}
+
+struct Waiting {
+    jobs: VecDeque<DesktopJob>,
+    /// Whether the thread runs. Under the same lock as `jobs`: a notification added
+    /// while the thread ends (a panic) is never left without one.
+    running: bool,
 }
 
 impl Desktop {
-    const fn new() -> Self {
+    const fn new(work: fn(&'static Desktop)) -> Self {
         Self {
-            waiting: Mutex::new(VecDeque::new()),
+            state: Mutex::new(Waiting {
+                jobs: VecDeque::new(),
+                running: false,
+            }),
             added: tokio::sync::Notify::const_new(),
-            running: AtomicBool::new(false),
+            work,
         }
     }
 
-    fn waiting(&self) -> std::sync::MutexGuard<'_, VecDeque<DesktopJob>> {
-        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+    fn state(&self) -> std::sync::MutexGuard<'_, Waiting> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Adds a notification to be shown, dropping the oldest waiting beyond
-    /// [`WAITING_MOST`], and makes sure the thread runs.
+    /// [`WAITING_MOST`], and starts the thread if none runs (any more).
     fn push(&'static self, job: DesktopJob) {
-        self.add(job);
-        self.ensure_thread(|desktop| show_all(desktop, None));
+        if self.add(job) {
+            self.start();
+        }
     }
 
-    fn add(&self, job: DesktopJob) {
-        let mut waiting = self.waiting();
-        waiting.push_back(job);
-        while waiting.len() > WAITING_MOST {
-            waiting.pop_front();
+    /// Adds a notification; true if the thread is to be started (it is taken for
+    /// running from now on).
+    fn add(&self, job: DesktopJob) -> bool {
+        let mut state = self.state();
+        state.jobs.push_back(job);
+        while state.jobs.len() > WAITING_MOST {
+            state.jobs.pop_front();
         }
-        drop(waiting);
+        let start = !std::mem::replace(&mut state.running, true);
+        drop(state);
         self.added.notify_one();
+        start
     }
 
     fn take(&self) -> Option<DesktopJob> {
-        self.waiting().pop_front()
+        self.state().jobs.pop_front()
     }
 
     /// Ends when something waits to be shown.
     async fn ready(&self) {
         // A notification added after the look is not missed: `notify_one` keeps it.
-        if self.waiting().is_empty() {
+        if self.state().jobs.is_empty() {
             self.added.notified().await;
         }
     }
 
-    /// Starts the thread running `body` if none runs (any more).
-    fn ensure_thread(&'static self, body: impl FnOnce(&'static Desktop) + Send + 'static) {
-        if self.running.swap(true, Ordering::AcqRel) {
-            return;
-        }
+    /// Starts the thread (taken for running already).
+    fn start(&'static self) {
         let started = std::thread::Builder::new()
             .name("notifications".into())
             .spawn(move || {
-                // Whichever way the thread ends, a panic too, the next notification
-                // starts another.
-                let _running = Running(&self.running);
-                body(self);
+                let _running = Running(self);
+                (self.work)(self);
             });
         if started.is_err() {
             tracing::debug!("could not start the thread for desktop notifications");
-            self.running.store(false, Ordering::Release);
+            let mut state = self.state();
+            state.running = false;
+            // Not kept for a thread that may never come.
+            state.jobs.clear();
         }
     }
 }
 
-/// While this lives, the thread whose flag it is runs.
-struct Running<'a>(&'a AtomicBool);
+/// While this lives, the thread runs. Whichever way it ends, a panic too, it is
+/// started again if notifications are waiting, also one added meanwhile; else the next
+/// notification starts it.
+struct Running(&'static Desktop);
 
-impl Drop for Running<'_> {
+impl Drop for Running {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        let mut state = self.0.state();
+        let again = !state.jobs.is_empty();
+        state.running = again;
+        drop(state);
+        if again {
+            self.0.start();
+        }
     }
+}
+
+/// The app's thread: notifications go to the session's bus.
+fn on_session_bus(desktop: &'static Desktop) {
+    show_all(desktop, None);
 }
 
 /// The thread's work: what is added is shown, and what the service says about what was
@@ -342,6 +368,8 @@ fn show_all(desktop: &'static Desktop, address: Option<String>) {
         Ok(runtime) => runtime,
         Err(err) => {
             tracing::debug!(why = %crate::logsafe::kind(&err), "no runtime for desktop notifications");
+            // Dropped: a thread started again for them would fail the same way.
+            desktop.state().jobs.clear();
             return;
         }
     };
@@ -1226,9 +1254,10 @@ mod tests {
     /// each with its picture. Before, the queue had no bound.
     #[test]
     fn only_the_newest_notifications_wait() {
-        let desktop = Desktop::new();
-        for n in 0..WAITING_MOST + 8 {
-            desktop.add(job(&n.to_string()));
+        let desktop = Desktop::new(|_| {});
+        assert!(desktop.add(job("0")), "the first starts the thread");
+        for n in 1..WAITING_MOST + 8 {
+            assert!(!desktop.add(job(&n.to_string())), "it runs");
         }
         let waiting: Vec<String> = std::iter::from_fn(|| desktop.take())
             .map(|job| job.title)
@@ -1237,36 +1266,72 @@ mod tests {
         assert_eq!(waiting, newest);
     }
 
+    /// Waits up to ten seconds for `desktop`'s thread to have ended.
+    fn ended(desktop: &Desktop) {
+        let started = Instant::now();
+        while desktop.state().running {
+            assert!(started.elapsed() < Duration::from_secs(10), "it ended");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// A6-9: a thread that died (a panic) is started again for the next notification.
     /// Before, it was started once: after a panic nothing was shown for the rest of
     /// the run.
     #[test]
     fn a_thread_that_died_is_started_again() {
-        static OWN: Desktop = Desktop::new();
         static RUNS: AtomicU32 = AtomicU32::new(0);
-        fn dies(_: &'static Desktop) {
+        fn dies(desktop: &'static Desktop) {
             RUNS.fetch_add(1, Ordering::SeqCst);
+            desktop.take();
             panic!("a notification thread that dies (this test)");
         }
-        let gone = || {
-            let started = Instant::now();
-            while OWN.running.load(Ordering::Acquire) {
-                assert!(started.elapsed() < Duration::from_secs(10), "it ended");
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        };
-        OWN.ensure_thread(dies);
-        gone();
-        OWN.ensure_thread(dies);
-        gone();
+        static OWN: Desktop = Desktop::new(dies);
+        OWN.push(job("one"));
+        ended(&OWN);
+        OWN.push(job("two"));
+        ended(&OWN);
         assert_eq!(RUNS.load(Ordering::SeqCst), 2);
+    }
+
+    /// Review L5: a notification added while the thread ends (it sees the thread
+    /// running, so starts none) is not left without one. Before, it waited for the
+    /// next notification, which may never come.
+    #[test]
+    fn a_notification_added_as_the_thread_dies_is_still_shown() {
+        static RUNS: AtomicU32 = AtomicU32::new(0);
+        fn dies_once(desktop: &'static Desktop) {
+            if RUNS.fetch_add(1, Ordering::SeqCst) == 0 {
+                desktop.take();
+                // Comes while the thread is still taken for running.
+                desktop.push(job("late"));
+                panic!("a notification thread that dies (this test)");
+            }
+            while desktop.take().is_some() {}
+        }
+        static OWN: Desktop = Desktop::new(dies_once);
+        OWN.push(job("first"));
+        let started = Instant::now();
+        while RUNS.load(Ordering::SeqCst) < 2 {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "started again for the late one"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        ended(&OWN);
+        assert!(OWN.state().jobs.is_empty());
     }
 
     /// The thread shows what is added, one after the other, on its runtime. (It stays,
     /// waiting, until the tests end.)
     #[test]
     fn the_thread_shows_what_is_added() {
-        static OWN: Desktop = Desktop::new();
+        static ADDRESS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        fn on_test_bus(desktop: &'static Desktop) {
+            show_all(desktop, ADDRESS.get().cloned());
+        }
+        static OWN: Desktop = Desktop::new(on_test_bus);
         let Some(bus) = TestBus::start("notify-thread") else {
             eprintln!("no dbus-daemon to run: not tested");
             return;
@@ -1276,10 +1341,9 @@ mod tests {
             .build()
             .unwrap();
         let (_service, mut asked) = runtime.block_on(bus.serve(&["body", "actions"]));
-        let address = bus.address.clone();
-        OWN.add(job("one"));
-        OWN.ensure_thread(move |desktop| show_all(desktop, Some(address)));
-        OWN.add(job("two"));
+        ADDRESS.set(bus.address.clone()).unwrap();
+        OWN.push(job("one"));
+        OWN.push(job("two"));
         runtime.block_on(async {
             for _ in 0..2 {
                 tokio::time::timeout(Duration::from_secs(10), asked.recv())
@@ -1288,6 +1352,6 @@ mod tests {
                     .unwrap();
             }
         });
-        assert!(OWN.running.load(Ordering::Acquire));
+        assert!(OWN.state().running);
     }
 }
