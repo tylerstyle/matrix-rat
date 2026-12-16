@@ -265,6 +265,42 @@ pub fn parse_syntaxes_meta(raw: &str) -> Option<(&str, &str)> {
     Some((path, integrity))
 }
 
+/// Lifecycle state for lazily fetching `syntaxes-<hash>.packdump` in the browser.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyntaxFetchState {
+    Idle,
+    Loading,
+    /// Fetch rejected (network / offline / transient SRI failure): retry once on reconnect.
+    FailedOffline,
+    /// HTTP non-ok status, redirect, invalid size, or corrupt packdump: stop for the page.
+    FailedPermanent,
+    Loaded,
+}
+
+/// Outcome of a single lazy syntax-pack fetch + install attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyntaxFetchOutcome {
+    Installed,
+    NetworkError,
+    InvalidResponse,
+}
+
+/// Maps a fetch outcome to the next [`SyntaxFetchState`]: only network/offline errors
+/// transition to [`SyntaxFetchState::FailedOffline`] so permanent errors never re-fetch
+/// 334 KiB on every reconnect.
+pub fn syntax_state_after_fetch(outcome: SyntaxFetchOutcome) -> SyntaxFetchState {
+    match outcome {
+        SyntaxFetchOutcome::Installed => SyntaxFetchState::Loaded,
+        SyntaxFetchOutcome::NetworkError => SyntaxFetchState::FailedOffline,
+        SyntaxFetchOutcome::InvalidResponse => SyntaxFetchState::FailedPermanent,
+    }
+}
+
+/// Whether a sync reconnect should retry fetching the lazy syntax pack.
+pub fn syntax_should_retry_on_reconnect(state: SyntaxFetchState) -> bool {
+    state == SyntaxFetchState::FailedOffline
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -554,5 +590,22 @@ mod tests {
         );
         assert!(matches!(batch3[0], MatrixEvent::ActionFailed(_)));
         assert!(held.is_empty());
+    }
+
+    #[test]
+    fn syntax_fetch_state_retries_only_network_errors_and_stops_on_invalid_response() {
+        let loaded = syntax_state_after_fetch(SyntaxFetchOutcome::Installed);
+        assert_eq!(loaded, SyntaxFetchState::Loaded);
+        assert!(!syntax_should_retry_on_reconnect(loaded));
+
+        let offline = syntax_state_after_fetch(SyntaxFetchOutcome::NetworkError);
+        assert_eq!(offline, SyntaxFetchState::FailedOffline);
+        assert!(syntax_should_retry_on_reconnect(offline));
+
+        let permanent = syntax_state_after_fetch(SyntaxFetchOutcome::InvalidResponse);
+        assert_eq!(permanent, SyntaxFetchState::FailedPermanent);
+        assert!(!syntax_should_retry_on_reconnect(permanent));
+        assert!(!syntax_should_retry_on_reconnect(SyntaxFetchState::Idle));
+        assert!(!syntax_should_retry_on_reconnect(SyntaxFetchState::Loading));
     }
 }

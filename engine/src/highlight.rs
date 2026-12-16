@@ -1151,4 +1151,30 @@ mod tests {
         let loaded = decode_syntaxes(&empty_packdump).expect("decode uncompressed packdump");
         assert!(loaded.syntaxes().is_empty());
     }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn decode_syntaxes_accepts_real_bundled_packdump() {
+        let defaults = SyntaxSet::load_defaults_newlines();
+        let tmp = std::env::temp_dir().join(format!(
+            "matrix-rat-syntect-real-{}.packdump",
+            std::process::id()
+        ));
+        syntect::dumps::dump_to_uncompressed_file(&defaults, &tmp)
+            .expect("dump real SyntaxSet to uncompressed packdump");
+        let mut bytes = std::fs::read(&tmp).expect("read dumped packdump");
+        let _ = std::fs::remove_file(&tmp);
+
+        let loaded = decode_syntaxes(&bytes).expect("validate and decode real packdump");
+        assert_eq!(loaded.syntaxes().len(), defaults.syntaxes().len());
+        assert!(syntax_for(&loaded, "rust").is_some());
+        assert!(syntax_for(&loaded, "ts").is_some());
+
+        // Truncating the real packdump must be rejected by bounds validation.
+        bytes.pop();
+        assert_eq!(
+            decode_syntaxes(&bytes).unwrap_err(),
+            SyntaxPackError::Invalid
+        );
+    }
 }

@@ -394,14 +394,6 @@ pub(crate) enum Work {
     SyntaxesLoaded,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SyntaxFetchState {
-    Idle,
-    Loading,
-    FailedOffline,
-    Loaded,
-}
-
 /// What the app asked for during a piece of work, carried out once it is no longer
 /// borrowed.
 #[derive(Default)]
@@ -540,7 +532,7 @@ pub(crate) struct Shell {
     /// Opt-in browser voice message recorder (requests mic only when the user records).
     voice: voice_dom::VoiceRecorder,
     /// Lazy-loaded `syntect` syntax pack fetch state (`syntaxes-<hash>.packdump`).
-    syntaxes_state: Cell<SyntaxFetchState>,
+    syntaxes_state: Cell<page::SyntaxFetchState>,
 }
 
 /// A start that failed: its kind (for the console), and the handle of the worker it had
@@ -748,7 +740,7 @@ impl Shell {
             video,
             video_interactive: Cell::new(false),
             voice: voice_dom::VoiceRecorder::default(),
-            syntaxes_state: Cell::new(SyntaxFetchState::Idle),
+            syntaxes_state: Cell::new(page::SyntaxFetchState::Idle),
         });
         shell.sync_theme();
         shell.sync_field(GestureFocus::None, true);
@@ -1850,8 +1842,8 @@ impl Shell {
             self.cancel_composition_state();
         }
         self.carry_out(effects);
-        if reconnected && self.syntaxes_state.get() == SyntaxFetchState::FailedOffline {
-            self.syntaxes_state.set(SyntaxFetchState::Idle);
+        if reconnected && page::syntax_should_retry_on_reconnect(self.syntaxes_state.get()) {
+            self.syntaxes_state.set(page::SyntaxFetchState::Idle);
             self.maybe_fetch_syntaxes();
         }
         if logged_in && !self.storage_kept.replace(true) {
@@ -2804,9 +2796,10 @@ impl Shell {
 
     /// Lazily fetches and installs `syntaxes-<hash>.packdump` once on the first
     /// highlightable code block (verified by SHA-384 SRI, cached offline by `sw.js`
-    /// afterwards). Leaves code blocks cleanly plain if the browser is offline.
+    /// afterwards). Leaves code blocks cleanly plain if the browser is offline and stops
+    /// permanently on non-network failures (bad status, oversized body, or decode error).
     fn maybe_fetch_syntaxes(self: &Rc<Self>) {
-        if self.stopped() || self.syntaxes_state.get() != SyntaxFetchState::Idle {
+        if self.stopped() || self.syntaxes_state.get() != page::SyntaxFetchState::Idle {
             return;
         }
         let Some(meta) = dom::meta("syntaxes") else {
@@ -2817,25 +2810,32 @@ impl Shell {
         };
         let path = path.to_owned();
         let integrity = integrity.to_owned();
-        self.syntaxes_state.set(SyntaxFetchState::Loading);
+        self.syntaxes_state.set(page::SyntaxFetchState::Loading);
         let weak = Rc::downgrade(self);
         wasm_bindgen_futures::spawn_local(async move {
-            let loaded = fetch_syntaxes_bytes(&path, &integrity)
-                .await
-                .is_some_and(|bytes| install_syntaxes(&bytes).is_ok());
+            let outcome = match fetch_syntaxes_bytes(&path, &integrity).await {
+                Ok(bytes) if install_syntaxes(&bytes).is_ok() => {
+                    page::SyntaxFetchOutcome::Installed
+                }
+                Ok(_) => page::SyntaxFetchOutcome::InvalidResponse,
+                Err(outcome) => outcome,
+            };
             let Some(shell) = weak.upgrade() else {
                 return;
             };
             if shell.stopped() {
                 return;
             }
-            if loaded {
-                shell.syntaxes_state.set(SyntaxFetchState::Loaded);
-                shell.run(Work::SyntaxesLoaded);
-            } else {
-                // Offline before first code block: leave code plain and retry automatically
-                // once sync reports `SyncStatus::Synced`.
-                shell.syntaxes_state.set(SyntaxFetchState::FailedOffline);
+            let next = page::syntax_state_after_fetch(outcome);
+            shell.syntaxes_state.set(next);
+            match next {
+                page::SyntaxFetchState::Loaded => shell.run(Work::SyntaxesLoaded),
+                page::SyntaxFetchState::FailedPermanent => {
+                    dom::log_kind("the syntax pack could not be loaded");
+                }
+                page::SyntaxFetchState::FailedOffline
+                | page::SyntaxFetchState::Idle
+                | page::SyntaxFetchState::Loading => {}
             }
         });
     }
@@ -2877,30 +2877,41 @@ fn default_cell_colors(colors: PageColors, scheme: ColorScheme) -> DefaultCellCo
     (fg, bg)
 }
 
-async fn fetch_syntaxes_bytes(path: &str, integrity: &str) -> Option<Vec<u8>> {
+async fn fetch_syntaxes_bytes(
+    path: &str,
+    integrity: &str,
+) -> Result<Vec<u8>, page::SyntaxFetchOutcome> {
     use wasm_bindgen_futures::JsFuture;
     use web_sys::{Request, RequestInit, RequestMode, RequestRedirect, Response};
 
-    let window = dom::window()?;
+    let window = dom::window().ok_or(page::SyntaxFetchOutcome::InvalidResponse)?;
     let init = RequestInit::new();
     init.set_method("GET");
     init.set_integrity(integrity);
     init.set_mode(RequestMode::SameOrigin);
     init.set_redirect(RequestRedirect::Error);
-    let request = Request::new_with_str_and_init(path, &init).ok()?;
+    let request = Request::new_with_str_and_init(path, &init)
+        .map_err(|_| page::SyntaxFetchOutcome::InvalidResponse)?;
     let value = JsFuture::from(window.fetch_with_request(&request))
         .await
-        .ok()?;
-    let response: Response = value.dyn_into().ok()?;
+        .map_err(|_| page::SyntaxFetchOutcome::NetworkError)?;
+    let response: Response = value
+        .dyn_into()
+        .map_err(|_| page::SyntaxFetchOutcome::InvalidResponse)?;
     if !response.ok() || response.redirected() {
-        return None;
+        return Err(page::SyntaxFetchOutcome::InvalidResponse);
     }
-    let buf = JsFuture::from(response.array_buffer().ok()?).await.ok()?;
+    let buf_promise = response
+        .array_buffer()
+        .map_err(|_| page::SyntaxFetchOutcome::InvalidResponse)?;
+    let buf = JsFuture::from(buf_promise)
+        .await
+        .map_err(|_| page::SyntaxFetchOutcome::NetworkError)?;
     let bytes = js_sys::Uint8Array::new(&buf);
     if bytes.length() == 0 || (bytes.length() as usize) > MAX_SYNTAX_PACK_BYTES {
-        return None;
+        return Err(page::SyntaxFetchOutcome::InvalidResponse);
     }
-    Some(bytes.to_vec())
+    Ok(bytes.to_vec())
 }
 
 /// Runs `work` on the shell, if it is still there and going; whether it is.
