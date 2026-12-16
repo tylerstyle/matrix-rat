@@ -1233,6 +1233,8 @@ mod tests {
         let text = screen(&mut app, &mut terminal);
         assert!(text.contains("╭ Read by "), "{text}");
         assert!(same_line(&text, "│ bob ", " 14:05 │"), "{text}");
+        // (The composer emptied above ends the typing notice.)
+        sent(&mut commands);
         // Its lines do nothing but close it.
         app.on_event(key(KeyCode::Enter));
         assert!(app.modal.is_none());
