@@ -641,6 +641,7 @@ impl Hub {
             | MatrixEvent::SearchHistory(_)
             | MatrixEvent::SearchResults { .. }
             | MatrixEvent::Draft { .. }
+            | MatrixEvent::DraftNotSaved { .. }
             | MatrixEvent::IgnoredUsers(_)
             | MatrixEvent::IgnoreResult { .. }
             | MatrixEvent::ReportResult(_)

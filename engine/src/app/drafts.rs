@@ -21,6 +21,10 @@ use crate::time::Instant;
 /// kill loses little.
 pub(super) const IDLE: Duration = Duration::from_secs(3);
 
+/// How often the user is told at most that a draft could not be stored (it is tried
+/// again after each pause meanwhile).
+const TELL_UNSAVED_AGAIN: Duration = Duration::from_secs(60);
+
 /// A saved draft and its mention marks kept aside while a carried `/command` stays in
 /// the composer.
 struct AsideDraft {
@@ -80,6 +84,11 @@ pub struct Drafts {
     /// Conversations emptied by sending: their stored draft is removed once the send
     /// queue holds what was sent (see `write_draft`).
     clear_when_queued: HashSet<Scope>,
+    /// Conversations whose draft the store refused, and when: written again after a
+    /// pause, whatever the UI thinks is stored.
+    unsaved: HashMap<Scope, Instant>,
+    /// When the user was last told that a draft could not be stored.
+    told_unsaved: Option<Instant>,
 }
 
 /// Hand-written: drafts are what was typed, kept under the ids of rooms and threads.
@@ -95,6 +104,8 @@ impl std::fmt::Debug for Drafts {
             .field("handed", &self.handed)
             .field("sends", &self.sends)
             .field("clear_when_queued", &self.clear_when_queued.len())
+            .field("unsaved", &self.unsaved.len())
+            .field("told_unsaved", &self.told_unsaved.is_some())
             .finish()
     }
 }
@@ -440,9 +451,11 @@ impl App {
             Some(stored) => *stored == text,
             None => text.is_empty() && !unknown_differs && !self.drafts.touched,
         };
-        if same {
+        // One the store refused is written again, whatever it is thought to hold.
+        if same && !self.drafts.unsaved.contains_key(&scope) {
             return;
         }
+        self.drafts.unsaved.remove(&scope);
         // Emptied by sending: what was sent stays the stored draft until the send queue
         // holds it (`draft_queued`), so that a failure, a crash or a kill meanwhile
         // never loses it.
@@ -476,7 +489,56 @@ impl App {
         if let Some(matrix) = &self.matrix {
             matrix.send(command);
         }
+        self.drafts.unsaved.remove(&scope);
         self.drafts.stored.insert(scope, text);
+    }
+
+    /// The store refused the draft of a conversation: what it holds is not known any
+    /// more, and the draft is written again after a pause (`retry_unsaved_drafts`). The
+    /// text is where it was all along. The user is told, now and then.
+    pub(super) fn on_draft_not_saved(&mut self, room_id: String, thread: Option<String>) {
+        if self.logged_out {
+            return;
+        }
+        let scope = (room_id, thread);
+        self.drafts.stored.remove(&scope);
+        self.drafts.unsaved.insert(scope, Instant::now());
+        let tell = self
+            .drafts
+            .told_unsaved
+            .is_none_or(|at| at.elapsed() >= TELL_UNSAVED_AGAIN);
+        if tell {
+            self.drafts.told_unsaved = Some(Instant::now());
+            self.show_toast(
+                "Could not store a draft: it is kept here and tried again, but would not \
+                 survive a restart yet",
+            );
+        }
+    }
+
+    /// Writes again, once `wait` has passed, the drafts the store refused. Those of a
+    /// room that is gone are let go.
+    fn retry_unsaved_drafts(&mut self, wait: Duration) {
+        if self.drafts.unsaved.is_empty() {
+            return;
+        }
+        let open = self.draft_scope();
+        let due: Vec<Scope> = self
+            .drafts
+            .unsaved
+            .iter()
+            .filter(|(_, at)| at.elapsed() >= wait)
+            .map(|(scope, _)| scope.clone())
+            .collect();
+        for scope in due {
+            if open.as_ref() == Some(&scope) {
+                self.save_draft();
+            } else if let Some(text) = self.waiting_draft(&scope) {
+                self.write_draft_of(scope, text);
+            } else {
+                self.drafts.unsaved.remove(&scope);
+            }
+        }
     }
 
     /// `text`, the draft of `scope`, was handed to the worker in the send `hand`.
@@ -595,6 +657,7 @@ impl App {
         if self.drafts.changed.is_some_and(|at| at.elapsed() >= wait) {
             self.save_draft();
         }
+        self.retry_unsaved_drafts(wait);
     }
 
     /// The last words to the worker when the app quits: the open draft, then the
@@ -1313,6 +1376,53 @@ mod tests {
         assert_eq!(app.composer.text(), "line 1");
         app.on_event(key(KeyCode::Esc));
         assert_eq!(app.composer.text(), "hello");
+    }
+
+    /// C3-5: a draft the store refused is written again after a pause, though the UI
+    /// thought it stored, also when its conversation is not the open one; the user is
+    /// told, not more than once a minute. Before, the failure was only logged, and the
+    /// draft was not written again until it changed.
+    #[test]
+    fn a_draft_the_store_refused_is_written_again_after_a_pause() {
+        let refused = |app: &mut App, room_id: &str| {
+            app.on_matrix(MatrixEvent::DraftNotSaved {
+                room_id: room_id.to_owned(),
+                thread: None,
+            });
+        };
+        let (mut app, mut commands) = connected();
+        type_text(&mut app, "abc");
+        app.save_idle_draft(Duration::ZERO);
+        assert_eq!(saves(&mut commands), ["!a=abc"]);
+        refused(&mut app, "!a");
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|(text, _)| text.starts_with("Could not store a draft"))
+        );
+        // Not before the pause, then once.
+        app.save_idle_draft(Duration::from_secs(3600));
+        assert_eq!(saves(&mut commands), Vec::<String>::new());
+        app.save_idle_draft(Duration::ZERO);
+        assert_eq!(saves(&mut commands), ["!a=abc"]);
+        app.save_idle_draft(Duration::ZERO);
+        assert_eq!(saves(&mut commands), Vec::<String>::new());
+
+        // Its room was left meanwhile: written from where its text waits, and the user
+        // is not told again so soon.
+        app.perform(Action::OpenRoom(1));
+        let _ = saves(&mut commands);
+        app.toast = None;
+        refused(&mut app, "!a");
+        assert!(app.toast.is_none());
+        app.save_idle_draft(Duration::ZERO);
+        assert_eq!(saves(&mut commands), ["!a=abc"]);
+
+        // A room that is gone is let go.
+        refused(&mut app, "!gone");
+        app.save_idle_draft(Duration::ZERO);
+        app.save_idle_draft(Duration::ZERO);
+        assert_eq!(saves(&mut commands), Vec::<String>::new());
     }
 
     #[test]

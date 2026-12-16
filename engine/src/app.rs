@@ -6275,6 +6275,9 @@ impl App {
                     self.on_stored_draft(room_id, thread, text);
                 }
             }
+            MatrixEvent::DraftNotSaved { room_id, thread } => {
+                self.on_draft_not_saved(room_id, thread);
+            }
             // Answers to requests of a session that has ended.
             MatrixEvent::Manage(_) if self.logged_out => {}
             MatrixEvent::Manage(event) => self.on_manage(event),

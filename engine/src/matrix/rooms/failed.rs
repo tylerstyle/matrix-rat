@@ -1045,3 +1045,37 @@ async fn every_message_is_answered_queued_or_not_sent() {
     assert_eq!(stopped.0, 10);
     assert_eq!(stopped.1, "The connection stopped before it was sent");
 }
+
+/// C3-5: a draft the store does not take (a room it does not know, a thread root that
+/// is no event id) is told to the UI, which keeps the text and tries again. Before, the
+/// failure was only logged.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_draft_that_cannot_be_stored_is_told() {
+    let mut stage = Stage::new(Refused::Message("never said"), 0).await;
+    let save = |room_id: &str, text: &str| MatrixCmd::SaveDraft {
+        room_id: room_id.to_owned(),
+        text: text.to_owned(),
+    };
+    stage.handle(save("!nowhere:localhost", "kept")).await;
+    stage
+        .handle(MatrixCmd::InThread {
+            root: "no event id".to_owned(),
+            command: Box::new(save(ROOM, "kept")),
+        })
+        .await;
+    stage.handle(save(ROOM, "stored")).await;
+    // Drafts are written in place: the answers are there once the commands return.
+    let mut refused = Vec::new();
+    while let Ok(event) = stage.events.try_recv() {
+        if let MatrixEvent::DraftNotSaved { room_id, thread } = event {
+            refused.push((room_id, thread));
+        }
+    }
+    assert_eq!(
+        refused,
+        [
+            ("!nowhere:localhost".to_owned(), None),
+            (ROOM.to_owned(), Some("no event id".to_owned())),
+        ]
+    );
+}

@@ -1880,13 +1880,17 @@ impl Timelines {
                 // Awaited here, not in a task of its own: drafts reach the store in
                 // the order they were written, and the one the UI sends right before
                 // `Shutdown` is on disk before the session loop gets to see that.
-                // A failure is only logged; the text is still in the composer.
+                // A failure is told: the UI still has the text, and tries again.
                 let saved = match self.room(&room_id) {
                     Ok(room) => drafts::save(&room, self.thread.as_deref(), text).await,
                     Err(err) => Err(err),
                 };
                 if let Err(err) = saved {
                     tracing::warn!(why = %logsafe::kind_any(&err), "could not save the draft");
+                    let _ = self.events.send(MatrixEvent::DraftNotSaved {
+                        room_id,
+                        thread: self.thread.clone(),
+                    });
                 }
             }
             MatrixCmd::ForgetDrafts { room_id, threads } => {

@@ -1352,6 +1352,12 @@ pub enum MatrixEvent {
         thread: Option<String>,
         text: String,
     },
+    /// A [`MatrixCmd::SaveDraft`] for the room, or for the thread starting at `thread`,
+    /// could not be stored: the UI keeps the text and tries again.
+    DraftNotSaved {
+        room_id: String,
+        thread: Option<String>,
+    },
     /// Current sorted list of ignored Matrix user IDs from `m.ignored_user_list`.
     IgnoredUsers(Vec<String>),
     /// Outcome of [`MatrixCmd::IgnoreUser`] or [`MatrixCmd::UnignoreUser`].
@@ -1740,6 +1746,16 @@ impl MatrixEvent {
                         None => None,
                     },
                     Some(format!("{} bytes", text.len())),
+                ],
+            ),
+            Self::DraftNotSaved { room_id, thread } => (
+                "DraftNotSaved",
+                vec![
+                    id(room_id),
+                    match thread {
+                        Some(root) => id(root).or_else(|| Some("in a thread".to_owned())),
+                        None => None,
+                    },
                 ],
             ),
             Self::IgnoredUsers(users) => ("IgnoredUsers", vec![Some(users.len().to_string())]),
@@ -5175,6 +5191,15 @@ mod tests {
         assert_eq!(
             event.describe(),
             "TextNotSent(send 3, Could not send: refused by example.org)"
+        );
+        let event = MatrixEvent::DraftNotSaved {
+            room_id: "!room:example.org".into(),
+            thread: Some("$root:example.org".into()),
+        };
+        assert_eq!(format!("{event:?}"), "DraftNotSaved(in a thread)");
+        assert_eq!(
+            event.describe(),
+            "DraftNotSaved(!room:example.org, $root:example.org)"
         );
         let bridges_ev = MatrixEvent::RoomBridges {
             room_id: "!room:example.org".into(),

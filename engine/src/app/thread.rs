@@ -509,6 +509,31 @@ impl App {
         }
     }
 
+    /// The draft of a conversation that is not the one being written in, as it is to be
+    /// stored: its unsent text, or the caption an `/upload` command waiting there will
+    /// take. `None` once its room is gone.
+    pub(super) fn waiting_draft(&self, scope: &super::attach::Scope) -> Option<String> {
+        let (room_id, thread) = scope;
+        let index = self.rooms.iter().position(|room| room.id == *room_id)?;
+        let text = match thread {
+            Some(root) => self
+                .threads
+                .drafts
+                .get(&(room_id.clone(), root.clone()))
+                .map(String::as_str)
+                .unwrap_or_default(),
+            // The open room's draft is put aside while one of its threads is shown.
+            None => match &self.threads.open {
+                Some(view) if Some(index) == self.open_index() => view.room_draft.as_str(),
+                _ => self.rooms[index].draft.as_str(),
+            },
+        };
+        Some(match crate::upload::command_argument(text) {
+            Some(_) => self.attach.stashed(scope).to_owned(),
+            None => text.to_owned(),
+        })
+    }
+
     /// The text of a message that was never sent goes back to a conversation that is
     /// not the one being written in: above the unsent text waiting there (it was written
     /// first), or as the caption an `/upload` command waiting there will take. Returns
