@@ -85,6 +85,10 @@ pub enum Outcome {
     Text(String),
     /// The editor left the same text.
     Unchanged,
+    /// The editor ended with an error (it was killed, its window closed, `:cq`), but
+    /// what it saved last differs from the draft: that text goes into the composer, as
+    /// it may be all there is of what was written.
+    Kept(String),
     Failed(Failure),
 }
 
@@ -94,29 +98,43 @@ impl fmt::Debug for Outcome {
         match self {
             Outcome::Text(text) => write!(f, "Text({} bytes)", text.len()),
             Outcome::Unchanged => f.write_str("Unchanged"),
+            Outcome::Kept(text) => write!(f, "Kept({} bytes)", text.len()),
             Outcome::Failed(failure) => write!(f, "Failed({failure:?})"),
         }
     }
 }
 
-/// What to do with the editor's result. A failure leaves the draft alone; so does a
-/// file that says what the draft said. A file that ended up empty replaces a draft
-/// that had text: deleting everything is a thing to want.
+/// What to do with the editor's result. A file that says what the draft said leaves it
+/// alone. A file that ended up empty replaces a draft that had text: deleting everything
+/// is a thing to want. An editor that ended with an error still gives back text it
+/// saved that differs from the draft (only an emptied file is not taken then: an
+/// editor that broke off may have left it so).
 #[cfg(any(not(target_family = "wasm"), test))]
 fn decide(before: &str, ran: io::Result<bool>, left: io::Result<Vec<u8>>) -> Outcome {
-    match ran {
+    let ended_well = match ran {
         Err(_) => return Outcome::Failed(Failure::Launch),
-        Ok(false) => return Outcome::Failed(Failure::Exit),
-        Ok(true) => {}
-    }
+        Ok(ended_well) => ended_well,
+    };
     let Some(text) = left.ok().and_then(|bytes| String::from_utf8(bytes).ok()) else {
-        return Outcome::Failed(Failure::Unreadable);
+        return Outcome::Failed(if ended_well {
+            Failure::Unreadable
+        } else {
+            Failure::Exit
+        });
     };
     let text = normalise(&text);
     if text == normalise(before) {
-        Outcome::Unchanged
-    } else {
+        if ended_well {
+            Outcome::Unchanged
+        } else {
+            Outcome::Failed(Failure::Exit)
+        }
+    } else if ended_well {
         Outcome::Text(text)
+    } else if text.is_empty() {
+        Outcome::Failed(Failure::Exit)
+    } else {
+        Outcome::Kept(text)
     }
 }
 
@@ -136,6 +154,35 @@ fn normalise(text: &str) -> String {
 mod tests {
     use super::*;
 
+    /// C3-7: an editor that ends with an error (vim gets SIGHUP when its window is
+    /// closed, and exits 1) gives back what it saved, if that differs from the draft.
+    /// Before, it was thrown away with the file. An emptied file, the same text or an
+    /// unreadable one leave the draft as it was.
+    #[test]
+    fn an_editor_that_ended_badly_gives_back_what_it_saved() {
+        let failed = || Ok(false);
+        assert_eq!(
+            decide("a", failed(), Ok(b"new\n".to_vec())),
+            Outcome::Kept("new".to_owned())
+        );
+        assert_eq!(
+            decide("a", failed(), Ok(b"a\n".to_vec())),
+            Outcome::Failed(Failure::Exit)
+        );
+        assert_eq!(
+            decide("a", failed(), Ok(Vec::new())),
+            Outcome::Failed(Failure::Exit)
+        );
+        assert_eq!(
+            decide("a", failed(), Ok(vec![0xff, 0xfe])),
+            Outcome::Failed(Failure::Exit)
+        );
+        assert_eq!(
+            decide("a", failed(), Err(io::Error::from(io::ErrorKind::NotFound))),
+            Outcome::Failed(Failure::Exit)
+        );
+    }
+
     #[test]
     fn nothing_of_the_draft_is_in_debug_output() {
         let request = Request {
@@ -144,6 +191,8 @@ mod tests {
         };
         assert!(!format!("{request:?}").contains("secret"));
         let outcome = Outcome::Text("secret draft".into());
+        assert!(!format!("{outcome:?}").contains("secret"));
+        let outcome = Outcome::Kept("secret draft".into());
         assert!(!format!("{outcome:?}").contains("secret"));
     }
 }

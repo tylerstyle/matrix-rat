@@ -790,8 +790,11 @@ There is no command that lists or removes profiles; a profile is its two folders
   private folder in `$XDG_RUNTIME_DIR/matrix-rat/` (else under your state folder, and in
   the system's
   temporary folder if neither can be used), and removed
-  afterwards, also when the editor fails; if the editor fails, or leaves something that
-  is not text, the composer stays as it was. Saving an empty file empties the composer.
+  afterwards, also when the editor fails; if it leaves something that is not text, the
+  composer stays as it was. An editor that fails (closing its window makes vim end with
+  an error) after saving text of its own gives that text back into the composer, and says
+  so; one that failed without saving anything new leaves the composer as it was. Saving an
+  empty file empties the composer.
   Names you completed with `@` become plain text (they are sent as such unless completed
   again); a reply or an edit stays one. Messages that arrive meanwhile wait and appear
   when the editor closes; matrix-rat keeps syncing in the background. It works the same

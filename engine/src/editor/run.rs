@@ -875,10 +875,13 @@ mod tests {
     }
 
     #[test]
-    fn a_failing_editor_changes_nothing() {
+    fn a_failing_editor_keeps_only_what_it_saved() {
         let dir = Dir::new("fail");
-        // It wrote something, but it says it failed: that is not taken.
-        let outcome = run("draft", sh("printf 'junk' > \"$1\"; exit 1"), &dir);
+        // It wrote something, and then it failed: what it saved is kept (C3-7).
+        let outcome = run("draft", sh("printf 'saved' > \"$1\"; exit 1"), &dir);
+        assert_eq!(outcome, Outcome::Kept("saved".to_owned()));
+        // It saved nothing new: the draft is as it was.
+        let outcome = run("draft", sh("exit 1"), &dir);
         assert_eq!(outcome, Outcome::Failed(Failure::Exit));
         let outcome = run("draft", vec!["/nonexistent/editor".to_owned()], &dir);
         assert_eq!(outcome, Outcome::Failed(Failure::Launch));

@@ -74,10 +74,11 @@ impl App {
     #[cfg(any(not(target_family = "wasm"), test))]
     pub(crate) fn finish_editor(&mut self, outcome: Outcome) {
         self.dirty = true;
+        let kept = matches!(outcome, Outcome::Kept(_));
         match outcome {
             Outcome::Failed(failure) => self.show_toast(failure.message()),
             Outcome::Unchanged => {}
-            Outcome::Text(text) => {
+            Outcome::Text(text) | Outcome::Kept(text) => {
                 self.set_focus(Pane::Composer);
                 // Through `insert`: tabs and control characters are dealt with as for
                 // anything typed or pasted.
@@ -93,6 +94,11 @@ impl App {
                 self.update_typing();
                 // Counts as a change of the draft, like anything typed.
                 self.note_draft();
+                if kept {
+                    self.show_toast(
+                        "The editor did not end well; what it saved last is in the composer",
+                    );
+                }
             }
         }
     }
@@ -237,6 +243,31 @@ mod tests {
         write_in_editor(&mut app, |_| None);
         assert_eq!(app.composer.text(), "keep me");
         assert!(app.toast.as_ref().unwrap().0.contains("draft is as it was"));
+    }
+
+    /// C3-7: an editor that ended badly after it saved: the saved text is the draft
+    /// now, and stored like anything typed, with a word about it.
+    #[test]
+    fn what_an_editor_saved_before_it_ended_badly_is_the_draft() {
+        let (mut app, mut commands) = connected();
+        app.composer.insert("before");
+        app.note_draft();
+        app.request_editor_with(argv());
+        let request = app.take_editor_request().expect("a request");
+        let dir = std::env::temp_dir().join(format!("matrix-rat-app-kept-{}", std::process::id()));
+        let outcome = crate::editor::edit(&request, &dir, |_, path| {
+            std::fs::write(path, "saved, then the window closed").map(|()| false)
+        });
+        let _ = std::fs::remove_dir(&dir);
+        app.finish_editor(outcome);
+        assert_eq!(app.composer.text(), "saved, then the window closed");
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|(text, _)| text.contains("what it saved last is in the composer"))
+        );
+        app.save_idle_draft(Duration::ZERO);
+        assert_eq!(saves(&mut commands), ["!a=saved, then the window closed"]);
     }
 
     #[test]
