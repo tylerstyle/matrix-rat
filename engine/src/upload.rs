@@ -846,6 +846,8 @@ pub struct SmallVersionBox {
     /// The picture as it is meant to be seen, fitted into [`THUMBNAIL`].
     pub width: u32,
     pub height: u32,
+    /// Original oriented pixel dimensions from the header (used by browser fallback caps).
+    pub original: (u32, u32),
     pub alpha: bool,
 }
 
@@ -868,6 +870,7 @@ pub fn small_version_box(bytes: &[u8]) -> Option<SmallVersionBox> {
     Some(SmallVersionBox {
         width,
         height,
+        original: shown,
         alpha,
     })
 }
@@ -2045,6 +2048,7 @@ pub(crate) mod tests {
             Some(SmallVersionBox {
                 width: 800,
                 height: 466,
+                original: (1200, 700),
                 alpha: true,
             })
         );
@@ -2060,6 +2064,7 @@ pub(crate) mod tests {
             Some(SmallVersionBox {
                 width: 300,
                 height: 600,
+                original: (600, 1200),
                 alpha: false,
             })
         );
@@ -2072,6 +2077,7 @@ pub(crate) mod tests {
             Some(SmallVersionBox {
                 width: 800,
                 height: 600,
+                original: (8064, 6048),
                 alpha: false,
             })
         );
@@ -2084,6 +2090,7 @@ pub(crate) mod tests {
             Some(SmallVersionBox {
                 width: 350,
                 height: 600,
+                original: (700, 1200),
                 alpha: false,
             })
         );
@@ -2096,6 +2103,7 @@ pub(crate) mod tests {
             Some(SmallVersionBox {
                 width: 600,
                 height: 600,
+                original: (1000, 1000),
                 alpha: true,
             })
         );

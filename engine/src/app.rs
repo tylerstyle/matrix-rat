@@ -201,11 +201,14 @@ pub enum OsRequest {
     ApplyUpdate,
     /// The browser's: decode compressed message image bytes off wasm linear memory via
     /// `createImageBitmap`, scaled to fit `target`; answered with
-    /// [`App::on_browser_image_decoded`]. The terminal never gets it.
+    /// [`App::on_browser_image_decoded`]. `original` carries the header-parsed dimensions
+    /// so browsers lacking `ImageBitmapOptions` resize support (Safari < 17) can enforce a
+    /// safe unresized pixel cap before decoding. The terminal never gets it.
     DecodeImage {
         id: u64,
         bytes: Vec<u8>,
         mime: &'static str,
+        original: (u32, u32),
         target: (u32, u32),
     },
     /// The browser's: sample a small RGBA buffer (`max` ceiling) from a decoded
@@ -367,6 +370,7 @@ impl std::fmt::Debug for OsRequest {
                 id,
                 bytes,
                 mime,
+                original,
                 target,
             } => {
                 return f
@@ -374,6 +378,7 @@ impl std::fmt::Debug for OsRequest {
                     .field("id", id)
                     .field("bytes_len", &bytes.len())
                     .field("mime", mime)
+                    .field("original", original)
                     .field("target", target)
                     .finish();
             }

@@ -14,11 +14,31 @@ use matrix_rat_engine::engine::fit_within;
 #[cfg(any(target_family = "wasm", test))]
 pub(crate) const MAX_CONCURRENT_DECODES: usize = 2;
 
+/// Reduced decode concurrency when the browser ignores or rejects `ImageBitmapOptions`
+/// resize (Safari 16.4–16.6), preventing two unresized full-frame bitmaps from coexisting.
+#[cfg(any(target_family = "wasm", test))]
+pub(crate) const FALLBACK_CONCURRENT_DECODES: usize = 1;
+
+/// Maximum unresized source pixels allowed when falling back to bare
+/// `createImageBitmap(blob)` without resize options (12 MP ≈ 48 MiB RGBA). Photos larger
+/// than this on Safari < 17 are refused cleanly rather than risking a WebKit OOM reload.
+pub const UNRESIZED_FALLBACK_MAX_PIXELS: u64 = 12_000_000;
+
+/// Whether a picture with header-parsed dimensions `original` is small enough to decode
+/// safely through the unresized `createImageBitmap(blob)` fallback path.
+pub fn can_decode_unresized_fallback(original: (u32, u32)) -> bool {
+    original.0 > 0
+        && original.1 > 0
+        && u64::from(original.0).saturating_mul(u64::from(original.1))
+            <= UNRESIZED_FALLBACK_MAX_PIXELS
+}
+
 #[cfg(any(target_family = "wasm", test))]
 pub(crate) struct DecodeJob {
     pub id: u64,
     pub bytes: Vec<u8>,
     pub mime: &'static str,
+    pub original: (u32, u32),
     pub target: (u32, u32),
 }
 
@@ -29,6 +49,7 @@ pub(crate) struct DecodeQueue {
     cancelled: HashSet<u64>,
     pending: VecDeque<DecodeJob>,
     generation: u64,
+    resize_supported: Option<bool>,
 }
 
 #[cfg(any(target_family = "wasm", test))]
@@ -38,8 +59,22 @@ impl DecodeQueue {
         self.pending.push_back(job);
     }
 
+    /// Records whether the browser honours `ImageBitmapOptions` resize. When `false`,
+    /// concurrency drops to [`FALLBACK_CONCURRENT_DECODES`] (`1`).
+    pub(crate) fn set_resize_supported(&mut self, supported: bool) {
+        self.resize_supported = Some(supported);
+    }
+
+    fn concurrency_limit(&self) -> usize {
+        if self.resize_supported == Some(false) {
+            FALLBACK_CONCURRENT_DECODES
+        } else {
+            MAX_CONCURRENT_DECODES
+        }
+    }
+
     pub(crate) fn pop_ready(&mut self) -> Option<(u64, DecodeJob)> {
-        if self.active.len() >= MAX_CONCURRENT_DECODES {
+        if self.active.len() >= self.concurrency_limit() {
             return None;
         }
         let job = self.pending.pop_front()?;
@@ -108,7 +143,12 @@ pub fn rescale_size(actual: (u32, u32), target: (u32, u32)) -> (u32, u32) {
 
 #[cfg(target_family = "wasm")]
 mod dom_impl {
-    use std::collections::HashMap;
+    use std::cell::{Cell, RefCell};
+    use std::collections::{HashMap, VecDeque};
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::rc::Rc;
+    use std::task::{Context, Poll, Waker};
 
     use wasm_bindgen::{JsCast, JsValue};
     use wasm_bindgen_futures::JsFuture;
@@ -117,9 +157,95 @@ mod dom_impl {
         ResizeQuality, Window,
     };
 
-    use super::{ResizeAxis, needs_rescale, rescale_size, single_axis_resize};
+    use super::{
+        ResizeAxis, can_decode_unresized_fallback, needs_rescale, rescale_size, single_axis_resize,
+    };
     use crate::audio_dom::blob_from_bytes;
     use crate::dom;
+
+    /// Single-threaded cancel-safe serialization gate for unresized fallback decodes on
+    /// browsers lacking `ImageBitmapOptions` resize support (Safari < 17).
+    #[derive(Default)]
+    struct FallbackGate {
+        busy: Cell<bool>,
+        waiters: RefCell<VecDeque<Waker>>,
+    }
+
+    struct FallbackGuard(Rc<FallbackGate>);
+
+    impl Drop for FallbackGuard {
+        fn drop(&mut self) {
+            self.0.busy.set(false);
+            for waker in self.0.waiters.borrow_mut().drain(..) {
+                waker.wake();
+            }
+        }
+    }
+
+    struct FallbackAcquire(Rc<FallbackGate>);
+
+    impl Future for FallbackAcquire {
+        type Output = FallbackGuard;
+
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            if !self.0.busy.replace(true) {
+                Poll::Ready(FallbackGuard(Rc::clone(&self.0)))
+            } else {
+                self.0.waiters.borrow_mut().push_back(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+    }
+
+    thread_local! {
+        static RESIZE_SUPPORTED: Cell<Option<bool>> = const { Cell::new(None) };
+        static FALLBACK_GATE: Rc<FallbackGate> = Rc::new(FallbackGate::default());
+    }
+
+    /// Cached outcome of the one-time `ImageBitmapOptions` resize capability probe.
+    pub(crate) fn resize_supported() -> Option<bool> {
+        RESIZE_SUPPORTED.with(Cell::get)
+    }
+
+    fn record_resize_supported(supported: bool) {
+        RESIZE_SUPPORTED.with(|slot| slot.set(Some(supported)));
+    }
+
+    /// Probes once per page whether `createImageBitmap(canvas, { resizeWidth })` actually
+    /// resizes a tiny 4×4 canvas to 2 px wide, catching both Safari < 17 rejecting options
+    /// and older WebKit silently ignoring them before any large photo is decoded.
+    async fn probe_resize_support(window: &Window) -> bool {
+        if let Some(known) = resize_supported() {
+            return known;
+        }
+        let supported = async {
+            let doc = dom::document()?;
+            let canvas: HtmlCanvasElement = doc.create_element("canvas").ok()?.dyn_into().ok()?;
+            canvas.set_width(4);
+            canvas.set_height(4);
+            let opts = ImageBitmapOptions::new();
+            opts.set_resize_width(2);
+            let promise = window
+                .create_image_bitmap_with_html_canvas_element_and_image_bitmap_options(
+                    &canvas, &opts,
+                )
+                .ok();
+            let result = match promise {
+                Some(p) => JsFuture::from(p).await.ok(),
+                None => None,
+            };
+            canvas.set_width(0);
+            canvas.set_height(0);
+            let bitmap = result?.dyn_into::<ImageBitmap>().ok()?;
+            let resized = bitmap.width() == 2;
+            bitmap.close();
+            Some(resized)
+        }
+        .await
+        .unwrap_or(false);
+        record_resize_supported(supported);
+        supported
+    }
 
     #[derive(Default)]
     pub(crate) struct BitmapStore {
@@ -220,21 +346,34 @@ mod dom_impl {
     pub(crate) async fn decode_bitmap(
         bytes: Vec<u8>,
         mime: &'static str,
+        original: (u32, u32),
         target: (u32, u32),
     ) -> Result<ImageBitmap, String> {
         let blob = make_blob(&bytes, mime)?;
         drop(bytes);
-        decode_blob_bitmap(&blob, target).await
+        decode_blob_bitmap(&blob, original, target).await
     }
 
     /// [`decode_bitmap`] for a `Blob` the page holds already (a picked `File`): nothing of
     /// it passes through wasm memory, and the browser reads it where it keeps it.
     pub(crate) async fn decode_blob_bitmap(
         blob: &Blob,
+        original: (u32, u32),
         target: (u32, u32),
     ) -> Result<ImageBitmap, String> {
         let window = dom::window().ok_or_else(|| "could not be loaded".to_owned())?;
-        let bitmap = decode_blob_with_options(&window, blob, target).await?;
+        let resize_ok = probe_resize_support(&window).await;
+        let (_fallback_guard, bitmap) = if resize_ok {
+            match decode_blob_with_options(&window, blob, target).await {
+                Ok(bitmap) => (None, bitmap),
+                Err(()) => {
+                    record_resize_supported(false);
+                    decode_blob_unresized_guarded(&window, blob, original).await?
+                }
+            }
+        } else {
+            decode_blob_unresized_guarded(&window, blob, original).await?
+        };
         let (bw, bh) = (bitmap.width(), bitmap.height());
         if bw == 0 || bh == 0 {
             bitmap.close();
@@ -255,29 +394,44 @@ mod dom_impl {
         window: &Window,
         blob: &Blob,
         target: (u32, u32),
-    ) -> Result<ImageBitmap, String> {
+    ) -> Result<ImageBitmap, ()> {
         let opts = ImageBitmapOptions::new();
         opts.set_resize_quality(ResizeQuality::High);
         match single_axis_resize(target) {
             ResizeAxis::Width(w) => opts.set_resize_width(w),
             ResizeAxis::Height(h) => opts.set_resize_height(h),
         }
-        if let Ok(promise) =
-            window.create_image_bitmap_with_blob_and_image_bitmap_options(blob, &opts)
-            && let Ok(val) = JsFuture::from(promise).await
-            && let Ok(bitmap) = val.dyn_into::<ImageBitmap>()
-        {
-            return Ok(bitmap);
+        let promise = window
+            .create_image_bitmap_with_blob_and_image_bitmap_options(blob, &opts)
+            .map_err(|_| ())?;
+        let val = JsFuture::from(promise).await.map_err(|_| ())?;
+        val.dyn_into::<ImageBitmap>().map_err(|_| ())
+    }
+
+    /// Fallback for browsers lacking `ImageBitmapOptions` resize support (Safari < 17):
+    /// refuses images larger than [`UNRESIZED_FALLBACK_MAX_PIXELS`] (12 MP) before
+    /// decoding and serializes fallback decodes one at a time until canvas rescaling
+    /// closes the full-size bitmap.
+    async fn decode_blob_unresized_guarded(
+        window: &Window,
+        blob: &Blob,
+        original: (u32, u32),
+    ) -> Result<(Option<FallbackGuard>, ImageBitmap), String> {
+        if !can_decode_unresized_fallback(original) {
+            return Err("too large to display in this browser".to_owned());
         }
-        // Fallback for browsers lacking `ImageBitmapOptions` resize support (Safari < 17).
+        let gate = FALLBACK_GATE.with(Rc::clone);
+        let guard = FallbackAcquire(gate).await;
         let promise = window
             .create_image_bitmap_with_blob(blob)
             .map_err(|_| "could not be loaded".to_owned())?;
         let val = JsFuture::from(promise)
             .await
             .map_err(|_| "could not be loaded".to_owned())?;
-        val.dyn_into::<ImageBitmap>()
-            .map_err(|_| "could not be loaded".to_owned())
+        let bitmap = val
+            .dyn_into::<ImageBitmap>()
+            .map_err(|_| "could not be loaded".to_owned())?;
+        Ok((Some(guard), bitmap))
     }
 
     /// The oversized bitmap and the canvas it is drawn smaller on: closed and emptied on
@@ -354,7 +508,7 @@ mod dom_impl {
 }
 
 #[cfg(target_family = "wasm")]
-pub(crate) use dom_impl::{BitmapStore, decode_bitmap, decode_blob_bitmap};
+pub(crate) use dom_impl::{BitmapStore, decode_bitmap, decode_blob_bitmap, resize_supported};
 
 #[cfg(test)]
 mod tests {
@@ -391,6 +545,7 @@ mod tests {
                 id,
                 bytes: vec![id as u8],
                 mime: "image/png",
+                original: (640, 480),
                 target: (100, 100),
             });
         }
@@ -419,10 +574,43 @@ mod tests {
             id: 5,
             bytes: vec![5],
             mime: "image/png",
+            original: (640, 480),
             target: (100, 100),
         });
         queue.clear();
         assert_ne!(queue.generation(), gen0);
         assert!(queue.pop_ready().is_none());
+    }
+
+    #[test]
+    fn unresized_fallback_caps_pixels_and_serializes_queue() {
+        // Up to 12 MP is allowed on Safari < 17 unresized fallback; 48 MP and 0 are refused.
+        assert!(can_decode_unresized_fallback((4000, 3000)));
+        assert!(!can_decode_unresized_fallback((4001, 3000)));
+        assert!(!can_decode_unresized_fallback((8064, 6048)));
+        assert!(!can_decode_unresized_fallback((0, 100)));
+        assert!(!can_decode_unresized_fallback((100, 0)));
+
+        // When resize support is reported false, queue concurrency drops from 2 to 1.
+        let mut queue = DecodeQueue::default();
+        queue.set_resize_supported(false);
+        for id in [10, 11] {
+            queue.enqueue(DecodeJob {
+                id,
+                bytes: vec![id as u8],
+                mime: "image/jpeg",
+                original: (2000, 1500),
+                target: (160, 120),
+            });
+        }
+        let (_, first) = queue.pop_ready().expect("first job starts");
+        assert_eq!(first.id, 10);
+        assert!(
+            queue.pop_ready().is_none(),
+            "second fallback decode must wait while first is active"
+        );
+        assert!(!queue.finish_one(10));
+        let (_, second) = queue.pop_ready().expect("second starts once first finishes");
+        assert_eq!(second.id, 11);
     }
 }

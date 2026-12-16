@@ -651,7 +651,10 @@ fn finalize_take(shell: &Rc<Shell>, id: u64, mut take: ActiveTake, from_failsafe
     for chunk in chunks {
         arr.push(&chunk);
     }
-    let Ok(blob) = Blob::new_with_blob_sequence(&arr) else {
+    let blob_result = Blob::new_with_blob_sequence(&arr);
+    // Drop the JS chunk array wrapper immediately now that the concatenated Blob owns them.
+    drop(arr);
+    let Ok(blob) = blob_result else {
         dom::log_kind("microphone recording could not be read");
         shell.run(Work::Recording(RecordUpdate {
             id,
@@ -663,6 +666,9 @@ fn finalize_take(shell: &Rc<Shell>, id: u64, mut take: ActiveTake, from_failsafe
     let weak_inner = Rc::downgrade(shell);
     wasm_bindgen_futures::spawn_local(async move {
         let buf = JsFuture::from(blob.array_buffer()).await;
+        // Release the Blob handle before copying/remuxing so it does not overlap with the
+        // wasm WebM buffer and the remuxed Ogg buffer.
+        drop(blob);
         let Some(shell) = weak_inner.upgrade() else {
             return;
         };
@@ -674,7 +680,11 @@ fn finalize_take(shell: &Rc<Shell>, id: u64, mut take: ActiveTake, from_failsafe
         }
         let event = match buf {
             Ok(ab) => {
-                let bytes = Uint8Array::new(&ab).to_vec();
+                let view = Uint8Array::new(&ab);
+                let bytes = view.to_vec();
+                // Release the JS ArrayBuffer/view before remuxing into Ogg/Opus.
+                drop(view);
+                drop(ab);
                 match voice::finish_recording(&bytes, limits, &meter, full, from_failsafe) {
                     Ok(recording) => RecordEvent::Done(recording),
                     Err(failure) => {

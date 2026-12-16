@@ -63,6 +63,7 @@ mod tests {
         let wanted = |alpha| SmallVersionBox {
             width: 800,
             height: 600,
+            original: (1600, 1200),
             alpha,
         };
         assert_eq!(small_mime(wanted(true)), "image/png");

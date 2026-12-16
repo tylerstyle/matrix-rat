@@ -2187,6 +2187,7 @@ impl ImageStore {
             id,
             bytes,
             mime,
+            original,
             target,
         });
     }
@@ -4599,6 +4600,7 @@ mod tests {
             id: 42,
             bytes: vec![0xBB; 99],
             mime: "image/jpeg",
+            original: (640, 480),
             target: (160, 120),
         };
         let dec_dbg = format!("{req_decode:?}");

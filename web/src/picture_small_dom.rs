@@ -49,7 +49,7 @@ pub(crate) async fn extract(
     let mut release = Release::default();
     let bitmap = timeout(
         SMALL_TIMEOUT,
-        bitmaps::decode_blob_bitmap(file, (wanted.width, wanted.height)),
+        bitmaps::decode_blob_bitmap(file, wanted.original, (wanted.width, wanted.height)),
     )
     .await
     .ok()?

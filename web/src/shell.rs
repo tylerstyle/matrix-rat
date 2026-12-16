@@ -2421,6 +2421,7 @@ impl Shell {
                     id,
                     bytes,
                     mime,
+                    original,
                     target,
                 } => {
                     if let Ok(mut queue) = self.decode_queue.try_borrow_mut() {
@@ -2428,6 +2429,7 @@ impl Shell {
                             id,
                             bytes,
                             mime,
+                            original,
                             target,
                         });
                     }
@@ -2697,7 +2699,13 @@ impl Shell {
                     shell.pump_decode_queue();
                     return;
                 }
-                let decoded = bitmaps::decode_bitmap(job.bytes, job.mime, job.target).await;
+                let decoded =
+                    bitmaps::decode_bitmap(job.bytes, job.mime, job.original, job.target).await;
+                if let Some(supported) = bitmaps::resize_supported()
+                    && let Ok(mut q) = shell.decode_queue.try_borrow_mut()
+                {
+                    q.set_resize_supported(supported);
+                }
                 let cancelled = shell
                     .decode_queue
                     .try_borrow_mut()
