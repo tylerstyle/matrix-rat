@@ -2379,3 +2379,94 @@ async fn tool_calls_run_inside_survivable_task_scope() {
     );
     session.end().await;
 }
+
+/// A wait whose `serve` stops after it began says so when its time is up: told
+/// "nothing new", an agent would take a channel that is gone for a quiet room.
+#[tokio::test]
+async fn a_wait_whose_serve_stops_says_so_and_not_that_nothing_came() {
+    let world = World::start("mcp-gone", vec![message("$first", EVE, "hi")]).await;
+    let mut session =
+        Session::start_relooking(world.socket(), Some(ANN), Duration::from_millis(50));
+    let reads = world.reads();
+    let id = session
+        .begin("wait_for_message", json!({ "timeout_seconds": 1 }))
+        .await;
+    // The first part has looked at the room, and a later one has begun.
+    world.until_reads(reads + 2).await;
+    world.stop().await;
+    let (failed, told) = session.result(id).await;
+    assert!(failed, "{told}");
+    assert!(told.as_str().unwrap().contains("serve"), "{told}");
+    session.end().await;
+}
+
+/// A room that is no longer the account's is not waited on until the wait's end:
+/// that does not get better by trying again. What can (no `serve`, one that is
+/// stopping or busy) is tried again.
+#[tokio::test]
+async fn a_wait_ends_at_once_when_the_room_is_no_longer_the_accounts() {
+    let world = World::start("mcp-left", vec![message("$first", EVE, "hi")]).await;
+    let mut session =
+        Session::start_relooking(world.socket(), Some(ANN), Duration::from_millis(50));
+    let reads = world.reads();
+    let id = session
+        .begin("wait_for_message", json!({ "timeout_seconds": 600 }))
+        .await;
+    world.until_reads(reads + 2).await;
+    // The account has left the room.
+    world
+        .fake
+        .tell(MatrixEvent::Rooms(vec![room(OTHER_ROOM, OTHER_ROOM_NAME)]));
+    let (failed, told) = session.result(id).await;
+    assert!(failed, "{told}");
+    assert!(told.as_str().unwrap().contains("not_found"), "{told}");
+
+    let server = &session.server_ref;
+    for (code, lasting) in [
+        (Code::NotFound, true),
+        (Code::Ambiguous, true),
+        (Code::BadRequest, true),
+        (Code::TooLong, true),
+        (Code::Stopping, false),
+        (Code::Busy, false),
+        (Code::NotReady, false),
+        (Code::TooSlow, false),
+        (Code::Timeout, false),
+        (Code::Failed, false),
+    ] {
+        let refused = ClientError::Refused(proto::Refusal::new(code, "no"));
+        assert_eq!(server.broken(refused).lasting, lasting, "{}", code.as_str());
+    }
+    assert!(!server.broken(ClientError::NotRunning).lasting);
+    session.end().await;
+    world.stop().await;
+}
+
+/// A `serve` that takes the connection and never answers holds no wait past its end
+/// (each of its requests would otherwise wait minutes).
+#[tokio::test]
+async fn a_wait_ends_on_time_also_when_serve_does_not_answer() {
+    let dir = Dir::new("mcp-silent");
+    let socket = dir.path().join("t.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let silent = tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            open.push(stream);
+        }
+    });
+    let mut session = Session::start(socket, None);
+    let began = std::time::Instant::now();
+    let (failed, told) = session
+        .call("wait_for_message", json!({ "timeout_seconds": 1 }))
+        .await;
+    assert!(failed, "{told}");
+    assert_eq!(told, NO_ANSWER);
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        began.elapsed()
+    );
+    silent.abort();
+    session.end().await;
+}

@@ -28,7 +28,7 @@ use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::Instant;
 
 use super::client::{ClientError, Conn};
-use super::proto::{self, LineReader, Msg, Read, Standing, Trust};
+use super::proto::{self, Code, LineReader, Msg, Read, Standing, Trust};
 
 /// The protocol revisions spoken, newest first.
 pub const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -284,6 +284,16 @@ enum Action {
 
 /// Why a tool call has no result: a mistake in the call itself.
 struct Invalid(String);
+
+/// Why a part of a wait could not look at the room: what the agent is told, and
+/// whether trying again cannot help.
+struct Broken {
+    told: String,
+    lasting: bool,
+}
+
+/// What a wait says when `serve` did not answer before the wait's end.
+const NO_ANSWER: &str = "matrix-rat serve did not answer in time; try again";
 
 impl Server {
     pub fn new(config: Config) -> Self {
@@ -699,6 +709,23 @@ impl Server {
         err.message(&self.config.profile)
     }
 
+    /// What a part of a wait is told, and whether it is for good: `serve` refused
+    /// the room itself, or the request. Anything else (no `serve`, one that is
+    /// stopping, busy or not ready, a listener it dropped) can be over in a moment.
+    fn broken(&self, err: ClientError) -> Broken {
+        let lasting = matches!(
+            &err,
+            ClientError::Refused(refusal) if matches!(
+                refusal.code,
+                Code::NotFound | Code::Ambiguous | Code::BadRequest | Code::TooLong
+            )
+        );
+        Broken {
+            told: self.told(err),
+            lasting,
+        }
+    }
+
     fn seen(&self) -> Option<Anchor> {
         self.seen.lock().ok().and_then(|seen| seen.clone())
     }
@@ -1018,25 +1045,38 @@ impl Server {
         let mut found: Vec<Msg>;
         let mut doubted: Vec<String> = Vec::new();
         let mut first = true;
+        // What kept the latest part from looking at the room, if it could not: a wait
+        // that ends while `serve` is gone says so, not that nothing came.
+        let mut failing: Option<String> = None;
         loop {
             let part = (Instant::now() + self.relook).min(deadline);
             let looked = self.wait_part(after, first, part, deadline, seconds, progress);
-            let (part_found, part_doubted) = if first {
-                looked.await?
-            } else {
-                // A later part that cannot begin (the connection to Matrix is
-                // being started again, `serve` is busy) does not end a wait that
-                // went well so far: it is tried again. And it is given no more
-                // time than the wait has.
+            // No part waits for `serve` longer than the wait has (each of its
+            // requests would wait minutes for a slow one).
+            let (part_found, part_doubted) =
                 match tokio::time::timeout_at(deadline + PART_SETUP, looked).await {
-                    Ok(Ok(part)) => part,
-                    Ok(Err(_)) => {
+                    Ok(Ok(part)) => {
+                        failing = None;
+                        part
+                    }
+                    // Before the room was looked at there is nothing to wait on, and
+                    // what cannot get better (the room is not the account's) does not
+                    // get better by trying again: said at once.
+                    Ok(Err(broken)) if first || broken.lasting => return Err(broken.told),
+                    // A later part that cannot begin (the connection to Matrix is
+                    // being started again, `serve` is busy or restarting) does not end
+                    // a wait that went well so far: it is tried again until the wait's
+                    // end.
+                    Ok(Err(broken)) => {
+                        failing = Some(broken.told);
                         tokio::time::sleep_until((Instant::now() + PART_RETRY).min(deadline)).await;
                         (Vec::new(), Vec::new())
                     }
-                    Err(_) => (Vec::new(), Vec::new()),
-                }
-            };
+                    Err(_) => {
+                        failing = Some(NO_ANSWER.to_owned());
+                        (Vec::new(), Vec::new())
+                    }
+                };
             first = false;
             found = part_found;
             for (id, _) in part_doubted {
@@ -1047,6 +1087,11 @@ impl Server {
             if !found.is_empty() || Instant::now() >= deadline {
                 break;
             }
+        }
+        if found.is_empty()
+            && let Some(told) = failing
+        {
+            return Err(told);
         }
         // What an earlier part could not take and a later one hands over is not
         // counted as left out.
@@ -1091,22 +1136,22 @@ impl Server {
         deadline: Instant,
         seconds: u64,
         progress: &Progress,
-    ) -> Result<(Vec<Msg>, Vec<(String, String)>), String> {
+    ) -> Result<(Vec<Msg>, Vec<(String, String)>), Broken> {
         // Listening comes first, so that nothing is missed between looking at what
         // is there and waiting for more.
         let mut listener = Conn::open(&self.config.socket)
             .await
-            .map_err(|err| self.told(err))?
+            .map_err(|err| self.broken(err))?
             .listen(&self.room())
             .await
-            .map_err(|err| self.told(err))?;
+            .map_err(|err| self.broken(err))?;
         self.pin(listener.room_id());
         let (_, latest) = Conn::open(&self.config.socket)
             .await
-            .map_err(|err| self.told(err))?
+            .map_err(|err| self.broken(err))?
             .read(listener.room_id(), proto::READ_MAX)
             .await
-            .map_err(|err| self.told(err))?;
+            .map_err(|err| self.broken(err))?;
 
         // Where a message stands in the room: what was read, in its order, and
         // behind it what is heard that was not read, as it comes.
@@ -1159,11 +1204,14 @@ impl Server {
             Some(after) => match place(after, &heard) {
                 Some(at) => at + 1,
                 None => {
-                    return Err(format!(
-                        "\"after_event_id\" is not among the latest {} messages of the \
-                         room; call read_messages and use an event_id from there",
-                        proto::READ_MAX
-                    ));
+                    return Err(Broken {
+                        told: format!(
+                            "\"after_event_id\" is not among the latest {} messages of \
+                             the room; call read_messages and use an event_id from there",
+                            proto::READ_MAX
+                        ),
+                        lasting: true,
+                    });
                 }
             },
             // No look has ever shown anything (the first one failed, and the point
@@ -1255,7 +1303,7 @@ impl Server {
             let until = settle.map_or(part, |settle| settle.min(deadline));
             tokio::select! {
                 next = listener.next_told() => {
-                    let (message, changed) = next.map_err(|err| self.told(err))?;
+                    let (message, changed) = next.map_err(|err| self.broken(err))?;
                     let at = place(&message.event_id, &heard);
                     // Without a place, and told because it changed (`serve` had it
                     // before), or owed or handed over before: not at the room's end,
