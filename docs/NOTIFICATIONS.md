@@ -18,6 +18,7 @@ On a Linux desktop, matrix-rat sends desktop notifications over D-Bus with the c
 - **Clicking a desktop notification** opens its room in the matrix-rat window that showed it (where your desktop's notification daemon supports actions). On [niri](https://github.com/YaLTeR/niri) the terminal window is raised automatically; on other compositors or window managers, set `notification_click_command` in `~/.config/matrix-rat/config.toml`, for example:
   - Hyprland: `notification_click_command = "hyprctl dispatch focuswindow class:kitty"`
   - sway: `notification_click_command = "swaymsg '[app_id=\"kitty\"] focus'"`
+- **A notification service that hangs** costs a notification, not matrix-rat: each one (and connecting to the bus) is given 5 seconds; one that does not answer in time is left alone for a minute, and in a burst it cannot keep up with, only the newest 32 notifications wait.
 - **Icons (`notification_icon`, config file only):** `"color"` (default), `"outline"` (single-colour line drawing), or `"generic"` (the desktop's own new-message icon). matrix-rat's icons are used when installed (the Nix package installs them; see [`assets/`](../assets/README.md)), otherwise the desktop's own icon is used.
 - **Hide message content (`notification_preview = false`, config file only):** Hides message text, names, and pictures in notifications.
 - **Mode (`notifications`):** `"auto"` (default), `"desktop"`, `"terminal"`, or `"off"`.

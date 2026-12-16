@@ -2,12 +2,16 @@
 //! thread of its own that also hears of clicks, or as escape sequences to the
 //! terminal. Which icon the desktop is told is the program's own is settled here too,
 //! from where icons are installed.
+//!
+//! Every call to the service, connecting included, has a time limit: a service that
+//! does not answer costs a notification, never the thread. The notifications waiting
+//! for the thread are few (the newest), and a thread that died is started again.
 
 use std::collections::VecDeque;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use super::{
@@ -199,7 +203,7 @@ fn show_as(
 ) {
     match mode.resolved() {
         NotifyMode::Desktop => {
-            let _ = desktop().unbounded_send(DesktopJob {
+            DESKTOP.push(DesktopJob {
                 title,
                 text,
                 urgent: notice.highlight,
@@ -233,48 +237,134 @@ const SERVICE_PATH: &str = "/org/freedesktop/Notifications";
 const CLICKABLE_MOST: usize = 64;
 /// Signals of the notification service that may wait to be looked at.
 const SIGNALS_MOST: std::num::NonZeroUsize = std::num::NonZeroUsize::new(1024).unwrap();
-/// After the notification service could not be reached, clicks are not tried again
-/// for this long (the notifications themselves are, each time, as before).
+/// After the notification service did not answer in time, nothing is sent to it for
+/// this long.
 const RETRY_AFTER: Duration = Duration::from_secs(60);
+
+/// Notifications that may wait for the thread at a time. More come only in a burst the
+/// service does not keep up with: the oldest are dropped then, each with its picture.
+const WAITING_MOST: usize = 32;
+
+/// The desktop notifications waiting to be shown, and the thread that shows them.
+static DESKTOP: Desktop = Desktop::new();
 
 /// One thread shows all desktop notifications, one after the other: the service may be
 /// slow or absent, which must not hold up the interface, and a burst must not start a
 /// thread and a bus connection each. The same thread hears of clicks on them.
-fn desktop() -> &'static futures::channel::mpsc::UnboundedSender<DesktopJob> {
-    static SENDER: std::sync::OnceLock<futures::channel::mpsc::UnboundedSender<DesktopJob>> =
-        std::sync::OnceLock::new();
-    SENDER.get_or_init(|| {
-        let (sender, mut jobs) = futures::channel::mpsc::unbounded::<DesktopJob>();
-        std::thread::spawn(move || {
-            use futures::StreamExt;
-            use futures::future::Either;
-            let mut clickable = Clickable::new(None);
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "the notification thread is this loop"
-            )]
-            futures::executor::block_on(async {
-                loop {
-                    // Whichever comes first: something to show, or news from the
-                    // notification service about what was shown.
-                    let event = {
-                        let signal = std::pin::pin!(clickable.next_signal());
-                        match futures::future::select(jobs.next(), signal).await {
-                            Either::Left((job, _)) => Either::Left(job),
-                            Either::Right((signal, _)) => Either::Right(signal),
-                        }
-                    };
-                    match event {
-                        Either::Left(Some(job)) => show_desktop(job, &mut clickable).await,
-                        Either::Left(None) => break,
-                        Either::Right(Some(signal)) => clickable.on_signal(&signal).await,
-                        Either::Right(None) => {}
+struct Desktop {
+    waiting: Mutex<VecDeque<DesktopJob>>,
+    /// Told when something was added (it keeps the news if the thread is busy).
+    added: tokio::sync::Notify,
+    /// Whether the thread runs; it is started again if it ended (a panic).
+    running: AtomicBool,
+}
+
+impl Desktop {
+    const fn new() -> Self {
+        Self {
+            waiting: Mutex::new(VecDeque::new()),
+            added: tokio::sync::Notify::const_new(),
+            running: AtomicBool::new(false),
+        }
+    }
+
+    fn waiting(&self) -> std::sync::MutexGuard<'_, VecDeque<DesktopJob>> {
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Adds a notification to be shown, dropping the oldest waiting beyond
+    /// [`WAITING_MOST`], and makes sure the thread runs.
+    fn push(&'static self, job: DesktopJob) {
+        self.add(job);
+        self.ensure_thread(|desktop| show_all(desktop, None));
+    }
+
+    fn add(&self, job: DesktopJob) {
+        let mut waiting = self.waiting();
+        waiting.push_back(job);
+        while waiting.len() > WAITING_MOST {
+            waiting.pop_front();
+        }
+        drop(waiting);
+        self.added.notify_one();
+    }
+
+    fn take(&self) -> Option<DesktopJob> {
+        self.waiting().pop_front()
+    }
+
+    /// Ends when something waits to be shown.
+    async fn ready(&self) {
+        // A notification added after the look is not missed: `notify_one` keeps it.
+        if self.waiting().is_empty() {
+            self.added.notified().await;
+        }
+    }
+
+    /// Starts the thread running `body` if none runs (any more).
+    fn ensure_thread(&'static self, body: impl FnOnce(&'static Desktop) + Send + 'static) {
+        if self.running.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let started = std::thread::Builder::new()
+            .name("notifications".into())
+            .spawn(move || {
+                // Whichever way the thread ends, a panic too, the next notification
+                // starts another.
+                let _running = Running(&self.running);
+                body(self);
+            });
+        if started.is_err() {
+            tracing::debug!("could not start the thread for desktop notifications");
+            self.running.store(false, Ordering::Release);
+        }
+    }
+}
+
+/// While this lives, the thread whose flag it is runs.
+struct Running<'a>(&'a AtomicBool);
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// The thread's work: what is added is shown, and what the service says about what was
+/// shown is heard, whichever comes first. On a runtime of its own, for the time limits.
+/// `address`: the bus to use instead of the session's (tests).
+fn show_all(desktop: &'static Desktop, address: Option<String>) {
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            tracing::debug!(why = %crate::logsafe::kind(&err), "no runtime for desktop notifications");
+            return;
+        }
+    };
+    let mut clickable = Clickable::new(address);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the notification thread is this loop"
+    )]
+    runtime.block_on(async {
+        loop {
+            tokio::select! {
+                () = desktop.ready() => {
+                    if let Some(job) = desktop.take() {
+                        show_desktop(job, &mut clickable).await;
                     }
                 }
-            });
-        });
-        sender
-    })
+                signal = clickable.next_signal() => {
+                    if let Some(signal) = signal {
+                        clickable.on_signal(&signal).await;
+                    }
+                }
+            }
+        }
+    });
 }
 
 fn desktop_notification(prepared: &PreparedDesktop) -> notify_rust::Notification {
@@ -300,26 +390,14 @@ async fn show_desktop(job: DesktopJob, clickable: &mut Clickable) {
         tracing::debug!("the notification service does not answer: notification dropped");
         return;
     }
-    if let Some((click, clicks)) = job.click {
-        // The same notification with a default action: what a click on it does.
-        let mut with_action = notification.clone();
-        with_action.action("default", "Open");
-        if clickable.show(&with_action, click, clicks).await || clickable.service_stuck() {
-            return;
-        }
-    }
-    // Without clicks (the service does not do them, or our own connection to it
-    // failed): exactly as before there were any.
-    if let Err(err) = notification.show() {
-        tracing::debug!(why = %crate::logsafe::kind(&err), "could not show a desktop notification");
-    }
+    clickable.show(&notification, job.click).await;
 }
 
-/// Our own connection to the notification service, for notifications that can be
-/// clicked. The service tells the connection that showed a notification when it is
-/// clicked or closed (some services tell nobody else), so those are sent from here
-/// and not through `notify_rust`, which opens a connection per notification and
-/// would need a waiting thread for each. This is one connection and no thread.
+/// Our own connection to the notification service, for all desktop notifications. The
+/// service tells the connection that showed a notification when it is clicked or
+/// closed (some services tell nobody else), so they are sent from here and not through
+/// `notify_rust`, which opens a connection per notification, would need a waiting
+/// thread for each, and has no time limit. This is one connection and no thread.
 struct Clickable {
     link: Link,
     /// The bus to use instead of the session's (tests).
@@ -328,9 +406,8 @@ struct Clickable {
     /// and where to report the click. Oldest first.
     shown: VecDeque<(u32, Click, Clicks)>,
     /// When the service last failed to answer in time. For a while after that
-    /// nothing is sent to it at all, not the plain way either: that way has no
-    /// time limit of its own, and one silent service would hold up the thread that
-    /// shows notifications for good.
+    /// nothing is sent to it at all: each notification would wait the whole time
+    /// limit, and the ones behind it with it.
     stuck: Option<Instant>,
 }
 
@@ -342,15 +419,15 @@ fn timed_out(err: &zbus::Error) -> bool {
 enum Link {
     Untried,
     Up(Box<Live>),
-    /// Not reachable when last tried.
-    Down(Instant),
-    /// The service shows notifications but knows no actions.
-    NoActions,
+    /// Not reachable when last tried: tried again for the next notification.
+    Down,
 }
 
 struct Live {
     connection: zbus::Connection,
-    signals: zbus::MessageStream,
+    /// What the service says about what was shown; `None` if it knows no actions
+    /// (it shows notifications, but none can be clicked).
+    signals: Option<zbus::MessageStream>,
     /// The connection the service has on the bus; signals of anyone else are not
     /// the service's.
     owner: Option<String>,
@@ -369,10 +446,22 @@ impl Clickable {
         }
     }
 
+    /// Connects, within [`CALL_PATIENCE`] all of it: a bus that takes the connection
+    /// and then says nothing (the handshake) is no better than a service that does not
+    /// answer.
     async fn connect(address: Option<&str>) -> zbus::Result<Link> {
+        tokio::time::timeout(CALL_PATIENCE, Self::connect_now(address))
+            .await
+            .unwrap_or_else(|_| {
+                Err(zbus::Error::from(std::io::Error::from(
+                    std::io::ErrorKind::TimedOut,
+                )))
+            })
+    }
+
+    async fn connect_now(address: Option<&str>) -> zbus::Result<Link> {
         // A notification service that does not answer must not hold up everything
-        // after it: a call that takes this long has failed, and the plain way is
-        // taken instead.
+        // after it: a call that takes this long has failed.
         let builder = match address {
             Some(address) => zbus::connection::Builder::address(address),
             None => zbus::connection::Builder::session(),
@@ -393,7 +482,11 @@ impl Clickable {
             .iter()
             .any(|capability| capability == "actions")
         {
-            return Ok(Link::NoActions);
+            return Ok(Link::Up(Box::new(Live {
+                connection,
+                signals: None,
+                owner: None,
+            })));
         }
         let rule = zbus::MatchRule::builder()
             .msg_type(zbus::message::Type::Signal)
@@ -409,7 +502,7 @@ impl Clickable {
         let owner = Self::owner(&connection).await;
         Ok(Link::Up(Box::new(Live {
             connection,
-            signals,
+            signals: Some(signals),
             owner,
         })))
     }
@@ -427,34 +520,35 @@ impl Clickable {
             .is_some_and(|since| since.elapsed() < RETRY_AFTER)
     }
 
-    /// Shows a notification that has an action and remembers whose it is. False if
-    /// it was not shown, so that it can be shown the plain way.
+    /// Shows a notification; with `click`, and a service that knows actions, as one
+    /// that can be clicked (its default action), remembering whose it is. False if it
+    /// was not shown.
     async fn show(
         &mut self,
         notification: &notify_rust::Notification,
-        click: Click,
-        clicks: Clicks,
+        click: Option<(Click, Clicks)>,
     ) -> bool {
-        let retry = match &self.link {
-            Link::Untried => true,
-            Link::Down(since) => since.elapsed() >= RETRY_AFTER,
-            Link::Up(_) | Link::NoActions => false,
-        };
-        if retry {
+        if matches!(self.link, Link::Untried | Link::Down) {
             self.link = match Self::connect(self.address.as_deref()).await {
                 Ok(link) => link,
                 Err(err) => {
-                    tracing::debug!(why = %crate::logsafe::kind(&err), "no connection for notification clicks");
+                    tracing::debug!(why = %crate::logsafe::kind(&err), "no connection to the notification service");
                     if timed_out(&err) {
                         self.stuck = Some(Instant::now());
                     }
-                    Link::Down(Instant::now())
+                    Link::Down
                 }
             };
         }
         let Link::Up(live) = &self.link else {
             return false;
         };
+        let click = click.filter(|_| live.signals.is_some());
+        let mut notification = notification.clone();
+        if click.is_some() {
+            // What a click on it does.
+            notification.action("default", "Open");
+        }
         // What `notify_rust` would send, with the same hints.
         let hints: std::collections::HashMap<&str, zbus::Variant<'_>> =
             notification.hints.iter().map(Into::into).collect();
@@ -481,14 +575,16 @@ impl Clickable {
         match sent {
             Ok(id) => {
                 self.shown.retain(|(shown, _, _)| *shown != id);
-                self.shown.push_back((id, click, clicks));
-                while self.shown.len() > CLICKABLE_MOST {
-                    self.shown.pop_front();
+                if let Some((click, clicks)) = click {
+                    self.shown.push_back((id, click, clicks));
+                    while self.shown.len() > CLICKABLE_MOST {
+                        self.shown.pop_front();
+                    }
                 }
                 true
             }
             Err(err) => {
-                tracing::debug!(why = %crate::logsafe::kind(&err), "could not show a notification with an action");
+                tracing::debug!(why = %crate::logsafe::kind(&err), "could not show a desktop notification");
                 if timed_out(&err) {
                     self.stuck = Some(Instant::now());
                 }
@@ -500,7 +596,7 @@ impl Clickable {
 
     /// The connection is gone, and with it the clicks on what was shown through it.
     fn lost(&mut self) {
-        self.link = Link::Down(Instant::now());
+        self.link = Link::Down;
         self.shown.clear();
     }
 
@@ -508,10 +604,13 @@ impl Clickable {
     /// no connection; `None` when the connection just ended.
     async fn next_signal(&mut self) -> Option<zbus::Message> {
         use futures::StreamExt;
-        let Link::Up(live) = &mut self.link else {
+        let Some(signals) = (match &mut self.link {
+            Link::Up(live) => live.signals.as_mut(),
+            Link::Untried | Link::Down => None,
+        }) else {
             return std::future::pending().await;
         };
-        match live.signals.next().await {
+        match signals.next().await {
             Some(Ok(message)) => Some(message),
             Some(Err(_)) | None => {
                 self.lost();
@@ -768,14 +867,17 @@ mod tests {
     }
 
     fn clickable_notification() -> notify_rust::Notification {
-        let mut notification = desktop_notification(&PreparedDesktop {
+        desktop_notification(&PreparedDesktop {
             summary: "ann in Rust".into(),
             body: "hello".into(),
             urgent: true,
             icon_path: None,
-        });
-        notification.action("default", "Open");
-        notification
+        })
+    }
+
+    /// A click on a notification in the room of `room`, reported to `clicks`.
+    fn on_click(room: &str, clicks: &Clicks) -> Option<(Click, Clicks)> {
+        Some((room.into(), clicks.clone()))
     }
 
     /// The next signal of the service, handled; panics if none comes.
@@ -809,7 +911,7 @@ mod tests {
         let notification = clickable_notification();
         assert!(
             clickable
-                .show(&notification, "!rust:example.org".into(), clicks.clone())
+                .show(&notification, on_click("!rust:example.org", &clicks))
                 .await
         );
         // A reminder's notification carries its message.
@@ -819,7 +921,7 @@ mod tests {
         };
         assert!(
             clickable
-                .show(&notification, reminder.clone(), clicks.clone())
+                .show(&notification, Some((reminder.clone(), clicks.clone())))
                 .await
         );
         let (first, us, actions) = asked.recv().await.unwrap();
@@ -870,24 +972,33 @@ mod tests {
         for _ in 0..CLICKABLE_MOST + 5 {
             assert!(
                 clickable
-                    .show(&notification, "!rust:example.org".into(), clicks.clone())
+                    .show(&notification, on_click("!rust:example.org", &clicks))
                     .await
             );
         }
         assert_eq!(clickable.shown.len(), CLICKABLE_MOST);
+        for _ in 0..CLICKABLE_MOST + 5 {
+            asked.recv().await.unwrap();
+        }
+        // One without a click is shown as well, without an action, and nothing is
+        // listened for.
+        assert!(clickable.show(&notification, None).await);
+        let (_, _, actions) = asked.recv().await.unwrap();
+        assert!(actions.is_empty());
+        assert_eq!(clickable.shown.len(), CLICKABLE_MOST);
 
         // The service goes away: what was shown cannot be clicked any more, and the
-        // next notification is shown the plain way.
+        // next notification finds no bus.
         drop(bus);
         let ended = tokio::time::timeout(Duration::from_secs(10), async {
             while clickable.next_signal().await.is_some() {}
         });
         ended.await.expect("the end of the bus went unnoticed");
         assert!(clickable.shown.is_empty());
-        assert!(matches!(clickable.link, Link::Down(_)));
+        assert!(matches!(clickable.link, Link::Down));
         assert!(
             !clickable
-                .show(&notification, "!rust:example.org".into(), clicks)
+                .show(&notification, on_click("!rust:example.org", &clicks))
                 .await
         );
     }
@@ -912,8 +1023,7 @@ mod tests {
             !clickable
                 .show(
                     &clickable_notification(),
-                    "!rust:example.org".into(),
-                    clicks
+                    on_click("!rust:example.org", &clicks)
                 )
                 .await
         );
@@ -923,8 +1033,11 @@ mod tests {
         assert!(clickable.service_stuck());
     }
 
+    /// A6-9: a service that knows no actions is sent the notifications all the same,
+    /// over the same connection with its time limit, without an action, and nothing
+    /// is listened for. Before, these went through `notify_rust`, which has none.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_service_without_actions_is_left_to_the_plain_way() {
+    async fn a_service_without_actions_is_sent_them_without_one() {
         let Some(bus) = TestBus::start("notify-plain") else {
             eprintln!("no dbus-daemon to run: not tested");
             return;
@@ -933,27 +1046,162 @@ mod tests {
         let (clicks, _clicked) = tokio::sync::mpsc::unbounded_channel();
         let mut clickable = Clickable::new(Some(bus.address.clone()));
         let notification = clickable_notification();
-        for _ in 0..2 {
-            assert!(
-                !clickable
-                    .show(&notification, "!rust:example.org".into(), clicks.clone())
-                    .await
-            );
+        for click in [on_click("!rust:example.org", &clicks), None] {
+            assert!(clickable.show(&notification, click).await);
+            let (_, _, actions) = asked.recv().await.unwrap();
+            assert!(actions.is_empty());
         }
-        // Nothing was shown with an action, and it is not asked about again.
-        assert!(matches!(clickable.link, Link::NoActions));
-        assert!(asked.try_recv().is_err());
+        assert!(clickable.shown.is_empty());
         // Nor is there anything to wait for.
         let waiting = tokio::time::timeout(Duration::from_millis(50), clickable.next_signal());
         assert!(waiting.await.is_err());
 
-        // No bus at all: the same, and tried again only after a while.
+        // No bus at all: nothing is shown, and the next one tries again.
         let mut nowhere = Clickable::new(Some("unix:path=/nonexistent/matrix-rat-bus".into()));
-        assert!(
-            !nowhere
-                .show(&notification, "!rust:example.org".into(), clicks)
-                .await
-        );
-        assert!(matches!(nowhere.link, Link::Down(_)));
+        assert!(!nowhere.show(&notification, None).await);
+        assert!(matches!(nowhere.link, Link::Down));
+        assert!(!nowhere.service_stuck());
+    }
+
+    /// A6-9: a service that answers what it can do and then never answers a
+    /// notification is given up on after the time limit and left alone for a while.
+    /// Before, with no actions to offer, the notification went the plain way, which
+    /// waits without a limit.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_service_that_never_shows_is_given_up_on() {
+        use futures::StreamExt;
+        let Some(bus) = TestBus::start("notify-mute") else {
+            eprintln!("no dbus-daemon to run: not tested");
+            return;
+        };
+        let service = zbus::connection::Builder::address(bus.address.as_str())
+            .build()
+            .await
+            .expect("the stand-in service");
+        let mut calls = zbus::MessageStream::from(&service);
+        service.request_name(SERVICE).await.expect("its name");
+        let answering = service.clone();
+        tokio::spawn(async move {
+            while let Some(Ok(call)) = calls.next().await {
+                let header = call.header();
+                if header.member().map(|member| member.as_str()) == Some("GetCapabilities") {
+                    let capabilities: &[&str] = &["body"];
+                    let _ = answering.reply(&header, &capabilities).await;
+                }
+            }
+        });
+        let mut clickable = Clickable::new(Some(bus.address.clone()));
+        let started = Instant::now();
+        let shown = tokio::time::timeout(
+            CALL_PATIENCE + Duration::from_secs(10),
+            clickable.show(&clickable_notification(), None),
+        )
+        .await
+        .expect("it was given up on");
+        assert!(!shown);
+        assert!(started.elapsed() >= CALL_PATIENCE);
+        assert!(clickable.service_stuck());
+    }
+
+    /// A6-9: a bus that takes the connection and then says nothing (no handshake) is
+    /// given up on within the time limit too. Before, only calls had one: connecting
+    /// waited for good, and with it every notification after.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_bus_that_never_answers_the_connection_is_given_up_on() {
+        let dir = crate::notify::tests::TempDir::new("notify-silent-bus");
+        let path = dir.0.join("bus");
+        let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let mut clickable = Clickable::new(Some(format!("unix:path={}", path.display())));
+        let started = Instant::now();
+        let shown = tokio::time::timeout(
+            CALL_PATIENCE + Duration::from_secs(10),
+            clickable.show(&clickable_notification(), None),
+        )
+        .await
+        .expect("it was given up on");
+        assert!(!shown);
+        assert!(started.elapsed() < CALL_PATIENCE + Duration::from_secs(5));
+        assert!(clickable.service_stuck());
+    }
+
+    fn job(title: &str) -> DesktopJob {
+        DesktopJob {
+            title: title.to_owned(),
+            text: String::new(),
+            urgent: false,
+            preview: false,
+            icon: NotifyIcon::Generic,
+            cache: None,
+            click: None,
+        }
+    }
+
+    /// A6-9: a burst the service does not keep up with keeps only the newest waiting,
+    /// each with its picture. Before, the queue had no bound.
+    #[test]
+    fn only_the_newest_notifications_wait() {
+        let desktop = Desktop::new();
+        for n in 0..WAITING_MOST + 8 {
+            desktop.add(job(&n.to_string()));
+        }
+        let waiting: Vec<String> = std::iter::from_fn(|| desktop.take())
+            .map(|job| job.title)
+            .collect();
+        let newest: Vec<String> = (8..WAITING_MOST + 8).map(|n| n.to_string()).collect();
+        assert_eq!(waiting, newest);
+    }
+
+    /// A6-9: a thread that died (a panic) is started again for the next notification.
+    /// Before, it was started once: after a panic nothing was shown for the rest of
+    /// the run.
+    #[test]
+    fn a_thread_that_died_is_started_again() {
+        static OWN: Desktop = Desktop::new();
+        static RUNS: AtomicU32 = AtomicU32::new(0);
+        fn dies(_: &'static Desktop) {
+            RUNS.fetch_add(1, Ordering::SeqCst);
+            panic!("a notification thread that dies (this test)");
+        }
+        let gone = || {
+            let started = Instant::now();
+            while OWN.running.load(Ordering::Acquire) {
+                assert!(started.elapsed() < Duration::from_secs(10), "it ended");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        OWN.ensure_thread(dies);
+        gone();
+        OWN.ensure_thread(dies);
+        gone();
+        assert_eq!(RUNS.load(Ordering::SeqCst), 2);
+    }
+
+    /// The thread shows what is added, one after the other, on its runtime. (It stays,
+    /// waiting, until the tests end.)
+    #[test]
+    fn the_thread_shows_what_is_added() {
+        static OWN: Desktop = Desktop::new();
+        let Some(bus) = TestBus::start("notify-thread") else {
+            eprintln!("no dbus-daemon to run: not tested");
+            return;
+        };
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_service, mut asked) = runtime.block_on(bus.serve(&["body", "actions"]));
+        let address = bus.address.clone();
+        OWN.add(job("one"));
+        OWN.ensure_thread(move |desktop| show_all(desktop, Some(address)));
+        OWN.add(job("two"));
+        runtime.block_on(async {
+            for _ in 0..2 {
+                tokio::time::timeout(Duration::from_secs(10), asked.recv())
+                    .await
+                    .expect("shown")
+                    .unwrap();
+            }
+        });
+        assert!(OWN.running.load(Ordering::Acquire));
     }
 }
