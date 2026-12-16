@@ -635,18 +635,25 @@ There is no command that lists or removes profiles; a profile is its two folders
   (the keyring is locked, the store cannot be read), the login screen says why and
   offers **Try again** first: mend the cause, then press it. Logging in instead makes a
   new device. The earlier login's store is not deleted then: it is set aside, with its
-  key, in `store.previous.1` (then `.2`, up to 20) of the profile's folder, beside a
-  copy of its `session.json`. To use it again, quit and move it back in place of
-  `store` and `session.json`. A session the server ended keeps its store and key the
-  same way until the next login. **Log out** deletes the set-aside stores of the same
+  key, in `store.previous.1` (then `.2`, up to 20) of the profile's folder, which holds
+  its `store` folder and its `session.json`. To use it again, quit, move the current
+  `store` and `session.json` into a folder of their own (rather than deleting them),
+  then move the two from `store.previous.<n>` in their place. A session the server
+  ended keeps its store and key the same way until the next login. **Log out** deletes the set-aside stores of the same
   account with the rest (its confirmation says how many); those of other accounts, and
   ones whose account is not known (an older build's `store.previous`), stay. Where the
   new login takes over the keyring entry of the old one (the same device), the old key
   first gets an entry of its own, named for the folder it was set aside in with a random
-  part (its `session.json` names it; with `secret_store = "file"` no entry is taken
-  over, and the old one stays as it is).
-  The browser app keeps them too (in the browser's storage for the page, up to 20),
-  though it has no way yet to open one again. A profile last used by a newer
+  part (its `session.json` names it; with `secret_store = "file"`, or `"auto"` while
+  it keeps the key in the file, no entry is taken over, and the old one stays as it
+  is).
+  The browser app keeps them too, in the page's storage (`localStorage`): up to 20, as
+  `mr.previous.<n>.session` (the session, without its tokens) and
+  `mr.previous.<n>.passphrase` (the key of its stores in IndexedDB), though it has no
+  way yet to open one again. A session the server ended stays in `mr.session`, without
+  its tokens, until a login sets it aside or a logout deletes it. The stores a logout
+  leaves for the next start to delete are listed in `mr.logged_out` until they are
+  gone. A profile last used by a newer
   matrix-rat (it marks the profile's form in a `format` file beside `session.json`, in
   the browser under `mr.format`) is left alone: nothing of it is opened or changed, the
   login screen offers only **Try again** and names the version to use, and `serve`
