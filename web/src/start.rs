@@ -109,9 +109,11 @@ fn install_panic_hook() {
             _ => dom::log_kind("stopped by a panic"),
         }
         let now = crash::now_utc_secs();
-        // Record this crash timestamp in `sessionStorage` (`mr.crash_loop`) so a second
-        // crash within 60 s triggers a safe event-cache-only reset on next load (`A1-7`).
-        if let Some(now_secs) = now {
+        let demo = page::wants_demo(&dom::search());
+        // Record this crash timestamp in `sessionStorage` (`mr.crash_loop`) for non-demo
+        // runs so a second crash within 60 s triggers a safe event-cache-only reset on
+        // next load (`A1-7`, `L5`).
+        if !demo && let Some(now_secs) = now {
             let updated = crash::record_crash_loop(
                 dom::session_get(crash::CRASH_LOOP_KEY).as_deref(),
                 now_secs,
@@ -122,7 +124,12 @@ fn install_panic_hook() {
         // Quota/private-mode safe: returns `false` on `localStorage` error so the overlay
         // tells the user the note was not saved and to copy it now (Finding #18).
         let saved = dom::local_set(crash::STORAGE_KEY, &note);
-        dom::show_stopped_with_note("matrix-rat stopped.", &note, saved);
+        let offer_reset = page::can_offer_cache_reset(
+            demo,
+            dom::local_get("mr.session").is_some(),
+            dom::session_storage_writable(),
+        );
+        dom::show_stopped_with_note("matrix-rat stopped.", &note, saved, offer_reset);
         // Flip `#bar` synchronously without spawning a future into dead Wasm (`A7-9`).
         service_worker::on_panicked();
     }));

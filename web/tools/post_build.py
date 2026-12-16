@@ -391,6 +391,7 @@ const LOADER_OLD_BROWSER_MSG = {json.dumps(LOADER_OLD_BROWSER_MSG)};
 const LOADER_GENERIC_ERROR_MSG = {json.dumps(LOADER_GENERIC_ERROR_MSG)};
 const CRASH_VALID_PARTS = new Set({json.dumps(list(CRASH_NOTE_VALID_PARTS))});
 const CRASH_TRAP_KINDS = new Set({json.dumps(list(CRASH_NOTE_TRAP_KINDS))});
+const CRASH_LOOP_KINDS = new Set(["wasm-oom-or-trap", "stack-overflow"]);
 const CRASH_STOPPED_MESSAGES = new Set({json.dumps(list(CRASH_STOPPED_MESSAGES))});
 const crashOverlay = (() => {{
   const MAX_READ_BYTES = 1024;
@@ -404,10 +405,45 @@ const crashOverlay = (() => {{
   const byId = (id) => document.getElementById(id);
   let runNoteLocked = false;
   let stopped = false;
+  let teardownRan = false;
+  let lockReleasePending = false;
   let stopHandler = null;
   const lockReleases = new Set();
   const mediaStreams = new Set();
   const mediaElements = new Set();
+
+  const isDemoSearch = (search) =>
+    typeof search === "string" && /(?:^|[?&])demo(?:=|&|$)/.test(search);
+
+  const hasSavedSession = () => {{
+    try {{
+      return (
+        typeof localStorage !== "undefined" &&
+        !!localStorage &&
+        localStorage.getItem("mr.session") !== null
+      );
+    }} catch (_) {{
+      return false;
+    }}
+  }};
+
+  const sessionStorageWritable = () => {{
+    try {{
+      if (typeof sessionStorage === "undefined" || !sessionStorage) return false;
+      const probe = "mr._probe";
+      sessionStorage.setItem(probe, "1");
+      sessionStorage.removeItem(probe);
+      return true;
+    }} catch (_) {{
+      return false;
+    }}
+  }};
+
+  const canOfferCacheReset = (isSessionCrash) =>
+    !!isSessionCrash &&
+    !isDemoSearch(typeof location !== "undefined" ? location.search : "") &&
+    hasSavedSession() &&
+    sessionStorageWritable();
 
   const registerStop = (fn) => {{
     stopHandler = typeof fn === "function" ? fn : null;
@@ -585,9 +621,8 @@ const crashOverlay = (() => {{
   // immediately without touching dead Wasm memory.
   const teardown = () => {{
     stopped = true;
-    try {{
-      window.onbeforeunload = null;
-    }} catch (_) {{}}
+    const firstRun = !teardownRan;
+    teardownRan = true;
     let deferredLockRelease = false;
     if (typeof stopHandler === "function") {{
       const fn = stopHandler;
@@ -596,10 +631,12 @@ const crashOverlay = (() => {{
         const maybePromise = fn();
         if (maybePromise && typeof maybePromise.then === "function") {{
           deferredLockRelease = true;
+          lockReleasePending = true;
           let released = false;
           const finishLocks = () => {{
             if (released) return;
             released = true;
+            lockReleasePending = false;
             releaseAllLocks();
           }};
           Promise.resolve(maybePromise).then(finishLocks, finishLocks);
@@ -609,9 +646,34 @@ const crashOverlay = (() => {{
         deferredLockRelease = false;
       }}
     }}
-    if (!deferredLockRelease) {{
+    if (!deferredLockRelease && !lockReleasePending) {{
       releaseAllLocks();
     }}
+    for (const el of Array.from(mediaElements)) {{
+      mediaElements.delete(el);
+      try {{
+        el.pause();
+      }} catch (_) {{}}
+    }}
+    for (const stream of Array.from(mediaStreams)) {{
+      mediaStreams.delete(stream);
+      try {{
+        const tracks = stream.getTracks();
+        for (let i = 0; i < tracks.length; i++) {{
+          if (tracks[i] && typeof tracks[i].stop === "function") {{
+            try {{
+              tracks[i].stop();
+            }} catch (_) {{}}
+          }}
+        }}
+      }} catch (_) {{}}
+    }}
+    if (!firstRun) {{
+      return;
+    }}
+    try {{
+      window.onbeforeunload = null;
+    }} catch (_) {{}}
     try {{
       const secret = byId("field-secret");
       if (secret) secret.value = "";
@@ -652,47 +714,31 @@ const crashOverlay = (() => {{
         }}
       }}
     }} catch (_) {{}}
-    for (const el of Array.from(mediaElements)) {{
-      try {{
-        el.pause();
-      }} catch (_) {{}}
-    }}
-    for (const stream of Array.from(mediaStreams)) {{
-      mediaStreams.delete(stream);
-      try {{
-        const tracks = stream.getTracks();
-        for (let i = 0; i < tracks.length; i++) {{
-          if (tracks[i] && typeof tracks[i].stop === "function") {{
-            try {{
-              tracks[i].stop();
-            }} catch (_) {{}}
-          }}
-        }}
-      }} catch (_) {{}}
-    }}
     refreshStoppedBarUpdate();
   }};
 
   const classifyTrap = (err, fallbackKind) => {{
-    if (typeof WebAssembly !== "undefined") {{
-      if (
-        err instanceof WebAssembly.RuntimeError ||
-        err instanceof WebAssembly.CompileError ||
-        err instanceof WebAssembly.LinkError
-      ) {{
+    try {{
+      if (typeof WebAssembly !== "undefined") {{
+        if (
+          err instanceof WebAssembly.RuntimeError ||
+          err instanceof WebAssembly.CompileError ||
+          err instanceof WebAssembly.LinkError
+        ) {{
+          return "wasm-oom-or-trap";
+        }}
+      }}
+      if (err instanceof RangeError) {{
+        return "stack-overflow";
+      }}
+      const name = err && typeof err === "object" && typeof err.name === "string" ? err.name : "";
+      if (name === "RuntimeError" || name === "CompileError" || name === "LinkError") {{
         return "wasm-oom-or-trap";
       }}
-    }}
-    if (err instanceof RangeError) {{
-      return "stack-overflow";
-    }}
-    const name = err && typeof err === "object" && typeof err.name === "string" ? err.name : "";
-    if (name === "RuntimeError" || name === "CompileError" || name === "LinkError") {{
-      return "wasm-oom-or-trap";
-    }}
-    if (name === "RangeError") {{
-      return "stack-overflow";
-    }}
+      if (name === "RangeError") {{
+        return "stack-overflow";
+      }}
+    }} catch (_) {{}}
     return fallbackKind;
   }};
 
@@ -720,7 +766,7 @@ const crashOverlay = (() => {{
     );
   }};
 
-  const hideNote = () => {{
+  const hideNote = (keepReset = false) => {{
     const note = byId("overlay-note");
     const hint = byId("overlay-hint");
     const actions = byId("overlay-actions");
@@ -735,13 +781,13 @@ const crashOverlay = (() => {{
       hint.hidden = true;
     }}
     if (actions) actions.hidden = true;
-    if (resetBtn) resetBtn.hidden = true;
+    if (resetBtn && !keepReset) resetBtn.hidden = true;
     if (copyBtn) copyBtn.textContent = "Copy note";
   }};
 
-  const showNote = (noteText, saved = true) => {{
+  const showNote = (noteText, saved = true, offerReset = false) => {{
     if (!isValidNote(noteText)) {{
-      if (!isCrashRecorded()) hideNote();
+      if (!isCrashRecorded()) hideNote(false);
       return false;
     }}
     if (isCrashRecorded()) return false;
@@ -762,7 +808,7 @@ const crashOverlay = (() => {{
       hint.hidden = false;
     }}
     if (actions) actions.hidden = false;
-    if (resetBtn) resetBtn.hidden = false;
+    if (resetBtn) resetBtn.hidden = !offerReset;
     if (copyBtn) copyBtn.textContent = "Copy note";
     focusEl(copyBtn);
     return true;
@@ -810,11 +856,12 @@ const crashOverlay = (() => {{
     try {{
       localStorage.removeItem(CRASH_NOTE_KEY);
     }} catch (_) {{}}
-    hideNote();
+    // Keep #overlay-reset-cache visible if it was offered (L5).
+    hideNote(true);
     focusEl(byId("overlay-link"));
   }};
 
-  const showStopped = (message, noteText, saved = true) => {{
+  const showStopped = (message, noteText, saved = true, offerReset = false) => {{
     teardown();
     if (isCrashRecorded()) return false;
     const safeMsg =
@@ -825,10 +872,12 @@ const crashOverlay = (() => {{
     const bar = byId("bar");
     const text = byId("overlay-text");
     const button = byId("overlay-button");
+    const secondary = byId("overlay-secondary");
     const link = byId("overlay-link");
     const overlay = byId("overlay");
     if (bar) bar.hidden = false;
     if (button) button.hidden = true;
+    if (secondary) secondary.hidden = true;
     if (text) text.textContent = safeMsg;
     if (link) {{
       link.textContent = "Reload";
@@ -837,12 +886,12 @@ const crashOverlay = (() => {{
     }}
     if (overlay) overlay.hidden = false;
     if (hasNote) {{
-      if (!showNote(noteText, saved)) {{
+      if (!showNote(noteText, saved, offerReset)) {{
         focusEl(link);
         return false;
       }}
     }} else {{
-      hideNote();
+      hideNote(false);
       focusEl(link);
     }}
     return true;
@@ -854,8 +903,12 @@ const crashOverlay = (() => {{
   const recordTrap = (kind) => {{
     teardown();
     if (isCrashRecorded()) return false;
-    recordCrashLoop();
     const safeKind = typeof kind === "string" && CRASH_TRAP_KINDS.has(kind) ? kind : "unknown";
+    // L5: count only real runtime Wasm/stack crashes toward mr.crash_loop (never load failures
+    // or ?demo).
+    if (CRASH_LOOP_KINDS.has(safeKind) && !isDemoSearch(typeof location !== "undefined" ? location.search : "")) {{
+      recordCrashLoop();
+    }}
     const note = trapNote(safeKind);
     try {{
       if (typeof console !== "undefined" && typeof console.log === "function") {{
@@ -863,9 +916,11 @@ const crashOverlay = (() => {{
       }}
     }} catch (_) {{}}
     const saved = saveNote(note);
+    const isSessionCrash = safeKind !== "module-load-failed";
+    const offerReset = canOfferCacheReset(isSessionCrash);
     const msg =
       safeKind === "module-load-failed" ? LOADER_GENERIC_ERROR_MSG : LOADER_STOPPED_MSG;
-    return showStopped(msg, note, saved);
+    return showStopped(msg, note, saved, offerReset);
   }};
 
   const selectNote = () => {{
@@ -916,11 +971,24 @@ const crashOverlay = (() => {{
   const resetCacheBtn = byId("overlay-reset-cache");
   if (resetCacheBtn) {{
     resetCacheBtn.addEventListener("click", () => {{
+      let scheduled = false;
       try {{
         if (typeof sessionStorage !== "undefined" && sessionStorage) {{
           sessionStorage.setItem(RESET_EVENT_CACHE_KEY, "1");
+          scheduled = true;
         }}
-      }} catch (_) {{}}
+      }} catch (_) {{
+        scheduled = false;
+      }}
+      if (!scheduled) {{
+        resetCacheBtn.hidden = true;
+        const hint = byId("overlay-hint");
+        if (hint) {{
+          hint.textContent = "Could not schedule a message cache reset in this browser.";
+          hint.hidden = false;
+        }}
+        return;
+      }}
       try {{
         location.reload();
       }} catch (_) {{}}
@@ -962,16 +1030,15 @@ const crashOverlay = (() => {{
       recordTrap(classifyTrap(ev && ev.reason, "unhandled-rejection"));
     }});
   }}
+  // Closed public surface (Browser N3 / Nit 1): never expose raw `saveNote`, `showNote`,
+  // or `showStopped` taking arbitrary strings; callers use `recordTrap(closedKind)`.
   return Object.freeze({{
     key: CRASH_NOTE_KEY,
     isValidNote,
     isCrashRecorded,
     trapNote,
-    showNote,
     hideNote,
-    saveNote,
     clearNote,
-    showStopped,
     recordTrap,
     recordCrashLoop,
     teardown,

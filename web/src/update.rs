@@ -71,8 +71,14 @@ pub enum Step {
 }
 
 /// What is known about an update, for this page.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Update {
+    /// Whether this page was already controlled by a service worker when loaded
+    /// (`navigator.serviceWorker.controller.is_some()`). Uncontrolled pages (first visit /
+    /// newly installed PWA) ignore an unsolicited `taken_over` from the initial worker
+    /// activation, while still surfacing and activating any *subsequent* waiting build
+    /// (`A1-10`).
+    controlled: bool,
     /// A new build's worker waits, while this page runs the old one.
     waiting: bool,
     /// Reload was chosen in the bar.
@@ -91,7 +97,33 @@ pub struct Update {
     held_reload: bool,
 }
 
+impl Default for Update {
+    fn default() -> Self {
+        Self::for_page(true)
+    }
+}
+
 impl Update {
+    /// Creates an update state machine for a page that was either already controlled by a
+    /// service worker at load (`controlled = true`) or loaded uncontrolled from the
+    /// network (`controlled = false`, first visit / fresh PWA install, `A1-10`).
+    pub const fn for_page(controlled: bool) -> Self {
+        Self {
+            controlled,
+            waiting: false,
+            chosen: false,
+            told: false,
+            taken_over: false,
+            sending: false,
+            reloading: false,
+            held_reload: false,
+        }
+    }
+
+    /// Marks whether this page had an initial service-worker controller at load (`A1-10`).
+    pub fn set_controlled(&mut self, controlled: bool) {
+        self.controlled = controlled;
+    }
     /// A new build's worker waits (installed, while this page has the old one). Told
     /// again when another, newer one waits in its place.
     pub fn waiting(&mut self) -> Step {
@@ -136,8 +168,15 @@ impl Update {
         self.told = false;
     }
 
-    /// A new worker controls this page now.
+    /// A new worker controls this page now (or, on an initially uncontrolled page, the
+    /// subsequent waiting build finished activating after the user chose Reload).
     pub fn taken_over(&mut self) -> Step {
+        // On a first visit / fresh PWA install (uncontrolled at load), ignore any initial
+        // worker activation/claim that happens when no subsequent build was waiting or
+        // chosen (`A1-10`): only a real update triggers a reload.
+        if !self.controlled && !self.waiting && !self.chosen {
+            return Step::Wait;
+        }
         self.taken_over = true;
         self.next()
     }
@@ -386,5 +425,32 @@ mod tests {
         assert_eq!(update.taken_over(), Step::Reload);
         update.activation_failed();
         assert_eq!(update.prompt(), Prompt::Updating);
+    }
+
+    #[test]
+    fn uncontrolled_first_load_ignores_initial_activation_but_surfaces_later_updates() {
+        let mut update = Update::for_page(false);
+        assert_eq!(update.prompt(), Prompt::Nothing);
+
+        // First-visit SW activation or claim without a subsequent waiting build must NOT
+        // reload the page or show an update banner (`A1-10`).
+        assert_eq!(update.taken_over(), Step::Wait);
+        assert_eq!(update.prompt(), Prompt::Nothing);
+
+        // Hours later, a newer build installs into `registration.waiting` -> banner shows!
+        assert_eq!(update.waiting(), Step::Wait);
+        assert_eq!(update.prompt(), Prompt::Offer);
+        assert_eq!(update.prompt().text(), "Update available, reload?");
+        assert_eq!(update.prompt().button(), Some("Reload"));
+
+        // While sending, choosing Reload waits until sending finishes, then activates and
+        // reloads once the newer worker activates.
+        assert_eq!(update.sending(true), Step::Wait);
+        assert_eq!(update.choose(), Step::Wait);
+        assert_eq!(update.prompt(), Prompt::AfterSending);
+        assert_eq!(update.sending(false), Step::Activate);
+        assert_eq!(update.prompt(), Prompt::Updating);
+        assert_eq!(update.taken_over(), Step::Reload);
+        assert_eq!(update.taken_over(), Step::Wait);
     }
 }

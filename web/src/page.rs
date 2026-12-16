@@ -19,13 +19,15 @@ pub const WAITING: &str = "Waiting for matrix-rat in the other tab or window to 
 /// Shown after a few seconds of waiting when the other page may have been frozen in the
 /// background (e.g. an installed app on Android).
 pub const WAITING_LONG: &str = "matrix-rat is still open in another tab or in the installed \
-     app, which may be asleep in the background. Switch to it once, or close it, and this \
-     page goes on.";
+     app, which may be asleep in the background. Switch to it once, or close it.";
 /// Shown when waiting for the other tab's worker hits the bounded timeout (`A1-8`).
 pub const WAITING_TIMED_OUT: &str = "The other tab or window did not release the session in \
      time. Close it or switch to it, then try again.";
 pub const RETRY: &str = "Retry";
 pub const CANCEL: &str = "Cancel";
+/// Shown when the user cancels a timed-out takeover (`L2`): plain stopped state with Reload.
+pub const TAKEOVER_CANCELLED: &str =
+    "Takeover cancelled; this page stopped. Reload to try again.";
 /// Said by the page that was taken over from, which runs nothing more.
 pub const TAKEN_OVER: &str = "matrix-rat was opened in another tab or window; this page \
      stopped. Reload to use it here.";
@@ -139,6 +141,16 @@ pub fn should_record_rust_panic(
         return false;
     }
     claim_first_panic(flag)
+}
+
+/// Whether `#overlay-reset-cache` should be offered for a runtime crash (`L5`): only for
+/// non-demo runs that actually have a saved session and writable `sessionStorage`.
+pub const fn can_offer_cache_reset(
+    demo: bool,
+    has_saved_session: bool,
+    session_storage_writable: bool,
+) -> bool {
+    !demo && has_saved_session && session_storage_writable
 }
 
 /// Validates a raw `mr.crash_note` string read from `localStorage` at startup.
@@ -372,6 +384,7 @@ mod tests {
             WAITING_TIMED_OUT,
             RETRY,
             CANCEL,
+            TAKEOVER_CANCELLED,
             TAKEN_OVER,
             MOVED_TO_ANOTHER_TAB,
             NOT_TAKEN_OVER,
@@ -787,5 +800,14 @@ mod tests {
             1100
         ));
         assert!(!crash::is_rapid_crash_loop(Some(&"1,".repeat(100)), 1100));
+    }
+
+    #[test]
+    fn can_offer_cache_reset_requires_non_demo_saved_session_and_writable_session_storage() {
+        assert!(can_offer_cache_reset(false, true, true));
+        assert!(!can_offer_cache_reset(true, true, true));
+        assert!(!can_offer_cache_reset(false, false, true));
+        assert!(!can_offer_cache_reset(false, true, false));
+        assert!(!can_offer_cache_reset(true, false, false));
     }
 }

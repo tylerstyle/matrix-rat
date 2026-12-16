@@ -377,6 +377,12 @@ impl AudioOut {
     }
 }
 
+impl Drop for AudioOut {
+    fn drop(&mut self) {
+        dom::unregister_crash_media_element(self.element.as_ref());
+    }
+}
+
 /// Sets `preservesPitch` on `element` (with WebKit/Gecko prefixed fallbacks for older
 /// Safari and Firefox builds so sped-up voice stays natural).
 fn set_preserves_pitch(element: &HtmlAudioElement, preserve: bool) {

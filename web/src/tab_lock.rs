@@ -21,16 +21,23 @@ pub const WORKER_WAIT_TIMEOUT_MS: u64 = 12_000;
 pub const PEER_CHANNEL: &str = "mr.tab";
 /// `localStorage` key used as fallback signalling bus when `BroadcastChannel` is unavailable.
 pub const PEER_STORAGE_BUS: &str = "mr.tab_bus";
-/// `localStorage` key storing the active peer-lock owner's random 16-hex tab ID so a tab
-/// waking from `freeze` detects takeover even if it missed a broadcast while frozen.
+/// `localStorage` key storing the active peer-lock owner's `<16hex>:<epoch_ms>`
+/// heartbeat so a new tab treats a fresh heartbeat as an active owner even if no `alive`
+/// reply arrives within 250 ms (`L1`), and a waking tab detects takeover after `freeze`.
 pub const PEER_STORAGE_OWNER: &str = "mr.tab_owner";
 /// How long a new tab listens for `alive` replies during fallback peer probe (ms).
 pub const PEER_PROBE_WAIT_MS: u64 = 250;
 /// How long a taking-over tab waits for a live peer's `stopping` / `stopped` ack before
-/// concluding the prior tab already closed (ms).
+/// checking whether the prior owner's heartbeat is still fresh (`L1`).
 pub const PEER_STEAL_ACK_MS: u64 = 400;
 /// Maximum time a taking-over tab waits for `stopped` after receiving `stopping` (ms).
 pub const PEER_STEAL_STOP_TIMEOUT_MS: u64 = 10_000;
+/// How often a fallback peer-lock owner refreshes its `mr.tab_owner` heartbeat (ms, `L1`).
+pub const PEER_HEARTBEAT_INTERVAL_MS: u64 = 3_000;
+/// Maximum age of `mr.tab_owner` heartbeat still considered an active owner (ms, `L1`).
+pub const PEER_HEARTBEAT_FRESH_MS: u64 = 10_000;
+/// Small forward clock-skew tolerance when comparing `mr.tab_owner` timestamps (ms).
+pub const PEER_HEARTBEAT_FUTURE_SKEW_MS: u64 = 5_000;
 
 /// Exact ASCII hex length of a random per-tab ID (64 random bits; zero user/session data).
 pub const TAB_ID_HEX_LEN: usize = 16;
@@ -358,13 +365,82 @@ pub fn steal_reaction(own_id: &str, msg: &PeerMsg) -> StealReaction {
     }
 }
 
+/// Formats a `mr.tab_owner` heartbeat value (`<16hex>:<epoch_ms>`, zero user data, `L1`).
+pub fn format_peer_owner(tab_id: &str, now_ms: f64) -> String {
+    let ts = if now_ms.is_finite() && now_ms >= 0.0 {
+        now_ms.floor() as u64
+    } else {
+        0
+    };
+    format!("{tab_id}:{ts}")
+}
+
+/// Parses a `mr.tab_owner` value (`<16hex>:<epoch_ms>`, or legacy bare `<16hex>`).
+/// Returns `(tab_id, optional_timestamp_ms)`.
+pub fn parse_peer_owner(raw: &str) -> Option<(&str, Option<u64>)> {
+    if raw.is_empty() || raw.len() > MAX_PEER_FRAME_BYTES {
+        return None;
+    }
+    if let Some((id, ts_str)) = raw.split_once(':') {
+        if !is_valid_tab_id(id)
+            || ts_str.is_empty()
+            || ts_str.len() > 20
+            || !ts_str.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let ts = ts_str.parse::<u64>().ok()?;
+        Some((id, Some(ts)))
+    } else if is_valid_tab_id(raw) {
+        Some((raw, None))
+    } else {
+        None
+    }
+}
+
+/// Returns `true` iff `stored` matches our own `tab_id` (used when cleaning up
+/// `mr.tab_owner` on stop or normal `pagehide` exit, Nit 5).
+pub fn is_own_peer_owner(own_id: &str, stored: Option<&str>) -> bool {
+    stored
+        .and_then(parse_peer_owner)
+        .is_some_and(|(id, _)| id == own_id)
+}
+
+/// Returns `true` iff another tab wrote a fresh `mr.tab_owner` heartbeat within
+/// [`PEER_HEARTBEAT_FRESH_MS`] of `now_ms` (`L1`): used both during initial peer probe
+/// (when a busy/throttled owner misses the 250 ms `alive` window) and on an
+/// unacknowledged `steal` (showing Retry instead of starting concurrently).
+pub fn has_fresh_peer_owner(own_id: &str, stored: Option<&str>, now_ms: f64) -> bool {
+    if !now_ms.is_finite() || now_ms < 0.0 {
+        return false;
+    }
+    let Some((id, Some(ts))) = stored.and_then(parse_peer_owner) else {
+        return false;
+    };
+    if id == own_id {
+        return false;
+    }
+    let now = now_ms.floor() as u64;
+    if ts > now {
+        ts.saturating_sub(now) <= PEER_HEARTBEAT_FUTURE_SKEW_MS
+    } else {
+        now.saturating_sub(ts) <= PEER_HEARTBEAT_FRESH_MS
+    }
+}
+
 /// Whether a peer-lock owner waking from `freeze` has been replaced by another tab
 /// (checked via `localStorage` `mr.tab_owner` when `BroadcastChannel` missed `steal`).
 pub fn peer_owner_stolen(own_id: &str, stored_owner: Option<&str>) -> bool {
-    match stored_owner {
-        Some(owner) if is_valid_tab_id(owner) => owner != own_id,
-        _ => false,
-    }
+    stored_owner
+        .and_then(parse_peer_owner)
+        .is_some_and(|(owner, _)| owner != own_id)
+}
+
+/// Whether an unacknowledged `steal` (no `stopping`/`stopped` within `PEER_STEAL_ACK_MS`)
+/// should offer Retry rather than starting concurrently (`L1`): returns `true` whenever
+/// another tab still holds a fresh `mr.tab_owner` heartbeat.
+pub fn peer_unacked_steal_should_retry(own_id: &str, stored_owner: Option<&str>, now_ms: f64) -> bool {
+    has_fresh_peer_owner(own_id, stored_owner, now_ms)
 }
 
 #[cfg(test)]
@@ -541,5 +617,26 @@ mod tests {
         assert!(!peer_owner_stolen(&tab_a, Some(&tab_a)));
         assert!(!peer_owner_stolen(&tab_a, None));
         assert!(peer_owner_stolen(&tab_a, Some(&tab_b)));
+
+        // L1 heartbeat format/parse, fresh-owner probe, unacked-steal retry, and Nit 5 own-owner check.
+        let hb_a = format_peer_owner(&tab_a, 100_000.0);
+        assert_eq!(parse_peer_owner(&hb_a), Some((tab_a.as_str(), Some(100_000))));
+        assert!(is_own_peer_owner(&tab_a, Some(&hb_a)));
+        assert!(!is_own_peer_owner(&tab_b, Some(&hb_a)));
+        assert!(!peer_owner_stolen(&tab_a, Some(&hb_a)));
+        assert!(peer_owner_stolen(&tab_b, Some(&hb_a)));
+
+        // Fresh heartbeat from Tab A makes Tab B detect owner AND retry on unacked steal.
+        assert!(has_fresh_peer_owner(&tab_b, Some(&hb_a), 105_000.0));
+        assert!(peer_unacked_steal_should_retry(&tab_b, Some(&hb_a), 110_000.0));
+        // Own heartbeat never blocks self.
+        assert!(!has_fresh_peer_owner(&tab_a, Some(&hb_a), 105_000.0));
+        // Stale heartbeat (> 10 s old) lets Tab B proceed cleanly.
+        assert!(!has_fresh_peer_owner(&tab_b, Some(&hb_a), 110_001.0));
+        assert!(!peer_unacked_steal_should_retry(&tab_b, Some(&hb_a), 120_000.0));
+        // Corrupt/hostile mr.tab_owner values are rejected safely.
+        assert_eq!(parse_peer_owner("@alice:evil.org:100"), None);
+        assert_eq!(parse_peer_owner(&format!("{tab_a}:notanumber")), None);
+        assert!(!has_fresh_peer_owner(&tab_b, Some("corrupt"), 100_000.0));
     }
 }

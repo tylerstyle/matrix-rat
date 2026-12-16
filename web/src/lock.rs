@@ -42,10 +42,10 @@ use web_sys::{AbortController, BroadcastChannel, Event, MessageEvent, StorageEve
 
 use crate::shell::{STOPPED, Shell, Work};
 use crate::tab_lock::{
-    self, FreezeAction, FreezeTracker, OwnerReaction, PEER_CHANNEL, PEER_PROBE_WAIT_MS,
-    PEER_STEAL_ACK_MS, PEER_STEAL_STOP_TIMEOUT_MS, PEER_STORAGE_BUS, PEER_STORAGE_OWNER, PeerMsg,
-    ReacquireDecision, ResumeAction, StealReaction, WORKER_WAIT_LONG_MS, WORKER_WAIT_TIMEOUT_MS,
-    WaitOutcome, WaitResult,
+    self, FreezeAction, FreezeTracker, OwnerReaction, PEER_CHANNEL, PEER_HEARTBEAT_INTERVAL_MS,
+    PEER_PROBE_WAIT_MS, PEER_STEAL_ACK_MS, PEER_STEAL_STOP_TIMEOUT_MS, PEER_STORAGE_BUS,
+    PEER_STORAGE_OWNER, PeerMsg, ReacquireDecision, ResumeAction, StealReaction,
+    WORKER_WAIT_LONG_MS, WORKER_WAIT_TIMEOUT_MS, WaitOutcome, WaitResult,
 };
 use crate::{dom, notify_dom, page, service_worker};
 
@@ -149,6 +149,7 @@ fn install_trap_stop_handler_peer(peer: &Rc<PeerSession>) {
             return JsValue::UNDEFINED;
         };
         peer.lost.set(true);
+        peer.cleanup_storage_keys();
         let shell = peer.shell.try_borrow_mut().ok().and_then(|mut s| s.take());
         peer.transport.close();
         let Some(shell) = shell else {
@@ -774,12 +775,15 @@ async fn go(page: Held, fonts: Option<Promise>) {
             notify_dom::set_ownership_pending(false);
             here.let_go_of_page();
             service_worker::on_stopped();
-            dom::show_choice_with_link(
+            dom::show_two_choices(
                 page::WAITING_TIMED_OUT,
                 page::RETRY,
                 page::CANCEL,
-                &dom::address(),
                 move || steal_and_go(fonts),
+                || {
+                    dom::show_stopped(page::TAKEOVER_CANCELLED);
+                    service_worker::on_stopped();
+                },
             );
             return;
         }
@@ -995,6 +999,22 @@ impl PeerSession {
             )
     }
 
+    fn write_heartbeat(&self) {
+        if !self.lost.get() {
+            let value = tab_lock::format_peer_owner(&self.tab_id, js_sys::Date::now());
+            let _ = dom::local_set(PEER_STORAGE_OWNER, &value);
+        }
+    }
+
+    /// Removes `mr.tab_owner` (if still ours) and `mr.tab_bus` on stop or exit (Nit 5).
+    fn cleanup_storage_keys(&self) {
+        if tab_lock::is_own_peer_owner(&self.tab_id, dom::local_get(PEER_STORAGE_OWNER).as_deref())
+        {
+            let _ = dom::local_remove(PEER_STORAGE_OWNER);
+        }
+        let _ = dom::local_remove(PEER_STORAGE_BUS);
+    }
+
     async fn stop_taken_over(&self, notify_stealer: bool, abandon: bool) {
         if self.lost.replace(true) {
             return;
@@ -1026,9 +1046,7 @@ impl PeerSession {
                 service_worker::on_stopped();
             }
         }
-        if dom::local_get(PEER_STORAGE_OWNER).as_deref() == Some(self.tab_id.as_str()) {
-            let _ = dom::local_remove(PEER_STORAGE_OWNER);
-        }
+        self.cleanup_storage_keys();
         if notify_stealer {
             self.transport.send(&PeerMsg::Stopped(self.tab_id.clone()));
         }
@@ -1036,10 +1054,26 @@ impl PeerSession {
     }
 }
 
+/// Cleans up fallback peer-channel `localStorage` keys (`mr.tab_owner`, `mr.tab_bus`) on
+/// normal page exit (`pagehide`, Nit 5).
+pub(crate) fn on_pagehide() {
+    let peer = ACTIVE_SESSION.with(|slot| {
+        slot.try_borrow().ok().and_then(|slot| match slot.as_ref() {
+            Some(ActiveLock::Peer(p)) => Some(p.clone()),
+            Some(ActiveLock::WebLocks(_)) | None => None,
+        })
+    });
+    if let Some(peer) = peer {
+        peer.cleanup_storage_keys();
+    }
+}
+
 async fn run_peer_fallback(fonts: Option<Promise>) {
+    // Always keep the "one tab only" warning when `navigator.locks` is unavailable (`L1`):
+    // BroadcastChannel/storage coordination is best-effort, not true mutual exclusion.
+    dom::set_text("bar-note", page::ONE_TAB);
     let Some(transport) = PeerTransport::open() else {
         dom::log_kind("no Web Locks here: other pages of matrix-rat are not noticed");
-        dom::set_text("bar-note", page::ONE_TAB);
         dom::wait_font_loads(fonts).await;
         if let Ok(shell) = start_shell(false) {
             shell.set_page_note_if_none(page::ONE_TAB);
@@ -1059,7 +1093,11 @@ async fn run_peer_fallback(fonts: Option<Promise>) {
 
 async fn probe_peer(transport: &PeerTransport, tab_id: &str) -> bool {
     let Some((done, resolve)) = resolvable() else {
-        return false;
+        return tab_lock::has_fresh_peer_owner(
+            tab_id,
+            dom::local_get(PEER_STORAGE_OWNER).as_deref(),
+            js_sys::Date::now(),
+        );
     };
     let found = Rc::new(Cell::new(false));
     let own = tab_id.to_owned();
@@ -1090,6 +1128,11 @@ async fn probe_peer(transport: &PeerTransport, tab_id: &str) -> bool {
         .unwrap_or(false);
     transport.clear_handler();
     alive
+        || tab_lock::has_fresh_peer_owner(
+            tab_id,
+            dom::local_get(PEER_STORAGE_OWNER).as_deref(),
+            js_sys::Date::now(),
+        )
 }
 
 fn offer_peer_takeover(tab_id: String, fonts: Option<Promise>) {
@@ -1174,16 +1217,28 @@ fn steal_peer_and_go(tab_id: String, fonts: Option<Promise>) {
 
         let status = JsFuture::from(done).await.ok().and_then(|v| v.as_string());
         transport.clear_handler();
-        if status.as_deref() == Some("timeout") {
+        // On timeout OR an unacknowledged steal while another tab still has a fresh
+        // heartbeat (`L1`), offer Retry / Cancel rather than starting concurrently!
+        let should_retry = status.as_deref() == Some("timeout")
+            || (status.as_deref() == Some("gone")
+                && tab_lock::peer_unacked_steal_should_retry(
+                    &tab_id,
+                    dom::local_get(PEER_STORAGE_OWNER).as_deref(),
+                    js_sys::Date::now(),
+                ));
+        if should_retry {
             transport.close();
             notify_dom::set_ownership_pending(false);
             service_worker::on_stopped();
-            dom::show_choice_with_link(
+            dom::show_two_choices(
                 page::WAITING_TIMED_OUT,
                 page::RETRY,
                 page::CANCEL,
-                &dom::address(),
                 move || steal_peer_and_go(tab_id, fonts),
+                || {
+                    dom::show_stopped(page::TAKEOVER_CANCELLED);
+                    service_worker::on_stopped();
+                },
             );
             return;
         }
@@ -1192,13 +1247,13 @@ fn steal_peer_and_go(tab_id: String, fonts: Option<Promise>) {
 }
 
 async fn start_peer_owner(tab_id: String, transport: PeerTransport, fonts: Option<Promise>) {
-    let _ = dom::local_set(PEER_STORAGE_OWNER, &tab_id);
     let session = Rc::new(PeerSession {
         tab_id: tab_id.clone(),
         lost: Cell::new(false),
         transport,
         shell: RefCell::new(None),
     });
+    session.write_heartbeat();
     {
         let weak = Rc::downgrade(&session);
         session.transport.set_handler(move |msg| {
@@ -1208,6 +1263,7 @@ async fn start_peer_owner(tab_id: String, transport: PeerTransport, fonts: Optio
             match tab_lock::owner_reaction(&peer.tab_id, peer.lost.get(), &msg) {
                 OwnerReaction::Ignore => {}
                 OwnerReaction::ReplyAlive => {
+                    peer.write_heartbeat();
                     peer.transport.send(&PeerMsg::Alive(peer.tab_id.clone()));
                 }
                 OwnerReaction::YieldToStealer => {
@@ -1227,19 +1283,40 @@ async fn start_peer_owner(tab_id: String, transport: PeerTransport, fonts: Optio
     dom::hide_overlay();
     match start_shell(false) {
         Ok(shell) => {
+            shell.set_page_note_if_none(page::ONE_TAB);
             *session.shell.borrow_mut() = Some(shell);
             install_trap_stop_handler_peer(&session);
             ACTIVE_SESSION.with(|slot| {
                 *slot.borrow_mut() = Some(ActiveLock::Peer(session.clone()));
+            });
+            // Refresh `mr.tab_owner` heartbeat every few seconds while active (`L1`).
+            let weak = Rc::downgrade(&session);
+            wasm_bindgen_futures::spawn_local(async move {
+                loop {
+                    sleep_until(Instant::now() + Duration::from_millis(PEER_HEARTBEAT_INTERVAL_MS))
+                        .await;
+                    let Some(peer) = weak.upgrade() else {
+                        return;
+                    };
+                    let running = !peer.lost.get()
+                        && peer
+                            .shell
+                            .try_borrow()
+                            .ok()
+                            .and_then(|s| s.as_ref().map(|sh| !sh.stopped()))
+                            .unwrap_or(false);
+                    if !running {
+                        return;
+                    }
+                    peer.write_heartbeat();
+                }
             });
         }
         Err(handle) => {
             if let Some(handle) = handle {
                 handle.stopped().await;
             }
-            if dom::local_get(PEER_STORAGE_OWNER).as_deref() == Some(tab_id.as_str()) {
-                let _ = dom::local_remove(PEER_STORAGE_OWNER);
-            }
+            session.cleanup_storage_keys();
             session.transport.close();
         }
     }

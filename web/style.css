@@ -783,7 +783,8 @@ body {
   line-height: 1.4;
   color: var(--mr-muted);
 }
-#overlay-actions {
+#overlay-actions,
+#overlay-choice {
   display: flex;
   flex-wrap: wrap;
   gap: 10px;
@@ -791,7 +792,8 @@ body {
   margin: 0 0 8px;
 }
 #overlay-clear,
-#overlay-reset-cache {
+#overlay-reset-cache,
+#overlay-secondary {
   color: var(--mr-fg);
   background: var(--mr-surface-high);
   border: 1px solid var(--mr-outline);
@@ -799,7 +801,9 @@ body {
 @media (pointer: coarse) {
   #overlay-copy,
   #overlay-clear,
-  #overlay-reset-cache {
+  #overlay-reset-cache,
+  #overlay-button,
+  #overlay-secondary {
     min-height: 44px;
     padding: 0 16px;
   }

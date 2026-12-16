@@ -20,7 +20,7 @@ use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
     Event, EventTarget, RegistrationOptions, ServiceWorker, ServiceWorkerContainer,
-    ServiceWorkerRegistration, ServiceWorkerUpdateViaCache,
+    ServiceWorkerRegistration, ServiceWorkerState, ServiceWorkerUpdateViaCache,
 };
 
 use crate::dom;
@@ -102,27 +102,33 @@ pub(crate) fn register() {
         dom::log_kind("no service worker here: the app is not kept for offline use");
         return;
     };
-    // A page loaded through the worker. Only such a page is offered an update: a page
-    // that came from the network (the first visit, a forced reload) gets the newest
-    // build at its next load anyway, and no worker would take it over.
+    // Track whether this page started controlled (`controller.is_some()`). Even on an
+    // uncontrolled first visit / fresh PWA install (`A1-10`), we still wire the update
+    // listeners and watch `registration`: the initial SW activates straight to `active`
+    // (never `waiting`) and `Update::for_page(false)` ignores any initial activation,
+    // while any *subsequent* newer build installing into `registration.waiting` surfaces
+    // the update banner cleanly.
     let initial_controller = container.controller();
     let controlled = initial_controller.is_some();
+    UPDATE.with(|update| {
+        if let Ok(mut update) = update.try_borrow_mut() {
+            update.set_controlled(controlled);
+        }
+    });
     INITIAL_CONTROLLER.with(|slot| {
         if let Ok(mut slot) = slot.try_borrow_mut() {
             *slot = initial_controller;
         }
     });
-    if controlled {
-        let installed =
-            on(&container, "controllerchange", |_| act(Update::taken_over)).and_then(|()| {
-                match dom::element("bar-reload") {
-                    Some(button) => on(&button, "click", |_| act(Update::choose)),
-                    None => Err(()),
-                }
-            });
-        if installed.is_err() {
-            dom::log_kind("the update prompt could not be set up");
-        }
+    let installed =
+        on(&container, "controllerchange", |_| act(Update::taken_over)).and_then(|()| {
+            match dom::element("bar-reload") {
+                Some(button) => on(&button, "click", |_| act(Update::choose)),
+                None => Err(()),
+            }
+        });
+    if installed.is_err() {
+        dom::log_kind("the update prompt could not be set up");
     }
     let options = RegistrationOptions::new();
     options.set_scope("./");
@@ -144,9 +150,7 @@ pub(crate) fn register() {
                 *kept = Some(registration.clone());
             }
         });
-        if controlled {
-            watch(&registration);
-        }
+        watch(&registration);
         check_now_and_then(registration).await;
     });
 }
@@ -463,7 +467,7 @@ fn activate() {
             initial.try_borrow().ok().is_some_and(|initial| {
                 initial
                     .as_ref()
-                    .is_none_or(|init| !js_sys::Object::is(init.as_ref(), cur.as_ref()))
+                    .is_some_and(|init| !js_sys::Object::is(init.as_ref(), cur.as_ref()))
             })
         })
     });
@@ -478,8 +482,27 @@ fn activate() {
             .and_then(|registration| registration.clone())
     });
     let waiting = reg.as_ref().and_then(ServiceWorkerRegistration::waiting);
-    let told =
-        waiting.is_some_and(|worker| worker.post_message(&JsValue::from_str("activate")).is_ok());
+    // On an initially uncontrolled page (`controller` is `None`), `skipWaiting()` without
+    // `clients.claim()` activates the waiting worker without firing `controllerchange`, so
+    // also watch the waiting worker's own `statechange` to reload once it activates (`A1-10`).
+    let uncontrolled = current_controller.is_none();
+    let told = waiting.as_ref().is_some_and(|worker| {
+        if uncontrolled {
+            let watched = worker.clone();
+            let _ = on(worker, "statechange", move |_| {
+                let state = watched.state();
+                if state == ServiceWorkerState::Activated {
+                    act(Update::taken_over);
+                } else if state == ServiceWorkerState::Redundant {
+                    act(|update| {
+                        update.activation_failed();
+                        Step::Wait
+                    });
+                }
+            });
+        }
+        worker.post_message(&JsValue::from_str("activate")).is_ok()
+    });
     if !told {
         dom::log_kind("the new build could not be told to take over");
         act(|update| {

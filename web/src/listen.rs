@@ -888,6 +888,7 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
                 shell.run(Work::FlushDraft);
                 shell.field().wipe_secret();
             }
+            lock::on_pagehide();
         }
     })?;
 

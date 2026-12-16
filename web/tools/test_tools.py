@@ -1459,18 +1459,27 @@ class PrecompressTests(unittest.TestCase):
 const assert = require("assert");
 const vm = require("vm");
 
-function runScaffold({ buildMeta = "1.7.0+717c556", failStorage = false, waitingSw = false } = {}) {
+function runScaffold({
+  buildMeta = "1.7.0+717c556",
+  failStorage = false,
+  failSessionStorage = false,
+  waitingSw = false,
+  hasSession = true,
+  search = "",
+} = {}) {
   const attrsMap = new Map();
   let activeElement = null;
   let lastFocusOpts = null;
   let reloadCount = 0;
   let swActivated = 0;
+  let qsaCount = 0;
+  let swRegCount = 0;
   let swControllerListeners = [];
   const consoleLogs = [];
   const initiallyHidden = new Set([
     "bar", "bar-update", "bar-reload", "video-overlay",
     "overlay", "overlay-note", "overlay-hint", "overlay-actions", "overlay-reset-cache",
-    "overlay-link", "overlay-button",
+    "overlay-link", "overlay-button", "overlay-secondary",
   ]);
   const makeEl = (id) => {
     const attrs = new Map();
@@ -1529,11 +1538,12 @@ function runScaffold({ buildMeta = "1.7.0+717c556", failStorage = false, waiting
     "video-overlay", "video-player",
     "overlay", "overlay-text", "overlay-note", "overlay-hint",
     "overlay-actions", "overlay-copy", "overlay-clear", "overlay-reset-cache",
-    "overlay-link", "overlay-button",
+    "overlay-link", "overlay-button", "overlay-secondary",
   ];
   for (const id of ids) makeEl(id);
 
   const storage = new Map();
+  if (hasSession) storage.set("mr.session", "{\"version\":1}");
   const localStorage = {
     getItem(k) { return storage.has(k) ? storage.get(k) : null; },
     setItem(k, v) {
@@ -1546,7 +1556,7 @@ function runScaffold({ buildMeta = "1.7.0+717c556", failStorage = false, waiting
   const sessionStorage = {
     getItem(k) { return sessionStore.has(k) ? sessionStore.get(k) : null; },
     setItem(k, v) {
-      if (failStorage) throw new Error("QuotaExceededError");
+      if (failStorage || failSessionStorage) throw new Error("QuotaExceededError");
       sessionStore.set(k, String(v));
     },
     removeItem(k) { sessionStore.delete(k); },
@@ -1563,6 +1573,7 @@ function runScaffold({ buildMeta = "1.7.0+717c556", failStorage = false, waiting
       return null;
     },
     querySelectorAll(sel) {
+      qsaCount += 1;
       if (sel === "audio, video") return domMedia;
       return [];
     },
@@ -1603,6 +1614,7 @@ function runScaffold({ buildMeta = "1.7.0+717c556", failStorage = false, waiting
       if (ev === "controllerchange") swControllerListeners.push(fn);
     },
     getRegistration() {
+      swRegCount += 1;
       return Promise.resolve(
         waitingSw
           ? {
@@ -1627,7 +1639,8 @@ function runScaffold({ buildMeta = "1.7.0+717c556", failStorage = false, waiting
     console: { log(msg) { consoleLogs.push(String(msg)); } },
     setTimeout(fn) { return 1; },
     location: {
-      href: "https://example.invalid/app/#frag",
+      href: "https://example.invalid/app/" + search + "#frag",
+      search,
       reload() { reloadCount += 1; },
     },
     navigator: {
@@ -1650,6 +1663,8 @@ function runScaffold({ buildMeta = "1.7.0+717c556", failStorage = false, waiting
     getClip: () => clipboardText,
     getReloadCount: () => reloadCount,
     getSwActivated: () => swActivated,
+    getQsaCount: () => qsaCount,
+    getSwRegCount: () => swRegCount,
   };
 }
 
@@ -1665,12 +1680,16 @@ const validNote = [
 ].join("\n") + "\n";
 
 // 1. Validator accepts canonical note and trapNote(closedKind), rejects hostile inputs.
-//    Browser N3: `recordCrash` is removed; `showStopped` collapses arbitrary messages.
+//    Browser N3 / Nit 1: raw `recordCrash`, `saveNote`, `showNote`, `showStopped` are NOT exported.
 {
   const { api, byId, storage } = runScaffold();
   assert.strictEqual(Object.isFrozen(api), true);
   assert.strictEqual(api.recordCrash, undefined);
+  assert.strictEqual(api.saveNote, undefined);
+  assert.strictEqual(api.showNote, undefined);
+  assert.strictEqual(api.showStopped, undefined);
   assert.strictEqual(typeof api.recordTrap, "function");
+  assert.strictEqual(typeof api.registerStop, "function");
   assert.strictEqual(api.isValidNote(validNote), true);
 
   for (const kind of ["wasm-oom-or-trap", "stack-overflow", "module-load-failed", "js-error", "unhandled-rejection"]) {
@@ -1683,10 +1702,10 @@ const validNote = [
   }
 
   // Free text / URLs passed to trapNote MUST collapse to `where: unknown`.
-  const hostileTrap = api.trapNote("https://evil.invalid/secret?token=1");
+  const hostileTrap = api.trapNote("cdn.example.org/app/loader-ab12.js:12");
   assert.strictEqual(api.isValidNote(hostileTrap), true);
   assert.ok(hostileTrap.includes("where: unknown\n"), hostileTrap);
-  assert.ok(!hostileTrap.includes("evil.invalid"));
+  assert.ok(!hostileTrap.includes("cdn.example.org"));
 
   const hostileNotes = [
     "draft: my private composer message",
@@ -1705,33 +1724,29 @@ const validNote = [
   ];
   for (const bad of hostileNotes) {
     assert.strictEqual(api.isValidNote(bad), false, "should reject: " + JSON.stringify(bad));
-    assert.strictEqual(api.saveNote(bad), false);
-    assert.strictEqual(api.showNote(bad), false);
-    if (bad.length > 0) {
-      assert.strictEqual(api.showStopped("matrix-rat stopped.", bad), false);
-    }
   }
-  assert.strictEqual(storage.get("mr.crash_note"), undefined);
-  assert.strictEqual(byId("overlay-note").hidden, true);
-  // Browser N3: arbitrary message passed to showStopped collapses to static "matrix-rat stopped."
-  // And non-crash showStopped (without note) MUST keep #overlay-reset-cache hidden (A1-7).
-  assert.strictEqual(api.showStopped("SECRET @alice:evil.org raw err.message", ""), true);
+  // Free text passed to recordTrap collapses to `where: unknown` and static message.
+  assert.strictEqual(api.recordTrap("cdn.example.org/app/loader-ab12.js:12"), true);
   assert.strictEqual(byId("overlay-text").textContent, "matrix-rat stopped.");
-  assert.strictEqual(byId("overlay-reset-cache").hidden, true);
+  assert.ok(storage.get("mr.crash_note").includes("where: unknown\n"));
+  assert.ok(!storage.get("mr.crash_note").includes("cdn.example.org"));
 }
 
 // 2. First crash note wins, recordTrap uses closed kind & static message, focus uses preventScroll (#21).
-//    Also verifies A1-7: #overlay-reset-cache revealed ONLY on crash, sets mr.reset_event_cache on click,
-//    hidden by hideNote/Clear, and mr.crash_loop records at most one timestamp per page run.
+//    Also verifies A1-7 & L5: #overlay-reset-cache revealed ONLY for session crashes with writable
+//    sessionStorage, kept visible after clicking "Clear note", and mr.crash_loop counts only
+//    wasm-oom-or-trap / stack-overflow (not module-load-failed or js-error).
 {
   const { api, byId, storage, sessionStore, consoleLogs, getActive, getFocusOpts, getReloadCount } = runScaffold();
   assert.strictEqual(byId("overlay-reset-cache").hidden, true);
+  byId("overlay-secondary").hidden = false;
   assert.strictEqual(api.recordTrap("wasm-oom-or-trap"), true);
   const firstNote = storage.get("mr.crash_note");
   assert.ok(firstNote && firstNote.includes("where: wasm-oom-or-trap\n"), firstNote);
   assert.strictEqual(byId("overlay-text").textContent, "matrix-rat stopped.");
   assert.strictEqual(byId("overlay-note").textContent, firstNote);
   assert.strictEqual(byId("overlay-reset-cache").hidden, false);
+  assert.strictEqual(byId("overlay-secondary").hidden, true);
   assert.strictEqual(byId("overlay").getAttribute("data-crash-recorded"), "1");
   assert.strictEqual(getActive().id, "overlay-copy");
   assert.strictEqual(getFocusOpts()?.preventScroll, true);
@@ -1742,25 +1757,120 @@ const validNote = [
   // Follow-up trap CANNOT overwrite the first note, storage, console, double-count mr.crash_loop,
   // or steal focus off #overlay-copy when teardown() runs before the first-note-wins guard.
   assert.strictEqual(api.recordTrap("js-error"), false);
-  assert.strictEqual(api.showStopped("matrix-rat stopped.", validNote), false);
   assert.strictEqual(storage.get("mr.crash_note"), firstNote);
   assert.strictEqual(byId("overlay-note").textContent, firstNote);
   assert.strictEqual(sessionStore.get("mr.crash_loop"), loopVal);
   assert.strictEqual(consoleLogs.length, 1);
   assert.strictEqual(getActive().id, "overlay-copy");
 
-  // Clicking #overlay-reset-cache sets mr.reset_event_cache="1" and reloads.
-  byId("overlay-reset-cache").click();
-  assert.strictEqual(sessionStore.get("mr.reset_event_cache"), "1");
-  assert.strictEqual(getReloadCount(), 1);
-
-  // Clear erases storage, hides note & #overlay-reset-cache, and moves focus to Reload (#21).
+  // Clear erases storage, hides note, KEEPS #overlay-reset-cache visible (L5), and focuses Reload (#21).
   byId("overlay-clear").click();
   assert.strictEqual(storage.has("mr.crash_note"), false);
   assert.strictEqual(byId("overlay-note").hidden, true);
-  assert.strictEqual(byId("overlay-reset-cache").hidden, true);
+  assert.strictEqual(byId("overlay-reset-cache").hidden, false);
   assert.strictEqual(getActive().id, "overlay-link");
   assert.strictEqual(getFocusOpts()?.preventScroll, true);
+
+  // Clicking #overlay-reset-cache STILL works after Clear: sets mr.reset_event_cache="1" and reloads.
+  byId("overlay-reset-cache").click();
+  assert.strictEqual(sessionStore.get("mr.reset_event_cache"), "1");
+  assert.strictEqual(getReloadCount(), 1);
+}
+
+// 2b. L5 edge cases:
+//     - module-load-failed & js-error do NOT count in mr.crash_loop
+//     - #overlay-reset-cache stays hidden for module-load-failed, ?demo, no mr.session, or unwritable sessionStorage
+{
+  const modLoad = runScaffold();
+  assert.strictEqual(modLoad.api.recordTrap("module-load-failed"), true);
+  assert.strictEqual(modLoad.sessionStore.get("mr.crash_loop"), undefined);
+  assert.strictEqual(modLoad.byId("overlay-reset-cache").hidden, true);
+
+  const jsErr = runScaffold();
+  assert.strictEqual(jsErr.api.recordTrap("js-error"), true);
+  assert.strictEqual(jsErr.sessionStore.get("mr.crash_loop"), undefined);
+  assert.strictEqual(jsErr.byId("overlay-reset-cache").hidden, false);
+
+  const demoRun = runScaffold({ search: "?demo" });
+  assert.strictEqual(demoRun.api.recordTrap("wasm-oom-or-trap"), true);
+  assert.strictEqual(demoRun.sessionStore.get("mr.crash_loop"), undefined);
+  assert.strictEqual(demoRun.byId("overlay-reset-cache").hidden, true);
+
+  const noSess = runScaffold({ hasSession: false });
+  assert.strictEqual(noSess.api.recordTrap("wasm-oom-or-trap"), true);
+  assert.strictEqual(noSess.byId("overlay-reset-cache").hidden, true);
+
+  const noSessStore = runScaffold({ failSessionStorage: true });
+  assert.strictEqual(noSessStore.api.recordTrap("wasm-oom-or-trap"), true);
+  assert.strictEqual(noSessStore.byId("overlay-reset-cache").hidden, true);
+  // Even if somehow clicked when sessionStorage throws, does NOT reload silently without resetting.
+  noSessStore.byId("overlay-reset-cache").hidden = false;
+  noSessStore.byId("overlay-reset-cache").click();
+  assert.strictEqual(noSessStore.getReloadCount(), 0);
+  assert.strictEqual(noSessStore.byId("overlay-reset-cache").hidden, true);
+}
+
+// 2c. Nit 2 (repeated teardown skips redundant DOM/SW queries) & Nit 3 (throwing err.name getter)
+{
+  const { api, windowObj, storage, getQsaCount, getSwRegCount } = runScaffold({ waitingSw: true });
+  let lock1 = 0;
+  let lock2 = 0;
+  let mic2 = 0;
+  api.registerLock(() => { lock1 += 1; });
+  api.teardown();
+  assert.strictEqual(lock1, 1);
+  const qsa1 = getQsaCount();
+  const sw1 = getSwRegCount();
+  assert.ok(qsa1 >= 1 && sw1 >= 1);
+
+  // Subsequent teardown only handles newly registered locks/streams without repeating DOM/SW queries.
+  api.registerLock(() => { lock2 += 1; });
+  api.registerMediaStream({ getTracks: () => [{ stop() { mic2 += 1; } }] });
+  api.teardown();
+  assert.strictEqual(lock2, 1);
+  assert.strictEqual(mic2, 1);
+  assert.strictEqual(getQsaCount(), qsa1);
+  assert.strictEqual(getSwRegCount(), sw1);
+
+  // Nit 3: rejection value whose `.name` getter throws must NOT make listener throw.
+  const hostileReason = {};
+  Object.defineProperty(hostileReason, "name", { get() { throw new Error("CANARY_THROWING_GETTER"); } });
+  windowObj.dispatchEvent("unhandledrejection", { reason: hostileReason });
+  const stored = storage.get("mr.crash_note") || "";
+  assert.ok(stored.includes("where: unhandled-rejection\n"), stored);
+  assert.ok(!stored.includes("CANARY_THROWING_GETTER"));
+}
+
+// 2d. M1 registerStop: defers lock release until live Rust stop promise settles, and releases
+//     synchronously if stopHandler throws (Wasm genuinely dead).
+async function checkRegisterStop() {
+  // Async stop handler: locks stay held until stop promise resolves!
+  {
+    const { api } = runScaffold();
+    let resolveStop;
+    let stopCalled = 0;
+    let lockReleased = 0;
+    api.registerLock(() => { lockReleased += 1; });
+    api.registerStop(() => {
+      stopCalled += 1;
+      return new Promise((r) => { resolveStop = r; });
+    });
+    api.recordTrap("unhandled-rejection");
+    assert.strictEqual(stopCalled, 1);
+    assert.strictEqual(lockReleased, 0, "locks must NOT release before worker stop finishes");
+    resolveStop();
+    await new Promise((r) => setImmediate(r));
+    assert.strictEqual(lockReleased, 1, "locks release once worker stop settles");
+  }
+  // Throwing stop handler (dead/trapped Wasm): locks release synchronously at once!
+  {
+    const { api } = runScaffold();
+    let lockReleased = 0;
+    api.registerLock(() => { lockReleased += 1; });
+    api.registerStop(() => { throw new WebAssembly.RuntimeError("unreachable"); });
+    api.recordTrap("wasm-oom-or-trap");
+    assert.strictEqual(lockReleased, 1, "locks must release immediately when Wasm stop throws");
+  }
 }
 
 // 3. Teardown runs BEFORE first-note-wins early return (review-crash-note.md carry-over, A7-8, A7-9):
@@ -1860,7 +1970,6 @@ async function checkBarReload() {
 // 6. Finding #18: failed localStorage.setItem shows honest unsaved hint ("copy it now").
 {
   const { api, byId } = runScaffold({ failStorage: true });
-  assert.strictEqual(api.saveNote(validNote), false);
   assert.strictEqual(api.recordTrap("js-error"), true);
   assert.ok(byId("overlay-note").textContent.includes("where: js-error\n"));
   assert.strictEqual(byId("overlay-hint").hidden, false);
@@ -1868,7 +1977,7 @@ async function checkBarReload() {
   assert.ok(byId("overlay-hint").textContent.includes("copy it now"), byId("overlay-hint").textContent);
 }
 
-checkBarReload().catch((err) => { console.error(err); process.exit(1); });
+Promise.all([checkBarReload(), checkRegisterStop()]).catch((err) => { console.error(err); process.exit(1); });
 """
         env = dict(os.environ, SCAFFOLD_JS=post_build.CRASH_OVERLAY_SCAFFOLD_JS)
         res = subprocess.run(
@@ -1948,10 +2057,12 @@ async function runLoaderCatch(err) {
 }
 
 (async () => {
-  // Generic load error: module-load-failed note + unhidden Reload link pointing to href sans #frag.
+  // Generic load error: module-load-failed note + unhidden Reload link pointing to href sans #frag,
+  // and #overlay-reset-cache stays hidden (L5).
   const generic = await runLoaderCatch(new Error("CANARY_NETWORK_URL https://secret.example/x"));
   assert.strictEqual(generic.els.get("overlay").hidden, false);
   assert.strictEqual(generic.els.get("overlay-link").hidden, false);
+  assert.strictEqual(generic.els.get("overlay-reset-cache").hidden, true);
   assert.strictEqual(generic.els.get("overlay-link").textContent, "Reload");
   assert.strictEqual(generic.els.get("overlay-link").getAttribute("href"), "https://example.invalid/app/");
   assert.strictEqual(
@@ -1962,10 +2073,12 @@ async function runLoaderCatch(err) {
   assert.ok(note.includes("where: module-load-failed\n"), note);
   assert.ok(!note.includes("CANARY_NETWORK_URL"));
 
-  // CompileError (old browser without SIMD): old-browser message + unhidden Reload link.
+  // CompileError (old browser without SIMD): old-browser message + unhidden Reload link,
+  // and #overlay-reset-cache stays hidden (L5).
   const old = await runLoaderCatch(new WebAssembly.CompileError("CANARY_SIMD_ERR"));
   assert.strictEqual(old.els.get("overlay").hidden, false);
   assert.strictEqual(old.els.get("overlay-link").hidden, false);
+  assert.strictEqual(old.els.get("overlay-reset-cache").hidden, true);
   assert.strictEqual(old.els.get("overlay-link").getAttribute("href"), "https://example.invalid/app/");
   assert.ok(old.els.get("overlay-text").textContent.includes("Safari 16.4"));
 })().catch((e) => { console.error(e); process.exit(1); });
@@ -2008,6 +2121,9 @@ async function runLoaderCatch(err) {
         self.assertEqual(by_id["overlay-copy"][1].get("type"), "button")
         self.assertEqual(by_id["overlay-clear"][0], "button")
         self.assertEqual(by_id["overlay-clear"][1].get("type"), "button")
+        self.assertEqual(by_id["overlay-secondary"][0], "button")
+        self.assertEqual(by_id["overlay-secondary"][1].get("type"), "button")
+        self.assertIn("hidden", by_id["overlay-secondary"][1])
         self.assertEqual(by_id["overlay-reset-cache"][0], "button")
         self.assertEqual(by_id["overlay-reset-cache"][1].get("type"), "button")
         self.assertIn("hidden", by_id["overlay-reset-cache"][1])
