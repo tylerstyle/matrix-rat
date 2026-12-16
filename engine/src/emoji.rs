@@ -8,7 +8,7 @@ use nucleo_matcher::{Config, Matcher, Utf32Str};
 use serde::{Deserialize, Serialize};
 
 use crate::matrix::CustomEmoji;
-use crate::storage::{Key, Storage};
+use crate::storage::{Aside, Key, Storage};
 
 /// Maximum number of recent emoji kept on the device (bounded; large enough that even if
 /// every fixed quick reaction was used recently, non-quick recents remain available).
@@ -142,6 +142,17 @@ impl fmt::Debug for RecentEntry {
     }
 }
 
+/// Only the version of the file: read first, so that a newer one is known as such
+/// whatever else it holds.
+#[derive(Deserialize)]
+struct RecentVersion {
+    version: u32,
+}
+
+/// What a damaged list is set aside as (see [`Storage::set_aside`]): on this system
+/// `recent-emoji.json.damaged` next to it.
+const RECENT_DAMAGED_LABEL: &str = "damaged";
+
 #[derive(Serialize, Deserialize)]
 struct RecentFile {
     version: u32,
@@ -155,6 +166,8 @@ struct RecentFile {
 pub struct RecentEmoji {
     owner: Option<String>,
     entries: Vec<RecentEntry>,
+    /// The file is not ours to write over (see [`RecentEmoji::load`]).
+    locked: bool,
 }
 
 /// Hand-written: only the count appears in logs (never owner, emoji, shortcodes, or URLs).
@@ -162,6 +175,7 @@ impl fmt::Debug for RecentEmoji {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RecentEmoji")
             .field("count", &self.entries.len())
+            .field("locked", &self.locked)
             .finish()
     }
 }
@@ -181,6 +195,7 @@ impl RecentEmoji {
         Self {
             owner: Some(owner.into()),
             entries: Vec::new(),
+            locked: false,
         }
     }
 
@@ -196,20 +211,46 @@ impl RecentEmoji {
         &self.entries
     }
 
-    /// Loads recent emoji for `owner` from `storage`; missing, oversized, corrupt, newer-
-    /// version, or other-account data falls back cleanly to an empty list for `owner`.
+    /// Loads recent emoji for `owner` from `storage`; missing, unreadable or other-account
+    /// data falls back cleanly to an empty list for `owner`. As `saved.rs` does with its
+    /// list: a damaged file (oversized, not ours, of an older version) is set aside
+    /// (`recent-emoji.json.damaged`), and one a newer matrix-rat wrote stays as it is
+    /// and is not written over; so is a damaged one that could not be set aside.
     pub fn load(storage: &dyn Storage, owner: &str) -> Self {
         let empty = || Self::for_owner(owner);
-        let Ok(Some(text)) = crate::storage::read_text(storage, &Key::RecentEmoji) else {
+        let Ok(Some(bytes)) = storage.read(&Key::RecentEmoji) else {
             return empty();
         };
-        if (text.len() as u64) > MAX_RECENT_FILE_BYTES {
-            return empty();
+        let damaged = || {
+            tracing::debug!("the recent emoji file could not be read: set aside");
+            let moved = storage
+                .set_aside(&Key::RecentEmoji, RECENT_DAMAGED_LABEL, Aside::Move)
+                .is_ok();
+            Self {
+                locked: !moved,
+                ..empty()
+            }
+        };
+        if (bytes.len() as u64) > MAX_RECENT_FILE_BYTES {
+            return damaged();
         }
-        let Ok(file) = serde_json::from_str::<RecentFile>(&text) else {
-            return empty();
+        match serde_json::from_slice::<RecentVersion>(&bytes) {
+            Ok(found) if found.version > RECENT_FILE_VERSION => {
+                return Self {
+                    locked: true,
+                    ..empty()
+                };
+            }
+            Ok(found) if found.version == RECENT_FILE_VERSION => {}
+            Ok(_) | Err(_) => return damaged(),
+        }
+        let Ok(file) = serde_json::from_slice::<RecentFile>(&bytes) else {
+            return damaged();
         };
-        if file.version != RECENT_FILE_VERSION || file.owner != owner || file.owner.is_empty() {
+        if file.owner.is_empty() {
+            return damaged();
+        }
+        if file.owner != owner {
             return empty();
         }
         let mut entries = Vec::with_capacity(file.entries.len().min(MAX_RECENT_EMOJI));
@@ -234,6 +275,7 @@ impl RecentEmoji {
         Self {
             owner: Some(owner.to_owned()),
             entries,
+            locked: false,
         }
     }
 
@@ -281,8 +323,12 @@ impl RecentEmoji {
         }
     }
 
-    /// Persists the bounded recent emoji list for its owner to `storage`.
+    /// Persists the bounded recent emoji list for its owner to `storage`; a file that
+    /// is not ours to write over is left alone.
     pub fn save(&self, storage: &dyn Storage) {
+        if self.locked {
+            return;
+        }
         let Some(json) = self.encode_bounded(MAX_RECENT_FILE_BYTES as usize) else {
             return;
         };
@@ -470,6 +516,51 @@ mod tests {
         assert!(rats.iter().any(|e| e.as_str() == "🐀"));
         assert!(rats.iter().all(|e| e.group() == Group::AnimalsAndNature));
         assert!(search_in_group("banana", Some(Group::Flags)).is_empty());
+    }
+
+    /// C8-8: a file a newer matrix-rat wrote survives a save; a damaged one is set aside,
+    /// not written over, and the next save starts anew.
+    #[test]
+    fn a_newer_or_damaged_recent_emoji_file_is_not_written_over() {
+        use crate::storage::MemStorage;
+
+        let storage = MemStorage::default();
+        let owner = "@alice:example.org";
+        let newer = r#"{"version":2,"owner":"@alice:example.org","entries":{"new":"shape"}}"#;
+        storage.put(&Key::RecentEmoji, newer.as_bytes());
+        let mut recent = RecentEmoji::load(&storage, owner);
+        assert!(recent.entries().is_empty());
+        recent.record_unicode("🚀");
+        recent.save(&storage);
+        assert_eq!(
+            storage.read(&Key::RecentEmoji).unwrap().as_deref(),
+            Some(newer.as_bytes())
+        );
+
+        for damaged in [
+            &b"not json"[..],
+            &br#"{"version":1,"owner":"","entries":[]}"#[..],
+            &br#"{"version":0,"owner":"@alice:example.org","entries":[]}"#[..],
+            &[b' '; MAX_RECENT_FILE_BYTES as usize + 1][..],
+        ] {
+            storage.put(&Key::RecentEmoji, damaged);
+            let mut recent = RecentEmoji::load(&storage, owner);
+            assert!(recent.entries().is_empty());
+            assert!(!storage.exists(&Key::RecentEmoji));
+            recent.record_unicode("🚀");
+            recent.save(&storage);
+            assert_eq!(RecentEmoji::load(&storage, owner).entries().len(), 1);
+        }
+        assert_eq!(
+            storage.names(),
+            [
+                "recent_emoji",
+                "recent_emoji.damaged",
+                "recent_emoji.damaged.1",
+                "recent_emoji.damaged.2",
+                "recent_emoji.damaged.3",
+            ]
+        );
     }
 
     #[test]

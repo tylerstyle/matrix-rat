@@ -293,10 +293,11 @@ impl Storage for FsStorage {
                 Ok(())
             }
             (Key::Notes, Removal::All) => {
+                // With what was set aside (`notes.json.damaged`): message text, which a
+                // logout takes too.
                 let value = remove_if_there(&path);
-                let pending = remove_if_there(&path.with_extension("json.new"));
-                remove_written_halves(&path);
-                Ok(value.and(pending)?)
+                remove_with_siblings(&path);
+                Ok(value?)
             }
             (Key::Config | Key::Theme(_), Removal::All) => {
                 let value = remove_if_there(&path);

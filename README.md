@@ -946,9 +946,12 @@ There is no command that lists or removes profiles; a profile is its two folders
     only (mode 0600), and read again at the next start. **That file holds the text of
     messages, also of encrypted rooms, in plain form outside the encrypted store.**
     The file belongs to the account: a session the server ended, after which you log in
-    again, keeps it, and a file another account left there is removed unread.
-    Switching the setting off removes the file, and so does logging out. A message
-    that is deleted loses its transcript and translation, in the file too.
+    again, keeps it, and a file another account left there is removed unread. A
+    damaged file is put aside next to it (`notes.json.damaged`) and the notes start
+    anew; one written by a newer matrix-rat is left untouched, and new notes are not
+    kept until it is gone. Switching the setting off removes the file, and logging out
+    removes it with what was put aside. A message that is deleted loses its transcript
+    and translation, in the file too.
 - **Recording a voice message**: `Alt-M` or the 🎤 at the end of the composer's first
   row starts it; while it runs the composer shows `● 0:07 ▅ · Alt-M stops · Esc
   discards` and the 🎤 is a red `■`. With the mouse, hold the 🎤 while you speak and let
@@ -1014,8 +1017,10 @@ There is no command that lists or removes profiles; a profile is its two folders
   Unicode or custom, never message text) belongs to the account and is kept on this
   machine only, as plain JSON in `recent-emoji.json` in the profile's data folder
   (readable by you alone; `mr.recent_emoji` in `localStorage` in the browser), loaded on
-  login and removed on logout. Stickers show as small pictures; "Send a sticker…" in the
-  command palette (or `/sticker`, with words to filter by) lists yours by name.
+  login and removed on logout. A damaged file is put aside next to it
+  (`recent-emoji.json.damaged`); one written by a newer matrix-rat is left untouched.
+  Stickers show as small pictures; "Send a sticker…" in the command palette (or
+  `/sticker`, with words to filter by) lists yours by name.
 - **Key backup and recovery are set up here only where nothing is replaced.** An account
   that has recovery already is not set up again (enter its key, or make a new one from
   a verified device). A key backup that another app made without recovery is neither

@@ -291,7 +291,10 @@ impl App {
         self.notes.owner = Some(owner.to_owned());
         if self.notes.stored {
             if self.notes.keep {
-                self.notes.notes.load(self.storage.as_ref(), owner);
+                if let Some(problem) = self.notes.notes.load(self.storage.as_ref(), owner) {
+                    tracing::warn!("the file of kept notes could not be taken in");
+                    self.show_toast(problem);
+                }
             } else {
                 let _ = self.storage.remove(&Key::Notes, Removal::Value);
             }
@@ -1839,6 +1842,25 @@ mod tests {
         });
         select(&mut third, 0);
         assert_eq!(third.note_caps().translate, NoteOffer::Show);
+
+        // C8-8: a file a newer matrix-rat wrote is said, and not written over.
+        let newer = format!(r#"{{"version":2,"owner":"{owner}","notes":[]}}"#);
+        std::fs::write(&file, &newer).unwrap();
+        let (mut fourth, _commands) = app_with(vec![text("t", "Guten Morgen")], &dir, true);
+        fourth.notes.keep = true;
+        fourth.set_note_paths(dir.0.as_path().to_owned(), file.clone());
+        fourth.on_matrix(MatrixEvent::LoggedIn {
+            user_id: owner.to_owned(),
+        });
+        assert_eq!(
+            fourth.toast.as_ref().map(|(text, _)| text.as_str()),
+            Some(crate::notes::NOTES_NEWER)
+        );
+        select(&mut fourth, 0);
+        fourth.perform(Action::Translate);
+        let request = fourth.take_note_starts().remove(0);
+        wrote(&mut fourth, request.id, "Good morning");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), newer);
 
         // Switched off: the file goes, the notes of the session stay.
         third.toggle_keep_notes();
