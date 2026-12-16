@@ -264,7 +264,9 @@ pub fn first_line(text: &str, max: usize) -> String {
         .map(str::trim)
         .find(|line| !is_blank(line) && !line.starts_with('>'))
         .unwrap_or_default();
-    sanitize_line(&truncate(line, max)).trim().to_owned()
+    // Made safe before it is cut: a tab becomes four spaces, which a cut made before
+    // would not have counted.
+    truncate(sanitize_line(line).trim(), max)
 }
 
 /// Cuts `s` to at most `max` columns, ending with `…` when something was removed.
@@ -499,6 +501,29 @@ mod tests {
         assert_eq!(first_line("a long first line", 6), "a lon…");
         assert_eq!(first_line("> only a quote", 40), "");
         assert_eq!(first_line("", 40), "");
+    }
+
+    /// The line was cut first and made safe after: a tab, which takes no column until it
+    /// is four spaces, let `"[\ta"` come out three columns wider than asked (found by the
+    /// fuzz harness).
+    #[test]
+    fn the_first_line_is_never_wider_than_asked() {
+        for text in [
+            "[\ta",
+            "\t\t\tx",
+            "a\tb\tc",
+            "x\u{1b}[31m\ty",
+            "\u{4f60}\t\u{4f60}",
+        ] {
+            for max in 0..=12 {
+                let line = first_line(text, max);
+                assert!(width(&line) <= max, "{text:?} at {max}: {line:?}");
+            }
+        }
+        assert_eq!(first_line("[\ta", 0), "");
+        assert_eq!(first_line("[\ta", 1), "…");
+        assert_eq!(first_line("[\ta", 3), "[ …");
+        assert_eq!(first_line("[\ta", 6), "[    a");
     }
 
     #[test]
