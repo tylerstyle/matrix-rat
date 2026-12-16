@@ -4037,12 +4037,14 @@ where
         },
         DiffPinEvent::Ctl(ctl) => {
             let (batches, closed) = drain_ready_diffs(changes, None);
+            let mut should_flush = due.pending();
             if !batches.is_empty() {
                 let had_start = has_start(items);
                 let saw_clear = apply_diff_batches(items, batches);
                 let _ = due.note(now, saw_clear, had_start);
+                should_flush = true;
             }
-            let flush_snapshot = due.pending().then(|| due.take_emitted(now));
+            let flush_snapshot = should_flush.then(|| due.take_emitted(now));
             let emit_after = match ctl {
                 ForwardCtl::FlushAndEmit(ev) => Some(ev),
                 ForwardCtl::FlushNow => None,
@@ -4876,9 +4878,47 @@ mod tests {
             "expected Paginated immediately after flushed Timeline, got {third:?}"
         );
 
-        // 4. ChangesClosed with a held diff flushes that final diff before exiting.
+        // 4. After the settle window expires (`due.pending() == false`), a ready diff
+        // drained during `FlushAndEmit` MUST STILL flush its Timeline snapshot before the
+        // Paginated answer (never lost when `due.note` returns `true` with `at == None`).
+        tokio::time::sleep(super::TIMELINE_SETTLE + Duration::from_millis(10)).await;
         diff_tx
             .send(vec![VectorDiff::PushBack { value: 3 }])
+            .unwrap();
+        ctl_tx
+            .send(super::ForwardCtl::FlushAndEmit(
+                crate::matrix::MatrixEvent::Paginated {
+                    generation: 1,
+                    reached_start: true,
+                },
+            ))
+            .unwrap();
+        let after_idle_1 = tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let after_idle_2 = tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(
+                after_idle_1,
+                crate::matrix::MatrixEvent::Timeline { ref messages, .. } if messages.len() == 3
+            ),
+            "ready diff drained on post-settle FlushAndEmit must emit Timeline first, got {after_idle_1:?}"
+        );
+        assert!(matches!(
+            after_idle_2,
+            crate::matrix::MatrixEvent::Paginated {
+                generation: 1,
+                reached_start: true,
+            }
+        ));
+
+        // 5. ChangesClosed with a held diff flushes that final diff before exiting.
+        diff_tx
+            .send(vec![VectorDiff::PushBack { value: 4 }])
             .unwrap();
         drop(diff_tx);
         forwarder.await.unwrap();
@@ -4887,7 +4927,7 @@ mod tests {
             .expect("ChangesClosed must flush held diff");
         assert!(matches!(
             fourth,
-            crate::matrix::MatrixEvent::Timeline { ref messages, .. } if messages.len() == 3
+            crate::matrix::MatrixEvent::Timeline { ref messages, .. } if messages.len() == 4
         ));
     }
 

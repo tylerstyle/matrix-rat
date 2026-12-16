@@ -1947,14 +1947,15 @@ impl MatrixEvent {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
+type ClientLivenessFn = Box<dyn Fn() -> bool + Send + Sync>;
+
 /// Tracks the live worker's `Client` weakly so a crash-respawn or daemon shutdown never
 /// opens a second `Client` on the same SQLite/crypto stores (`SingleProcess`) while the
 /// previous `SyncService` is still tearing down (`H2`).
 #[cfg(not(target_family = "wasm"))]
 #[derive(Clone, Default)]
-pub struct ActiveClientSlot(
-    std::sync::Arc<std::sync::Mutex<Option<Box<dyn Fn() -> bool + Send + Sync>>>>,
-);
+pub struct ActiveClientSlot(std::sync::Arc<std::sync::Mutex<Option<ClientLivenessFn>>>);
 
 #[cfg(not(target_family = "wasm"))]
 impl std::fmt::Debug for ActiveClientSlot {
@@ -4262,13 +4263,6 @@ fn emit_session_started(
 /// on panic, so the SDK's background sliding-sync and encryption-sync tasks drop their
 /// strong `Client` clones instead of remaining alive over SingleProcess SQLite stores (`H2`).
 struct SyncStopGuard {
-    #[cfg_attr(
-        target_family = "wasm",
-        expect(
-            clippy::arc_with_non_send_sync,
-            reason = "the browser runs on one thread; SyncService holds JS handles that are not Send"
-        )
-    )]
     sync: Option<std::sync::Arc<SyncService>>,
 }
 
@@ -5584,7 +5578,7 @@ mod tests {
         let (_ignore, ignored) = tokio::sync::watch::channel(safety::IgnoredSet::default());
         let left = left::LeftRooms::default();
         let settings = client.notification_settings().await;
-        let mut own_members = notify::OwnMembers::default();
+        let own_members = notify::OwnMembers::default();
         let mut previews = Previews {
             enabled: true,
             ..Previews::default()
@@ -5592,15 +5586,7 @@ mod tests {
 
         // First summary emits immediately from in-memory metadata without awaiting any
         // preview store read, even when previews are already enabled.
-        let first = summarize(
-            &rooms,
-            &previews,
-            &ignored,
-            &left,
-            &settings,
-            &mut own_members,
-        )
-        .await;
+        let first = summarize(&rooms, &previews, &ignored, &left, &settings, &own_members).await;
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].id, "!chat:localhost");
         assert_eq!(first[0].preview, None);
@@ -5617,15 +5603,7 @@ mod tests {
         assert!(previews.took(done, &rooms, &left));
         assert!(previews.in_flight.is_empty());
 
-        let second = summarize(
-            &rooms,
-            &previews,
-            &ignored,
-            &left,
-            &settings,
-            &mut own_members,
-        )
-        .await;
+        let second = summarize(&rooms, &previews, &ignored, &left, &settings, &own_members).await;
         assert_eq!(second[0].preview.as_deref(), Some("bob: hello from sync"));
     }
 
@@ -5652,7 +5630,7 @@ mod tests {
         let (_ignore, ignored) = tokio::sync::watch::channel(safety::IgnoredSet::default());
         let left = left::LeftRooms::default();
         let settings = client.notification_settings().await;
-        let mut own_members = notify::OwnMembers::default();
+        let own_members = notify::OwnMembers::default();
         let mut previews = Previews {
             enabled: true,
             ..Previews::default()
@@ -5668,30 +5646,14 @@ mod tests {
 
         // Before the background pass finishes, the room keeps showing its previous line
         // rather than blinking blank.
-        let before = summarize(
-            &rooms,
-            &previews,
-            &ignored,
-            &left,
-            &settings,
-            &mut own_members,
-        )
-        .await;
+        let before = summarize(&rooms, &previews, &ignored, &left, &settings, &own_members).await;
         assert_eq!(before[0].preview.as_deref(), Some("alice: earlier"));
 
         // Hydrating the new stamp replaces it with the new message's line.
         let _ = previews.hydrate(&rooms, &left, &ignored);
         let done = previews.finished().await;
         assert!(previews.took(done, &rooms, &left));
-        let after = summarize(
-            &rooms,
-            &previews,
-            &ignored,
-            &left,
-            &settings,
-            &mut own_members,
-        )
-        .await;
+        let after = summarize(&rooms, &previews, &ignored, &left, &settings, &own_members).await;
         assert_eq!(after[0].preview.as_deref(), Some("bob: newest message"));
     }
 
@@ -7145,7 +7107,7 @@ mod tests {
             &ignored,
             &left::LeftRooms::default(),
             &settings,
-            &mut notify::OwnMembers::default(),
+            &notify::OwnMembers::default(),
         )
         .await
         .into_iter()
@@ -7335,7 +7297,7 @@ mod tests {
             &ignored,
             &left::LeftRooms::default(),
             &settings,
-            &mut notify::OwnMembers::default(),
+            &notify::OwnMembers::default(),
         )
         .await;
         assert_eq!(summaries.len(), 1);

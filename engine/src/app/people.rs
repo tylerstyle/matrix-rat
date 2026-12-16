@@ -1113,7 +1113,7 @@ impl App {
         }
         match result {
             Ok(Some(path)) => {
-                form.avatar_path.set(&path.display().to_string());
+                form.avatar_path.set(path.display().to_string());
                 form.set_focus(OwnProfilePopup::SET_AVATAR);
                 form.error = None;
                 form.notice = None;

@@ -50,10 +50,7 @@ impl<F: FnOnce()> ReplyOnDrop<F> {
         Self(Some(on_drop))
     }
 
-    #[cfg_attr(
-        target_family = "wasm",
-        expect(dead_code, reason = "disarm is used by native OS worker threads")
-    )]
+    #[cfg(test)]
     pub(crate) fn disarm(&mut self) {
         self.0 = None;
     }
@@ -277,18 +274,13 @@ where
 /// Runs a long-lived async loop created by `make_loop`, catching panics via
 /// [`crate::crash::catch_unwind_future`] and restarting with bounded backoff (`A4-5`).
 /// Returns when `make_loop` exits normally or once the restart budget is exhausted.
-pub(crate) async fn supervise_background_loop<F, Fut>(label: &'static str, mut make_loop: F)
+pub(crate) async fn supervise_background_loop<F, Fut>(label: &'static str, make_loop: F)
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = ()>,
 {
-    supervise_background_loop_with(
-        label,
-        &TASK_RESTART_BACKOFFS,
-        TASK_STEADY_RESET,
-        move || make_loop(),
-    )
-    .await;
+    supervise_background_loop_with(label, &TASK_RESTART_BACKOFFS, TASK_STEADY_RESET, make_loop)
+        .await;
 }
 
 pub(crate) async fn supervise_background_loop_with<F, Fut>(

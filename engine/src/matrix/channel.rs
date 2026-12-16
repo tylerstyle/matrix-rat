@@ -91,12 +91,12 @@ impl std::fmt::Debug for MatrixEventTx {
 
 impl MatrixEventTx {
     /// Queues `event` without blocking, coalescing latest-value snapshots in place.
-    /// Returns `Err(SendError(event))` if [`MatrixEventRx`] has been dropped.
-    pub fn send(&self, event: MatrixEvent) -> Result<(), SendError<MatrixEvent>> {
+    /// Returns `Err(Box::new(SendError(event)))` if [`MatrixEventRx`] has been dropped.
+    pub fn send(&self, event: MatrixEvent) -> Result<(), Box<SendError<MatrixEvent>>> {
         let waker = {
             let mut inner = lock_or_recover(&self.shared.inner);
             if inner.closed {
-                return Err(SendError(event));
+                return Err(Box::new(SendError(event)));
             }
             inner.held.push(event);
             inner.waker.take()
@@ -107,7 +107,7 @@ impl MatrixEventTx {
         Ok(())
     }
 
-    /// Returns `true` when the receiving half has been dropped.
+    #[cfg(test)]
     pub fn is_closed(&self) -> bool {
         lock_or_recover(&self.shared.inner).closed
     }
