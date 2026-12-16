@@ -3084,7 +3084,9 @@ pub(crate) mod tests {
                     size: Some(123_456),
                     sender: "Alice Secret".into(),
                     sent_at: Some(1_800_000_000_000 + at as u64),
-                    when: "12:00".into(),
+                    time: "12:00".into(),
+                    date: Some(jiff::civil::date(2027, 1, 15)),
+                    day: "Yesterday".into(),
                     image: None,
                     file: None,
                 })

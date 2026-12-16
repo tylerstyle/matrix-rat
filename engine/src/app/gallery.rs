@@ -45,8 +45,7 @@ impl App {
             return self.show_toast(room.kind.pending_hint());
         }
         let (room_id, room_name) = (room.id.clone(), room.name.clone());
-        let zone = Zone::Local;
-        let held = Item::all_of(self.room_messages_of(index), &zone, &zone.now());
+        let held = Item::all_of(self.room_messages_of(index), &Zone::Local);
         // Connected, the walk starts from the newest message right below.
         let walk = if self.matrix.is_some() {
             Walk::Paused {
@@ -582,12 +581,11 @@ mod tests {
         (app, commands)
     }
 
-    /// The entries of `messages`, dated as at noon UTC.
+    /// The entries of `messages`, their times in UTC.
     fn entries(messages: &[Message]) -> Vec<Item> {
-        let now = Zone::UTC.at_millis(NOON).unwrap();
         messages
             .iter()
-            .filter_map(|message| Item::of(message, &Zone::UTC, &now))
+            .filter_map(|message| Item::of(message, &Zone::UTC))
             .collect()
     }
 
@@ -2040,5 +2038,42 @@ mod tests {
         app.on_tick();
         assert!(!app.video_open());
         assert_eq!(toast(&app), "That message was deleted or changed");
+    }
+
+    /// agy's note on labels that go stale, for the gallery: a list left open over
+    /// midnight dates the evening's entries, and writes dates as the Date style says
+    /// as soon as it changes.
+    #[test]
+    fn a_gallery_open_over_midnight_dates_the_evenings_entries_as_the_user_writes_dates() {
+        let today = jiff::civil::date(2026, 12, 16);
+        let evening = Zone::Local
+            .earliest(today.at(23, 50, 0, 0))
+            .and_then(|at| u64::try_from(at.as_millisecond()).ok())
+            .unwrap();
+        let (mut app, _commands) = app_with(vec![with_picture("$p", evening)]);
+        app.date_clock = crate::dates::Clock::Fixed(today);
+        app.on_tick();
+        app.open_gallery();
+        let row = |app: &mut App| {
+            screen(app, 80)
+                .lines()
+                .find(|line| line.contains("$p.png"))
+                .map(str::to_owned)
+                .unwrap_or_default()
+        };
+        let before = row(&mut app);
+        assert!(before.contains("erin · 23:50 "), "{before}");
+        app.take_dirty();
+        app.date_clock = crate::dates::Clock::Fixed(today.tomorrow().unwrap());
+        app.on_tick();
+        assert!(app.take_dirty(), "midnight draws again");
+        let after = row(&mut app);
+        assert!(after.contains("erin · 16 Dec "), "{after}");
+        app.date_style = crate::dates::DateStyle::Iso;
+        let iso = row(&mut app);
+        assert!(iso.contains("erin · 2026-12-16 "), "{iso}");
+        app.date_style = crate::dates::DateStyle::Off;
+        let off = row(&mut app);
+        assert!(off.contains("erin · 16 Dec "), "no day lines here: {off}");
     }
 }

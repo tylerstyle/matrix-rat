@@ -270,7 +270,8 @@ on. `Enter` opens an entry: a picture or a video's still picture in the viewer, 
 `←` `→` (or a click on its sides) step through the pictures and videos and `Enter` (or
 **Play**) plays a video: in the desktop's player, or in the browser in its own player,
 which `Esc` closes back to the viewer. A file opens, `s` saves it. Voice messages and
-stickers are left out.
+stickers are left out. Each entry shows the time it was sent today, else its date as the
+`date_style` setting writes dates (`16 Dec` where that is `off`: the list has no day lines).
 
 Commands for rooms and people do what the menus and popups do, and ask the same questions
 before anything changes:

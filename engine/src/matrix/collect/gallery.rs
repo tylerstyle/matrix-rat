@@ -282,8 +282,6 @@ pub(super) trait Source {
     /// Decrypts what it can of chronological `events` in place: one attempt per key
     /// first, the rest of that key's events only if it came.
     async fn retry(&mut self, events: &mut [TimelineEvent], yielder: &mut Yielder);
-    /// Now, for the dates of the entries.
-    fn now(&self) -> ZonedDateTime;
 }
 
 struct RoomSource<'a> {
@@ -334,10 +332,6 @@ impl Source for RoomSource<'_> {
     async fn retry(&mut self, events: &mut [TimelineEvent], yielder: &mut Yielder) {
         let all = (0..events.len()).collect();
         archive::decrypt_utd_indices(self.room, events, all, yielder).await;
-    }
-
-    fn now(&self) -> ZonedDateTime {
-        self.now.clone()
     }
 }
 
@@ -776,12 +770,11 @@ impl Walker {
                 raw.extend(edits.into_iter().map(|edit| (*edit.event).clone()));
             }
         }
-        let now = source.now();
         let made = source.messages(raw, yielder).await;
         let mut found: Vec<Item> = made
             .iter()
             .rev()
-            .filter_map(|message| Item::of(message, zone, &now))
+            .filter_map(|message| Item::of(message, zone))
             .collect();
         found.dedup_by(|a, b| a.id == b.id);
         let listed: HashSet<&str> = found.iter().map(|item| item.id.as_str()).collect();
@@ -1144,7 +1137,7 @@ mod tests {
             raw: Vec<TimelineEvent>,
             yielder: &mut Yielder,
         ) -> Vec<Message> {
-            let now = self.now();
+            let now = Zone::UTC.at_millis(AT).unwrap();
             archive::messages_from(
                 raw,
                 &rules(),
@@ -1165,10 +1158,6 @@ mod tests {
                 tries: &mut self.tries,
             };
             archive::decrypt_utd_indices_with(events, all, yielder, &mut keys).await;
-        }
-
-        fn now(&self) -> ZonedDateTime {
-            Zone::UTC.at_millis(AT).unwrap()
         }
     }
 

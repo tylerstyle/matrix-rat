@@ -8,6 +8,7 @@ use ratatui::text::{Line, Span};
 use super::hit::HitId;
 use super::modal::{centered, popup};
 use crate::app::App;
+use crate::dates::Dates;
 use crate::gallery::{GalleryPopup, Item, Pause, Walk, fit_row};
 use crate::text::{sanitize_line, truncate, width};
 use crate::theme::{Role, Theme};
@@ -49,13 +50,14 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, list: &mut Gall
         }
     }
     list.scroll = list.scroll.min(rows.saturating_sub(fit));
+    let dates = app.dates();
     for offset in 0..fit.min(rows - list.scroll) {
         let index = list.scroll + offset;
         let rect = Rect::new(inner.x, inner.y + offset as u16, inner.width, 1);
         let selected = index == list.selected;
         let hit = match list.found.get(index) {
             Some(item) => {
-                entry(frame, &theme, rect, item, selected);
+                entry(frame, &theme, rect, item, selected, dates);
                 HitId::GalleryRow(index)
             }
             None => {
@@ -73,11 +75,11 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, list: &mut Gall
 }
 
 /// One entry: its marks and name on the left; size, sender and date on the right, as
-/// far as they fit.
-fn entry(frame: &mut Frame, theme: &Theme, rect: Rect, item: &Item, selected: bool) {
+/// far as they fit. The date is as on the day `dates` says it is.
+fn entry(frame: &mut Frame, theme: &Theme, rect: Rect, item: &Item, selected: bool, dates: Dates) {
     let marker = if selected { "› " } else { "  " };
     let room = (rect.width as usize).saturating_sub(LEAD);
-    let (name, meta) = fit_row(item, room);
+    let (name, meta) = fit_row(item, room, dates);
     let gap = room.saturating_sub(width(&name) + width(&meta));
     let line = Line::from(vec![
         Span::styled(marker, theme.style(Role::TitleFocused)),
