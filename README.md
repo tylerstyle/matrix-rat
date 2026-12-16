@@ -729,8 +729,9 @@ There is no command that lists or removes profiles; a profile is its two folders
   Names you completed with `@` become plain text (they are sent as such unless completed
   again); a reply or an edit stays one. Messages that arrive meanwhile wait and appear
   when the editor closes; matrix-rat keeps syncing in the background. It works the same
-  over SSH and in tmux and in the demo. A file grown past 1 MiB is not read (the draft
-  stays as it was). If matrix-rat is told to end while the editor is open (the terminal
+  over SSH and in tmux and in the demo. A file grown past 1 MiB is not taken: the draft
+  stays as it was, and the file is kept whole, its folder renamed `kept-…` in the same
+  place (matrix-rat never removes it), and you are told where. If matrix-rat is told to end while the editor is open (the terminal
   window is closed, you log out, a plain `kill`), it tells the editor the same, gives it 3
   seconds to save and end (then kills it), and ends after it, as with an editor that
   ended by itself. If you kill matrix-rat outright (`kill -9`), the temporary folder stays

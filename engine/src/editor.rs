@@ -18,7 +18,7 @@ use std::io;
 #[cfg(test)]
 pub use run::command;
 #[cfg(not(target_family = "wasm"))]
-pub use run::{Editor, command_from_env, edit, remove_leftovers};
+pub use run::{Editor, command_from_env, edit, edit_keeping, remove_leftovers};
 
 /// What to run and what to start the file with.
 #[derive(Clone, PartialEq, Eq)]
@@ -53,6 +53,9 @@ pub enum Failure {
     Exit,
     /// What the editor left is not readable text.
     Unreadable,
+    /// What the editor left is longer than is read (`run::MAX_TEXT`): not taken, and
+    /// not thrown away either (its folder is kept, see `run::edit_keeping`).
+    TooLarge,
 }
 
 impl Failure {
@@ -65,6 +68,9 @@ impl Failure {
             Failure::Launch => "Could not start the editor; the draft is as it was",
             Failure::Exit => "The editor did not end well; the draft is as it was",
             Failure::Unreadable => "Could not read what the editor left; the draft is as it was",
+            Failure::TooLarge => {
+                "What the editor left is longer than 1 MiB; your draft is as it was"
+            }
         }
     }
 }

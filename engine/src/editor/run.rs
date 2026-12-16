@@ -24,6 +24,11 @@ pub const MAX_TEXT: u64 = 1024 * 1024;
 const COMPOSE: &str = "compose-";
 /// How they start in the system's temporary folder, shared with others.
 const FALLBACK: &str = "matrix-rat-compose-";
+/// What the folders of an edit whose file was too long to read are named instead, in
+/// the same place: kept for the user, never swept.
+const KEPT: &str = "kept-";
+/// The same in the system's temporary folder.
+const FALLBACK_KEPT: &str = "matrix-rat-kept-";
 /// The file's name in its folder; `.md`, so that editors pick Markdown highlighting.
 const FILE_NAME: &str = "message.md";
 
@@ -56,6 +61,8 @@ pub struct TempFile {
     path: PathBuf,
     /// The folder made only for this file.
     own_dir: PathBuf,
+    /// Kept for the user ([`TempFile::keep`]): not removed.
+    kept: bool,
 }
 
 /// Hand-written: a path names the user's home or temporary directory.
@@ -93,6 +100,7 @@ impl TempFile {
             let temp = Self {
                 path: own_dir.join(FILE_NAME),
                 own_dir,
+                kept: false,
             };
             OpenOptions::new()
                 .write(true)
@@ -108,10 +116,35 @@ impl TempFile {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    /// Keeps the file for the user, with its folder, which is renamed in its place so
+    /// that no sweep takes it (owner-only, as it was). Returns the folder. If it cannot
+    /// be renamed it stays as it is, all the same.
+    fn keep(mut self) -> PathBuf {
+        self.kept = true;
+        let name = self
+            .own_dir
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned());
+        let renamed = name.as_deref().and_then(|name| {
+            let (prefix, kept) = if name.starts_with(FALLBACK) {
+                (FALLBACK, FALLBACK_KEPT)
+            } else {
+                (COMPOSE, KEPT)
+            };
+            let rest = name.strip_prefix(prefix)?;
+            let to = self.own_dir.with_file_name(format!("{kept}{rest}"));
+            fs::rename(&self.own_dir, &to).ok().map(|()| to)
+        });
+        renamed.unwrap_or_else(|| self.own_dir.clone())
+    }
 }
 
 impl Drop for TempFile {
     fn drop(&mut self) {
+        if self.kept {
+            return;
+        }
         // With what the editor left beside the file: its swap and backup files.
         let _ = fs::remove_dir_all(&self.own_dir);
     }
@@ -240,19 +273,42 @@ pub fn run_command(argv: &[String], file: &Path) -> io::Result<bool> {
 
 /// The whole round trip: the draft goes into a file in `dir`, `runner` runs the editor
 /// on it (see [`Editor::run`]), and what is left in the file, read up to [`MAX_TEXT`],
-/// is judged. The file is removed on every path.
+/// is judged. The file is removed, except one longer than that: see [`edit_keeping`].
 pub fn edit(
     request: &Request,
     dir: &Path,
     runner: impl FnOnce(&[String], &Path) -> io::Result<bool>,
 ) -> Outcome {
+    edit_keeping(request, dir, runner).0
+}
+
+/// [`edit`], and where a file longer than [`MAX_TEXT`] was kept. Such a file is not
+/// read, and not thrown away or cut either: the draft stays as it was
+/// ([`Failure::TooLarge`]), and the file stays with its folder, renamed so that no
+/// sweep takes it; the user is told where. An editor that could not be started left
+/// nothing to read. One that ended with an error (or was killed) did: what it saved
+/// may be all there is of what was written (C3-7).
+pub fn edit_keeping(
+    request: &Request,
+    dir: &Path,
+    runner: impl FnOnce(&[String], &Path) -> io::Result<bool>,
+) -> (Outcome, Option<PathBuf>) {
     let Ok(file) = TempFile::create(dir, &request.text) else {
-        return Outcome::Failed(Failure::TempFile);
+        return (Outcome::Failed(Failure::TempFile), None);
     };
     let ran = runner(&request.argv, file.path());
-    let left = read_at_most(file.path(), MAX_TEXT);
+    let left = match ran {
+        Ok(_) => read_at_most(file.path(), MAX_TEXT),
+        Err(_) => Err(io::Error::from(io::ErrorKind::NotFound)),
+    };
+    if left
+        .as_ref()
+        .is_err_and(|err| err.kind() == io::ErrorKind::FileTooLarge)
+    {
+        return (Outcome::Failed(Failure::TooLarge), Some(file.keep()));
+    }
     drop(file);
-    decide(&request.text, ran, left)
+    (decide(&request.text, ran, left), None)
 }
 
 #[cfg(test)]
@@ -426,19 +482,18 @@ mod tests {
         assert!(kept.path().exists());
     }
 
+    fn grow(bytes: u64) -> Vec<String> {
+        sh(&format!(
+            "head -c {bytes} /dev/zero | tr '\\000' a > \"$1\""
+        ))
+    }
+
     /// A6-10: what the editor left is read up to a limit: a file grown past it is not
     /// read into memory, and the draft stays as it was. Before, all of it was read and
     /// became the draft.
     #[test]
     fn a_file_grown_past_the_limit_is_not_read() {
         let dir = Dir::new("huge");
-        let grow = |bytes: u64| {
-            sh(&format!(
-                "head -c {bytes} /dev/zero | tr '\\000' a > \"$1\""
-            ))
-        };
-        let outcome = run("draft", grow(MAX_TEXT + 1), &dir);
-        assert_eq!(outcome, Outcome::Failed(Failure::Unreadable));
         let Outcome::Text(text) = run("draft", grow(MAX_TEXT), &dir) else {
             panic!("as much as the limit is read");
         };
@@ -452,6 +507,76 @@ mod tests {
         );
         assert_eq!(read_at_most(&file, 100).unwrap().len(), 100);
         fs::remove_file(&file).unwrap();
+    }
+
+    /// Review M4: a file grown past the limit is refused with a reason of its own, and
+    /// kept, whole, with its folder renamed so that the sweep does not take it; the
+    /// draft stays as it was. Before, it was thrown away, and the reason given was
+    /// that it could not be read.
+    #[test]
+    fn a_file_grown_past_the_limit_is_kept_and_said_so() {
+        let dir = Dir::new("kept");
+        let request = Request {
+            argv: grow(MAX_TEXT + 1),
+            text: "draft".to_owned(),
+        };
+        let (outcome, kept) = edit_keeping(&request, &dir.0, run_command);
+        assert_eq!(outcome, Outcome::Failed(Failure::TooLarge));
+        let kept = kept.expect("where it is kept");
+        assert_eq!(kept.parent(), Some(dir.0.as_path()));
+        assert!(
+            kept.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(KEPT)
+        );
+        let file = kept.join(FILE_NAME);
+        assert_eq!(fs::metadata(&file).unwrap().len(), MAX_TEXT + 1);
+        assert_eq!(
+            fs::metadata(&kept).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        remove_leftovers(&dir.0);
+        assert!(file.exists(), "not swept");
+        assert!(Failure::TooLarge.message().contains("1 MiB"));
+        // In the system's temporary folder, the same.
+        let blocker = dir.0.join("blocker");
+        fs::write(&blocker, "").unwrap();
+        let (outcome, kept) = edit_keeping(&request, &blocker.join("sub"), run_command);
+        assert_eq!(outcome, Outcome::Failed(Failure::TooLarge));
+        let kept = kept.unwrap();
+        assert!(kept.starts_with(std::env::temp_dir()));
+        assert!(
+            kept.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(FALLBACK_KEPT)
+        );
+        assert!(kept.join(FILE_NAME).exists());
+        fs::remove_dir_all(&kept).unwrap();
+    }
+
+    /// Review M4: an editor that could not be started left nothing to read, and what
+    /// is in the file is not looked at. (Before, it was read all the same: here it
+    /// would have been taken for too long, and kept.)
+    #[test]
+    fn what_an_editor_that_did_not_start_left_is_not_read() {
+        let dir = Dir::new("not-started");
+        let request = Request {
+            argv: vec!["editor".to_owned()],
+            text: "draft".to_owned(),
+        };
+        let (outcome, kept) = edit_keeping(&request, &dir.0, |_, file| {
+            fs::write(file, vec![b'a'; MAX_TEXT as usize + 1])?;
+            Err(io::Error::from(io::ErrorKind::NotFound))
+        });
+        assert_eq!(outcome, Outcome::Failed(Failure::Launch));
+        assert_eq!(kept, None);
+        assert_eq!(dir.files(), 0);
     }
 
     #[test]

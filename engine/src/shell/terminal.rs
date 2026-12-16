@@ -970,7 +970,7 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                 // A blocking child: the worker, a task of its own, goes on syncing; what it
                 // says meanwhile is held, each snapshot once, and handled when we are back.
                 let task = tokio::task::spawn_blocking(move || {
-                    crate::editor::edit(&request, &dir, |argv, file| runner.run(argv, file))
+                    crate::editor::edit_keeping(&request, &dir, |argv, file| runner.run(argv, file))
                 });
                 // Told to end meanwhile (a logout, the terminal window closed), the app
                 // tells the editor and ends after it.
@@ -991,14 +991,19 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                     &mut held_events,
                 )
                 .await;
-                let outcome = outcome.unwrap_or(crate::editor::Outcome::Failed(
-                    crate::editor::Failure::Launch,
+                let (outcome, kept) = outcome.unwrap_or((
+                    crate::editor::Outcome::Failed(crate::editor::Failure::Launch),
+                    None,
                 ));
-                let ends =
-                    external_editor::back_from_editor(&mut app, outcome, asked_to_end, || {
+                let ends = external_editor::back_from_editor(
+                    &mut app,
+                    (outcome, kept.as_deref()),
+                    asked_to_end,
+                    || {
                         absorb_reader_wake();
                         resume(&mut terminal)
-                    })?;
+                    },
+                )?;
                 if ends {
                     continue;
                 }

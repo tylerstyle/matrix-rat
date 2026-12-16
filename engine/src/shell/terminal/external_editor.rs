@@ -8,6 +8,7 @@
 //! Asked to end meanwhile (`SIGTERM`, `SIGHUP`: a logout, the terminal window closed),
 //! the app passes the signal on to the editor and ends after it ([`end_on_signal`]).
 
+use std::path::Path;
 use std::time::Duration;
 
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -64,11 +65,12 @@ pub async fn end_on_signal<T>(
 /// hung up cannot be had back, and one that is still there is left as the editor left
 /// it (it would be put back the next moment). Otherwise the terminal is taken back;
 /// the screen was cleared, so pictures are sent again when drawn, and the title from
-/// before was put back for the editor, so ours is written again too. True if the app
-/// ends.
+/// before was put back for the editor, so ours is written again too. With the outcome
+/// comes the folder where a file too long to take was kept, which the user is told
+/// (and nothing else is: it is never logged). True if the app ends.
 pub fn back_from_editor<E>(
     app: &mut App,
-    outcome: Outcome,
+    (outcome, kept): (Outcome, Option<&Path>),
     asked_to_end: bool,
     take_back: impl FnOnce() -> Result<(), E>,
 ) -> Result<bool, E> {
@@ -82,7 +84,18 @@ pub fn back_from_editor<E>(
     app.images.forget_encoded();
     app.window_title_lost();
     app.finish_editor(outcome);
+    if let Some(kept) = kept {
+        app.show_toast(kept_message(kept));
+    }
     taken_back.map(|()| false)
+}
+
+/// What the user is told of a file too long to take, kept in the folder `kept`.
+fn kept_message(kept: &Path) -> String {
+    format!(
+        "What the editor left is longer than 1 MiB; your draft is as it was. It is kept in {}",
+        kept.display()
+    )
 }
 
 /// Waits for `editor` (the external editor, on a thread of its own) and meanwhile takes
@@ -243,26 +256,57 @@ mod tests {
     fn told_to_end_the_app_ends_without_taking_the_terminal_back() {
         let mut app = App::demo();
         let mut taken_back = false;
-        let ends = back_from_editor::<()>(&mut app, Outcome::Text("kept".to_owned()), true, || {
-            taken_back = true;
-            Ok(())
-        });
+        let ends = back_from_editor::<()>(
+            &mut app,
+            (Outcome::Text("kept".to_owned()), None),
+            true,
+            || {
+                taken_back = true;
+                Ok(())
+            },
+        );
         assert_eq!(ends, Ok(true));
         assert!(!taken_back);
         assert!(app.should_quit());
         assert_eq!(app.composer.text(), "kept");
 
         let mut app = App::demo();
-        let ends = back_from_editor(&mut app, Outcome::Text("on".to_owned()), false, || {
-            taken_back = true;
-            Ok::<(), ()>(())
-        });
+        let ends = back_from_editor(
+            &mut app,
+            (Outcome::Text("on".to_owned()), None),
+            false,
+            || {
+                taken_back = true;
+                Ok::<(), ()>(())
+            },
+        );
         assert_eq!(ends, Ok(false));
         assert!(taken_back);
         assert!(!app.should_quit());
         assert_eq!(app.composer.text(), "on");
-        let failed = back_from_editor(&mut app, Outcome::Unchanged, false, || Err("gone"));
+        let failed = back_from_editor(&mut app, (Outcome::Unchanged, None), false, || Err("gone"));
         assert_eq!(failed, Err("gone"));
+    }
+
+    /// Review M4: a file too long to take leaves the draft as it was, and the user is
+    /// told why and where it is kept.
+    #[test]
+    fn the_user_is_told_where_a_file_too_long_is_kept() {
+        let mut app = App::demo();
+        app.composer.insert("draft");
+        let draft = app.composer.text().to_owned();
+        let kept = std::path::Path::new("/run/user/1000/matrix-rat/p-compose/kept-0f");
+        let ends = back_from_editor(
+            &mut app,
+            (Outcome::Failed(Failure::TooLarge), Some(kept)),
+            false,
+            || Ok::<(), ()>(()),
+        );
+        assert_eq!(ends, Ok(false));
+        assert_eq!(app.composer.text(), draft);
+        let (toast, _) = app.toast.clone().expect("a toast");
+        assert!(toast.contains("longer than 1 MiB"), "{toast}");
+        assert!(toast.contains("kept-0f"), "{toast}");
     }
 
     /// Without a signal the round trip is the editor's alone.
