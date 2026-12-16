@@ -178,7 +178,10 @@ impl Item {
             Some(date) => {
                 let style = match dates.style {
                     DateStyle::Off => DateStyle::DayMonth,
-                    style => style,
+                    style @ (DateStyle::DayMonth
+                    | DateStyle::Dotted
+                    | DateStyle::Iso
+                    | DateStyle::Us) => style,
                 };
                 style
                     .date(date, dates.today)
