@@ -160,8 +160,18 @@ impl Tools {
     }
 
     fn run(&self, argv: &[&str], max: u64, deadline: Instant) -> Ran {
+        match self.start(argv) {
+            // Ended when dropped, after this.
+            Ok(mut running) => running.collect(max, deadline),
+            Err(ran) => ran,
+        }
+    }
+
+    /// Starts `argv` (unless the app is ending), with nothing passed to it and what it
+    /// says about errors going nowhere.
+    fn start(&self, argv: &[&str]) -> Result<Running<'_>, Ran> {
         let Some((program, args)) = argv.split_first() else {
-            return Ran::Failed;
+            return Err(Ran::Failed);
         };
         let mut command = Command::new(program);
         command
@@ -174,12 +184,12 @@ impl Tools {
         // after (it is killed).
         let mut state = self.state();
         if state.closed {
-            return Ran::Failed;
+            return Err(Ran::Failed);
         }
-        let mut child = match command.spawn() {
+        let child = match command.spawn() {
             Ok(child) => child,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ran::Missing,
-            Err(_) => return Ran::Failed,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Err(Ran::Missing),
+            Err(_) => return Err(Ran::Failed),
         };
         let key = state.next;
         state.next += 1;
@@ -190,15 +200,13 @@ impl Tools {
             state.running.push((key, group));
         }
         drop(state);
-        let mut running = Running {
+        Ok(Running {
             tools: self,
             key,
             group,
+            child,
             status: None,
-        };
-        let ran = running.collect(&mut child, max, deadline);
-        running.end(&mut child);
-        ran
+        })
     }
 }
 
@@ -230,14 +238,22 @@ fn in_a_group_of_its_own(command: &mut Command) {
     }
 }
 
-/// A started tool, until it is waited for.
+/// A started tool. However it is left (a panic too), it does not outlive this: see
+/// [`Running::end`].
 struct Running<'a> {
     tools: &'a Tools,
     key: u64,
     /// Its process group, numbered as itself; `None` if its number could not be one.
     group: Option<libc::pid_t>,
+    child: Child,
     /// How it ended, once it was waited for: its number may be another's from then.
     status: Option<io::Result<ExitStatus>>,
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.end();
+    }
 }
 
 impl Running<'_> {
@@ -252,13 +268,13 @@ impl Running<'_> {
 
     /// Whether the tool has ended, without waiting for it. Once it has, it is no longer
     /// killed when the app ends, and what it started and left behind is killed now.
-    fn ended(&mut self, child: &mut Child) -> bool {
+    fn ended(&mut self) -> bool {
         if self.status.is_some() {
             return true;
         }
         // Under the lock: `close` never signals the number of a tool waited for.
         let mut state = self.tools.state();
-        let status = match child.try_wait() {
+        let status = match self.child.try_wait() {
             Ok(None) => return false,
             Ok(Some(status)) => Ok(status),
             Err(err) => Err(err),
@@ -281,17 +297,17 @@ impl Running<'_> {
         clippy::disallowed_methods,
         reason = "the tool was killed the line before, so reaping it does not wait; and this runs inside spawn_blocking"
     )]
-    fn end(&mut self, child: &mut Child) {
+    fn end(&mut self) {
         if self.status.is_some() {
             return;
         }
         self.kill();
-        let _ = child.kill();
+        let _ = self.child.kill();
         {
             let mut state = self.tools.state();
             state.running.retain(|(running, _)| *running != self.key);
         }
-        self.status = Some(child.wait());
+        self.status = Some(self.child.wait());
     }
 
     /// Reads what the tool writes and waits for its end, within the limits. The end of
@@ -301,8 +317,8 @@ impl Running<'_> {
         clippy::disallowed_methods,
         reason = "short naps up to the caller's deadline, never longer"
     )]
-    fn collect(&mut self, child: &mut Child, max: u64, deadline: Instant) -> Ran {
-        let Some(mut out) = child.stdout.take() else {
+    fn collect(&mut self, max: u64, deadline: Instant) -> Ran {
+        let Some(mut out) = self.child.stdout.take() else {
             return Ran::Failed;
         };
         let mut bytes = Vec::new();
@@ -310,7 +326,7 @@ impl Running<'_> {
         // Reading stops here: the deadline, or a moment after the tool's end.
         let mut until = deadline;
         loop {
-            if self.status.is_none() && self.ended(child) {
+            if self.status.is_none() && self.ended() {
                 until = until.min(Instant::now() + READ_GRACE);
             }
             let left = until.saturating_duration_since(Instant::now());
@@ -353,7 +369,7 @@ impl Running<'_> {
         }
         // All of it was read; the tool has to end too, in the time that is left.
         loop {
-            if self.ended(child) {
+            if self.ended() {
                 break;
             }
             if Instant::now() >= deadline {
@@ -877,6 +893,26 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         assert_eq!(OWN.run(&["sh", "-c", &script], 100, deadline), Ran::Failed);
         assert!(!mark.exists(), "nothing started");
+    }
+
+    /// Review L4: a started tool that is let go of, however (a panic in the reading
+    /// too), is killed and waited for, and taken off the list of tools running.
+    /// Before, only the normal way ended it: it ran on, and stayed listed.
+    #[test]
+    fn a_tool_let_go_of_is_ended() {
+        static OWN: Tools = Tools::new();
+        let dir = Scratch::new("clip-drop");
+        let pid = dir.0.join("pid");
+        let script = format!("echo $$ > '{}'; exec sleep 30", pid.display());
+        let running = OWN.start(&["sh", "-c", &script]).unwrap();
+        let pid = number(&pid);
+        assert_eq!(OWN.state().running.len(), 1);
+        drop(running);
+        assert!(OWN.state().running.is_empty());
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "killed and waited for"
+        );
     }
 
     /// A6-14: the pictures a killed run left are swept, by our names only.
