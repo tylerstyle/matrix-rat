@@ -1446,6 +1446,16 @@ class PrecompressTests(unittest.TestCase):
         data = post_build.resolve_syntaxes_packdump(REPO_ROOT, {})
         self.assertGreater(len(data), 200_000)
 
+    def test_checks_workflow_fetches_crates_before_these_tests(self) -> None:
+        # The test above reads syntect's sources; in CI, builder's cargo home is empty
+        # until something fetches them (1.7.0's first push failed here).
+        workflow = (REPO_ROOT / ".forgejo" / "workflows" / "checks.yml").read_text(encoding="utf-8")
+        tests_at = workflow.find("python3 -I -B web/tools/test_tools.py")
+        self.assertNotEqual(tests_at, -1)
+        step_at = workflow.rfind("- name:", 0, tests_at)
+        fetch_at = workflow.find("as-builder.sh cargo fetch --locked", step_at)
+        self.assertTrue(0 <= fetch_at < tests_at, "no `cargo fetch --locked` before the tool tests")
+
 
 if __name__ == "__main__":
     unittest.main()
