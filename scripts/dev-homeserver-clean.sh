@@ -5,8 +5,10 @@
 # message slow to send, and the tests begin to time out.
 #
 # Removes all devices of the test users except the one this script logs in with (which
-# it logs out at the end), and leaves and forgets every room that is not the shared
-# "Test Lounge". On a new server (a fresh data folder) it first registers the test users
+# it logs out at the end), leaves and forgets every room that is not the shared
+# "Test Lounge", and turns down every invitation still waiting (a run of the agent's
+# server test leaves one; piled up, they push the lounge off the first screen of the
+# browser's checks). On a new server (a fresh data folder) it first registers the test users
 # the tests log in as (alice and bob, with the registration token) and makes the shared
 # "Test Lounge" (a public room of alice's that bob joins), which some tests wait for.
 # It also takes away their key backup and secret storage (recovery), as a new server has
@@ -145,7 +147,33 @@ for user in ("alice", "bob"):
         if not storage:
             print(f"{user}: could not reset the secret storage ({status})")
 
+    # Invitations still waiting: a minimal sync names them (no timeline, no state), and
+    # leaving one turns it down. Several syncs at most, as a big pile may come in parts.
+    declined = 0
+    no_events = {"limit": 0}
+    sync_filter = json.dumps({"presence": {"types": []}, "account_data": {"types": []},
+        "room": {"timeline": no_events, "state": {"types": []}, "ephemeral": {"types": []},
+                 "account_data": {"types": []}, "include_leave": False}})
+    for _ in range(5):
+        status, synced = call("GET", "/_matrix/client/v3/sync?timeout=0&filter="
+                              + urllib.parse.quote(sync_filter, safe=""), token)
+        invited = [room for room in
+                   (synced.get("rooms", {}).get("invite", {}) if status == 200 else {})
+                   if room != lounge]
+        if not invited:
+            break
+        turned_down = 0
+        for room in invited:
+            status, _ = call("POST", f"/_matrix/client/v3/rooms/{q(room)}/leave", token, {})
+            if status == 200:
+                call("POST", f"/_matrix/client/v3/rooms/{q(room)}/forget", token, {})
+                turned_down += 1
+        declined += turned_down
+        if turned_down == 0:
+            break
+
     call("POST", "/_matrix/client/v3/logout", token, {})
     print(f"{user}: removed {removed} of {len(stale)} stale devices, left {left} rooms, "
+          f"turned down {declined} invitation(s), "
           f"removed {backups} key backup(s){', reset the secret storage' if storage else ''}")
 PY
