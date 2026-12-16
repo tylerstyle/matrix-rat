@@ -2836,8 +2836,7 @@ impl Shell {
                 shell.pump_avatar_downscale_queue();
                 return;
             }
-            let result =
-                bitmaps::downscale_avatar_bytes(job.bytes, job.mime, job.original).await;
+            let result = bitmaps::downscale_avatar_bytes(job.bytes, job.mime, job.original).await;
             let Some(shell) = weak.upgrade() else {
                 return;
             };

@@ -1490,7 +1490,10 @@ impl WebmOpusStream {
             StreamState::TopLevel => {
                 // Only salvage a truncated top-level header (never a truncated EBML body).
                 self.buf.is_empty()
-                    || matches!(read_element_header_checked(&self.buf, 0), Err(ReadErr::Truncated))
+                    || matches!(
+                        read_element_header_checked(&self.buf, 0),
+                        Err(ReadErr::Truncated)
+                    )
             }
             StreamState::Segment { .. } | StreamState::Cluster { .. } => true,
             StreamState::Skipping { return_state, .. } => match return_state {
@@ -1535,7 +1538,8 @@ impl WebmOpusStream {
                     }
                 }
                 StreamState::TopLevel => {
-                    let Some((id, size, payload_start)) = read_scoped_header(&self.buf, *pos, None)?
+                    let Some((id, size, payload_start)) =
+                        read_scoped_header(&self.buf, *pos, None)?
                     else {
                         return Ok(());
                     };
@@ -1544,7 +1548,9 @@ impl WebmOpusStream {
                             let len = size
                                 .and_then(|n| usize::try_from(n).ok())
                                 .ok_or(RemuxError::Malformed)?;
-                            let end = payload_start.checked_add(len).ok_or(RemuxError::Malformed)?;
+                            let end = payload_start
+                                .checked_add(len)
+                                .ok_or(RemuxError::Malformed)?;
                             if end > self.buf.len() {
                                 return Ok(());
                             }
@@ -1610,9 +1616,8 @@ impl WebmOpusStream {
                                 Some(len) => {
                                     let _ =
                                         usize::try_from(len).map_err(|_| RemuxError::Malformed)?;
-                                    let total = header_len
-                                        .checked_add(len)
-                                        .ok_or(RemuxError::Malformed)?;
+                                    let total =
+                                        header_len.checked_add(len).ok_or(RemuxError::Malformed)?;
                                     if remaining.is_some_and(|r| total > r) {
                                         return Err(RemuxError::Malformed);
                                     }
@@ -1635,9 +1640,8 @@ impl WebmOpusStream {
                                 Some(len) => {
                                     let _ =
                                         usize::try_from(len).map_err(|_| RemuxError::Malformed)?;
-                                    let total = header_len
-                                        .checked_add(len)
-                                        .ok_or(RemuxError::Malformed)?;
+                                    let total =
+                                        header_len.checked_add(len).ok_or(RemuxError::Malformed)?;
                                     if remaining.is_some_and(|r| total > r) {
                                         return Err(RemuxError::Malformed);
                                     }
@@ -1654,9 +1658,7 @@ impl WebmOpusStream {
                         _ => {
                             let len = size.ok_or(RemuxError::Malformed)?;
                             let _ = usize::try_from(len).map_err(|_| RemuxError::Malformed)?;
-                            let total = header_len
-                                .checked_add(len)
-                                .ok_or(RemuxError::Malformed)?;
+                            let total = header_len.checked_add(len).ok_or(RemuxError::Malformed)?;
                             if remaining.is_some_and(|r| total > r) {
                                 return Err(RemuxError::Malformed);
                             }
@@ -1704,9 +1706,7 @@ impl WebmOpusStream {
                     let header_len = (payload_start - *pos) as u64;
                     let len = size.ok_or(RemuxError::Malformed)?;
                     let len_usize = usize::try_from(len).map_err(|_| RemuxError::Malformed)?;
-                    let total = header_len
-                        .checked_add(len)
-                        .ok_or(RemuxError::Malformed)?;
+                    let total = header_len.checked_add(len).ok_or(RemuxError::Malformed)?;
                     if active_rem.is_some_and(|r| total > r) {
                         return Err(RemuxError::Malformed);
                     }
@@ -1812,9 +1812,7 @@ impl WebmOpusStream {
                     let header_len = (payload_start - *pos) as u64;
                     let len = size.ok_or(RemuxError::Malformed)?;
                     let len_usize = usize::try_from(len).map_err(|_| RemuxError::Malformed)?;
-                    let total = header_len
-                        .checked_add(len)
-                        .ok_or(RemuxError::Malformed)?;
+                    let total = header_len.checked_add(len).ok_or(RemuxError::Malformed)?;
                     if active_rem.is_some_and(|r| total > r) {
                         return Err(RemuxError::Malformed);
                     }
@@ -2475,7 +2473,8 @@ a3100000528200f000789c52f77d1ee385d4a6929d1573ca39982d31ca153ee7d6877e170face4ec
         for (name, webm) in &fixtures {
             let expected = remux_bounded(webm, DEFAULT_MAX_OUTPUT).expect(name);
             for chunk_size in [1usize, 3, 7, 19, 64, 256, webm.len()] {
-                let mut stream = WebmOpusStream::new(DEFAULT_MAX_OUTPUT, DEFAULT_MAX_OUTPUT, webm.len());
+                let mut stream =
+                    WebmOpusStream::new(DEFAULT_MAX_OUTPUT, DEFAULT_MAX_OUTPUT, webm.len());
                 for chunk in webm.chunks(chunk_size) {
                     stream.push(chunk).expect(name);
                 }
@@ -2491,13 +2490,15 @@ a3100000528200f000789c52f77d1ee385d4a6929d1573ca39982d31ca153ee7d6877e170face4ec
             let truncated = &webm[..webm.len() - 5];
             let expected_salvage =
                 remux_salvage_bounded(truncated, DEFAULT_MAX_OUTPUT).expect(name);
-            let mut strict = WebmOpusStream::new(DEFAULT_MAX_OUTPUT, DEFAULT_MAX_OUTPUT, truncated.len());
+            let mut strict =
+                WebmOpusStream::new(DEFAULT_MAX_OUTPUT, DEFAULT_MAX_OUTPUT, truncated.len());
             for chunk in truncated.chunks(13) {
                 strict.push(chunk).expect(name);
             }
             assert_eq!(strict.finish(false).unwrap_err(), RemuxError::Malformed);
 
-            let mut salvage = WebmOpusStream::new(DEFAULT_MAX_OUTPUT, DEFAULT_MAX_OUTPUT, truncated.len());
+            let mut salvage =
+                WebmOpusStream::new(DEFAULT_MAX_OUTPUT, DEFAULT_MAX_OUTPUT, truncated.len());
             for chunk in truncated.chunks(13) {
                 salvage.push(chunk).expect(name);
             }

@@ -14704,12 +14704,10 @@ mod tests {
         };
         let scope = ("!hidden-room:example.org".to_owned(), None);
         let caption = crate::format::parse("my private draft about the garden");
-        app.start_big_uploads(
-            &scope,
-            &[film.clone(), film],
-            Some(caption),
-            Some("$launch".into()),
-        );
+        app.queue_big_upload(&scope, &film, Some(caption), Some("$launch".into()), None);
+        app.queue_big_upload(&scope, &film, None, None, None);
+        app.pump_big_uploads();
+        app.show_big_uploads();
         app.on_big_upload(crate::matrix::BigUploadUpdate {
             upload: 2,
             attempt: 1,
@@ -15604,7 +15602,7 @@ mod tests {
         assert!(!app.rooms[3].messages.is_empty());
 
         // Jumping to another room via `switch_room_state` also evicts past the cap.
-        app.switch_room_state(0);
+        app.switch_room_state(0, true);
         app.rooms[0].messages = msg(0);
         // Active is 0, history tail is 5, 4, 3 -> keep {0, 5, 4}; room 3 gets evicted.
         assert!(!app.rooms[0].messages.is_empty());

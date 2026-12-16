@@ -546,8 +546,19 @@ mod tests {
             "later.mp4 is too large: 102 MB, the server takes up to 50 MB"
         );
         // A server that takes more than the browser sends: the browser's limit holds.
+        // Because big uploads run one at a time (`H3-1`), `later.mp4` queues until
+        // `film.mp4` completes and then starts immediately.
         app.attach.limit = Some(4 * LARGE_FILE);
         key(&mut app, KeyCode::Enter);
+        assert!(app.attachments().is_empty());
+        assert_eq!(started(&commands(&mut receiver)), 0);
+        app.on_matrix(crate::matrix::MatrixEvent::BigUpload(
+            crate::matrix::BigUploadUpdate {
+                upload: 1,
+                attempt: 1,
+                state: crate::matrix::BigUploadState::Sent,
+            },
+        ));
         assert_eq!(started(&commands(&mut receiver)), 1, "{}", toast(&app));
     }
 
@@ -1006,29 +1017,18 @@ mod tests {
         own_profile(&mut app);
         assert!(app.picking_avatar());
         // Busy OwnProfile -> not accepting avatar picks.
-        own_profile(&mut app).busy = Some("Saving…".to_owned());
+        own_profile(&mut app).busy = Some("Saving…");
         assert!(!app.picking_avatar());
         app.modal = None;
 
         // RoomInfo on main overview -> not avatar.
-        let mut info = crate::manage::RoomInfoPopup::new(
-            "!a".to_owned(),
-            "Alpha".to_owned(),
-            crate::model::RoomKind::Room,
-            false,
-            false,
-        );
-        app.modal = Some(Modal::RoomInfo(Box::new(info.clone())));
+        let info = InfoPopup::new("!a", "Alpha", RoomKind::Room);
+        app.modal = Some(Modal::RoomInfo(Box::new(info)));
         assert!(!app.picking_avatar());
+        app.modal = None;
 
         // RoomInfo on Picture subview (idle) -> avatar.
-        info.setting_view = Some(SettingSubview::Picture {
-            avatar_url: None,
-            field: crate::lineedit::LineEdit::default(),
-            avatar_file: None,
-            can_change: true,
-        });
-        app.modal = Some(Modal::RoomInfo(Box::new(info.clone())));
+        picture_view(&mut app);
         assert!(app.picking_avatar());
         // Verify on_files routes a valid image into the room picture field (not composer).
         let img = png(8, 8);
@@ -1036,8 +1036,7 @@ mod tests {
         assert!(app.attachments().is_empty());
 
         // RoomInfo on Picture subview while busy -> not accepting picks.
-        info.busy = Some("Uploading…".to_owned());
-        app.modal = Some(Modal::RoomInfo(Box::new(info)));
+        picture_view(&mut app).busy = Some("Uploading…");
         assert!(!app.picking_avatar());
     }
 }

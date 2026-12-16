@@ -1136,7 +1136,7 @@ mod tests {
             None,
             None,
         );
-        let source = MediaSource::Plain(mxc_uri!("mxc://example.org/heic").to_owned());
+        let source = MediaSource::Plain(OwnedMxcUri::from("mxc://example.org/heic"));
         match message_type(&big, size, source, None, None) {
             MessageType::Image(img) => {
                 let info = img.info.as_deref().expect("image info present");
@@ -1708,6 +1708,7 @@ mod tests {
         let video = BigFile {
             name: "clip.mp4".into(),
             mime: "video/mp4".into(),
+            is_image: false,
             picture: None,
             video: Some(upload::Video {
                 width: 1920,
@@ -1763,6 +1764,7 @@ mod tests {
         let spilled_photo = BigFile {
             name: "holiday.png".into(),
             mime: "image/png".into(),
+            is_image: true,
             picture: Some(crate::upload::Picture {
                 width: 1600,
                 height: 1200,

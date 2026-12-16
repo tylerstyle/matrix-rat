@@ -1158,7 +1158,10 @@ mod tests {
         host.on_browser_avatar_failed(42);
         consecutive_failures += 1;
         let wait2 = 1u64 << (consecutive_failures - 1);
-        assert!(wait2 > wait1, "second wait ({wait2}s) must exceed first ({wait1}s)");
+        assert!(
+            wait2 > wait1,
+            "second wait ({wait2}s) must exceed first ({wait1}s)"
+        );
         assert_eq!(host.failed, vec![42, 42]);
 
         // Once a retry actually fires `load`, host resets backoff.

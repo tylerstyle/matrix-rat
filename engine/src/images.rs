@@ -124,6 +124,7 @@ impl DecodeLimits {
     /// Browser header limits for avatars (`images H1`): prevents multi-hundred-megabyte
     /// decompression bombs (e.g. a 7000×7000 PNG) when a server omits thumbnails while
     /// still accepting un-thumbnailed phone/desktop profile photos up to 4096 px / 4 MP.
+    #[cfg(any(target_family = "wasm", test))]
     pub const BROWSER_AVATAR: Self = Self {
         max_side: 4096,
         max_pixels: 4_194_304,
@@ -190,14 +191,15 @@ pub fn check_browser_avatar_header(bytes: &[u8]) -> Result<BrowserImageHeader, S
 /// before `IDAT`. Used to freeze animated PNG avatars to frame 0 (`images L5`).
 pub fn is_animated_png(bytes: &[u8]) -> bool {
     const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
-    if bytes.len() < 8 || &bytes[..8] != PNG_SIG {
+    if bytes.get(..8) != Some(PNG_SIG.as_slice()) {
         return false;
     }
     let mut pos = 8usize;
-    while pos.saturating_add(12) <= bytes.len() {
-        let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
-            as usize;
-        let kind = &bytes[pos + 4..pos + 8];
+    while let Some(header) = bytes.get(pos..pos.saturating_add(8)) {
+        let Some((len_bytes, kind)) = header.split_first_chunk::<4>() else {
+            return false;
+        };
+        let len = u32::from_be_bytes(*len_bytes) as usize;
         if kind == b"acTL" {
             return true;
         }
@@ -234,20 +236,19 @@ fn check_browser_header_with_limits(
         clippy::wildcard_enum_match_arm,
         reason = "foreign #[non_exhaustive] imagesize::ImageType"
     )]
-    let mime = match kind {
-        imagesize::ImageType::Png => "image/png",
-        imagesize::ImageType::Jpeg => "image/jpeg",
-        imagesize::ImageType::Gif => "image/gif",
-        imagesize::ImageType::Webp => "image/webp",
-        imagesize::ImageType::Bmp => "image/bmp",
-        imagesize::ImageType::Heif(imagesize::Compression::Av1) => "image/avif",
-        imagesize::ImageType::Heif(imagesize::Compression::Hevc | imagesize::Compression::Jpeg)
-            if allow_heif =>
-        {
-            "image/heif"
-        }
-        _ => return Err("not a picture this app can read".to_owned()),
-    };
+    let mime =
+        match kind {
+            imagesize::ImageType::Png => "image/png",
+            imagesize::ImageType::Jpeg => "image/jpeg",
+            imagesize::ImageType::Gif => "image/gif",
+            imagesize::ImageType::Webp => "image/webp",
+            imagesize::ImageType::Bmp => "image/bmp",
+            imagesize::ImageType::Heif(imagesize::Compression::Av1) => "image/avif",
+            imagesize::ImageType::Heif(
+                imagesize::Compression::Hevc | imagesize::Compression::Jpeg,
+            ) if allow_heif => "image/heif",
+            _ => return Err("not a picture this app can read".to_owned()),
+        };
 
     let swaps_axes = if matches!(kind, imagesize::ImageType::Jpeg) {
         jpeg_header_exif_swaps(bytes)?

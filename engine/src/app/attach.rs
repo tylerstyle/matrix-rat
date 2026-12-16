@@ -697,7 +697,8 @@ impl App {
                     let cap = next_caption.take();
                     let rep = next_reply.take();
                     first_group = false;
-                    if let Some(id) = self.queue_big_upload(&scope, &files[idx], cap, rep, last_send)
+                    if let Some(id) =
+                        self.queue_big_upload(&scope, &files[idx], cap, rep, last_send)
                     {
                         last_upload = Some(id);
                     }
@@ -1887,8 +1888,10 @@ mod tests {
 
     #[test]
     fn picking_same_file_twice_is_caught_even_after_spilling_to_picked() {
+        use crate::files::PickedFile;
+
         let (mut app, _) = connected();
-        app.set_platform(crate::platform::Platform::BrowserDesktop);
+        app.set_platform(crate::platform::Platform::Browser);
 
         // First pick fits in memory as Source::Bytes (12 MB).
         let size = 12_000_000u64;
@@ -1914,11 +1917,7 @@ mod tests {
             size,
         };
         assert_eq!(app.attach_files(vec![spilled_dup]), 0);
-        assert!(
-            toast(&app).contains("already attached"),
-            "{}",
-            toast(&app)
-        );
+        assert!(toast(&app).contains("already attached"), "{}", toast(&app));
 
         // Two spilled picks with same name, size, and last_modified -> caught.
         let video_a = Chosen {

@@ -109,6 +109,7 @@ pub(super) struct ByteBudget {
 impl ByteBudget {
     const MIB: u64 = 1024 * 1024;
 
+    #[cfg(any(target_family = "wasm", test))]
     pub(super) fn new(total_mib: u32) -> Self {
         let total = total_mib.max(1);
         Self {
@@ -883,8 +884,7 @@ async fn load_browser(
     max_pixels: Option<(u32, u32)>,
     budget: Option<&ByteBudget>,
 ) -> Result<BrowserImagePayload, String> {
-    let bytes =
-        download_for_budgeted(client, media, size, full, true, max_pixels, budget).await?;
+    let bytes = download_for_budgeted(client, media, size, full, true, max_pixels, budget).await?;
     let header = images::check_browser_bitmap_header(&bytes)?;
     let ceiling = max_pixels.unwrap_or_else(|| images::browser_bitmap_target(full));
     let target = images::fit_within(header.oriented_dimensions, ceiling);
@@ -1655,19 +1655,6 @@ async fn decrypt_media(ciphertext: Vec<u8>, info: MediaEncryptionInfo) -> Result
     Ok(state.finish())
 }
 
-/// A small version if there is one (unless the whole file is wanted), else the file.
-/// Sizes stated by the sender only decide what is tried first; what bounds a transfer
-/// is always the count of bytes actually received.
-#[cfg(test)]
-async fn download(
-    client: &Client,
-    media: &MediaRef,
-    size: Option<u64>,
-    full: bool,
-) -> Result<Vec<u8>, String> {
-    download_for(client, media, size, full, false, None).await
-}
-
 #[cfg(test)]
 async fn download_for(
     client: &Client,
@@ -1958,32 +1945,39 @@ mod tests {
         let client = serve(sent.clone()).await;
         let url = |name: &str| client.homeserver().join(name).unwrap();
 
-        let small = bounded_get(&client, url("small"), false, LIMIT).await;
+        let small = bounded_get(&client, url("small"), false, LIMIT, None).await;
         assert_eq!(small, Ok(Some(b"hello".to_vec())));
         // Exactly at the limit is fine, one byte less of a limit is not.
-        assert!(bounded_get(&client, url("small"), false, 5).await.is_ok());
-        let tight = bounded_get(&client, url("small"), false, 4).await;
+        assert!(
+            bounded_get(&client, url("small"), false, 5, None)
+                .await
+                .is_ok()
+        );
+        let tight = bounded_get(&client, url("small"), false, 4, None).await;
         assert_eq!(tight, Err(Refused::TooLarge(Some(5))));
 
         // A stated size above the limit is refused before the body.
-        let declared = bounded_get(&client, url("declared"), false, LIMIT).await;
+        let declared = bounded_get(&client, url("declared"), false, LIMIT, None).await;
         assert_eq!(declared, Err(Refused::TooLarge(Some(999_999_999))));
 
         // No stated size: given up as soon as the limit is passed. The server was
         // ready to send 256 MB; it got rid of little more than the limit plus what
         // fits into the buffers of the connection.
-        let endless = bounded_get(&client, url("endless"), false, LIMIT).await;
+        let endless = bounded_get(&client, url("endless"), false, LIMIT, None).await;
         assert_eq!(endless, Err(Refused::TooLarge(None)));
         tokio::time::sleep(Duration::from_millis(300)).await;
         let sent = sent.load(Ordering::SeqCst);
         assert!((LIMIT..32 * LIMIT).contains(&sent), "{sent}");
 
         // An address the server does not know: try the older one, or give up.
-        assert_eq!(bounded_get(&client, url("x"), true, LIMIT).await, Ok(None));
-        let missing = bounded_get(&client, url("x"), false, LIMIT).await;
+        assert_eq!(
+            bounded_get(&client, url("x"), true, LIMIT, None).await,
+            Ok(None)
+        );
+        let missing = bounded_get(&client, url("x"), false, LIMIT, None).await;
         assert_eq!(missing, Err(Refused::Failed));
         // Not logged in, so there is no token to send.
-        let denied = bounded_get(&client, url("token"), true, LIMIT).await;
+        let denied = bounded_get(&client, url("token"), true, LIMIT, None).await;
         assert_eq!(denied, Err(Refused::Failed));
 
         assert_eq!(
@@ -2292,15 +2286,30 @@ mod tests {
     fn budget_reservation_uses_declared_size_with_mib_ceiling_and_cap_fallback() {
         let mib = ByteBudget::MIB;
         // 15 KiB voice note reserves 15 KiB (1 MiB permit) and caps transfer at 1 MiB.
-        assert_eq!(budget_reservation(Some(15_000), audio::MAX_FILE), (15_000, mib));
+        assert_eq!(
+            budget_reservation(Some(15_000), audio::MAX_FILE),
+            (15_000, mib)
+        );
         // 3.2 MiB photo reserves 3.2 MiB (4 MiB permits) and caps transfer at 4 MiB.
         let photo = 3 * mib + 200_000;
-        assert_eq!(budget_reservation(Some(photo), MAX_DOWNLOAD), (photo, 4 * mib));
+        assert_eq!(
+            budget_reservation(Some(photo), MAX_DOWNLOAD),
+            (photo, 4 * mib)
+        );
         // Declared larger than cap clamps to cap.
-        assert_eq!(budget_reservation(Some(200_000_000), MAX_DOWNLOAD), (MAX_DOWNLOAD, MAX_DOWNLOAD));
+        assert_eq!(
+            budget_reservation(Some(200_000_000), MAX_DOWNLOAD),
+            (MAX_DOWNLOAD, MAX_DOWNLOAD)
+        );
         // Unknown size falls back to cap.
-        assert_eq!(budget_reservation(None, MAX_DOWNLOAD), (MAX_DOWNLOAD, MAX_DOWNLOAD));
-        assert_eq!(budget_reservation(None, audio::MAX_FILE), (audio::MAX_FILE, audio::MAX_FILE));
+        assert_eq!(
+            budget_reservation(None, MAX_DOWNLOAD),
+            (MAX_DOWNLOAD, MAX_DOWNLOAD)
+        );
+        assert_eq!(
+            budget_reservation(None, audio::MAX_FILE),
+            (audio::MAX_FILE, audio::MAX_FILE)
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2341,6 +2350,7 @@ mod tests {
         let att = |key: &str| Attachment {
             key: key.to_owned(),
             name: "sample.png".to_owned(),
+            kind: crate::model::MediaKind::File,
             source: Box::new(src.clone()),
             size: Some(png.len() as u64),
             mime: Some("image/png".to_owned()),
@@ -2359,17 +2369,23 @@ mod tests {
             true,
             None,
         );
-        media.save(att("save-1"), SaveTo::Download, false, Some(files::LARGE_FILE));
+        media.save(
+            att("save-1"),
+            SaveTo::Download,
+            false,
+            Some(files::LARGE_FILE),
+        );
         media.fetch_audio(1, att("audio-1"), None);
         media.fetch_video(2, att("video-1"), files::LARGE_FILE);
         let fwd_client = client.clone();
         let fwd_src = src.clone();
         let fwd_budget = media.budget_handle();
+        let png_len = png.len() as u64;
         let fwd_task = tokio::spawn(async move {
             download_for_forward(
                 &fwd_client,
                 &fwd_src,
-                Some(png.len() as u64),
+                Some(png_len),
                 files::BIG_FILE,
                 Duration::from_secs(5),
                 fwd_budget.as_ref(),
@@ -2385,7 +2401,10 @@ mod tests {
                 .is_err(),
             "a media transfer bypassed the shared ByteBudget"
         );
-        assert!(!fwd_task.is_finished(), "forward bypassed the shared ByteBudget");
+        assert!(
+            !fwd_task.is_finished(),
+            "forward bypassed the shared ByteBudget"
+        );
 
         // Release the budget: every queued transfer must now succeed cleanly (M-1:
         // waiting on the budget did not fail or trip a timeout).
@@ -2402,7 +2421,7 @@ mod tests {
                 .unwrap();
             match ev {
                 MatrixEvent::Image { key, result, .. } if key == "pic-1" => {
-                    assert!(result.is_ok(), "queued picture failed: {result:?}");
+                    assert!(result.is_ok(), "queued picture failed: {:?}", result.err());
                     saw_pic = true;
                 }
                 MatrixEvent::FileSaved { key, result, .. } if key == "save-1" => {
@@ -2443,12 +2462,18 @@ mod tests {
         let huge = |key: &str| Attachment {
             key: key.to_owned(),
             name: "huge.bin".to_owned(),
+            kind: crate::model::MediaKind::File,
             source: Box::new(src.clone()),
             size: Some(300_000_000),
             mime: None,
             audio: None,
         };
-        media.save(huge("s-big"), SaveTo::Download, false, Some(files::LARGE_FILE));
+        media.save(
+            huge("s-big"),
+            SaveTo::Download,
+            false,
+            Some(files::LARGE_FILE),
+        );
         media.fetch_audio(10, huge("a-big"), None);
         media.fetch_video(11, huge("v-big"), files::LARGE_FILE);
         assert!(matches!(
@@ -2475,7 +2500,10 @@ mod tests {
                     result: Err(crate::video::FetchError::TooLarge),
                     ..
                 } => {}
-                other => panic!("expected immediate oversize rejection, got {}", other.describe()),
+                other => panic!(
+                    "expected immediate oversize rejection, got {}",
+                    other.describe()
+                ),
             }
         }
         drop(exclusive);
@@ -2485,12 +2513,18 @@ mod tests {
         let liar = |key: &str| Attachment {
             key: key.to_owned(),
             name: "liar.ogg".to_owned(),
+            kind: crate::model::MediaKind::File,
             source: Box::new(src.clone()),
             size: Some(15_000),
             mime: Some("audio/ogg".to_owned()),
             audio: None,
         };
-        media.save(liar("s-liar"), SaveTo::Download, false, Some(files::LARGE_FILE));
+        media.save(
+            liar("s-liar"),
+            SaveTo::Download,
+            false,
+            Some(files::LARGE_FILE),
+        );
         media.fetch_audio(20, liar("a-liar"), None);
         media.fetch_video(21, liar("v-liar"), files::LARGE_FILE);
         assert!(matches!(
@@ -2511,17 +2545,24 @@ mod tests {
                 .unwrap()
                 .unwrap();
             match ev {
-                MatrixEvent::FileSaved { result: Err(msg), .. } => {
+                MatrixEvent::FileSaved {
+                    result: Err(msg), ..
+                } => {
                     assert!(msg.contains("too large"), "unexpected save err: {msg}");
                 }
-                MatrixEvent::AudioFetched { result: Err(msg), .. } => {
+                MatrixEvent::AudioFetched {
+                    result: Err(msg), ..
+                } => {
                     assert!(msg.contains("too large"), "unexpected audio err: {msg}");
                 }
                 MatrixEvent::VideoFetched {
                     result: Err(crate::video::FetchError::TooLarge),
                     ..
                 } => {}
-                other => panic!("expected under-declared rejection, got {}", other.describe()),
+                other => panic!(
+                    "expected under-declared rejection, got {}",
+                    other.describe()
+                ),
             }
         }
     }
@@ -3102,14 +3143,12 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn fetch_emote_rejects_invalid_mxc_without_network_request() {
-        let (server, hits, _) = mock_media_server(Vec::new(), None).await;
-        let client = Client::builder()
-            .homeserver_url(server.uri())
-            .build()
-            .await
-            .unwrap();
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let sent = Arc::new(AtomicU64::new(0));
+        let client = serve(sent.clone()).await;
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let media = Media::new(client, tx);
         media.fetch_emote("https://example.invalid/not-mxc".to_owned());
@@ -3126,7 +3165,7 @@ mod tests {
             "expected EmotePicture Err(FAILED), got {event:?}"
         );
         assert_eq!(
-            hits.load(Ordering::SeqCst),
+            sent.load(Ordering::SeqCst),
             0,
             "invalid emote mxc must not hit the homeserver"
         );

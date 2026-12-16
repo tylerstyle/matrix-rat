@@ -9348,15 +9348,18 @@ mod tests {
 
     #[test]
     fn timeline_cache_limits_are_tighter_on_browser_than_native() {
-        assert_eq!(timeline_cache_limits(true), (3, Duration::from_secs(5 * 60)));
         assert_eq!(
-            timeline_cache_limits(false),
+            super::timeline_cache_limits(true),
+            (3, Duration::from_secs(5 * 60))
+        );
+        assert_eq!(
+            super::timeline_cache_limits(false),
             (6, Duration::from_secs(20 * 60))
         );
         #[cfg(not(target_family = "wasm"))]
         {
-            assert_eq!(KEEP_TIMELINES, 6);
-            assert_eq!(IDLE_TIMELINE, Duration::from_secs(20 * 60));
+            assert_eq!(super::KEEP_TIMELINES, 6);
+            assert_eq!(super::IDLE_TIMELINE, Duration::from_secs(20 * 60));
         }
     }
 }

@@ -10,7 +10,6 @@ use matrix_sdk::attachment::{
     Thumbnail,
 };
 use matrix_sdk::deserialized_responses::TimelineEvent;
-use matrix_sdk::media::{MediaFormat, MediaRequestParameters};
 use matrix_sdk::ruma::events::relation::RelationType;
 use matrix_sdk::ruma::events::room::MediaSource;
 use matrix_sdk::ruma::events::room::message::{
@@ -671,7 +670,7 @@ fn forward_declared_size(info: &AttachmentInfo) -> Option<u64> {
         AttachmentInfo::File(info) => info.size.map(u64::from),
         AttachmentInfo::Video(info) => info.size.map(u64::from),
         AttachmentInfo::Audio(info) => info.size.map(u64::from),
-        AttachmentInfo::Voice { info, .. } => info.size.map(u64::from),
+        AttachmentInfo::Voice(info) => info.size.map(u64::from),
     }
 }
 

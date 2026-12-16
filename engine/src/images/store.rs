@@ -5332,7 +5332,11 @@ mod tests {
             let _ = store.place_avatar(&url, Rect::new(2, 1, 2, 1), 0, 1, AvatarKind::Room, false);
             store.on_avatar_bytes(&url, vec![0xFF; chunk_size], "image/jpeg", (96, 96));
         }
-        let actual_bytes: usize = store.avatar_bytes_by_id.values().map(|a| a.bytes.len()).sum();
+        let actual_bytes: usize = store
+            .avatar_bytes_by_id
+            .values()
+            .map(|a| a.bytes.len())
+            .sum();
         assert_eq!(store.avatar_bytes_total, actual_bytes);
         assert!(
             actual_bytes <= BROWSER_AVATAR_BYTES,

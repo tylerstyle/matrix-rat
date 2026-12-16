@@ -893,7 +893,7 @@ mod tests {
         assert_eq!(label(&app, 1), "◌ sending");
         assert_eq!(label(&app, 2), "◌ sending");
 
-        app.on_matrix(MatrixEvent::FilesSent { send: 1 });
+        app.on_matrix(MatrixEvent::FilesSent(1));
         let sent = commands(&mut receiver);
         assert_eq!(starts(&sent), [(1, 1, "!b".to_owned(), None, false, None)]);
         assert_eq!(label(&app, 1), "◌ uploading 0%");
@@ -955,10 +955,7 @@ mod tests {
 
         // Step 1: only first.mp4 (id=1, with caption) starts; second.txt and third.mp4 wait.
         let step1 = commands(&mut receiver);
-        assert_eq!(
-            starts(&step1),
-            [(1, 1, "!a".to_owned(), None, true, None)]
-        );
+        assert_eq!(starts(&step1), [(1, 1, "!a".to_owned(), None, true, None)]);
         assert!(
             !step1
                 .iter()
@@ -985,15 +982,15 @@ mod tests {
                 _ => None,
             })
             .expect("second.txt dispatched after first.mp4 finished");
-        assert!(starts(&step2).is_empty(), "third.mp4 must wait for second.txt");
+        assert!(
+            starts(&step2).is_empty(),
+            "third.mp4 must wait for second.txt"
+        );
 
         // Step 3: once SendFiles confirms second.txt, third.mp4 (id=2) starts.
-        app.on_matrix(MatrixEvent::FilesSent { send: send_id });
+        app.on_matrix(MatrixEvent::FilesSent(send_id));
         let step3 = commands(&mut receiver);
-        assert_eq!(
-            starts(&step3),
-            [(2, 1, "!a".to_owned(), None, false, None)]
-        );
+        assert_eq!(starts(&step3), [(2, 1, "!a".to_owned(), None, false, None)]);
     }
 
     /// A reply goes with the big file when it is the first; text written while it
@@ -1119,7 +1116,7 @@ mod tests {
         assert_eq!(toast(&app), "film.mp4: upload cancelled, nothing was sent");
         assert_eq!(
             format!("{:?}", app.big_uploads),
-            "BigUploads { list: [], next: 1 }"
+            "BigUploads { list: [], deferred: [], next: 1 }"
         );
     }
 

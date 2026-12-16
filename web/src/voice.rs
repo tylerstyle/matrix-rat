@@ -504,7 +504,10 @@ mod tests {
 
         // Streaming chunk-by-chunk path (`A1-6`) matches `finish_recording` identically and
         // rejects empty / oversized / non-finite chunk lists before allocating.
-        assert_eq!(plan_chunk_stream(&[], limits.bytes), Err(RecordFailure::TooShort));
+        assert_eq!(
+            plan_chunk_stream(&[], limits.bytes),
+            Err(RecordFailure::TooShort)
+        );
         assert_eq!(
             plan_chunk_stream(&[0.0, 0.0], limits.bytes),
             Err(RecordFailure::TooShort)
@@ -517,20 +520,22 @@ mod tests {
             plan_chunk_stream(&[f64::NAN], limits.bytes),
             Err(RecordFailure::Encoder)
         );
-        assert_eq!(
-            plan_chunk_stream(&[100.0, 161.0], limits.bytes),
-            Ok(261)
-        );
+        assert_eq!(plan_chunk_stream(&[100.0, 161.0], limits.bytes), Ok(261));
 
+        let expected_remux = remux_webm_opus(&webm, short_ok.bytes).unwrap();
         let expected = finish_recording(&webm, short_ok, &meter, false, false).unwrap();
-        let mut stream =
-            matrix_rat_engine::engine::WebmOpusStream::new(short_ok.bytes, short_ok.bytes, webm.len());
+        let mut stream = matrix_rat_engine::engine::WebmOpusStream::new(
+            short_ok.bytes,
+            short_ok.bytes,
+            webm.len(),
+        );
         for chunk in webm.chunks(37) {
             stream.push(chunk).unwrap();
         }
         let remuxed = stream.finish(false).unwrap();
+        assert_eq!(remuxed.ogg, expected_remux.ogg);
         let streamed = finish_remuxed(remuxed, short_ok, &meter, false).unwrap();
-        assert_eq!(streamed.bytes(), expected.bytes());
+        assert_eq!(streamed.size, expected.size);
         assert_eq!(streamed.duration, expected.duration);
         assert_eq!(streamed.waveform, expected.waveform);
     }
