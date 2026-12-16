@@ -1338,11 +1338,6 @@ mod native {
     }
 
     #[cfg(test)]
-    pub(super) fn is_tls_torn_down_for_test() -> bool {
-        IS_INTERFACE_THREAD.try_with(|_| ()).is_err()
-    }
-
-    #[cfg(test)]
     pub(super) fn set_restore_override_for_test(f: fn()) {
         let _ = RESTORE_OVERRIDE.set(f);
     }
@@ -2268,14 +2263,18 @@ mod tests {
             }
             "tls-teardown" => {
                 // Finding #12: trigger a panic inside a `pthread_key_create` destructor
-                // created *after* std's TLS destructor guard key so glibc invokes our
-                // destructor AFTER `std::rt::thread_cleanup()` -> `drop_current()` has
-                // already torn down `std::thread::current()`'s TLS. Under the old hook,
+                // deferred to pass 2 of `PTHREAD_DESTRUCTOR_ITERATIONS`, after std's TLS
+                // guard key has completed `std::rt::thread_cleanup()` -> `drop_current()`
+                // in pass 1 (regardless of pthread key index order). Under the old hook,
                 // `std::thread::current()` panicked inside the hook ("panicked while
                 // processing panic") and wrote no note; our hook uses `try_with` +
                 // `pthread_self()` fallback and writes the sanitized note cleanly.
                 static TLS_MARKER: std::sync::OnceLock<std::path::PathBuf> =
                     std::sync::OnceLock::new();
+                static PTHREAD_KEY: std::sync::OnceLock<libc::pthread_key_t> =
+                    std::sync::OnceLock::new();
+                static PASS_1: u8 = 1;
+                static PASS_2: u8 = 2;
                 struct DummyTlsDrop;
                 impl Drop for DummyTlsDrop {
                     fn drop(&mut self) {}
@@ -2284,14 +2283,34 @@ mod tests {
                     static PRIME_STD_TLS_GUARD: std::cell::RefCell<Option<DummyTlsDrop>> =
                         const { std::cell::RefCell::new(None) };
                 }
-                extern "C" fn after_std_tls_dtor(_: *mut libc::c_void) {
+                extern "C" fn after_std_tls_dtor(val: *mut libc::c_void) {
+                    if std::ptr::eq(val.cast::<u8>(), &raw const PASS_1) {
+                        // Pass 1: re-arm for pass 2 so std's `DTORS` guard key is
+                        // guaranteed to have run `drop_current()` before we panic.
+                        if let Some(&key) = PTHREAD_KEY.get() {
+                            // SAFETY: `key` was created by `pthread_key_create` and `PASS_2`
+                            // is a valid non-null static sentinel.
+                            unsafe {
+                                libc::pthread_setspecific(
+                                    key,
+                                    (&raw const PASS_2).cast_mut().cast::<libc::c_void>(),
+                                );
+                            }
+                        }
+                        return;
+                    }
                     if let Some(marker) = TLS_MARKER.get() {
-                        let gone = if native::is_tls_torn_down_for_test() {
-                            "tls_gone=1"
-                        } else {
-                            "tls_gone=0"
-                        };
-                        let _ = std::fs::write(marker, gone);
+                        let drop_tls_gone = PRIME_STD_TLS_GUARD.try_with(|_| ()).is_err();
+                        let std_current_gone = catch_unwind_sync(|| {
+                            let _ = std::thread::current();
+                        })
+                        .is_err();
+                        let line = format!(
+                            "drop_tls_gone={},std_current_gone={}",
+                            u8::from(drop_tls_gone),
+                            u8::from(std_current_gone),
+                        );
+                        let _ = std::fs::write(marker, line);
                     }
                     panic!("CANARY_SECRET_BODY pthread_key dtor");
                 }
@@ -2300,19 +2319,20 @@ mod tests {
                 install_panic_hook(CrashPart::Cli);
                 set_note_path(&paths);
                 let handle = std::thread::spawn(|| {
-                    // 1. Force std's own TLS guard key to be allocated first (lower index).
                     let _ = std::thread::current();
                     PRIME_STD_TLS_GUARD.with(|s| *s.borrow_mut() = Some(DummyTlsDrop));
-                    // 2. Allocate a fresh pthread key at a higher index so glibc runs
-                    //    `after_std_tls_dtor` AFTER std's guard key tears down TLS.
                     let mut key: libc::pthread_key_t = 0;
                     // SAFETY: valid pointer to `key` and C-ABI destructor fn.
                     let rc =
                         unsafe { libc::pthread_key_create(&mut key, Some(after_std_tls_dtor)) };
                     assert_eq!(rc, 0, "pthread_key_create failed");
-                    // SAFETY: non-null sentinel causes glibc to invoke the destructor on exit.
+                    let _ = PTHREAD_KEY.set(key);
+                    // SAFETY: non-null static sentinel causes glibc to invoke pass 1 on exit.
                     let rc = unsafe {
-                        libc::pthread_setspecific(key, std::ptr::dangling_mut::<libc::c_void>())
+                        libc::pthread_setspecific(
+                            key,
+                            (&raw const PASS_1).cast_mut().cast::<libc::c_void>(),
+                        )
                     };
                     assert_eq!(rc, 0, "pthread_setspecific failed");
                 });
@@ -2561,8 +2581,8 @@ mod tests {
             let marker = std::fs::read_to_string(dir.join("tls-marker.txt"))
                 .expect("pthread_key destructor ran");
             assert_eq!(
-                marker, "tls_gone=1",
-                "destructor must execute AFTER Rust TLS is torn down"
+                marker, "drop_tls_gone=1,std_current_gone=1",
+                "destructor must execute AFTER Rust Drop-TLS and std::thread::current() are torn down"
             );
             let stderr = String::from_utf8_lossy(&out.stderr);
             assert!(
