@@ -26,6 +26,10 @@ mod notify;
 mod tests;
 mod vapid;
 
+// The reader of what the homeserver posts, for the fuzzers (`crate::fuzzing`).
+#[cfg(any(test, feature = "fuzzing"))]
+pub(crate) use notify::{MAX_DEVICES as MAX_NOTIFY_DEVICES, Notify, parse as parse_notify};
+
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;

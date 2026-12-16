@@ -27,6 +27,9 @@ tracing.workspace = true
 [workspace]
 members = [".", "engine", "web"]
 default-members = [".", "engine"]
+# The fuzzers (fuzz/, cargo-fuzz) are a workspace of their own with their own Cargo.lock:
+# libFuzzer and its build are not in this lock, `cargo deny` or the gate.
+exclude = ["fuzz"]
 resolver = "3"
 
 # One version for every crate: the engine reports its own (`doctor`, `mcp`), which must
