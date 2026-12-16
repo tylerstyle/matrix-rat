@@ -579,7 +579,8 @@ impl Record {
     /// Refreshed tokens (or a renewed login's) of this session's account and device;
     /// whether they were this session's. A login by the browser's take its client id
     /// (`client_id`, the running client's): tokens are never kept without one, which
-    /// could not refresh them.
+    /// could not refresh them. A session the server ended takes none: its device is
+    /// gone, and tokens saved late (a save tried again) would only be dead ones.
     pub(crate) fn take_tokens(
         &mut self,
         user: &str,
@@ -587,7 +588,7 @@ impl Record {
         tokens: Tokens,
         client_id: Option<&str>,
     ) -> bool {
-        if self.user != user || self.device != device {
+        if self.ended || self.user != user || self.device != device {
             return false;
         }
         if let Login::Oauth {
@@ -1948,6 +1949,19 @@ mod tests {
         assert!(ended.ended && ended.tokens.is_none() && !ended.soft_logout);
         assert_eq!(kv.peek(PASSPHRASE).as_deref(), Some("passphrase"));
         assert_eq!(read(&kv).stores_in_use(), Some(Some(STORE)));
+        // A save of refreshed tokens tried again after the end brings none back.
+        assert_eq!(
+            save_refreshed(
+                &kv,
+                "@alice:example.org",
+                "DEVICEA",
+                tokens("at2"),
+                Some("01CLIENT")
+            ),
+            Ok(())
+        );
+        let still = read_back(&kv);
+        assert!(still.ended && still.tokens.is_none());
 
         struct NoWrites(MemoryKv);
         impl Kv for NoWrites {
