@@ -15487,9 +15487,8 @@ if (only === "crash-note-panic") {
         activeId: document.activeElement?.id || '',
       }))()`);
 
-      const panicLogs = consoleLines.filter((l) => l.startsWith("[crash-note-panic] "));
-      const sanitizedLogs = panicLogs.filter((l) =>
-        /^\[crash-note-panic\] \[log\] matrix-rat: stopped by a panic at web\/src\/start\.rs:\d+$/.test(l));
+      const sanitizedLogs = consoleLines.filter((l) =>
+        /^\[log\] matrix-rat: stopped by a panic at web\/src\/start\.rs:\d+$/.test(l));
       const noCanary = !afterPanic.noteText.includes("CANARY_WASM_PANIC_SECRET") &&
         !afterPanic.noteText.includes("@alice") &&
         !afterPanic.noteText.includes("/home/alice");
@@ -15565,7 +15564,8 @@ const expected = (line) =>
   (line.startsWith("[sri-retry] [worker error] ") &&
     line.includes("/icons/badge-96.png") &&
     /integrity|SRI/i.test(line)) ||
-  /^\[crash-note-panic(?:-quota)?\] \[log\] matrix-rat: stopped by a panic at web\/src\/start\.rs:\d+$/.test(line);
+  (only === "crash-note-panic" &&
+    /^\[log\] matrix-rat: stopped by a panic at web\/src\/start\.rs:\d+$/.test(line));
 const cspViolations = consoleLines.filter((line) => line.includes("csp-violation"));
 ok("zero securitypolicyviolation events across the entire run",
   cspViolations.length === 0,
