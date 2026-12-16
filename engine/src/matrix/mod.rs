@@ -3489,14 +3489,17 @@ impl Previews {
         });
     }
 
-    /// Returns the cached preview line for `room` without doing any store I/O.
+    /// Returns the last cached preview line for `room` without doing any store I/O.
+    /// Keeps showing the previous line while a newer timestamp hydrates so busy rooms
+    /// never blink blank on each arriving message; [`Self::invalidate`] clears `lines`
+    /// so ignored senders disappear immediately.
     fn cached(&self, room: &RoomListItem) -> Option<String> {
         if !self.enabled {
             return None;
         }
-        let stamp = room.latest_event_timestamp();
-        let (seen, line) = self.lines.get(room.room_id().as_str())?;
-        (*seen == stamp).then(|| line.clone()).flatten()
+        self.lines
+            .get(room.room_id().as_str())
+            .and_then(|(_, line)| line.clone())
     }
 
     /// Resolves when one background preview hydration task finishes; never resolves while
@@ -3522,7 +3525,7 @@ impl Previews {
         };
         let current_stamp = rooms
             .iter()
-            .find(|room| room.room_id().as_str() == done.room_id && !left.hides(room))
+            .find(|room| room.room_id().as_str() == done.room_id && !left.gone(room))
             .map(|room| room.latest_event_timestamp());
         self.apply_done(done, current_stamp)
     }
@@ -3545,7 +3548,6 @@ impl Previews {
         let prev_visible = self
             .lines
             .get(&done.room_id)
-            .filter(|(seen, _)| *seen == now_stamp)
             .and_then(|(_, line)| line.as_deref());
         let changed = prev_visible != done.line.as_deref();
         self.lines.insert(done.room_id, (now_stamp, done.line));
@@ -3575,7 +3577,7 @@ impl Previews {
         let generation = self.generation;
         for room in rooms
             .iter()
-            .filter(|room| !left.hides(room))
+            .filter(|room| !left.gone(room))
             .filter(|room| !room.is_space() && room.state() == RoomState::Joined)
             .take(LATEST_ROOMS)
         {
@@ -4072,6 +4074,71 @@ mod tests {
         assert_eq!(second[0].preview.as_deref(), Some("bob: hello from sync"));
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn preview_keeps_previous_line_while_new_stamp_hydrates() {
+        use super::spaces::fake;
+        use matrix_sdk::ruma::MilliSecondsSinceUnixEpoch;
+
+        let mut chat = fake::joined(false, vec![]);
+        chat["timeline"]["events"] = serde_json::json!([{
+            "type": "m.room.message",
+            "event_id": "$m2",
+            "sender": "@bob:localhost",
+            "origin_server_ts": 1_700_000_002_000u64,
+            "content": { "msgtype": "m.text", "body": "newest message" },
+        }]);
+        let server = fake::Server::start(serde_json::json!({
+            "join": { "!chat:localhost": chat },
+        }))
+        .await;
+        let client = fake::client(&server).await;
+        let rooms: Vector<RoomListItem> =
+            client.rooms().into_iter().map(RoomListItem::from).collect();
+        let (_ignore, ignored) = tokio::sync::watch::channel(safety::IgnoredSet::default());
+        let left = left::LeftRooms::default();
+        let settings = client.notification_settings().await;
+        let mut own_members = notify::OwnMembers::default();
+        let mut previews = Previews {
+            enabled: true,
+            ..Previews::default()
+        };
+        // Seed an older stamp and line (as from the previous message before the new one).
+        let old_stamp = Some(MilliSecondsSinceUnixEpoch(1_000u32.into()));
+        assert_ne!(rooms[0].latest_event_timestamp(), old_stamp);
+        previews.lines.insert(
+            "!chat:localhost".into(),
+            (old_stamp, Some("alice: earlier".into())),
+        );
+
+        // Before the background pass finishes, the room keeps showing its previous line
+        // rather than blinking blank.
+        let before = summarize(
+            &rooms,
+            &previews,
+            &ignored,
+            &left,
+            &settings,
+            &mut own_members,
+        )
+        .await;
+        assert_eq!(before[0].preview.as_deref(), Some("alice: earlier"));
+
+        // Hydrating the new stamp replaces it with the new message's line.
+        let _ = previews.hydrate(&rooms, &left, &ignored);
+        let done = previews.finished().await;
+        assert!(previews.took(done, &rooms, &left));
+        let after = summarize(
+            &rooms,
+            &previews,
+            &ignored,
+            &left,
+            &settings,
+            &mut own_members,
+        )
+        .await;
+        assert_eq!(after[0].preview.as_deref(), Some("bob: newest message"));
+    }
+
     #[test]
     fn stale_preview_stamp_and_invalidated_generation_are_dropped() {
         use matrix_sdk::ruma::MilliSecondsSinceUnixEpoch;
@@ -4129,6 +4196,19 @@ mod tests {
             Some(&(t1, Some("bob: first".into())))
         );
         assert_eq!(previews.in_flight.get("!r:localhost"), Some(&t2));
+
+        // Replacing a visible line with `None` (e.g. latest message redacted/ignored)
+        // reports a visible change so the old line is cleared.
+        assert!(previews.apply_done(
+            PreviewDone {
+                room_id: "!r:localhost".into(),
+                stamp: t2,
+                generation: previews.generation,
+                line: None,
+            },
+            Some(t2),
+        ));
+        assert_eq!(previews.lines.get("!r:localhost"), Some(&(t2, None)));
 
         // Room vanished or left (`current_stamp == None`): result is dropped.
         assert!(!previews.apply_done(
@@ -4207,7 +4287,7 @@ mod tests {
         assert!(!previews.in_flight.contains_key(gone.as_str()));
         let expected_top: Vec<String> = rooms
             .iter()
-            .filter(|r| !left.hides(r))
+            .filter(|r| !left.gone(r))
             .take(Previews::HYDRATE_AT_ONCE)
             .map(|r| r.room_id().to_string())
             .collect();
