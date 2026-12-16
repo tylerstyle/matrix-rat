@@ -777,8 +777,19 @@ There is no command that lists or removes profiles; a profile is its two folders
   file, picture, sticker or poll), a discarded edit brings back the text before it,
   a discarded deletion keeps the message (`Del` once more deletes it), a discarded
   reaction is gone. The status line and the menu say which (`Del discard edit`,
-  `keep message`, `remove reaction`). What failed because the connection was lost goes
-  out by itself once matrix-rat is back online.
+  `keep message`, `remove reaction`). What failed in a way that passes (the connection
+  was lost, the server was restarting or asked to slow down) says `trying again` and
+  goes out by itself: after a pause of 5 seconds that grows to a minute, once the server
+  answers again.
+- **When the network is in trouble** the status line says so: a sync that gets no
+  answer for a minute and a half is started again and shows as offline (it no longer
+  says `synced` all along), and the terminal checks the connection at once when you come
+  back to its window after a while or the computer wakes from sleep. Older messages that
+  could not be loaded say so (`older messages could not be loaded`) and are asked for
+  again when you scroll up or the connection is back, never shown as the start of the
+  room. A slow download goes on as long as data comes; one that gets nothing for 30
+  seconds is given up. Saving an attachment into your download folder writes it as it
+  arrives (up to 4 GiB) and leaves nothing behind if it fails.
 - **Over SSH** notifications go through the terminal, and the dark/light mode is detected
   once at start.
 - **Notifications (terminal, browser, and Web Push):** See
