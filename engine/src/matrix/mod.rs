@@ -44,6 +44,7 @@ mod saved;
 mod sdk_error;
 pub(crate) mod search;
 mod search_history;
+mod send_retry;
 #[cfg(not(target_family = "wasm"))]
 mod session;
 #[cfg(target_family = "wasm")]
@@ -3395,6 +3396,9 @@ impl Worker {
         let mut retry = sync_retry::Retry::default();
         // Its last failure, as the app was told.
         let mut trouble: Option<SyncTrouble> = None;
+        // A room's send queue that a passing failure stopped starts again by itself
+        // (C5-6); it ends with the session.
+        let _send_retry = send_retry::SendRetry::start(client.clone());
         // The rooms the store has as joined before the sync brings any, to be checked
         // against the server's list once the first sync is in (a room left in an earlier
         // session can look joined, see `left`).

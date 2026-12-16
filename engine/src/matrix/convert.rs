@@ -604,19 +604,39 @@ pub(super) fn event_message(
             let progress = upload.progress;
             message.upload = Some((progress.current as u64, progress.total as u64));
         }
-        Some(EventSendState::SendingFailed { error, .. }) => {
-            message.send_error = Some(super::upload::failure_reason(error));
+        Some(EventSendState::SendingFailed {
+            error,
+            is_recoverable,
+        }) => {
+            message.send_error = Some(super::send_retry::send_error(
+                super::upload::failure_reason(error),
+                *is_recoverable,
+            ));
             message.send_lost = super::upload::file_gone(error);
         }
         _ => {}
     }
     // Our changes to it that could not be sent: they wait for Enter or Del, and hold up
     // what we send after them in the room (see `prepare_messages`).
-    if let Some(EventSendState::SendingFailed { error, .. }) = event.edit_send_state() {
-        message.edit_error = Some(super::upload::failure_reason(error));
+    if let Some(EventSendState::SendingFailed {
+        error,
+        is_recoverable,
+    }) = event.edit_send_state()
+    {
+        message.edit_error = Some(super::send_retry::send_error(
+            super::upload::failure_reason(error),
+            *is_recoverable,
+        ));
     }
-    if let Some(EventSendState::SendingFailed { error, .. }) = event.redaction_send_state() {
-        message.delete_error = Some(super::upload::failure_reason(error));
+    if let Some(EventSendState::SendingFailed {
+        error,
+        is_recoverable,
+    }) = event.redaction_send_state()
+    {
+        message.delete_error = Some(super::send_retry::send_error(
+            super::upload::failure_reason(error),
+            *is_recoverable,
+        ));
     }
 
     #[expect(
