@@ -186,6 +186,17 @@ def spell(data: bytes) -> str:
     return " ".join(w if n == 1 else f"{w} x{n}" for w, n in out)
 
 
+def cpu_seconds(pid: int) -> float:
+    """User and system time of a process and all its threads so far (0 if gone)."""
+    try:
+        with open(f"/proc/{pid}/stat", encoding="ascii") as stat:
+            fields = stat.read().rsplit(")", 1)[1].split()
+    except OSError:
+        return 0.0
+    # utime and stime are the 14th and 15th fields; the split above starts at the 3rd.
+    return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+
+
 def take_tty() -> None:
     # The child's stdin is the pty's other end: it becomes the controlling terminal, as
     # in a terminal emulator, so the app can open /dev/tty and gets SIGWINCH.
@@ -376,6 +387,9 @@ class Run:
     startup_s: float
     idle_bytes_per_s: float
     keys: list[Key] = field(default_factory=list)
+    # The app's CPU time over the wall time of the single keys: near 1 means its loop
+    # spins (and then every key is seen at once, whatever wakes it).
+    cpu_share: float | None = None
     burst: dict = field(default_factory=dict)
     strace: dict = field(default_factory=dict)
 
@@ -395,6 +409,7 @@ class Run:
             "reads": summary([k.reads for k in self.keys]),
             "frames": summary([k.frames for k in self.keys]),
             "split_frames": sum(k.split for k in self.keys),
+            "cpu_share": None if self.cpu_share is None else round(self.cpu_share, 3),
             "tail_gap_us": summary([k.tail_gap_us for k in self.keys]),
             "burst": self.burst,
             "strace": self.strace,
@@ -467,6 +482,10 @@ def one_run(args, label: str) -> Run:
         run = Run(label, app.sync, app.answers.asked, startup, idle_bytes)
         jitter = random.Random(args.seed)
         marks = []
+        # Under strace the process started is strace, not the app.
+        app_pid = None if args.strace else app.proc.pid
+        cpu_start = cpu_seconds(app_pid) if app_pid else 0.0
+        wall_start = time.perf_counter()
         for i in range(args.keys):
             char = TYPED[i % len(TYPED):][:1]
             # Quiet before each key, so its frame is the next one; with --jitter-ms a
@@ -485,6 +504,9 @@ def one_run(args, label: str) -> Run:
                 for chunk in chunks:
                     print(f"  +{(chunk.ns - t0) / 1000:9.1f} us {len(chunk.data):6d} B: "
                           f"{spell(chunk.data)}")
+        if app_pid:
+            wall = time.perf_counter() - wall_start
+            run.cpu_share = (cpu_seconds(app_pid) - cpu_start) / wall
         if args.burst:
             app.collect(args.idle_ms / 1000, 5)
             keys = bytes(TYPED[i % len(TYPED)] for i in range(args.burst))
@@ -587,7 +609,7 @@ def main(argv: list[str] | None = None) -> int:
             f" | quiet ms med {ms(report['quiet_us'])} p95 {ms(report['quiet_us'], 'p95')}"
             f" max {ms(report['quiet_us'], 'max')}"
             f" | bytes med {count(report['bytes'])} reads med {count(report['reads'])}"
-            f" split {report['split_frames']}/{len(run.keys)}"
+            f" split {report['split_frames']}/{len(run.keys)} cpu {report['cpu_share']}"
             f" unseen {report['unseen']}"
             f" | burst {run.burst}" + (f" | strace {run.strace}" if run.strace else ""),
             flush=True,
