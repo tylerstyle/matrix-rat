@@ -474,9 +474,6 @@ impl Devices {
             }
             DevicesCmd::SetUpRecovery { request, password } => {
                 self.tasks.spawn(async move {
-                    // Before anything is made: an app that ends before the key is said
-                    // to be saved offers a new one at its next start.
-                    recovery::mark_key_unconfirmed(&client).await;
                     let outcome = recovery::set_up(&client, password).await;
                     send(DevicesEvent::Recovery { request, outcome });
                     refresh.notify_one();
@@ -484,7 +481,6 @@ impl Devices {
             }
             DevicesCmd::ResetRecoveryKey { request } => {
                 self.tasks.spawn(async move {
-                    recovery::mark_key_unconfirmed(&client).await;
                     let outcome = recovery::reset_key(&client).await;
                     send(DevicesEvent::Recovery { request, outcome });
                     refresh.notify_one();

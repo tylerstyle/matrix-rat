@@ -172,6 +172,10 @@ pub(super) async fn set_up(
                 .to_owned(),
         );
     }
+    // Just before a key is made, not before what may stop short of it (a password
+    // wanted, a backup there): an app that ends before the key is said to be saved
+    // offers a new one at its next start.
+    mark_key_unconfirmed(client).await;
     match encryption.recovery().enable().await {
         Ok(key) => RecoveryOutcome::Done {
             key: RecoveryKey::new(key),
@@ -293,6 +297,8 @@ pub(super) async fn reset_key(client: &Client) -> RecoveryOutcome {
                 .to_owned(),
         );
     }
+    // Just before the new key is made (see `set_up`).
+    mark_key_unconfirmed(client).await;
     let key = match encryption.recovery().reset_key().await {
         Ok(key) => RecoveryKey::new(key),
         Err(err) => return failed(RESET_FAILED, &err),
@@ -574,7 +580,7 @@ async fn known_state(client: &Client) -> Option<RecoveryState> {
 
 /// Recovery is about to be set up, or a new key made: until the user says the key is
 /// saved, the next start asks. Not being able to remember it stops nothing.
-pub(super) async fn mark_key_unconfirmed(client: &Client) {
+async fn mark_key_unconfirmed(client: &Client) {
     if let Err(err) = client
         .state_store()
         .set_custom_value(KEY_UNCONFIRMED, vec![1])
@@ -1047,6 +1053,41 @@ mod tests {
                 "{not_a_page}: {outcome:?}"
             );
         }
+    }
+
+    async fn marked_unconfirmed(client: &Client) -> bool {
+        matches!(
+            client.state_store().get_custom_value(KEY_UNCONFIRMED).await,
+            Ok(Some(_))
+        )
+    }
+
+    /// The mark that a key was not yet said to be saved comes only once a key is being
+    /// made: a set up or a new key stopped before that (a password wanted, a device not
+    /// verified) leaves none, which would offer a new key at the next start for nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_a_key_being_made_is_marked_as_not_yet_saved() {
+        let (_server, client) = uploading_to(|request| {
+            let body: Value = serde_json::from_str(&request.body).unwrap_or_default();
+            match body["auth"]["password"].as_str() {
+                Some("the password") => Reply::Json("{}".into()),
+                _ => password_wanted(None),
+            }
+        })
+        .await;
+        let outcome = set_up(&client, None).await;
+        assert!(
+            matches!(outcome, RecoveryOutcome::NeedsPassword { .. }),
+            "{outcome:?}"
+        );
+        assert!(!marked_unconfirmed(&client).await);
+        let outcome = reset_key(&client).await;
+        assert!(matches!(outcome, RecoveryOutcome::Failed(_)), "{outcome:?}");
+        assert!(!marked_unconfirmed(&client).await);
+        // With the password, set up goes on to make the key: marked from then on.
+        let right = Some(Zeroizing::new("the password".to_owned()));
+        let _ = set_up(&client, right).await;
+        assert!(marked_unconfirmed(&client).await);
     }
 
     // ----- against a homeserver -------------------------------------------------------
