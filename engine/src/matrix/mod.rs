@@ -4279,6 +4279,8 @@ mod tests {
             options: WorkerOptions::app(SecretStoreMode::File, false),
             commands: command_rx,
             events,
+            fenced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fence_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
         };
         let active = session::ActiveSession {
             client,
