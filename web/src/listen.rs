@@ -915,6 +915,13 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
     on(&window, "beforeunload", {
         let shell = shell.clone();
         move |event| {
+            // The draft goes to the store now, not only at `pagehide` (A1-9): on a reload or
+            // a navigation the page runs on while the next one loads, time for the store's
+            // write; at `pagehide` the page is about to go, and a write begun then may not
+            // be finished.
+            if !shell.stopped() {
+                shell.run(Work::FlushDraft);
+            }
             if !shell.stopped()
                 && shell.reload_held()
                 && let Some(event) = event.dyn_ref::<BeforeUnloadEvent>()

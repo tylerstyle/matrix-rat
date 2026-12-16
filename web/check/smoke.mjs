@@ -8003,7 +8003,7 @@ if (sessionUrl && part("session")) {
     await page.screenshot("9b-step12-live.png");
 
     // Step 10 (Candidate 3 parts 3, 4, 5, 7):
-    // 1. Draft flushed immediately on visibilitychange(hidden) (< 3 s idle timer) and survives reload.
+    // 1. Draft flushed immediately on visibilitychange(hidden) (before the idle save) and survives reload.
     const openStep12Room = async () => {
       await page.key("k", "KeyK", 75, 2);
       await sleep(100);
@@ -8036,10 +8036,10 @@ if (sessionUrl && part("session")) {
     await afterStart(page, "alice");
     const visRoomReopened = await openStep12Room();
     const visDraftRestored = visRoomReopened && await page.waitText(visDraft, 10000);
-    ok("visibilitychange(hidden) flushes typed draft immediately (survives reload before 3 s idle timer)",
+    ok("visibilitychange(hidden) flushes typed draft immediately (survives reload before the idle save)",
       visDraftRestored, `draft=${visDraft}`);
 
-    // 2. Draft flushed immediately on pagehide (< 3 s idle timer) and survives reload.
+    // 2. Draft flushed immediately on pagehide (before the idle save) and survives reload.
     await page.key("3", "Digit3", 51, 1);
     await sleep(50);
     const phSuffix = "-ph";
@@ -8053,13 +8053,30 @@ if (sessionUrl && part("session")) {
     await afterStart(page, "alice");
     const phRoomReopened = await openStep12Room();
     const phDraftRestored = phRoomReopened && await page.waitText(phDraft, 10000);
-    ok("pagehide flushes typed draft immediately (survives reload before 3 s idle timer)",
+    ok("pagehide flushes typed draft immediately (survives reload before the idle save)",
       phDraftRestored, `draft=${phDraft}`);
+
+    // 2b. A1-9: a real reload a moment after typing, before the idle save and with no
+    // pause after the page's own beforeunload and pagehide: the draft is still there.
+    await page.key("3", "Digit3", 51, 1);
+    await sleep(50);
+    const reloadSuffix = "-rl";
+    await page.type(reloadSuffix);
+    const reloadDraft = `${phDraft}${reloadSuffix}`;
+    await page.waitText(reloadDraft, 5000);
+    await page.navigate(sessionUrl);
+    await page.waitFor(synced, "synced after a reload right after typing", 60000);
+    await afterStart(page, "alice");
+    const reloadRoomReopened = await openStep12Room();
+    const reloadDraftRestored = reloadRoomReopened && await page.waitText(reloadDraft, 10000);
+    ok("a draft typed a moment before a reload survives it (stored at beforeunload, A1-9)",
+      reloadDraftRestored, `draft=${reloadDraft}`);
     // Clear the draft so it does not linger.
     await page.key("3", "Digit3", 51, 1);
     await sleep(50);
     await page.key("c", "KeyC", 67, 2);
     await page.waitGone(phDraft, 5000);
+    await sleep(1600);
 
     // 3. Sync nudge on return from background (visibilitychange visible, online, pageshow non-persisted):
     //    leaves a healthy running sync (< 10 s since last response) alone, restarts a stale sync
