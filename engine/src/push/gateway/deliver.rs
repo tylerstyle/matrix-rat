@@ -355,11 +355,18 @@ pub async fn send(
     outcome
 }
 
-/// The pause an answer asks for before the next try: `Retry-After` in seconds. (The
-/// form with a date is not read: as if none was named.)
+/// The pause an answer asks for before the next try: `Retry-After` in seconds. One
+/// that is there and is not a number of seconds that can be counted (a date, a number
+/// beyond any clock, anything else) asks for an unknown pause: taken for longer than
+/// any retry waits, so that the push service is not asked again too soon.
 pub fn retry_after(headers: &header::HeaderMap) -> Option<Duration> {
-    let seconds = headers.get(header::RETRY_AFTER)?.to_str().ok()?.trim();
-    seconds.parse::<u64>().ok().map(Duration::from_secs)
+    let asked = headers.get(header::RETRY_AFTER)?;
+    let seconds = asked.to_str().ok().map(str::trim);
+    Some(
+        seconds
+            .and_then(|seconds| seconds.parse::<u64>().ok())
+            .map_or(Duration::MAX, Duration::from_secs),
+    )
 }
 
 /// What an answer of a push service means for the pusher. A redirect is not followed
@@ -713,10 +720,23 @@ mod tests {
         assert_eq!(asked("0"), Some(Duration::ZERO));
         assert_eq!(asked("3"), Some(Duration::from_secs(3)));
         assert_eq!(asked(" 120 "), Some(Duration::from_secs(120)));
-        assert_eq!(asked("Wed, 21 Oct 2015 07:28:00 GMT"), None);
-        assert_eq!(asked("-1"), None);
-        assert_eq!(asked("1.5"), None);
-        assert_eq!(asked("99999999999999999999999"), None);
+        // Asked for a pause that cannot be told: longer than any retry waits.
+        for unknown in [
+            "Wed, 21 Oct 2015 07:28:00 GMT",
+            "-1",
+            "1.5",
+            "99999999999999999999999",
+            "",
+        ] {
+            assert_eq!(asked(unknown), Some(Duration::MAX), "{unknown}");
+        }
+        let mut headers = header::HeaderMap::new();
+        headers.insert(
+            header::RETRY_AFTER,
+            header::HeaderValue::from_bytes(b"\xff").unwrap(),
+        );
+        assert_eq!(retry_after(&headers), Some(Duration::MAX));
+        // Not asked for one: the gateway's own pause.
         assert_eq!(retry_after(&header::HeaderMap::new()), None);
     }
 }

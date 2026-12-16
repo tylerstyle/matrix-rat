@@ -41,7 +41,8 @@ struct Seen {
 /// `slow` takes it after half a second, `large` answers with a megabyte, `stall`
 /// answers with as much as the gateway reads of an answer and then nothing more,
 /// `flaky` is unavailable the first time a path is asked (503, try again at once) and
-/// takes it the next, `patient` asks to be left alone for half a minute (429).
+/// takes it the next, `patient` asks to be left alone for half a minute (429), `dated`
+/// until a date (503).
 struct PushService {
     port: u16,
     seen: Arc<Mutex<Vec<Seen>>>,
@@ -82,6 +83,11 @@ impl PushService {
                         .into_response(),
                     "flaky" => StatusCode::CREATED.into_response(),
                     "patient" => (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "30")])
+                        .into_response(),
+                    "dated" => (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        [(header::RETRY_AFTER, "Wed, 21 Oct 2037 07:28:00 GMT")],
+                    )
                         .into_response(),
                     "moved" => (
                         StatusCode::TEMPORARY_REDIRECT,
@@ -330,15 +336,17 @@ async fn push_services_answers_map_to_the_rejected_pushkeys() {
 
 /// A push service that is busy for a moment gets the message when it is asked again,
 /// after the pause it named; one that asks for a longer pause than a notification has
-/// is not asked again; and the second try is the same message.
+/// (or one it does not name in seconds) is not asked again; and the second try is
+/// the same message.
 #[tokio::test]
 async fn a_push_service_busy_for_a_moment_is_asked_once_more() {
     let service = PushService::start().await;
     let gateway = Running::start(Allowlist::Local(service.port)).await;
-    let browsers: Vec<Browser> = (0..2).map(|_| Browser::new()).collect();
+    let browsers: Vec<Browser> = (0..3).map(|_| Browser::new()).collect();
     let devices = json!([
         browsers[0].device(&service.endpoint("flaky/1")),
         browsers[1].device(&service.endpoint("patient/1")),
+        browsers[2].device(&service.endpoint("dated/1")),
     ]);
     let began = std::time::Instant::now();
     let (status, answer) = gateway.post(&tuwunel_notify(devices)).await;
@@ -351,8 +359,11 @@ async fn a_push_service_busy_for_a_moment_is_asked_once_more() {
         browsers[0].read(&flaky[0].body),
         browsers[0].read(&flaky[1].body)
     );
-    let patient = seen.iter().filter(|seen| seen.path == "/patient/1").count();
-    assert_eq!(patient, 1);
+    // Neither a long pause nor one that is not a number of seconds is guessed at.
+    for left_alone in ["/patient/1", "/dated/1"] {
+        let asked = seen.iter().filter(|seen| seen.path == left_alone).count();
+        assert_eq!(asked, 1, "{left_alone}");
+    }
 }
 
 /// A push service that refuses the gateway's token (a wrong key file) costs nobody
