@@ -2580,6 +2580,28 @@ async fn a_client_that_reads_no_answers_does_not_keep_the_server() {
         .unwrap();
 }
 
+/// A client that hangs (it takes no answers and keeps its input open) does not keep
+/// the server: once a line has waited its time to be written, the server ends.
+#[tokio::test]
+async fn a_client_that_hangs_with_its_input_open_does_not_keep_the_server() {
+    let dir = Dir::new("mcp-hung");
+    let server = Arc::new(lone_server(&dir).with_stall(Duration::from_millis(200)));
+    let (mut input, server_input) = tokio::io::duplex(64 * 1024);
+    // Room for less than one answer, and never read.
+    let (server_output, _unread) = tokio::io::duplex(16);
+    let running = tokio::spawn(server.run(server_input, server_output));
+    let ping = json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" });
+    input
+        .write_all(format!("{ping}\n").as_bytes())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), running)
+        .await
+        .expect("the server ended")
+        .unwrap();
+    drop(input);
+}
+
 /// A client that has gone without closing its input does not keep the server either:
 /// once an answer cannot be written, the server ends.
 #[tokio::test]
