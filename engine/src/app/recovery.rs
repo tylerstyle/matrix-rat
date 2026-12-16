@@ -655,7 +655,7 @@ impl App {
     pub(super) fn recovery_tick(&mut self) {
         if self.modal.is_some()
             || self.help_open
-            || self.matrix.is_none()
+            || !self.worker_live()
             || self.logged_out
             || self.user_id.is_none()
         {

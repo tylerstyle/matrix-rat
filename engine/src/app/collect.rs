@@ -328,8 +328,11 @@ impl App {
         if room.is_pending() {
             return Err(room.kind.pending_hint().to_owned());
         }
-        if self.matrix.is_none() {
+        if self.is_demo() {
             return Err("Not connected to an account".to_owned());
+        }
+        if !self.worker_live() {
+            return Err("Not connected; try again once reconnected".to_owned());
         }
         // The worker does one collection at a time, and an archive that runs (its
         // popup may have made way) must not be ended by the next one.

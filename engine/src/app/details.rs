@@ -29,7 +29,7 @@ impl App {
         let item = message.item.clone();
         let edited = message.edited;
         let mut popup = DetailsPopup::new(message, room_encrypted, self.read_markers, request);
-        let ask = match (&item, self.matrix.is_some()) {
+        let ask = match (&item, self.worker_live()) {
             (Some(ItemRef::Event(_)), true) => true,
             (_, false) => {
                 popup.source = SourceState::Missing("The demo has no source to show".into());

@@ -29,7 +29,7 @@ impl App {
         let room_id = room.id.clone();
         let room_name = room.name.clone();
         let local = self.known_threads(index);
-        let connected = self.matrix.is_some();
+        let connected = self.worker_live();
         let generation = self.next_threads_generation();
         self.open_modal(Modal::Threads(ThreadsPopup::new(
             room_id.clone(),
@@ -56,7 +56,7 @@ impl App {
     /// The threads that the loaded messages of the room at `index` know of, newest
     /// first. In the demo they are all there are.
     fn known_threads(&self, index: usize) -> Vec<ThreadInfo> {
-        let connected = self.matrix.is_some();
+        let connected = !self.is_demo();
         self.room_messages_of(index)
             .iter()
             .enumerate()
@@ -168,7 +168,7 @@ impl App {
     /// Lists only the threads the user took part in, or all of them again: the
     /// server's list starts over (the demo just looks at its own).
     pub(super) fn toggle_threads_mine(&mut self) {
-        let connected = self.matrix.is_some();
+        let connected = self.worker_live();
         let generation = self.next_threads_generation();
         let Some(Modal::Threads(popup)) = &mut self.modal else {
             return;
@@ -288,7 +288,7 @@ impl App {
         if open_here && self.thread_key() == Some(root.as_str()) {
             return;
         }
-        if self.matrix.is_none() {
+        if self.is_demo() {
             self.open_demo_thread(index, &root);
             return;
         }

@@ -37,8 +37,11 @@ impl App {
 
     /// "Verify this device": asks the user's other devices, or offers what fits better.
     pub(super) fn start_verification(&mut self) {
-        if self.matrix.is_none() {
+        if self.is_demo() {
             return self.show_toast("Not connected to an account");
+        }
+        if !self.worker_live() {
+            return self.show_toast("Not connected; try again once reconnected");
         }
         if self.verify.active().is_some() {
             if self.may_show_verification() {

@@ -298,8 +298,8 @@ impl App {
     /// The open room was (re)opened: where its "new" line goes is decided afresh by
     /// the messages that arrive for it next. Call before its counts are cleared.
     pub(super) fn begin_unread_line(&mut self) {
-        // The demo has no worker, and its messages are what they are.
-        if self.matrix.is_none() {
+        // The demo has no worker, and while reconnecting we defer unread sync until LoggedIn.
+        if !self.worker_live() {
             return;
         }
         let Some(room) = self.open_index().and_then(|open| self.rooms.get_mut(open)) else {

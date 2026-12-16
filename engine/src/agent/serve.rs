@@ -607,6 +607,7 @@ impl Hub {
             // Serve never logs out; the worker's clean-up is for the app's storage.
             // A token save that fails is logged by the worker, which tries again.
             MatrixEvent::LoggedOut
+            | MatrixEvent::SessionRestarting
             | MatrixEvent::LoginFailed(_)
             | MatrixEvent::SessionSaved(_)
             | MatrixEvent::EarlierStores(_)

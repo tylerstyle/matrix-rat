@@ -75,8 +75,7 @@ impl App {
             return;
         }
         let Some(item) = message.item.clone().or_else(|| {
-            (!message.id.is_empty() && self.matrix.is_none())
-                .then(|| ItemRef::Event(message.id.clone()))
+            (!message.id.is_empty() && self.is_demo()).then(|| ItemRef::Event(message.id.clone()))
         }) else {
             return;
         };
@@ -159,7 +158,11 @@ impl App {
         };
         match popup.kind {
             ReasonConfirmKind::Redact { room_id, item, .. } => {
-                if self.matrix.is_some() {
+                if !self.is_demo() {
+                    if !self.worker_live() {
+                        self.show_toast("Not connected; cannot delete message right now");
+                        return;
+                    }
                     self.send_matrix(MatrixCmd::Redact {
                         room_id,
                         item,
@@ -178,8 +181,12 @@ impl App {
             ReasonConfirmKind::Ban {
                 room_id, user_id, ..
             } => {
-                if self.matrix.is_none() {
+                if self.is_demo() {
                     self.show_toast(NO_ACCOUNT);
+                    return;
+                }
+                if !self.worker_live() {
+                    self.show_toast("Not connected; cannot ban user right now");
                     return;
                 }
                 self.send_matrix(MatrixCmd::Manage(ManageCmd::Ban {
@@ -191,8 +198,12 @@ impl App {
             ReasonConfirmKind::Kick {
                 room_id, user_id, ..
             } => {
-                if self.matrix.is_none() {
+                if self.is_demo() {
                     self.show_toast(NO_ACCOUNT);
+                    return;
+                }
+                if !self.worker_live() {
+                    self.show_toast("Not connected; cannot kick user right now");
                     return;
                 }
                 self.send_matrix(MatrixCmd::Manage(ManageCmd::Kick {
@@ -204,8 +215,12 @@ impl App {
             ReasonConfirmKind::Unban {
                 room_id, user_id, ..
             } => {
-                if self.matrix.is_none() {
+                if self.is_demo() {
                     self.show_toast(NO_ACCOUNT);
+                    return;
+                }
+                if !self.worker_live() {
+                    self.show_toast("Not connected; cannot unban user right now");
                     return;
                 }
                 self.send_matrix(MatrixCmd::Manage(ManageCmd::Unban {
@@ -237,7 +252,11 @@ impl App {
         }
         let room_id = room.id.clone();
         let next_pinned = !message.pinned;
-        if self.matrix.is_some() {
+        if !self.is_demo() {
+            if !self.worker_live() {
+                self.show_toast("Not connected; cannot change pinned messages right now");
+                return;
+            }
             let Some(event_id) = message.event_id().map(str::to_owned) else {
                 self.show_toast("This message has no event ID yet");
                 return;
@@ -299,7 +318,11 @@ impl App {
         let room_id = room.id.clone();
         let room_name = room.name.clone();
         let can_pin = room.power.can_pin;
-        if self.matrix.is_some() {
+        if !self.is_demo() {
+            if !self.worker_live() {
+                self.show_toast("Not connected; cannot load pinned messages right now");
+                return;
+            }
             self.open_modal(Modal::Pinned(PinnedPopup::open(
                 room_id.clone(),
                 room_name,
@@ -424,6 +447,8 @@ impl App {
     }
 
     fn unpin_pinned_selected(&mut self) {
+        let is_demo = self.is_demo();
+        let worker_live = self.worker_live();
         let Some(Modal::Pinned(popup)) = &mut self.modal else {
             return;
         };
@@ -435,7 +460,11 @@ impl App {
         };
         let room_id = popup.room_id.clone();
         let event_id = item.event_id.clone();
-        if self.matrix.is_some() {
+        if !is_demo {
+            if !worker_live {
+                self.show_toast("Not connected; cannot unpin message right now");
+                return;
+            }
             self.send_matrix(MatrixCmd::Pin {
                 room_id,
                 event_id,
@@ -466,7 +495,7 @@ impl App {
         self.sync_open_thread_pinned_flags(&room_id);
         if let Some(Modal::Pinned(popup)) = &self.modal
             && popup.room_id == room_id
-            && self.matrix.is_some()
+            && self.worker_live()
         {
             self.send_matrix(MatrixCmd::FetchPinned { room_id });
         }
@@ -513,7 +542,7 @@ impl App {
             return;
         };
         let pinned_set: HashSet<&str> = pinned_ids.iter().map(String::as_str).collect();
-        let fallback_id = self.matrix.is_none();
+        let fallback_id = self.is_demo();
         if let Some(room) = self.rooms.iter_mut().find(|r| r.id == room_id) {
             Self::apply_pinned_set(&mut room.messages, &pinned_set, fallback_id);
         }
@@ -533,7 +562,7 @@ impl App {
             return;
         }
         let pinned_set: HashSet<&str> = pinned_ids.iter().map(String::as_str).collect();
-        let fallback_id = self.matrix.is_none();
+        let fallback_id = self.is_demo();
         if let Some(thread) = &mut self.threads.open {
             thread.apply_pinned(&pinned_set, fallback_id);
         }
@@ -567,7 +596,7 @@ impl App {
             .event_id()
             .map(str::to_owned)
             .unwrap_or_else(|| message.id.clone());
-        if self.matrix.is_some() && message.event_id().is_none() {
+        if !self.is_demo() && message.event_id().is_none() {
             self.show_toast("This message cannot be forwarded yet");
             return;
         }
@@ -587,7 +616,11 @@ impl App {
     }
 
     pub(super) fn forward_to_room(&mut self, target: ForwardTarget, to_room_id: String) {
-        if self.matrix.is_some() {
+        if !self.is_demo() {
+            if !self.worker_live() {
+                self.show_toast("Not connected; cannot forward message right now");
+                return;
+            }
             self.send_matrix(MatrixCmd::Forward {
                 from_room_id: target.from_room_id,
                 event_id: target.event_id,

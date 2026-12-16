@@ -91,8 +91,12 @@ impl App {
     /// the browser: downloaded). A question before a large download names `again` as
     /// the key to press again.
     pub(super) fn save_file_for(&mut self, file: Attachment, open: bool, again: &str) {
-        if self.matrix.is_none() {
+        if self.is_demo() {
             self.show_toast("Not connected to an account");
+            return;
+        }
+        if !self.worker_live() {
+            self.show_toast("Not connected; try again once reconnected");
             return;
         }
         if !self.platform.is_browser()

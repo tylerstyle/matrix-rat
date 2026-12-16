@@ -153,7 +153,7 @@ impl App {
             };
             return PushShown::not(NA, why, short);
         }
-        if self.matrix.is_none() {
+        if self.is_demo() {
             return PushShown::not(NA, "The demo has no account to push for.", "no account");
         }
         if self.logged_out || self.user_id.is_none() {
@@ -252,7 +252,7 @@ impl App {
     pub(super) fn discover_push(&mut self) {
         if !self.platform.is_browser()
             || self.push.support != Support::Supported
-            || self.matrix.is_none()
+            || !self.worker_live()
         {
             return;
         }

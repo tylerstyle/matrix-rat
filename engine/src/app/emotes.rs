@@ -47,7 +47,7 @@ impl App {
     /// Asks the worker for the packs of the account and the open room, once per room.
     /// Nothing is loaded before something needs them.
     pub(super) fn want_emotes(&mut self) {
-        if self.matrix.is_none() {
+        if !self.worker_live() {
             return;
         }
         let room = self.room_id();
@@ -120,8 +120,12 @@ impl App {
             self.show_toast(hint);
             return false;
         }
-        if self.matrix.is_none() {
+        if self.is_demo() {
             self.show_toast("The demo has no sticker packs");
+            return false;
+        }
+        if !self.worker_live() {
+            self.show_toast("Not connected; cannot load sticker packs right now");
             return false;
         }
         let Some(room_id) = self.room_id() else {
@@ -209,8 +213,12 @@ impl App {
     }
 
     pub(super) fn toggle_selected_sticker_pack_global(&mut self) {
-        if self.matrix.is_none() {
+        if self.is_demo() {
             self.show_toast(super::rooms::NO_ACCOUNT);
+            return;
+        }
+        if !self.worker_live() {
+            self.show_toast("Not connected; cannot update sticker pack right now");
             return;
         }
         let Some(Modal::Stickers(picker)) = &mut self.modal else {
@@ -231,8 +239,12 @@ impl App {
     }
 
     pub(super) fn toggle_selected_emoji_pack_global(&mut self) {
-        if self.matrix.is_none() {
+        if self.is_demo() {
             self.show_toast(super::rooms::NO_ACCOUNT);
+            return;
+        }
+        if !self.worker_live() {
+            self.show_toast("Not connected; cannot update emoji pack right now");
             return;
         }
         let Some(Modal::Emoji(picker)) = &mut self.modal else {

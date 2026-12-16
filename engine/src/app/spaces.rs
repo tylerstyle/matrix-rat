@@ -178,7 +178,7 @@ impl App {
         let mut popup = InfoPopup::for_space(space_id, &name);
         let (in_space, can_add) = self.space_context(space_id);
         popup.set_space_context(in_space, can_add);
-        if self.matrix.is_none() {
+        if self.is_demo() {
             popup.details = Some(self.demo_space_details(space_id, &name));
         }
         if let Some(row) = select {
@@ -475,9 +475,13 @@ impl App {
     /// Sends a change of a space. An open room info is what asked: it waits for the
     /// answer. Without one, the answer comes as a toast.
     fn edit_space(&mut self, space_id: String, child_id: String, edit: SpaceEdit) {
-        if self.matrix.is_none() {
+        if self.is_demo() {
             let result = self.demo_edit_space(&space_id, &child_id, edit);
             return self.space_edited(true, result);
+        }
+        if !self.worker_live() {
+            self.show_toast("Not connected; cannot update space right now");
+            return;
         }
         let request = self.next_request();
         if let Some(Modal::RoomInfo(info)) = &mut self.modal {

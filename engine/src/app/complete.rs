@@ -309,7 +309,7 @@ impl App {
             .and_then(|id| self.complete.room_members.get(&id))
         {
             Some(loaded) => (&loaded.members, loaded.can_mention_room),
-            None if self.matrix.is_none() => {
+            None if self.is_demo() => {
                 demo_fallback = self.demo_members(&recent);
                 (&demo_fallback, true)
             }
@@ -456,7 +456,7 @@ impl App {
             .and_then(|id| self.complete.room_members.get(&id))
         {
             Some(loaded) => std::borrow::Cow::Borrowed(&loaded.members),
-            None if self.matrix.is_none() => {
+            None if self.is_demo() => {
                 std::borrow::Cow::Owned(self.demo_members(&self.recent_speakers()))
             }
             None => std::borrow::Cow::Borrowed(&[]),

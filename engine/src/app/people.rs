@@ -1,7 +1,6 @@
 //! UI handlers and worker integration for User Info and Own Profile popups.
 
 use super::App;
-use super::rooms::NO_ACCOUNT;
 use crate::action::Pane;
 use crate::complete::MentionMark;
 use crate::files::Source;
@@ -32,14 +31,14 @@ pub(super) fn checked_display_name(typed: &str) -> Result<Option<String>, &'stat
 }
 
 impl App {
-    fn next_user_info_request(&mut self) -> u64 {
+    pub(super) fn next_user_info_request(&mut self) -> u64 {
         self.user_info_requests = self.user_info_requests.wrapping_add(1).max(1);
         self.user_info_requests
     }
 
     pub(crate) fn user_info_ctx(&self, user_id: &str) -> UserInfoCtx {
         UserInfoCtx {
-            connected: self.matrix.is_some(),
+            connected: !self.is_demo(),
             can_mention: self.room().is_some_and(|r| !r.is_pending()),
             is_self: self.user_id.as_deref() == Some(user_id),
             ignored: self.ignored_users.contains(user_id),
@@ -76,7 +75,7 @@ impl App {
             .map(|n| sanitize_line(&n))
             .filter(|n| !is_blank(n));
         let request = self.next_user_info_request();
-        let connected = self.matrix.is_some();
+        let connected = self.worker_live();
         let popup = UserInfoPopup::new(
             user_id.clone(),
             room_id.clone(),
@@ -326,7 +325,7 @@ impl App {
             }
         };
         if let Some((user_id, ctx_room)) = refresh_args
-            && self.matrix.is_some()
+            && self.worker_live()
         {
             let req = self.next_user_info_request();
             if let Some(Modal::UserInfo(popup)) = &mut self.modal {
@@ -493,7 +492,8 @@ impl App {
     }
 
     pub(super) fn submit_user_info_ban(&mut self) {
-        let connected = self.matrix.is_some();
+        let connected = self.worker_live();
+        let offline_reason = self.offline_or_demo_reason();
         let Some(Modal::UserInfo(popup)) = &mut self.modal else {
             return;
         };
@@ -501,7 +501,7 @@ impl App {
             return;
         };
         if !connected {
-            popup.error = Some(NO_ACCOUNT.to_owned());
+            popup.error = Some(offline_reason.to_owned());
             return;
         }
         let Some(room_id) = popup.room_id.clone() else {
@@ -523,7 +523,8 @@ impl App {
     }
 
     fn submit_user_info_role(&mut self) {
-        let connected = self.matrix.is_some();
+        let connected = self.worker_live();
+        let offline_reason = self.offline_or_demo_reason();
         let Some(Modal::UserInfo(popup)) = &mut self.modal else {
             return;
         };
@@ -544,7 +545,7 @@ impl App {
         let user_id = chooser.user_id.clone();
         popup.role_chooser = None;
         if !connected {
-            popup.error = Some(NO_ACCOUNT.to_owned());
+            popup.error = Some(offline_reason.to_owned());
             return;
         }
         let Some(room_id) = popup.room_id.clone() else {
@@ -1211,7 +1212,8 @@ impl App {
     }
 
     fn submit_own_display_name(&mut self) {
-        let connected = self.matrix.is_some();
+        let connected = self.worker_live();
+        let offline_reason = self.offline_or_demo_reason();
         let Some(Modal::OwnProfile(form)) = &mut self.modal else {
             return;
         };
@@ -1233,7 +1235,7 @@ impl App {
             form.error = Some(if self.user_id.is_none() {
                 "Sign in to update your display name.".to_owned()
             } else {
-                NO_ACCOUNT.to_owned()
+                offline_reason.to_owned()
             });
             return;
         }
@@ -1243,7 +1245,8 @@ impl App {
     }
 
     fn submit_own_avatar(&mut self) {
-        let connected = self.matrix.is_some();
+        let connected = self.worker_live();
+        let offline_reason = self.offline_or_demo_reason();
         let limit = self.attach.limit;
         let signed_in = self.user_id.is_some();
         let browser = self.platform.is_browser();
@@ -1282,7 +1285,7 @@ impl App {
                 form.error = Some(if !signed_in {
                     "Sign in to update your avatar.".to_owned()
                 } else {
-                    NO_ACCOUNT.to_owned()
+                    offline_reason.to_owned()
                 });
             }
             return;
@@ -1295,7 +1298,8 @@ impl App {
     }
 
     fn submit_remove_avatar(&mut self) {
-        let connected = self.matrix.is_some();
+        let connected = self.worker_live();
+        let offline_reason = self.offline_or_demo_reason();
         let signed_in = self.user_id.is_some();
         let Some(Modal::OwnProfile(form)) = &mut self.modal else {
             return;
@@ -1309,7 +1313,7 @@ impl App {
             form.error = Some(if !signed_in {
                 "Sign in to remove your avatar.".to_owned()
             } else {
-                NO_ACCOUNT.to_owned()
+                offline_reason.to_owned()
             });
             return;
         }

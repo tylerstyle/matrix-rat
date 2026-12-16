@@ -137,6 +137,15 @@ impl Drafts {
         self.sends = sends;
     }
 
+    /// Takes the text `hand` took from the composer, if it took any, for the caller to
+    /// give back.
+    pub(super) fn take_handed(&mut self, hand: Hand) -> String {
+        self.handed
+            .remove(&hand)
+            .map(|handed| handed.text)
+            .unwrap_or_default()
+    }
+
     /// The number for the next new message.
     pub(super) fn next_send(&mut self) -> u64 {
         self.sends += 1;
@@ -572,6 +581,12 @@ impl App {
         if same && !self.drafts.unsaved.contains_key(&scope) {
             return;
         }
+        if !self.is_demo() && !self.worker_live() {
+            // Keep the draft marked dirty so `resume_after_restart` flushes it as soon as
+            // the worker reconnects (`H1` / §7.3). One the store refused stays marked so.
+            self.drafts.touched = true;
+            return;
+        }
         self.drafts.unsaved.remove(&scope);
         // Addressed to the open thread by `send_matrix`, like the scope says.
         self.send_matrix(MatrixCmd::SaveDraft {
@@ -796,7 +811,9 @@ impl App {
     /// the command sender so the channel can close without dropping `App` (and its
     /// temporary voice/picture files) before the worker finishes reading them.
     pub fn shut_down_worker(&mut self) {
-        self.save_draft();
+        if self.worker_live() {
+            self.save_draft();
+        }
         self.send_matrix(MatrixCmd::Shutdown);
         self.matrix = None;
     }

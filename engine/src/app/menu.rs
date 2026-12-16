@@ -152,7 +152,7 @@ impl App {
             .and_then(|r| Self::can_ban_sender(r, message, self.user_id.as_deref()))
             .is_some();
         let facts = MessageFacts {
-            connected: self.matrix.is_some(),
+            connected: !self.is_demo(),
             in_thread: self.thread_open(),
             read_markers: self.read_markers,
             permalink: event.is_some_and(|event| {

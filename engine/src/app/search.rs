@@ -259,7 +259,7 @@ impl App {
 
     /// Asks for older history to look in, or says why not.
     fn search_dig(&mut self, rounds: u8) {
-        let can_load = self.matrix.is_some()
+        let can_load = self.worker_live()
             && !self.timeline.reached_start
             && self.room().is_some_and(|room| !room.is_pending());
         let note = if !can_load {

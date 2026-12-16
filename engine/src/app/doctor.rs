@@ -89,7 +89,7 @@ impl App {
             return;
         }
         let mut facts = self.doctor_facts();
-        let has_session = self.matrix.is_some() && self.user_id.is_some();
+        let has_session = !self.is_demo() && self.user_id.is_some();
         let is_browser = self.platform.is_browser();
         if !has_session && !is_browser {
             self.open_doctor_with(&facts);

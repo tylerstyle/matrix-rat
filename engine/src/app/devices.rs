@@ -19,8 +19,12 @@ use crate::verify::{VerifyPopup, keys_missing};
 impl App {
     /// There is an account to ask; says so if not.
     fn devices_usable(&mut self) -> bool {
-        if self.matrix.is_none() {
+        if self.is_demo() {
             self.show_toast("The demo has no account to do this with.");
+            return false;
+        }
+        if !self.worker_live() {
+            self.show_toast("Not connected; try again once reconnected.");
             return false;
         }
         if self.logged_out || self.user_id.is_none() {
@@ -1078,8 +1082,11 @@ impl App {
         let Some(room_id) = self.room_id() else {
             return;
         };
-        if self.matrix.is_none() || self.logged_out {
+        if self.is_demo() || self.logged_out {
             return self.show_toast("Not connected to an account");
+        }
+        if !self.worker_live() {
+            return self.show_toast("Not connected; try again once reconnected");
         }
         // Answers name their message; a few may be under way at once.
         if self.devices.retried.len() >= crate::devices::DevicesState::RETRIES {

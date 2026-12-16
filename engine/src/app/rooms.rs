@@ -88,9 +88,9 @@ impl App {
         Some((room.name.clone(), room.kind))
     }
 
-    /// Sends a command to the worker; false in the demo, which has none.
+    /// Sends a command to the worker; false in the demo or while the worker is down/restarting.
     pub(super) fn manage(&mut self, command: ManageCmd) -> bool {
-        if self.matrix.is_none() {
+        if !self.worker_live() {
             return false;
         }
         self.send_matrix(MatrixCmd::Manage(command));
@@ -126,7 +126,7 @@ impl App {
 
     pub(super) fn open_room_preview(&mut self, target: &str, via: Vec<String>) {
         let request = self.next_request();
-        let has_matrix = self.matrix.is_some();
+        let has_matrix = self.worker_live();
         let owned_target = target.to_owned();
         let via_clone = via.clone();
         self.open_new_with(Stage::Preview, move |popup| {
@@ -339,12 +339,13 @@ impl App {
                     popup.busy = Some(busy);
                     popup.request = Some(request);
                 }
+                let offline_reason = self.offline_or_demo_reason();
                 if !self.manage(command)
                     && let Some(Modal::New(popup)) = &mut self.modal
                 {
                     popup.busy = None;
                     popup.request = None;
-                    popup.error = Some(NO_ACCOUNT.to_owned());
+                    popup.error = Some(offline_reason.to_owned());
                 }
             }
             Err(error) => popup.error = Some(error),
@@ -550,7 +551,8 @@ impl App {
     }
 
     pub(super) fn on_dir_search_input_changed(&mut self) {
-        let has_matrix = self.matrix.is_some();
+        let has_matrix = self.worker_live();
+        let offline_reason = self.offline_or_demo_reason();
         let (next_gen, was_debouncing) =
             bump_search_gen(&mut self.dir_search_gen, &mut self.dir_search_debounce);
         let Some(Modal::New(popup)) = &mut self.modal else {
@@ -580,7 +582,7 @@ impl App {
             }
             self.dir_search_debounce = Some(Instant::now());
         } else {
-            popup.dir_error = Some(NO_ACCOUNT.to_owned());
+            popup.dir_error = Some(offline_reason.to_owned());
         }
     }
 
@@ -595,7 +597,7 @@ impl App {
             }
             _ => false,
         };
-        if had_worker_task && self.matrix.is_some() {
+        if had_worker_task && self.worker_live() {
             self.send_matrix(MatrixCmd::CancelDirectorySearch);
         }
     }
@@ -627,7 +629,8 @@ impl App {
     }
 
     fn dispatch_dir_search(&mut self, generation: u64) {
-        let has_matrix = self.matrix.is_some();
+        let has_matrix = self.worker_live();
+        let offline_reason = self.offline_or_demo_reason();
         let dispatch = match &mut self.modal {
             Some(Modal::New(popup)) if popup.stage == Stage::Browse && popup.busy.is_none() => {
                 popup.clear_dir_search();
@@ -640,7 +643,7 @@ impl App {
                     let server = sanitize_line(popup.dir_server.as_str()).trim().to_owned();
                     Some((filter, (!server.is_empty()).then_some(server)))
                 } else {
-                    popup.dir_error = Some(NO_ACCOUNT.to_owned());
+                    popup.dir_error = Some(offline_reason.to_owned());
                     None
                 }
             }
@@ -656,7 +659,7 @@ impl App {
     }
 
     fn maybe_load_more_dir(&mut self) {
-        if self.matrix.is_none() {
+        if !self.worker_live() {
             return;
         }
         let generation = match &mut self.modal {
@@ -675,6 +678,7 @@ impl App {
     }
 
     pub(super) fn scroll_dir_browse(&mut self, lines: isize) {
+        let worker_live = self.worker_live();
         if let Some(Modal::New(popup)) = &mut self.modal
             && popup.stage == Stage::Browse
             && popup.busy.is_none()
@@ -686,7 +690,7 @@ impl App {
                 && !popup.dir_loading_more
                 && popup.dir_scroll + popup.dir_page.max(1) + 3 >= popup.dir_results.len()
                 && let Some(generation) = popup.dir_search_gen
-                && self.matrix.is_some()
+                && worker_live
             {
                 popup.dir_loading_more = true;
                 self.send_matrix(MatrixCmd::DirectoryNextPage { generation });
@@ -695,7 +699,7 @@ impl App {
     }
 
     pub(super) fn on_directory_results(&mut self, page: DirectoryPage) {
-        let has_matrix = self.matrix.is_some();
+        let has_matrix = self.worker_live();
         let Some(Modal::New(popup)) = &mut self.modal else {
             return;
         };
@@ -799,9 +803,10 @@ impl App {
     /// What the address (or link) in Browse's search field names: a room is shown (opened
     /// when we are in it), a person's profile opens, where a chat with them starts.
     fn show_browse_target(&mut self, target: BrowseTarget) {
-        if self.matrix.is_none() {
+        if !self.worker_live() {
+            let offline_reason = self.offline_or_demo_reason();
             if let Some(Modal::New(popup)) = &mut self.modal {
-                popup.dir_error = Some(NO_ACCOUNT.to_owned());
+                popup.dir_error = Some(offline_reason.to_owned());
             }
             return;
         }
@@ -860,7 +865,7 @@ impl App {
             via.push(hs.to_owned());
         }
         let request = self.next_request();
-        let has_matrix = self.matrix.is_some();
+        let has_matrix = self.worker_live();
         if let Some(Modal::New(popup)) = &mut self.modal {
             popup.go(Stage::Preview);
             Self::prepare_preview_popup(
@@ -943,6 +948,7 @@ impl App {
                         popup.request = Some(request);
                         popup.error = None;
                     }
+                    let offline_reason = self.offline_or_demo_reason();
                     if !self.manage(ManageCmd::Join {
                         request,
                         target: room_id,
@@ -951,7 +957,7 @@ impl App {
                     {
                         popup.busy = None;
                         popup.request = None;
-                        popup.error = Some(NO_ACCOUNT.to_owned());
+                        popup.error = Some(offline_reason.to_owned());
                     }
                     return;
                 }
@@ -1028,12 +1034,13 @@ impl App {
         popup.error = None;
         popup.busy = Some(busy);
         popup.request = Some(request);
+        let offline_reason = self.offline_or_demo_reason();
         if !self.manage(command)
             && let Some(Modal::New(popup)) = &mut self.modal
         {
             popup.busy = None;
             popup.request = None;
-            popup.error = Some(NO_ACCOUNT.to_owned());
+            popup.error = Some(offline_reason.to_owned());
         }
     }
 
@@ -1050,7 +1057,7 @@ impl App {
         };
         let mut popup = InfoPopup::new(&room.id, &room.name, room.kind);
         popup.bridged = !room.bridges.is_empty();
-        if self.matrix.is_none() {
+        if self.is_demo() {
             popup.details = Some(demo_details(room));
         }
         let (in_space, can_add) = self.space_context(&room.id);
@@ -1585,15 +1592,17 @@ impl App {
                 on: room.kind != RoomKind::Favourite,
             }
         };
+        let offline_reason = self.offline_or_demo_reason();
         if !self.manage(command) {
-            self.show_toast(NO_ACCOUNT);
+            self.show_toast(offline_reason);
         }
     }
 
     /// Does what the row is for. `step` is the direction for rows with a value to
     /// change; 0 for Enter or a click.
     fn info_activate(&mut self, row: InfoRow, step: i8) {
-        let connected = self.matrix.is_some();
+        let connected = self.worker_live();
+        let offline_reason = self.offline_or_demo_reason();
         let Some(Modal::RoomInfo(info)) = &mut self.modal else {
             return;
         };
@@ -1623,7 +1632,7 @@ impl App {
                 | InfoRow::Child(_)
         ) && !matches!(row, InfoRow::Setting(s) if s != RoomSetting::Direct);
         if sends && !connected {
-            info.error = Some(NO_ACCOUNT.to_owned());
+            info.error = Some(offline_reason.to_owned());
             return;
         }
         let (command, pending, busy) = match row {
@@ -1804,7 +1813,8 @@ impl App {
     /// Fast direct-chat shortcut from Room Info's `" chat "` pill.
     fn open_member_direct_chat(&mut self, row: InfoRow) {
         let own = self.user_id.clone();
-        let connected = self.matrix.is_some();
+        let connected = self.worker_live();
+        let offline_reason = self.offline_or_demo_reason();
         let request = self.next_request();
         let Some(Modal::RoomInfo(info)) = &mut self.modal else {
             return;
@@ -1814,7 +1824,7 @@ impl App {
         }
         info.error = None;
         if !connected {
-            info.error = Some(NO_ACCOUNT.to_owned());
+            info.error = Some(offline_reason.to_owned());
             return;
         }
         let Some(member) = info.member(row) else {
@@ -1844,7 +1854,8 @@ impl App {
 
     /// Del on a member: asks first, removes on the second press.
     fn remove_member(&mut self) {
-        let connected = self.matrix.is_some();
+        let connected = self.worker_live();
+        let offline_reason = self.offline_or_demo_reason();
         let Some(Modal::RoomInfo(info)) = &mut self.modal else {
             return;
         };
@@ -1871,7 +1882,7 @@ impl App {
         }
         info.confirm = None;
         if !connected {
-            info.error = Some(NO_ACCOUNT.to_owned());
+            info.error = Some(offline_reason.to_owned());
             return;
         }
         info.wait_for(Pending::Change(Change::Kick), "Removing…");
@@ -1898,7 +1909,8 @@ impl App {
     }
 
     fn accept_knock(&mut self) {
-        let connected = self.matrix.is_some();
+        let connected = self.worker_live();
+        let offline_reason = self.offline_or_demo_reason();
         let Some(Modal::RoomInfo(info)) = &mut self.modal else {
             return;
         };
@@ -1917,7 +1929,7 @@ impl App {
             return;
         }
         if !connected {
-            info.error = Some(NO_ACCOUNT.to_owned());
+            info.error = Some(offline_reason.to_owned());
             return;
         }
         info.wait_for(Pending::Change(Change::AcceptKnock), "Accepting…");
@@ -1930,7 +1942,8 @@ impl App {
 
     /// Del on an incoming knock request: asks first, declines on the second press.
     fn decline_knock(&mut self) {
-        let connected = self.matrix.is_some();
+        let connected = self.worker_live();
+        let offline_reason = self.offline_or_demo_reason();
         let Some(Modal::RoomInfo(info)) = &mut self.modal else {
             return;
         };
@@ -1955,7 +1968,7 @@ impl App {
         }
         info.confirm = None;
         if !connected {
-            info.error = Some(NO_ACCOUNT.to_owned());
+            info.error = Some(offline_reason.to_owned());
             return;
         }
         info.wait_for(Pending::Change(Change::DeclineKnock), "Declining…");
@@ -1997,7 +2010,8 @@ impl App {
     }
 
     fn submit_ban_prompt(&mut self) {
-        let connected = self.matrix.is_some();
+        let connected = self.worker_live();
+        let offline_reason = self.offline_or_demo_reason();
         let Some(Modal::RoomInfo(info)) = &mut self.modal else {
             return;
         };
@@ -2005,7 +2019,7 @@ impl App {
             return;
         };
         if !connected {
-            info.error = Some(NO_ACCOUNT.to_owned());
+            info.error = Some(offline_reason.to_owned());
             return;
         }
         let reason = {
@@ -2038,7 +2052,8 @@ impl App {
     }
 
     fn unban_member(&mut self) {
-        let connected = self.matrix.is_some();
+        let connected = self.worker_live();
+        let offline_reason = self.offline_or_demo_reason();
         let Some(Modal::RoomInfo(info)) = &mut self.modal else {
             return;
         };
@@ -2063,7 +2078,7 @@ impl App {
         }
         info.confirm = None;
         if !connected {
-            info.error = Some(NO_ACCOUNT.to_owned());
+            info.error = Some(offline_reason.to_owned());
             return;
         }
         info.wait_for(Pending::Change(Change::Unban), "Unbanning…");
@@ -2122,7 +2137,8 @@ impl App {
     }
 
     fn submit_role_chooser(&mut self) {
-        let connected = self.matrix.is_some();
+        let connected = self.worker_live();
+        let offline_reason = self.offline_or_demo_reason();
         let Some(Modal::RoomInfo(info)) = &mut self.modal else {
             return;
         };
@@ -2146,7 +2162,7 @@ impl App {
         let user_id = chooser.user_id.clone();
         info.role_chooser = None;
         if !connected {
-            info.error = Some(NO_ACCOUNT.to_owned());
+            info.error = Some(offline_reason.to_owned());
             return;
         }
         info.error = None;
@@ -2160,7 +2176,8 @@ impl App {
     }
 
     fn toggle_ignore_member(&mut self) {
-        let connected = self.matrix.is_some();
+        let connected = self.worker_live();
+        let offline_reason = self.offline_or_demo_reason();
         let already = {
             let Some(Modal::RoomInfo(info)) = &self.modal else {
                 return;
@@ -2195,7 +2212,7 @@ impl App {
         }
         info.confirm = None;
         if !connected {
-            info.error = Some(NO_ACCOUNT.to_owned());
+            info.error = Some(offline_reason.to_owned());
             return;
         }
         self.send_ignore_user(user_id, !already);
@@ -2203,7 +2220,8 @@ impl App {
 
     /// Enter while the name or topic is being typed.
     fn submit_edit(&mut self) {
-        let connected = self.matrix.is_some();
+        let connected = self.worker_live();
+        let offline_reason = self.offline_or_demo_reason();
         let Some(Modal::RoomInfo(info)) = &mut self.modal else {
             return;
         };
@@ -2250,7 +2268,7 @@ impl App {
         };
         info.editing = None;
         if !connected {
-            info.error = Some(NO_ACCOUNT.to_owned());
+            info.error = Some(offline_reason.to_owned());
             return;
         }
         info.error = None;
@@ -2668,8 +2686,9 @@ impl App {
     }
 
     fn send_room_setting(&mut self, change: Change, cmd: ManageCmd, busy: &'static str) -> bool {
-        if self.matrix.is_none() {
-            self.setting_view_error(NO_ACCOUNT);
+        if !self.worker_live() {
+            let offline_reason = self.offline_or_demo_reason();
+            self.setting_view_error(offline_reason);
             return false;
         }
         if let Some(Modal::RoomInfo(info)) = &mut self.modal {
@@ -3243,18 +3262,19 @@ impl App {
     /// Upgrades the room of the room info, as confirmed: answered with the new room,
     /// which is opened (see `on_upgraded`).
     fn submit_upgrade(&mut self) {
-        let Some(Modal::RoomInfo(info)) = &mut self.modal else {
-            return;
+        let (why, room_id) = match &self.modal {
+            Some(Modal::RoomInfo(info)) => (info.upgrade_refused(), info.room_id.clone()),
+            _ => return,
         };
-        if let Some(why) = info.upgrade_refused() {
+        if let Some(why) = why {
             self.setting_view_error(why);
             return;
         }
-        if self.matrix.is_none() {
-            self.setting_view_error(NO_ACCOUNT);
+        if !self.worker_live() {
+            let offline_reason = self.offline_or_demo_reason();
+            self.setting_view_error(offline_reason);
             return;
         }
-        let room_id = info.room_id.clone();
         let request = self.next_request();
         if let Some(Modal::RoomInfo(info)) = &mut self.modal {
             info.error = None;

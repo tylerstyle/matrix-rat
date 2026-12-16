@@ -63,6 +63,7 @@ fn snapshot_of(event: &MatrixEvent) -> Option<Snapshot<'_>> {
         | MatrixEvent::LoggedIn { .. }
         | MatrixEvent::LoggedOut
         | MatrixEvent::WorkerCrashed
+        | MatrixEvent::SessionRestarting
         | MatrixEvent::Sync(_)
         | MatrixEvent::SyncTrouble(_)
         | MatrixEvent::CaughtUp
@@ -167,6 +168,7 @@ impl HeldEvents {
                 | MatrixEvent::LoggedIn { .. }
                 | MatrixEvent::LoggedOut
                 | MatrixEvent::WorkerCrashed
+                | MatrixEvent::SessionRestarting
         )
     }
 

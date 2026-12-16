@@ -247,7 +247,7 @@ impl App {
         if matches!(message.kind, MsgKind::System | MsgKind::ReadMarker) {
             return;
         }
-        let root = match (&message.item, self.matrix.is_some()) {
+        let root = match (&message.item, !self.is_demo()) {
             (Some(ItemRef::Event(id)), true) => Some(id.clone()),
             (_, true) => return self.show_toast("That message has not been sent yet"),
             (_, false) => None,

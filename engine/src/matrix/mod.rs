@@ -1535,9 +1535,13 @@ pub enum MatrixEvent {
         room_id: String,
         result: Result<String, DateJumpError>,
     },
-    /// The background Matrix worker task panicked and unwound; its `Client` and stores
-    /// have already been dropped and the event channel will close immediately after this.
+    /// The background Matrix worker task panicked and unwound; its event channel will
+    /// close immediately after this. The shell waits for the previous `Client` and its
+    /// stores to finish dropping before respawning.
     WorkerCrashed,
+    /// `run_session` failed and entered its 5-second retry backoff; the worker cannot
+    /// accept room mutations until the next [`Self::LoggedIn`] arrives (`A4-4`).
+    SessionRestarting,
 }
 
 /// Hand-written so that no message text, no error text (it can name rooms, people
@@ -1588,6 +1592,7 @@ impl MatrixEvent {
             Self::EarlierStores(count) => ("EarlierStores", vec![Some(count.to_string())]),
             Self::LoggedOut => ("LoggedOut", vec![]),
             Self::WorkerCrashed => ("WorkerCrashed", vec![]),
+            Self::SessionRestarting => ("SessionRestarting", vec![]),
             Self::Sync(status) => ("Sync", vec![Some(format!("{status:?}"))]),
             Self::SyncTrouble(trouble) => ("SyncTrouble", vec![Some(format!("{trouble:?}"))]),
             Self::CaughtUp => ("CaughtUp", vec![]),
@@ -2599,6 +2604,7 @@ impl Worker {
             }
             Err(err) => {
                 tracing::error!(why = %crate::logsafe::kind_any(&err), "session failed");
+                self.emit(MatrixEvent::SessionRestarting);
                 self.emit(MatrixEvent::Error(format!("{err:#}")));
                 // Keep the session on disk: this may be a temporary problem.
                 // Try again shortly, unless told to stop or log out first (`A4-4`). The

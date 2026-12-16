@@ -438,7 +438,11 @@ impl App {
             return;
         }
 
-        if self.matrix.is_none() {
+        if !self.is_demo() && !self.worker_live() {
+            self.show_toast("Not connected; cannot create poll right now");
+            return;
+        }
+        if self.is_demo() {
             let poll_answers: Vec<PollAnswer> = answers
                 .iter()
                 .enumerate()

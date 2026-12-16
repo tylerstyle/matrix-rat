@@ -19,6 +19,7 @@ const RESTART_PILL: &str = " Restart ";
 const WORKER_STOPPED: &str = "connection stopped";
 const WORKER_STOPPED_SHORT: &str = "stopped";
 const CRASH_NOTICE: &str = "Last run crashed";
+const CRASH_NOTICE_THIS_RUN: &str = "Connection crashed";
 const CRASH_NOTICE_SHORT: &str = "Crashed";
 const UPDATE_OFFER: &str = "Update available";
 const UPDATE_OFFER_SHORT: &str = "New build";
@@ -78,6 +79,14 @@ enum FullWidthNotice {
 
 fn show_crash_pill(app: &App) -> bool {
     app.show_crash_pill()
+}
+
+fn crash_notice_long(app: &App) -> &'static str {
+    if app.crash_note_this_run {
+        CRASH_NOTICE_THIS_RUN
+    } else {
+        CRASH_NOTICE
+    }
 }
 
 fn right_buttons(app: &App) -> [(Button, String, String); 3] {
@@ -717,11 +726,12 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         let pill_w = width(VIEW_PILL);
         let palette_key = app.keymap.label_for(Action::OpenPalette).unwrap_or("");
         let hint_and_palette = usize::from(button_width(palette_key, "palette")) + 14;
+        let crash_long = crash_notice_long(app);
         // Lowest priority on terminal: never displaces sync/recording/DND/reminders/buttons,
         // uses the compact label whenever the long label would crowd out pane hints/palette,
         // and disappears altogether when even the compact pill cannot fit (palette stays in).
-        let label = if width(CRASH_NOTICE) + 1 + pill_w + 2 + hint_and_palette <= avail {
-            Some(format!("{CRASH_NOTICE} "))
+        let label = if width(crash_long) + 1 + pill_w + 2 + hint_and_palette <= avail {
+            Some(format!("{crash_long} "))
         } else if width(CRASH_NOTICE_SHORT) + 1 + pill_w <= avail {
             Some(format!("{CRASH_NOTICE_SHORT} "))
         } else {
@@ -1479,40 +1489,28 @@ fn truncate_segs(segs: &[(String, Role)], max_w: usize) -> Vec<(String, Role)> {
 
 fn browser_phone_items(app: &App) -> Vec<ActivityItem> {
     let mut items = Vec::new();
-    if app.worker_stopped() {
-        let segs = vec![
-            (format!("✕ {WORKER_STOPPED_SHORT} "), Role::Error),
-            (RESTART_PILL.to_owned(), Role::Pill),
-        ];
-        items.push(ActivityItem {
-            long: segs.clone(),
-            short: segs,
-            hit: Some(HitId::WorkerRestart),
-        });
-    } else {
-        match &app.sync {
-            None | Some(SyncStatus::Synced) => {}
-            Some(SyncStatus::Offline) => items.push(ActivityItem {
-                long: vec![("offline".to_owned(), Role::Error)],
-                short: vec![("offline".to_owned(), Role::Error)],
-                hit: None,
-            }),
-            Some(SyncStatus::Error(_)) => items.push(ActivityItem {
-                long: vec![("sync error".to_owned(), Role::Error)],
-                short: vec![("sync error".to_owned(), Role::Error)],
-                hit: None,
-            }),
-            Some(SyncStatus::Connecting) => items.push(ActivityItem {
-                long: vec![("connecting…".to_owned(), Role::Muted)],
-                short: vec![("connecting…".to_owned(), Role::Muted)],
-                hit: None,
-            }),
-            Some(SyncStatus::Stopped) => items.push(ActivityItem {
-                long: vec![("stopped".to_owned(), Role::Muted)],
-                short: vec![("stopped".to_owned(), Role::Muted)],
-                hit: None,
-            }),
-        }
+    match &app.sync {
+        None | Some(SyncStatus::Synced) => {}
+        Some(SyncStatus::Offline) => items.push(ActivityItem {
+            long: vec![("offline".to_owned(), Role::Error)],
+            short: vec![("offline".to_owned(), Role::Error)],
+            hit: None,
+        }),
+        Some(SyncStatus::Error(_)) => items.push(ActivityItem {
+            long: vec![("sync error".to_owned(), Role::Error)],
+            short: vec![("sync error".to_owned(), Role::Error)],
+            hit: None,
+        }),
+        Some(SyncStatus::Connecting) => items.push(ActivityItem {
+            long: vec![("connecting…".to_owned(), Role::Muted)],
+            short: vec![("connecting…".to_owned(), Role::Muted)],
+            hit: None,
+        }),
+        Some(SyncStatus::Stopped) => items.push(ActivityItem {
+            long: vec![("stopped".to_owned(), Role::Muted)],
+            short: vec![("stopped".to_owned(), Role::Muted)],
+            hit: None,
+        }),
     }
     if let Some(rec) = app.recording() {
         let label = format!("● {}", crate::audio::clock(rec.elapsed));
@@ -1616,19 +1614,7 @@ fn browser_phone_items(app: &App) -> Vec<ActivityItem> {
 
 fn browser_monitor_items(app: &App) -> Vec<ActivityItem> {
     let mut items = Vec::new();
-    if app.worker_stopped() {
-        items.push(ActivityItem {
-            long: vec![
-                (format!("✕ {WORKER_STOPPED}  "), Role::Error),
-                (RESTART_PILL.to_owned(), Role::Pill),
-            ],
-            short: vec![
-                (format!("✕ {WORKER_STOPPED_SHORT} "), Role::Error),
-                (RESTART_PILL.to_owned(), Role::Pill),
-            ],
-            hit: Some(HitId::WorkerRestart),
-        });
-    } else if let Some(status) = &app.sync
+    if let Some(status) = &app.sync
         && !matches!(status, SyncStatus::Synced)
     {
         let (dot, dot_role, text) = sync_status_label(Some(status));
@@ -1752,9 +1738,10 @@ fn browser_monitor_items(app: &App) -> Vec<ActivityItem> {
         });
     }
     if show_crash_pill(app) {
+        let crash_long = crash_notice_long(app);
         items.push(ActivityItem {
             long: vec![
-                (format!("{CRASH_NOTICE} "), Role::Banner),
+                (format!("{crash_long} "), Role::Banner),
                 (VIEW_PILL.to_owned(), Role::Pill),
             ],
             short: vec![

@@ -1859,6 +1859,8 @@ impl Shell {
                 dom::now_ms,
                 page::MATRIX_BATCH_BUDGET_MS,
                 |event| {
+                    // Defensive on wasm32 (`panic = abort` normally stops via the page hook
+                    // before any supervisor runs), kept in sync with native `WorkerCrashed`.
                     if matches!(event, MatrixEvent::WorkerCrashed) {
                         worker_crashed = true;
                         return true;

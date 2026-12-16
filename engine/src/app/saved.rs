@@ -123,7 +123,7 @@ impl App {
     pub(crate) fn saved_room_label(&self, room_id: &str) -> RoomLabel {
         match self.rooms.iter().find(|room| room.id == room_id) {
             Some(room) => RoomLabel::Name(room.name.clone()),
-            None if self.matrix.is_some() && !self.rooms_received => RoomLabel::Unknown,
+            None if !self.is_demo() && !self.rooms_received => RoomLabel::Unknown,
             None => RoomLabel::Gone,
         }
     }
@@ -144,7 +144,7 @@ impl App {
         if let Some(id) = message.event_id() {
             return Some(id.to_owned());
         }
-        if self.matrix.is_some() {
+        if !self.is_demo() {
             return None;
         }
         if !message.id.is_empty() {
@@ -233,7 +233,7 @@ impl App {
             .map(str::to_owned)
             .collect();
         let saved: HashSet<&str> = ids.iter().map(String::as_str).collect();
-        let demo = self.matrix.is_none();
+        let demo = self.is_demo();
         let open_here = self.room_id().as_deref() == Some(room_id);
         let thread_here = open_here && self.threads.open.is_some();
         let mut changed = false;
@@ -317,7 +317,7 @@ impl App {
         if wanted.is_empty() {
             return;
         }
-        if self.matrix.is_none() {
+        if self.is_demo() {
             let found: Vec<SavedDetails> = wanted
                 .iter()
                 .map(|item| self.demo_saved_details(item))
@@ -772,7 +772,7 @@ impl App {
         }
         // With previews off nothing of the messages is shown, so nothing is asked.
         if self.notification_preview {
-            if self.matrix.is_none() {
+            if self.is_demo() {
                 for item in &due {
                     let details = self.demo_saved_details(item);
                     self.notify_reminder(item, Some(&details));

@@ -115,12 +115,6 @@ impl std::fmt::Debug for AttachState {
 }
 
 impl AttachState {
-    /// Drops in-flight file sends whose answers belonged to a restarted session or
-    /// crashed worker, preserving unsent composer attachments and stashed drafts (`A4-4`).
-    pub(super) fn clear_handed(&mut self) {
-        self.handed.clear();
-    }
-
     /// The number of the send handed to the worker last.
     #[cfg(test)]
     pub(super) fn last_send(&self) -> u64 {
@@ -746,13 +740,17 @@ impl App {
             }
             ComposeMode::Reply(i) => match self.messages().get(i).and_then(|m| m.item.clone()) {
                 Some(ItemRef::Event(event_id)) => Some(event_id),
-                _ if self.matrix.is_none() => None,
+                _ if self.is_demo() => None,
                 _ => {
                     self.show_toast("That message has not been sent yet");
                     return true;
                 }
             },
         };
+        if !self.is_demo() && !self.worker_live() {
+            self.show_toast("Not connected; your files and message are kept");
+            return true;
+        }
         // Looked at again: time has passed since the files were attached. Nothing is
         // sent unless all of it can be; the file in question keeps its place, for the
         // user to take off. Path stats run off the UI thread when async FS queries are on.
@@ -861,13 +859,17 @@ impl App {
         caption: Option<Outgoing>,
         reply_to: Option<String>,
     ) {
+        if !self.is_demo() && !self.worker_live() {
+            self.show_toast("Not connected; your files and message are kept");
+            return;
+        }
         // Send files in exact pick order (`H3-1`, `H3-2`): contiguous in-memory runs go
         // through the send queue (`SendFiles`), while `Source::Picked` files go one at a
         // time via `app::big_upload`. A `Picked` file waits for any preceding `SendFiles`
         // run, and an in-memory run picked after a `Picked` file waits for that upload so
         // messages land in the conversation in the exact order chosen.
         let raw_text = self.composer.text().to_owned();
-        if self.matrix.is_some() {
+        if !self.is_demo() {
             if let Some(open) = self.open_index() {
                 self.clear_marked_unread(open);
             }
@@ -1115,6 +1117,53 @@ impl App {
             self.show_toast(format!("{reason}. Nothing was sent"));
         }
         self.on_big_upload_send_finished(send);
+    }
+
+    /// Returns any file batches that were in flight to the worker when the connection
+    /// crashed or restarted back into the composer instead of silently dropping them (`L4`).
+    /// So are the in-memory files still waiting behind a big upload: the worker never had
+    /// them, and the upload they waited for fails with the restart.
+    pub(super) fn return_handed_files_on_restart(&mut self) -> bool {
+        let mut entries: Vec<(u64, Handed)> = self.attach.handed.drain().collect();
+        let deferred = self.big_uploads.take_deferred();
+        let had_deferred = !deferred.is_empty();
+        entries.extend(deferred.into_iter().map(|item| {
+            (
+                item.send_id,
+                Handed {
+                    scope: item.scope,
+                    files: item.files.into_iter().map(|file| file.chosen).collect(),
+                },
+            )
+        }));
+        if entries.is_empty() {
+            return false;
+        }
+        entries.sort_by_key(|(id, _)| *id);
+        let mut returned = false;
+        for (send, handed) in entries {
+            // The caption is held with the drafts until the send queue has it.
+            let caption = self.drafts.take_handed(super::drafts::Hand::Files(send));
+            if self.rooms.iter().any(|room| room.id == handed.scope.0) {
+                let here = self.attach_scope().as_ref() == Some(&handed.scope);
+                let waiting = self.attach.pending.entry(handed.scope).or_default();
+                for file in handed.files {
+                    if !waiting.iter().any(|other| other.source == file.source) {
+                        waiting.push(file);
+                        returned = true;
+                    }
+                }
+                if here && self.composer.is_empty() && self.compose_mode == ComposeMode::Normal {
+                    self.composer.set_text(&caption);
+                }
+            }
+        }
+        self.sweep_attachments();
+        if had_deferred {
+            // Their "waiting" stand-ins go.
+            self.show_big_uploads();
+        }
+        returned
     }
 
     /// The worker has read the files of a send and needs them no more: pasted pictures

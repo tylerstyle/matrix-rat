@@ -11,6 +11,7 @@ impl App {
     pub fn set_crash_note(&mut self, raw: Option<String>) {
         self.crash_note = raw.as_deref().and_then(CrashNote::parse);
         self.crash_pill_hidden = false;
+        self.crash_note_this_run = false;
         self.dirty = true;
     }
 
@@ -25,6 +26,7 @@ impl App {
         }
         self.crash_note = Some(parsed);
         self.crash_pill_hidden = false;
+        self.crash_note_this_run = true;
         self.dirty = true;
     }
 
@@ -119,6 +121,7 @@ impl App {
         if cleared {
             self.crash_note = None;
             self.crash_pill_hidden = false;
+            self.crash_note_this_run = false;
             if matches!(self.modal, Some(Modal::CrashNote(_))) {
                 self.modal = None;
             }
@@ -694,6 +697,407 @@ mod tests {
                     if room_id == "!a:x" && *generation == app.generation
             )),
             "respawned worker must re-open active room with bumped generation: {emitted:?}"
+        );
+    }
+
+    /// Session H1 + M2: a crashed worker or A4-4 5-second `SessionRestarting` backoff
+    /// must NEVER fall into `--demo` mode: Send, SendFiles, Delete/Redact, and Logout
+    /// (when worker is down) refuse cleanly with a toast and keep composer/attachments/
+    /// timeline intact.
+    #[test]
+    fn worker_crash_and_session_restarting_never_enter_demo_mode() {
+        use crate::action::{Action, Pane};
+        use crate::config::Config;
+        use crate::matrix::{MatrixCmd, MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
+        use crate::modal::{Modal, Setting, SettingsMenu};
+        use crate::model::{ItemRef, Message, OWN_NAME};
+        use crate::upload::{Chosen, Source};
+
+        let (handle, mut cmds) = MatrixHandle::for_test();
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(handle),
+            crate::theme::ColorScheme::Dark,
+        );
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        app.on_matrix(MatrixEvent::Rooms(vec![RoomSummary {
+            id: "!a:x".to_owned(),
+            name: "Room A".to_owned(),
+            category: RoomCategory::Room,
+            notifications: 0,
+            preview: None,
+            server_notifications: 0,
+            mention: false,
+            mentions: 0,
+            unread: false,
+            marked_unread: false,
+            avatar: None,
+            alias: None,
+            direct: false,
+            muted: false,
+            encrypted: false,
+            call_participants: 0,
+            lineage: Default::default(),
+        }]));
+        app.on_matrix(MatrixEvent::Timeline {
+            room_id: "!a:x".to_owned(),
+            generation: app.generation,
+            messages: vec![Message {
+                id: "$m1".to_owned(),
+                item: Some(ItemRef::Event("$m1".to_owned())),
+                sender: OWN_NAME.to_owned(),
+                body: "existing message".to_owned(),
+                own: true,
+                ..Message::default()
+            }],
+            reached_start: true,
+            detached: None,
+        });
+        while cmds.try_recv().is_ok() {}
+
+        // --- Part 1: A4-4 5-second SessionRestarting backoff ---
+        app.on_matrix(MatrixEvent::SessionRestarting);
+        assert!(!app.is_demo());
+        assert!(!app.worker_live());
+        assert!(app.worker_restarting());
+
+        app.composer.set_text("typed during backoff");
+        app.perform(Action::Send);
+        assert_eq!(app.composer.text(), "typed during backoff");
+        assert_eq!(app.messages().len(), 1);
+        assert!(
+            cmds.try_recv().is_err(),
+            "Send must not fire during backoff"
+        );
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|(t, _)| t.contains("Not connected")),
+            "expected Not connected toast: {:?}",
+            app.toast
+        );
+
+        app.focus = Pane::Timeline;
+        app.timeline.selected = Some(0);
+        app.perform(Action::Delete);
+        assert_eq!(
+            app.messages().len(),
+            1,
+            "message must not be deleted locally"
+        );
+        assert!(cmds.try_recv().is_err());
+
+        // --- Part 2: Worker crash (self.matrix = None) ---
+        app.on_worker_crashed(true);
+        assert!(
+            !app.is_demo(),
+            "worker crash must never flip app into demo mode"
+        );
+
+        app.composer.set_text("typed while crashed");
+        app.perform(Action::Send);
+        assert_eq!(app.composer.text(), "typed while crashed");
+        assert_eq!(
+            app.messages().len(),
+            1,
+            "crashed live app must NOT push a fake local demo message"
+        );
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|(t, _)| t.contains("Not connected")),
+            "expected Not connected toast on Send while crashed: {:?}",
+            app.toast
+        );
+
+        // Files attached while crashed must stay in composer and not be "sent" locally.
+        app.attach_files(vec![Chosen {
+            source: Source::Bytes {
+                name: "pic.png".to_owned(),
+                mime: "image/png".to_owned(),
+                data: vec![1, 2, 3].into(),
+                small: None,
+                video: None,
+            },
+            name: "pic.png".to_owned(),
+            size: 3,
+        }]);
+        assert!(app.send_attachments());
+        assert_eq!(app.attachments().len(), 1, "attachments must be kept");
+        assert_eq!(app.composer.text(), "typed while crashed");
+        assert_eq!(app.messages().len(), 1);
+
+        // Delete/Redact refuses instead of locally removing the message.
+        app.focus = Pane::Timeline;
+        app.timeline.selected = Some(0);
+        app.perform(Action::Delete);
+        assert_eq!(app.messages().len(), 1);
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|(t, _)| t.contains("Not connected")),
+            "expected Not connected toast on Delete while crashed: {:?}",
+            app.toast
+        );
+
+        // Settings -> Log out says connection must be restarted, NEVER "The demo has no account".
+        app.open_modal(Modal::Settings(SettingsMenu::select_on(
+            Setting::Logout,
+            false,
+            app.platform,
+        )));
+        app.change_setting(Setting::Logout, 0);
+        let toast = app.toast.as_ref().map(|(t, _)| t.as_str()).unwrap_or("");
+        assert!(
+            !toast.contains("demo"),
+            "Logout while crashed must not claim demo mode: {toast:?}"
+        );
+        assert!(
+            toast.contains("Not connected"),
+            "Logout while crashed must explain why: {toast:?}"
+        );
+
+        // Drafts edited while crashed flush once the respawned worker logs in.
+        let (handle2, mut cmds2) = MatrixHandle::for_test();
+        app.attach_worker(handle2);
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        let mut emitted = Vec::new();
+        while let Ok(cmd) = cmds2.try_recv() {
+            emitted.push(cmd);
+        }
+        assert!(
+            emitted.iter().any(
+                |c| matches!(c, MatrixCmd::SaveDraft { text, .. } if text == "typed while crashed")
+            ),
+            "draft typed while worker was down must flush after restart: {emitted:?}"
+        );
+    }
+
+    /// Pass 1 M1 & L4: restart resets verification flow counters (`newest`/`dismissed`)
+    /// so flow 1 from a respawned `Verifier` opens its popup; restores handed files to the
+    /// composer; resets `GlobalSearch`/`StickerPicker` spinners; and re-fetches open
+    /// `UserInfo` and `Pinned` modals.
+    #[test]
+    fn restart_resets_verify_flow_counter_restores_handed_files_and_refreshes_modals() {
+        use crate::config::Config;
+        use crate::matrix::{
+            MatrixCmd, MatrixEvent, MatrixHandle, RoomCategory, RoomSummary, VerifyStage,
+            VerifyUpdate,
+        };
+        use crate::modal::{Modal, PinnedPopup, StickerPicker};
+        use crate::upload::{Chosen, Source};
+
+        let (handle, mut cmds) = MatrixHandle::for_test();
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(handle),
+            crate::theme::ColorScheme::Dark,
+        );
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        app.on_matrix(MatrixEvent::Rooms(vec![RoomSummary {
+            id: "!a:x".to_owned(),
+            name: "Room A".to_owned(),
+            category: RoomCategory::Room,
+            notifications: 0,
+            preview: None,
+            server_notifications: 0,
+            mention: false,
+            mentions: 0,
+            unread: false,
+            marked_unread: false,
+            avatar: None,
+            alias: None,
+            direct: false,
+            muted: false,
+            encrypted: true,
+            call_participants: 0,
+            lineage: Default::default(),
+        }]));
+
+        // Verification saw flow 3 and dismissed flow 1 earlier.
+        app.verify.newest = 3;
+        app.verify.dismissed = Some(1);
+        app.verify.deferred = true;
+        app.open_modal(Modal::Verify(crate::verify::VerifyPopup::flow()));
+
+        // Hand a file batch to the worker (in-flight when restart happens).
+        app.composer.set_text("file caption");
+        app.attach_files(vec![Chosen {
+            source: Source::Bytes {
+                name: "doc.pdf".to_owned(),
+                mime: "application/pdf".to_owned(),
+                data: vec![7, 8, 9].into(),
+                small: None,
+                video: None,
+            },
+            name: "doc.pdf".to_owned(),
+            size: 3,
+        }]);
+        assert!(app.send_attachments());
+        assert!(app.attachments().is_empty(), "file handed to worker");
+        while cmds.try_recv().is_ok() {}
+
+        // Restart session.
+        app.on_matrix(MatrixEvent::SessionRestarting);
+        assert_eq!(app.verify.newest, 0);
+        assert_eq!(app.verify.dismissed, None);
+        assert!(!app.verify.deferred);
+        assert!(
+            app.modal.is_none(),
+            "stale Flow Verify popup must close on restart"
+        );
+        assert_eq!(
+            app.attachments().len(),
+            1,
+            "handed file batch must return to composer instead of vanishing"
+        );
+        assert_eq!(app.composer.text(), "file caption");
+
+        // Fresh LoggedIn followed by flow 1 from the new Verifier must open the popup.
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        app.on_matrix(MatrixEvent::Verification(VerifyUpdate {
+            flow: 1,
+            peer: "Other device".to_owned(),
+            own: true,
+            this_device: false,
+            peer_verified: false,
+            stage: VerifyStage::Requested,
+        }));
+        assert!(
+            matches!(app.modal, Some(Modal::Verify(_))),
+            "flow 1 after restart must open Verify popup (not be dropped as < old newest)"
+        );
+
+        // GlobalSearch and StickerPicker loading flags clear on restart.
+        let mut gs = crate::app::global_search::GlobalSearch::new(1);
+        gs.searching = true;
+        gs.pending_at = Some(crate::time::Instant::now());
+        app.open_modal(Modal::GlobalSearch(gs));
+        app.clear_in_flight_for_restart();
+        match &app.modal {
+            Some(Modal::GlobalSearch(s)) => {
+                assert!(!s.searching);
+                assert!(s.pending_at.is_none());
+            }
+            _ => panic!("expected GlobalSearch modal"),
+        }
+
+        app.open_modal(Modal::Stickers(StickerPicker::new(
+            "!a:x".to_owned(),
+            "",
+            &app.emotes.catalog,
+            true,
+        )));
+        app.clear_in_flight_for_restart();
+        match &app.modal {
+            Some(Modal::Stickers(p)) => assert!(!p.loading),
+            _ => panic!("expected Stickers modal"),
+        }
+
+        // Open Pinned modal is re-fetched on LoggedIn after restart.
+        app.open_modal(Modal::Pinned(PinnedPopup::open(
+            "!a:x".to_owned(),
+            "Room A".to_owned(),
+            true,
+        )));
+        while cmds.try_recv().is_ok() {}
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        let mut refetched_pinned = false;
+        while let Ok(cmd) = cmds.try_recv() {
+            if matches!(cmd, MatrixCmd::FetchPinned { room_id } if room_id == "!a:x") {
+                refetched_pinned = true;
+            }
+        }
+        assert!(
+            refetched_pinned,
+            "open Pinned modal must re-fetch on restart"
+        );
+
+        // Open UserInfo modal is re-fetched on LoggedIn after restart.
+        app.open_modal(Modal::UserInfo(Box::new(
+            crate::people::UserInfoPopup::new(
+                "@bob:x".to_owned(),
+                Some("!a:x".to_owned()),
+                None,
+                None,
+                false,
+                0,
+                1,
+                1,
+                true,
+            ),
+        )));
+        while cmds.try_recv().is_ok() {}
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        let mut refetched_user = false;
+        while let Ok(cmd) = cmds.try_recv() {
+            if matches!(cmd, MatrixCmd::FetchUserProfile { user_id, .. } if user_id == "@bob:x") {
+                refetched_user = true;
+            }
+        }
+        assert!(
+            refetched_user,
+            "open UserInfo modal must re-fetch on restart"
+        );
+    }
+
+    /// Pass 1 L6: a crash note written during the current run is labelled
+    /// `"Connection crashed"` rather than `"Last run crashed"`.
+    #[test]
+    fn mid_run_crash_note_says_connection_crashed_not_last_run_crashed() {
+        use crate::ui;
+
+        let mut app = App::demo();
+        let note = sample_note(Platform::Terminal, CrashPart::Ui);
+        app.set_crash_note(Some(note));
+        let backend = TestBackend::new(120, 24);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|frame| ui::draw(frame, &mut app)).unwrap();
+        let row_prior: String = (0..120)
+            .map(|x| term.backend().buffer()[(x, 23)].symbol())
+            .collect();
+        assert!(
+            row_prior.contains("Last run crashed"),
+            "prior: {row_prior:?}"
+        );
+
+        let new_note = crate::crash::format_note(
+            crate::platform::Platform::Terminal,
+            crate::crash::CrashPart::Worker,
+            Some("abc1234 (release)"),
+            Some("x86_64-unknown-linux-gnu"),
+            Some("engine/src/matrix/mod.rs"),
+            Some(99),
+            Some(1_797_430_999),
+        );
+        app.reload_crash_note_if_new(Some(new_note));
+        term.draw(|frame| ui::draw(frame, &mut app)).unwrap();
+        let row_now: String = (0..120)
+            .map(|x| term.backend().buffer()[(x, 23)].symbol())
+            .collect();
+        assert!(
+            row_now.contains("Connection crashed"),
+            "mid-run crash must say 'Connection crashed': {row_now:?}"
+        );
+        assert!(
+            !row_now.contains("Last run crashed"),
+            "mid-run crash must not say 'Last run crashed': {row_now:?}"
         );
     }
 }

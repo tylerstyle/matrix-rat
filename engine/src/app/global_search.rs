@@ -252,8 +252,13 @@ impl App {
         };
         self.dirty = true;
 
-        if self.matrix.is_some() {
-            self.send_matrix(MatrixCmd::SearchMessages { generation, query });
+        if !self.is_demo() {
+            if self.worker_live() {
+                self.send_matrix(MatrixCmd::SearchMessages { generation, query });
+            } else if let Some(Modal::GlobalSearch(search)) = &mut self.modal {
+                search.searching = false;
+                search.note = Some("Not connected; try again once reconnected".to_owned());
+            }
         } else {
             let hits = self.demo_global_search(&query);
             self.on_search_results(generation, hits, true, None);
@@ -403,12 +408,8 @@ impl App {
             thread_root.is_some() && open_here && self.thread_key() == thread_root.as_deref();
         let in_target_room = thread_root.is_none() && open_here && !self.thread_open();
         if (in_target_thread || in_target_room)
-            && let Some(pos) = find_target_message(
-                self.messages(),
-                &event_id,
-                self.matrix.is_none(),
-                in_target_thread,
-            )
+            && let Some(pos) =
+                find_target_message(self.messages(), &event_id, self.is_demo(), in_target_thread)
         {
             self.cancel_pending_jump();
             self.set_focus(Pane::Timeline);
@@ -431,7 +432,7 @@ impl App {
             return;
         }
 
-        if self.matrix.is_none() {
+        if self.is_demo() {
             self.jump_in_demo(room_index, &room_id, &event_id, thread_root.as_deref());
             return;
         }
