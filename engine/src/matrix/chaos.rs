@@ -3,8 +3,8 @@
 //! so that what the app says and does then can be checked against a real server.
 //!
 //! One request per connection (`Connection: close` both ways). Rules pick requests by
-//! method and a part of the path, from the `after`-th on and for `times` of them; the
-//! first rule with a fault for a request decides. `down_for` is a restart of the
+//! method, a part of the path and a part of the body, from the `after`-th on and for
+//! `times` of them; the first rule with a fault for a request decides. `down_for` is a restart of the
 //! homeserver: connections that wait are reset, new ones are refused until it is over.
 //!
 //! The tests are ignored (they need `scripts/dev-homeserver.sh`); run them with
@@ -46,6 +46,7 @@ pub(super) enum Fault {
 pub(super) struct Rule {
     method: Option<&'static str>,
     path: &'static str,
+    body: Option<&'static str>,
     after: usize,
     times: Option<usize>,
     fault: Fault,
@@ -58,6 +59,7 @@ impl Rule {
         Self {
             method: None,
             path,
+            body: None,
             after: 0,
             times: None,
             fault,
@@ -67,6 +69,13 @@ impl Rule {
 
     pub(super) fn method(mut self, method: &'static str) -> Self {
         self.method = Some(method);
+        self
+    }
+
+    /// Only requests with `part` in their body (the room list's sync and the encryption
+    /// sync go to the same path; their bodies name their connection).
+    pub(super) fn body(mut self, part: &'static str) -> Self {
+        self.body = Some(part);
         self
     }
 
@@ -84,7 +93,10 @@ impl Rule {
 
     fn picks(&mut self, request: &Request) -> Option<Fault> {
         let matches = self.method.is_none_or(|method| method == request.method)
-            && request.path.contains(self.path);
+            && request.path.contains(self.path)
+            && self
+                .body
+                .is_none_or(|part| String::from_utf8_lossy(&request.body).contains(part));
         if !matches {
             return None;
         }
@@ -537,7 +549,9 @@ mod tests {
         what: &str,
         mut wanted: impl FnMut(&MatrixEvent) -> bool,
     ) -> MatrixEvent {
-        tokio::time::timeout(Duration::from_secs(secs), async {
+        // What came meanwhile, for a failure to show (the events' `Debug` is private-free).
+        let mut trail = std::collections::VecDeque::new();
+        let found = tokio::time::timeout(Duration::from_secs(secs), async {
             loop {
                 let event = events.recv().await.expect("the worker stopped");
                 if let MatrixEvent::LoginFailed(err) = &event {
@@ -546,10 +560,14 @@ mod tests {
                 if wanted(&event) {
                     return event;
                 }
+                if trail.len() == 40 {
+                    trail.pop_front();
+                }
+                trail.push_back(format!("{event:?}"));
             }
         })
-        .await
-        .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+        .await;
+        found.unwrap_or_else(|_| panic!("timed out waiting for {what}; before: {trail:#?}"))
     }
 
     /// The same account in a client of its own, straight to the homeserver.
@@ -584,12 +602,15 @@ mod tests {
         room
     }
 
-    async fn open(session: &mut Session, room_id: &str, generation: u64) {
-        let id = room_id.to_owned();
+    /// Waits until the worker lists a room that was made after its first sync.
+    async fn listed(session: &mut Session, room_id: &str) {
         until(&mut session.events, 60, "the room in the list", |event| {
-            matches!(event, MatrixEvent::Rooms(rooms) if rooms.iter().any(|room| room.id == id))
+            matches!(event, MatrixEvent::Rooms(rooms) if rooms.iter().any(|room| room.id == room_id))
         })
         .await;
+    }
+
+    async fn open(session: &mut Session, room_id: &str, generation: u64) {
         session.handle.send(MatrixCmd::OpenRoom {
             room_id: room_id.to_owned(),
             generation,
@@ -610,6 +631,7 @@ mod tests {
         let mut session = log_in(&proxy, "restart", options(crate::matrix::SYNC_STALL)).await;
         let helper = helper().await;
         let room = room_with(&helper, 0).await;
+        listed(&mut session, room.room_id().as_str()).await;
         open(&mut session, room.room_id().as_str(), 1).await;
 
         let before = proxy.seen(SYNC).len();
@@ -718,6 +740,7 @@ mod tests {
         let mut session = log_in(&proxy, "send", options(crate::matrix::SYNC_STALL)).await;
         let helper = helper().await;
         let room_id = room_with(&helper, 0).await.room_id().to_string();
+        listed(&mut session, &room_id).await;
         open(&mut session, &room_id, 1).await;
         let bad_gateway = Fault::Status {
             code: 502,
@@ -777,11 +800,15 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs a local homeserver (scripts/dev-homeserver.sh)"]
     async fn chaos_a_page_of_history_that_fails_is_told_and_the_next_one_loads() {
-        let proxy = Proxy::start(&homeserver()).await;
-        let mut session = log_in(&proxy, "paging", options(crate::matrix::SYNC_STALL)).await;
+        // The room and its messages are there before the worker's first sync, which then
+        // brings only the latest of them: older ones need a page from the server. (A room
+        // the worker saw grow from its start has every message, and the start, at hand.)
         let helper = helper().await;
         let room_id = room_with(&helper, 60).await.room_id().to_string();
+        let proxy = Proxy::start(&homeserver()).await;
+        let mut session = log_in(&proxy, "paging", options(crate::matrix::SYNC_STALL)).await;
         open(&mut session, &room_id, 1).await;
+        let pages_before = proxy.seen("/messages").len();
         let bad_gateway = Fault::Status {
             code: 502,
             errcode: "M_UNKNOWN",
@@ -802,7 +829,8 @@ mod tests {
         .await;
         assert!(
             matches!(answer, MatrixEvent::PaginateFailed { generation: 1 }),
-            "a failed page is no start of the room"
+            "a failed page is no start of the room: {answer:?} after {} requests for a page",
+            proxy.seen("/messages").len() - pages_before
         );
         session.handle.send(MatrixCmd::Paginate {
             room_id: room_id.clone(),
@@ -822,8 +850,23 @@ mod tests {
         let proxy = Proxy::start(&homeserver()).await;
         proxy.short_polls(Duration::from_secs(1));
         let mut session = log_in(&proxy, "corrupt", options(crate::matrix::SYNC_STALL)).await;
-        let before = proxy.seen(SYNC).len();
-        proxy.add(Rule::on(SYNC, Fault::Corrupt).method("POST").times(2));
+        // The room list's sync only: the encryption sync goes alongside, and two answers
+        // spoilt at once end one run of the sync, not two.
+        const ROOM_LIST: &str = "\"room-list\"";
+        let room_list = |proxy: &Proxy| {
+            proxy
+                .seen(SYNC)
+                .into_iter()
+                .filter(|request| String::from_utf8_lossy(&request.body).contains(ROOM_LIST))
+                .collect::<Vec<_>>()
+        };
+        let before = room_list(&proxy).len();
+        proxy.add(
+            Rule::on(SYNC, Fault::Corrupt)
+                .method("POST")
+                .body(ROOM_LIST)
+                .times(2),
+        );
         until(
             &mut session.events,
             60,
@@ -835,7 +878,7 @@ mod tests {
             matches!(event, MatrixEvent::Sync(SyncStatus::Synced))
         })
         .await;
-        let after: Vec<_> = proxy.seen(SYNC).into_iter().skip(before + 2).collect();
+        let after: Vec<_> = room_list(&proxy).into_iter().skip(before + 2).collect();
         assert!(
             after.iter().any(|request| !request.query.contains("pos=")),
             "a sync started anew, without its position"
