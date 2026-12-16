@@ -319,11 +319,13 @@ fn ended(
     panicked.then(|| error_line(&call.id, INTERNAL_ERROR, "Internal error"))
 }
 
-/// Why a part of a wait could not look at the room: what the agent is told, and
-/// whether trying again cannot help.
+/// Why a part of a wait could not look at the room, or broke off: what the agent is
+/// told, whether trying again cannot help, and whether the part had looked at the
+/// room before.
 struct Broken {
     told: String,
     lasting: bool,
+    looked: bool,
 }
 
 /// What a wait says when `serve` did not answer before the wait's end.
@@ -784,6 +786,7 @@ impl Server {
         Broken {
             told: self.told(err),
             lasting,
+            looked: false,
         }
     }
 
@@ -1106,11 +1109,13 @@ impl Server {
                     // Before the room was looked at there is nothing to wait on, and
                     // what cannot get better (the room is not the account's) does not
                     // get better by trying again: said at once.
-                    Ok(Err(broken)) if first || broken.lasting => return Err(broken.told),
-                    // A later part that cannot begin (the connection to Matrix is
-                    // being started again, `serve` is busy or restarting) does not end
-                    // a wait that went well so far: it is tried again until the wait's
-                    // end.
+                    Ok(Err(broken)) if (first && !broken.looked) || broken.lasting => {
+                        return Err(broken.told);
+                    }
+                    // Once the room was looked at, a part that breaks off or cannot
+                    // begin (the connection to Matrix is being started again, `serve`
+                    // is busy or restarting) does not end a wait that went well so
+                    // far: it is tried again until the wait's end.
                     Ok(Err(broken)) => {
                         failing = Some(broken.told);
                         tokio::time::sleep_until((Instant::now() + PART_RETRY).min(deadline)).await;
@@ -1255,6 +1260,7 @@ impl Server {
                             proto::READ_MAX
                         ),
                         lasting: true,
+                        looked: true,
                     });
                 }
             },
@@ -1347,7 +1353,11 @@ impl Server {
             let until = settle.map_or(part, |settle| settle.min(deadline));
             tokio::select! {
                 next = listener.next_told() => {
-                    let (message, changed) = next.map_err(|err| self.broken(err))?;
+                    // The room was looked at: there is something to wait on.
+                    let (message, changed) = next.map_err(|err| Broken {
+                        looked: true,
+                        ..self.broken(err)
+                    })?;
                     let at = place(&message.event_id, &heard);
                     // Without a place, and told because it changed (`serve` had it
                     // before), or owed or handed over before: not at the room's end,

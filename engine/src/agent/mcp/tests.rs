@@ -2438,6 +2438,40 @@ async fn a_wait_whose_serve_stops_says_so_and_not_that_nothing_came() {
     session.end().await;
 }
 
+/// A wait whose `serve` stops while its first part listens (the room was looked at)
+/// waits on, trying again, as a later part would: `serve` may be back in a moment.
+/// Only at the wait's end does it say that `serve` is gone.
+#[tokio::test]
+async fn a_wait_whose_serve_stops_while_it_first_listens_waits_on_to_its_end() {
+    let world = World::start("mcp-gone-first", vec![message("$first", EVE, "hi")]).await;
+    // One part for the whole wait.
+    let mut session = Session::start(world.socket(), Some(ANN));
+    let began = std::time::Instant::now();
+    let id = session
+        .ask(
+            "tools/call",
+            json!({
+                "name": "wait_for_message",
+                "arguments": { "timeout_seconds": 2 },
+                "_meta": { "progressToken": "tok-first" }
+            }),
+        )
+        .await;
+    // A wait tells its progress only while it listens, once it has read the room.
+    let notice = session.hear().await;
+    assert_eq!(notice["method"], "notifications/progress", "{notice}");
+    world.stop().await;
+    let (failed, told) = session.result(id).await;
+    assert!(failed, "{told}");
+    assert!(told.as_str().unwrap().contains("serve"), "{told}");
+    assert!(
+        began.elapsed() >= Duration::from_millis(1800),
+        "gave up at once: {:?}",
+        began.elapsed()
+    );
+    session.end().await;
+}
+
 /// A room that is no longer the account's is not waited on until the wait's end:
 /// that does not get better by trying again. What can (no `serve`, one that is
 /// stopping or busy) is tried again.
