@@ -371,6 +371,12 @@ pub(crate) enum Work {
         id: u64,
         sampled: Option<(u32, u32, Vec<u8>)>,
     },
+    /// An oversized (`> 512×512`) fallback avatar finished browser-side downscaling
+    /// (`OsRequest::DownscaleAvatar`).
+    BrowserAvatarScaled {
+        id: u64,
+        result: Result<(Vec<u8>, &'static str), String>,
+    },
     /// An active avatar `<img>` fired an `error` event: invalidate its slots/URL and back off.
     AvatarImageFailed(u64),
     /// Flush the active room or thread draft immediately (`visibilitychange(hidden)`, `pagehide`).
@@ -1909,6 +1915,7 @@ impl Shell {
                 | Work::StepTextSize(_)
                 | Work::BrowserImageDecoded { .. }
                 | Work::BrowserImageRgba { .. }
+                | Work::BrowserAvatarScaled { .. }
                 | Work::AvatarImageFailed(_)
                 | Work::FlushDraft
                 | Work::NudgeSync
@@ -1998,6 +2005,9 @@ impl Shell {
                     Some((w, h, rgba)) => app.on_browser_image_rgba(id, w, h, rgba),
                     None => app.on_browser_image_rgba(id, 0, 0, Vec::new()),
                 },
+                Work::BrowserAvatarScaled { id, result } => {
+                    app.on_browser_avatar_scaled(id, result);
+                }
                 Work::AvatarImageFailed(id) => {
                     if avatar_failed {
                         app.on_browser_avatar_failed(id);
@@ -2434,6 +2444,33 @@ impl Shell {
                         });
                     }
                     self.pump_decode_queue();
+                }
+                OsRequest::DownscaleAvatar {
+                    id,
+                    bytes,
+                    mime,
+                    original,
+                } => {
+                    let weak = Rc::downgrade(self);
+                    let generation = self
+                        .decode_queue
+                        .try_borrow()
+                        .map_or(0, |q| q.generation());
+                    wasm_bindgen_futures::spawn_local(async move {
+                        let result =
+                            bitmaps::downscale_avatar_bytes(bytes, mime, original).await;
+                        let Some(shell) = weak.upgrade() else {
+                            return;
+                        };
+                        let stale = shell.stopped()
+                            || shell
+                                .decode_queue
+                                .try_borrow()
+                                .is_ok_and(|q| q.generation() != generation);
+                        if !stale {
+                            shell.run(Work::BrowserAvatarScaled { id, result });
+                        }
+                    });
                 }
                 OsRequest::SampleBitmapRgba { id, max } => {
                     let sampled = self

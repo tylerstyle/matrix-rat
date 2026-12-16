@@ -211,6 +211,15 @@ pub enum OsRequest {
         original: (u32, u32),
         target: (u32, u32),
     },
+    /// The browser's: decode and downscale an oversized (`> 512×512`) fallback avatar off
+    /// wasm linear memory via `createImageBitmap` + offscreen `<canvas>`; answered with
+    /// [`App::on_browser_avatar_scaled`]. The terminal never gets it.
+    DownscaleAvatar {
+        id: u64,
+        bytes: Vec<u8>,
+        mime: &'static str,
+        original: (u32, u32),
+    },
     /// The browser's: sample a small RGBA buffer (`max` ceiling) from a decoded
     /// `ImageBitmap` for half-block rendering; answered with [`App::on_browser_image_rgba`].
     /// The terminal never gets it.
@@ -380,6 +389,20 @@ impl std::fmt::Debug for OsRequest {
                     .field("mime", mime)
                     .field("original", original)
                     .field("target", target)
+                    .finish();
+            }
+            Self::DownscaleAvatar {
+                id,
+                bytes,
+                mime,
+                original,
+            } => {
+                return f
+                    .debug_struct("DownscaleAvatar")
+                    .field("id", id)
+                    .field("bytes_len", &bytes.len())
+                    .field("mime", mime)
+                    .field("original", original)
                     .finish();
             }
             Self::SampleBitmapRgba { id, max } => {
@@ -1940,10 +1963,22 @@ impl App {
         self.images.has_avatar(id)
     }
 
-    /// PNG-encoded bytes for an active browser avatar `id` from [`Self::avatar_placements`],
-    /// or `None` if evicted or unknown.
-    pub fn avatar_png(&self, id: u64) -> Option<Vec<u8>> {
-        self.images.avatar_png(id)
+    /// Compressed image bytes and verified MIME type for an active browser avatar `id`
+    /// from [`Self::avatar_placements`], or `None` if evicted or unknown. Zero-copy: the
+    /// browser's `<img>` layer creates a `Blob` URL directly without PNG re-encoding.
+    pub fn avatar_bytes(&self, id: u64) -> Option<(&[u8], &'static str)> {
+        self.images.avatar_bytes(id)
+    }
+
+    /// Outcome of [`OsRequest::DownscaleAvatar`] from the browser shell.
+    pub fn on_browser_avatar_scaled(
+        &mut self,
+        id: u64,
+        result: Result<(Vec<u8>, &'static str), String>,
+    ) {
+        if self.images.on_browser_avatar_scaled(id, result) {
+            self.dirty = true;
+        }
     }
 
     /// The browser shell failed to create or load an avatar image for `id`: drop it from
@@ -2296,6 +2331,7 @@ impl App {
                 | OsRequest::EstimateStorage { .. }
                 | OsRequest::ApplyUpdate
                 | OsRequest::DecodeImage { .. }
+                | OsRequest::DownscaleAvatar { .. }
                 | OsRequest::SampleBitmapRgba { .. }
                 | OsRequest::ReleaseImages(_)
                 | OsRequest::UnlockAudio { .. }
@@ -6154,6 +6190,14 @@ impl App {
                     .on_image_bytes(&key, full, bytes, mime, original, target);
             }
             MatrixEvent::Avatar { url, result } => self.images.on_avatar(&url, result),
+            MatrixEvent::AvatarBytes {
+                url,
+                bytes,
+                mime,
+                original,
+            } => {
+                self.images.on_avatar_bytes(&url, bytes, mime, original);
+            }
             MatrixEvent::EmotePicture { url, result } => self.images.on_emote(&url, result),
             MatrixEvent::LinkPreview { url, result } => self.on_link_preview(&url, result),
             MatrixEvent::Spaces(_) if self.logged_out => {}

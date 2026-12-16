@@ -452,6 +452,68 @@ mod dom_impl {
         }
     }
 
+    /// Decodes an oversized (`> 512×512`) fallback avatar via [`decode_bitmap`] (respecting
+    /// Safari < 17's 12 MP unresized fallback cap and serialization), center-crops it to a
+    /// square `96×96` offscreen `<canvas>`, and encodes PNG bytes so the `<img>` layer never
+    /// binds a multi-megapixel texture to a tiny sidebar slot.
+    pub(crate) async fn downscale_avatar_bytes(
+        bytes: Vec<u8>,
+        mime: &'static str,
+        original: (u32, u32),
+    ) -> Result<(Vec<u8>, &'static str), String> {
+        const AVATAR_SIDE: u32 = 96;
+        let bitmap = decode_bitmap(bytes, mime, original, (AVATAR_SIDE * 2, AVATAR_SIDE * 2)).await?;
+        let mut scratch = Scratch {
+            source: bitmap,
+            canvas: None,
+        };
+        let (bw, bh) = (scratch.source.width(), scratch.source.height());
+        if bw == 0 || bh == 0 {
+            return Err("the file is damaged".to_owned());
+        }
+        let side = bw.min(bh);
+        let sx = (bw - side) / 2;
+        let sy = (bh - side) / 2;
+        let out = side.min(AVATAR_SIDE).max(1);
+        let canvas = dom::document()
+            .and_then(|doc| doc.create_element("canvas").ok())
+            .and_then(|el| el.dyn_into::<HtmlCanvasElement>().ok())
+            .ok_or_else(|| "could not be loaded".to_owned())?;
+        scratch.canvas = Some(canvas.clone());
+        canvas.set_width(out);
+        canvas.set_height(out);
+        let drew = (|| -> Option<()> {
+            let ctx: CanvasRenderingContext2d = canvas.get_context("2d").ok()??.dyn_into().ok()?;
+            ctx.set_image_smoothing_enabled(true);
+            let _ = js_sys::Reflect::set(
+                ctx.as_ref(),
+                &JsValue::from_str("imageSmoothingQuality"),
+                &JsValue::from_str("high"),
+            );
+            ctx.draw_image_with_image_bitmap_and_sw_and_sh_and_dx_and_dy_and_dw_and_dh(
+                &scratch.source,
+                f64::from(sx),
+                f64::from(sy),
+                f64::from(side),
+                f64::from(side),
+                0.0,
+                0.0,
+                f64::from(out),
+                f64::from(out),
+            )
+            .ok()
+        })();
+        if drew.is_none() {
+            return Err("could not be loaded".to_owned());
+        }
+        let deadline = matrix_rat_engine::engine::Instant::now() + std::time::Duration::from_secs(10);
+        let encoded = crate::video_poster_dom::canvas_to_bytes(&canvas, "image/png", 0.9, deadline)
+            .await
+            .ok_or_else(|| "could not be loaded".to_owned())?;
+        drop(scratch);
+        Ok((encoded, "image/png"))
+    }
+
     async fn rescale_bitmap_via_canvas(
         window: &Window,
         source: ImageBitmap,
@@ -508,7 +570,9 @@ mod dom_impl {
 }
 
 #[cfg(target_family = "wasm")]
-pub(crate) use dom_impl::{BitmapStore, decode_bitmap, decode_blob_bitmap, resize_supported};
+pub(crate) use dom_impl::{
+    BitmapStore, decode_bitmap, decode_blob_bitmap, downscale_avatar_bytes, resize_supported,
+};
 
 #[cfg(test)]
 mod tests {

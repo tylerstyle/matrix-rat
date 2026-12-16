@@ -628,6 +628,7 @@ impl Hub {
             | MatrixEvent::SpeechFetched { .. }
             | MatrixEvent::LinkPreview { .. }
             | MatrixEvent::Avatar { .. }
+            | MatrixEvent::AvatarBytes { .. }
             | MatrixEvent::EmotePicture { .. }
             | MatrixEvent::UploadLimit(_)
             | MatrixEvent::FilesNotSent { .. }

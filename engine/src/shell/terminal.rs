@@ -547,6 +547,7 @@ fn carry_out(
             | OsRequest::Reload
             | OsRequest::ApplyUpdate
             | OsRequest::DecodeImage { .. }
+            | OsRequest::DownscaleAvatar { .. }
             | OsRequest::SampleBitmapRgba { .. }
             | OsRequest::ReleaseImages(_)
             | OsRequest::UnlockAudio { .. }

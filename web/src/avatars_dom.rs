@@ -94,8 +94,8 @@ struct DomOps<'a> {
 }
 
 impl SlotOps<AvatarSlot, String> for DomOps<'_> {
-    fn create_url(&mut self, png: &[u8]) -> Option<String> {
-        let blob = audio_dom::blob_from_bytes(png, "image/png")?;
+    fn create_url(&mut self, bytes: &[u8], mime: &'static str) -> Option<String> {
+        let blob = audio_dom::blob_from_bytes(bytes, mime)?;
         Url::create_object_url_with_blob(&blob).ok()
     }
 

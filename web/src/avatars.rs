@@ -193,7 +193,7 @@ pub fn diff_placements(
 pub trait AvatarHost {
     fn avatar_placements(&self) -> &[AvatarPlacement];
     fn has_avatar(&self, id: u64) -> bool;
-    fn avatar_png(&self, id: u64) -> Option<Vec<u8>>;
+    fn avatar_bytes(&self, id: u64) -> Option<(&[u8], &'static str)>;
     fn on_browser_avatar_failed(&mut self, id: u64);
     fn on_browser_avatar_succeeded(&mut self, id: u64);
 }
@@ -207,8 +207,8 @@ impl AvatarHost for App {
         App::has_avatar(self, id)
     }
 
-    fn avatar_png(&self, id: u64) -> Option<Vec<u8>> {
-        App::avatar_png(self, id)
+    fn avatar_bytes(&self, id: u64) -> Option<(&[u8], &'static str)> {
+        App::avatar_bytes(self, id)
     }
 
     fn on_browser_avatar_failed(&mut self, id: u64) {
@@ -223,7 +223,7 @@ impl AvatarHost for App {
 /// Operations on concrete avatar slots and cached object URLs (DOM `<div><img></div>`
 /// elements and `URL.createObjectURL` strings on wasm; fake handles in native unit tests).
 pub trait SlotOps<S, U> {
-    fn create_url(&mut self, png: &[u8]) -> Option<U>;
+    fn create_url(&mut self, bytes: &[u8], mime: &'static str) -> Option<U>;
     fn revoke_url(&mut self, url: U);
     fn apply_geometry(&mut self, slot: &mut S, geom: SlotGeometry);
     fn create(&mut self, key: AvatarKey, url: &U, geom: SlotGeometry) -> Option<S>;
@@ -527,11 +527,11 @@ impl<S, U> AvatarSlots<S, U> {
             let created = if let Some(url) = self.urls.get_touch(key.avatar_id) {
                 ops.create(key, url, geom)
             } else {
-                let Some(png) = host.avatar_png(key.avatar_id) else {
+                let Some((bytes, mime)) = host.avatar_bytes(key.avatar_id) else {
                     record_failed(&mut failed, key.avatar_id);
                     continue;
                 };
-                let Some(url) = ops.create_url(&png) else {
+                let Some(url) = ops.create_url(bytes, mime) else {
                     record_failed(&mut failed, key.avatar_id);
                     continue;
                 };
@@ -770,9 +770,9 @@ mod tests {
     }
 
     impl SlotOps<FakeSlot, u32> for FakeOps {
-        fn create_url(&mut self, png: &[u8]) -> Option<u32> {
-            // Tests encode the avatar id in the first 8 bytes of the fake PNG payload.
-            let id = u64::from_le_bytes(png.get(..8)?.try_into().ok()?);
+        fn create_url(&mut self, bytes: &[u8], _mime: &'static str) -> Option<u32> {
+            // Tests encode the avatar id in the first 8 bytes of the fake payload.
+            let id = u64::from_le_bytes(bytes.get(..8)?.try_into().ok()?);
             if self.fail_create_url.contains(&id) {
                 return None;
             }
@@ -816,7 +816,7 @@ mod tests {
 
     struct MockHost {
         placements: Vec<AvatarPlacement>,
-        available: HashSet<u64>,
+        available: HashMap<u64, ([u8; 8], &'static str)>,
         fail_encode: HashSet<u64>,
         encode_calls: Cell<usize>,
         failed: Vec<u64>,
@@ -825,7 +825,10 @@ mod tests {
 
     impl MockHost {
         fn new(placements: Vec<AvatarPlacement>) -> Self {
-            let available = placements.iter().map(|p| p.id).collect();
+            let available = placements
+                .iter()
+                .map(|p| (p.id, (p.id.to_le_bytes(), "image/jpeg")))
+                .collect();
             Self {
                 placements,
                 available,
@@ -843,16 +846,16 @@ mod tests {
         }
 
         fn has_avatar(&self, id: u64) -> bool {
-            self.available.contains(&id)
+            self.available.contains_key(&id)
         }
 
-        fn avatar_png(&self, id: u64) -> Option<Vec<u8>> {
+        fn avatar_bytes(&self, id: u64) -> Option<(&[u8], &'static str)> {
             self.encode_calls.set(self.encode_calls.get() + 1);
-            if !self.available.contains(&id) || self.fail_encode.contains(&id) {
+            if self.fail_encode.contains(&id) {
                 return None;
             }
-            // Encode id so FakeOps can target specific ids in create_url failure tests.
-            Some(id.to_le_bytes().to_vec())
+            let (bytes, mime) = self.available.get(&id)?;
+            Some((bytes.as_slice(), *mime))
         }
 
         fn on_browser_avatar_failed(&mut self, id: u64) {
@@ -950,7 +953,8 @@ mod tests {
             placement(2, 2, 2, AvatarKind::Room),
             placement(3, 2, 3, AvatarKind::Room),
         ]);
-        host.available.extend([4, 5]);
+        host.available
+            .extend([4u64, 5].map(|id| (id, (id.to_le_bytes(), "image/png"))));
         // Cap = 2, but 3 are active on frame 1 -> none evicted while visible!
         let mut state: AvatarSlots<FakeSlot, u32> = AvatarSlots::with_max_cached_urls(2);
         let mut ops = FakeOps::default();

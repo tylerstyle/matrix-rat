@@ -978,11 +978,13 @@ mod tests {
         assert!(queued.contains(&USER_URL.to_owned()), "{queued:?}");
         assert!(queued.contains(&OWN_URL.to_owned()), "{queued:?}");
 
-        // Deliver decoded avatars through the normal MatrixEvent path.
+        // Deliver header-verified browser avatars through the normal MatrixEvent path.
         for url in [ROOM_URL, USER_URL, OWN_URL] {
-            app.on_matrix(MatrixEvent::Avatar {
+            app.on_matrix(MatrixEvent::AvatarBytes {
                 url: url.into(),
-                result: Ok(decoded(96, 96)),
+                bytes: vec![0x89, b'P', b'N', b'G'],
+                mime: "image/png",
+                original: (96, 96),
             });
         }
 
@@ -1098,9 +1100,11 @@ mod tests {
         };
         draw(&mut app);
         for url in &urls {
-            app.on_matrix(MatrixEvent::Avatar {
+            app.on_matrix(MatrixEvent::AvatarBytes {
                 url: url.clone(),
-                result: Ok(decoded(96, 96)),
+                bytes: vec![0x89, b'P', b'N', b'G'],
+                mime: "image/png",
+                original: (96, 96),
             });
         }
         draw(&mut app);
@@ -1314,9 +1318,11 @@ mod tests {
             .draw(|frame| crate::ui::draw(frame, &mut app))
             .unwrap();
         for url in urls {
-            app.on_matrix(MatrixEvent::Avatar {
+            app.on_matrix(MatrixEvent::AvatarBytes {
                 url: url.into(),
-                result: Ok(decoded(64, 64)),
+                bytes: vec![0x89, b'P', b'N', b'G'],
+                mime: "image/png",
+                original: (64, 64),
             });
         }
         terminal
@@ -1480,9 +1486,11 @@ mod tests {
         terminal
             .draw(|frame| crate::ui::draw(frame, &mut app))
             .unwrap();
-        app.on_matrix(MatrixEvent::Avatar {
+        app.on_matrix(MatrixEvent::AvatarBytes {
             url: "mxc://example.org/own-pill".into(),
-            result: Ok(decoded(96, 96)),
+            bytes: vec![0x89, b'P', b'N', b'G'],
+            mime: "image/png",
+            original: (96, 96),
         });
 
         // Without completion, the composer's own-profile avatar is placed at `(pill_x+1, y)`.
@@ -1624,9 +1632,11 @@ mod tests {
             })
             .unwrap();
         for url in [url_a, url_b] {
-            app.on_matrix(MatrixEvent::Avatar {
+            app.on_matrix(MatrixEvent::AvatarBytes {
                 url: url.into(),
-                result: Ok(decoded(64, 64)),
+                bytes: vec![0x89, b'P', b'N', b'G'],
+                mime: "image/png",
+                original: (64, 64),
             });
         }
 
@@ -1702,9 +1712,11 @@ mod tests {
                 );
             })
             .unwrap();
-        app.on_matrix(MatrixEvent::Avatar {
+        app.on_matrix(MatrixEvent::AvatarBytes {
             url: url.into(),
-            result: Ok(decoded(64, 64)),
+            bytes: vec![0x89, b'P', b'N', b'G'],
+            mime: "image/png",
+            original: (64, 64),
         });
 
         terminal
@@ -1770,9 +1782,11 @@ mod tests {
                 );
             })
             .unwrap();
-        app.on_matrix(MatrixEvent::Avatar {
+        app.on_matrix(MatrixEvent::AvatarBytes {
             url: url.into(),
-            result: Ok(decoded(64, 64)),
+            bytes: vec![0x89, b'P', b'N', b'G'],
+            mime: "image/png",
+            original: (64, 64),
         });
 
         terminal

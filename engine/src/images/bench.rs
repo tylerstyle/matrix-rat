@@ -11,8 +11,8 @@ use matrix_sdk::ruma::events::room::MediaSource;
 use crate::action::Pane;
 use crate::app::App;
 use crate::images::{
-    AVATAR_PIXELS, BROWSER_FULL_PIXELS, BROWSER_THUMBNAIL_PIXELS, DecodeLimits, Decoded, decode,
-    decode_avatar, decode_with_limits,
+    AVATAR_PIXELS, BROWSER_FULL_PIXELS, BROWSER_THUMBNAIL_PIXELS, DecodeLimits, Decoded,
+    check_browser_bitmap_header, decode, decode_avatar, decode_with_limits,
 };
 use crate::matrix::MatrixEvent;
 use crate::model::{ImageInfo, ImageSource, ItemRef, MediaRef, Message, Room, RoomKind, SendState};
@@ -144,9 +144,16 @@ pub fn deliver_thumbnail(app: &mut App, key: &str, decoded: Decoded) {
     });
 }
 
-/// Decodes a synthetic room/user avatar with the real browser avatar pipeline (`96×96`).
+/// Decodes a synthetic room/user avatar with the native avatar pipeline (`96×96`).
 pub fn decode_avatar_thumb(bytes: &[u8]) -> Result<Decoded, String> {
     decode_avatar(bytes)
+}
+
+/// Validates a synthetic avatar's header (zero pixel decoding) for the browser-native
+/// `MatrixEvent::AvatarBytes` path.
+pub fn check_avatar_header(bytes: &[u8]) -> Result<(&'static str, (u32, u32)), String> {
+    let header = check_browser_bitmap_header(bytes)?;
+    Ok((header.mime, header.oriented_dimensions))
 }
 
 /// Replaces `app`'s room list with `count` rooms (half direct chats, half group rooms),
@@ -209,14 +216,31 @@ pub fn synthetic_avatar(index: usize) -> Vec<u8> {
     synthetic_thumbnail(index, AVATAR_PIXELS.0, AVATAR_PIXELS.1, false)
 }
 
-/// Feeds a decoded avatar into `app` through the normal `MatrixEvent::Avatar` path.
-pub fn deliver_avatar(app: &mut App, url: &str, decoded: Decoded) {
+/// Feeds header-verified compressed avatar bytes into `app` through the real browser
+/// `MatrixEvent::AvatarBytes` path (zero Rust pixel decode).
+pub fn deliver_avatar_bytes(
+    app: &mut App,
+    url: &str,
+    bytes: Vec<u8>,
+    mime: &'static str,
+    original: (u32, u32),
+) {
     if app.images.browser_avatars() {
         // Ensure off-screen rooms in the scrollable list are also in `Loading` state so
-        // `on_avatar` caches every room's avatar before the scroll benchmark runs.
+        // `on_avatar_bytes` caches every room's avatar before the scroll benchmark runs.
         let _ = app.images.request_avatar(url);
         let _ = app.images.take_avatar_requests();
     }
+    app.on_matrix(MatrixEvent::AvatarBytes {
+        url: url.to_owned(),
+        bytes,
+        mime,
+        original,
+    });
+}
+
+/// Feeds a decoded avatar into `app` through the native `MatrixEvent::Avatar` path.
+pub fn deliver_avatar(app: &mut App, url: &str, decoded: Decoded) {
     app.on_matrix(MatrixEvent::Avatar {
         url: url.to_owned(),
         result: Ok(decoded),
