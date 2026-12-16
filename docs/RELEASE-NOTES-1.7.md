@@ -75,24 +75,26 @@ scrolling and resizing no longer tear, also over SSH.
 ## Faster in the terminal
 
 - **Input in batches.** Keys, pastes and mouse events that arrive together are handled
-  together, with resizes and drags folded into the last one, and a long burst of updates
-  from the Matrix worker can no longer hold up your typing.
+  together, with resizes and drags folded into the last one, and a burst of updates from
+  the Matrix worker is folded together before the next frame.
 - **Each frame in one piece.** A frame is written through one buffer, inside the terminal's
   synchronized output (DEC mode 2026, where the terminal supports it), with picture
   cleanup and the window title in the same frame: no tearing or half-drawn lines when
   scrolling fast, resizing or dragging the room list's edge, also over SSH.
 - **Pictures don't stall the screen.** At most four new pictures are encoded per frame, and
-  pictures of more than 16,384 pixels (128 × 128) go to kitty compressed. Decrypting media runs beside the
-  Matrix worker instead of on it, and files up to 20 MiB stay in the media cache.
-- **A quicker start.** The keyboard-protocol question rides in the start-up probe's single
-  round trip to the terminal.
+  pictures of more than 16,384 pixels (128 × 128) go to kitty compressed. Media is decrypted
+  on a thread of its own instead of the Matrix worker's, and a file too big for the media
+  cache (over 20 MiB) is no longer copied in memory for it.
+- **A quicker start.** The Matrix worker starts while the terminal is still being probed,
+  and the probe asks the terminal everything in one round trip (two before), which counts
+  over SSH.
 
 ## Changed
 
 - **Scrolling in the browser.** Dragging a finger moves the chat one row per row of travel
   (three before), and a flick glides on at 1.5 times the finger's speed and slows more
-  gently, so a quick flick goes nearly as far as before. A mouse wheel's notch moves the
-  lines it asks for: about 5 rows in Chrome (15 before) and 3 in Firefox (9 before). A
+  gently, so a quick flick goes nearly as far as before. A mouse wheel's notch now moves
+  about 5 rows in Chrome (15 before) and 3 in Firefox (9 before). A
   sideways swipe on a trackpad still never pages the browser. The terminal's wheel is
   unchanged: 3 rows a notch.
 - **Sending a photo from the browser.** The small preview of a picture is made by the
