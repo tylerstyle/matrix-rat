@@ -2507,3 +2507,123 @@ async fn a_wait_ends_on_time_also_when_serve_does_not_answer() {
     silent.abort();
     session.end().await;
 }
+
+/// A server for the room by its name whose `serve` is nowhere: for what it does
+/// without one.
+fn lone_server(dir: &Dir) -> Server {
+    Server::new(Config {
+        socket: dir.path().join("none.sock"),
+        profile: "bot".into(),
+        room: ROOM_NAME.into(),
+        name: "builder".into(),
+        from: Vec::new(),
+        trust: Trust::Verified,
+    })
+}
+
+/// A client that takes none of the answers and closes its input does not keep the
+/// server: what is left to write gets its time, then the server ends.
+#[tokio::test]
+async fn a_client_that_reads_no_answers_does_not_keep_the_server() {
+    let dir = Dir::new("mcp-stalled");
+    let server = Arc::new(lone_server(&dir).with_stall(Duration::from_millis(200)));
+    let (mut input, server_input) = tokio::io::duplex(64 * 1024);
+    // Room for less than one answer, and never read.
+    let (server_output, _unread) = tokio::io::duplex(16);
+    let running = tokio::spawn(server.run(server_input, server_output));
+    for id in 0..10 {
+        let ping = json!({ "jsonrpc": "2.0", "id": id, "method": "ping" });
+        input
+            .write_all(format!("{ping}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+    drop(input);
+    tokio::time::timeout(Duration::from_secs(3), running)
+        .await
+        .expect("the server ended")
+        .unwrap();
+}
+
+/// A client that has gone without closing its input does not keep the server either:
+/// once an answer cannot be written, the server ends.
+#[tokio::test]
+async fn a_client_whose_end_of_the_answers_is_closed_does_not_keep_the_server() {
+    let dir = Dir::new("mcp-deaf");
+    let server = Arc::new(lone_server(&dir));
+    let (mut input, server_input) = tokio::io::duplex(64 * 1024);
+    let (server_output, output) = tokio::io::duplex(64 * 1024);
+    drop(output);
+    let running = tokio::spawn(server.run(server_input, server_output));
+    // A tool call is answered by the call (here: no such tool), not where the input
+    // is read.
+    let call = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": "no_such_tool", "arguments": {} }
+    });
+    input
+        .write_all(format!("{call}\n").as_bytes())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), running)
+        .await
+        .expect("the server ended")
+        .unwrap();
+    drop(input);
+}
+
+/// A tool call that fails without a word (it panics) is answered with an internal
+/// error, and its id is free again for the next request.
+#[tokio::test]
+async fn a_call_that_fails_unexpectedly_is_answered_and_frees_its_id() {
+    let world = World::start("mcp-fails", vec![message("$hi", EVE, "hi")]).await;
+    let mut session = Session::start(world.socket(), None);
+    let id = session.begin("fail_for_test", json!({})).await;
+    let (answer, _) = session.answer(id).await;
+    assert_eq!(
+        answer["error"],
+        json!({ "code": -32603, "message": "Internal error" }),
+        "{answer}"
+    );
+    // A new request under the same id is served, not refused as still at work.
+    session
+        .say(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": "read_messages", "arguments": {} }
+        }))
+        .await;
+    let (answer, _) = session.answer(id).await;
+    assert_eq!(answer["result"]["isError"], json!(false), "{answer}");
+    session.end().await;
+    world.stop().await;
+}
+
+/// The locks a call that panicked held stay usable: what is handed over, owed, seen
+/// and pinned afterwards is kept as before (a poisoned lock made each a no-op).
+#[test]
+fn what_the_server_keeps_survives_a_call_that_panicked_holding_it() {
+    let dir = Dir::new("mcp-poisoned");
+    let server = lone_server(&dir);
+    crate::locks::poison(&server.ledger);
+    crate::locks::poison(&server.seen);
+    crate::locks::poison(&server.room_id);
+
+    let said = message("$said", EVE, "hello");
+    server.hand(std::slice::from_ref(&said));
+    assert!(server.has_as_it_is(&said));
+    let owed = message("$owed", EVE, "later");
+    server.owe(&owed);
+    assert!(server.reopened(&owed));
+    assert!(!server.ever_looked());
+    server.look(std::slice::from_ref(&owed));
+    assert!(server.ever_looked());
+    assert_eq!(server.known(std::slice::from_ref(&said)), [false]);
+    server.set_seen(Anchor::After("$said".into()));
+    assert!(matches!(server.seen(), Some(Anchor::After(id)) if id == "$said"));
+    server.pin(ROOM);
+    assert_eq!(server.room(), ROOM);
+}
