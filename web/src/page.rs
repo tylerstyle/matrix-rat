@@ -21,6 +21,11 @@ pub const WAITING: &str = "Waiting for matrix-rat in the other tab or window to 
 pub const WAITING_LONG: &str = "matrix-rat is still open in another tab or in the installed \
      app, which may be asleep in the background. Switch to it once, or close it, and this \
      page goes on.";
+/// Shown when waiting for the other tab's worker hits the bounded timeout (`A1-8`).
+pub const WAITING_TIMED_OUT: &str = "The other tab or window did not release the session in \
+     time. Close it or switch to it, then try again.";
+pub const RETRY: &str = "Retry";
+pub const CANCEL: &str = "Cancel";
 /// Said by the page that was taken over from, which runs nothing more.
 pub const TAKEN_OVER: &str = "matrix-rat was opened in another tab or window; this page \
      stopped.";
@@ -361,6 +366,9 @@ mod tests {
             TAKING_OVER,
             WAITING,
             WAITING_LONG,
+            WAITING_TIMED_OUT,
+            RETRY,
+            CANCEL,
             TAKEN_OVER,
             NOT_TAKEN_OVER,
             NO_LOCK,

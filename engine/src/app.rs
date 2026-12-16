@@ -2226,6 +2226,22 @@ impl App {
         }
     }
 
+    /// Asks the Matrix worker to pause sync and the send queue before the browser freezes
+    /// the tab (`A1-8`, `A1-9`).
+    pub fn pause_sync(&mut self) {
+        if !self.logged_out {
+            self.send_matrix(MatrixCmd::PauseSync);
+        }
+    }
+
+    /// Asks the Matrix worker to resume sync and the send queue after the browser unfreezes
+    /// the tab (`A1-8`, `A1-9`).
+    pub fn resume_sync(&mut self) {
+        if !self.logged_out {
+            self.send_matrix(MatrixCmd::ResumeSync);
+        }
+    }
+
     /// For tests: the configuration is the file at `file`, written to as the
     /// running app writes its own.
     #[cfg(test)]
@@ -14910,6 +14926,26 @@ mod tests {
         app.on_matrix(MatrixEvent::NeedLogin { reason: None });
         assert!(app.is_logged_out());
         app.nudge_sync();
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn pause_and_resume_sync_send_commands_only_when_connected_and_logged_in() {
+        let mut app = App::demo();
+        app.pause_sync();
+        app.resume_sync();
+
+        let (handle, mut commands) = MatrixHandle::for_test();
+        app.connect_for_test(handle);
+        app.pause_sync();
+        app.resume_sync();
+        assert!(matches!(commands.try_recv(), Ok(MatrixCmd::PauseSync)));
+        assert!(matches!(commands.try_recv(), Ok(MatrixCmd::ResumeSync)));
+
+        app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+        assert!(app.is_logged_out());
+        app.pause_sync();
+        app.resume_sync();
         assert!(commands.try_recv().is_err());
     }
 

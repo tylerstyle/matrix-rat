@@ -47,6 +47,7 @@ pub mod pictures;
 pub mod pointer;
 pub mod push;
 pub mod storage;
+pub mod tab_lock;
 pub mod update;
 pub mod video;
 pub mod video_poster;

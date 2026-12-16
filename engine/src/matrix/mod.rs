@@ -350,6 +350,10 @@ pub enum MatrixCmd {
     Previews(bool),
     /// Wake or restart the sync service after returning from background or offline.
     NudgeSync,
+    /// Pause the sync service and send queue before the browser freezes the tab (`A1-8`, `A1-9`).
+    PauseSync,
+    /// Resume the sync service and send queue after the browser unfreezes the tab (`A1-8`, `A1-9`).
+    ResumeSync,
     Shutdown,
     /// Fetch and decode a picture; answered with [`MatrixEvent::Image`].
     FetchImage {
@@ -725,6 +729,8 @@ impl MatrixCmd {
             Self::Logout => ("Logout", vec![]),
             Self::Previews(wanted) => ("Previews", vec![Some(wanted.to_string())]),
             Self::NudgeSync => ("NudgeSync", vec![]),
+            Self::PauseSync => ("PauseSync", vec![]),
+            Self::ResumeSync => ("ResumeSync", vec![]),
             Self::Shutdown => ("Shutdown", vec![]),
             // The source of an encrypted file carries its key.
             Self::FetchImage { full, .. } => ("FetchImage", vec![Some(format!("full: {full}"))]),
@@ -2399,6 +2405,8 @@ impl Worker {
                 | MatrixCmd::Leave { .. }
                 | MatrixCmd::Previews(_)
                 | MatrixCmd::NudgeSync
+                | MatrixCmd::PauseSync
+                | MatrixCmd::ResumeSync
                 | MatrixCmd::FetchImage { .. }
                 | MatrixCmd::Verification(_)
                 | MatrixCmd::SaveFile { .. }
@@ -2676,6 +2684,7 @@ impl Worker {
         let unwedge = unwedge::Unwedge::start(client.clone()).await;
         sync.start().await;
         let mut last_sync_response = crate::time::Instant::now();
+        let mut sync_paused = false;
 
         let room_list = sync
             .room_list_service()
@@ -3060,7 +3069,7 @@ impl Worker {
                     last_sync_response = now;
                     retry.answered(now);
                 }
-                () = retry_due => {
+                () = retry_due, if !sync_paused => {
                     let due = retry.due(crate::time::Instant::now());
                     if due.start {
                         retry.started();
@@ -3103,7 +3112,10 @@ impl Worker {
                         }
                         break SessionEnd::Expired;
                     }
-                    if let State::Error(err) = &state {
+                    if sync_paused {
+                        // Expected transition (e.g. `Idle` / `Terminated`) while the browser
+                        // tab is frozen: do not spin retry timers or emit status churn.
+                    } else if let State::Error(err) = &state {
                         let why = sync_why(err);
                         let failed = retry.failed(why, crate::time::Instant::now());
                         tracing::warn!(
@@ -3186,19 +3198,38 @@ impl Worker {
                         break SessionEnd::LoggedOut;
                     }
                     Some(MatrixCmd::NudgeSync) => {
-                        let current = sync.state().get();
-                        // A start that waits for its pause comes now; what failed
-                        // before still counts (see `Retry::nudged`).
-                        if retry.nudged() || !matches!(current, State::Running) {
-                            retry.started();
-                            sync.start().await;
-                            last_sync_response = crate::time::Instant::now();
-                        } else if should_restart_running_sync(
-                            last_sync_response.elapsed(),
-                            SYNC_NUDGE_STALE,
-                        ) {
-                            retry.started();
+                        if !sync_paused {
+                            let current = sync.state().get();
+                            // A start that waits for its pause comes now; what failed
+                            // before still counts (see `Retry::nudged`).
+                            if retry.nudged() || !matches!(current, State::Running) {
+                                retry.started();
+                                sync.start().await;
+                                last_sync_response = crate::time::Instant::now();
+                            } else if should_restart_running_sync(
+                                last_sync_response.elapsed(),
+                                SYNC_NUDGE_STALE,
+                            ) {
+                                retry.started();
+                                sync.stop().await;
+                                sync.start().await;
+                                last_sync_response = crate::time::Instant::now();
+                            }
+                            client.send_queue().set_enabled(true).await;
+                        }
+                    }
+                    Some(MatrixCmd::PauseSync) => {
+                        if !sync_paused {
+                            sync_paused = true;
+                            client.send_queue().set_enabled(false).await;
                             sync.stop().await;
+                        }
+                    }
+                    Some(MatrixCmd::ResumeSync) => {
+                        let was_paused = std::mem::replace(&mut sync_paused, false);
+                        let current = sync.state().get();
+                        if was_paused || retry.nudged() || !matches!(current, State::Running) {
+                            retry.started();
                             sync.start().await;
                             last_sync_response = crate::time::Instant::now();
                         }
@@ -4709,6 +4740,10 @@ mod tests {
         }
         assert_eq!(format!("{:?}", MatrixCmd::NudgeSync), "NudgeSync");
         assert_eq!(MatrixCmd::NudgeSync.describe(), "NudgeSync");
+        assert_eq!(format!("{:?}", MatrixCmd::PauseSync), "PauseSync");
+        assert_eq!(MatrixCmd::PauseSync.describe(), "PauseSync");
+        assert_eq!(format!("{:?}", MatrixCmd::ResumeSync), "ResumeSync");
+        assert_eq!(MatrixCmd::ResumeSync.describe(), "ResumeSync");
         // Files: how many, and how many of them are voice messages. No path, no
         // caption, and nothing of the sound.
         let mut command = MatrixCmd::SendFiles {

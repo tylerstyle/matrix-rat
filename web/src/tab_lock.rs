@@ -1,0 +1,545 @@
+//! Pure state machines for single-tab browser session locking (`A1-8`, `A1-9`):
+//!
+//! 1. [`FreezeState`]: Page Lifecycle `freeze` / `resume` transitions so a frozen tab
+//!    pauses sync and releases `mr.worker` while keeping `mr.page`, letting another tab's
+//!    `"Use here"` take over immediately without deadlocking, and guaranteeing a resumed
+//!    tab never touches IndexedDB if `mr.page` was stolen while frozen.
+//! 2. [`WaitOutcome`]: bounded `Mode::Wait` timeout transitions (`WAITING` -> `WAITING_LONG`
+//!    -> `WAITING_TIMED_OUT` with Retry / Cancel).
+//! 3. [`PeerMsg`] & [`PeerRole`]: lightweight `BroadcastChannel("mr.tab")` / `storage`
+//!    event fallback protocol when `navigator.locks` is unavailable.
+//!
+//! Kept DOM-free so every transition is unit-tested natively (`cargo test -p matrix-rat-web`).
+
+/// Delay before escalating `WAITING` to `WAITING_LONG`, in milliseconds.
+pub const WORKER_WAIT_LONG_MS: u64 = 3_000;
+/// Bounded maximum time to wait for another tab's `mr.worker` lock before aborting and
+/// offering Retry / Cancel, in milliseconds (`A1-8`).
+pub const WORKER_WAIT_TIMEOUT_MS: u64 = 12_000;
+
+/// `BroadcastChannel` name used when `navigator.locks` is unavailable.
+pub const PEER_CHANNEL: &str = "mr.tab";
+/// `localStorage` key used as fallback signalling bus when `BroadcastChannel` is unavailable.
+pub const PEER_STORAGE_BUS: &str = "mr.tab_bus";
+/// `localStorage` key storing the active peer-lock owner's random 16-hex tab ID so a tab
+/// waking from `freeze` detects takeover even if it missed a broadcast while frozen.
+pub const PEER_STORAGE_OWNER: &str = "mr.tab_owner";
+/// How long a new tab listens for `alive` replies during fallback peer probe (ms).
+pub const PEER_PROBE_WAIT_MS: u64 = 250;
+/// How long a taking-over tab waits for a live peer's `stopping` / `stopped` ack before
+/// concluding the prior tab already closed (ms).
+pub const PEER_STEAL_ACK_MS: u64 = 400;
+/// Maximum time a taking-over tab waits for `stopped` after receiving `stopping` (ms).
+pub const PEER_STEAL_STOP_TIMEOUT_MS: u64 = 10_000;
+
+/// Exact ASCII hex length of a random per-tab ID (64 random bits; zero user/session data).
+pub const TAB_ID_HEX_LEN: usize = 16;
+const MAX_PEER_FRAME_BYTES: usize = 64;
+
+/// Lifecycle state of the active tab's `mr.worker` lock across `freeze` / `resume`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FreezeState {
+    Running,
+    Frozen,
+    Resuming { generation: u64 },
+    TakenOver,
+}
+
+/// Action to execute synchronously on `document` `"freeze"`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FreezeAction {
+    /// Flush draft, pause sync, and release `mr.worker` synchronously while keeping `mr.page`.
+    PauseAndReleaseWorker,
+    /// Tab re-froze while a previous resume's `take(WORKER)` was still in flight.
+    AbortPendingResume,
+    /// Already frozen or taken over: nothing to do.
+    None,
+}
+
+/// Action to execute on `document` `"resume"`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResumeAction {
+    /// `mr.page` was stolen while frozen: stop the shell immediately without touching IndexedDB.
+    StopTakenOver,
+    /// Attempt to re-acquire `mr.worker` for `generation` before resuming sync.
+    ReacquireWorker { generation: u64 },
+    /// Already running, resuming, or taken over: nothing to do.
+    None,
+}
+
+/// Decision after an in-flight `take(WORKER, Mode::IfAvailable)` settles during resume.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReacquireDecision {
+    /// Store the re-acquired `mr.worker`, resume sync, and nudge sync.
+    KeepAndResumeSync,
+    /// Tab re-froze before `take(WORKER)` resolved: release the newly acquired lock at once.
+    ReleaseStale,
+    /// Another tab stole `mr.page` or holds `mr.worker`: release any acquired lock and stop.
+    ReleaseAndStopTakenOver,
+    /// Already taken over and no lock was acquired: ensure stopped cleanly.
+    StopTakenOver,
+}
+
+/// Tracks freeze/resume lock ownership transitions for one running session tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FreezeTracker {
+    state: FreezeState,
+    generation: u64,
+}
+
+impl Default for FreezeTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FreezeTracker {
+    pub const fn new() -> Self {
+        Self {
+            state: FreezeState::Running,
+            generation: 0,
+        }
+    }
+
+    pub const fn state(&self) -> FreezeState {
+        self.state
+    }
+
+    /// Handles `document` `"freeze"`.
+    pub fn on_freeze(&mut self) -> FreezeAction {
+        match self.state {
+            FreezeState::Running => {
+                self.generation = self.generation.wrapping_add(1);
+                self.state = FreezeState::Frozen;
+                FreezeAction::PauseAndReleaseWorker
+            }
+            FreezeState::Resuming { .. } => {
+                self.generation = self.generation.wrapping_add(1);
+                self.state = FreezeState::Frozen;
+                FreezeAction::AbortPendingResume
+            }
+            FreezeState::Frozen | FreezeState::TakenOver => FreezeAction::None,
+        }
+    }
+
+    /// Handles `document` `"resume"`, given whether `mr.page` was already detected as stolen.
+    pub fn on_resume(&mut self, page_stolen: bool) -> ResumeAction {
+        if page_stolen {
+            self.generation = self.generation.wrapping_add(1);
+            self.state = FreezeState::TakenOver;
+            return ResumeAction::StopTakenOver;
+        }
+        match self.state {
+            FreezeState::Frozen => {
+                self.generation = self.generation.wrapping_add(1);
+                let generation = self.generation;
+                self.state = FreezeState::Resuming { generation };
+                ResumeAction::ReacquireWorker { generation }
+            }
+            FreezeState::Running | FreezeState::Resuming { .. } | FreezeState::TakenOver => {
+                ResumeAction::None
+            }
+        }
+    }
+
+    /// Handles settlement of `take(WORKER, Mode::IfAvailable)` started for `generation`.
+    pub fn on_worker_reacquired(
+        &mut self,
+        generation: u64,
+        acquired: bool,
+        page_stolen: bool,
+    ) -> ReacquireDecision {
+        if page_stolen || self.state == FreezeState::TakenOver {
+            self.state = FreezeState::TakenOver;
+            return if acquired {
+                ReacquireDecision::ReleaseAndStopTakenOver
+            } else {
+                ReacquireDecision::StopTakenOver
+            };
+        }
+        match self.state {
+            FreezeState::Resuming { generation: cur } if cur == generation => {
+                if acquired {
+                    self.state = FreezeState::Running;
+                    ReacquireDecision::KeepAndResumeSync
+                } else {
+                    self.state = FreezeState::TakenOver;
+                    ReacquireDecision::StopTakenOver
+                }
+            }
+            FreezeState::Frozen | FreezeState::Resuming { .. } | FreezeState::Running => {
+                if acquired {
+                    ReacquireDecision::ReleaseStale
+                } else {
+                    ReacquireDecision::KeepAndResumeSync
+                }
+            }
+            FreezeState::TakenOver => {
+                if acquired {
+                    ReacquireDecision::ReleaseAndStopTakenOver
+                } else {
+                    ReacquireDecision::StopTakenOver
+                }
+            }
+        }
+    }
+
+    /// Marks the session as taken over (`mr.page` stolen by another tab). Returns `true`
+    /// only on the first transition into [`FreezeState::TakenOver`].
+    pub fn on_page_stolen(&mut self) -> bool {
+        if self.state == FreezeState::TakenOver {
+            return false;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.state = FreezeState::TakenOver;
+        true
+    }
+}
+
+/// Result of awaiting `mr.worker` during bounded `Mode::Wait`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitResult {
+    Held,
+    TimedOut,
+    Failed,
+}
+
+/// Next step after a bounded `Mode::Wait` for `mr.worker` finishes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitOutcome {
+    StartShell,
+    AlreadyLostRelease,
+    AlreadyLostNoLock,
+    TimedOutOfferRetry,
+    FailedStop,
+}
+
+/// Decides how `go()` proceeds after bounded `Mode::Wait` finishes (`A1-8`).
+pub const fn wait_worker_outcome(page_lost: bool, result: WaitResult) -> WaitOutcome {
+    match (page_lost, result) {
+        (true, WaitResult::Held) => WaitOutcome::AlreadyLostRelease,
+        (true, WaitResult::TimedOut | WaitResult::Failed) => WaitOutcome::AlreadyLostNoLock,
+        (false, WaitResult::Held) => WaitOutcome::StartShell,
+        (false, WaitResult::TimedOut) => WaitOutcome::TimedOutOfferRetry,
+        (false, WaitResult::Failed) => WaitOutcome::FailedStop,
+    }
+}
+
+/// Validates a 16-char lowercase hex peer tab identifier (zero user/session data).
+pub fn is_valid_tab_id(id: &str) -> bool {
+    id.len() == TAB_ID_HEX_LEN
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Formats 8 random bytes into a 16-char lowercase hex tab identifier.
+pub fn format_tab_id(random: [u8; 8]) -> String {
+    let mut out = String::with_capacity(TAB_ID_HEX_LEN);
+    for byte in random {
+        use core::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// Wire messages exchanged over `BroadcastChannel("mr.tab")` (or `storage` fallback)
+/// when `navigator.locks` is unavailable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PeerMsg {
+    /// New tab asking whether any live tab currently owns the session.
+    Probe(String),
+    /// Owning tab replying that it currently runs the session.
+    Alive(String),
+    /// Taking-over tab ("Use here") instructing the current owner to stop.
+    Steal(String),
+    /// Current owner acknowledging takeover and beginning worker shutdown.
+    Stopping(String),
+    /// Previous owner confirming its worker has stopped and closed IndexedDB.
+    Stopped(String),
+}
+
+impl PeerMsg {
+    pub fn sender(&self) -> &str {
+        match self {
+            Self::Probe(id)
+            | Self::Alive(id)
+            | Self::Steal(id)
+            | Self::Stopping(id)
+            | Self::Stopped(id) => id,
+        }
+    }
+
+    pub fn encode(&self) -> String {
+        match self {
+            Self::Probe(id) => format!("probe:{id}"),
+            Self::Alive(id) => format!("alive:{id}"),
+            Self::Steal(id) => format!("steal:{id}"),
+            Self::Stopping(id) => format!("stopping:{id}"),
+            Self::Stopped(id) => format!("stopped:{id}"),
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        if raw.is_empty() || raw.len() > MAX_PEER_FRAME_BYTES {
+            return None;
+        }
+        let (kind, id) = raw.split_once(':')?;
+        if !is_valid_tab_id(id) {
+            return None;
+        }
+        let id = id.to_owned();
+        match kind {
+            "probe" => Some(Self::Probe(id)),
+            "alive" => Some(Self::Alive(id)),
+            "steal" => Some(Self::Steal(id)),
+            "stopping" => Some(Self::Stopping(id)),
+            "stopped" => Some(Self::Stopped(id)),
+            _ => None,
+        }
+    }
+}
+
+/// Wraps a [`PeerMsg`] with a monotonic sequence number so `localStorage.setItem` always
+/// fires a `storage` event in sibling tabs even for repeated identical messages.
+pub fn encode_storage_frame(seq: u64, msg: &PeerMsg) -> String {
+    format!("{seq}:{}", msg.encode())
+}
+
+/// Parses a `localStorage` `"mr.tab_bus"` value back into a [`PeerMsg`].
+pub fn parse_storage_frame(raw: &str) -> Option<PeerMsg> {
+    if raw.is_empty() || raw.len() > MAX_PEER_FRAME_BYTES {
+        return None;
+    }
+    let (seq, rest) = raw.split_once(':')?;
+    if seq.is_empty() || seq.len() > 20 || !seq.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    PeerMsg::parse(rest)
+}
+
+/// Effect of receiving a [`PeerMsg`] in a peer-lock owner tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnerReaction {
+    Ignore,
+    ReplyAlive,
+    YieldToStealer,
+}
+
+/// Pure reaction rule for an active peer-lock owner receiving `msg`.
+pub fn owner_reaction(own_id: &str, already_lost: bool, msg: &PeerMsg) -> OwnerReaction {
+    if already_lost || msg.sender() == own_id {
+        return OwnerReaction::Ignore;
+    }
+    match msg {
+        PeerMsg::Probe(_) => OwnerReaction::ReplyAlive,
+        PeerMsg::Steal(_) => OwnerReaction::YieldToStealer,
+        PeerMsg::Alive(_) | PeerMsg::Stopping(_) | PeerMsg::Stopped(_) => OwnerReaction::Ignore,
+    }
+}
+
+/// Effect of receiving a [`PeerMsg`] while a taking-over tab waits for the prior owner to stop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StealReaction {
+    Ignore,
+    PeerStopping,
+    PeerStopped,
+}
+
+/// Pure reaction rule for a stealing tab awaiting handoff from another tab.
+pub fn steal_reaction(own_id: &str, msg: &PeerMsg) -> StealReaction {
+    if msg.sender() == own_id {
+        return StealReaction::Ignore;
+    }
+    match msg {
+        PeerMsg::Stopping(_) => StealReaction::PeerStopping,
+        PeerMsg::Stopped(_) => StealReaction::PeerStopped,
+        PeerMsg::Probe(_) | PeerMsg::Alive(_) | PeerMsg::Steal(_) => StealReaction::Ignore,
+    }
+}
+
+/// Whether a peer-lock owner waking from `freeze` has been replaced by another tab
+/// (checked via `localStorage` `mr.tab_owner` when `BroadcastChannel` missed `steal`).
+pub fn peer_owner_stolen(own_id: &str, stored_owner: Option<&str>) -> bool {
+    match stored_owner {
+        Some(owner) if is_valid_tab_id(owner) => owner != own_id,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn freeze_releases_worker_and_resume_reacquires_before_resuming_sync() {
+        let mut tracker = FreezeTracker::new();
+        assert_eq!(tracker.state(), FreezeState::Running);
+
+        // Freeze pauses sync & releases `mr.worker` once; repeated freeze is a no-op.
+        assert_eq!(tracker.on_freeze(), FreezeAction::PauseAndReleaseWorker);
+        assert_eq!(tracker.state(), FreezeState::Frozen);
+        assert_eq!(tracker.on_freeze(), FreezeAction::None);
+
+        // Resume with `mr.page` still ours asks to re-acquire `mr.worker`.
+        let ResumeAction::ReacquireWorker { generation } = tracker.on_resume(false) else {
+            panic!("expected ReacquireWorker");
+        };
+        assert_eq!(tracker.state(), FreezeState::Resuming { generation });
+
+        // Re-acquiring `mr.worker` succeeds -> resume sync.
+        assert_eq!(
+            tracker.on_worker_reacquired(generation, true, false),
+            ReacquireDecision::KeepAndResumeSync
+        );
+        assert_eq!(tracker.state(), FreezeState::Running);
+    }
+
+    #[test]
+    fn resume_after_page_stolen_while_frozen_stops_without_touching_indexeddb() {
+        let mut tracker = FreezeTracker::new();
+        assert_eq!(tracker.on_freeze(), FreezeAction::PauseAndReleaseWorker);
+
+        // Another tab stole `mr.page` while we were frozen -> resume stops immediately.
+        assert_eq!(tracker.on_resume(true), ResumeAction::StopTakenOver);
+        assert_eq!(tracker.state(), FreezeState::TakenOver);
+        // Subsequent freeze/resume events do nothing.
+        assert_eq!(tracker.on_freeze(), FreezeAction::None);
+        assert_eq!(tracker.on_resume(false), ResumeAction::None);
+    }
+
+    #[test]
+    fn resume_failing_worker_reacquire_or_refreeze_mid_resume_handles_locks_safely() {
+        // Case 1: Tab re-freezes while `take(WORKER)` is in flight -> stale lock released immediately.
+        let mut tracker = FreezeTracker::new();
+        assert_eq!(tracker.on_freeze(), FreezeAction::PauseAndReleaseWorker);
+        let ResumeAction::ReacquireWorker { generation } = tracker.on_resume(false) else {
+            panic!("expected ReacquireWorker");
+        };
+        assert_eq!(tracker.on_freeze(), FreezeAction::AbortPendingResume);
+        assert_eq!(
+            tracker.on_worker_reacquired(generation, true, false),
+            ReacquireDecision::ReleaseStale
+        );
+        assert_eq!(tracker.state(), FreezeState::Frozen);
+
+        // Case 2: Another tab holds `mr.worker` on resume -> stop cleanly.
+        let ResumeAction::ReacquireWorker { generation: gen2 } = tracker.on_resume(false) else {
+            panic!("expected ReacquireWorker");
+        };
+        assert_eq!(
+            tracker.on_worker_reacquired(gen2, false, false),
+            ReacquireDecision::StopTakenOver
+        );
+        assert_eq!(tracker.state(), FreezeState::TakenOver);
+
+        // Case 3: `mr.page` stolen mid-reacquire while `mr.worker` resolved -> release & stop.
+        let mut t3 = FreezeTracker::new();
+        assert_eq!(t3.on_freeze(), FreezeAction::PauseAndReleaseWorker);
+        let ResumeAction::ReacquireWorker { generation: gen3 } = t3.on_resume(false) else {
+            panic!("expected ReacquireWorker");
+        };
+        assert!(t3.on_page_stolen());
+        assert!(!t3.on_page_stolen());
+        assert_eq!(
+            t3.on_worker_reacquired(gen3, true, true),
+            ReacquireDecision::ReleaseAndStopTakenOver
+        );
+    }
+
+    #[test]
+    fn bounded_wait_worker_outcome_transitions_cover_timeout_retry_and_loss() {
+        assert_eq!(
+            wait_worker_outcome(false, WaitResult::Held),
+            WaitOutcome::StartShell
+        );
+        assert_eq!(
+            wait_worker_outcome(false, WaitResult::TimedOut),
+            WaitOutcome::TimedOutOfferRetry
+        );
+        assert_eq!(
+            wait_worker_outcome(false, WaitResult::Failed),
+            WaitOutcome::FailedStop
+        );
+        assert_eq!(
+            wait_worker_outcome(true, WaitResult::Held),
+            WaitOutcome::AlreadyLostRelease
+        );
+        assert_eq!(
+            wait_worker_outcome(true, WaitResult::TimedOut),
+            WaitOutcome::AlreadyLostNoLock
+        );
+    }
+
+    #[test]
+    fn peer_channel_protocol_roundtrips_validates_and_drives_two_tab_handoff() {
+        let tab_a = format_tab_id([0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef]);
+        let tab_b = format_tab_id([0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10]);
+        assert!(is_valid_tab_id(&tab_a));
+        assert!(!is_valid_tab_id("@alice:example.org"));
+        assert!(!is_valid_tab_id("0123456789ABCDEF"));
+
+        for msg in [
+            PeerMsg::Probe(tab_a.clone()),
+            PeerMsg::Alive(tab_a.clone()),
+            PeerMsg::Steal(tab_b.clone()),
+            PeerMsg::Stopping(tab_a.clone()),
+            PeerMsg::Stopped(tab_a.clone()),
+        ] {
+            let encoded = msg.encode();
+            assert_eq!(PeerMsg::parse(&encoded), Some(msg.clone()));
+            let framed = encode_storage_frame(42, &msg);
+            assert_eq!(parse_storage_frame(&framed), Some(msg));
+        }
+
+        // Malformed / hostile / oversized frames are rejected.
+        for bad in [
+            "",
+            "probe:",
+            "probe:@alice:evil.org",
+            "unknown:0123456789abcdef",
+            "probe:0123456789abcdef:extra",
+            &"a".repeat(100),
+        ] {
+            assert_eq!(PeerMsg::parse(bad), None, "{bad:?}");
+            assert_eq!(parse_storage_frame(bad), None, "{bad:?}");
+        }
+
+        // Self-echoes are ignored; sibling Probe -> ReplyAlive; sibling Steal -> YieldToStealer.
+        assert_eq!(
+            owner_reaction(&tab_a, false, &PeerMsg::Probe(tab_a.clone())),
+            OwnerReaction::Ignore
+        );
+        assert_eq!(
+            owner_reaction(&tab_a, false, &PeerMsg::Probe(tab_b.clone())),
+            OwnerReaction::ReplyAlive
+        );
+        assert_eq!(
+            owner_reaction(&tab_a, false, &PeerMsg::Steal(tab_b.clone())),
+            OwnerReaction::YieldToStealer
+        );
+        assert_eq!(
+            owner_reaction(&tab_a, true, &PeerMsg::Probe(tab_b.clone())),
+            OwnerReaction::Ignore
+        );
+
+        // Stealer reacts to sibling Stopping -> Stopped and ignores self.
+        assert_eq!(
+            steal_reaction(&tab_b, &PeerMsg::Stopping(tab_a.clone())),
+            StealReaction::PeerStopping
+        );
+        assert_eq!(
+            steal_reaction(&tab_b, &PeerMsg::Stopped(tab_a.clone())),
+            StealReaction::PeerStopped
+        );
+        assert_eq!(
+            steal_reaction(&tab_b, &PeerMsg::Stopped(tab_b.clone())),
+            StealReaction::Ignore
+        );
+
+        // Peer owner check detects takeover after unfreeze when mr.tab_owner changed.
+        assert!(!peer_owner_stolen(&tab_a, Some(&tab_a)));
+        assert!(!peer_owner_stolen(&tab_a, None));
+        assert!(peer_owner_stolen(&tab_a, Some(&tab_b)));
+    }
+}

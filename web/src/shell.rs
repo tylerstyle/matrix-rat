@@ -393,6 +393,10 @@ pub(crate) enum Work {
     CancelRecording,
     /// Wake or restart the Matrix worker's sync after returning from background / offline.
     NudgeSync,
+    /// Pause the Matrix worker's sync and send queue before the browser freezes the tab.
+    PauseSync,
+    /// Resume the Matrix worker's sync and send queue after unfreezing and re-acquiring lock.
+    ResumeSync,
     /// The lazy-fetched `syntaxes-*.packdump` was installed into `highlight`.
     SyntaxesLoaded,
 }
@@ -518,6 +522,8 @@ pub(crate) struct Shell {
     decode_queue: RefCell<bitmaps::DecodeQueue>,
     /// `matchMedia("(resolution: <dpr>dppx)")` watcher for DPR-only changes.
     dpr_watch: listen::DprWatch,
+    /// Page Lifecycle `"freeze"` / `"resume"` listeners with `Drop` cleanup (`A1-8`, `A1-9`).
+    lifecycle_watch: listen::LifecycleWatch,
     /// The visual viewport and the pin last written for it (`--vv-*`), shared with its
     /// listeners; `None` in a browser without a visual viewport.
     viewport_watch: Option<Rc<listen::ViewportWatch>>,
@@ -745,6 +751,7 @@ impl Shell {
             bitmaps: RefCell::new(bitmaps::BitmapStore::default()),
             decode_queue: RefCell::new(bitmaps::DecodeQueue::default()),
             dpr_watch: listen::DprWatch::default(),
+            lifecycle_watch: listen::LifecycleWatch::default(),
             viewport_watch,
             badge: Cell::new(page::BadgeSync::default()),
             sync_nudge: Cell::new(page::SyncNudgeGate::default()),
@@ -770,6 +777,10 @@ impl Shell {
         }));
         if let Err(kind) = listen::install(&shell) {
             // The listeners installed already hold it, and do nothing more.
+            shell.closed.set(true);
+            return Err(failed(kind, shell.worker.as_ref()));
+        }
+        if let Err(kind) = shell.lifecycle_watch.install(&shell) {
             shell.closed.set(true);
             return Err(failed(kind, shell.worker.as_ref()));
         }
@@ -1886,6 +1897,8 @@ impl Shell {
                 | Work::AvatarImageFailed(_)
                 | Work::FlushDraft
                 | Work::NudgeSync
+                | Work::PauseSync
+                | Work::ResumeSync
                 | Work::SyntaxesLoaded
                 | Work::Audio(_)
                 | Work::Video(_)
@@ -1977,6 +1990,8 @@ impl Shell {
                 }
                 Work::FlushDraft => app.flush_draft(),
                 Work::NudgeSync => app.nudge_sync(),
+                Work::PauseSync => app.pause_sync(),
+                Work::ResumeSync => app.resume_sync(),
                 Work::SyntaxesLoaded => app.on_syntaxes_loaded(),
                 Work::Audio(update) => app.on_audio(update),
                 Work::Video(update) => app.on_video(update),
@@ -2689,6 +2704,7 @@ impl Shell {
         dom::show_bar(true);
         dom::sync_grid_cursor(&mut self.cursor_el.borrow_mut(), None);
         self.dpr_watch.clear();
+        self.lifecycle_watch.clear();
         if let Ok(mut notify_dom) = self.notify_dom.try_borrow_mut() {
             notify_dom.clear();
         }

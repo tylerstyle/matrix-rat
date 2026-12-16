@@ -277,7 +277,28 @@ pub(crate) fn show_stopped_with_note(text: &str, note_text: &str, saved: bool) {
 
 /// The overlay's words and a button (`label`) that does `chosen`, once.
 pub(crate) fn show_choice(text: &str, label: &str, chosen: impl FnOnce() + 'static) {
-    show_overlay(text, None);
+    show_choice_inner(text, label, None, chosen);
+}
+
+/// Like [`show_choice`], also showing `#overlay-link` (e.g. a `"Cancel"` reload link
+/// alongside a `"Retry"` button after a bounded takeover timeout, `A1-8`).
+pub(crate) fn show_choice_with_link(
+    text: &str,
+    label: &str,
+    link_label: &str,
+    link_href: &str,
+    chosen: impl FnOnce() + 'static,
+) {
+    show_choice_inner(text, label, Some((link_label, link_href)), chosen);
+}
+
+fn show_choice_inner(
+    text: &str,
+    label: &str,
+    link: Option<(&str, &str)>,
+    chosen: impl FnOnce() + 'static,
+) {
+    show_overlay(text, link);
     let Some(button) = element("overlay-button") else {
         return;
     };
@@ -303,7 +324,7 @@ pub(crate) fn show_choice(text: &str, label: &str, chosen: impl FnOnce() + 'stat
     }
     let _ = button.remove_attribute("hidden");
     if let Some(button) = button.dyn_ref::<HtmlElement>() {
-        let _ = button.focus();
+        focus_no_scroll(button);
     }
 }
 
