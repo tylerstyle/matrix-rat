@@ -44,6 +44,16 @@ const SAVE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const AUDIO_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// A video played in the browser may be up to 250 MB on desktop.
 const VIDEO_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// What a download may take in all at the HTTP layer: no less than the longest of the
+/// budgets above, so that the caller's own budget is what ends a slow download. Without
+/// it the client's 30 s for API requests applied to the whole body, and a 20 MB picture
+/// below about 5 Mbit/s failed every time, Retry included (C5-3). The browser's `fetch`
+/// has no such limit.
+#[cfg(not(target_family = "wasm"))]
+const TRANSFER_CEILING: Duration = SAVE_TIMEOUT;
+/// How long a download may go without a single byte before it is given up: a stalled
+/// connection ends here, a slow one goes on.
+const IDLE: Duration = Duration::from_secs(30);
 /// Plaintext chunk size processed between browser event-loop yields when decrypting
 /// encrypted media on the single-threaded wasm runtime (~10–15 ms per slice so Close,
 /// Esc, and `CancelVideo` stay responsive on 100–250 MB videos).
@@ -1332,7 +1342,8 @@ impl Refused {
 /// Reads the body of `url` into memory, but never more than `limit` bytes: a larger
 /// `Content-Length` is refused before the body is read, and a body that turns out
 /// longer is dropped as soon as it passes the limit. `Ok(None)`: the server does not
-/// know this address (an older server without authenticated media).
+/// know this address (an older server without authenticated media). Given up after
+/// [`IDLE`] without a byte; what it may take in all is the caller's budget.
 #[cfg(not(target_family = "wasm"))]
 async fn bounded_get(
     client: &Client,
@@ -1341,17 +1352,37 @@ async fn bounded_get(
     limit: u64,
     size_hint: Option<u64>,
 ) -> Result<Option<Vec<u8>>, Refused> {
+    bounded_get_idle(client, url, authenticated, limit, size_hint, IDLE).await
+}
+
+/// [`bounded_get`], given up after `idle` without a byte.
+#[cfg(not(target_family = "wasm"))]
+async fn bounded_get_idle(
+    client: &Client,
+    url: Url,
+    authenticated: bool,
+    limit: u64,
+    size_hint: Option<u64>,
+    idle: Duration,
+) -> Result<Option<Vec<u8>>, Refused> {
     let failed = |err: reqwest::Error| {
         tracing::debug!(why = %crate::logsafe::kind(&err), "could not download media");
         Refused::Failed
     };
     let mut refreshed = false;
     let response = loop {
-        let mut request = client.http_client().raw().get(url.clone());
+        let mut request = client
+            .http_client()
+            .raw()
+            .get(url.clone())
+            .timeout(TRANSFER_CEILING);
         if authenticated && let Some(token) = client.access_token() {
             request = request.bearer_auth(token);
         }
-        let response = request.send().await.map_err(failed)?;
+        let response = rt::timeout(idle, request.send())
+            .await
+            .map_err(|_| stalled())?
+            .map_err(failed)?;
         // An expired token: have the SDK get a new one, once.
         if response.status() == StatusCode::UNAUTHORIZED
             && authenticated
@@ -1376,9 +1407,15 @@ async fn bounded_get(
     if let Some(length) = content_length.filter(|length| *length > limit) {
         return Err(Refused::TooLarge(Some(length)));
     }
-    read_body(response, limit, content_length, size_hint, failed)
+    read_body(response, limit, content_length, size_hint, idle, failed)
         .await
         .map(Some)
+}
+
+/// A download that went [`IDLE`] without a byte.
+fn stalled() -> Refused {
+    tracing::debug!("media download stalled");
+    Refused::Failed
 }
 
 /// Grows `buf` so it can hold `additional` more bytes without exceeding `limit` in
@@ -1413,13 +1450,15 @@ fn grow_bounded(buf: &mut Vec<u8>, additional: usize, limit: u64) -> Result<(), 
     Ok(())
 }
 
-/// The body of `response`, read piece by piece and dropped as soon as it passes `limit`.
+/// The body of `response`, read piece by piece and dropped as soon as it passes `limit`,
+/// or when no piece came for `idle`.
 #[cfg(not(target_family = "wasm"))]
 async fn read_body(
     mut response: reqwest::Response,
     limit: u64,
     content_length: Option<u64>,
     size_hint: Option<u64>,
+    idle: Duration,
     failed: impl Fn(reqwest::Error) -> Refused,
 ) -> Result<Vec<u8>, Refused> {
     let mut bytes = Vec::new();
@@ -1436,7 +1475,11 @@ async fn read_body(
         // Soft pre-reserve from the sender's declared size when Content-Length is absent.
         let _ = bytes.try_reserve_exact(hint);
     }
-    while let Some(chunk) = response.chunk().await.map_err(&failed)? {
+    while let Some(chunk) = rt::timeout(idle, response.chunk())
+        .await
+        .map_err(|_| stalled())?
+        .map_err(&failed)?
+    {
         grow_bounded(&mut bytes, chunk.len(), limit)?;
         bytes.extend_from_slice(&chunk);
     }
@@ -1507,8 +1550,10 @@ async fn bounded_get(
         }
         let request = web_sys::Request::new_with_str_and_init(url.as_str(), &init)
             .map_err(|_| Refused::Failed)?;
-        let raw = JsFuture::from(window.fetch_with_request(&request))
+        // The guard aborts the request if it stalls here.
+        let raw = rt::timeout(IDLE, JsFuture::from(window.fetch_with_request(&request)))
             .await
+            .map_err(|_| stalled())?
             .map_err(|_| {
                 tracing::debug!("could not download media");
                 Refused::Failed
@@ -1579,10 +1624,17 @@ async fn bounded_get(
                 .map_err(|_| Refused::Failed)?
                 .dyn_into()
                 .map_err(|_| Refused::Failed)?;
-            let step = JsFuture::from(promise).await.map_err(|_| {
-                tracing::debug!("could not read media stream");
-                Refused::Failed
-            })?;
+            // A stream that stalls is cancelled, and the guard aborts the request.
+            let step = match rt::timeout(IDLE, JsFuture::from(promise)).await {
+                Ok(step) => step.map_err(|_| {
+                    tracing::debug!("could not read media stream");
+                    Refused::Failed
+                })?,
+                Err(_) => {
+                    cancel_reader(&reader);
+                    return Err(stalled());
+                }
+            };
             let done = Reflect::get(&step, &JsValue::from_str("done"))
                 .ok()
                 .and_then(|v| v.as_bool())
@@ -2319,6 +2371,17 @@ mod tests {
 
     /// Like [`serve`]; `/secret` answers with `secret`, `/tampered` with a damaged copy.
     async fn serve_with(sent: Arc<std::sync::atomic::AtomicU64>, secret: Vec<u8>) -> Client {
+        serve_on(sent, secret, None).await
+    }
+
+    /// Like [`serve_with`], for a client whose requests have `config` (its timeout).
+    /// `/drip` sends 4 KiB at 1 KiB a second; `/stall` sends its head and 10 bytes of
+    /// 4 KiB, then nothing, with the connection kept open.
+    async fn serve_on(
+        sent: Arc<std::sync::atomic::AtomicU64>,
+        secret: Vec<u8>,
+        config: Option<matrix_sdk::config::RequestConfig>,
+    ) -> Client {
         use std::sync::atomic::Ordering;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2359,6 +2422,20 @@ mod tests {
                         let extra = format!("Content-Length: {}\r\n", body.len());
                         let _ = socket.write_all(head("200 OK", &extra).as_bytes()).await;
                         let _ = socket.write_all(&body).await;
+                    } else if path.ends_with("/drip") {
+                        let extra = "Content-Length: 4096\r\n";
+                        let _ = socket.write_all(head("200 OK", extra).as_bytes()).await;
+                        for _ in 0..4 {
+                            if socket.write_all(&[b'd'; 1024]).await.is_err() {
+                                return;
+                            }
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        }
+                    } else if path.ends_with("/stall") {
+                        let extra = "Content-Length: 4096\r\n";
+                        let _ = socket.write_all(head("200 OK", extra).as_bytes()).await;
+                        let _ = socket.write_all(b"0123456789").await;
+                        std::future::pending::<()>().await;
                     } else if path.ends_with("/declared") {
                         // Says how large it is; the body must never be asked for.
                         let extra = "Content-Length: 999999999\r\n";
@@ -2392,11 +2469,57 @@ mod tests {
                 });
             }
         });
-        Client::builder()
-            .homeserver_url(format!("http://{address}"))
-            .build()
-            .await
-            .unwrap()
+        let mut builder = Client::builder().homeserver_url(format!("http://{address}"));
+        if let Some(config) = config {
+            builder = builder.request_config(config);
+        }
+        builder.build().await.unwrap()
+    }
+
+    /// C5-3: a download that is slow but steady is not cut off by the client's timeout for
+    /// API requests (30 s in the app, 2 s here: it used to apply to the whole body), and
+    /// one that stalls ends after the idle limit, not after any total.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_slow_download_goes_on_and_a_stalled_one_ends_when_idle() {
+        const LIMIT: u64 = 1024 * 1024;
+        let config = matrix_sdk::config::RequestConfig::new().timeout(Duration::from_secs(2));
+        let client = serve_on(Arc::default(), Vec::new(), Some(config)).await;
+        let url = |name: &str| client.homeserver().join(name).unwrap();
+
+        let began = crate::time::Instant::now();
+        let slow = bounded_get_idle(
+            &client,
+            url("drip"),
+            false,
+            LIMIT,
+            None,
+            Duration::from_secs(3),
+        )
+        .await;
+        assert_eq!(slow, Ok(Some(vec![b'd'; 4096])));
+        // Longer than the client's timeout allows.
+        assert!(
+            began.elapsed() > Duration::from_secs(2),
+            "{:?}",
+            began.elapsed()
+        );
+
+        let began = crate::time::Instant::now();
+        let stalled = bounded_get_idle(
+            &client,
+            url("stall"),
+            false,
+            LIMIT,
+            None,
+            Duration::from_millis(400),
+        )
+        .await;
+        assert_eq!(stalled, Err(Refused::Failed));
+        let took = began.elapsed();
+        assert!(
+            took < Duration::from_millis(1500),
+            "a stalled download ends when idle, not at the client's timeout: {took:?}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
