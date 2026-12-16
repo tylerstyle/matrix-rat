@@ -3,9 +3,9 @@
 //! `fuzz/run.sh`) and in `fuzz/corpus/<target>/` (the seeds) goes through the same check
 //! as in the fuzzer (`crate::fuzzing`), and must pass it in time.
 //!
-//! A case found before its fix is listed in [`OPEN`] with the reason, and replayed by an
-//! ignored test of its own; the fix removes both, and from then on the folder's test
-//! holds it.
+//! A case found before its fix is listed in [`OPEN`], and replayed by an ignored test of
+//! its own that names the finding; the fix takes it out of the list and un-ignores the
+//! test, and from then on both that test and the folder's hold it.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -14,22 +14,8 @@ use crate::fuzzing::{Check, TARGETS};
 use crate::time::Instant;
 
 /// Cases in `fuzz/regressions/` that fail until their fix lands: (target, file). Their
-/// findings are in the reasons of the ignored tests below.
-const OPEN: &[(&str, &str)] = &[
-    ("rich_html", "ol-start-u32-max"),
-    ("rich_plain", "geo-semicolons-64k"),
-    ("text", "arabic-lam-alef"),
-    ("text", "hebrew-joiner"),
-    ("format", "spoiler-table-rows-48k"),
-    ("keys", "alt-u-umlaut"),
-    ("keys", "strg-o-umlaut"),
-    ("keys", "alt-rat"),
-    ("keys", "byte-four-inside-a-char"),
-    ("text", "first-line-tab"),
-    ("edit_marks", "matrix-to-percent-e-acute"),
-    ("osc11", "hash-a-e-acute"),
-    ("addresses", "e-acute"),
-];
+/// findings are in the reasons of their ignored tests below. None at the moment.
+const OPEN: &[(&str, &str)] = &[];
 
 /// Longer than this for one case is work growing faster than its input, not a slow
 /// machine: the unoptimised test build takes well under a second for every seed.
@@ -114,12 +100,10 @@ fn replay_all(kind: &str) -> (usize, Vec<String>) {
     (ran, failed)
 }
 
-fn replay_open(target: &str, file: &str) {
-    assert!(
-        is_open(target, Path::new(file)),
-        "{target}/{file} is not in OPEN"
-    );
+/// One case of `fuzz/regressions/`, which must pass.
+fn replay_case(target: &str, file: &str) {
     let path = fuzz_dir().join("regressions").join(target).join(file);
+    assert!(path.is_file(), "{target}/{file} is missing");
     if let Some(failure) = replay(target, &path) {
         panic!("{failure}");
     }
@@ -203,80 +187,80 @@ fn the_fuzz_folders_and_the_targets_agree() {
     }
 }
 
+/// C2-2: an ordered list's numbers overflowed u32 (rich.rs).
 #[test]
-#[ignore = "C2-2: `<ol start>` overflows u32 (rich.rs); fixed on branch hostile-input"]
 fn an_ordered_list_that_starts_at_the_largest_number_counts_on() {
-    replay_open("rich_html", "ol-start-u32-max");
+    replay_case("rich_html", "ol-start-u32-max");
 }
 
+/// C2-1: each `geo:` candidate was scanned to the end of the body (rich.rs).
 #[test]
-#[ignore = "C2-1: `geo:` candidates are scanned to the end each (rich.rs); fixed on branch hostile-input"]
 fn a_body_of_64k_geo_candidates_is_read_in_time() {
-    replay_open("rich_plain", "geo-semicolons-64k");
+    replay_case("rich_plain", "geo-semicolons-64k");
 }
 
+/// C2-3: our width was not the one ratatui draws in (text.rs).
 #[test]
-#[ignore = "C2-3: our width is not what ratatui draws (text.rs); fixed on branch hostile-input"]
 fn arabic_lam_alef_takes_the_cells_ratatui_draws() {
-    replay_open("text", "arabic-lam-alef");
+    replay_case("text", "arabic-lam-alef");
 }
 
+/// C2-3: our width was not the one ratatui draws in (text.rs).
 #[test]
-#[ignore = "C2-3: our width is not what ratatui draws (text.rs); fixed on branch hostile-input"]
 fn hebrew_with_a_joiner_takes_the_cells_ratatui_draws() {
-    replay_open("text", "hebrew-joiner");
+    replay_case("text", "hebrew-joiner");
 }
 
+/// C2-5: spoilers next to table rows were tightened once per delimiter row (format.rs).
 #[test]
-#[ignore = "C2-5: tighten_spoilers walks the block per delimiter row (format.rs); fixed on branch hostile-input"]
 fn a_long_table_with_a_spoiler_is_formatted_in_time() {
-    replay_open("format", "spoiler-table-rows-48k");
+    replay_case("format", "spoiler-table-rows-48k");
 }
 
+/// S-2: parse_key sliced `alt-ü` inside the ü (keymap.rs).
 #[test]
-#[ignore = "S-2: parse_key slices `alt-ü` inside the ü (keymap.rs); fixed on branch hostile-input"]
 fn alt_u_umlaut_in_the_key_config_is_read() {
-    replay_open("keys", "alt-u-umlaut");
+    replay_case("keys", "alt-u-umlaut");
 }
 
+/// S-2: parse_key sliced `strg-ö` inside the ö (keymap.rs).
 #[test]
-#[ignore = "S-2: parse_key slices `strg-ö` inside the ö (keymap.rs); fixed on branch hostile-input"]
 fn strg_o_umlaut_in_the_key_config_is_refused() {
-    replay_open("keys", "strg-o-umlaut");
+    replay_case("keys", "strg-o-umlaut");
 }
 
+/// S-2: parse_key sliced `alt-🐀` inside the 🐀 (keymap.rs).
 #[test]
-#[ignore = "S-2: parse_key slices `alt-🐀` inside the 🐀 (keymap.rs); fixed on branch hostile-input"]
 fn alt_with_an_emoji_in_the_key_config_is_read() {
-    replay_open("keys", "alt-rat");
+    replay_case("keys", "alt-rat");
 }
 
+/// S-2, found by the fuzzer: parse_key's `alt-` check sliced `ƹFƹ` inside the second ƹ (keymap.rs).
 #[test]
-#[ignore = "S-2, found by the fuzzer: parse_key's `alt-` check slices `ƹFƹ` inside the second ƹ (keymap.rs:1109); fixed on branch hostile-input"]
 fn a_key_with_a_wide_character_at_its_fifth_byte_is_read() {
-    replay_open("keys", "byte-four-inside-a-char");
+    replay_case("keys", "byte-four-inside-a-char");
 }
 
+/// Found by the fuzz seeds: first_line cut to its width before tabs became four spaces (text.rs).
 #[test]
-#[ignore = "found by the fuzz seeds: first_line cuts to its width before tabs become four spaces (text.rs); not fixed yet"]
 fn the_first_line_of_a_body_with_a_tab_fits_its_width() {
-    replay_open("text", "first-line-tab");
+    replay_case("text", "first-line-tab");
 }
 
+/// S-3: percent_decode sliced `%aé` inside the é (complete.rs).
 #[test]
-#[ignore = "S-3: percent_decode slices `%aé` inside the é (complete.rs); fixed on branch hostile-input"]
 fn a_matrix_to_link_with_a_percent_before_e_acute_starts_an_edit() {
-    replay_open("edit_marks", "matrix-to-percent-e-acute");
+    replay_case("edit_marks", "matrix-to-percent-e-acute");
 }
 
+/// S-4: the OSC 11 colour `#aéaaa` was sliced inside the é (termquery.rs).
 #[test]
-#[ignore = "S-4: the OSC 11 colour `#aéaaa` is sliced inside the é (termquery.rs); fixed on branch hostile-input"]
 fn a_background_colour_with_e_acute_is_refused() {
-    replay_open("osc11", "hash-a-e-acute");
+    replay_case("osc11", "hash-a-e-acute");
 }
 
+/// manage.rs: checked_room sliced `é` inside the é.
 #[test]
-#[ignore = "manage.rs:92: checked_room slices `é` inside the é; fixed on branch hostile-input"]
 fn a_room_id_that_starts_with_e_acute_is_refused() {
-    replay_open("addresses", "e-acute");
+    replay_case("addresses", "e-acute");
 }
