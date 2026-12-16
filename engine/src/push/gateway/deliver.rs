@@ -343,7 +343,7 @@ pub async fn send(
     drain(response).await;
     let outcome = match outcome(status) {
         Outcome::Busy(_) => Outcome::Busy(wait),
-        outcome => outcome,
+        outcome @ (Outcome::Delivered | Outcome::Gone | Outcome::Failed) => outcome,
     };
     if matches!(outcome, Outcome::Failed | Outcome::Busy(_)) {
         tracing::warn!(

@@ -1782,16 +1782,17 @@ async fn a_wait_in_a_busy_room_tells_its_progress_on_time() {
         )
         .await;
     world.until_reads(reads + 1).await;
-    // Someone else speaks every 20 ms; the notices are due every 50 ms.
+    // Someone else speaks every 20 ms (for far longer than the wait); the notices are
+    // due every 50 ms.
     let chatter = async {
-        for n in 0u64.. {
+        for n in 0..10_000u64 {
             world.post(message(&format!("$eve{n}"), EVE, "and another thing"));
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     };
     let (answer, told) = tokio::select! {
         answered = session.answer(id) => answered,
-        () = chatter => unreachable!("the chatter ends never"),
+        () = chatter => unreachable!("the chatter outlasts the wait"),
     };
     assert_eq!(answer["result"]["isError"], json!(false), "{answer}");
     assert!(told.len() >= 10, "{} notices: {told:?}", told.len());
