@@ -441,6 +441,19 @@ struct Clickable {
     stuck: Option<Instant>,
 }
 
+/// `call` within [`CALL_PATIENCE`], all of it: the connection's own limit counts only
+/// the wait for an answer, not the sending, which waits as long as the bus does not
+/// read. Past it, the error is one that [`timed_out`] takes.
+async fn within_patience<T>(call: impl Future<Output = zbus::Result<T>>) -> zbus::Result<T> {
+    tokio::time::timeout(CALL_PATIENCE, call)
+        .await
+        .unwrap_or_else(|_| {
+            Err(zbus::Error::from(std::io::Error::from(
+                std::io::ErrorKind::TimedOut,
+            )))
+        })
+}
+
 /// Whether a call failed because the service did not answer in time.
 fn timed_out(err: &zbus::Error) -> bool {
     matches!(err, zbus::Error::InputOutput(err) if err.kind() == std::io::ErrorKind::TimedOut)
@@ -482,13 +495,7 @@ impl Clickable {
     /// and then says nothing (the handshake) is no better than a service that does not
     /// answer.
     async fn connect(address: Option<&str>) -> zbus::Result<Link> {
-        tokio::time::timeout(CALL_PATIENCE, Self::connect_now(address))
-            .await
-            .unwrap_or_else(|_| {
-                Err(zbus::Error::from(std::io::Error::from(
-                    std::io::ErrorKind::TimedOut,
-                )))
-            })
+        within_patience(Self::connect_now(address)).await
     }
 
     async fn connect_now(address: Option<&str>) -> zbus::Result<Link> {
@@ -540,9 +547,12 @@ impl Clickable {
     }
 
     async fn owner(connection: &zbus::Connection) -> Option<String> {
-        let bus = zbus::fdo::DBusProxy::new(connection).await.ok()?;
-        let name = zbus::names::BusName::try_from(SERVICE).ok()?;
-        Some(bus.get_name_owner(name).await.ok()?.to_string())
+        let ask = async {
+            let bus = zbus::fdo::DBusProxy::new(connection).await?;
+            let name = zbus::names::BusName::try_from(SERVICE)?;
+            Ok::<_, zbus::Error>(bus.get_name_owner(name).await?.to_string())
+        };
+        within_patience(ask).await.ok()
     }
 
     /// The service did not answer a moment ago: better to lose a notification than
@@ -601,24 +611,23 @@ impl Clickable {
         // What `notify_rust` would send, with the same hints.
         let hints: std::collections::HashMap<&str, zbus::Variant<'_>> =
             notification.hints.iter().map(Into::into).collect();
-        let sent = live
-            .connection
-            .call_method(
-                Some(SERVICE),
-                SERVICE_PATH,
-                Some(SERVICE),
-                "Notify",
-                &(
-                    &notification.appname,
-                    0u32,
-                    &notification.icon,
-                    &notification.summary,
-                    &notification.body,
-                    &notification.actions,
-                    hints,
-                    i32::from(notification.timeout),
-                ),
-            )
+        let call = live.connection.call_method(
+            Some(SERVICE),
+            SERVICE_PATH,
+            Some(SERVICE),
+            "Notify",
+            &(
+                &notification.appname,
+                0u32,
+                &notification.icon,
+                &notification.summary,
+                &notification.body,
+                &notification.actions,
+                hints,
+                i32::from(notification.timeout),
+            ),
+        );
+        let sent = within_patience(call)
             .await
             .and_then(|reply| reply.body().deserialize::<u32>());
         match sent {
@@ -1236,6 +1245,39 @@ mod tests {
         let mut nowhere = Clickable::new(Some("unix:path=/nonexistent/matrix-rat-bus".into()));
         show_desktop(with_picture(), &mut nowhere).await;
         assert!(dir.exists());
+    }
+
+    /// Review L6: a bus that stops reading (here: its daemon is held) is given up on
+    /// within the time limit while a notification is still being sent. Before, the
+    /// connection's own limit counted only the wait for the answer: the sending waited
+    /// for good, and the thread with it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_bus_that_stops_reading_is_given_up_on() {
+        let Some(bus) = TestBus::start("notify-held") else {
+            eprintln!("no dbus-daemon to run: not tested");
+            return;
+        };
+        let (_service, mut asked) = bus.serve(&["body"]).await;
+        let mut clickable = Clickable::new(Some(bus.address.clone()));
+        assert!(clickable.show(&clickable_notification(), None).await);
+        asked.recv().await.unwrap();
+        let daemon = libc::pid_t::try_from(bus.daemon.id()).unwrap();
+        // SAFETY: a plain system call, to the test's own bus daemon.
+        unsafe { libc::kill(daemon, libc::SIGSTOP) };
+        // More than the socket holds: the sending itself waits.
+        let mut big = clickable_notification();
+        big.body = "x".repeat(8 << 20);
+        let started = Instant::now();
+        let shown = tokio::time::timeout(
+            CALL_PATIENCE + Duration::from_secs(10),
+            clickable.show(&big, None),
+        )
+        .await;
+        // SAFETY: as above.
+        unsafe { libc::kill(daemon, libc::SIGCONT) };
+        assert_eq!(shown, Ok(false), "given up on");
+        assert!(started.elapsed() < CALL_PATIENCE + Duration::from_secs(5));
+        assert!(clickable.service_stuck());
     }
 
     fn job(title: &str) -> DesktopJob {
