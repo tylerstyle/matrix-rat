@@ -29,7 +29,7 @@ use std::time::Duration;
 use anyhow::Result;
 use crossterm::event::{
     DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
-    EnableFocusChange, Event as CrosstermEvent, EventStream, KeyboardEnhancementFlags,
+    EnableFocusChange, Event as CrosstermEvent, KeyboardEnhancementFlags,
     MouseEventKind as CrosstermMouseEventKind, PopKeyboardEnhancementFlags,
     PushKeyboardEnhancementFlags,
 };
@@ -723,6 +723,32 @@ where
     })
 }
 
+/// The terminal's input, in a module of its own so that the rest of this file cannot
+/// reach the stream inside it.
+mod input {
+    use crossterm::event::EventStream;
+
+    use super::{InputBatch, next_input_batch};
+
+    /// crossterm's input stream behind the one way the loop may read it,
+    /// [`next_input_batch`] on the loop's own waker. Its field is private to this module:
+    /// polling the stream with a borrowed waker (`now_or_never`, as 1.7.0 did) does not
+    /// compile outside it.
+    pub(super) struct TerminalInput(EventStream);
+
+    impl TerminalInput {
+        /// Starts crossterm's reader of the terminal (on its first poll).
+        pub(super) fn new() -> Self {
+            Self(EventStream::new())
+        }
+
+        /// The next batch of input; see [`next_input_batch`].
+        pub(super) fn next_batch(&mut self) -> impl Future<Output = InputBatch> + '_ {
+            next_input_batch(&mut self.0)
+        }
+    }
+}
+
 /// Drains already-queued worker events through [`external_editor::HeldEvents`] snapshot
 /// coalescing (reusing the exact `Rooms`/`Spaces`/`Timeline`/`Typing`/`DetachedNew` rules)
 /// before handing coalesced events to `app` within [`DRAIN_BUDGET`].
@@ -853,7 +879,7 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
         }
     };
 
-    let mut events = EventStream::new();
+    let mut events = input::TerminalInput::new();
     let mut tick = rt::interval(Duration::from_millis(250));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut app = App::new_in_scheme(
@@ -985,7 +1011,7 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                 // Its reader thread would take the keys meant for the editor: the stream
                 // is dropped, and a new one is read from once we are back.
                 pending_input.clear();
-                drop(std::mem::replace(&mut events, EventStream::new()));
+                drop(std::mem::replace(&mut events, input::TerminalInput::new()));
                 rt::sleep(Duration::from_millis(50)).await;
                 absorb_reader_wake();
                 release();
@@ -1147,7 +1173,7 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                 continue;
             }
             tokio::select! {
-                batch = next_input_batch(&mut events) => {
+                batch = events.next_batch() => {
                     apply_input_batch(batch.events, &mut pending_input, &mut app);
                     match batch.end {
                         None => {}
