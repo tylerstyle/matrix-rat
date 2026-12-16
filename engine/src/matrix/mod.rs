@@ -37,6 +37,7 @@ mod previews;
 mod push;
 mod receipts;
 mod recovery;
+mod requests;
 mod rooms;
 mod safety;
 mod saved;

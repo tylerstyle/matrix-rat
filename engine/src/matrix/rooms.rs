@@ -3621,6 +3621,16 @@ impl UnreadFlags {
 
     /// Ends when the last copy of the handle is dropped, or at [`Self::stop`].
     fn start(events: crate::matrix::MatrixEventTx, left: super::left::LeftRooms) -> Self {
+        Self::start_within(events, left, super::requests::STEP)
+    }
+
+    /// [`Self::start`], where each request may take `budget` in all: a server that asks
+    /// for minutes of patience holds up the marks behind it no longer than that (A4-7).
+    fn start_within(
+        events: crate::matrix::MatrixEventTx,
+        left: super::left::LeftRooms,
+        budget: std::time::Duration,
+    ) -> Self {
         use matrix_sdk::ruma::events::marked_unread::MarkedUnreadEventContent;
         let (queue, mut wanted) = tokio::sync::mpsc::unbounded_channel::<(Room, bool)>();
         let task = rt::spawn(async move {
@@ -3647,24 +3657,28 @@ impl UnreadFlags {
                     if !Self::needs_request(synced, ours, unread) {
                         return;
                     }
-                    match room
-                        .set_account_data(MarkedUnreadEventContent::new(unread))
-                        .await
-                    {
-                        Ok(_) => {
+                    let request = room.set_account_data(MarkedUnreadEventContent::new(unread));
+                    let failed = match rt::timeout(budget, request).await {
+                        Ok(Ok(_)) => {
                             let at = crate::time::Instant::now();
                             sent.insert(room.room_id().to_owned(), (unread, at));
+                            None
                         }
-                        Err(err) => {
+                        Ok(Err(err)) => {
                             tracing::warn!(why = %logsafe::kind(&err), "could not change the unread mark");
-                            // Only the mark itself is worth a word: taking one back is
-                            // a side effect of reading, which went fine.
-                            if unread {
-                                let _ = events.send(MatrixEvent::ActionFailed(format!(
-                                    "Could not mark the room as unread: {err}"
-                                )));
-                            }
+                            Some(err.to_string())
                         }
+                        Err(_) => {
+                            tracing::warn!(why = %logsafe::TIMED_OUT, "could not change the unread mark");
+                            Some(super::requests::TOO_SLOW.to_owned())
+                        }
+                    };
+                    // Only the mark itself is worth a word: taking one back is a side
+                    // effect of reading, which went fine.
+                    if let Some(why) = failed.filter(|_| unread) {
+                        let _ = events.send(MatrixEvent::ActionFailed(format!(
+                            "Could not mark the room as unread: {why}"
+                        )));
                     }
                 };
                 if crate::reply_guard::run_guarded_step("rooms::unread_flags", &mut panics, step)
@@ -5345,6 +5359,80 @@ mod tests {
     use std::time::Duration;
 
     use super::ForwardHooks;
+
+    /// A4-7: the "marked as unread" requests go out one after the other; one that a
+    /// server answers with "slow down, for ten minutes" ends after its budget, says so,
+    /// and the next goes out. Before, the SDK waited the ten minutes (and then again), and
+    /// every mark behind it with it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_mark_the_server_holds_back_does_not_hold_up_the_next() {
+        use serde_json::json;
+
+        use super::{MatrixEvent, UnreadFlags};
+        use crate::matrix::left::LeftRooms;
+        use crate::matrix::spaces::fake;
+
+        let rooms = json!({ "join": {
+            "!slow:localhost": fake::joined(false, vec![]),
+            "!fast:localhost": fake::joined(false, vec![]),
+        } });
+        let server = fake::Server::answering(
+            rooms,
+            Box::new(|request| {
+                (request.method == "PUT"
+                    && request.path.contains("account_data")
+                    && request.path.contains("slow"))
+                .then(|| {
+                    fake::Reply::Status(
+                        429,
+                        r#"{"errcode":"M_LIMIT_EXCEEDED","error":"slow down","retry_after_ms":600000}"#
+                            .to_owned(),
+                    )
+                })
+            }),
+        )
+        .await;
+        let client = fake::client(&server).await;
+        let room = |id: &str| {
+            client
+                .get_room(<&matrix_sdk::ruma::RoomId>::try_from(id).unwrap())
+                .unwrap()
+        };
+        let (events, mut told) = crate::matrix::matrix_event_channel();
+        let flags = UnreadFlags::start_within(events, LeftRooms::default(), Duration::from_secs(1));
+        flags.set(room("!slow:localhost"), true);
+        flags.set(room("!fast:localhost"), true);
+
+        let marks = |server: &fake::Server, room: &str| {
+            server
+                .requests()
+                .iter()
+                .filter(|request| {
+                    request.method == "PUT"
+                        && request.path.contains("account_data")
+                        && request.path.contains(room)
+                })
+                .count()
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while marks(&server, "fast") == 0 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the next mark goes out after the budget of the one held back");
+        assert_eq!(marks(&server, "slow"), 1, "no second try within the budget");
+        match told.try_recv() {
+            Ok(MatrixEvent::ActionFailed(text)) => {
+                assert_eq!(
+                    text,
+                    "Could not mark the room as unread: the server did not answer in time"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        flags.stop();
+    }
 
     /// A page of older messages with no answer within its budget fails, where the
     /// browser used to wait for good, and is told as a failed page: never as the start

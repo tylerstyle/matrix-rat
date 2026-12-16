@@ -397,6 +397,8 @@ struct Late {
 
 impl OwnMembers {
     const AT_ONCE: usize = 2;
+    /// How long one fetch of a room's members (of `AT_ONCE` at a time) may take in all.
+    const FETCH_BUDGET: Duration = Duration::from_secs(120);
     /// Bounded concurrent local store checks so a large account neither blocks startup
     /// nor floods the store with hundreds of reads at once.
     const CHECKS_AT_ONCE: usize = 4;
@@ -729,14 +731,24 @@ impl OwnMembers {
                     let room = room.clone();
                     self.fetches.spawn(async move {
                         let work = async {
-                            match room.sync_members().await {
-                                Ok(()) => Some((
+                            // One of `AT_ONCE` slots: a server that asks for minutes of
+                            // patience holds it no longer than this (A4-7). The list of
+                            // a big room is a big answer, so not `requests::STEP`.
+                            match rt::timeout(Self::FETCH_BUDGET, room.sync_members()).await {
+                                Ok(Ok(())) => Some((
                                     room.room_id().to_owned(),
                                     room.num_unread_messages() > 0,
                                 )),
-                                Err(err) => {
+                                Ok(Err(err)) => {
                                     tracing::debug!(
                                         why = %crate::logsafe::kind(&err),
+                                        "could not fetch members for notifications"
+                                    );
+                                    None
+                                }
+                                Err(_) => {
+                                    tracing::debug!(
+                                        why = %crate::logsafe::TIMED_OUT,
                                         "could not fetch members for notifications"
                                     );
                                     None

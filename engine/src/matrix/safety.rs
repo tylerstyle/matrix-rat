@@ -215,7 +215,18 @@ async fn handle_ignore_op(
         content.ignored_users.remove(&parsed);
     }
 
-    match client.account().set_account_data(content.clone()).await {
+    // In a queue: a server that asks for minutes of patience holds up the changes behind
+    // this one no longer than the budget (A4-7).
+    let sent = rt::timeout(
+        super::requests::STEP,
+        client.account().set_account_data(content.clone()),
+    )
+    .await
+    .map_or_else(
+        |_| Err(super::requests::TOO_SLOW.to_owned()),
+        |sent| sent.map_err(|err| format!("{err:#}")),
+    );
+    match sent {
         Ok(_) => {
             let next: HashSet<OwnedUserId> = content.ignored_users.keys().cloned().collect();
             let ids = sorted_ids(&next);
@@ -228,11 +239,11 @@ async fn handle_ignore_op(
                 result: Ok(()),
             });
         }
-        Err(err) => {
+        Err(why) => {
             let _ = events.send(MatrixEvent::IgnoreResult {
                 user_id,
                 ignored: ignore,
-                result: Err(format!("{err:#}")),
+                result: Err(why),
             });
         }
     }
