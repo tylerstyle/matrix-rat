@@ -11,6 +11,9 @@ publish = false
 [features]
 # Opt-in browser picture decode/draw/scroll measurement helpers (disabled in normal builds).
 bench-pictures = []
+# The fuzzers' way into the engine (`matrix_rat_engine::fuzzing`), for the crate in fuzz/
+# alone: it brings no dependency, and the app is never built with it.
+fuzzing = []
 
 [dependencies]
 # What the core uses on both targets: the app, the drawing and the Matrix worker. What

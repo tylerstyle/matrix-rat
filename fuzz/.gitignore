@@ -1,0 +1,6 @@
+# What a run makes: the build, libFuzzer's findings (fuzz/run.sh copies new ones into
+# regressions/), the corpus it grew, and coverage reports.
+/target/
+/artifacts/
+/work/
+/coverage/

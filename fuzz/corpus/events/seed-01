@@ -1,0 +1,1 @@
+{"msgtype": "m.audio", "body": "voice.ogg", "url": "mxc://example.org/a", "info": {"duration": 4200, "mimetype": "audio/ogg\u001b[31m", "size": 1000}, "org.matrix.msc1767.audio": {"duration": 4200, "waveform": [0, 512, 1024, 2048, 7]}, "org.matrix.msc3245.voice": {}}

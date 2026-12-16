@@ -518,6 +518,15 @@ static KINDS: LazyLock<Vec<(Scope, Syntax)>> = LazyLock::new(|| {
 
 static OVERRUNS: AtomicUsize = AtomicUsize::new(0);
 
+/// Fuzzing: each input is coloured as by a program that has just started. Three slow
+/// inputs would otherwise switch colours off for the rest of a run of hours, and the
+/// fuzzer would look at plain text from then on. Not in tests, not even with the feature
+/// on (`--all-features`): they run side by side, and one of them counts the overruns.
+#[cfg(all(feature = "fuzzing", not(test)))]
+pub(crate) fn forget_overruns() {
+    OVERRUNS.store(0, Ordering::Relaxed);
+}
+
 #[cfg(test)]
 thread_local! {
     /// Tests: each message's time is spent before its blocks are looked at.

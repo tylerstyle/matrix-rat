@@ -14,6 +14,8 @@ mod devices;
 mod directory;
 mod drafts;
 mod emotes;
+#[cfg(any(test, feature = "fuzzing"))]
+pub(crate) mod fuzzing;
 mod identity;
 #[cfg(not(target_family = "wasm"))]
 mod keyring;

@@ -1,0 +1,1 @@
+<a href="https://example.org/?a=1&amp;b=2">site</a> <a href="javascript:alert(1)">bad</a> <a href="mailto:a@b.c">mail</a> <a href="matrix:r/rust:matrix.org">room</a>

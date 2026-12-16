@@ -34,6 +34,10 @@ cargo deny --all-features --workspace check
 MATRIX_RAT_TEST_USER=alice MATRIX_RAT_TEST_PASSWORD=alicepass \
   cargo test matrix:: -- --ignored --test-threads=1 --skip measure_
 ```
+**Fuzzing before each release** (`fuzz/`, its own workspace and `Cargo.lock`, outside the gate; see `fuzz/README.md`):
+every target runs 30 minutes on the build machine with `nix-shell fuzz/shell.nix --run 'fuzz/run.sh all 1800 --keep-going'`.
+New findings land in `fuzz/regressions/<target>/`, which `cargo test` replays (`engine/src/fuzz_regressions.rs`) and
+fails on until each is fixed (or listed in its `OPEN` with an ignored test naming the finding).
 
 ## Key Rules & Safety
 - **Exact `matrix-sdk` pins**: `matrix-sdk`, `matrix-sdk-ui`, `matrix-sdk-base`, and `matrix-sdk-indexeddb` are pinned (`=0.20.0`) because minor releases break APIs; do not loosen carelessly.

@@ -1,0 +1,1 @@
+for f in *.txt; do echo "$f" | grep -c 'x' >> out; done # loop

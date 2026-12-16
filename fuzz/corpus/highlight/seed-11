@@ -1,0 +1,2 @@
+
+a:hover > b::after { color: #fff !important; } /* c */

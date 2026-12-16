@@ -1,0 +1,1 @@
+{"msgtype": "m.image", "body": "cat.png", "filename": "cat\u202e.png", "url": "mxc://example.org/c", "info": {"w": 640, "h": 0, "mimetype": "image/png", "size": 5000, "thumbnail_url": "mxc://example.org/t", "thumbnail_info": {"size": 100}}}
