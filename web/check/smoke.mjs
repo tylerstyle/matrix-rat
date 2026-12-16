@@ -279,7 +279,7 @@ const workerLog = [];
 // SMOKE_ONLY=<part>: only that part (plain, leftovers, demo, touch, keybar, viewport,
 // field, kb, doctor, framed, scheme, session, leftovers-live, avatars, decode, playback,
 // video-poster, send-memory, big-upload, video, voice, links, files, push, worker,
-// olm-unwedge).
+// olm-unwedge, crash-note).
 const only = process.env.SMOKE_ONLY || null;
 const part = (name) => {
   const on = !only || only === name;
@@ -15127,6 +15127,232 @@ if (sessionUrl && part("olm-unwedge")) {
     if (r2Page) await r2Page.close().catch(() => {});
     if (r1Page) await r1Page.close().catch(() => {});
     if (sPage) await sPage.close().catch(() => {});
+  }
+}
+
+// --- H10: Local crash note (#overlay pure-JS scaffold + next-start surfacing + Doctor) ---
+
+if (part("crash-note")) {
+  const sampleNote = [
+    "matrix-rat crash note",
+    "version: 1.7.0",
+    "build: 1.7.0+deadbee",
+    "target: wasm32-unknown-unknown",
+    "platform: browser",
+    "part: web-shell",
+    "where: web/src/shell.rs:123",
+    "when: 2026-12-16T15:00:00Z",
+  ].join("\n") + "\n";
+
+  const page = await Page.open("crash-note-overlay", pageUrl, 1280, 800);
+  try {
+    await page.waitText("Log in to Matrix", 30000);
+    await send("Browser.grantPermissions", {
+      permissions: ["clipboardReadWrite", "clipboardSanitizedWrite"],
+      origin: new URL(pageUrl).origin,
+      browserContextId: page.browserContextId,
+    });
+
+    // 1. Static hidden #overlay crash-note elements & frozen pure-JS scaffold.
+    const initial = await page.eval(`(() => {
+      const o = document.getElementById('overlay');
+      const note = document.getElementById('overlay-note');
+      const hint = document.getElementById('overlay-hint');
+      const actions = document.getElementById('overlay-actions');
+      const copyBtn = document.getElementById('overlay-copy');
+      const clearBtn = document.getElementById('overlay-clear');
+      const api = window.__mrCrashOverlay;
+      return {
+        overlayHidden: !!o && o.hidden,
+        hasAll: !!(note && hint && actions && copyBtn && clearBtn),
+        allHidden: !!(note?.hidden && hint?.hidden && actions?.hidden),
+        hintText: hint?.textContent ?? '',
+        apiFrozen: !!api && Object.isFrozen(api) &&
+          typeof api.showNote === 'function' &&
+          typeof api.hideNote === 'function' &&
+          typeof api.saveNote === 'function' &&
+          typeof api.clearNote === 'function' &&
+          typeof api.showStopped === 'function',
+      };
+    })()`);
+    ok("crash-note: #overlay scaffold elements exist hidden by default and window.__mrCrashOverlay is frozen",
+      initial.overlayHidden && initial.hasAll && initial.allHidden && initial.apiFrozen &&
+      initial.hintText.includes("nothing is sent automatically") &&
+      initial.hintText.includes("closes the tab for memory"),
+      JSON.stringify(initial));
+
+    // 2. Pure-JS Copy & Clear on #overlay work via real clicks without calling Wasm.
+    const shown = await page.eval(`(() => {
+      const n = ${JSON.stringify(sampleNote)};
+      const saved = window.__mrCrashOverlay.saveNote(n);
+      window.__mrCrashOverlay.showStopped("matrix-rat stopped.", n);
+      const rectOf = (id) => {
+        const r = document.getElementById(id).getBoundingClientRect();
+        return [r.left + r.width / 2, r.top + r.height / 2];
+      };
+      return {
+        saved,
+        stored: localStorage.getItem('mr.crash_note'),
+        overlayShown: !document.getElementById('overlay').hidden,
+        noteShown: !document.getElementById('overlay-note').hidden,
+        hintShown: !document.getElementById('overlay-hint').hidden,
+        actionsShown: !document.getElementById('overlay-actions').hidden,
+        noteText: document.getElementById('overlay-note').textContent,
+        copyPos: rectOf('overlay-copy'),
+        clearPos: rectOf('overlay-clear'),
+      };
+    })()`);
+    await page.click(shown.copyPos[0], shown.copyPos[1]);
+    await sleep(150);
+    const afterCopy = await page.eval(`(async () => ({
+      btnText: document.getElementById('overlay-copy')?.textContent ?? '',
+      clip: await navigator.clipboard.readText(),
+    }))()`);
+    await page.click(shown.clearPos[0], shown.clearPos[1]);
+    await sleep(100);
+    const afterClear = await page.eval(`(() => ({
+      stored: localStorage.getItem('mr.crash_note'),
+      noteHidden: !!document.getElementById('overlay-note')?.hidden,
+      hintHidden: !!document.getElementById('overlay-hint')?.hidden,
+      actionsHidden: !!document.getElementById('overlay-actions')?.hidden,
+      noteText: document.getElementById('overlay-note')?.textContent ?? 'x',
+    }))()`);
+    ok("crash-note: pure-JS #overlay shows note, Copy writes exact note to clipboard, and Clear erases storage + hides note",
+      shown.saved && shown.stored === sampleNote && shown.overlayShown && shown.noteShown &&
+      shown.hintShown && shown.actionsShown && shown.noteText === sampleNote &&
+      afterCopy.btnText === "Copied" && afterCopy.clip === sampleNote &&
+      afterClear.stored === null && afterClear.noteHidden && afterClear.hintHidden &&
+      afterClear.actionsHidden && afterClear.noteText === "",
+      `copy=${afterCopy.btnText}/${afterCopy.clip === sampleNote}, clearStored=${afterClear.stored}, hidden=${afterClear.noteHidden}/${afterClear.hintHidden}/${afterClear.actionsHidden}`);
+
+    // 3. ?demo skips loading mr.crash_note without deleting it; non-demo login shows the pill without hijacking Login.
+    await page.eval(`localStorage.setItem('mr.crash_note', ${JSON.stringify(sampleNote)})`);
+    await page.navigate(demoUrl);
+    await page.waitText("Rooms", 30000);
+    const demoText = await page.text();
+    const demoKept = await page.eval("localStorage.getItem('mr.crash_note')");
+    ok("crash-note: ?demo skips showing the crash note without deleting mr.crash_note",
+      !demoText.includes("Last run crashed") && demoKept === sampleNote,
+      `shown=${demoText.includes("Last run crashed")}, kept=${demoKept === sampleNote}`);
+
+    await page.navigate(pageUrl);
+    const loginShown = await page.waitText("Log in to Matrix", 30000);
+    const pillOnLogin = await page.waitFor((t) => t.includes("Last run crashed") && t.includes("View"),
+      "non-blocking crash pill on login screen", 10000);
+    ok("crash-note: non-demo startup surfaces status pill without hijacking the Login modal",
+      loginShown && pillOnLogin);
+  } finally {
+    await page.close().catch(() => {});
+  }
+
+  // 4. Logged-in session: click View pill -> Modal::CrashNote (Copy + Esc) -> Doctor read-only -> Palette -> Clear.
+  if (!sessionUrl) {
+    info("crash-note live session check needs a session page URL: skipped");
+  } else {
+    const homeserver = new URL(sessionUrl).origin;
+    const live = await Page.open("crash-note-session", sessionUrl, 1280, 800);
+    let sessionToken = "";
+    try {
+      await send("Browser.grantPermissions", {
+        permissions: ["clipboardReadWrite", "clipboardSanitizedWrite"],
+        origin: homeserver,
+        browserContextId: live.browserContextId,
+      });
+      await live.waitText("Log in to Matrix", 60000);
+      secret("bobpass");
+      await live.clearField();
+      await live.type(homeserver);
+      await live.key("Tab", "Tab", 9);
+      await live.type("bob");
+      await live.key("Tab", "Tab", 9);
+      await live.type("bobpass");
+      await live.key("Enter", "Enter", 13);
+      const syncedFirst = await live.waitFor((t) => isSyncedScreen(t), "crash-note session login", 60000) &&
+        (await afterLogin(live, "bob"));
+      const rec = await live.eval(`(() => { try { return JSON.parse(localStorage.getItem('mr.session')); } catch (e) { return null; } })()`);
+      if (rec) {
+        secret(rec.store, rec.tokens?.access, rec.tokens?.refresh);
+        secrets.push(rec.user, rec.device);
+        sessionToken = rec.tokens?.access ?? "";
+      }
+
+      // Seed mr.crash_note and reload the logged-in session to simulate next start after a crash.
+      await live.eval(`localStorage.setItem('mr.crash_note', ${JSON.stringify(sampleNote)})`);
+      await live.navigate(sessionUrl);
+      const syncedAfter = await live.waitFor((t) => isSyncedScreen(t), "crash-note session reload", 60000) &&
+        (await afterLogin(live, "bob"));
+      const pillShown = await live.waitFor((t) => t.includes("Last run crashed") && t.includes("View"),
+        "crash pill after reload", 10000);
+
+      // Click the View pill on the bottom status row.
+      const viewPt = await live.findInRow("View", -1);
+      if (viewPt) await live.click(viewPt[0], viewPt[1]);
+      const modalOpened = await live.waitText("Last crash note", 5000);
+      const modalText = await live.text();
+      const modalSquashed = modalText.replace(/[│╭╮╰╯─\s]+/g, " ");
+      // Copy via 'c' key into the real clipboard.
+      await live.eval("navigator.clipboard.writeText('')");
+      await live.key("c", "KeyC", 67, 0, "c");
+      await sleep(150);
+      const modalClip = await live.eval("navigator.clipboard.readText()");
+      await live.key("Escape", "Escape", 27);
+      const modalClosed = await live.waitGone("Last crash note", 5000);
+      ok("crash-note: clicking View opens Modal::CrashNote with honest hint and 'c' copies exact note",
+        syncedFirst && syncedAfter && pillShown && !!viewPt && modalOpened &&
+        modalText.includes("web/src/shell.rs:123") &&
+        modalSquashed.includes("nothing is sent automatically") &&
+        modalClip === sampleNote && modalClosed,
+        `viewPt=${!!viewPt}, open=${modalOpened}, clipOk=${modalClip === sampleNote}, closed=${modalClosed}`);
+
+      // Doctor shows Last crash section and stays strictly read-only.
+      await live.key("p", "KeyP", 80, 2);
+      await live.waitText("Command palette", 5000);
+      await live.type("what the app found");
+      await live.waitText("What the app found here", 5000);
+      await live.key("Enter", "Enter", 13);
+      await live.waitText("What the app found", 5000);
+      let doctorSawCrash = false;
+      for (let i = 0; i < 12; i++) {
+        const dt = await live.text();
+        if (dt.includes("Last crash") && dt.includes("web/src/shell.rs:123")) {
+          doctorSawCrash = true;
+          break;
+        }
+        for (let k = 0; k < 4; k++) await live.key("ArrowDown", "ArrowDown", 40);
+        await sleep(100);
+      }
+      const stillStoredAfterDoctor = await live.eval("localStorage.getItem('mr.crash_note')");
+      await live.key("Escape", "Escape", 27);
+      await live.waitGone("What the app found", 5000);
+      ok("crash-note: in-app Doctor shows Last crash section without clearing mr.crash_note",
+        doctorSawCrash && stillStoredAfterDoctor === sampleNote,
+        `saw=${doctorSawCrash}, kept=${stillStoredAfterDoctor === sampleNote}`);
+
+      // Re-open via palette "View last crash note" and press 'd' to Clear.
+      await live.key("p", "KeyP", 80, 2);
+      await live.waitText("Command palette", 5000);
+      await live.type("view last crash note");
+      const palHasEntry = await live.waitText("View last crash note", 5000);
+      await live.key("Enter", "Enter", 13);
+      const reopened = await live.waitText("Last crash note", 5000);
+      await live.key("d", "KeyD", 68, 0, "d");
+      const clearedClosed = await live.waitGone("Last crash note", 5000);
+      const pillGone = await live.waitGone("Last run crashed", 5000);
+      const clearedStorage = await live.eval("localStorage.getItem('mr.crash_note')");
+      ok("crash-note: palette opens View last crash note and Clear ('d') removes pill and mr.crash_note",
+        palHasEntry && reopened && clearedClosed && pillGone && clearedStorage === null,
+        `pal=${palHasEntry}, reopen=${reopened}, closed=${clearedClosed}, pillGone=${pillGone}, stored=${clearedStorage}`);
+    } finally {
+      if (sessionToken) {
+        await fetch(`${homeserver}/_matrix/client/v3/logout`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${sessionToken}`, "Content-Type": "application/json" },
+          body: "{}",
+          signal: AbortSignal.timeout(10000),
+        }).catch(() => {});
+      }
+      await live.close().catch(() => {});
+    }
   }
 }
 
