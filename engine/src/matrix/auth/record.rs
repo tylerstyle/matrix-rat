@@ -253,10 +253,12 @@ pub(crate) fn save_refreshed(
     }
 }
 
-/// Before the server is told of a logout: the saved session and its passphrase go, its
-/// stores (and those of the account's sessions set aside) noted for the next start to
-/// delete. Nothing is set aside: it is being logged out. `user` is the account logged
-/// out, for a record that cannot be read.
+/// Before the server is told of a logout: the saved session and its passphrase go, and
+/// the account's sessions set aside with theirs, as the logout's confirmation said
+/// ([`remove_previous`]); their stores are noted for the next start to delete. Nothing
+/// is set aside: it is being logged out. A page closed before the server answers thus
+/// leaves nothing of the account behind either. `user` is the account logged out, for
+/// a record that cannot be read.
 pub(crate) fn drop_for_logout(kv: &dyn Kv, user: &str) {
     let ours = match read(kv) {
         Saved::Record(saved) => saved.user,
@@ -264,6 +266,7 @@ pub(crate) fn drop_for_logout(kv: &dyn Kv, user: &str) {
     };
     note_logged_out(kv, &stores_of_user(kv, Some(&ours)));
     remove(kv);
+    remove_previous(kv, Some(&ours));
 }
 
 /// The stores of a session being logged out (and of its sessions set aside), noted so
@@ -2015,6 +2018,39 @@ mod tests {
             assert!(kv.peek(&record).is_none() && kv.peek(&passphrase).is_none());
         }
         assert_eq!(logged_out_stores(&kv), [STORE.to_owned()]);
+    }
+
+    /// A logout under way takes the account's sessions set aside with it at once, as
+    /// the logout that finishes does: a page closed before the server answers leaves
+    /// none of them. Those of another account stay, with their passphrases.
+    #[test]
+    fn a_logout_under_way_takes_the_account_s_earlier_sessions_too() {
+        let kv = MemoryKv::default();
+        let mut earlier = oauth_record();
+        earlier.store = OTHER.to_owned();
+        earlier.write(&kv).unwrap();
+        kv.set(PASSPHRASE, "earlier-passphrase").unwrap();
+        assert_eq!(set_aside(&kv), Ok(Some(1)));
+        let mut bob = oauth_record();
+        bob.user = "@bob:example.org".to_owned();
+        bob.store = "mr-0123456789abcdef01234567".to_owned();
+        bob.write(&kv).unwrap();
+        kv.set(PASSPHRASE, "bob-passphrase").unwrap();
+        assert_eq!(set_aside(&kv), Ok(Some(2)));
+        oauth_record().write(&kv).unwrap();
+        kv.set(PASSPHRASE, "passphrase").unwrap();
+
+        drop_for_logout(&kv, "@alice:example.org");
+        let (alice_record, alice_passphrase) = previous_keys(1);
+        assert!(kv.peek(&alice_record).is_none() && kv.peek(&alice_passphrase).is_none());
+        let (bob_record, bob_passphrase) = previous_keys(2);
+        assert!(kv.peek(&bob_record).is_some());
+        assert_eq!(kv.peek(&bob_passphrase).as_deref(), Some("bob-passphrase"));
+        let mut gone = logged_out_stores(&kv);
+        gone.sort();
+        let mut both = vec![STORE.to_owned(), OTHER.to_owned()];
+        both.sort();
+        assert_eq!(gone, both);
     }
 
     /// The stores of a logout are noted, and the start may delete them even where a
