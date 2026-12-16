@@ -12,7 +12,8 @@ use std::time::Duration;
 
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use crate::editor::Editor;
+use crate::app::App;
+use crate::editor::{Editor, Outcome};
 use crate::matrix::MatrixEvent;
 use crate::rt;
 pub use crate::shell::held_events::HeldEvents;
@@ -56,6 +57,32 @@ pub async fn end_on_signal<T>(
         () = &mut pass_on => task.await,
     };
     (done, true)
+}
+
+/// What follows the editor's turn. Its outcome goes to the app. Told to end meanwhile,
+/// the app ends at once, without taking the terminal back with `take_back`: one that
+/// hung up cannot be had back, and one that is still there is left as the editor left
+/// it (it would be put back the next moment). Otherwise the terminal is taken back;
+/// the screen was cleared, so pictures are sent again when drawn, and the title from
+/// before was put back for the editor, so ours is written again too. True if the app
+/// ends.
+pub fn back_from_editor<E>(
+    app: &mut App,
+    outcome: Outcome,
+    asked_to_end: bool,
+    take_back: impl FnOnce() -> Result<(), E>,
+) -> Result<bool, E> {
+    if asked_to_end {
+        // What the editor gave back is the draft now, kept as the app ends.
+        app.finish_editor(outcome);
+        app.quit();
+        return Ok(true);
+    }
+    let taken_back = take_back();
+    app.images.forget_encoded();
+    app.window_title_lost();
+    app.finish_editor(outcome);
+    taken_back.map(|()| false)
 }
 
 /// Waits for `editor` (the external editor, on a thread of its own) and meanwhile takes
@@ -107,7 +134,7 @@ pub async fn next_matrix_event(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::editor::{Failure, Outcome, Request};
+    use crate::editor::{Failure, Request};
     use crate::model::{ItemRef, Message};
 
     /// A fresh empty folder for one test, removed at its end.
@@ -206,6 +233,36 @@ mod tests {
         assert_eq!(outcome, Outcome::Failed(Failure::Exit));
         assert!(took >= grace && took < Duration::from_secs(10), "{took:?}");
         assert!(crate::audio::becomes(pid, |state| state.is_none()).await);
+    }
+
+    /// Review M2: told to end while the editor was open, the app takes what the editor
+    /// gave back and ends, without taking the terminal back (which wrote the TUI's
+    /// set-up to a terminal that may have hung up, and cleared one that had not).
+    /// Otherwise the terminal is taken back first, and a failure to do so is said.
+    #[test]
+    fn told_to_end_the_app_ends_without_taking_the_terminal_back() {
+        let mut app = App::demo();
+        let mut taken_back = false;
+        let ends = back_from_editor::<()>(&mut app, Outcome::Text("kept".to_owned()), true, || {
+            taken_back = true;
+            Ok(())
+        });
+        assert_eq!(ends, Ok(true));
+        assert!(!taken_back);
+        assert!(app.should_quit());
+        assert_eq!(app.composer.text(), "kept");
+
+        let mut app = App::demo();
+        let ends = back_from_editor(&mut app, Outcome::Text("on".to_owned()), false, || {
+            taken_back = true;
+            Ok::<(), ()>(())
+        });
+        assert_eq!(ends, Ok(false));
+        assert!(taken_back);
+        assert!(!app.should_quit());
+        assert_eq!(app.composer.text(), "on");
+        let failed = back_from_editor(&mut app, Outcome::Unchanged, false, || Err("gone"));
+        assert_eq!(failed, Err("gone"));
     }
 
     /// Without a signal the round trip is the editor's alone.

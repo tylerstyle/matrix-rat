@@ -994,20 +994,14 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                 let outcome = outcome.unwrap_or(crate::editor::Outcome::Failed(
                     crate::editor::Failure::Launch,
                 ));
-                absorb_reader_wake();
-                let resumed = resume(&mut terminal);
-                // The screen was cleared: pictures are sent again when drawn. The title
-                // from before was put back for the editor: ours is written again too.
-                app.images.forget_encoded();
-                app.window_title_lost();
-                app.finish_editor(outcome);
-                if asked_to_end {
-                    // What the editor gave back is the draft now. A terminal that hung up
-                    // cannot be had back, and need not be: the app ends.
-                    app.quit();
+                let ends =
+                    external_editor::back_from_editor(&mut app, outcome, asked_to_end, || {
+                        absorb_reader_wake();
+                        resume(&mut terminal)
+                    })?;
+                if ends {
                     continue;
                 }
-                resumed?;
             }
             if let Some(request) = app.take_paste_request() {
                 // Off the UI thread: the tool may take its time (up to its limit), and the
