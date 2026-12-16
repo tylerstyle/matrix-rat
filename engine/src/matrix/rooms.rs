@@ -53,6 +53,10 @@ const KEEP_TIMELINES: usize = timeline_cache_limits(cfg!(target_family = "wasm")
 /// stay in the store; opened again, it starts from its latest ones and pages back.
 const IDLE_TIMELINE: Duration = timeline_cache_limits(cfg!(target_family = "wasm")).1;
 const PAGE: u16 = 40;
+/// What a page of older or newer messages the user waits for may take, the first page's
+/// second try included (see `page_back`): in the browser nothing else ends a request that
+/// gets no answer, and natively the SDK retries a failing server for minutes (C5-5).
+const PAGE_BUDGET: Duration = Duration::from_secs(45);
 /// At a shutdown, the changes commands left running (a message on its way to the send
 /// queue, a reaction) are waited for this long at most. Stopping the sync (up to two
 /// seconds) and saving the session come after it, and all of it must end within the
@@ -914,7 +918,13 @@ impl Timelines {
                         let items = timeline_for_capture.items().await;
                         first_event_id(&items)
                     },
-                    move || async move { page_back(&timeline_for_page, live, &left_for_page).await },
+                    move || async move {
+                        paging::within(
+                            PAGE_BUDGET,
+                            page_back(&timeline_for_page, live, &left_for_page),
+                        )
+                        .await
+                    },
                     detached_start,
                     generation,
                 )
@@ -1875,7 +1885,9 @@ impl Timelines {
                         let reached_end = if !is_joined(timeline.room(), &left) {
                             true
                         } else {
-                            match paging::forwards(&timeline, PAGE).await {
+                            match paging::within(PAGE_BUDGET, paging::forwards(&timeline, PAGE))
+                                .await
+                            {
                                 Ok(reached_end) => reached_end,
                                 Err(err) => {
                                     tracing::warn!(why = %logsafe::kind(&err), "could not load newer messages");
@@ -5333,6 +5345,43 @@ mod tests {
     use std::time::Duration;
 
     use super::ForwardHooks;
+
+    /// A page of older messages with no answer within its budget fails, where the
+    /// browser used to wait for good, and is told as a failed page: never as the start
+    /// of the room (which a failure was: older history stayed out of reach until the
+    /// room was opened again, and an empty room opened offline said "No messages yet.").
+    /// No diff of the timeline follows it, so its answer waits for none, and a slice's
+    /// start stays as it was.
+    #[tokio::test]
+    async fn a_page_of_older_messages_with_no_answer_in_its_budget_fails_and_is_not_the_start() {
+        use super::{MatrixEvent, PageError, paging};
+
+        let began = crate::time::Instant::now();
+        let silent = paging::within(Duration::from_millis(50), std::future::pending()).await;
+        assert!(began.elapsed() < Duration::from_secs(2));
+        assert!(matches!(silent, Err(PageError::TimedOut)));
+
+        for live in [true, false] {
+            let start = Arc::new(AtomicBool::new(true));
+            let began = crate::time::Instant::now();
+            let (answer, fence) = super::paginate_back_with_fence(
+                live,
+                || true,
+                || async { Some("$e1".to_owned()) },
+                || paging::within(Duration::from_millis(50), std::future::pending()),
+                (!live).then(|| Arc::clone(&start)),
+                7,
+            )
+            .await;
+            assert!(began.elapsed() < Duration::from_secs(2));
+            assert!(
+                matches!(answer, MatrixEvent::PaginateFailed { generation: 7 }),
+                "{answer:?}"
+            );
+            assert_eq!(fence, None, "no diff follows a failed page");
+            assert!(start.load(Ordering::Acquire), "the slice's start as it was");
+        }
+    }
 
     /// The picker's choice becomes an `m.sticker` event: the pack's address and what
     /// it says about the file, with the name, made safe, as the event's text.

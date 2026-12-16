@@ -564,6 +564,13 @@ pub struct TimelineState {
     /// Set by the draw when the oldest loaded message is on screen.
     pub want_older: bool,
     pub loading_older: bool,
+    /// When the last request for older history could not be loaded (not the start). It
+    /// is asked again once the sync is back, when the user scrolls up, or after a pause
+    /// that grows with each failure in a row ([`older_retry_pause`]); not at once by itself
+    /// while the view is not full, which would ask a server that is down over and over.
+    pub older_failed: Option<crate::time::Instant>,
+    /// Requests for older history in a row that could not be loaded.
+    pub older_failures: u8,
     /// There is no older history to load.
     pub reached_start: bool,
     /// The user scrolled towards older messages since the last request.
@@ -618,6 +625,8 @@ impl std::fmt::Debug for TimelineState {
             .field("selected_in_view", &self.selected_in_view)
             .field("want_older", &self.want_older)
             .field("loading_older", &self.loading_older)
+            .field("older_failed", &self.older_failed.is_some())
+            .field("older_failures", &self.older_failures)
             .field("reached_start", &self.reached_start)
             .field("older_armed", &self.older_armed)
             .field("view_full", &self.view_full)
@@ -5071,6 +5080,8 @@ impl App {
         if !std::mem::take(&mut view.want_older) || view.loading_older || view.reached_start {
             return;
         }
+        // A failed page stops it (`auto_fill_failed`) until its pause is over, the sync is
+        // back, or a page loads (see `older_retry_tick`).
         let filling = !view.view_full && !view.auto_fill_failed && view.empty_batches < MAX_EMPTY;
         if !(view.older_armed || filling) {
             return;
@@ -5079,6 +5090,7 @@ impl App {
             return;
         }
         self.timeline.older_armed = false;
+        self.timeline.older_failed = None;
         self.timeline.loading_older = true;
         self.timeline.count_at_request = count;
         if let Some(room_id) = self.room_id() {
@@ -6750,6 +6762,12 @@ impl App {
             MatrixEvent::Sync(status) => {
                 self.sync = Some(status);
                 if self.sync == Some(SyncStatus::Synced) {
+                    // The connection is back: older history that could not be loaded is
+                    // asked for again, as soon as it is on screen.
+                    if self.timeline.older_failed.take().is_some() {
+                        self.timeline.auto_fill_failed = false;
+                        self.dirty = true;
+                    }
                     self.maybe_open_startup_target();
                 }
             }
@@ -6852,6 +6870,7 @@ impl App {
                     self.timeline.empty_batches = 0;
                     self.timeline.auto_fill_failed = false;
                     self.timeline.loading_older = false;
+                    self.timeline.older_failed = None;
                     self.timeline.reached_end = false;
                     self.timeline.empty_forward_batches = 0;
                     self.timeline.loading_newer = false;
@@ -6878,6 +6897,8 @@ impl App {
                     let shown = self.messages().len();
                     let view = &mut self.timeline;
                     view.loading_older = false;
+                    view.older_failed = None;
+                    view.older_failures = 0;
                     view.reached_start |= reached_start;
                     let grew = shown > view.count_at_request;
                     view.empty_batches = if grew {
@@ -6894,17 +6915,23 @@ impl App {
             }
             MatrixEvent::PaginateFailed { generation } => {
                 if generation == self.generation {
-                    let was_loading = self.timeline.loading_older;
-                    self.timeline.loading_older = false;
-                    // Only poison auto-fill when a load was actually in flight; a late
-                    // refusal emitted during `SessionRestarting` backoff must not
-                    // disable auto-fill for the reconnected session.
+                    let view = &mut self.timeline;
+                    let was_loading = view.loading_older;
+                    view.loading_older = false;
+                    // Only a load that was actually in flight counts: a late refusal
+                    // emitted during `SessionRestarting` backoff must neither stop
+                    // auto-fill for the reconnected session nor say its history failed.
+                    // A failure is not the start: the view says so, and asks again once
+                    // the sync is back, the user scrolls up, or its pause is over.
                     if was_loading {
-                        self.timeline.older_armed = false;
-                        self.timeline.auto_fill_failed = true;
+                        view.older_armed = false;
+                        view.auto_fill_failed = true;
+                        view.older_failed = Some(crate::time::Instant::now());
+                        view.older_failures = view.older_failures.saturating_add(1);
                     }
                     self.search_after_load_failed();
                     self.viewer_after_load_failed();
+                    self.dirty = true;
                 }
             }
             MatrixEvent::PaginatedForwards {
@@ -8891,6 +8918,7 @@ impl App {
     pub fn on_tick(&mut self) {
         self.date_tick();
         self.tick_fs_queries();
+        self.older_retry_tick(crate::time::Instant::now());
         self.verify_tick();
         // Also after a window closed by itself (`on_event` sees the others close).
         self.gallery_back();
@@ -8931,6 +8959,20 @@ impl App {
         self.hide_left_replaced();
     }
 
+    /// Older history that could not be loaded is asked for again once its pause is over
+    /// (if it is still on screen and the view is not full; else scrolling up asks): the
+    /// view may fill itself once more.
+    fn older_retry_tick(&mut self, now: crate::time::Instant) {
+        let view = &mut self.timeline;
+        if let Some(at) = view.older_failed
+            && now.saturating_duration_since(at) >= older_retry_pause(view.older_failures)
+        {
+            view.older_failed = None;
+            view.auto_fill_failed = false;
+            self.dirty = true;
+        }
+    }
+
     /// What the dates beside the times and the day lines are laid out with.
     pub(crate) fn dates(&self) -> crate::dates::Dates {
         crate::dates::Dates {
@@ -8951,6 +8993,17 @@ impl App {
 }
 
 const PATH_OPTIONS_SHOWN: usize = 6;
+
+/// How long after the `failures`th failure in a row older history is asked for again by
+/// itself: 5 s, 15 s, 45 s, then a minute each time.
+fn older_retry_pause(failures: u8) -> Duration {
+    const FIRST: Duration = Duration::from_secs(5);
+    const LONGEST: Duration = Duration::from_secs(60);
+    let steps = u32::from(failures.saturating_sub(1)).min(8);
+    FIRST
+        .saturating_mul(3u32.saturating_pow(steps))
+        .min(LONGEST)
+}
 
 /// Formats up to [`PATH_OPTIONS_SHOWN`] file completion candidates for a notice or toast.
 pub(super) fn format_completion_options(options: &[String]) -> Option<String> {
@@ -11442,6 +11495,87 @@ mod tests {
         redraw(&mut app, &mut terminal);
         app.after_draw();
         assert!(!drain(&mut commands).contains(&"Paginate(!a)".to_owned()));
+    }
+
+    /// C5-5: a page of older messages that could not be loaded is not the start of the
+    /// room (the worker said so before, and older history stayed out of reach until the
+    /// room was opened again). The view says it could not load them, does not ask again
+    /// at once (a server that is down would be asked over and over), and asks again once
+    /// the sync is back, or by itself after a pause that grows. An empty room says it
+    /// could not load its messages, not that it has none.
+    #[test]
+    fn a_failed_page_of_history_is_asked_again_and_never_reads_as_the_start() {
+        let paginate = "Paginate(!a)".to_owned();
+        let (mut app, mut terminal, mut commands) = connected();
+        drain(&mut commands);
+        app.on_matrix(timeline(&app, vec![remote("1", "ann", "hello")]));
+        redraw(&mut app, &mut terminal);
+        app.after_draw();
+        assert!(drain(&mut commands).contains(&paginate));
+
+        app.on_matrix(MatrixEvent::PaginateFailed {
+            generation: app.generation,
+        });
+        assert!(!app.timeline.reached_start && !app.timeline.loading_older);
+        redraw(&mut app, &mut terminal);
+        app.after_draw();
+        redraw(&mut app, &mut terminal);
+        app.after_draw();
+        assert!(!drain(&mut commands).contains(&paginate), "not at once");
+        find(&terminal, "could not");
+
+        // The sync is back: asked again as soon as the top is on screen.
+        app.on_matrix(MatrixEvent::Sync(SyncStatus::Synced));
+        redraw(&mut app, &mut terminal);
+        app.after_draw();
+        assert!(drain(&mut commands).contains(&paginate));
+        find(&terminal, "loading older messages");
+
+        // It fails again: the second pause is longer than the first.
+        app.on_matrix(MatrixEvent::PaginateFailed {
+            generation: app.generation,
+        });
+        let failed = crate::time::Instant::now();
+        app.older_retry_tick(failed + Duration::from_secs(14));
+        redraw(&mut app, &mut terminal);
+        app.after_draw();
+        assert!(!drain(&mut commands).contains(&paginate), "not before 15 s");
+        app.older_retry_tick(failed + Duration::from_secs(16));
+        redraw(&mut app, &mut terminal);
+        app.after_draw();
+        assert!(drain(&mut commands).contains(&paginate), "after 15 s");
+        // Loaded at last: the next failure waits the first pause again.
+        app.on_matrix(MatrixEvent::Paginated {
+            generation: app.generation,
+            reached_start: false,
+        });
+        assert_eq!(app.timeline.older_failures, 0);
+        assert_eq!(older_retry_pause(1), Duration::from_secs(5));
+        assert_eq!(older_retry_pause(3), Duration::from_secs(45));
+        assert_eq!(older_retry_pause(u8::MAX), Duration::from_secs(60));
+
+        // An empty room whose messages could not be loaded.
+        app.open_room(1);
+        drain(&mut commands);
+        app.on_matrix(MatrixEvent::Timeline {
+            room_id: "!b".into(),
+            generation: app.generation,
+            messages: Vec::new(),
+            reached_start: false,
+            detached: None,
+        });
+        redraw(&mut app, &mut terminal);
+        app.after_draw();
+        assert!(drain(&mut commands).contains(&"Paginate(!b)".to_owned()));
+        app.on_matrix(MatrixEvent::PaginateFailed {
+            generation: app.generation,
+        });
+        redraw(&mut app, &mut terminal);
+        find(&terminal, "Could not load the messages");
+        assert!(
+            !screen_text(&terminal).contains("No messages yet"),
+            "an empty room it is not"
+        );
     }
 
     /// The start of the room was reached, then the SDK cleared it and kept only its

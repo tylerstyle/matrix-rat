@@ -1191,8 +1191,10 @@ pub enum MatrixEvent {
         generation: u64,
         reached_start: bool,
     },
-    /// A request for older messages failed (network/server error); `reached_start` stays
-    /// false so the user can retry without automatic loops.
+    /// A request for older messages could not be loaded (the server failed, the network
+    /// did, or it took longer than its budget): not the start of the room, so the user
+    /// can ask again, and nothing asks again in a loop. The answer to that request, in
+    /// place of [`Self::Paginated`].
     PaginateFailed {
         generation: u64,
     },
