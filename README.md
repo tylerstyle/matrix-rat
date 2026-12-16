@@ -187,8 +187,13 @@ no analytics, and nothing loaded from another origin. It needs Safari 16.4 (iOS 
 
 **Highlights in the browser**
 
-- **Single-tab session & offline start:** Your login and encrypted store live locally; a
-  second tab offers **Use here** to hand the session over cleanly.
+- **Single-tab session, crash recovery & offline start:** Your login and encrypted store
+  live locally; a second tab offers **Use here** to hand the session over cleanly (with a
+  12-second timeout offering **Retry** / **Cancel**, Chromium `freeze`/`resume` fencing,
+  and a best-effort tab-channel fallback with a one-tab warning where Web Locks are
+  absent). If a session crashes, the overlay offers **Reload & reset message cache** (and
+  resets the message cache automatically after two runtime crashes within a minute) while
+  keeping your login and encryption keys intact.
 - **Media, voice, video & 100 MiB uploads:** Real `<canvas>` pictures, voice/audio playback
   (with `1×`–`2×` speed and lock-screen privacy), opt-in voice recording, inline video
   playback, and streaming encrypted uploads up to **100 MiB** (files over 20 MB are read
@@ -1118,10 +1123,13 @@ There is no command that lists or removes profiles; a profile is its two folders
   connection); what a library writes then goes in as it came, ids and all.
 - **Crash notes** are written locally only (`~/.local/state/matrix-rat/<profile>/last-crash.txt`
   on the terminal, or `mr.crash_note` in the browser's `localStorage`) with version, build,
-  target, platform, component, sanitized `file:line`, and UTC time — never panic messages,
-  message text, ids, or local paths, and nothing is sent automatically. View or clear the
-  last note from the status bar or command palette ("View last crash note"); `matrix-rat doctor`
-  also displays it read-only.
+  target, platform, component, sanitized `file:line` (or closed trap kind in the browser),
+  and UTC time — never panic messages, message text, ids, or local paths, and nothing is
+  sent automatically. View or clear the last note from the status bar or command palette
+  ("View last crash note"); `matrix-rat doctor` also displays it read-only. In the browser,
+  session crashes also offer **Reload & reset message cache** (and two runtime crashes
+  within 60 seconds reset only the message cache automatically on the next load, keeping
+  your login and encryption keys intact).
   For local debugging with `RUST_BACKTRACE=1`, setting `MATRIX_RAT_RAW_PANIC=1` chains
   Rust's default panic hook after the sanitized handler; **this prints the raw panic message
   (which may contain message text, ids, or paths) to stderr** (the saved crash note itself
