@@ -92,6 +92,10 @@ pub struct ActiveSession {
     pub client: Client,
     pub passphrase: String,
     pub in_keyring: bool,
+    /// The profile part of the name of the keyring entry with the passphrase, where it
+    /// is not the profile's own (a store set aside and moved back by hand): what saves
+    /// of the session name, without reading the session file again.
+    pub keyring_profile: Option<String>,
     pub target: ReauthTarget,
 }
 
@@ -156,7 +160,12 @@ impl Hold {
     /// What `serve` says of it: fixed words, which name no file, account or error text.
     pub fn cause(self) -> &'static str {
         match self {
-            Self::Keyring => "the system keyring is locked or cannot be reached",
+            // A keyring not unlocked yet can look empty: so it is said, and `serve`
+            // tries again (75) rather than wait for a person.
+            Self::Keyring => {
+                "the system keyring is locked, cannot be reached, or holds no entry for the \
+                 session"
+            }
             Self::Unreadable => "the saved session or the local stores could not be read",
             Self::Unusable => "the saved session cannot be used (damaged, or its stores are gone)",
             Self::Newer => "the saved session was written by a newer matrix-rat",

@@ -224,8 +224,14 @@ pub fn exit_code(err: &anyhow::Error) -> Option<u8> {
 
 /// `serve` did not start because the saved session could not be opened just now. The
 /// text is [`End::message`].
-#[derive(Debug)]
 pub struct NotNow(String);
+
+/// Hand-written: the text names the profile.
+impl std::fmt::Debug for NotNow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NotNow")
+    }
+}
 
 impl std::fmt::Display for NotNow {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -237,8 +243,14 @@ impl std::error::Error for NotNow {}
 
 /// `serve` ended, or did not start, because the profile needs a login. The text is
 /// [`End::message`].
-#[derive(Debug)]
 pub struct NeedLogin(String);
+
+/// Hand-written: the text names the profile.
+impl std::fmt::Debug for NeedLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NeedLogin")
+    }
+}
 
 impl std::fmt::Display for NeedLogin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

@@ -1267,6 +1267,8 @@ fn a_session_held_back_for_now_ends_as_a_temporary_failure_that_names_its_cause(
     assert_eq!(EXIT_TEMPORARY, 75);
     let told = locked.to_string();
     assert!(told.contains("keyring"), "{told}");
+    // Also when it holds no entry: a keyring not unlocked yet can look empty.
+    assert!(told.contains("holds no entry for the session"), "{told}");
     assert!(told.contains("matrix-rat --profile bot serve"), "{told}");
     let unread = End::Held(Hold::Unreadable).into_error("bot");
     assert_eq!(exit_code(&unread), Some(75));
@@ -1281,6 +1283,11 @@ fn a_session_held_back_for_now_ends_as_a_temporary_failure_that_names_its_cause(
             .message("bot")
             .contains("newer matrix-rat")
     );
+    // Their Debug names no profile.
+    let not_now = NotNow(End::Held(Hold::Keyring).message("secret-profile"));
+    assert_eq!(format!("{not_now:?}"), "NotNow");
+    let need = NeedLogin(End::NeedLogin.message("secret-profile"));
+    assert_eq!(format!("{need:?}"), "NeedLogin");
 }
 
 /// Terminal N1: connection tasks spawned via `connections.spawn` inside `accept` execute

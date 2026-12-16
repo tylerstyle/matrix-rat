@@ -1976,7 +1976,7 @@ fn keep_note_over_reload(_note: &str) {}
 /// them until it is done.
 #[cfg(target_family = "wasm")]
 async fn before_logout(paths: &Paths, target: &ReauthTarget) {
-    session::forget(paths, Some(target)).await;
+    session::drop_before_logout(paths, target).await;
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -2120,7 +2120,13 @@ impl Worker {
                         hold,
                         reason: blocked.reason,
                     });
-                    let first = browser_login_back(&self.events, false);
+                    // No login on a newer matrix-rat's profile: what a login by the
+                    // browser left for the login screen stays for the build that opens it.
+                    let first = if hold == Hold::Newer {
+                        None
+                    } else {
+                        browser_login_back(&self.events, false)
+                    };
                     match self.wait_for_login(None, Some(hold), first).await {
                         None => return,
                         Some(LoginNext::Session(active, notice)) => (active, notice),
@@ -2138,6 +2144,10 @@ impl Worker {
                         target: target.clone(),
                         reason,
                     });
+                    // After it (the screen starts its session anew): the form's "Log out"
+                    // deletes these too, and says so.
+                    let earlier = session::own_earlier_stores(&self.paths, &target.user_id).await;
+                    self.emit(MatrixEvent::EarlierStores(earlier));
                     let first = browser_login_back(&self.events, true);
                     match self
                         .wait_for_login(Some((target, passphrase, in_keyring)), None, first)
@@ -2500,6 +2510,7 @@ impl Worker {
         let client = &active.client;
         let passphrase = active.passphrase.as_str();
         let in_keyring = active.in_keyring;
+        let keyring_profile = active.keyring_profile.as_deref();
         let user_id = client
             .user_id()
             .ok_or_else(|| anyhow!("logged in without a user id"))?
@@ -2532,19 +2543,29 @@ impl Worker {
         let mut token_saver = rt::JoinSet::new();
         {
             let changes = client.subscribe_to_session_changes();
-            let (paths, client, passphrase) =
-                (self.paths.clone(), client.clone(), passphrase.to_owned());
+            let saving = TokenSave {
+                paths: self.paths.clone(),
+                client: client.clone(),
+                passphrase: zeroize::Zeroizing::new(passphrase.to_owned()),
+                in_keyring,
+                keyring_profile: keyring_profile.map(str::to_owned),
+            };
             let events = self.events.clone();
             token_saver.spawn(keep_tokens_saved(
                 changes,
-                move || match session::save_tokens(&paths, &client, &passphrase, in_keyring) {
-                    Ok(()) => true,
-                    Err(err) => {
-                        tracing::error!(
-                            why = %crate::logsafe::kind_any(&err),
-                            "could not save refreshed tokens"
-                        );
-                        false
+                move || {
+                    let saving = saving.clone();
+                    async move {
+                        match saving.save().await {
+                            Ok(()) => true,
+                            Err(err) => {
+                                tracing::error!(
+                                    why = %crate::logsafe::kind_any(&err),
+                                    "could not save refreshed tokens"
+                                );
+                                false
+                            }
+                        }
                     }
                 },
                 move |saved| {
@@ -3276,8 +3297,15 @@ impl Worker {
         // after the session was forgotten.
         while token_saver.join_next().await.is_some() {}
         // Once more on the way out, in case a refresh happened during the shutdown.
+        let saving = TokenSave {
+            paths: self.paths.clone(),
+            client: client.clone(),
+            passphrase: zeroize::Zeroizing::new(passphrase.to_owned()),
+            in_keyring,
+            keyring_profile: keyring_profile.map(str::to_owned),
+        };
         if matches!(end, SessionEnd::Shutdown)
-            && let Err(err) = session::save_tokens(&self.paths, client, passphrase, in_keyring)
+            && let Err(err) = saving.save().await
         {
             tracing::error!(why = %crate::logsafe::kind_any(&err), "could not save the session");
         }
@@ -3292,9 +3320,46 @@ const TOKENS_RETRY: Duration = Duration::from_secs(30);
 /// worked). A save that failed is tried again every `retry` until one works, and `tell`
 /// hears when it starts to fail (`false`) and when it works again (`true`), for the app
 /// to say so until then.
-async fn keep_tokens_saved(
+/// What a save of the session's tokens needs.
+#[derive(Clone)]
+struct TokenSave {
+    paths: Paths,
+    client: matrix_sdk::Client,
+    passphrase: zeroize::Zeroizing<String>,
+    in_keyring: bool,
+    keyring_profile: Option<String>,
+}
+
+impl TokenSave {
+    /// Natively on the blocking threads: the session file is written whole and flushed
+    /// to the disk.
+    async fn save(self) -> Result<()> {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            tokio::task::spawn_blocking(move || self.save_here())
+                .await
+                .unwrap_or_else(|_| Err(anyhow!("the save of the tokens did not finish")))
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            self.save_here()
+        }
+    }
+
+    fn save_here(&self) -> Result<()> {
+        session::save_tokens(
+            &self.paths,
+            &self.client,
+            &self.passphrase,
+            self.in_keyring,
+            self.keyring_profile.as_deref(),
+        )
+    }
+}
+
+async fn keep_tokens_saved<F: Future<Output = bool>>(
     mut changes: tokio::sync::broadcast::Receiver<SessionChange>,
-    mut save: impl FnMut() -> bool,
+    mut save: impl FnMut() -> F,
     tell: impl Fn(bool),
     retry: Duration,
 ) {
@@ -3313,7 +3378,7 @@ async fn keep_tokens_saved(
             Some(Ok(SessionChange::UnknownToken { .. })) => continue,
             Some(Err(RecvError::Closed)) => break,
         }
-        let saved = save();
+        let saved = save().await;
         if saved == unsaved {
             unsaved = !saved;
             tell(saved);
@@ -4026,6 +4091,7 @@ mod tests {
             client,
             passphrase: String::new(),
             in_keyring: false,
+            keyring_profile: None,
             target: ReauthTarget {
                 homeserver: String::new(),
                 user_id: String::new(),
@@ -6062,7 +6128,7 @@ mod tests {
             changes,
             {
                 let results = results.clone();
-                move || results.lock().unwrap().pop().unwrap_or(true)
+                move || std::future::ready(results.lock().unwrap().pop().unwrap_or(true))
             },
             {
                 let told = told.clone();
@@ -6168,6 +6234,99 @@ mod tests {
                 "{event:?}"
             );
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A start blocked by a newer matrix-rat's profile takes no login of any kind (it
+    /// would set that profile aside): each says why, and nothing of the profile changes;
+    /// "Try again" still restores again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_profile_of_a_newer_matrix_rat_takes_no_login() {
+        let root = std::env::temp_dir().join(format!("matrix-rat-newer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            log_dir: root.join("log"),
+            runtime_dir: root.join("run"),
+            profile: "newertest".into(),
+        };
+        paths.create_dirs().unwrap();
+        let newer = r#"{"format":99,"since":"9.1.0"}"#;
+        std::fs::write(paths.data_dir.join("format"), newer).unwrap();
+        std::fs::write(paths.session_file(), b"a newer session").unwrap();
+        std::fs::create_dir_all(paths.store_dir()).unwrap();
+        std::fs::write(paths.store_dir().join("db"), b"keys").unwrap();
+
+        let (handle, mut events) =
+            spawn_with(paths.clone(), WorkerOptions::agent(SecretStoreMode::File));
+        let first = tokio::time::timeout(Duration::from_secs(10), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(
+                first,
+                MatrixEvent::Blocked {
+                    hold: Hold::Newer,
+                    ..
+                }
+            ),
+            "{first:?}"
+        );
+        for login in [
+            MatrixCmd::LoginPassword {
+                homeserver: "http://127.0.0.1:9".to_owned(),
+                username: "alice".to_owned(),
+                password: Secret::new("alicepass".to_owned()),
+            },
+            MatrixCmd::LoginBrowser {
+                homeserver: "http://127.0.0.1:9".to_owned(),
+            },
+        ] {
+            handle.send(login);
+            let answer = tokio::time::timeout(Duration::from_secs(10), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let MatrixEvent::LoginFailed(why) = answer else {
+                panic!("a login was taken: {answer:?}");
+            };
+            assert_eq!(why, NEWER_NO_LOGIN);
+            assert!(events.try_recv().is_err());
+        }
+        // Nothing of the profile changed.
+        assert_eq!(
+            std::fs::read_to_string(paths.data_dir.join("format")).unwrap(),
+            newer
+        );
+        assert_eq!(
+            std::fs::read(paths.session_file()).unwrap(),
+            b"a newer session"
+        );
+        assert_eq!(
+            std::fs::read(paths.store_dir().join("db")).unwrap(),
+            b"keys"
+        );
+        let entries = std::fs::read_dir(&paths.data_dir).unwrap().count();
+        handle.send(MatrixCmd::RetryRestore);
+        let again = tokio::time::timeout(Duration::from_secs(10), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(
+                again,
+                MatrixEvent::Blocked {
+                    hold: Hold::Newer,
+                    ..
+                }
+            ),
+            "{again:?}"
+        );
+        assert_eq!(std::fs::read_dir(&paths.data_dir).unwrap().count(), entries);
+        handle.send(MatrixCmd::Shutdown);
+        while events.recv().await.is_some() {}
         let _ = std::fs::remove_dir_all(&root);
     }
 

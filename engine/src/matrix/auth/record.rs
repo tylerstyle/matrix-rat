@@ -64,6 +64,12 @@ pub(crate) struct Record {
     /// again, keeping the device and the stores.
     #[serde(default, skip_serializing_if = "is_false")]
     pub soft_logout: bool,
+    /// The server ended the session (its device is gone): the next start shows the login
+    /// screen, as with no session, and the record stays, without tokens, with its
+    /// stores and passphrase, until a login sets them aside or a logout deletes them
+    /// ([`keep_ended`]).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ended: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -138,6 +144,12 @@ fn previous_keys(n: usize) -> (String, String) {
     )
 }
 
+/// The stores of sessions logged out here, which the next start deletes even where it
+/// cannot tell every store it keeps (a damaged `mr.previous.<n>`): a JSON list of store
+/// prefixes, at most [`LOGGED_OUT_MOST`].
+pub(crate) const LOGGED_OUT: &str = "mr.logged_out";
+const LOGGED_OUT_MOST: usize = 64;
+
 /// Why a saved session could not be set aside, so that the new login is not kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NotSetAside {
@@ -157,16 +169,39 @@ pub(crate) fn set_aside(kv: &dyn Kv) -> Result<Option<usize>, NotSetAside> {
         // A passphrase alone names no stores: the start deleted them as unused already.
         return Ok(None);
     };
+    // Its tokens stay behind: a session set aside is not used from here, and they
+    // would be live tokens kept for nothing. What cannot be parsed goes as it is.
+    let record = match parse(&record) {
+        Saved::Record(mut parsed) => {
+            parsed.tokens = None;
+            serde_json::to_string(&parsed).map_err(|_| NotSetAside::Refused)?
+        }
+        Saved::None | Saved::OtherVersion | Saved::Damaged => record,
+    };
     let passphrase = kv
         .read(PASSPHRASE)
         .map_err(|Unreadable| NotSetAside::Refused)?
         .map(zeroize::Zeroizing::new);
+    // A place that cannot be read may hold one: not free, and not "every place taken"
+    // either (that would ask the user to clear the site's data).
+    let mut unread = false;
     let n = (1..=PREVIOUS_MOST)
         .find(|&n| {
             let (record, passphrase) = previous_keys(n);
-            kv.read(&record) == Ok(None) && kv.read(&passphrase) == Ok(None)
+            match (kv.read(&record), kv.read(&passphrase)) {
+                (Ok(None), Ok(None)) => true,
+                (Err(Unreadable), _) | (_, Err(Unreadable)) => {
+                    unread = true;
+                    false
+                }
+                _ => false,
+            }
         })
-        .ok_or(NotSetAside::Full)?;
+        .ok_or(if unread {
+            NotSetAside::Refused
+        } else {
+            NotSetAside::Full
+        })?;
     let (record_key, passphrase_key) = previous_keys(n);
     let written = kv
         .set(&record_key, &record)
@@ -180,6 +215,151 @@ pub(crate) fn set_aside(kv: &dyn Kv) -> Result<Option<usize>, NotSetAside> {
         return Err(NotSetAside::Refused);
     }
     Ok(Some(n))
+}
+
+/// The server ended the saved session: the record stays where it is, marked ended and
+/// without its tokens (they are dead), with the passphrase, so that the next start keeps
+/// its stores and shows the login screen, as the native session file does. A record
+/// that cannot be read or written again is left as it is: nothing is removed here (the
+/// start would then delete its stores).
+pub(crate) fn keep_ended(kv: &dyn Kv) {
+    if let Saved::Record(mut record) = read(kv) {
+        record.mark_ended();
+        // Smaller than before: it fits where the old one did.
+        let _ = record.write(kv);
+    }
+}
+
+/// Refreshed tokens of the running session (`user`, `device`) into its record
+/// ([`Record::take_tokens`]). No record, or another session's: nothing to do (it was
+/// logged out, or replaced). One that cannot be read or written now is an error, so
+/// that the save is tried again and the user told.
+pub(crate) fn save_refreshed(
+    kv: &dyn Kv,
+    user: &str,
+    device: &str,
+    tokens: Tokens,
+    client_id: Option<&str>,
+) -> Result<(), Refused> {
+    match read(kv) {
+        Saved::None => Ok(()),
+        Saved::Record(mut saved) => {
+            if saved.take_tokens(user, device, tokens, client_id) {
+                saved.write(kv)?;
+            }
+            Ok(())
+        }
+        Saved::OtherVersion | Saved::Damaged => Err(Refused),
+    }
+}
+
+/// Before the server is told of a logout: the saved session and its passphrase go, its
+/// stores (and those of the account's sessions set aside) noted for the next start to
+/// delete. Nothing is set aside: it is being logged out. `user` is the account logged
+/// out, for a record that cannot be read.
+pub(crate) fn drop_for_logout(kv: &dyn Kv, user: &str) {
+    let ours = match read(kv) {
+        Saved::Record(saved) => saved.user,
+        Saved::None | Saved::OtherVersion | Saved::Damaged => user.to_owned(),
+    };
+    note_logged_out(kv, &stores_of_user(kv, Some(&ours)));
+    remove(kv);
+}
+
+/// The stores of a session being logged out (and of its sessions set aside), noted so
+/// that the next start deletes them even if it cannot tell every store it keeps. Best
+/// effort; the oldest go beyond [`LOGGED_OUT_MOST`].
+pub(crate) fn note_logged_out(kv: &dyn Kv, stores: &[String]) {
+    let mut listed = logged_out_listed(kv);
+    for store in stores {
+        if is_store_prefix(store) && !listed.contains(store) {
+            listed.push(store.clone());
+        }
+    }
+    let extra = listed.len().saturating_sub(LOGGED_OUT_MOST);
+    listed.drain(..extra);
+    if let Ok(text) = serde_json::to_string(&listed) {
+        let _ = kv.set(LOGGED_OUT, &text);
+    }
+}
+
+fn logged_out_listed(kv: &dyn Kv) -> Vec<String> {
+    kv.get(LOGGED_OUT)
+        .and_then(|text| serde_json::from_str::<Vec<String>>(&text).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|store| is_store_prefix(store))
+        .take(LOGGED_OUT_MOST)
+        .collect()
+}
+
+/// The stores of sessions logged out here that the start may delete: those no record
+/// that can be read names (the saved session's, those set aside). None while the saved
+/// session itself cannot be read: it may name any of them.
+pub(crate) fn logged_out_stores(kv: &dyn Kv) -> Vec<String> {
+    let mut named = Vec::new();
+    match read(kv) {
+        Saved::Record(record) => named.push(record.store),
+        Saved::None => {}
+        Saved::OtherVersion | Saved::Damaged => return Vec::new(),
+    }
+    for n in 1..=PREVIOUS_MOST {
+        let (record, _) = previous_keys(n);
+        if let Ok(Some(text)) = kv.read(&record)
+            && let Saved::Record(previous) = parse(&text)
+        {
+            named.push(previous.store);
+        }
+    }
+    logged_out_listed(kv)
+        .into_iter()
+        .filter(|store| !named.contains(store))
+        .collect()
+}
+
+/// The stores in `deleted` are gone: they leave the list.
+pub(crate) fn forget_logged_out(kv: &dyn Kv, deleted: &[String]) {
+    let listed: Vec<String> = logged_out_listed(kv)
+        .into_iter()
+        .filter(|store| !deleted.contains(store))
+        .collect();
+    if listed.is_empty() {
+        kv.remove(LOGGED_OUT);
+    } else if let Ok(text) = serde_json::to_string(&listed) {
+        let _ = kv.set(LOGGED_OUT, &text);
+    }
+}
+
+/// The databases of ours among `names` that belong to one of `stores`.
+pub(crate) fn databases_of(names: &[String], stores: &[String]) -> Vec<String> {
+    names
+        .iter()
+        .filter(|name| store_of(name).is_some_and(|store| stores.iter().any(|s| s == store)))
+        .cloned()
+        .collect()
+}
+
+/// The stores of the account `user`'s session and its sessions set aside: what its
+/// logout discards.
+pub(crate) fn stores_of_user(kv: &dyn Kv, user: Option<&str>) -> Vec<String> {
+    let Some(user) = user else {
+        return Vec::new();
+    };
+    let mut stores = Vec::new();
+    if let Saved::Record(record) = read(kv)
+        && record.user == user
+    {
+        stores.push(record.store);
+    }
+    for n in previous_of(kv, user) {
+        let (record, _) = previous_keys(n);
+        if let Ok(Some(text)) = kv.read(&record)
+            && let Saved::Record(previous) = parse(&text)
+        {
+            stores.push(previous.store);
+        }
+    }
+    stores
 }
 
 /// The new login a [`set_aside`] was for was not kept: the saved session is still in
@@ -322,6 +502,7 @@ impl Record {
             device,
             tokens: Some(tokens),
             soft_logout: false,
+            ended: false,
         }
     }
 
@@ -385,6 +566,13 @@ impl Record {
         self.tokens = None;
     }
 
+    /// The server ended the session: see [`Record::ended`].
+    pub(crate) fn mark_ended(&mut self) {
+        self.ended = true;
+        self.soft_logout = false;
+        self.tokens = None;
+    }
+
     /// Refreshed tokens (or a renewed login's) of this session's account and device;
     /// whether they were this session's. A login by the browser's take its client id
     /// (`client_id`, the running client's): tokens are never kept without one, which
@@ -444,7 +632,11 @@ impl Record {
 /// is put back, so that the old record is never paired with the new stores' key (nor
 /// the new record with the old one).
 pub(crate) fn write_new(kv: &dyn Kv, record: &Record, passphrase: &str) -> Result<(), Refused> {
-    let old = kv.get(PASSPHRASE).map(zeroize::Zeroizing::new);
+    // One that cannot be read could not be put back: nothing is written over it.
+    let old = kv
+        .read(PASSPHRASE)
+        .map_err(|Unreadable| Refused)?
+        .map(zeroize::Zeroizing::new);
     kv.set(PASSPHRASE, passphrase)?;
     if let Err(refused) = record.write(kv) {
         match old {
@@ -629,18 +821,24 @@ pub(crate) fn crypto_database(store: &str) -> String {
     format!("{store}::matrix-sdk-crypto")
 }
 
+/// The browser's name for opening a database at a lower version than its own.
+pub(crate) const VERSION_ERROR: &str = "VersionError";
+
+/// What the SDK's (0.20) crypto store says when its database is of a schema newer than
+/// it knows (`IndexeddbCryptoStoreError::SchemaTooNewError`).
+const CRYPTO_SCHEMA_TOO_NEW: &str = "The schema version of the crypto store is too new";
+
 /// Whether opening a store failed because one of its databases is of a newer version
-/// than this build's (the browser's `VersionError`, anywhere in the error's chain): a
-/// newer matrix-rat wrote it. Only the name is looked for; the error's text goes
-/// nowhere. The SDK (0.20) has no type for it: each store's error carries the browser's
-/// exception as text (`DomException {name} ({code}): {message}`), the state store's
-/// behind a boxed error, so the name is looked for in that text. The browser suite
-/// opens stores of a newer version for real, so that an SDK that words it otherwise
-/// fails a check instead of having them taken for unreadable ones.
+/// than this build's, by the error's text anywhere in its chain: the browser's
+/// `VersionError` as each store passes it on (`DomException {name} ({code}): {message}`,
+/// also as a transaction's error), or the crypto store's own check. The browser's
+/// `stores_newer` tells it by the SDK's types first; this is for what they leave out.
+/// Only these words are looked for; the error's text goes nowhere.
 pub(crate) fn written_by_newer(err: &(dyn std::error::Error + 'static)) -> bool {
     let mut next = Some(err);
     while let Some(err) = next {
-        if err.to_string().contains("VersionError") {
+        let text = err.to_string();
+        if text.contains(VERSION_ERROR) || text.contains(CRYPTO_SCHEMA_TOO_NEW) {
             return true;
         }
         next = err.source();
@@ -760,7 +958,8 @@ mod tests {
         for n in 1..=PREVIOUS_MOST {
             third.fail_reading(&previous_keys(n).0);
         }
-        assert_eq!(set_aside(&third), Err(NotSetAside::Full));
+        // Not "full" (that would ask to clear the site's data): refused.
+        assert_eq!(set_aside(&third), Err(NotSetAside::Refused));
         // A mark that cannot be read decides nothing and is not written over.
         let marked = MemoryKv::default();
         marked.set(FORMAT, r#"{"format":99}"#).unwrap();
@@ -1520,7 +1719,15 @@ mod tests {
             write_new(&local, &new, "new-passphrase").unwrap();
             assert_eq!(read_back(&local).store, OTHER);
             let (record, passphrase) = previous_keys(1);
-            assert_eq!(local.get(&record).as_deref(), Some(saved.as_str()));
+            // A record of ours goes without its tokens; anything else as it was.
+            let aside = if ours {
+                let mut stripped = oauth_record();
+                stripped.tokens = None;
+                serde_json::to_string(&stripped).unwrap()
+            } else {
+                saved.clone()
+            };
+            assert_eq!(local.get(&record).as_deref(), Some(aside.as_str()));
             assert_eq!(local.get(&passphrase).as_deref(), Some("old-passphrase"));
             // The next start deletes nothing of the old stores.
             let unused = match stores_kept(&local) {
@@ -1662,8 +1869,18 @@ mod tests {
         }
     }
 
+    /// Each store's words for a database of a newer version, as the SDK (0.20) writes
+    /// them: the state and crypto stores' `DomException`, the event cache and media
+    /// stores' as a transaction's error, and the crypto store's own check.
     #[test]
     fn stores_of_a_newer_version_are_told_from_other_failures() {
+        for text in [
+            "DomException VersionError (0): The requested version (1) is less than the existing version (3).",
+            "transaction: DomException VersionError (0): The requested version (11) is less than the existing version (999).",
+            "The schema version of the crypto store is too new. Existing version: 999; max supported version: 13",
+        ] {
+            assert!(written_by_newer(&Wrapped(text, None)), "{text}");
+        }
         let direct = Wrapped(
             "DomException VersionError (0): The requested version (1) is less than the existing version (3).",
             None,
@@ -1681,5 +1898,158 @@ mod tests {
         ] {
             assert!(!written_by_newer(&Wrapped(other, None)), "{other}");
         }
+    }
+
+    /// A session set aside keeps no tokens (they would be live ones, kept for nothing),
+    /// and places that cannot be read are not "every place taken".
+    #[test]
+    fn a_session_set_aside_keeps_no_tokens_and_unread_places_are_not_full() {
+        let kv = MemoryKv::default();
+        oauth_record().write(&kv).unwrap();
+        kv.set(PASSPHRASE, "passphrase").unwrap();
+        assert_eq!(set_aside(&kv), Ok(Some(1)));
+        let (record, passphrase) = previous_keys(1);
+        match parse(&kv.peek(&record).unwrap()) {
+            Saved::Record(previous) => {
+                assert!(previous.tokens.is_none());
+                assert_eq!(previous.store, STORE);
+            }
+            _ => panic!("the session set aside is not a record"),
+        }
+        assert_eq!(kv.peek(&passphrase).as_deref(), Some("passphrase"));
+        // The live session keeps its own.
+        assert!(read_back(&kv).tokens.is_some());
+
+        let unread = MemoryKv::default();
+        oauth_record().write(&unread).unwrap();
+        for n in 1..=PREVIOUS_MOST {
+            unread.fail_reading(&previous_keys(n).0);
+        }
+        assert_eq!(set_aside(&unread), Err(NotSetAside::Refused));
+    }
+
+    /// The server ending the session keeps its record in place, ended and without
+    /// tokens, with its passphrase: the next start keeps its stores, also where no
+    /// place to set it aside is free; a record that cannot be written is left as it is.
+    #[test]
+    fn an_ended_session_keeps_its_record_and_stores_where_it_is() {
+        let kv = MemoryKv::default();
+        oauth_record().write(&kv).unwrap();
+        kv.set(PASSPHRASE, "passphrase").unwrap();
+        for n in 1..=PREVIOUS_MOST {
+            let (record, _) = previous_keys(n);
+            kv.set(&record, "x").unwrap();
+        }
+        keep_ended(&kv);
+        let ended = read_back(&kv);
+        assert!(ended.ended && ended.tokens.is_none() && !ended.soft_logout);
+        assert_eq!(kv.peek(PASSPHRASE).as_deref(), Some("passphrase"));
+        assert_eq!(read(&kv).stores_in_use(), Some(Some(STORE)));
+
+        struct NoWrites(MemoryKv);
+        impl Kv for NoWrites {
+            fn read(&self, name: &str) -> Result<Option<String>, Unreadable> {
+                self.0.read(name)
+            }
+            fn set(&self, _name: &str, _value: &str) -> Result<(), Refused> {
+                Err(Refused)
+            }
+            fn remove(&self, name: &str) {
+                self.0.remove(name);
+            }
+        }
+        let full = NoWrites(MemoryKv::default());
+        oauth_record().write(&full.0).unwrap();
+        full.0.set(PASSPHRASE, "passphrase").unwrap();
+        keep_ended(&full);
+        assert!(full.0.peek(RECORD).is_some() && full.0.peek(PASSPHRASE).is_some());
+    }
+
+    /// A passphrase that cannot be read is not written over by a new login's (it could
+    /// not be put back), and refreshed tokens that cannot be kept say so.
+    #[test]
+    fn what_cannot_be_read_is_neither_written_over_nor_taken_for_nothing() {
+        let kv = MemoryKv::default();
+        oauth_record().write(&kv).unwrap();
+        kv.set(PASSPHRASE, "old-passphrase").unwrap();
+        kv.fail_reading(PASSPHRASE);
+        assert_eq!(
+            write_new(&kv, &oauth_record(), "new-passphrase"),
+            Err(Refused)
+        );
+        assert_eq!(kv.peek(PASSPHRASE).as_deref(), Some("old-passphrase"));
+
+        let me = ("@alice:example.org", "DEVICEA");
+        let saved = MemoryKv::default();
+        oauth_record().write(&saved).unwrap();
+        assert_eq!(
+            save_refreshed(&saved, me.0, me.1, tokens("at2"), Some("01CLIENT")),
+            Ok(())
+        );
+        assert!(read_back(&saved).tokens == Some(tokens("at2")));
+        saved.fail_reading(RECORD);
+        assert_eq!(
+            save_refreshed(&saved, me.0, me.1, tokens("at3"), Some("01CLIENT")),
+            Err(Refused)
+        );
+        // Logged out meanwhile: nothing to keep, and nothing wrong.
+        assert_eq!(
+            save_refreshed(&MemoryKv::default(), me.0, me.1, tokens("at3"), None),
+            Ok(())
+        );
+    }
+
+    /// A logout under way sets nothing aside (the session's tokens would stay, live,
+    /// were the page closed before the server answered): the record and the passphrase
+    /// go, and the stores are noted for the next start.
+    #[test]
+    fn a_logout_under_way_sets_nothing_aside() {
+        let kv = MemoryKv::default();
+        oauth_record().write(&kv).unwrap();
+        kv.set(PASSPHRASE, "passphrase").unwrap();
+        drop_for_logout(&kv, "@alice:example.org");
+        assert_eq!(kv.peek(RECORD), None);
+        assert_eq!(kv.peek(PASSPHRASE), None);
+        for n in 1..=PREVIOUS_MOST {
+            let (record, passphrase) = previous_keys(n);
+            assert!(kv.peek(&record).is_none() && kv.peek(&passphrase).is_none());
+        }
+        assert_eq!(logged_out_stores(&kv), [STORE.to_owned()]);
+    }
+
+    /// The stores of a logout are noted, and the start may delete them even where a
+    /// damaged place keeps it from telling every store it keeps; a store a record names
+    /// is never among them.
+    #[test]
+    fn the_stores_of_a_logout_go_even_beside_a_damaged_place() {
+        let kv = MemoryKv::default();
+        oauth_record().write(&kv).unwrap();
+        let mine = stores_of_user(&kv, Some("@alice:example.org"));
+        assert_eq!(mine, [STORE.to_owned()]);
+        note_logged_out(&kv, &mine);
+        remove(&kv);
+        let (damaged, _) = previous_keys(4);
+        kv.set(&damaged, "{ cut short").unwrap();
+        assert_eq!(stores_kept(&kv), None);
+        assert_eq!(logged_out_stores(&kv), [STORE.to_owned()]);
+        let names = [
+            format!("{STORE}::matrix-sdk-crypto"),
+            format!("{STORE}::matrix-sdk-state"),
+            "mr-ffffffffffffffffffffffff::matrix-sdk-crypto".to_owned(),
+            "other".to_owned(),
+        ];
+        assert_eq!(
+            super::databases_of(&names, &logged_out_stores(&kv)),
+            names[..2].to_vec()
+        );
+        // A record that names it again keeps it, and one that cannot be read may.
+        oauth_record().write(&kv).unwrap();
+        assert!(logged_out_stores(&kv).is_empty());
+        kv.set(RECORD, "{ cut short").unwrap();
+        assert!(logged_out_stores(&kv).is_empty());
+        remove(&kv);
+        forget_logged_out(&kv, &[STORE.to_owned()]);
+        assert!(logged_out_stores(&kv).is_empty());
+        assert_eq!(kv.peek(LOGGED_OUT), None);
     }
 }
