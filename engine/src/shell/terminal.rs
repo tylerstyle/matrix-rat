@@ -479,13 +479,31 @@ pub fn restore() {
 /// Hands a link or a file to the desktop's program for it. Best effort; the login
 /// form also shows the address to open by hand.
 fn open_in_browser(url: &str) {
+    let _ = open_with("xdg-open", url);
+}
+
+/// Starts `program` with `target` and waits for its end in the background: a program
+/// that ended and was never waited for stays in the process table for as long as the
+/// app runs, one for each link opened. It runs in a process group of its own, so that
+/// the terminal's hang-up and keys do not reach what it opens (a browser it starts, for
+/// one); and it is not killed with the app, as what it opened is the user's. Returns
+/// its number, if it started.
+fn open_with(program: &str, target: &str) -> Option<u32> {
+    use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
-    let _ = Command::new("xdg-open")
-        .arg(url)
+    let mut command = Command::new(program);
+    command
+        .arg(target)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn();
+        .process_group(0);
+    let mut child = tokio::process::Command::from(command).spawn().ok()?;
+    let id = child.id();
+    crate::rt::spawn(async move {
+        let _ = child.wait().await;
+    });
+    id
 }
 
 /// Does what the app asked of the desktop. `notice_icons`: the icon files of desktop
@@ -1191,6 +1209,23 @@ mod tests {
         EnableMouseButtons, FrameWriter, KITTY_DELETE_ALL, POP_TITLE, PUSH_TITLE, base64,
         restore_modes_to,
     };
+
+    /// A6-8: what opened a link is waited for once it ends, in a process group of its
+    /// own. Before, it was started and forgotten: each link opened left a zombie behind
+    /// for as long as the app ran (`becomes` below then waits in vain), and it shared
+    /// the app's group.
+    #[tokio::test]
+    async fn what_opened_a_link_is_waited_for_and_has_a_group_of_its_own() {
+        let pid = super::open_with("sleep", "1").expect("it started");
+        let pid = libc::pid_t::try_from(pid).unwrap();
+        // SAFETY: a plain system call; the program runs for a second.
+        assert_eq!(unsafe { libc::getpgid(pid) }, pid);
+        assert!(
+            crate::audio::becomes(pid, |state| state.is_none()).await,
+            "it was waited for"
+        );
+        assert_eq!(super::open_with("/nonexistent/opener", "x"), None);
+    }
 
     /// A terminal that cannot say where its cursor is, as while the event stream's reader
     /// thread waits: asking returns an error instead of the two-second wait.
