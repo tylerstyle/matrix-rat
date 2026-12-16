@@ -113,6 +113,7 @@ FORBIDDEN_DEBUG_SYMBOLS = (
     b"bench_generate_bytes",
     b"bench_decode_raw",
     b"bench_pictures",
+    b"test_crash_hook",
 )
 
 STATIC_FORBIDDEN_PATH_PREFIXES = (

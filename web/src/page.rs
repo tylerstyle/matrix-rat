@@ -110,6 +110,18 @@ pub fn format_crash_note(
     )
 }
 
+/// Validates a raw `mr.crash_note` string read from `localStorage` at startup.
+/// Returns `(valid_note, should_remove)`: when a value was present in `localStorage` but
+/// failed [`crash::CrashNote::parse`], `should_remove` is `true` so corrupt or tampered
+/// notes are cleaned up rather than lingering forever (`#19`).
+pub fn classify_stored_crash_note(raw: Option<String>) -> (Option<String>, bool) {
+    match raw {
+        None => (None, false),
+        Some(text) if crash::CrashNote::parse(&text).is_some() => (Some(text), false),
+        Some(_) => (None, true),
+    }
+}
+
 /// Minimum interval between sync nudges on return from background (`visibilitychange`,
 /// `online`, non-persisted `pageshow`), in milliseconds.
 pub const MIN_SYNC_NUDGE_INTERVAL_MS: f64 = 2000.0;
@@ -651,5 +663,31 @@ mod tests {
         assert!(!syntax_should_retry_on_reconnect(permanent));
         assert!(!syntax_should_retry_on_reconnect(SyntaxFetchState::Idle));
         assert!(!syntax_should_retry_on_reconnect(SyntaxFetchState::Loading));
+    }
+
+    #[test]
+    fn classify_stored_crash_note_keeps_valid_and_marks_corrupt_for_removal() {
+        assert_eq!(classify_stored_crash_note(None), (None, false));
+
+        let valid = format_crash_note(
+            Some("1.7.0+717c556"),
+            Some("web/src/shell.rs"),
+            Some(42),
+            Some(1_797_430_925),
+        );
+        assert_eq!(
+            classify_stored_crash_note(Some(valid.clone())),
+            (Some(valid), false)
+        );
+
+        // Corrupt / tampered / oversized value must be marked for removal (`should_remove = true`).
+        assert_eq!(
+            classify_stored_crash_note(Some("corrupt @alice:secret.org".to_owned())),
+            (None, true)
+        );
+        assert_eq!(
+            classify_stored_crash_note(Some(String::new())),
+            (None, true)
+        );
     }
 }

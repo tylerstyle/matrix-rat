@@ -83,7 +83,7 @@
          crash note (Copy/Clear wired in pure JS by tools/post_build.py so they work even
          when wasm has aborted), and a link (to load the page again) or a button ("Use here",
          when another page runs the session). Text only, put in with textContent. -->
-    <div id="overlay" hidden>
+    <div id="overlay" role="alert" hidden>
       <p id="overlay-text"></p>
       <pre id="overlay-note" hidden></pre>
       <p id="overlay-hint" hidden>Saved locally in this browser only — nothing is sent automatically. If the browser or OS closes the tab for memory, no note can be saved.</p>

@@ -77,7 +77,11 @@ pub fn start() {
 /// already.
 fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
-        STOPPED.store(true, Ordering::Relaxed);
+        // First panic wins (Finding #3): a re-entrant or secondary panic cannot overwrite
+        // the original crash note, overlay, or console location line.
+        if STOPPED.swap(true, Ordering::SeqCst) {
+            return;
+        }
         // Another page (or this one, reloaded) may run the session now.
         lock::let_go_of_all();
         let file = info.location().map(std::panic::Location::file);
@@ -96,10 +100,20 @@ fn install_panic_hook() {
             line,
             crash::now_utc_secs(),
         );
-        // Quota/private-mode safe: ignores any `localStorage` error so the hook never double-panics.
-        dom::local_set(crash::STORAGE_KEY, &note);
-        dom::show_stopped_with_note("matrix-rat stopped.", &note);
+        // Quota/private-mode safe: returns `false` on `localStorage` error so the overlay
+        // tells the user the note was not saved and to copy it now (Finding #18).
+        let saved = dom::local_set(crash::STORAGE_KEY, &note);
+        dom::show_stopped_with_note("matrix-rat stopped.", &note, saved);
         // The bar does not wait for sending to end; a waiting build is still offered.
         service_worker::on_stopped();
     }));
+}
+
+/// Opt-in headless smoke hook (`--features test-crash-hook`, forbidden in release builds
+/// by `tools/check_dist.py`) to exercise the real Wasm panic hook end-to-end with a canary
+/// payload that must never appear in `#overlay-note`, `mr.crash_note`, or the console.
+#[cfg(feature = "test-crash-hook")]
+#[wasm_bindgen]
+pub fn test_crash_hook_panic() {
+    panic!("CANARY_WASM_PANIC_SECRET @alice:secret.org /home/alice/private.key");
 }

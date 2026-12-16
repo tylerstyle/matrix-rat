@@ -326,13 +326,155 @@ LOADER_OLD_BROWSER_MSG = (
 )
 LOADER_GENERIC_ERROR_MSG = "matrix-rat could not start. Reload the page to try again."
 CRASH_NOTE_STORAGE_KEY = "mr.crash_note"
+CRASH_NOTE_HEADER = "matrix-rat crash note"
+CRASH_NOTE_SAVED_HINT = (
+    "Saved locally in this browser only — nothing is sent automatically. "
+    "If the browser or OS closes the tab for memory, no note can be saved."
+)
+CRASH_NOTE_UNSAVED_HINT = (
+    "Not saved locally in this browser — copy it now if you want to keep it. "
+    "Nothing is sent automatically."
+)
+CRASH_NOTE_VALID_PARTS = (
+    "ui",
+    "worker",
+    "serve",
+    "mcp",
+    "push-gateway",
+    "cli",
+    "doctor",
+    "web-shell",
+    "web-worker",
+    "js-trap",
+)
+CRASH_NOTE_TRAP_KINDS = (
+    "js-error",
+    "unhandled-rejection",
+    "wasm-trap",
+    "worker-error",
+    "startup-error",
+    "storage-error",
+)
 
 # Pure-JS crash-note overlay scaffold embedded in the external SHA-384 SRI loader so
 # Copy/Clear work even when Wasm has aborted, and later JS trap handlers (`H4`) can reuse
 # `window.__mrCrashOverlay` cleanly without touching inline scripts or innerHTML.
+#
+# Privacy contract for H2 and H4:
+# - `#overlay-note` and `mr.crash_note` ONLY accept strictly validated allowlisted 8-line
+#   crash notes (`isValidNote`, mirroring `engine/src/crash.rs` `CrashNote::parse`).
+# - No composer draft text (H2), raw `Error.message`, stack traces, URLs, filenames, or
+#   Matrix IDs (H4) may ever reach `#overlay` or `mr.crash_note`. H4 trap handlers must
+#   construct notes solely via `trapNote(kind)` with a closed trap kind.
+# - First crash note of a run wins (`runNoteLocked` + `#overlay[data-crash-recorded="1"]`)
+#   so a follow-up Wasm `RuntimeError: unreachable` never overwrites the exact Rust note.
 CRASH_OVERLAY_SCAFFOLD_JS = f"""const CRASH_NOTE_KEY = {json.dumps(CRASH_NOTE_STORAGE_KEY)};
+const CRASH_NOTE_HEADER = {json.dumps(CRASH_NOTE_HEADER)};
+const CRASH_NOTE_SAVED_HINT = {json.dumps(CRASH_NOTE_SAVED_HINT)};
+const CRASH_NOTE_UNSAVED_HINT = {json.dumps(CRASH_NOTE_UNSAVED_HINT)};
+const CRASH_VALID_PARTS = new Set({json.dumps(list(CRASH_NOTE_VALID_PARTS))});
+const CRASH_TRAP_KINDS = new Set({json.dumps(list(CRASH_NOTE_TRAP_KINDS))});
 const crashOverlay = (() => {{
+  const MAX_READ_BYTES = 1024;
+  const VERSION_RE = /^[A-Za-z0-9.+-]{{1,32}}$/;
+  const BUILD_RE = /^[A-Za-z0-9.+_() -]{{1,64}}$/;
+  const TARGET_RE = /^[A-Za-z0-9._-]{{1,64}}$/;
+  const WHERE_PATH_RE = /^[A-Za-z0-9._/+-]{{1,120}}$/;
+  const DIGITS_RE = /^[0-9]{{1,10}}$/;
+  const UTC_RE = /^(\\d{{4}})-(\\d{{2}})-(\\d{{2}})T(\\d{{2}}):(\\d{{2}}):(\\d{{2}})Z$/;
+  const ASCII_TEXT_RE = /^[\\x20-\\x7e\\r\\n]+$/;
   const byId = (id) => document.getElementById(id);
+  let runNoteLocked = false;
+
+  const isValidWherePath = (s) =>
+    WHERE_PATH_RE.test(s) && !s.startsWith("/") && !s.includes("..") && !s.includes("//");
+
+  const isValidWhere = (s) => {{
+    if (typeof s !== "string" || s.length === 0 || s.length > 120) return false;
+    const colon = s.indexOf(":");
+    if (colon >= 0) {{
+      return isValidWherePath(s.slice(0, colon)) && DIGITS_RE.test(s.slice(colon + 1));
+    }}
+    return isValidWherePath(s);
+  }};
+
+  const isValidWhen = (s) => {{
+    if (s === "unknown") return true;
+    const m = UTC_RE.exec(s);
+    if (!m) return false;
+    const month = Number(m[2]);
+    const day = Number(m[3]);
+    const hour = Number(m[4]);
+    const minute = Number(m[5]);
+    const second = Number(m[6]);
+    return month >= 1 && month <= 12 && day >= 1 && day <= 31 && hour <= 23 && minute <= 59 && second <= 60;
+  }};
+
+  const isValidNote = (raw) => {{
+    if (typeof raw !== "string" || raw.length === 0 || raw.length > MAX_READ_BYTES) return false;
+    if (raw.includes("\\0") || !ASCII_TEXT_RE.test(raw)) return false;
+    let trimmed = raw.endsWith("\\n") ? raw.slice(0, -1) : raw;
+    if (trimmed.endsWith("\\r")) trimmed = trimmed.slice(0, -1);
+    const lines = trimmed.split("\\n").map((l) => (l.endsWith("\\r") ? l.slice(0, -1) : l));
+    if (lines.length !== 8 || lines[0] !== CRASH_NOTE_HEADER) return false;
+    const seen = Object.create(null);
+    for (let i = 1; i < lines.length; i++) {{
+      const sep = lines[i].indexOf(": ");
+      if (sep <= 0) return false;
+      const key = lines[i].slice(0, sep);
+      const val = lines[i].slice(sep + 2);
+      if (Object.prototype.hasOwnProperty.call(seen, key)) return false;
+      seen[key] = val;
+    }}
+    return (
+      typeof seen.version === "string" && VERSION_RE.test(seen.version) &&
+      typeof seen.build === "string" && BUILD_RE.test(seen.build) &&
+      typeof seen.target === "string" && TARGET_RE.test(seen.target) &&
+      (seen.platform === "terminal" || seen.platform === "browser") &&
+      CRASH_VALID_PARTS.has(seen.part) &&
+      isValidWhere(seen.where) &&
+      isValidWhen(seen.when)
+    );
+  }};
+
+  const isCrashRecorded = () => {{
+    if (runNoteLocked) return true;
+    const overlay = byId("overlay");
+    return !!overlay && overlay.getAttribute("data-crash-recorded") === "1";
+  }};
+
+  const focusEl = (el) => {{
+    if (el && !el.hidden && typeof el.focus === "function") {{
+      try {{
+        el.focus();
+      }} catch (_) {{}}
+    }}
+  }};
+
+  const trapNote = (kind) => {{
+    const safeWhere = typeof kind === "string" && CRASH_TRAP_KINDS.has(kind) ? kind : "unknown";
+    const meta = document.querySelector('meta[name="build"]');
+    const rawBuild = meta ? (meta.getAttribute("content") || "").trim() : "";
+    const build = BUILD_RE.test(rawBuild) ? rawBuild : "unknown";
+    const rawVersion = rawBuild.split("+")[0].trim();
+    const version = VERSION_RE.test(rawVersion) ? rawVersion : "unknown";
+    let when = "unknown";
+    try {{
+      const iso = new Date().toISOString().slice(0, 19) + "Z";
+      if (isValidWhen(iso)) when = iso;
+    }} catch (_) {{}}
+    return (
+      CRASH_NOTE_HEADER + "\\n" +
+      "version: " + version + "\\n" +
+      "build: " + build + "\\n" +
+      "target: wasm32-unknown-unknown\\n" +
+      "platform: browser\\n" +
+      "part: js-trap\\n" +
+      "where: " + safeWhere + "\\n" +
+      "when: " + when + "\\n"
+    );
+  }};
+
   const hideNote = () => {{
     const note = byId("overlay-note");
     const hint = byId("overlay-hint");
@@ -342,15 +484,23 @@ const crashOverlay = (() => {{
       note.textContent = "";
       note.hidden = true;
     }}
-    if (hint) hint.hidden = true;
+    if (hint) {{
+      hint.textContent = CRASH_NOTE_SAVED_HINT;
+      hint.hidden = true;
+    }}
     if (actions) actions.hidden = true;
     if (copyBtn) copyBtn.textContent = "Copy note";
   }};
-  const showNote = (noteText) => {{
-    if (typeof noteText !== "string" || !noteText) {{
-      hideNote();
-      return;
+
+  const showNote = (noteText, saved = true) => {{
+    if (!isValidNote(noteText)) {{
+      if (!isCrashRecorded()) hideNote();
+      return false;
     }}
+    if (isCrashRecorded()) return false;
+    runNoteLocked = true;
+    const overlay = byId("overlay");
+    if (overlay) overlay.setAttribute("data-crash-recorded", "1");
     const note = byId("overlay-note");
     const hint = byId("overlay-hint");
     const actions = byId("overlay-actions");
@@ -359,12 +509,18 @@ const crashOverlay = (() => {{
       note.textContent = noteText;
       note.hidden = false;
     }}
-    if (hint) hint.hidden = false;
+    if (hint) {{
+      hint.textContent = saved === false ? CRASH_NOTE_UNSAVED_HINT : CRASH_NOTE_SAVED_HINT;
+      hint.hidden = false;
+    }}
     if (actions) actions.hidden = false;
     if (copyBtn) copyBtn.textContent = "Copy note";
+    focusEl(copyBtn);
+    return true;
   }};
+
   const saveNote = (noteText) => {{
-    if (typeof noteText !== "string" || !noteText) return false;
+    if (!isValidNote(noteText) || isCrashRecorded()) return false;
     try {{
       localStorage.setItem(CRASH_NOTE_KEY, noteText);
       return true;
@@ -372,13 +528,18 @@ const crashOverlay = (() => {{
       return false;
     }}
   }};
+
   const clearNote = () => {{
     try {{
       localStorage.removeItem(CRASH_NOTE_KEY);
     }} catch (_) {{}}
     hideNote();
+    focusEl(byId("overlay-link"));
   }};
-  const showStopped = (message, noteText) => {{
+
+  const showStopped = (message, noteText, saved = true) => {{
+    const hasNote = typeof noteText === "string" && noteText.length > 0;
+    if (hasNote && isCrashRecorded()) return false;
     const bar = byId("bar");
     const text = byId("overlay-text");
     const button = byId("overlay-button");
@@ -392,13 +553,25 @@ const crashOverlay = (() => {{
       link.setAttribute("href", location.href.split("#")[0]);
       link.hidden = false;
     }}
-    if (typeof noteText === "string" && noteText) {{
-      showNote(noteText);
-    }} else {{
-      hideNote();
-    }}
     if (overlay) overlay.hidden = false;
+    if (hasNote) {{
+      if (!showNote(noteText, saved)) {{
+        focusEl(link);
+        return false;
+      }}
+    }} else {{
+      if (!isCrashRecorded()) hideNote();
+      focusEl(link);
+    }}
+    return true;
   }};
+
+  const recordCrash = (message, noteText) => {{
+    if (!isValidNote(noteText) || isCrashRecorded()) return false;
+    const saved = saveNote(noteText);
+    return showStopped(message, noteText, saved);
+  }};
+
   const selectNote = () => {{
     const note = byId("overlay-note");
     if (!note || typeof window.getSelection !== "function") return;
@@ -412,6 +585,7 @@ const crashOverlay = (() => {{
       }}
     }} catch (_) {{}}
   }};
+
   const copyBtn = byId("overlay-copy");
   if (copyBtn) {{
     copyBtn.addEventListener("click", () => {{
@@ -445,11 +619,14 @@ const crashOverlay = (() => {{
   }}
   return Object.freeze({{
     key: CRASH_NOTE_KEY,
+    isValidNote,
+    trapNote,
     showNote,
     hideNote,
     saveNote,
     clearNote,
     showStopped,
+    recordCrash,
   }});
 }})();
 window.__mrCrashOverlay = crashOverlay;

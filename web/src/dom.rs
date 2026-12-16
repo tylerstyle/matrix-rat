@@ -90,6 +90,9 @@ pub(crate) fn show_bar(shown: bool) {
 /// Hides and clears the crash-note block on `#overlay` so non-crash overlays (e.g.
 /// "Open elsewhere" or framed refusal) never show a stale crash note.
 fn hide_overlay_crash_note() {
+    if let Some(overlay) = element("overlay") {
+        let _ = overlay.remove_attribute("data-crash-recorded");
+    }
     if let Some(note) = element("overlay-note") {
         note.set_text_content(Some(""));
         let _ = note.set_attribute("hidden", "");
@@ -137,22 +140,39 @@ pub(crate) fn show_stopped(text: &str) {
 /// Like [`show_stopped`], also revealing the sanitized local crash note (`#overlay-note`,
 /// `#overlay-hint`, `#overlay-actions`). `#overlay-copy` and `#overlay-clear` are wired in
 /// pure JS by the external loader (`tools/post_build.py`), so they continue working even
-/// after Wasm aborts.
-pub(crate) fn show_stopped_with_note(text: &str, note_text: &str) {
+/// after Wasm aborts. `saved` reflects whether `localStorage.setItem` succeeded: when
+/// `false` (quota / private mode), `#overlay-hint` tells the user to copy the note now.
+pub(crate) fn show_stopped_with_note(text: &str, note_text: &str, saved: bool) {
     show_stopped(text);
     if note_text.is_empty() {
         return;
+    }
+    if let Some(overlay) = element("overlay") {
+        let _ = overlay.set_attribute("data-crash-recorded", "1");
     }
     if let Some(note) = element("overlay-note") {
         note.set_text_content(Some(note_text));
         let _ = note.remove_attribute("hidden");
     }
+    set_text(
+        "overlay-hint",
+        if saved {
+            matrix_rat_engine::engine::crash::BROWSER_HINT
+        } else {
+            matrix_rat_engine::engine::crash::BROWSER_UNSAVED_HINT
+        },
+    );
     for id in ["overlay-hint", "overlay-actions"] {
         if let Some(el) = element(id) {
             let _ = el.remove_attribute("hidden");
         }
     }
     set_text("overlay-copy", "Copy note");
+    if let Some(copy_btn) =
+        element("overlay-copy").and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok())
+    {
+        let _ = copy_btn.focus();
+    }
 }
 
 /// The overlay's words and a button (`label`) that does `chosen`, once.
@@ -311,19 +331,21 @@ pub(crate) fn local_get(key: &str) -> Option<String> {
         .flatten()
 }
 
-/// Writes a single key to `localStorage`, silently ignoring quota, security, or private-mode
-/// refusals (panic-hook safe).
-pub(crate) fn local_set(key: &str, value: &str) {
-    if let Some(storage) = window().and_then(|w| w.local_storage().ok()).flatten() {
-        let _ = storage.set_item(key, value);
-    }
+/// Writes a single key to `localStorage`, returning `true` iff `set_item` succeeded.
+/// Never throws or panics on quota, security, or private-mode refusals (panic-hook safe).
+pub(crate) fn local_set(key: &str, value: &str) -> bool {
+    window()
+        .and_then(|w| w.local_storage().ok())
+        .flatten()
+        .is_some_and(|storage| storage.set_item(key, value).is_ok())
 }
 
-/// Removes a single key from `localStorage`, silently ignoring refusals or missing storage.
-pub(crate) fn local_remove(key: &str) {
-    if let Some(storage) = window().and_then(|w| w.local_storage().ok()).flatten() {
-        let _ = storage.remove_item(key);
-    }
+/// Removes a single key from `localStorage`, returning `true` iff `remove_item` succeeded.
+pub(crate) fn local_remove(key: &str) -> bool {
+    window()
+        .and_then(|w| w.local_storage().ok())
+        .flatten()
+        .is_some_and(|storage| storage.remove_item(key).is_ok())
 }
 
 /// The media query of a coarse primary pointer (phone / tablet touch screen).

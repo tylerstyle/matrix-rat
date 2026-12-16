@@ -17,6 +17,7 @@ pkgs.mkShell {
     gcc
     gnumake
     python3
+    nodejs
     git
     dbus
     util-linux
