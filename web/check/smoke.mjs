@@ -7417,6 +7417,15 @@ if (sessionUrl && part("session")) {
     }
   }
 
+  // C3-6: something is being written in the first page when it stops; the stopped page
+  // offers to copy it, never showing it.
+  const unsentDraft = "unsent-draft-smoke-c36";
+  secret(unsentDraft);
+  await page.key("3", "Digit3", 51, 1); // Alt-3 focus composer
+  await sleep(100);
+  await page.type(unsentDraft);
+  const unsentTyped = await page.waitText(unsentDraft, 5000);
+
   // One page runs the session: a second page of the origin (the same browser) says so
   // and offers "Use here"; taking over stops the first page, which says so.
   const second = await Page.open("second", sessionUrl, 1280, 800, "dark", page.context);
@@ -7437,6 +7446,26 @@ if (sessionUrl && part("session")) {
   ok("the first page stopped and says so, with Reload and #bar visible",
     !!stopped?.shown && stopped.text.includes("this page stopped") && stopped.linkText === "Reload" &&
     stopped.button === null && stoppedBarShown, stopped?.text ?? "no overlay");
+  const draftOffer = await page.eval(`(() => { const b = document.getElementById('overlay-draft');
+    const r = b.getBoundingClientRect(); const draft = ${JSON.stringify(unsentDraft)};
+    const stored = Object.keys(localStorage).concat(Object.keys(sessionStorage))
+      .some((k) => (localStorage.getItem(k) ?? sessionStorage.getItem(k) ?? '').includes(draft));
+    return { shown: !b.hidden, label: b.textContent, at: [r.left + r.width / 2, r.top + r.height / 2],
+      onOverlay: document.getElementById('overlay').textContent.includes(draft), stored }; })()`);
+  await send("Browser.grantPermissions", {
+    permissions: ["clipboardReadWrite", "clipboardSanitizedWrite"],
+    origin: new URL(sessionUrl).origin,
+    browserContextId: page.browserContextId,
+  });
+  await page.eval("navigator.clipboard.writeText('').then(() => true, () => false)");
+  if (draftOffer.shown) await page.click(draftOffer.at[0], draftOffer.at[1]);
+  await sleep(200);
+  const draftCopied = await page.eval("navigator.clipboard.readText().catch(() => '')");
+  ok("the stopped page offers Copy unsent draft, which copies what was being written without showing or storing it",
+    unsentTyped && draftOffer.shown && draftOffer.label === "Copy unsent draft" && !draftOffer.onOverlay &&
+      !draftOffer.stored && draftCopied === unsentDraft,
+    `typed=${unsentTyped}, shown=${draftOffer.shown}, label=${draftOffer.label}, onOverlay=${draftOffer.onOverlay}, ` +
+      `stored=${draftOffer.stored}, copied=${draftCopied === unsentDraft}`);
   const moved = await second.eval(read);
   if (moved.r?.tokens) secret(moved.r.tokens.access, moved.r.tokens.refresh);
   ok("the session went over as it was: the same device, stores and passphrase",
@@ -7450,6 +7479,14 @@ if (sessionUrl && part("session")) {
   await page.navigate(sessionUrl);
   ok("Reload on the first page, the second gone: the session runs there again",
     (await page.waitFor(synced, "the session back in the first page", 60000)) && (await afterStart(page, "alice")));
+  // The draft written before the stop was stored and came back: it goes, so that what
+  // follows starts with an empty composer.
+  if (await page.waitText(unsentDraft, 5000)) {
+    await page.key("3", "Digit3", 51, 1); // Alt-3 focus composer
+    await sleep(100);
+    await page.key("c", "KeyC", 67, 2); // Ctrl-C clears the composer
+    await sleep(1600);
+  }
 
   // A soft logout's mark (as mark_soft_logout writes it): the next start asks to log in
   // again, and the same device and stores are kept.

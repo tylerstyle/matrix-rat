@@ -317,8 +317,11 @@ before the colon of someone in the open room, as long as only one person fits; p
 from the `@` completions always does.
 
 Unsent text stays with its room or thread and is still there after a restart (it is kept
-in the encrypted session store; if the store refuses it, you are told, and it is kept and
-tried again). A reply comes back as its text, without what it answered.
+in the encrypted session store, a second after you stop typing; if the store refuses it,
+you are told, and it is kept and tried again). A crash of the terminal app stores what
+you were writing before it ends; a browser page that stops (a crash, or another tab taking
+over) offers **Copy unsent draft**, which puts what you were writing on the clipboard
+without showing it. A reply comes back as its text, without what it answered.
 A message you send stays stored that way until it is in the send queue, which keeps it
 across a restart too; one that could not get there (no connection, the message it answers
 could not be fetched) comes back into the composer, above anything written since, with

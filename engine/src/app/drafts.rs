@@ -17,9 +17,10 @@ use crate::matrix::MatrixCmd;
 use crate::model::RoomKind;
 use crate::time::Instant;
 
-/// How long nothing must be typed before the draft is saved, so that a crash or a
-/// kill loses little.
-pub(super) const IDLE: Duration = Duration::from_secs(3);
+/// How long nothing must be typed before the draft is saved, so that a crash, a kill
+/// or a closed tab loses little: at most what was typed in the last second. (A write
+/// to the store costs little next to that; it was 3 s.)
+pub(super) const IDLE: Duration = Duration::from_secs(1);
 
 /// How often the user is told at most that a draft could not be stored (it is tried
 /// again after each pause meanwhile).
@@ -1229,6 +1230,20 @@ mod tests {
         type_text(&mut app, "d");
         app.save_idle_draft(Duration::ZERO);
         assert_eq!(saves(&mut commands), ["!a=abcd"]);
+    }
+
+    /// C3-6: a pause of a second and a half in typing is enough for the tick to store
+    /// the draft, so that a crash, a kill or a closed tab loses little. Before, it took
+    /// three seconds.
+    #[test]
+    fn a_second_without_typing_stores_the_draft() {
+        let (mut app, mut commands) = connected();
+        type_text(&mut app, "abc");
+        app.on_tick();
+        assert_eq!(saves(&mut commands), Vec::<String>::new());
+        app.drafts.changed = Some(Instant::now() - Duration::from_millis(1500));
+        app.on_tick();
+        assert_eq!(saves(&mut commands), ["!a=abc"]);
     }
 
     /// The worker says the send queue holds the message sent last.

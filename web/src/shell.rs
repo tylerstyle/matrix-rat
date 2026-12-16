@@ -2101,6 +2101,8 @@ impl Shell {
             let scheme_colors = (theme_update.is_none() && self.scheme_changed.replace(false))
                 .then(|| app.page_colors());
             let next_text_size = app.text_size();
+            // For the stopped page's "Copy unsent draft".
+            crate::unsent::mirror(app.composer_text());
             let text_size_update = (self.text_size.get() != next_text_size).then(|| {
                 self.text_size.set(next_text_size);
                 next_text_size

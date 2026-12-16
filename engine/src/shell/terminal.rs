@@ -38,7 +38,7 @@ use crossterm::terminal::{
     SetTitle, disable_raw_mode, enable_raw_mode,
 };
 use crossterm::{execute, queue};
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use ratatui::Terminal;
 use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::layout::Rect;
@@ -175,6 +175,9 @@ const PROGRESSIVE_DRAW_WAIT: Duration = Duration::from_millis(8);
 /// At quit, how long the worker's answer to a message sent a moment ago is waited for
 /// (it normally takes a few milliseconds: the message is written to the send queue).
 const TEXT_ANSWER_WAIT: Duration = Duration::from_secs(2);
+/// After a panic of the interface, how long the worker is given to store the draft
+/// before the app ends.
+const PANIC_SAVE_WAIT: Duration = Duration::from_secs(2);
 
 static RAW: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -967,8 +970,9 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     // An error ends the loop, not the function: what runs after it (players stopped,
     // the worker shut down cleanly) runs for an error too, and the error is returned
     // then. Returned at once, it dropped the runtime under the worker, whose store
-    // write in flight was cancelled; matrix-sdk-sqlite panics over that.
-    let outcome = async {
+    // write in flight was cancelled; matrix-sdk-sqlite panics over that. A panic ends
+    // the app, but not before the draft is saved (see `save_draft_after_panic`).
+    let outcome = catching_panic(async {
         while !app.should_quit() {
             // What the app asked of the desktop, as soon as it asked.
             if let Some(cleared) = carry_out(
@@ -1215,11 +1219,18 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
             }
         }
         Ok::<(), anyhow::Error>(())
-    }
+    })
     .await;
     // A clipboard tool (or ffmpeg asked what it can do) that still runs, on a blocking
     // thread the runtime would wait for at its end, is killed now.
     crate::clipboard::stop_tools();
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(panic) => {
+            save_draft_after_panic(&mut app, matrix.as_ref(), PANIC_SAVE_WAIT).await;
+            std::panic::resume_unwind(panic);
+        }
+    };
     flush_images(&mut app, true);
     // What plays stops with the app, and its file goes; a player that does not end in
     // time is killed as its task is dropped.
@@ -1273,6 +1284,26 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     crate::clipboard::remove_leftovers(&paths.compose_dir());
     crate::editor::remove_leftovers(&paths.compose_dir());
     outcome
+}
+
+/// Runs the interface's loop, catching a panic in it for [`save_draft_after_panic`].
+async fn catching_panic<T>(app_loop: impl Future<Output = T>) -> std::thread::Result<T> {
+    std::panic::AssertUnwindSafe(app_loop).catch_unwind().await
+}
+
+/// The interface's loop panicked: the hook has handed the terminal back and printed the
+/// panic. What was being written goes to the worker, which still runs, and the worker
+/// is given up to `wait` to store it before the app ends (a draft is otherwise saved
+/// only after a pause in typing).
+async fn save_draft_after_panic(
+    app: &mut App,
+    matrix: Option<&matrix::MatrixHandle>,
+    wait: Duration,
+) {
+    app.shut_down_worker();
+    if let Some(matrix) = matrix {
+        let _ = rt::timeout(wait, matrix.stopped()).await;
+    }
 }
 
 /// At quit: a message sent a moment ago is still the stored draft until the worker says
@@ -2022,6 +2053,52 @@ mod tests {
         super::apply_input_queue(&mut pending, &mut app);
         assert!(pending.is_empty());
         assert_eq!(app.composer.text(), "draftab");
+    }
+
+    /// C3-6: a panic in the interface's loop is caught long enough to send what was
+    /// being written to the worker, then the order to stop. Before, the panic ended the
+    /// app with only what the last pause in typing had saved.
+    #[tokio::test]
+    async fn a_panic_in_the_loop_still_saves_the_draft() {
+        use std::time::Duration;
+
+        use crate::action::{Action, Pane};
+        use crate::app::App;
+        use crate::config::Config;
+        use crate::matrix::{MatrixCmd, MatrixHandle};
+        use crate::model::{Room, RoomKind};
+        use crate::probes::TestProbes;
+        use crate::theme::ColorScheme;
+
+        let (handle, mut commands) = MatrixHandle::for_test();
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(TestProbes::default()),
+            Some(handle.clone()),
+            ColorScheme::Dark,
+        );
+        app.rooms = vec![Room::new("!a", "Alpha", RoomKind::Room)];
+        app.active = 0;
+        app.perform(Action::Focus(Pane::Composer));
+        app.composer.insert("typed a moment ago");
+        let caught = super::catching_panic(async {
+            if app.composer.text().starts_with("typed") {
+                panic!("the interface broke");
+            }
+        })
+        .await;
+        assert!(caught.is_err());
+        super::save_draft_after_panic(&mut app, Some(&handle), Duration::from_millis(20)).await;
+        let mut said = Vec::new();
+        while let Ok(command) = commands.try_recv() {
+            match command {
+                MatrixCmd::SaveDraft { text, .. } => said.push(text),
+                MatrixCmd::Shutdown => said.push("shutdown".to_owned()),
+                _ => {}
+            }
+        }
+        assert_eq!(said, ["typed a moment ago", "shutdown"]);
     }
 
     /// C3-2 at quit: the answer to a message sent a moment ago is waited for, so that
