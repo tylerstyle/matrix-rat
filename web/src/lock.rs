@@ -747,14 +747,16 @@ fn random_tab_id() -> String {
     tab_lock::format_tab_id(bytes)
 }
 
+type EventListenerSlot = RefCell<Option<Closure<dyn FnMut(Event)>>>;
+
 enum PeerTransport {
     Broadcast {
         channel: BroadcastChannel,
-        on_msg: RefCell<Option<Closure<dyn FnMut(Event)>>>,
+        on_msg: EventListenerSlot,
     },
     Storage {
         window: Window,
-        on_storage: RefCell<Option<Closure<dyn FnMut(Event)>>>,
+        on_storage: EventListenerSlot,
     },
 }
 
