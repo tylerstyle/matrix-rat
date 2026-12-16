@@ -919,6 +919,11 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     // files of an editor open when it was killed.
     crate::clipboard::remove_leftovers(&paths.compose_dir());
     crate::editor::remove_leftovers(&paths.compose_dir());
+    // And what a download or an archive being written left in the download folder: a
+    // hidden, decrypted `.part` of a run that was killed (`files::remove_leftovers`).
+    if !demo {
+        crate::files::remove_leftovers(&app.download_dir());
+    }
     app.set_audio_dir(paths.audio_dir());
     // The demo keeps no notes in a file, as it writes no settings.
     if !demo {
