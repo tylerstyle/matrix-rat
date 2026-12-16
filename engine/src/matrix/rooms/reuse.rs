@@ -677,6 +677,7 @@ impl Stage {
     /// and another that the server refuses.
     async fn send(&mut self) {
         self.begin();
+        let before = Zone::Local.now().date();
         let content = RoomMessageEventContent::text_plain("on its way");
         self.timeline.send(content.into()).await.unwrap();
         self.until("sent", |items| {
@@ -688,6 +689,21 @@ impl Stage {
             })
         })
         .await;
+        // Ours, before the server's copy is back: dated as it was written, by this
+        // machine's clock. So it shows the time only that day, and, waiting past
+        // midnight (offline, say), the date it was written on.
+        let after = Zone::Local.now().date();
+        let echo = self
+            .messages
+            .iter()
+            .find(|m| m.body == "on its way")
+            .expect("our message, before the server's copy");
+        assert!(
+            echo.date
+                .is_some_and(|date| date == before || date == after),
+            "the date of our message as it goes out"
+        );
+        let echo_date = echo.date;
         // The message as the server has it.
         let txn = self
             .server
@@ -709,6 +725,14 @@ impl Stage {
             event(items, SENT).is_some_and(|event| !event.is_local_echo())
         })
         .await;
+        // The server's copy: dated by the server's time (a day in the past here).
+        let back = self.message(SENT).expect("the server's copy");
+        assert_eq!(back.sent_at, Some(self.clock));
+        assert_eq!(
+            back.date,
+            Zone::Local.at_millis(self.clock).map(|at| at.date())
+        );
+        assert_ne!(back.date, echo_date, "dated anew by the server's copy");
         assert_eq!(
             self.message(SENT).map(|m| m.state),
             Some(crate::model::SendState::Sent)

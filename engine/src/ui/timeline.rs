@@ -4594,6 +4594,40 @@ mod tests {
         );
     }
 
+    /// Ours, waiting to go out (offline, say) since before midnight: the SDK dates it
+    /// when it was written, so it shows the time only that day, and the date once the
+    /// day is over; the server's copy, once back, is dated by the server's time.
+    #[test]
+    fn a_message_waiting_to_go_out_over_midnight_is_dated_when_it_was_written() {
+        use crate::dates::DateStyle;
+        use crate::model::ItemRef;
+        let tomorrow = TODAY.tomorrow().unwrap();
+        let mut echo = dated("alice", "23:59", TODAY, "sent offline");
+        echo.state = SendState::Sending;
+        echo.item = Some(ItemRef::Transaction("t1".into()));
+        let mut room = demo_rooms().remove(0);
+        room.messages = vec![echo];
+        let line = |rows: &[String]| {
+            rows.iter()
+                .find(|row| row.starts_with('─'))
+                .cloned()
+                .unwrap_or_default()
+        };
+        let rows = dated_rows(&room, 60, on(TODAY, DateStyle::DayMonth));
+        assert_eq!(header_rows(&rows), ["● alice  23:59"], "{rows:#?}");
+        assert!(line(&rows).contains(" Today "), "{rows:#?}");
+        let rows = dated_rows(&room, 60, on(tomorrow, DateStyle::DayMonth));
+        assert_eq!(header_rows(&rows), ["● alice  23:59 - 16 Dec"], "{rows:#?}");
+        assert!(line(&rows).contains(" Yesterday "), "{rows:#?}");
+        // The server's copy took its place, sent at five past.
+        let mut sent = dated("alice", "00:05", tomorrow, "sent offline");
+        sent.item = Some(ItemRef::Event("$sent".into()));
+        room.messages = vec![sent];
+        let rows = dated_rows(&room, 60, on(tomorrow, DateStyle::DayMonth));
+        assert_eq!(header_rows(&rows), ["● alice  00:05"], "{rows:#?}");
+        assert!(line(&rows).contains(" Today "), "{rows:#?}");
+    }
+
     #[test]
     fn each_date_style_writes_the_headers_its_own_way() {
         use crate::dates::DateStyle;
