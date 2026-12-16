@@ -498,7 +498,14 @@ fn open_with(program: &str, target: &str) -> Option<u32> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0);
-    let mut child = tokio::process::Command::from(command).spawn().ok()?;
+    let mut child = match tokio::process::Command::from(command).spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            // The kind only: not the program, nor what was to be opened.
+            tracing::debug!(why = %crate::logsafe::kind(&err), "could not open a link or a file");
+            return None;
+        }
+    };
     let id = child.id();
     crate::rt::spawn(async move {
         let _ = child.wait().await;
