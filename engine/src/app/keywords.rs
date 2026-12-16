@@ -28,6 +28,17 @@ impl App {
         self.send_matrix(MatrixCmd::Keywords(KeywordsCmd::Watch(Some(watch))));
     }
 
+    /// Re-issues the active notification keywords watch after a session/worker restart.
+    pub(super) fn reissue_keywords_watch(&mut self) {
+        if !matches!(self.modal, Some(Modal::Keywords(_))) || self.matrix.is_none() {
+            return;
+        }
+        self.keywords.next_watch += 1;
+        let watch = self.keywords.next_watch;
+        self.keywords.watch = Some(watch);
+        self.send_matrix(MatrixCmd::Keywords(KeywordsCmd::Watch(Some(watch))));
+    }
+
     /// Called a few times a second: tells the worker to stop watching once the popup
     /// is closed (popups close in many places).
     pub(super) fn keywords_watch(&mut self) {

@@ -3321,6 +3321,175 @@ impl App {
         }
     }
 
+    /// Clears all in-flight worker request guards and modal busy flags while preserving
+    /// user-visible UI state (`composer`, `drafts`, `rooms`, `active`, `threads`, open
+    /// modals). Shared by both session restart (`A4-4`) and worker crash recovery (`A4-1`).
+    pub(crate) fn clear_in_flight_for_restart(&mut self) {
+        self.saving.clear();
+        self.confirm_large = None;
+        self.timeline.loading_older = false;
+        self.timeline.loading_newer = false;
+        self.timeline.want_newer = false;
+        self.timeline.generation = None;
+        self.pending_jump = None;
+        self.pending_date_jump = None;
+        self.attach.clear_handed();
+        self.sweep_attachments();
+        self.big_uploads.clear();
+        self.forget_collections();
+        self.devices.recovery_request = None;
+        self.devices.leave_asked = None;
+        self.devices.leaving_anyway = false;
+        self.devices.retried.clear();
+        self.verify.setting_up = false;
+        self.verify.flow = None;
+        self.identities.pending.clear();
+        self.identities.watch = None;
+        self.keywords.watch = None;
+        self.devices.watch = None;
+        self.push.reset_session();
+        self.bookmarks.waiting.clear();
+
+        if let Some(modal) = &mut self.modal {
+            match modal {
+                Modal::Recovery(form) => {
+                    form.busy = false;
+                }
+                Modal::New(popup) => {
+                    popup.busy = None;
+                }
+                Modal::RoomInfo(popup) => {
+                    popup.busy = None;
+                    popup.pending = None;
+                }
+                Modal::UserInfo(popup) => {
+                    popup.loading = false;
+                    popup.busy = None;
+                    popup.pending = None;
+                }
+                Modal::OwnProfile(popup) => {
+                    popup.busy = None;
+                    popup.pending = None;
+                }
+                Modal::Sessions(popup) => match &mut popup.stage {
+                    crate::devices::SessionStage::List => {}
+                    crate::devices::SessionStage::Rename(rename) => {
+                        rename.request = None;
+                    }
+                    crate::devices::SessionStage::SignOut(sign_out) => {
+                        sign_out.request = None;
+                    }
+                },
+                Modal::Keys(popup) => match &mut popup.stage {
+                    crate::devices::KeysStage::Status => {}
+                    crate::devices::KeysStage::Export(form) => {
+                        form.request = None;
+                    }
+                    crate::devices::KeysStage::Import(form) => {
+                        form.request = None;
+                    }
+                    crate::devices::KeysStage::SetUp(form) => {
+                        form.request = None;
+                    }
+                    crate::devices::KeysStage::Key(shown) => {
+                        if let Some(save) = &mut shown.save {
+                            save.request = None;
+                        }
+                    }
+                },
+                Modal::Keywords(popup) => {
+                    popup.pending = None;
+                }
+                Modal::Pinned(popup) => {
+                    popup.loading = false;
+                }
+                Modal::Threads(popup) => {
+                    if popup.load == crate::modal::ThreadsLoad::Loading {
+                        popup.load = crate::modal::ThreadsLoad::More;
+                        popup.asked = None;
+                    }
+                }
+                Modal::Collect(crate::app::collect::Popup::Archive(popup)) => {
+                    if matches!(
+                        popup.stage,
+                        crate::app::collect::ArchiveStage::Running { .. }
+                    ) {
+                        popup.stage = crate::app::collect::ArchiveStage::Failed(
+                            "The connection restarted before the archive finished.".to_owned(),
+                        );
+                    }
+                }
+                Modal::Collect(crate::app::collect::Popup::CatchUp(popup)) => {
+                    if matches!(
+                        popup.stage,
+                        crate::app::collect::CatchUpStage::Collecting { .. }
+                    ) {
+                        popup.stage = crate::app::collect::CatchUpStage::Failed(
+                            "The connection restarted before messages finished loading.".to_owned(),
+                        );
+                    }
+                }
+                Modal::Login(_)
+                | Modal::Emoji(_)
+                | Modal::Settings(_)
+                | Modal::Verify(_)
+                | Modal::Search(_)
+                | Modal::Palette(_)
+                | Modal::GlobalSearch(_)
+                | Modal::Menu(_)
+                | Modal::Keybinds(_)
+                | Modal::IgnoredUsers(_)
+                | Modal::Report(_)
+                | Modal::ReasonConfirm(_)
+                | Modal::PollForm(_)
+                | Modal::PollVote(_)
+                | Modal::Stickers(_)
+                | Modal::Details(_)
+                | Modal::Identities(_)
+                | Modal::Doctor(_)
+                | Modal::CrashNote(_)
+                | Modal::Saved(_)
+                | Modal::Gallery(_)
+                | Modal::Toast(_) => {}
+            }
+        }
+    }
+
+    /// Re-opens the active room/thread with a fresh generation and re-issues active modal
+    /// watches (`Devices`, `Manage`, `Keywords`, `Identity`) after a session or worker
+    /// restart (`A4-4`, `A4-1`).
+    fn resume_after_restart(&mut self) {
+        if !self.chat_closed && self.room().is_some_and(|room| !room.is_pending()) {
+            if let Some(root) = self.threads.open_root().map(str::to_owned) {
+                self.generation = self.allocate_gen();
+                if let Some(room_id) = self.room_id() {
+                    self.send_matrix(MatrixCmd::OpenThread {
+                        room_id,
+                        root,
+                        generation: self.generation,
+                    });
+                }
+                self.follow_room_emotes();
+            } else {
+                self.request_timeline();
+            }
+        }
+        match &self.modal {
+            Some(Modal::Sessions(_) | Modal::Keys(_)) => {
+                self.devices_watch_begin();
+            }
+            Some(Modal::RoomInfo(popup)) => {
+                let room_id = popup.room_id.clone();
+                self.manage(crate::matrix::ManageCmd::Info { room_id });
+            }
+            Some(Modal::Keywords(_)) => {
+                self.reissue_keywords_watch();
+            }
+            _ => {}
+        }
+        self.identity_watch();
+    }
+
     /// Nothing of a previous session may linger behind the login form.
     pub(crate) fn reset_session(&mut self) {
         // The sound and video belong to a room of the session, and so does a recording.
@@ -6056,23 +6225,32 @@ impl App {
                 }
             }
             MatrixEvent::LoggedIn { user_id } => {
+                let restarted = self.user_id.is_some();
+                if restarted {
+                    self.clear_in_flight_for_restart();
+                }
                 if matches!(self.modal, Some(Modal::Login(_))) {
                     self.modal = None;
                 }
-                if self.bookmarks.stored {
-                    self.load_saved(&user_id);
-                    self.recent_emoji =
-                        crate::emoji::RecentEmoji::load(self.storage.as_ref(), &user_id);
-                } else {
-                    self.recent_emoji = crate::emoji::RecentEmoji::for_owner(&user_id);
+                if !restarted {
+                    if self.bookmarks.stored {
+                        self.load_saved(&user_id);
+                        self.recent_emoji =
+                            crate::emoji::RecentEmoji::load(self.storage.as_ref(), &user_id);
+                    } else {
+                        self.recent_emoji = crate::emoji::RecentEmoji::for_owner(&user_id);
+                    }
+                    self.load_notes(&user_id);
                 }
-                self.load_notes(&user_id);
                 self.user_id = Some(user_id);
                 self.send_matrix(MatrixCmd::Previews(self.room_previews));
                 self.logged_out = false;
                 self.session_started = Some(Instant::now());
                 self.unread.session_begins();
                 self.discover_push();
+                if restarted {
+                    self.resume_after_restart();
+                }
                 self.maybe_open_startup_target();
             }
             MatrixEvent::CaughtUp => self.unread.caught_up(),
@@ -16242,6 +16420,158 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         }));
         assert_eq!(palette_scroll(&app), 3);
+    }
+
+    /// A4-4: When the worker restarts a session (emitting `Error` then a second
+    /// `LoggedIn` + `Rooms`), `App` clears all in-flight request guards and modal busy
+    /// flags, preserves composer drafts and open rooms, emits a fresh `OpenRoom` with a
+    /// bumped generation, and re-issues active modal watches (`Manage`, `Devices`,
+    /// `Keywords`, `Identity`).
+    #[test]
+    fn session_restart_clears_in_flight_guards_reopens_room_and_reissues_watches() {
+        let (handle, mut cmds) = MatrixHandle::for_test();
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            test_probes(),
+            Some(handle),
+            ColorScheme::Dark,
+        );
+
+        let room_summary = |id: &str, encrypted: bool| crate::matrix::RoomSummary {
+            id: id.to_owned(),
+            name: "Room A".to_owned(),
+            category: crate::matrix::RoomCategory::Room,
+            notifications: 0,
+            preview: None,
+            server_notifications: 0,
+            mention: false,
+            mentions: 0,
+            unread: false,
+            marked_unread: false,
+            avatar: None,
+            alias: None,
+            direct: false,
+            muted: false,
+            encrypted,
+            call_participants: 0,
+            lineage: Default::default(),
+        };
+
+        // Initial login and open encrypted room `!a:x`.
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        app.on_matrix(MatrixEvent::Rooms(vec![room_summary("!a:x", true)]));
+        app.identity_watch();
+        let gen_before = app.generation;
+
+        // Type an unsent draft and wedge every in-flight guard + open a busy RoomInfo modal.
+        app.composer.set_text("unsent draft text");
+        app.saving.insert("file-key".to_owned());
+        app.timeline.loading_older = true;
+        app.timeline.loading_newer = true;
+        app.pending_jump = Some(crate::app::global_search::PendingJump {
+            room_id: "!a:x".to_owned(),
+            event_id: "$e1".to_owned(),
+            thread_root: None,
+            generation: 99,
+        });
+        app.devices.recovery_request = Some(7);
+        app.verify.setting_up = true;
+        app.open_archive();
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.archive_runs(), "archive guard should be armed");
+        // Switch modal to a busy RoomInfo for `!a:x`.
+        let mut info = crate::manage::InfoPopup::new("!a:x", "Room A", RoomKind::Room);
+        info.busy = Some("Saving…");
+        app.open_modal(Modal::RoomInfo(Box::new(info)));
+        while cmds.try_recv().is_ok() {}
+
+        // Session error followed by second LoggedIn + Rooms.
+        app.on_matrix(MatrixEvent::Error("temporary failure".to_owned()));
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        app.on_matrix(MatrixEvent::Rooms(vec![room_summary("!a:x", true)]));
+
+        // Every in-flight guard cleared, draft preserved.
+        assert!(app.saving.is_empty());
+        assert!(!app.timeline.loading_older);
+        assert!(!app.timeline.loading_newer);
+        assert!(app.pending_jump.is_none());
+        assert!(!app.archive_runs());
+        assert!(app.devices.recovery_request.is_none());
+        assert!(!app.verify.setting_up);
+        assert_eq!(app.composer.text(), "unsent draft text");
+        assert!(app.generation > gen_before);
+        match &app.modal {
+            Some(Modal::RoomInfo(popup)) => assert!(popup.busy.is_none()),
+            other => panic!("expected RoomInfo modal preserved without busy, got {other:?}"),
+        }
+
+        let mut emitted = Vec::new();
+        while let Ok(cmd) = cmds.try_recv() {
+            emitted.push(cmd);
+        }
+        assert!(
+            emitted.iter().any(|c| matches!(
+                c,
+                MatrixCmd::OpenRoom { room_id, generation }
+                    if room_id == "!a:x" && *generation == app.generation
+            )),
+            "expected fresh OpenRoom for !a:x on restart: {emitted:?}"
+        );
+        assert!(
+            emitted.iter().any(|c| matches!(
+                c,
+                MatrixCmd::Manage(crate::matrix::ManageCmd::Info { room_id }) if room_id == "!a:x"
+            )),
+            "expected ManageCmd::Info watch re-issued on restart: {emitted:?}"
+        );
+        assert!(
+            emitted.iter().any(|c| matches!(
+                c,
+                MatrixCmd::Identity(crate::matrix::IdentityCmd::Watch(Some(w)))
+                    if w.room_id == "!a:x"
+            )),
+            "expected IdentityCmd::Watch re-issued on restart: {emitted:?}"
+        );
+
+        // Also verify Devices and Keywords modal watches re-issue on restart.
+        app.open_modal(Modal::Sessions(Box::default()));
+        while cmds.try_recv().is_ok() {}
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        let mut dev_cmds = Vec::new();
+        while let Ok(cmd) = cmds.try_recv() {
+            dev_cmds.push(cmd);
+        }
+        assert!(
+            dev_cmds.iter().any(|c| matches!(
+                c,
+                MatrixCmd::Devices(crate::matrix::DevicesCmd::Watch(Some(_)))
+            )),
+            "expected DevicesCmd::Watch re-issued on restart: {dev_cmds:?}"
+        );
+
+        app.open_modal(Modal::Keywords(crate::keywords::KeywordsPopup::new(None)));
+        while cmds.try_recv().is_ok() {}
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        let mut kw_cmds = Vec::new();
+        while let Ok(cmd) = cmds.try_recv() {
+            kw_cmds.push(cmd);
+        }
+        assert!(
+            kw_cmds.iter().any(|c| matches!(
+                c,
+                MatrixCmd::Keywords(crate::matrix::KeywordsCmd::Watch(Some(_)))
+            )),
+            "expected KeywordsCmd::Watch re-issued on restart: {kw_cmds:?}"
+        );
     }
 }
 

@@ -2550,17 +2550,41 @@ impl Worker {
             Err(err) => {
                 tracing::error!(why = %crate::logsafe::kind_any(&err), "session failed");
                 self.emit(MatrixEvent::Error(format!("{err:#}")));
-                end_session(&self.paths, active).await;
                 // Keep the session on disk: this may be a temporary problem.
-                // Try again shortly, unless told to stop first.
+                // Try again shortly, unless told to stop or log out first (`A4-4`). The
+                // session is closed once that is known, and always before its stores are
+                // touched again: for good before a logout deletes them, as at any logout.
                 if is_browser_panic_abandoned_any() {
+                    drop(active);
                     return false;
                 }
-                let pause = Duration::from_secs(5);
-                if !wait_to_try_again(&mut self.commands, &self.events, &mut self.options, pause)
-                    .await
+                match wait_session_error_retry(
+                    &mut self.commands,
+                    &mut self.options.search_history,
+                    &self.events,
+                    Duration::from_secs(5),
+                )
+                .await
                 {
-                    return false;
+                    ErrorRetryAction::Retry => end_session(&self.paths, active).await,
+                    ErrorRetryAction::Shutdown => {
+                        end_session(&self.paths, active).await;
+                        return false;
+                    }
+                    ErrorRetryAction::Abandon => {
+                        drop(active);
+                        return false;
+                    }
+                    ErrorRetryAction::Logout => {
+                        let target = active.target.clone();
+                        end_session_for_good(&self.paths, active).await;
+                        session::clear(&self.paths, Some(&target)).await;
+                        keep_note_over_reload(auth::LOGGED_OUT_UNTOLD);
+                        self.emit(MatrixEvent::LoggedOut);
+                        *pending = Some(PendingAuth::Fresh {
+                            reason: Some(auth::LOGGED_OUT_UNTOLD.to_owned()),
+                        });
+                    }
                 }
             }
         }
@@ -2856,27 +2880,12 @@ impl Worker {
             .user_id()
             .ok_or_else(|| anyhow!("logged in without a user id"))?
             .to_string();
-        self.emit(MatrixEvent::LoggedIn {
-            user_id: user_id.clone(),
-        });
-        // What a logout would delete besides this session, for its confirmation.
-        let earlier = session::own_earlier_stores(&self.paths, &user_id).await;
-        self.emit(MatrixEvent::EarlierStores(earlier));
-        if let Some(notice) = post_notice {
-            self.emit(MatrixEvent::ActionFailed(notice));
-        }
-        self.emit(MatrixEvent::Sync(SyncStatus::Connecting));
 
         // Refreshed tokens replace the old ones on the server at once, so they must
         // reach the disk at once too: a session file with a used-up refresh token logs
         // the user out at the next start. Listening begins before the first request
         // (the very first sync usually refreshes), in a task of its own so that no slow
         // step of the main loop can delay a save.
-        let ignore_tracker =
-            safety::IgnoreTracker::start(client.clone(), self.events.clone()).await;
-        let mut ignored = ignore_tracker.subscribe();
-        let _notices =
-            notify::watch(client, self.events.clone(), ignored.clone(), left.clone()).await;
         let mut session_changes = client.subscribe_to_session_changes();
         let mut session_open = true;
         // Supervised in a set that aborts on drop: it holds the client, and a session
@@ -2951,23 +2960,6 @@ impl Worker {
                 .sdk_context("could not set up sync")?,
         );
         let mut sync_ops = SyncOpRunner::default();
-        let mut searcher = search::Searcher::new(
-            client.clone(),
-            self.events.clone(),
-            ignored.clone(),
-            left.clone(),
-        );
-        let mut user_searcher =
-            safety::UserSearcher::new(client.clone(), self.events.clone(), ignored.clone());
-        let mut dir_searcher =
-            directory::DirectorySearcher::new(client.clone(), self.events.clone(), left.clone());
-        // Three months of history for search; it starts once the room list is in.
-        let mut history = search_history::SearchHistory::new(
-            client.clone(),
-            self.events.clone(),
-            self.options.search_history,
-            Some(self.paths.search_dir()),
-        );
         // When the sync is started again after it failed, and what the bar says meanwhile.
         let mut retry = sync_retry::Retry::default();
         // Its last failure, as the app was told.
@@ -3000,6 +2992,43 @@ impl Worker {
         // Nothing is emitted until a filter is set.
         controller.set_filter(Box::new(new_filter_non_left()));
         pin_mut!(entries);
+
+        // Emit `LoggedIn` only after `SyncService::build()` and `all_rooms()` both
+        // succeeded so an early setup failure never falsely tells `App` it logged in
+        // (`A4-4`).
+        self.emit(MatrixEvent::LoggedIn {
+            user_id: user_id.clone(),
+        });
+        // What a logout would delete besides this session, for its confirmation.
+        let earlier = session::own_earlier_stores(&self.paths, &user_id).await;
+        self.emit(MatrixEvent::EarlierStores(earlier));
+        if let Some(notice) = post_notice {
+            self.emit(MatrixEvent::ActionFailed(notice));
+        }
+        self.emit(MatrixEvent::Sync(SyncStatus::Connecting));
+
+        let ignore_tracker =
+            safety::IgnoreTracker::start(client.clone(), self.events.clone()).await;
+        let mut ignored = ignore_tracker.subscribe();
+        let _notices =
+            notify::watch(client, self.events.clone(), ignored.clone(), left.clone()).await;
+        let mut searcher = search::Searcher::new(
+            client.clone(),
+            self.events.clone(),
+            ignored.clone(),
+            left.clone(),
+        );
+        let mut user_searcher =
+            safety::UserSearcher::new(client.clone(), self.events.clone(), ignored.clone());
+        let mut dir_searcher =
+            directory::DirectorySearcher::new(client.clone(), self.events.clone(), left.clone());
+        // Three months of history for search; it starts once the room list is in.
+        let mut history = search_history::SearchHistory::new(
+            client.clone(),
+            self.events.clone(),
+            self.options.search_history,
+            Some(self.paths.search_dir()),
+        );
 
         // The service may already be running. `get` leaves the state unseen, so the loop
         // still checks it. One that failed at once is the loop's to tell (as offline, if it
@@ -3975,6 +4004,48 @@ impl Worker {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ErrorRetryAction {
+    Retry,
+    Shutdown,
+    /// The browser's page gave the worker up (a panic, a trap, a takeover): nothing more
+    /// is written.
+    Abandon,
+    Logout,
+}
+
+/// Waits `delay` before retrying a failed session while still honoring `Shutdown`,
+/// `Logout`, and `SearchHistory` updates immediately (`A4-4`).
+async fn wait_session_error_retry(
+    commands: &mut UnboundedReceiver<MatrixCmd>,
+    search_history: &mut bool,
+    events: &UnboundedSender<MatrixEvent>,
+    delay: Duration,
+) -> ErrorRetryAction {
+    let retry = rt::sleep(delay);
+    tokio::pin!(retry);
+    loop {
+        tokio::select! {
+            biased;
+            () = wait_panic_abandon() => return ErrorRetryAction::Abandon,
+            _ = &mut retry => return ErrorRetryAction::Retry,
+            command = commands.recv() => match command {
+                Some(MatrixCmd::Abandon) => return ErrorRetryAction::Abandon,
+                Some(MatrixCmd::Shutdown) | None => return ErrorRetryAction::Shutdown,
+                Some(MatrixCmd::Logout) => return ErrorRetryAction::Logout,
+                Some(MatrixCmd::SearchHistory { enabled }) => {
+                    *search_history = enabled;
+                }
+                // A message or files have no session to go in: answered at once as not
+                // sent, so that they go back to their conversation.
+                Some(command) => {
+                    refuse_send(events, &command, NOT_CONNECTED);
+                }
+            },
+        }
+    }
+}
+
 /// Timeout budgets for off-loop `SyncService` control operations (`A4-8`).
 const SYNC_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 const SYNC_START_TIMEOUT: Duration = Duration::from_secs(5);
@@ -4295,36 +4366,6 @@ fn refuse_send(events: &UnboundedSender<MatrixEvent>, command: &MatrixCmd, reaso
     };
     let _ = events.send(answer);
     true
-}
-
-/// After a session failed for what may be a passing reason: waits `pause` before it is
-/// tried again. A message or files that come meanwhile have no session to go in, and are
-/// answered at once as not sent; a change of the search history setting is kept; the
-/// rest waits for nothing. False if the worker is to stop.
-async fn wait_to_try_again(
-    commands: &mut UnboundedReceiver<MatrixCmd>,
-    events: &UnboundedSender<MatrixEvent>,
-    options: &mut WorkerOptions,
-    pause: Duration,
-) -> bool {
-    let retry = rt::sleep(pause);
-    tokio::pin!(retry);
-    loop {
-        tokio::select! {
-            biased;
-            () = wait_panic_abandon() => return false,
-            _ = &mut retry => return true,
-            command = commands.recv() => match command {
-                Some(MatrixCmd::Shutdown | MatrixCmd::Abandon) | None => return false,
-                Some(MatrixCmd::SearchHistory { enabled }) => {
-                    options.search_history = enabled;
-                }
-                Some(command) => {
-                    refuse_send(events, &command, NOT_CONNECTED);
-                }
-            },
-        }
-    }
 }
 
 /// Why a message or files are answered as not sent when there is no session.
@@ -5579,6 +5620,32 @@ mod tests {
         .expect("run_nudge_restart must time out stalled stop");
         assert!(started_sync.load(Ordering::SeqCst));
         assert!(enabled_queue.load(Ordering::SeqCst));
+    }
+
+    /// A4-4: `MatrixCmd::Logout` sent during the 5 s session-error backoff is handled
+    /// immediately rather than discarded by the backoff loop.
+    #[tokio::test]
+    async fn error_backoff_handles_logout_instead_of_discarding() {
+        let (tx, mut rx) = unbounded_channel::<MatrixCmd>();
+        let mut search_history = false;
+        tx.send(MatrixCmd::SearchHistory { enabled: true }).unwrap();
+        tx.send(MatrixCmd::Logout).unwrap();
+
+        let started = crate::time::Instant::now();
+        let (events, _answers) = unbounded_channel();
+        let action = wait_session_error_retry(
+            &mut rx,
+            &mut search_history,
+            &events,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(action, ErrorRetryAction::Logout);
+        assert!(search_history);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "Logout must preempt the 5 s retry delay immediately"
+        );
     }
 
     #[test]
@@ -7824,7 +7891,11 @@ mod tests {
             .send(MatrixCmd::SearchHistory { enabled: !history })
             .unwrap();
         let pause = Duration::from_millis(100);
-        assert!(wait_to_try_again(&mut receiver, &events, &mut options, pause).await);
+        assert!(matches!(
+            wait_session_error_retry(&mut receiver, &mut options.search_history, &events, pause)
+                .await,
+            ErrorRetryAction::Retry
+        ));
         match answers.try_recv() {
             Ok(MatrixEvent::TextNotSent { send, reason }) => {
                 assert_eq!((send, reason.as_str()), (5, NOT_CONNECTED));
@@ -7835,7 +7906,11 @@ mod tests {
 
         commands.send(MatrixCmd::Shutdown).unwrap();
         let pause = Duration::from_secs(600);
-        assert!(!wait_to_try_again(&mut receiver, &events, &mut options, pause).await);
+        assert!(matches!(
+            wait_session_error_retry(&mut receiver, &mut options.search_history, &events, pause)
+                .await,
+            ErrorRetryAction::Shutdown
+        ));
     }
 
     /// A message or files handed over while there is no session (here: before the login,

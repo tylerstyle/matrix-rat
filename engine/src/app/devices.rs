@@ -72,7 +72,7 @@ impl App {
     /// the state of the backup current, under a new number. Whatever was known from
     /// an earlier opening is dropped, and so is news that still quotes its number
     /// (also when the popup was closed and opened again before the worker heard).
-    fn devices_watch_begin(&mut self) {
+    pub(super) fn devices_watch_begin(&mut self) {
         self.devices.next_watch += 1;
         let watch = self.devices.next_watch;
         self.devices.watch = Some(watch);

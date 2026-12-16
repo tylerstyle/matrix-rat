@@ -115,6 +115,12 @@ impl std::fmt::Debug for AttachState {
 }
 
 impl AttachState {
+    /// Drops in-flight file sends whose answers belonged to a restarted session or
+    /// crashed worker, preserving unsent composer attachments and stashed drafts (`A4-4`).
+    pub(super) fn clear_handed(&mut self) {
+        self.handed.clear();
+    }
+
     /// The number of the send handed to the worker last.
     #[cfg(test)]
     pub(super) fn last_send(&self) -> u64 {
