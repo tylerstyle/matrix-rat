@@ -2311,7 +2311,9 @@ mod tests {
                         unsafe { libc::pthread_key_create(&mut key, Some(after_std_tls_dtor)) };
                     assert_eq!(rc, 0, "pthread_key_create failed");
                     // SAFETY: non-null sentinel causes glibc to invoke the destructor on exit.
-                    let rc = unsafe { libc::pthread_setspecific(key, 1usize as *mut libc::c_void) };
+                    let rc = unsafe {
+                        libc::pthread_setspecific(key, std::ptr::dangling_mut::<libc::c_void>())
+                    };
                     assert_eq!(rc, 0, "pthread_setspecific failed");
                 });
                 let _ = handle.join();
