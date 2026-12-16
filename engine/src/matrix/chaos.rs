@@ -810,6 +810,12 @@ mod tests {
         // "Synced" may come before the room list has loaded.
         listed(&mut session, &room_id).await;
         open(&mut session, &room_id, 1).await;
+        // The first page of a timeline that shows nothing yet is asked for twice (see
+        // `rooms::page_back`): wait for the latest messages the sync brings.
+        until(&mut session.events, 30, "the latest messages", |event| {
+            matches!(event, MatrixEvent::Timeline { generation: 1, messages, .. } if !messages.is_empty())
+        })
+        .await;
         let pages_before = proxy.seen("/messages").len();
         let bad_gateway = Fault::Status {
             code: 502,
