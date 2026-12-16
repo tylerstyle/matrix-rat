@@ -1,6 +1,6 @@
-//! Pure helper shared between `engine/build.rs` and unit tests to discover which git
-//! metadata files Cargo must watch so `MATRIX_RAT_BUILD_COMMIT` never goes stale (both in
-//! normal checkouts with packed refs and in linked git worktrees).
+// Pure helper shared between `engine/build.rs` and unit tests to discover which git
+// metadata files Cargo must watch so `MATRIX_RAT_BUILD_COMMIT` never goes stale (both in
+// normal checkouts with packed refs and in linked git worktrees).
 
 use std::fs;
 use std::path::{Path, PathBuf};

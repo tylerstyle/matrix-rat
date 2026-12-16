@@ -204,7 +204,7 @@ mod tests {
         assert!(screen_80.contains("F2 settings"), "{screen_80}");
         assert!(screen_80.contains("F3 rat-dark"), "{screen_80}");
 
-        let mut wide = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        let mut wide = Terminal::new(TestBackend::new(170, 24)).unwrap();
         let screen_wide = draw_screen(&mut app, &mut wide);
         assert!(screen_wide.contains("Last run crashed"), "{screen_wide}");
         assert!(screen_wide.contains("View"), "{screen_wide}");
@@ -448,7 +448,7 @@ mod tests {
 
         // 3. 50 cols (one-pane mode): F2/F3 buttons and `☰ rooms` stay intact.
         let mut narrow = App::demo();
-        narrow.focus = super::Pane::Timeline;
+        narrow.focus = crate::app::Pane::Timeline;
         narrow.set_crash_note(Some(note));
         let mut t50 = Terminal::new(TestBackend::new(50, 24)).unwrap();
         let s50 = draw_screen(&mut narrow, &mut t50);

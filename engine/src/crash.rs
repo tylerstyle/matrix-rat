@@ -1561,8 +1561,9 @@ mod tests {
     #[cfg(not(target_family = "wasm"))]
     #[test]
     fn build_git_watches_head_reflog_and_packed_refs_for_normal_and_worktree_checkouts() {
-        #[path = "../build_git.rs"]
-        mod build_git;
+        mod build_git {
+            include!("../build_git.rs");
+        }
 
         let base = std::env::temp_dir().join(format!("mr-build-git-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -2050,11 +2051,8 @@ mod tests {
                 std::fs::create_dir_all(&paths.log_dir).unwrap();
                 install_panic_hook(CrashPart::Ui);
                 set_note_path(&paths);
-                let first_line = line!() + 2;
-                let _ = std::fs::write(dir.join("expected-line.txt"), format!("{first_line}"));
                 let _guard = PanickingDrop(canary);
-                // Keep exact line alignment with `first_line` above:
-                panic!("{canary}");
+                child_trigger_first_panic(canary);
             }
             "tls-teardown" => {
                 // Finding #12: a panic inside a `thread_local!` destructor during thread
@@ -2267,8 +2265,11 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             let out = run_child("nested-drop", &dir);
             assert!(!out.status.success());
-            let expected_line = std::fs::read_to_string(dir.join("expected-line.txt")).unwrap();
-            let expected_loc = format!("engine/src/crash.rs:{}", expected_line.trim());
+            let expected_line = line_of_fn_panic_in_source(
+                include_str!("crash.rs"),
+                "fn child_trigger_first_panic",
+            );
+            let expected_loc = format!("engine/src/crash.rs:{expected_line}");
             let stderr = String::from_utf8_lossy(&out.stderr);
             assert_eq!(
                 stderr.matches("matrix-rat stopped unexpectedly").count(),
@@ -2299,7 +2300,11 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             let out = run_child("tls-teardown", &dir);
-            assert!(out.status.success(), "tls teardown child failed: {out:?}");
+            // Rust's runtime always aborts after the panic hook when a TLS destructor panics,
+            // so the child exits non-zero; what matters is that our hook ran to completion
+            // WITHOUT panicking on `std::thread::current()`, wrote the sanitized stderr line
+            // and `last-crash.txt`, and leaked zero canary.
+            assert!(!out.status.success(), "tls teardown aborts after hook");
             let stderr = String::from_utf8_lossy(&out.stderr);
             assert!(
                 stderr.contains("engine/src/crash.rs:"),

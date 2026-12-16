@@ -157,13 +157,15 @@ pub mod engine {
     pub use crate::config::Config;
     pub mod crash {
         pub use crate::crash::{
-            BROWSER_HINT, BuildInfo, CrashNote, CrashPart, MAX_NOTE_READ_BYTES,
-            MAX_NOTE_WRITE_BYTES, MAX_WHERE_LEN, NOTE_HEADER, STORAGE_KEY, TERMINAL_HINT,
-            format_note, format_note_with_where, now_utc_secs, place,
+            BROWSER_HINT, BROWSER_UNSAVED_HINT, BuildInfo, CrashNote, CrashPart,
+            MAX_NOTE_READ_BYTES, MAX_NOTE_WRITE_BYTES, MAX_WHERE_LEN, NOTE_HEADER, RAW_PANIC_ENV,
+            STORAGE_KEY, TERMINAL_HINT, catch_unwind_future, catch_unwind_sync, format_note,
+            format_note_with_where, now_utc_secs, place,
         };
         #[cfg(not(target_family = "wasm"))]
         pub use crate::crash::{
             read_note_file, record_worker_panic, record_worker_panic_for, remove_note_file,
+            supervise_worker_task,
         };
     }
     pub use crate::doctor::StorageEstimate;
