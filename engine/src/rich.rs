@@ -8,9 +8,11 @@
 // cannot panic inside a letter, not sliced; a slice that is sure to fit says why.
 #![cfg_attr(not(test), warn(clippy::string_slice))]
 
+use std::borrow::Cow;
+
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::text::{is_blank, sanitize, sanitize_line, truncate, unsafe_char, width};
+use crate::text::{cap_marks, is_blank, sanitize, sanitize_line, truncate, unsafe_char, width};
 
 /// Stands in for a custom emoji whose name is not known.
 pub const EMOTICON_PLACEHOLDER: &str = ":?:";
@@ -712,7 +714,29 @@ fn push_segment(segments: &mut Vec<Segment>, text: &str, format: &Format) {
         return;
     }
     match segments.last_mut() {
-        Some(last) if last.format == *format => last.text.push_str(text),
+        Some(last) if last.format == *format => {
+            // Each piece was made safe on its own; joined, the marks at the start of
+            // this one stack on the last character of the one before (a `<span>`
+            // around every sixteen marks rebuilt thousands on one letter). Only that
+            // last character can change, so only it is capped again with this piece.
+            let joint = last
+                .text
+                .grapheme_indices(true)
+                .next_back()
+                .map_or(0, |(at, _)| at);
+            last.text.push_str(text);
+            let capped = last
+                .text
+                .get(joint..)
+                .and_then(|joined| match cap_marks(joined) {
+                    Cow::Owned(capped) => Some(capped),
+                    Cow::Borrowed(_) => None,
+                });
+            if let Some(capped) = capped {
+                last.text.truncate(joint);
+                last.text.push_str(&capped);
+            }
+        }
         _ => segments.push(Segment {
             text: text.to_owned(),
             format: format.clone(),
@@ -2666,6 +2690,36 @@ mod tests {
                     "{segment:?}"
                 );
             }
+        }
+    }
+
+    /// Each piece of text between tags is made safe on its own, and pieces of one format
+    /// are joined: a `<span>` around every sixteen marks put 3,200 on one letter, in a
+    /// paragraph, a code block and a table cell alike (found in review).
+    #[test]
+    fn marks_split_by_tags_are_capped_where_the_pieces_join() {
+        let marks = format!("<span>{}</span>", "\u{0301}".repeat(16)).repeat(200);
+        let capped = format!("a{}", "\u{0301}".repeat(crate::text::MAX_JOINED));
+        for html in [
+            format!("a{marks}"),
+            format!("<p>x a{marks} b</p>"),
+            format!("<pre>a{marks}</pre>"),
+            format!("<table><tr><td>a{marks}</td></tr></table>"),
+            format!("<table><tr><td><b>x</b> a{marks}</td></tr></table>"),
+        ] {
+            let rich = from_html(&html);
+            let mut letters = 0;
+            for segment in rich.all_segments() {
+                for grapheme in segment.text.graphemes(true) {
+                    assert!(
+                        grapheme.chars().count() <= crate::text::MAX_JOINED + 1,
+                        "{html:.40}: {} marks",
+                        grapheme.chars().count()
+                    );
+                    letters += usize::from(grapheme == capped);
+                }
+            }
+            assert_eq!(letters, 1, "{html:.40}");
         }
     }
 
