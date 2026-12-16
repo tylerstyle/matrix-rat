@@ -142,6 +142,12 @@ impl App {
             KeysStage::SetUp(form) => match click {
                 Click::Confirm if form.armed() => self.recovery_submit(),
                 Click::Cancel => self.recovery_back(),
+                // "I have it", on the offer of a new key: no start asks again.
+                Click::KeySaved if form.unconfirmed && form.armed() && form.request.is_none() => {
+                    self.modal = None;
+                    self.send_matrix(MatrixCmd::Devices(DevicesCmd::KeyConfirmed));
+                    self.show_toast("Keep your recovery key safe.");
+                }
                 Click::OpenWeb if form.armed() => {
                     if let SetUpStep::Web { url: Some(url) } = &form.step {
                         let url = url.clone();
@@ -256,7 +262,9 @@ impl App {
             return;
         };
         let (from_hint, busy) = (form.from_hint, form.request.is_some());
-        if from_hint {
+        // The offer of a new key closes as the hint does; it is made again at the next
+        // start until the user says they have the key.
+        if from_hint || form.unconfirmed {
             self.modal = None;
         } else {
             popup.stage = KeysStage::Status;
@@ -368,6 +376,8 @@ impl App {
         popup.stage = KeysStage::Status;
         popup.focus = None;
         self.show_toast(text);
+        // No start offers a new key any more.
+        self.send_matrix(MatrixCmd::Devices(DevicesCmd::KeyConfirmed));
     }
 
     /// Keys on the set-up steps and on the key page.
@@ -653,6 +663,23 @@ impl App {
         }
         if self.devices.pending_key.is_some() {
             self.show_pending_key();
+            return;
+        }
+        // A key made before that may be nobody's: a new one is offered, once a session,
+        // where one can be made here (otherwise the next start asks again).
+        if self.devices.key_unconfirmed
+            && !self.verify.typing()
+            && self.recovery_reset_refusal().is_none()
+        {
+            self.devices.key_unconfirmed = false;
+            self.open_keys();
+            if let Some(Modal::Keys(popup)) = &mut self.modal {
+                **popup = KeysPopup {
+                    stage: KeysStage::SetUp(SetUpForm::unconfirmed()),
+                    focus: None,
+                };
+            }
+            self.dirty = true;
             return;
         }
         let security = self.verify.security;

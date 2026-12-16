@@ -702,6 +702,19 @@ fn draw_set_up(frame: &mut Frame, app: &mut App, area: Rect, form: &mut SetUpFor
     match &form.step {
         _ if busy && form.reset => text("Making a new recovery key…", Role::Muted),
         _ if busy => text("Setting up key backup and recovery…", Role::Muted),
+        SetUpStep::Ask if form.unconfirmed => {
+            text(
+                "matrix-rat closed before you said your recovery key was saved, so recovery \
+                 may be set up with a key nobody has. If you do not have it, make a new one \
+                 now: the old key then stops working.",
+                Role::Text,
+            );
+            text("", Role::Text);
+            text(
+                "The new key is shown once. Save it before you close it.",
+                Role::Muted,
+            );
+        }
         SetUpStep::Ask if form.reset => {
             text(
                 "A new recovery key takes the place of the one you have: the old key stops \
@@ -797,6 +810,7 @@ fn draw_set_up(frame: &mut Frame, app: &mut App, area: Rect, form: &mut SetUpFor
         _ if busy => "Esc back",
         _ if typing => "Enter continue · Esc cancel",
         _ if form.from_hint => "Tab choose · Enter · Esc not now",
+        _ if form.unconfirmed => "Tab choose · Enter · Esc later",
         _ => "Tab choose · Enter · Esc back",
     };
     let paste_text = app.platform.is_browser() && typing;

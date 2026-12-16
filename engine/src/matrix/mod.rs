@@ -5082,6 +5082,7 @@ mod tests {
                 text: zeroize::Zeroizing::new(format!("Recovery key: {KEY}")),
             }),
             MatrixCmd::Devices(DevicesCmd::DismissRecoveryHint),
+            MatrixCmd::Devices(DevicesCmd::KeyConfirmed),
         ];
         let outcomes = [
             RecoveryOutcome::Done {
@@ -5115,6 +5116,7 @@ mod tests {
                     result: Err("raw error detail".into()),
                 }),
                 MatrixEvent::Devices(DevicesEvent::RecoveryHint),
+                MatrixEvent::Devices(DevicesEvent::KeyUnconfirmed),
             ]);
         let mut text = String::new();
         for command in &commands {

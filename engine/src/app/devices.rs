@@ -852,6 +852,7 @@ impl App {
                 self.on_recovery_key_saved(request, result);
             }
             DevicesEvent::RecoveryHint => self.devices.recovery_hint = true,
+            DevicesEvent::KeyUnconfirmed => self.devices.key_unconfirmed = true,
             DevicesEvent::Exported { request, result } => {
                 let shown = match &mut self.modal {
                     Some(Modal::Keys(popup)) => match &mut popup.stage {
@@ -2357,6 +2358,105 @@ mod tests {
             BackupStatus::Enabled,
             RecoveryStatus::Ready,
         )));
+        app.on_tick();
+        assert!(app.modal.is_none());
+    }
+
+    /// Recovery set up and ready, on a verified device: a new key can be made here.
+    fn with_recovery() -> (App, Terminal<TestBackend>, UnboundedReceiver<MatrixCmd>) {
+        let (mut app, terminal, mut commands) = without_recovery();
+        app.on_matrix(MatrixEvent::Security(security(
+            DeviceTrust::Verified,
+            BackupStatus::Enabled,
+            RecoveryStatus::Ready,
+        )));
+        drain(&mut commands);
+        (app, terminal, commands)
+    }
+
+    fn key_confirmed(sent: &[MatrixCmd]) -> bool {
+        sent.iter()
+            .any(|command| matches!(command, MatrixCmd::Devices(DevicesCmd::KeyConfirmed)))
+    }
+
+    /// The app ended before "I've saved it" (C3-4): at the next start the worker says
+    /// so, and the app offers a new key, "I have it" or later. Only "I have it" and a
+    /// new key said to be saved stop the next start from asking.
+    #[test]
+    fn a_key_never_said_to_be_saved_is_offered_anew() {
+        let (mut app, mut terminal, mut commands) = with_recovery();
+        app.on_matrix(devices(DevicesEvent::KeyUnconfirmed));
+        app.verify.last_key = None;
+        app.on_tick();
+        let text = screen(&mut app, &mut terminal);
+        find(
+            &text,
+            "matrix-rat closed before you said your recovery key was saved",
+        );
+        find(&text, " Make a new key ");
+        find(&text, " I have it ");
+        find(&text, " Later ");
+        // An Enter right as it came does nothing.
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(sent_recovery(&mut commands), None);
+        // Later: closed, nothing remembered, and not again in this session.
+        app.on_event(key(KeyCode::Esc));
+        assert!(app.modal.is_none());
+        assert!(!key_confirmed(&drain(&mut commands)));
+        app.on_tick();
+        assert!(app.modal.is_none());
+
+        // I have it: no start asks again.
+        let (mut app, _terminal, mut commands) = with_recovery();
+        app.on_matrix(devices(DevicesEvent::KeyUnconfirmed));
+        app.verify.last_key = None;
+        app.on_tick();
+        arm(&mut app);
+        app.on_event(key(KeyCode::Tab));
+        app.on_event(key(KeyCode::Enter));
+        assert!(app.modal.is_none());
+        assert!(key_confirmed(&drain(&mut commands)));
+
+        // A new key: made, shown, and once said to be saved, no start asks again.
+        let (mut app, _terminal, mut commands) = with_recovery();
+        app.on_matrix(devices(DevicesEvent::KeyUnconfirmed));
+        app.verify.last_key = None;
+        app.on_tick();
+        arm(&mut app);
+        app.on_event(key(KeyCode::Enter));
+        let sent = drain(&mut commands);
+        let request = sent
+            .iter()
+            .find_map(|command| match command {
+                MatrixCmd::Devices(DevicesCmd::ResetRecoveryKey { request }) => Some(*request),
+                _ => None,
+            })
+            .expect("a new key asked for");
+        assert!(!key_confirmed(&sent));
+        app.on_matrix(recovery(
+            request,
+            crate::matrix::RecoveryOutcome::Done {
+                key: crate::matrix::RecoveryKey::new(
+                    "EsTx Abcd Efgh Ijkl Mnop Qrst Uvwx Yzab Cdef Ghij Klmn Opqr".to_owned(),
+                ),
+                old_key_left: false,
+            },
+        ));
+        assert!(shown_key(&mut app).is_some());
+        arm(&mut app);
+        app.devices_click(Click::KeySaved);
+        assert!(shown_key(&mut app).is_none());
+        assert!(key_confirmed(&drain(&mut commands)));
+
+        // Where no new key can be made here (an unverified device), it is not offered.
+        let (mut app, _terminal, _commands) = without_recovery();
+        app.on_matrix(MatrixEvent::Security(security(
+            DeviceTrust::Unverified,
+            BackupStatus::Enabled,
+            RecoveryStatus::Ready,
+        )));
+        app.on_matrix(devices(DevicesEvent::KeyUnconfirmed));
+        app.verify.last_key = None;
         app.on_tick();
         assert!(app.modal.is_none());
     }

@@ -191,6 +191,9 @@ pub enum DevicesCmd {
     },
     /// The hint to set up recovery was answered: not offered again on this login.
     DismissRecoveryHint,
+    /// The user said the recovery key is saved (or that they have it): the next start
+    /// no longer offers a new one.
+    KeyConfirmed,
 }
 
 /// Never prints a password, a passphrase, a path, a name or a recovery key.
@@ -212,6 +215,7 @@ impl std::fmt::Debug for DevicesCmd {
             Self::ResetRecoveryKey { request } => write!(f, "ResetRecoveryKey({request})"),
             Self::SaveRecoveryKey { request, .. } => write!(f, "SaveRecoveryKey({request})"),
             Self::DismissRecoveryHint => f.write_str("DismissRecoveryHint"),
+            Self::KeyConfirmed => f.write_str("KeyConfirmed"),
         }
     }
 }
@@ -288,6 +292,10 @@ pub enum DevicesEvent {
     /// The account has neither recovery nor a key backup, and the hint to set them up
     /// was not put away on this login: the app may offer it. At most once a session.
     RecoveryHint,
+    /// Recovery was set up (or a new key made) on this login, and the app ended before
+    /// the user said the key was saved: the app offers a new key. At most once a
+    /// session.
+    KeyUnconfirmed,
 }
 
 /// Never prints a path or a name.
@@ -326,6 +334,7 @@ impl std::fmt::Debug for DevicesEvent {
                 write!(f, "RecoveryKeySaved({request}, ok: {})", result.is_ok())
             }
             Self::RecoveryHint => f.write_str("RecoveryHint"),
+            Self::KeyUnconfirmed => f.write_str("KeyUnconfirmed"),
         }
     }
 }
@@ -465,6 +474,9 @@ impl Devices {
             }
             DevicesCmd::SetUpRecovery { request, password } => {
                 self.tasks.spawn(async move {
+                    // Before anything is made: an app that ends before the key is said
+                    // to be saved offers a new one at its next start.
+                    recovery::mark_key_unconfirmed(&client).await;
                     let outcome = recovery::set_up(&client, password).await;
                     send(DevicesEvent::Recovery { request, outcome });
                     refresh.notify_one();
@@ -472,6 +484,7 @@ impl Devices {
             }
             DevicesCmd::ResetRecoveryKey { request } => {
                 self.tasks.spawn(async move {
+                    recovery::mark_key_unconfirmed(&client).await;
                     let outcome = recovery::reset_key(&client).await;
                     send(DevicesEvent::Recovery { request, outcome });
                     refresh.notify_one();
@@ -493,6 +506,11 @@ impl Devices {
                     recovery::dismiss_hint(&client).await;
                 });
             }
+            DevicesCmd::KeyConfirmed => {
+                self.tasks.spawn(async move {
+                    recovery::key_confirmed(&client).await;
+                });
+            }
         }
     }
 
@@ -506,7 +524,11 @@ impl Devices {
         let client = self.client.clone();
         let events = self.events.clone();
         self.tasks.spawn(async move {
-            if recovery::hint_wanted(&client).await {
+            // A key nobody may have comes first: the hint is for an account without
+            // recovery.
+            if recovery::key_unconfirmed(&client).await {
+                let _ = events.send(MatrixEvent::Devices(DevicesEvent::KeyUnconfirmed));
+            } else if recovery::hint_wanted(&client).await {
                 let _ = events.send(MatrixEvent::Devices(DevicesEvent::RecoveryHint));
             }
         });

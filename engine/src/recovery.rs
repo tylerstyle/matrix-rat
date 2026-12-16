@@ -164,6 +164,10 @@ pub struct SetUpForm {
     /// Opened by the hint after login: its way out is "Not now", which puts the hint
     /// away for good, and it closes the popup instead of stepping back.
     pub from_hint: bool,
+    /// Opened at a start after a recovery key was made here and never said to be saved
+    /// (the app ended in between): it offers a new key, "I have it", or later (asked
+    /// again at the next start). It closes the popup instead of stepping back.
+    pub unconfirmed: bool,
     pub step: SetUpStep,
     /// The button with the focus, in the order drawn.
     pub focus: usize,
@@ -180,10 +184,21 @@ impl SetUpForm {
         Self {
             reset,
             from_hint,
+            unconfirmed: false,
             step: SetUpStep::Ask,
             focus: 0,
             request: None,
             armed_at: from_hint.then(|| Instant::now() + crate::verify::GUARD),
+        }
+    }
+
+    /// A new key, offered at a start because the one made before was never said to be
+    /// saved. It appears by itself: its buttons count after the guard time.
+    pub fn unconfirmed() -> Self {
+        Self {
+            unconfirmed: true,
+            armed_at: Some(Instant::now() + crate::verify::GUARD),
+            ..Self::new(true, false)
         }
     }
 
@@ -237,6 +252,11 @@ impl SetUpForm {
             " Cancel "
         };
         match &self.step {
+            SetUpStep::Ask if self.unconfirmed => vec![
+                (" Make a new key ", Click::Confirm),
+                (" I have it ", Click::KeySaved),
+                (" Later ", Click::Cancel),
+            ],
             SetUpStep::Ask if self.reset => vec![
                 (" Make a new key ", Click::Confirm),
                 (cancel, Click::Cancel),
@@ -286,6 +306,7 @@ impl std::fmt::Debug for SetUpForm {
         f.debug_struct("SetUpForm")
             .field("reset", &self.reset)
             .field("from_hint", &self.from_hint)
+            .field("unconfirmed", &self.unconfirmed)
             .field("step", &step)
             .field("busy", &self.request.is_some())
             .finish_non_exhaustive()

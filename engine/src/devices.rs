@@ -69,6 +69,9 @@ pub struct DevicesState {
     /// The worker said the hint to set up recovery may be offered, and it has not been
     /// shown yet.
     pub recovery_hint: bool,
+    /// The worker said a recovery key made on this login was never said to be saved,
+    /// and the offer of a new one has not been shown yet.
+    pub key_unconfirmed: bool,
     /// A new recovery key that came while another popup was open: shown as soon as
     /// none is.
     pub pending_key: Option<crate::recovery::ShownKey>,
@@ -97,6 +100,7 @@ impl std::fmt::Debug for DevicesState {
             .field("retried", &self.retried.len())
             .field("recovery_request", &self.recovery_request)
             .field("recovery_hint", &self.recovery_hint)
+            .field("key_unconfirmed", &self.key_unconfirmed)
             .field("pending_key", &self.pending_key.is_some())
             .field("leave_asked", &self.leave_asked.map(|(how, _)| how))
             .field("leaving_anyway", &self.leaving_anyway)

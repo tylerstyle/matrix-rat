@@ -527,6 +527,12 @@ const HINT_DISMISSED: &[u8] = b"matrix-rat.recovery-hint-dismissed";
 /// How long the SDK is given to work out whether the account has recovery.
 const HINT_WAIT: Duration = Duration::from_secs(120);
 
+/// Remembered in the SDK's store of this login from the moment recovery is set up, or
+/// a new key made, until the user says the key is saved: an app that ended in between
+/// (killed, a phone that dropped the tab) left recovery with a key nobody may have, and
+/// its next start offers a new one ([`key_unconfirmed`]).
+const KEY_UNCONFIRMED: &[u8] = b"matrix-rat.recovery-key-unconfirmed";
+
 /// Whether the hint to set up recovery is to be offered in this session: the account
 /// has neither recovery nor a key backup, and the user has not put the hint away on
 /// this device.
@@ -537,10 +543,22 @@ pub(super) async fn hint_wanted(client: &Client) -> bool {
     ) {
         return false;
     }
+    if !matches!(known_state(client).await, Some(RecoveryState::Disabled)) {
+        return false;
+    }
+    matches!(
+        client.encryption().backups().fetch_exists_on_server().await,
+        Ok(false)
+    )
+}
+
+/// The account's recovery state once the SDK has worked it out (`None` if it did not
+/// in [`HINT_WAIT`]).
+async fn known_state(client: &Client) -> Option<RecoveryState> {
     let recovery = client.encryption().recovery();
     // Subscribed before the state is read, so that no change is missed.
     let mut states = Box::pin(recovery.state_stream());
-    let known = rt::timeout(HINT_WAIT, async {
+    rt::timeout(HINT_WAIT, async {
         let mut state = recovery.state();
         while state == RecoveryState::Unknown {
             match states.next().await {
@@ -550,14 +568,51 @@ pub(super) async fn hint_wanted(client: &Client) -> bool {
         }
         state
     })
-    .await;
-    if !matches!(known, Ok(RecoveryState::Disabled)) {
+    .await
+    .ok()
+}
+
+/// Recovery is about to be set up, or a new key made: until the user says the key is
+/// saved, the next start asks. Not being able to remember it stops nothing.
+pub(super) async fn mark_key_unconfirmed(client: &Client) {
+    if let Err(err) = client
+        .state_store()
+        .set_custom_value(KEY_UNCONFIRMED, vec![1])
+        .await
+    {
+        tracing::warn!(why = %crate::logsafe::kind(&err), "could not mark the recovery key as not yet saved");
+    }
+}
+
+/// The user said the recovery key is saved (or that they have it).
+pub(super) async fn key_confirmed(client: &Client) {
+    if let Err(err) = client
+        .state_store()
+        .remove_custom_value(KEY_UNCONFIRMED)
+        .await
+    {
+        tracing::warn!(why = %crate::logsafe::kind(&err), "could not mark the recovery key as saved");
+    }
+}
+
+/// Whether a recovery key made on this login was never said to be saved while recovery
+/// is set up: a new key is to be offered. A mark without recovery (nothing was made,
+/// or it was switched off elsewhere) goes; one whose state is not known yet stays.
+pub(super) async fn key_unconfirmed(client: &Client) -> bool {
+    if !matches!(
+        client.state_store().get_custom_value(KEY_UNCONFIRMED).await,
+        Ok(Some(_))
+    ) {
         return false;
     }
-    matches!(
-        client.encryption().backups().fetch_exists_on_server().await,
-        Ok(false)
-    )
+    match known_state(client).await {
+        Some(RecoveryState::Enabled) => true,
+        Some(RecoveryState::Disabled) => {
+            key_confirmed(client).await;
+            false
+        }
+        Some(RecoveryState::Unknown | RecoveryState::Incomplete) | None => false,
+    }
 }
 
 /// The user answered the hint: it is not offered again for this login.
@@ -1232,6 +1287,56 @@ mod tests {
         let _ = reader.logout().await;
         let _ = room.leave().await;
         let _ = writer.logout().await;
+        log_out(a, a_events).await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The app ended before "I've saved it": its next start offers a new key, and once
+    /// the user says the key is saved, no start does.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver"]
+    async fn a_key_never_said_to_be_saved_is_offered_anew_at_the_next_start() {
+        trace();
+        let (_name, password, root, a, mut a_events) = fresh("ratrecunsaved").await;
+        set_up_here(&a, &mut a_events, &password).await;
+        // Ended with the key on screen.
+        a.send(MatrixCmd::Shutdown);
+        while a_events.recv().await.is_some() {}
+        let options = WorkerOptions {
+            recovery_hint: true,
+            ..WorkerOptions::agent(SecretStoreMode::Auto)
+        };
+        let (a, mut a_events) = spawn_with(worker_paths(&root, "a"), options);
+        wait_for(&mut a_events, "the offer of a new key", |e| {
+            matches!(e, MatrixEvent::Devices(DevicesEvent::KeyUnconfirmed))
+        })
+        .await;
+        // "I have it": remembered on this login.
+        a.send(MatrixCmd::Devices(DevicesCmd::KeyConfirmed));
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        a.send(MatrixCmd::Shutdown);
+        while a_events.recv().await.is_some() {}
+        let (a, mut a_events) = spawn_with(worker_paths(&root, "a"), options);
+        wait_for(
+            &mut a_events,
+            "recovery ready",
+            |e| matches!(e, MatrixEvent::Security(s) if s.recovery == RecoveryStatus::Ready),
+        )
+        .await;
+        let offered = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match a_events.recv().await {
+                    Some(MatrixEvent::Devices(
+                        DevicesEvent::KeyUnconfirmed | DevicesEvent::RecoveryHint,
+                    )) => return true,
+                    Some(_) => {}
+                    None => return false,
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert!(!offered, "offered again after the key was said to be saved");
         log_out(a, a_events).await;
         let _ = std::fs::remove_dir_all(root);
     }
