@@ -1967,6 +1967,36 @@ enum SessionEnd {
     LoggedOut,
 }
 
+/// What a change of the session means for it: `Some` ends it. Once the client has
+/// dropped its end of the changes, they are not listened to any more (`open` turns
+/// false): a closed channel answers at once, every time, and the session's loop would
+/// spin.
+fn on_session_change(
+    change: Result<SessionChange, tokio::sync::broadcast::error::RecvError>,
+    open: &mut bool,
+) -> Option<SessionEnd> {
+    use tokio::sync::broadcast::error::RecvError;
+    match change {
+        Ok(SessionChange::UnknownToken(info)) => {
+            tracing::warn!(
+                soft_logout = info.soft_logout,
+                "the server no longer accepts this session"
+            );
+            Some(if info.soft_logout {
+                SessionEnd::SoftLogout
+            } else {
+                SessionEnd::Expired
+            })
+        }
+        // Saving is the token saver's job.
+        Ok(SessionChange::TokensRefreshed) | Err(RecvError::Lagged(_)) => None,
+        Err(RecvError::Closed) => {
+            *open = false;
+            None
+        }
+    }
+}
+
 enum PendingAuth {
     Fresh {
         reason: Option<String>,
@@ -2419,6 +2449,7 @@ impl Worker {
         let _notices =
             notify::watch(client, self.events.clone(), ignored.clone(), left.clone()).await;
         let mut session_changes = client.subscribe_to_session_changes();
+        let mut session_open = true;
         // In a set, which aborts it when dropped: it holds the client, and a session
         // that fails to start (an early return below) must not leave it running.
         let mut token_saver = rt::JoinSet::new();
@@ -2979,20 +3010,11 @@ impl Worker {
                 Some(_) = recovery_states.next() => {
                     self.emit(MatrixEvent::Recovery(verify::recovery_here(client).await));
                 }
-                change = session_changes.recv() => match change {
-                    Ok(SessionChange::UnknownToken(info)) => {
-                        tracing::warn!(
-                            soft_logout = info.soft_logout,
-                            "the server no longer accepts this session"
-                        );
-                        if info.soft_logout {
-                            break SessionEnd::SoftLogout;
-                        }
-                        break SessionEnd::Expired;
+                change = session_changes.recv(), if session_open => {
+                    if let Some(end) = on_session_change(change, &mut session_open) {
+                        break end;
                     }
-                    // Saving is the token saver's job.
-                    Ok(SessionChange::TokensRefreshed) | Err(_) => {}
-                },
+                }
                 command = self.commands.recv() => match command {
                     Some(MatrixCmd::Recover { key }) => {
                         // Can take a while (downloads keys); must not block the loop.
@@ -3795,6 +3817,44 @@ fn lineage_of(room: &matrix_sdk::Room) -> crate::replaced::Lineage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A token the server no longer takes ends the session, softly or for good; other
+    /// news does not; and a channel of changes that is closed is listened to no more
+    /// (it would answer at once, every time).
+    #[test]
+    fn a_closed_channel_of_session_changes_is_listened_to_no_more() {
+        use matrix_sdk::ruma::api::error::UnknownTokenErrorData;
+        use tokio::sync::broadcast::error::RecvError;
+
+        let mut open = true;
+        let mut soft = UnknownTokenErrorData::new();
+        soft.soft_logout = true;
+        assert!(matches!(
+            on_session_change(Ok(SessionChange::UnknownToken(soft)), &mut open),
+            Some(SessionEnd::SoftLogout)
+        ));
+        assert!(matches!(
+            on_session_change(
+                Ok(SessionChange::UnknownToken(UnknownTokenErrorData::new())),
+                &mut open
+            ),
+            Some(SessionEnd::Expired)
+        ));
+        assert!(on_session_change(Ok(SessionChange::TokensRefreshed), &mut open).is_none());
+        assert!(on_session_change(Err(RecvError::Lagged(3)), &mut open).is_none());
+        assert!(open);
+
+        // What a receiver whose sender is gone answers, again and again.
+        let (sender, mut changes) = tokio::sync::broadcast::channel::<SessionChange>(1);
+        drop(sender);
+        let closed = changes.try_recv().err();
+        assert_eq!(
+            closed,
+            Some(tokio::sync::broadcast::error::TryRecvError::Closed)
+        );
+        assert!(on_session_change(Err(RecvError::Closed), &mut open).is_none());
+        assert!(!open, "a closed channel would be polled on in a spin");
+    }
 
     #[test]
     fn should_restart_running_sync_requires_stale_interval() {
