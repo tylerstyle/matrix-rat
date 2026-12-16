@@ -179,14 +179,15 @@ pub const CONFIG_UNREAD: &str = "Settings could not be read: the defaults are us
 /// that are not TOML are set aside (`mr.aside.config.damaged`), to be mended by hand,
 /// and the defaults used: the next change saves anew, where it would fail on them each
 /// time. (The terminal stops on such a file; a page that does not start could not be
-/// mended here.)
-pub fn load_config(storage: &dyn Storage) -> (Config, Option<&'static str>) {
+/// mended here.) The demo (`demo`) changes nothing kept: it leaves them as they are.
+pub fn load_config(storage: &dyn Storage, demo: bool) -> (Config, Option<&'static str>) {
     match Config::load_from(storage) {
         Ok(config) => (config, None),
         Err(_) => {
-            let note = if storage
-                .set_aside(&Key::Config, "damaged", Aside::Move)
-                .is_ok()
+            let note = if !demo
+                && storage
+                    .set_aside(&Key::Config, "damaged", Aside::Move)
+                    .is_ok()
             {
                 CONFIG_SET_ASIDE
             } else {
@@ -286,10 +287,15 @@ mod tests {
     #[test]
     fn settings_that_cannot_be_read_are_set_aside_and_the_next_change_saves() {
         let storage = storage();
-        let (config, note) = load_config(&storage);
+        let (config, note) = load_config(&storage, false);
         assert_eq!((config.mouse, note), (Config::default().mouse, None));
         storage.write(&Key::Config, b"mouse = [ broken").unwrap();
-        let (config, note) = load_config(&storage);
+        // The demo uses the defaults and leaves them where they are.
+        let (config, note) = load_config(&storage, true);
+        assert_eq!(note, Some(CONFIG_UNREAD));
+        assert_eq!(config.mouse, Config::default().mouse);
+        assert_eq!(names(&storage), ["mr.config"]);
+        let (config, note) = load_config(&storage, false);
         assert_eq!(note, Some(CONFIG_SET_ASIDE));
         assert_eq!(config.mouse, Config::default().mouse);
         assert_eq!(names(&storage), ["mr.aside.config.damaged"]);
@@ -303,7 +309,7 @@ mod tests {
         );
         // Nothing left to fail on: what is saved next is read back.
         storage.write(&Key::Config, b"mouse = false\n").unwrap();
-        let (config, note) = load_config(&storage);
+        let (config, note) = load_config(&storage, false);
         assert_eq!((config.mouse, note), (false, None));
     }
 

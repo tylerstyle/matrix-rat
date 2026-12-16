@@ -560,7 +560,7 @@ impl Shell {
         let mut page_note: Option<&'static str> = None;
         // Settings that cannot be read are set aside, and the page starts with the
         // defaults (crate::storage::load_config).
-        let (config, config_note) = crate::storage::load_config(storage.as_ref());
+        let (config, config_note) = crate::storage::load_config(storage.as_ref(), demo);
         if let Some(note) = config_note {
             dom::log_kind("the stored settings could not be read: the defaults are used");
             dom::set_text("bar-note", note);
