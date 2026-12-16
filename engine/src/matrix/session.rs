@@ -2,7 +2,7 @@
 
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 use matrix_sdk::authentication::matrix::MatrixSession;
@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedSender;
 use url::Url;
 
+use super::auth::format;
 pub use super::auth::{
     ActiveSession, Blocked, Hold, ReauthDecision, ReauthKind, ReauthOutcome, ReauthTarget,
     RestoreOutcome, verify_reauth_identity,
@@ -394,6 +395,7 @@ pub async fn clear_with<K: KeyringBackend>(
         }
         let _ = std::fs::remove_file(files.session_file());
         let _ = std::fs::remove_dir_all(files.store_dir());
+        let _ = std::fs::remove_file(format_file(&files));
         let _ = std::fs::remove_dir_all(files.data_dir.join(ASIDE));
         for n in 1..=crate::storage::ASIDE_MOST {
             let _ = std::fs::remove_dir_all(aside_dir(&files, n));
@@ -423,7 +425,12 @@ pub async fn clear_with<K: KeyringBackend>(
 
 fn write_saved(path: &Path, saved: &Saved) -> Result<()> {
     let json = serde_json::to_vec_pretty(saved)?;
-    // Write a private temp file and rename, so a crash never leaves half a session.
+    write_private(path, &json)
+}
+
+/// Writes a private file (0600) whole: a temp file, synced, then renamed over the old,
+/// so a crash never leaves half of one.
+fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     let temp = path.with_extension("json.tmp");
     let _ = std::fs::remove_file(&temp);
     let mut file = std::fs::OpenOptions::new()
@@ -432,10 +439,42 @@ fn write_saved(path: &Path, saved: &Saved) -> Result<()> {
         .mode(0o600)
         .open(&temp)
         .with_context(|| format!("could not write {}", temp.display()))?;
-    file.write_all(&json)?;
+    file.write_all(bytes)?;
     file.sync_all()?;
     std::fs::rename(&temp, path)?;
     Ok(())
+}
+
+/// matrix-rat's own mark of the form the profile is kept in ([`format`]).
+fn format_file(paths: &Paths) -> PathBuf {
+    paths.data_dir.join("format")
+}
+
+/// The profile's mark. Read with a bound: a file longer than a mark is not one.
+fn read_format(paths: &Paths) -> format::Found {
+    let Ok(file) = std::fs::File::open(format_file(paths)) else {
+        return format::read(None);
+    };
+    let mut text = String::new();
+    match file.take(format::MOST as u64 + 1).read_to_string(&mut text) {
+        Ok(_) => format::read(Some(&text)),
+        Err(_) => format::read(None),
+    }
+}
+
+/// After a good open: this build's mark, unless it is there. A newer one is only met
+/// here when it speaks for nothing (a start stops at one while there is a session file
+/// or a store, and offers no login), so it is written over.
+fn mark_format(paths: &Paths) {
+    if read_format(paths) == (format::Found::Usable { due: false }) {
+        return;
+    }
+    if let Err(err) = write_private(&format_file(paths), format::mark().as_bytes()) {
+        tracing::warn!(
+            why = %crate::logsafe::kind_any(&err),
+            "could not write the profile's format mark"
+        );
+    }
 }
 
 fn client_auth(client: &Client) -> Result<(SavedAuth, AuthSession, ReauthTarget)> {
@@ -500,6 +539,16 @@ pub async fn restore_with<K: KeyringBackend>(
     keyring: &K,
 ) -> RestoreOutcome {
     let path = paths.session_file();
+    // A newer matrix-rat's profile: nothing of it is read, opened or changed, and no
+    // login is offered (it would set its store aside for one this build made).
+    if let format::Found::Newer(since) = read_format(paths)
+        && (path.exists() || paths.store_dir().exists())
+    {
+        return RestoreOutcome::Blocked(Blocked::new(
+            Hold::Newer,
+            format::newer_reason(since.as_deref()),
+        ));
+    }
     if !path.exists() {
         return RestoreOutcome::NoSession;
     }
@@ -610,6 +659,7 @@ pub async fn restore_with<K: KeyringBackend>(
         ));
     }
     super::search::prune_stale_search_indexes(&client, &paths.search_dir()).await;
+    mark_format(paths);
 
     RestoreOutcome::Restored(ActiveSession {
         client,
@@ -700,6 +750,7 @@ async fn commit_fresh_session<K: KeyringBackend>(
             auth,
         };
         write_saved(&paths.session_file(), &saved)?;
+        mark_format(paths);
         Ok(ActiveSession {
             client,
             passphrase: new_passphrase,
@@ -750,6 +801,7 @@ async fn commit_preserved_reauth<K: KeyringBackend>(
         auth,
     };
     write_saved(&paths.session_file(), &saved)?;
+    mark_format(paths);
 
     if was_in_keyring && !in_keyring {
         let _ = keyring.delete(&key).await;
@@ -1476,6 +1528,71 @@ mod tests {
                 reason: "local store no longer exists"
             }
         );
+        let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_profile_a_newer_matrix_rat_marked_is_neither_opened_nor_changed() {
+        let paths = temp_paths("newer-format");
+        let keyring = TestKeyring::default();
+        let options = WorkerOptions::agent(SecretStoreMode::File);
+        let active = commit_fresh_session(&paths, logged_in("DEV1").await, &options, &keyring)
+            .await
+            .unwrap();
+        drop(active);
+        // A login marks the profile as this build's.
+        let ours = std::fs::read_to_string(format_file(&paths)).unwrap();
+        assert_eq!(
+            format::read(Some(&ours)),
+            format::Found::Usable { due: false }
+        );
+        // A profile of an older build (no mark) gets one at its first good start.
+        std::fs::remove_file(format_file(&paths)).unwrap();
+        assert!(matches!(
+            restore_with(&paths, &options, &keyring).await,
+            RestoreOutcome::Restored(_)
+        ));
+        assert_eq!(std::fs::read_to_string(format_file(&paths)).unwrap(), ours);
+
+        let newer = r#"{"format":99,"since":"9.1.0"}"#;
+        std::fs::write(format_file(&paths), newer).unwrap();
+        let session = std::fs::read(paths.session_file()).unwrap();
+        let outcome = restore_with(&paths, &options, &keyring).await;
+        // Newer is said only by the mark's check, before anything is read or opened.
+        let RestoreOutcome::Blocked(Blocked { hold, reason }) = outcome else {
+            panic!("opened a profile a newer matrix-rat marked");
+        };
+        assert_eq!(hold, Hold::Newer);
+        assert!(reason.contains("use matrix-rat 9.1.0 or newer"), "{reason}");
+        // Nothing written over.
+        assert_eq!(std::fs::read(paths.session_file()).unwrap(), session);
+        assert_eq!(std::fs::read_to_string(format_file(&paths)).unwrap(), newer);
+
+        // A newer session file this build cannot read is the newer build's, not damaged.
+        std::fs::write(paths.session_file(), br#"{"kind":"from_the_future"}"#).unwrap();
+        let outcome = restore_with(&paths, &options, &keyring).await;
+        assert!(matches!(
+            outcome,
+            RestoreOutcome::Blocked(Blocked {
+                hold: Hold::Newer,
+                ..
+            })
+        ));
+
+        // A logout takes the mark with what it described; nothing left, no mark matters.
+        clear_with(&paths, None, &keyring).await;
+        assert!(!format_file(&paths).exists());
+        std::fs::write(format_file(&paths), newer).unwrap();
+        assert!(matches!(
+            restore_with(&paths, &options, &keyring).await,
+            RestoreOutcome::NoSession
+        ));
+        // A login then writes this build's over it, so the next start opens.
+        let active = commit_fresh_session(&paths, logged_in("DEV2").await, &options, &keyring)
+            .await
+            .unwrap();
+        drop(active);
+        assert_eq!(std::fs::read_to_string(format_file(&paths)).unwrap(), ours);
         let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
     }
 

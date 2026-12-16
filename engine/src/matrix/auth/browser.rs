@@ -29,6 +29,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use url::Url;
 use zeroize::Zeroizing;
 
+use super::format;
 use super::kv::{Kv, PageStorage};
 use super::leftovers::{self, LogoutDecision, LogoutPlan};
 use super::oauth::{
@@ -538,6 +539,7 @@ async fn commit_new_stores(
     if let Some(typed) = typed_homeserver.as_deref() {
         record::remember_homeserver(local, typed);
     }
+    record::mark_format(local);
     page::log_kind("logged in: new stores");
     Ok(ActiveSession {
         client,
@@ -576,6 +578,7 @@ async fn commit_kept(
         bail!(NOT_RESTORED);
     }
     saved.write(local).map_err(|_| anyhow!(NO_STORAGE))?;
+    record::mark_format(local);
     page::log_kind("logged in again: the stores were kept");
     Ok(ActiveSession {
         client,
@@ -693,6 +696,9 @@ pub async fn restore(_paths: &Paths, options: &WorkerOptions) -> RestoreOutcome 
         RestoreOutcome::Restored(_) | RestoreOutcome::Running { .. }
     ) {
         forget_back();
+        if let Some(local) = PageStorage::local() {
+            record::mark_format(&local);
+        }
     }
     outcome
 }
@@ -709,6 +715,14 @@ async fn restore_here(options: &WorkerOptions) -> RestoreOutcome {
         return RestoreOutcome::Note(NO_STORAGE.to_owned());
     };
     let databases = page::database_names().await;
+    // A newer matrix-rat's session and stores: nothing of them is deleted, opened or
+    // changed, and no login is offered (it would set them aside for new ones).
+    if let format::Found::Newer(since) = record::format_found(&local)
+        && record::anything_kept(&local, databases.as_deref())
+    {
+        page::log_kind("a newer matrix-rat's session and stores: kept, nothing opened");
+        return blocked(Hold::Newer, kept, &format::newer_reason(since.as_deref()));
+    }
     // Clean up any leftovers of the phase 1 test build (`mrw.*` and `mrw-*`), before any
     // client opens a database and regardless of `mr.session`'s state.
     let mut changed = clean_leftovers(&local, session_storage.as_ref(), databases.as_deref()).await;
@@ -1297,6 +1311,8 @@ pub async fn clear(_paths: &Paths, _target: Option<&ReauthTarget>) {
     if let Some(local) = local.as_ref() {
         record::remove(local);
         record::remove_previous(local);
+        // With nothing left, its mark speaks for nothing.
+        local.remove(record::FORMAT);
     }
     forget_under_way(local.as_ref());
     page::log_kind("logged out: the stores go at the next start");

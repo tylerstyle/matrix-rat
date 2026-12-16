@@ -1168,6 +1168,104 @@ if (part("leftovers")) {
     afterCorrupt.mrKeep === "sentinel-keep" &&
     afterCorrupt.hasMrKeepDb,
     `mrwDbs=${afterCorrupt.mrwDbs.length}, mrKeepDb=${afterCorrupt.hasMrKeepDb}`);
+
+  // A newer matrix-rat's page: its mark (mr.format) stops this build before it deletes,
+  // opens or changes anything, names the version to use, and offers no login. The
+  // store not in use would otherwise go at this start.
+  const newerStore = "mr-0123456789abcdef01234567";
+  const unusedStore = "mr-ffffffffffffffffffffffff";
+  const newerMark = '{"format":99,"since":"9.1.0"}';
+  const newerRecord = '{"version":7,"from":"the future"}';
+  await page.eval(`(async () => {
+    localStorage.setItem('mr.format', ${JSON.stringify(newerMark)});
+    localStorage.setItem('mr.session', ${JSON.stringify(newerRecord)});
+    localStorage.setItem('mr.passphrase', 'newer-passphrase');
+    await ${openDb(newerStore)};
+    await ${openDb(`${newerStore}::matrix-sdk-crypto`)};
+    await ${openDb(unusedStore)};
+    return true;
+  })()`);
+  await page.navigate(pageUrl);
+  const newerShown = await page.waitText("9.1.0");
+  const newerScreen = await page.text();
+  const afterNewer = await page.eval(`(async () => {
+    const dbs = (await indexedDB.databases()).map((d) => d.name);
+    return {
+      mark: localStorage.getItem('mr.format'),
+      record: localStorage.getItem('mr.session'),
+      passphrase: localStorage.getItem('mr.passphrase'),
+      dbs: dbs.filter((n) => n.startsWith('mr-')).sort(),
+    };
+  })()`);
+  ok("a newer matrix-rat's page: stopped before anything is deleted or opened, the version named, no login offered",
+    newerShown &&
+    newerScreen.includes("Try again") &&
+    !newerScreen.includes("Log in with browser") &&
+    afterNewer.mark === newerMark &&
+    afterNewer.record === newerRecord &&
+    afterNewer.passphrase === "newer-passphrase" &&
+    JSON.stringify(afterNewer.dbs) ===
+      JSON.stringify([newerStore, `${newerStore}::matrix-sdk-crypto`, unusedStore].sort()) &&
+    consoleLines.some((l) => l.includes("matrix-rat: a newer matrix-rat's session and stores: kept, nothing opened")),
+    `dbs=${afterNewer.dbs.length}, mark kept=${afterNewer.mark === newerMark}`);
+
+  // A browser that cannot list its databases (no indexedDB.databases()): the saved
+  // session's crypto store is asked for by name, and stores that are gone are not made
+  // anew (they would give an old device new keys).
+  const goneStore = "mr-aaaaaaaaaaaaaaaaaaaaaaaa";
+  const goneToken = "mrw-secret-unlisted-token";
+  secret(goneToken, "unlisted.invalid", "UNLISTEDDEV");
+  const goneRecord = JSON.stringify({
+    version: 1, homeserver: "http://unlisted.invalid/", store: goneStore, login: { kind: "password" },
+    user: "@a:unlisted.invalid", device: "UNLISTEDDEV", tokens: { access: goneToken },
+  });
+  const noList = await page.cmd("Page.addScriptToEvaluateOnNewDocument", {
+    source: "window.__mrDatabases = IDBFactory.prototype.databases; " +
+      "Object.defineProperty(IDBFactory.prototype, 'databases', { value: undefined, configurable: true });",
+  });
+  await page.eval(`(() => {
+    localStorage.clear();
+    localStorage.setItem('mr.session', ${JSON.stringify(goneRecord)});
+    localStorage.setItem('mr.passphrase', 'unlisted-passphrase');
+    return true;
+  })()`);
+  const linesBefore = consoleLines.length;
+  await page.navigate(pageUrl);
+  const goneSaid = await page.waitFor(
+    () => consoleLines.slice(linesBefore).some((l) => l.includes("matrix-rat: the saved session's stores are gone")),
+    "the stores said to be gone");
+  await page.cmd("Page.removeScriptToEvaluateOnNewDocument", { identifier: noList.identifier });
+  const afterGone = await page.eval(`(async () => {
+    const dbs = (await window.__mrDatabases.call(indexedDB)).map((d) => d.name);
+    return { made: dbs.filter((n) => n.startsWith(${JSON.stringify(goneStore)})),
+      record: localStorage.getItem('mr.session') !== null,
+      passphrase: localStorage.getItem('mr.passphrase') !== null };
+  })()`);
+  ok("no list of databases: stores that are gone are found so, not made anew, and the session is kept",
+    goneSaid && afterGone.made.length === 0 && afterGone.record && afterGone.passphrase &&
+    !consoleLines.slice(linesBefore).some((l) => l.includes("taken as there")),
+    `made=${afterGone.made.length}`);
+
+  // A browser whose IndexedDB does not answer a deletion: the start waits a few seconds
+  // for it, not for ever, and leaves the rest for the next start.
+  const wedged = await page.cmd("Page.addScriptToEvaluateOnNewDocument", {
+    source: "IDBFactory.prototype.deleteDatabase = function () { return {}; };",
+  });
+  await page.eval(`(async () => {
+    localStorage.clear();
+    await ${openDb("mr-bbbbbbbbbbbbbbbbbbbbbbbb")};
+    return true;
+  })()`);
+  const wedgedFrom = consoleLines.length;
+  const wedgedStart = Date.now();
+  await page.navigate(pageUrl);
+  const loginAfterWedge = await page.waitText("Log in to Matrix", 30000);
+  const waited = Date.now() - wedgedStart;
+  await page.cmd("Page.removeScriptToEvaluateOnNewDocument", { identifier: wedged.identifier });
+  ok("a deletion IndexedDB does not answer: the start goes on to the login screen after a few seconds",
+    loginAfterWedge && waited < 20000 &&
+    consoleLines.slice(wedgedFrom).some((l) => l.includes("matrix-rat: a database was not deleted in time")),
+    `${waited} ms`);
   await page.close();
 }
 

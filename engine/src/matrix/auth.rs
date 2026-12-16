@@ -15,6 +15,7 @@ use super::keyring::KeyringKey;
 
 #[cfg(target_family = "wasm")]
 pub(super) mod browser;
+pub(super) mod format;
 #[cfg(any(target_family = "wasm", test))]
 mod kv;
 #[cfg(any(target_family = "wasm", test))]

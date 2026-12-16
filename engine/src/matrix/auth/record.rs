@@ -12,6 +12,7 @@ use matrix_sdk::ruma::{OwnedDeviceId, OwnedUserId};
 use matrix_sdk::{AuthSession, SessionMeta, SessionTokens};
 use serde::{Deserialize, Serialize};
 
+use super::format;
 use super::kv::{Kv, Refused};
 use super::{LOGGED_OUT_EXPIRED, LOGGED_OUT_UNTOLD, ReauthKind, ReauthTarget};
 
@@ -31,6 +32,9 @@ pub(crate) const NOTE: &str = "mr.note";
 /// The record's format. A record of another one (a newer build's) is kept, with its
 /// stores, and the login screen says so.
 pub(crate) const VERSION: u32 = 1;
+/// matrix-rat's own mark of the form the page keeps its session and stores in
+/// ([`format`]), in `localStorage`.
+pub(crate) const FORMAT: &str = "mr.format";
 
 /// Every store's name starts so (`mr-` and 24 hex digits), then the SDK's own
 /// (`{prefix}`, `{prefix}::matrix-sdk-crypto`, …; a migration's copy
@@ -208,6 +212,34 @@ pub(crate) fn stores_kept(kv: &dyn Kv) -> Option<Vec<String>> {
         }
     }
     Some(kept)
+}
+
+/// What the page's mark says.
+pub(crate) fn format_found(kv: &dyn Kv) -> format::Found {
+    format::read(kv.get(FORMAT).as_deref())
+}
+
+/// Whether the page keeps anything a mark speaks for: a record, a passphrase, a session
+/// set aside, or a database of ours among `names` (`None`: they could not be listed,
+/// so perhaps). A newer build's mark over nothing of this is old news.
+pub(crate) fn anything_kept(kv: &dyn Kv, names: Option<&[String]>) -> bool {
+    kv.get(RECORD).is_some()
+        || kv.get(PASSPHRASE).is_some()
+        || (1..=PREVIOUS_MOST).any(|n| {
+            let (record, passphrase) = previous_keys(n);
+            kv.get(&record).is_some() || kv.get(&passphrase).is_some()
+        })
+        || names.is_none_or(|names| names.iter().any(|name| store_of(name).is_some()))
+}
+
+/// After a good open (a restore, a login): this build's mark, unless it is there. A
+/// newer one is only met here when it speaks for nothing (a start stops at one that
+/// does, and offers no login), so it is written over. Best effort: without it, an
+/// older build is only as careful as before.
+pub(crate) fn mark_format(kv: &dyn Kv) {
+    if format_found(kv) != (format::Found::Usable { due: false }) {
+        let _ = kv.set(FORMAT, &format::mark());
+    }
 }
 
 /// Reads the record.
@@ -392,8 +424,8 @@ pub(crate) fn write_new(kv: &dyn Kv, record: &Record, passphrase: &str) -> Resul
 
 /// Removes the record, the passphrase, and the notification tag key: the stores cannot
 /// be read from here on, and the next start deletes them. Leaves [`LAST_HOMESERVER`] in
-/// place so the login screen prefills the previous server URL after logout, and the
-/// sessions set aside ([`remove_previous`]).
+/// place so the login screen prefills the previous server URL after logout, the
+/// sessions set aside ([`remove_previous`]), and the mark of their form ([`FORMAT`]).
 pub(crate) fn remove(kv: &dyn Kv) {
     kv.remove(RECORD);
     kv.remove(PASSPHRASE);
@@ -659,6 +691,50 @@ mod tests {
             Saved::Record(record) => record,
             Saved::None | Saved::OtherVersion | Saved::Damaged => panic!("no record"),
         }
+    }
+
+    #[test]
+    fn a_newer_builds_mark_holds_while_anything_of_the_page_is_there() {
+        let kv = MemoryKv::default();
+        let newer = r#"{"format":99,"since":"9.1.0"}"#;
+        kv.set(FORMAT, newer).unwrap();
+        assert_eq!(
+            format_found(&kv),
+            format::Found::Newer(Some("9.1.0".to_owned()))
+        );
+        // Nothing kept: the mark speaks for nothing.
+        let unrelated = ["mr-keep-test".to_owned(), "other".to_owned()];
+        assert!(!anything_kept(&kv, Some(&unrelated)));
+        // A database of ours, one that could not be listed, a record, a passphrase, a
+        // session set aside: each is enough.
+        assert!(anything_kept(
+            &kv,
+            Some(&[format!("{STORE}::matrix-sdk-crypto")])
+        ));
+        assert!(anything_kept(&kv, Some(&[format!("backup-{STORE}-1")])));
+        assert!(anything_kept(&kv, None));
+        for key in [
+            RECORD,
+            PASSPHRASE,
+            "mr.previous.3.session",
+            "mr.previous.20.passphrase",
+        ] {
+            kv.set(key, "x").unwrap();
+            assert!(anything_kept(&kv, Some(&unrelated)), "{key}");
+            kv.remove(key);
+        }
+        // A good open writes this build's mark over one that speaks for nothing, and
+        // leaves its own as it is.
+        mark_format(&kv);
+        let ours = kv.get(FORMAT).unwrap();
+        assert_eq!(ours, format::mark());
+        assert_eq!(format_found(&kv), format::Found::Usable { due: false });
+        kv.set(FORMAT, r#"{"format":0}"#).unwrap();
+        mark_format(&kv);
+        assert_eq!(kv.get(FORMAT).unwrap(), ours);
+        // A logout's removal leaves it (the page drops it itself, browser.rs `clear`).
+        remove(&kv);
+        assert_eq!(kv.get(FORMAT).unwrap(), ours);
     }
 
     #[test]

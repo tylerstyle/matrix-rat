@@ -634,9 +634,12 @@ There is no command that lists or removes profiles; a profile is its two folders
   `store` and `session.json`. A session the server ended keeps its store and key the
   same way until the next login. **Log out** deletes the set-aside stores with the rest.
   The browser app keeps them too (in the browser's storage for the page, up to 20),
-  though it has no way yet to open one again. A session written by a newer matrix-rat
-  is left alone: the login screen offers only **Try again**, and says to use the newer
-  version.
+  though it has no way yet to open one again. A profile last used by a newer
+  matrix-rat (it marks the profile's form in a `format` file beside `session.json`, in
+  the browser under `mr.format`) is left alone: nothing of it is opened or changed, the
+  login screen offers only **Try again** and names the version to use, and `serve`
+  stops with exit code 78. A store whose key database is missing or empty is never
+  opened either (that would give the device new keys); the start says so instead.
 
 ## Good to know
 
