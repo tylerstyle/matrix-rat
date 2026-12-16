@@ -64,6 +64,11 @@ fn text_of(data: &[u8]) -> Option<&str> {
 
 /// Text that is drawn: nothing in it may move the cursor, start an escape sequence or
 /// turn the row around.
+///
+/// The checks shared by many places panic at the place that called them
+/// (`#[track_caller]`): `fuzz/run.sh` keeps one case per place a target fails at, and the
+/// helper's own line would make every fault it finds look like the first.
+#[track_caller]
 fn assert_shown(text: &str, what: &str) {
     assert!(
         !text.chars().any(unsafe_char),
@@ -248,6 +253,7 @@ pub fn text(data: &[u8]) {
 }
 
 /// A wrapped row fits, unless it is one grapheme wider than the row.
+#[track_caller]
 fn check_fits(row: &str, max: usize, by: &str) {
     assert!(
         width(row) <= max.max(1) || row.graphemes(true).count() <= 1,
@@ -258,6 +264,7 @@ fn check_fits(row: &str, max: usize, by: &str) {
 
 /// What ratatui draws of `shown` takes exactly the cells our width says: all layout
 /// (wrapping, cutting, tables, where a click lands) counts with ours.
+#[track_caller]
 fn check_drawn_width(shown: &str) {
     let cells = width(shown);
     if cells > 1000 {
@@ -467,6 +474,7 @@ pub fn images(data: &[u8]) {
     }
 }
 
+#[track_caller]
 fn decoded(bytes: &[u8], max: (u32, u32)) {
     if let Ok(decoded) = decode_with_limits(bytes, max, DecodeLimits::BROWSER) {
         let (w, h) = (decoded.pixels.width(), decoded.pixels.height());
@@ -933,4 +941,60 @@ pub fn osc11(data: &[u8]) {
     use crate::shell::terminal::termquery;
     let _ = termquery::parse_osc11_payload(data);
     let _ = termquery::parse(data);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::{Cell, RefCell};
+    use std::panic::{self, AssertUnwindSafe};
+    use std::sync::Once;
+
+    use super::{assert_shown, check_fits};
+
+    thread_local! {
+        /// Whether a test on this thread asks where its next panic is, and the answer.
+        static ASKED: Cell<bool> = const { Cell::new(false) };
+        static PLACE: RefCell<Option<(String, u32)>> = const { RefCell::new(None) };
+    }
+
+    /// Where `check` panics (file and line), the place `fuzz/run.sh` tells faults apart
+    /// by. The hook stays: the panics of other threads go to the hook before it.
+    fn panics_at(check: impl FnOnce()) -> (String, u32) {
+        static HOOK: Once = Once::new();
+        HOOK.call_once(|| {
+            let previous = panic::take_hook();
+            panic::set_hook(Box::new(move |info| {
+                if ASKED.get() {
+                    let place = info.location().map(|at| (at.file().to_owned(), at.line()));
+                    PLACE.set(place);
+                } else {
+                    previous(info);
+                }
+            }));
+        });
+        ASKED.set(true);
+        PLACE.set(None);
+        let outcome = panic::catch_unwind(AssertUnwindSafe(check));
+        ASKED.set(false);
+        assert!(outcome.is_err(), "the check passed");
+        PLACE.take().expect("a panic with a place")
+    }
+
+    /// Two faults that one shared check finds in two places are two findings: the check
+    /// panics where it was called, not on its own line, which would make `run.sh` keep
+    /// only the first (agy's review of the harness).
+    #[test]
+    fn a_shared_check_panics_where_it_was_called() {
+        let shown = [
+            panics_at(|| assert_shown("\u{1b}[2J", "a first place")),
+            panics_at(|| assert_shown("\u{202e}", "a second place")),
+        ];
+        let fits = [
+            panics_at(|| check_fits("abcdef", 2, "a first place")),
+            panics_at(|| check_fits("abcdef", 3, "a second place")),
+        ];
+        for [first, second] in [shown, fits] {
+            assert_ne!(first, second, "two places, one panic place");
+        }
+    }
 }
