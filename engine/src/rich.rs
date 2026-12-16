@@ -295,8 +295,7 @@ impl Rich {
                 let tail = &rest[start..];
                 let end = tail.find(char::is_whitespace).unwrap_or(tail.len());
                 // Punctuation that ends the sentence is not part of the address.
-                let url =
-                    tail[..end].trim_end_matches(['.', ',', ';', ':', '!', '?', ')', '\'', '"']);
+                let url = tail[..end].trim_end_matches(LINK_TRAILERS);
                 if url.len() <= scheme_len {
                     // Just the scheme: not a link.
                     let cut = start + end.max(1);
@@ -360,9 +359,20 @@ impl Rich {
     }
 }
 
+/// What ends a sentence after an address in plain text, and so is not part of it.
+const LINK_TRAILERS: [char; 9] = ['.', ',', ';', ':', '!', '?', ')', '\'', '"'];
+
+/// The longest `geo:` address taken. Real ones (coordinates and a few parameters) are far
+/// shorter; a longer one is refused before it is read, so a plain body of `geo:;geo:;…`
+/// costs one pass over its text, not a pass per `geo:` in it.
+const GEO_MAX: usize = 256;
+
 /// Checks an RFC 5870 `geo:` URI so only safe, syntactically valid coordinates
 /// with no whitespace, control characters, or shell-special markup become links.
 pub fn safe_geo_uri(s: &str) -> bool {
+    if s.len() > GEO_MAX {
+        return false;
+    }
     let Some(rest) = s.strip_prefix("geo:") else {
         return false;
     };
@@ -430,36 +440,58 @@ pub fn safe_geo_uri(s: &str) -> bool {
     true
 }
 
+/// Where the first address in `rest` starts, and the length of its scheme, in one pass
+/// forward: a body with many addresses, or many `geo:` that are none, is not read again
+/// from its start for each of them. `matrix:` and `geo:` start only at the start of a
+/// word; web addresses anywhere.
 fn find_plain_link(rest: &str) -> Option<(usize, usize)> {
-    let web = ["https://", "http://"]
-        .into_iter()
-        .filter_map(|scheme| rest.find(scheme).map(|pos| (pos, scheme.len())))
-        .min_by_key(|&(pos, _)| pos);
-    let is_boundary = |pos: usize| {
-        pos == 0
-            || !rest[..pos].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == ':')
-    };
-    let matrix = rest
-        .match_indices("matrix:")
-        .find(|&(pos, _)| is_boundary(pos))
-        .map(|(pos, s)| (pos, s.len()));
-    let geo = rest
-        .match_indices("geo:")
-        .find(|&(pos, _)| {
-            if !is_boundary(pos) {
-                return false;
+    // The word (up to whitespace) the last `geo:` was in: where it ends, and where the
+    // punctuation at its end starts. Every `geo:` in one word ends there.
+    let mut word: Option<(usize, usize)> = None;
+    for (pos, byte) in rest.bytes().enumerate() {
+        if !matches!(byte, b'h' | b'm' | b'g') {
+            continue;
+        }
+        // An ASCII byte always starts a character: `pos` is a boundary.
+        let Some(tail) = rest.get(pos..) else {
+            continue;
+        };
+        if let Some(scheme) = ["https://", "http://"]
+            .into_iter()
+            .find(|scheme| tail.starts_with(scheme))
+        {
+            return Some((pos, scheme.len()));
+        }
+        let starts_word = rest
+            .get(..pos)
+            .and_then(|head| head.chars().next_back())
+            .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_' || c == ':'));
+        if !starts_word {
+            continue;
+        }
+        if tail.starts_with("matrix:") {
+            return Some((pos, "matrix:".len()));
+        }
+        if !tail.starts_with("geo:") {
+            continue;
+        }
+        let trimmed = match word {
+            Some((end, trimmed)) if pos < end => trimmed,
+            _ => {
+                let end = pos + tail.find(char::is_whitespace).unwrap_or(tail.len());
+                let trimmed = rest
+                    .get(..end)
+                    .map_or(end, |text| text.trim_end_matches(LINK_TRAILERS).len());
+                word = Some((end, trimmed));
+                trimmed
             }
-            let tail = &rest[pos..];
-            let end = tail.find(char::is_whitespace).unwrap_or(tail.len());
-            let candidate =
-                tail[..end].trim_end_matches(['.', ',', ';', ':', '!', '?', ')', '\'', '"']);
-            safe_geo_uri(candidate)
-        })
-        .map(|(pos, s)| (pos, s.len()));
-    [web, matrix, geo]
-        .into_iter()
-        .flatten()
-        .min_by_key(|&(pos, _)| pos)
+        };
+        // `safe_geo_uri` refuses a long one at once, by its length.
+        if rest.get(pos..trimmed).is_some_and(safe_geo_uri) {
+            return Some((pos, "geo:".len()));
+        }
+    }
+    None
 }
 
 #[derive(PartialEq)]
@@ -608,6 +640,10 @@ fn parse_color(value: &str) -> Option<(u8, u8, u8)> {
     let part = |i: usize| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok();
     Some((part(0)?, part(2)?, part(4)?))
 }
+
+/// The highest number an ordered list starts at: `<ol start>` is the sender's, and one
+/// item past `u32::MAX` would overflow.
+const LIST_START_MAX: u32 = 1_000_000_000;
 
 #[derive(Debug)]
 enum ListKind {
@@ -1359,9 +1395,11 @@ impl Builder {
                     }
                 } else {
                     self.block_break();
+                    // The sender's number, kept below where counting on could overflow.
                     let start = attribute(attributes, "start")
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(1);
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .unwrap_or(1)
+                        .min(LIST_START_MAX);
                     self.lists.push(ListKind::Numbered(start));
                 }
             }
@@ -1376,7 +1414,7 @@ impl Builder {
                     self.marker = Some(match self.lists.last_mut() {
                         Some(ListKind::Numbered(n)) => {
                             let marker = format!("{n}. ");
-                            *n += 1;
+                            *n = n.saturating_add(1);
                             marker
                         }
                         _ => "• ".to_owned(),
@@ -2440,6 +2478,22 @@ mod tests {
         );
     }
 
+    /// The sender's `start` was counted on from as it was: one item past `u32::MAX`
+    /// overflowed (a panic in debug builds and under the fuzzer, "0." in release).
+    #[test]
+    fn an_ordered_list_starting_at_the_largest_number_counts_on_without_overflow() {
+        assert_eq!(
+            texts(&from_html(
+                "<ol start=\"4294967295\"><li>a</li><li>b</li></ol>"
+            )),
+            ["1000000000. a", "1000000001. b"]
+        );
+        assert_eq!(
+            texts(&from_html("<ol start=\"99999999999\"><li>a</li></ol>")),
+            ["1. a"]
+        );
+    }
+
     #[test]
     fn code_blocks_keep_their_layout() {
         let rich = from_html(
@@ -2704,6 +2758,41 @@ mod tests {
         let html =
             from_html("<a href=\"geo:48.8566,2.3522\">Paris</a> <a href=\"geo:999,0\">Nowhere</a>");
         assert_eq!(html.links, ["geo:48.8566,2.3522"]);
+    }
+
+    /// Each `geo:` of a word was read to the word's end (and checked from there), and
+    /// each link found read the rest of the line again for every scheme: a body of 1 MB
+    /// took minutes, room after room, and froze the browser's tab.
+    #[test]
+    fn plain_bodies_full_of_addresses_or_geo_are_read_in_one_pass() {
+        let started = crate::time::Instant::now();
+        let geo = Rich::plain(&"geo:;".repeat(200_000));
+        assert!(geo.links.is_empty());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+
+        let started = crate::time::Instant::now();
+        let web = Rich::plain(&"http://a ".repeat(100_000));
+        assert_eq!(web.links.len(), 100_000);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+
+        // After a long word of candidates, a real one is still found.
+        let after = format!("{} geo:1,2", "geo:;".repeat(1000));
+        assert_eq!(Rich::plain(&after).links, ["geo:1,2"]);
+        // The end of a sentence is cut off once for all candidates of a word.
+        let trailing = format!("geo:1,2{}", ";".repeat(10_000));
+        assert_eq!(Rich::plain(&trailing).links, ["geo:1,2"]);
+        // Longer than any real one: no link, in plain text, in HTML, or as a location.
+        let long = format!("geo:1,2;x={}", "a".repeat(GEO_MAX));
+        assert!(!safe_geo_uri(&long));
+        assert!(Rich::plain(&long).links.is_empty());
     }
 
     #[test]
