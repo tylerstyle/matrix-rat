@@ -2218,6 +2218,65 @@ mod tests {
         modals.into_iter().chain(every_kind).collect()
     }
 
+    /// The popups of [`tiny_size_modals`] over the demo, each `false`; and, `true`, the
+    /// popups whose rows come from the app, over an app that has some (see [`populate`]).
+    fn tiny_size_scenes() -> Vec<(Option<crate::modal::Modal>, bool)> {
+        use crate::modal::Modal;
+        tiny_size_modals()
+            .into_iter()
+            .map(|modal| (modal, false))
+            .chain(
+                [
+                    Modal::Identities(crate::identity::IdentitiesPopup::new()),
+                    Modal::Saved(crate::saved::SavedPopup::list()),
+                    Modal::Verify(crate::verify::VerifyPopup::flow()),
+                ]
+                .map(|modal| (Some(modal), true)),
+            )
+            .collect()
+    }
+
+    /// Gives the demo what some popups list: people whose identity changed, saved
+    /// messages, and a verification at the comparing of its emoji.
+    fn populate(app: &mut App) {
+        use crate::identity::{ChangedPerson, Warning};
+        use crate::matrix::{SasEmoji, VerifyStage, VerifyUpdate};
+        let open = app.open_index().expect("a room is open");
+        let watch = app.identities.watch(app.rooms[open].id.clone());
+        let people = [
+            ("@bob:example.org", "Bob", Warning::Changed),
+            (
+                "@carol:example.org",
+                "Carol with a name too long for any row",
+                Warning::Changed,
+            ),
+            ("@dave:example.org", "Dave", Warning::VerifiedChanged),
+        ]
+        .map(|(id, name, warning)| ChangedPerson::new(id.into(), Some(name), false, warning));
+        app.identities.listed(watch, people.into(), 5);
+        for index in 0..app.rooms[open].messages.len().min(4) {
+            app.timeline.selected = Some(index);
+            app.perform(Action::SaveForLater);
+        }
+        app.timeline.selected = None;
+        assert!(app.bookmarks.store.len() > 1 && app.identities.people.len() == 3);
+        let emoji = ["🐶", "🔑", "🎸", "☂️", "🚀", "🌵", "📕"].map(|symbol| SasEmoji {
+            symbol: symbol.into(),
+            name: "Umbrella with a long name".into(),
+        });
+        app.verify.flow = Some(VerifyUpdate {
+            flow: 1,
+            peer: "a phone with a long device name".into(),
+            own: true,
+            this_device: true,
+            peer_verified: false,
+            stage: VerifyStage::Compare {
+                emoji: emoji.into(),
+                decimals: (1234, 5678, 9012),
+            },
+        });
+    }
+
     #[test]
     fn tiny_sizes_do_not_panic() {
         // Every size up to 30 by 12 (a layout subtraction that goes below zero shows at
@@ -2240,9 +2299,13 @@ mod tests {
             for first in 0..threads {
                 let sizes = &sizes;
                 scope.spawn(move || {
-                    for modal in tiny_size_modals().into_iter().skip(first).step_by(threads) {
+                    let scenes = tiny_size_scenes().into_iter().skip(first).step_by(threads);
+                    for (modal, populated) in scenes {
                         let mut app = App::demo();
                         app.perform(Action::ToggleHelp);
+                        if populated {
+                            populate(&mut app);
+                        }
                         app.modal = modal;
                         for &(w, h) in sizes {
                             draw(&mut app, w, h);

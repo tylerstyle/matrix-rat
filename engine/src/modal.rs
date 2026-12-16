@@ -3023,7 +3023,24 @@ pub(crate) mod tests {
             Modal::Gallery(Box::new(crate::gallery::GalleryPopup::new(
                 "!secret-room:example.org".into(),
                 "Secret Room".into(),
-                Vec::new(),
+                [
+                    ("$secret-picture:example.org", crate::gallery::Kind::Picture),
+                    ("$secret-file:example.org", crate::gallery::Kind::File),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(at, (id, kind))| crate::gallery::Item {
+                    id: id.into(),
+                    kind,
+                    name: "the secret plans.png".into(),
+                    size: Some(123_456),
+                    sender: "Alice Secret".into(),
+                    sent_at: Some(1_800_000_000_000 + at as u64),
+                    when: "12:00".into(),
+                    image: None,
+                    file: None,
+                })
+                .collect(),
                 crate::gallery::Walk::Start,
             ))),
             Modal::Toast(ToastPopup {
