@@ -18,6 +18,7 @@ pub(super) const PALETTE_MESSAGE_GONE: &str = "That message is no longer availab
 pub(super) const PALETTE_MESSAGE_CHANGED: &str = "That message changed · open the palette again";
 const VIEWER_DELETED: &str = "That message was deleted or changed";
 const VIEWER_LOOKING: &str = "Looking for older pictures…";
+const VIEWER_LOOKING_NEWER: &str = "Looking for newer pictures…";
 const VIEWER_NO_OLDER: &str = "No older pictures";
 const VIEWER_NO_NEWER: &str = "This is the newest picture";
 const VIEWER_DIG_PAUSED: &str = "No older pictures found further back · ← keeps looking";
@@ -235,6 +236,23 @@ impl App {
     /// unbridged gap at the thread's stand-in root message.
     fn is_steppable_picture(&self, message: &Message) -> bool {
         timeline_image(message).is_some() && !self.is_unbridged_thread_root(message)
+    }
+
+    /// True when any picture follows the currently shown timeline picture in `messages()`.
+    fn has_newer_loaded_picture(&self) -> bool {
+        let Some(tv) = self.timeline_viewer.as_ref() else {
+            return false;
+        };
+        let msgs = self.messages();
+        let Some(cur) = msgs
+            .iter()
+            .enumerate()
+            .find(|(i, m)| tv.current.matches(*i, m))
+            .map(|(i, _)| i)
+        else {
+            return false;
+        };
+        msgs[cur + 1..].iter().any(|m| timeline_image(m).is_some())
     }
 
     /// Zero-clone summary of every picture in `messages()` around `current`:
@@ -543,12 +561,12 @@ impl App {
         true
     }
 
-    /// Clears the "Looking for older pictures…" toast if it is currently showing.
+    /// Clears the "Looking for older/newer pictures…" toast if it is currently showing.
     fn clear_looking_toast(&mut self) {
         if self
             .toast
             .as_ref()
-            .is_some_and(|(text, _)| text == VIEWER_LOOKING)
+            .is_some_and(|(text, _)| text == VIEWER_LOOKING || text == VIEWER_LOOKING_NEWER)
         {
             self.toast = None;
         }
@@ -559,6 +577,7 @@ impl App {
     fn clear_dig_toasts(&mut self) {
         if self.toast.as_ref().is_some_and(|(text, _)| {
             text == VIEWER_LOOKING
+                || text == VIEWER_LOOKING_NEWER
                 || text == VIEWER_NO_OLDER
                 || text == VIEWER_NO_NEWER
                 || text == VIEWER_DIG_PAUSED
@@ -811,7 +830,12 @@ impl App {
                         tv.dig_tail = false;
                     }
                     self.clear_looking_toast();
-                    self.show_toast(VIEWER_NO_NEWER);
+                    let msg = if self.timeline.detached && !self.timeline.reached_end {
+                        "This is the newest picture in the loaded messages"
+                    } else {
+                        VIEWER_NO_NEWER
+                    };
+                    self.show_toast(msg);
                     self.dirty = true;
                 }
                 if let Some(tv) = self.timeline_viewer.as_mut() {
@@ -879,16 +903,28 @@ impl App {
     fn viewer_dig(&mut self, rounds: u8, dir: DigDir, from_load: bool) {
         let can_load = self.viewer_can_paginate_older();
         if !can_load {
+            let has_newer = dir == DigDir::NewerFromRoot && self.has_newer_loaded_picture();
             if let Some(tv) = self.timeline_viewer.as_mut() {
                 tv.digging = 0;
                 tv.dig_dir = dir;
                 tv.dig_tail = from_load;
             }
-            let msg = match dir {
-                DigDir::Older => VIEWER_NO_OLDER,
-                DigDir::NewerFromRoot => VIEWER_NO_NEWER,
-            };
-            self.show_toast(msg);
+            match dir {
+                DigDir::Older => self.show_toast(VIEWER_NO_OLDER),
+                DigDir::NewerFromRoot if !has_newer => {
+                    let msg = if self.timeline.detached && !self.timeline.reached_end {
+                        "This is the newest picture in the loaded messages"
+                    } else {
+                        VIEWER_NO_NEWER
+                    };
+                    self.show_toast(msg);
+                }
+                DigDir::NewerFromRoot => {
+                    // Newer pictures already follow in the loaded replies: keep
+                    // "Looking for newer pictures…" while waiting for the bridging
+                    // Timeline update instead of falsely claiming this is the newest.
+                }
+            }
             self.dirty = true;
             return;
         }
@@ -921,7 +957,11 @@ impl App {
             tv.dig_dir = dir;
             tv.dig_tail = false;
         }
-        self.show_toast(VIEWER_LOOKING);
+        let looking = match dir {
+            DigDir::Older => VIEWER_LOOKING,
+            DigDir::NewerFromRoot => VIEWER_LOOKING_NEWER,
+        };
+        self.show_toast(looking);
         self.dirty = true;
         if self.timeline.loading_older {
             return;
@@ -4450,6 +4490,82 @@ mod tests {
             detached: None,
         });
         assert_eq!(viewer_toast(&app), VIEWER_NO_OLDER);
+    }
+
+    #[test]
+    fn thread_root_newer_dig_paginated_before_timeline_does_not_claim_newest() {
+        let root_pic = picture("root", named_image("mxc://example.org/root", "root.png"));
+        let r0 = picture("r0", named_image("mxc://example.org/r0", "reply0.png"));
+        let r1 = picture("r1", named_image("mxc://example.org/r1", "reply1.png"));
+        let r2 = picture("r2", named_image("mxc://example.org/r2", "reply2.png"));
+
+        // (a) Newer reply pictures (r1, r2) already follow the unbridged root: when
+        //     Paginated{reached_start:true} beats the bridging Timeline, keep showing
+        //     "Looking for newer pictures…" (never claim "This is the newest picture"),
+        //     and step straight to r0 once the bridging Timeline arrives.
+        let (mut app, _terminal, mut commands) =
+            app_with(Graphics::halfblocks(), vec![root_pic.clone()]);
+        app.open_thread(0);
+        let generation = app.generation;
+        let _ = count_paginates(&mut commands);
+        app.on_matrix(MatrixEvent::Timeline {
+            room_id: "!a".into(),
+            generation,
+            messages: vec![r1.clone(), r2.clone()],
+            reached_start: false,
+            detached: None,
+        });
+        assert!(app.open_image(0));
+        app.on_event(key(KeyCode::Right));
+        assert_eq!(count_paginates(&mut commands), 1);
+        assert_eq!(viewer_toast(&app), VIEWER_LOOKING_NEWER);
+
+        app.on_matrix(MatrixEvent::Paginated {
+            generation,
+            reached_start: true,
+        });
+        assert_eq!(
+            app.images.viewer_info().map(|i| i.key.as_str()),
+            Some("mxc://example.org/root")
+        );
+        assert_ne!(viewer_toast(&app), VIEWER_NO_NEWER);
+        assert_eq!(viewer_toast(&app), VIEWER_LOOKING_NEWER);
+
+        app.on_matrix(MatrixEvent::Timeline {
+            room_id: "!a".into(),
+            generation,
+            messages: vec![root_pic.clone(), r0, r1, r2],
+            reached_start: true,
+            detached: None,
+        });
+        assert_eq!(
+            app.images.viewer_info().map(|i| i.key.as_str()),
+            Some("mxc://example.org/r0")
+        );
+        assert_eq!(app.timeline.selected, Some(1));
+        assert_eq!(viewer_toast(&app), "");
+
+        // (b) When NO picture follows the root in loaded replies and the thread reaches
+        //     start at live end, "This is the newest picture" IS reported.
+        let (mut app, _terminal, mut commands) = app_with(Graphics::halfblocks(), vec![root_pic]);
+        app.open_thread(0);
+        let generation = app.generation;
+        let _ = count_paginates(&mut commands);
+        app.on_matrix(MatrixEvent::Timeline {
+            room_id: "!a".into(),
+            generation,
+            messages: vec![text("tr1", "text-only reply")],
+            reached_start: false,
+            detached: None,
+        });
+        assert!(app.open_image(0));
+        app.on_event(key(KeyCode::Right));
+        assert_eq!(count_paginates(&mut commands), 1);
+        app.on_matrix(MatrixEvent::Paginated {
+            generation,
+            reached_start: true,
+        });
+        assert_eq!(viewer_toast(&app), VIEWER_NO_NEWER);
     }
 
     #[test]
