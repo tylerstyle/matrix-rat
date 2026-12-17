@@ -2590,8 +2590,10 @@ mod tests {
             app.composer.set_text("on my way");
             app.perform(Action::Send);
             // B opens; its stored draft would come with the worker's answer, which the
-            // crash cuts off.
+            // crash cuts off. The main loop's next tick looks at B's empty composer, as
+            // it does after everything the user does.
             app.show_room(1);
+            app.on_tick();
             app.on_worker_crashed(true);
             assert_eq!(app.room_id().as_deref(), Some("!b:x"));
             assert!(app.composer.is_empty());
