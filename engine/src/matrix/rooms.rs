@@ -297,7 +297,7 @@ impl Timelines {
     /// threads popup too (which, unlike them, is not bound to the open room), what
     /// commands left running, and the unread marks still to be sent. Nothing of the
     /// session goes on after it: a logout clears its stores right after.
-    pub fn stop(&mut self) {
+    pub async fn stop(&mut self) {
         self.close();
         self.member_fetches.abort_all();
         if let Some(task) = self.thread_lister.take() {
@@ -312,7 +312,7 @@ impl Timelines {
         // Files being sent go no further, and are answered as not sent.
         self.uploads.stop();
         // A big file being sent goes no further: its page keeps it, for another try.
-        self.big_uploads.stop();
+        self.big_uploads.stop().await;
     }
 
     /// Starts `work` among [`Self::actions`], letting go of those that are done.
@@ -5801,7 +5801,7 @@ mod tests {
             "joined room must send both m.read and m.fully_read: {joined_receipts:?}"
         );
 
-        timelines.stop();
+        timelines.stop().await;
         drop(server);
     }
 
@@ -6190,7 +6190,7 @@ mod tests {
             "joined control room must paginate via /messages"
         );
 
-        timelines.stop();
+        timelines.stop().await;
         drop(server);
     }
 
@@ -6674,7 +6674,7 @@ mod tests {
             std::future::pending::<()>().await;
             Ok(())
         });
-        timelines.stop();
+        timelines.stop().await;
         let outcome = tokio::time::timeout(Duration::from_secs(10), released)
             .await
             .expect("the work was given up");
@@ -6714,7 +6714,7 @@ mod tests {
             waited < Duration::from_secs(2),
             "waited too long: {waited:?}"
         );
-        timelines.stop();
+        timelines.stop().await;
     }
 
     #[test]
@@ -7957,7 +7957,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(300)).await;
         // The session ends (stopped, as after a logout: the timelines stay until the
         // worker lets go of them).
-        timelines.stop();
+        timelines.stop().await;
         let answer = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 match events.recv().await {
@@ -8040,7 +8040,7 @@ mod tests {
         .await
         .expect("the second file is made ready");
         // The session ends (stopped, as after a logout).
-        timelines.stop();
+        timelines.stop().await;
         let answer = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 match events.recv().await {
@@ -8271,7 +8271,7 @@ mod tests {
             .handle(MatrixCmd::BigUpload(BigUploadCmd::Cancel { upload: 1 }))
             .await;
         assert!(timelines.big_uploads.noted().is_empty());
-        timelines.stop();
+        timelines.stop().await;
     }
 
     /// A file on its way shows in the room at once as ours and being sent, with how much
@@ -9500,7 +9500,7 @@ mod tests {
         let running2 = crate::rt::spawn(std::future::pending::<()>());
         let running2_handle = running2.abort_handle();
         timelines.edit_history = Some(running2);
-        timelines.stop();
+        timelines.stop().await;
         assert!(timelines.edit_history.is_none());
         tokio::time::timeout(Duration::from_secs(5), async {
             while !running2_handle.is_finished() {

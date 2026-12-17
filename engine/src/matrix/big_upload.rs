@@ -249,11 +249,14 @@ impl BigUploads {
                 if let Some(state) = control.end(outcome) {
                     // Sent or cancelled: nothing is left to tell at the next start. One
                     // that failed stays noted: its page may still go before it is tried
-                    // again or put away.
-                    if !matches!(state, BigUploadState::Failed(_)) {
+                    // again or put away. Told first: the task may be stopped while the
+                    // note is written (the session's end then forgets the note of one
+                    // whose message is in the send queue, `Self::stop`).
+                    let done = !matches!(state, BigUploadState::Failed(_));
+                    tell(state);
+                    if done {
                         under_way.forget(upload).await;
                     }
-                    tell(state);
                 }
             }
         });
@@ -331,10 +334,19 @@ impl BigUploads {
     }
 
     /// At the end of the session: every upload stops, nothing more is sent. Those not
-    /// sent stay noted: the next start tells of them.
-    pub fn stop(&mut self) {
+    /// sent stay noted: the next start tells of them. One whose message is in the send
+    /// queue already goes out: its note goes, also where its task, stopped now, had not
+    /// removed it yet.
+    pub async fn stop(&mut self) {
+        let queued: Vec<u64> = self
+            .running
+            .iter()
+            .filter(|(_, running)| running.control.step() == Step::Queued)
+            .map(|(upload, _)| *upload)
+            .collect();
         self.running.clear();
         self.tasks.abort_all();
+        self.under_way.forget_all(&queued).await;
     }
 
     /// The uploads noted as under way, by number and name, as they are right now.
@@ -1940,7 +1952,56 @@ mod tests {
             uploads.running[&3].control.step(),
             Step::Queueing { cancel: true }
         );
-        uploads.stop();
+        uploads.stop().await;
+    }
+
+    /// At the end of the session, an upload whose message is in the send queue already
+    /// is no longer noted as under way, also where its task had not removed the note yet
+    /// (it is stopped there): the send queue sends it, and the next start must not tell
+    /// it as not sent. One still uploading stays noted. Before, a task stopped between
+    /// the two left the note, and the file was told as not sent (attached again, it went
+    /// twice).
+    #[tokio::test]
+    async fn an_upload_in_the_send_queue_is_not_told_as_cut_off_after_the_session_ends() {
+        let client = Client::builder()
+            .homeserver_url("http://127.0.0.1:1")
+            .build()
+            .await
+            .unwrap();
+        let (events, _answers) = tokio::sync::mpsc::unbounded_channel();
+        let mut uploads = BigUploads::new(client.clone(), events);
+        for (upload, step) in [(1, Step::Queued), (2, Step::Uploading)] {
+            let task = uploads.tasks.spawn(std::future::pending::<()>());
+            let control = Arc::new(Control::default());
+            if let Ok(mut now) = control.0.lock() {
+                *now = step;
+            }
+            uploads.running.insert(
+                upload,
+                Running {
+                    attempt: 1,
+                    task,
+                    control,
+                },
+            );
+            uploads
+                .under_way
+                .note(Noted {
+                    upload,
+                    room_id: "!room:localhost".into(),
+                    name: format!("{upload}.mp4"),
+                    size: 1,
+                    waiting: false,
+                })
+                .await;
+        }
+        uploads.stop().await;
+        let told: Vec<String> = take_interrupted(&client)
+            .await
+            .into_iter()
+            .map(|cut| cut.name)
+            .collect();
+        assert_eq!(told, ["2.mp4"]);
     }
 
     /// The message says what the SDK's would: the name as its body, or with a caption

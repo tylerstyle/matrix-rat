@@ -1029,7 +1029,7 @@ async fn every_message_is_answered_queued_or_not_sent() {
         .handle(send(10, ROOM, "stuck", Some("$never:localhost")))
         .await;
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    stage.timelines.stop();
+    stage.timelines.stop().await;
     let stopped = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
             match stage.events.recv().await {
