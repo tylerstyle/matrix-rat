@@ -2730,13 +2730,21 @@ mod tests {
         let v0_id = starts(&commands(&mut receiver))[0].0;
 
         // Send 2: V1 (queued behind V0) + p2 (deferred after V1). Nothing is sent yet;
-        // both are only noted as waiting.
+        // both are only noted as waiting, p2 as it is held back, then V1.
         app.on_files(vec![big("v1.mp4"), small("p2.png")]);
         key(&mut app, KeyCode::Enter);
-        assert!(
-            commands(&mut receiver)
-                .iter()
-                .all(|c| matches!(c, MatrixCmd::BigUpload(BigUploadCmd::Waiting { .. })))
+        let sent = commands(&mut receiver);
+        let said: Vec<String> = sent.iter().map(|command| format!("{command:?}")).collect();
+        assert_eq!(
+            said,
+            ["BigUpload(Waiting(1 files))", "BigUpload(Waiting(1 files))"]
+        );
+        assert_eq!(
+            waiting_notes(&sent),
+            [
+                (WAITING_FILE + 1, Some("p2.png".to_owned())),
+                (2, Some("v1.mp4".to_owned()))
+            ]
         );
 
         // Select V1's queued stand-in and press Del.
@@ -2755,8 +2763,9 @@ mod tests {
         app.timeline.selected = Some(v1_row);
         app.perform(Action::Delete);
 
-        // R3-4: p2 MUST NOT flush ahead of still-active V0!
+        // R3-4: p2 MUST NOT flush ahead of still-active V0! V1 is no longer noted.
         let cmds_after_del = commands(&mut receiver);
+        assert_eq!(waiting_notes(&cmds_after_del), [(2, None)]);
         assert!(
             !cmds_after_del
                 .iter()
