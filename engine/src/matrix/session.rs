@@ -612,7 +612,7 @@ pub async fn close_for_good(paths: &Paths, active: ActiveSession) {
 /// all the session's disk work is ([`on_disk`]): a folder that will not go holds one of
 /// those, never a thread the worker's tasks run on, and the session's end goes on
 /// without it after [`CLOSE_MOST`].
-async fn clear_index(client: &Client) {
+pub(super) async fn clear_index(client: &Client) {
     let index = client.search_index().clone();
     let runtime = tokio::runtime::Handle::current();
     let cleared = on_disk(move |disk| delete_index(disk, &runtime, &index));

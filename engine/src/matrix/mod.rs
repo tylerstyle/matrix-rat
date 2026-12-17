@@ -2432,6 +2432,44 @@ async fn end_session_for_good(_paths: &Paths, active: session::ActiveSession) {
     drop(active);
 }
 
+/// Before a logout deletes the folders of a session that [`end_session`] closed, but
+/// not for good, while the SDK's own tasks may still hold its client (a logout during
+/// the drop fence of a restart). With the client goes the index of each room it opened,
+/// which writes into the room's folder whenever it is given events; the folder would
+/// then be made again, or stay half deleted. So, as at any other logout
+/// (`session::close_for_good`), the index is closed through that hold and its rooms'
+/// folders deleted; then the hold is waited for (at most `wait`), and the index's
+/// files.
+#[cfg(not(target_family = "wasm"))]
+async fn close_held_index_for_good(
+    paths: &Paths,
+    weak_client: &matrix_sdk::WeakClient,
+    wait: Duration,
+) {
+    if let Some(client) = weak_client.get() {
+        session::clear_index(&client).await;
+    }
+    if !wait_weak_client_dropped(|| weak_client.get().is_some(), wait).await {
+        tracing::warn!("the client of a session that ended was still held at logout");
+    }
+    if !session::until_closed(&paths.search_dir()).await {
+        tracing::warn!("the search index of a session that ended was still open");
+    }
+}
+
+/// The browser's: it keeps no search index (the SDK's search is built natively only);
+/// the hold is waited for, as natively.
+#[cfg(target_family = "wasm")]
+async fn close_held_index_for_good(
+    _paths: &Paths,
+    weak_client: &matrix_sdk::WeakClient,
+    wait: Duration,
+) {
+    if !wait_weak_client_dropped(|| weak_client.get().is_some(), wait).await {
+        tracing::warn!("the client of a session that ended was still held at logout");
+    }
+}
+
 /// What came of waiting on the login screen.
 enum LoginNext {
     /// A login: its session, and a note for the user if there is one.
@@ -2801,19 +2839,13 @@ impl Worker {
                             FenceOutcome::Dropped => {}
                             FenceOutcome::Shutdown => return false,
                             FenceOutcome::Logout => {
-                                // Closed already, but not for good: its search index goes
-                                // with the last hold on the client, so that is waited for
-                                // (as long as the fence would have) before the folders go.
-                                if !wait_weak_client_dropped(
-                                    || weak_client.get().is_some(),
+                                // Closed already, but not for good.
+                                close_held_index_for_good(
+                                    &self.paths,
+                                    &weak_client,
                                     Duration::from_secs(3),
                                 )
-                                .await
-                                {
-                                    tracing::warn!(
-                                        "the client of a session that ended was still held at logout"
-                                    );
-                                }
+                                .await;
                                 session::clear(&self.paths, Some(&target)).await;
                                 keep_note_over_reload(auth::LOGGED_OUT_UNTOLD);
                                 self.emit(MatrixEvent::LoggedOut);
@@ -10802,6 +10834,107 @@ mod tests {
             saw_needs_restart,
             "expected WorkerNeedsRestart when Client stayed alive past fence"
         );
+    }
+
+    /// A logout during the drop fence of a restart, while the SDK's own tasks still hold
+    /// the client of the session that failed (`end_session` closed its stores, not its
+    /// search index): before the logout deletes the folders, the index of the room the
+    /// client opened is closed through that hold, and no file of the index is open.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_logout_during_the_drop_fence_closes_the_held_search_index_first() {
+        use crate::matrix::spaces::fake;
+        use matrix_sdk::authentication::SessionTokens;
+        use matrix_sdk::authentication::matrix::MatrixSession;
+        const ROOM: &str = "!indexed:localhost";
+        const WORD: &str = "mooncake";
+        let said = serde_json::json!({
+            "type": "m.room.message",
+            "content": { "msgtype": "m.text", "body": format!("a {WORD} for everyone") },
+            "sender": "@bob:localhost",
+            "event_id": "$said",
+            "origin_server_ts": 1_700_000_000_000_u64,
+        });
+        let mut room = fake::joined(false, vec![]);
+        room["timeline"] = serde_json::json!({ "events": [said], "limited": false });
+        let server = fake::Server::start(serde_json::json!({ "join": { ROOM: room } })).await;
+        let root = std::env::temp_dir().join(format!(
+            "matrix-rat-fence-logout-index-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            log_dir: root.join("log"),
+            runtime_dir: root.join("run"),
+            profile: "test".into(),
+        };
+        paths.create_dirs().unwrap();
+        let client = session::offline_client(&paths, &server.url, "a passphrase", false)
+            .await
+            .unwrap();
+        client
+            .restore_session(matrix_sdk::AuthSession::Matrix(MatrixSession {
+                meta: matrix_sdk::SessionMeta {
+                    user_id: fake::ME.try_into().unwrap(),
+                    device_id: "FAKE".into(),
+                },
+                tokens: SessionTokens {
+                    access_token: "token".into(),
+                    refresh_token: None,
+                },
+            }))
+            .await
+            .unwrap();
+        client
+            .sync_once(matrix_sdk::config::SyncSettings::default())
+            .await
+            .unwrap();
+        // How many messages a search of the room's index finds.
+        async fn found(client: &Client) -> usize {
+            let room = client.get_room(ROOM.try_into().unwrap()).expect("the room");
+            room.search(WORD, 10, None)
+                .await
+                .map_or(0, |result| result.total_count)
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while found(&client).await == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the index never found it");
+
+        // The session failed and `end_session` closed it, while a task holds the client.
+        let held = client.clone();
+        let weak_client = client.downgrade();
+        session::close(
+            &paths,
+            session::ActiveSession {
+                client,
+                passphrase: "a passphrase".to_owned(),
+                in_keyring: false,
+                keyring_profile: None,
+                target: ReauthTarget {
+                    homeserver: server.url.clone(),
+                    user_id: fake::ME.to_owned(),
+                    device_id: "FAKE".to_owned(),
+                    kind: ReauthKind::Password,
+                    client_id: None,
+                },
+            },
+        )
+        .await;
+        close_held_index_for_good(&paths, &weak_client, Duration::from_millis(100)).await;
+
+        assert_eq!(found(&held).await, 0, "the room's index is still open");
+        assert!(!paths.search_dir().join(ROOM).exists());
+        match session::store_open_below(paths.search_dir()).await {
+            Some(open) => assert!(!open, "a file of the index is still open"),
+            None => eprintln!("skipped: without /proc what is open cannot be told"),
+        }
+        drop(held);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
