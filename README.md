@@ -331,8 +331,8 @@ waiting already while a browser tab is paused; or the message it answers could n
 fetched) comes back into the composer, above anything written
 since, with the reason. The caption of a big file the browser uploads stays stored the same way until
 the file's message is in the send queue (a page closed meanwhile loses the file, not the
-text: the next start says which upload did not finish, and where, so you can attach it
-again), and comes back if you cancel or discard the upload; so does the caption of files
+text: the next start that lists your rooms says which upload did not finish, where, and
+how many did, so you can attach them again), and comes back if you cancel or discard the upload; so does the caption of files
 sent while a big upload is on its way, which wait behind it (it comes back if you take
 them off; a page closed meanwhile has the next start tell of them too). Files sent with
 no session
