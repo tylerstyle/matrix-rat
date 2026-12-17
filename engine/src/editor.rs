@@ -108,7 +108,8 @@ impl fmt::Debug for Outcome {
 /// alone. A file that ended up empty replaces a draft that had text: deleting everything
 /// is a thing to want. An editor that ended with an error still gives back text it
 /// saved that differs from the draft (only an emptied file is not taken then: an
-/// editor that broke off may have left it so).
+/// editor that broke off may have left it so; nor one that shows nothing, which the
+/// composer would take in as empty).
 #[cfg(any(not(target_family = "wasm"), test))]
 fn decide(before: &str, ran: io::Result<bool>, left: io::Result<Vec<u8>>) -> Outcome {
     let ended_well = match ran {
@@ -131,7 +132,7 @@ fn decide(before: &str, ran: io::Result<bool>, left: io::Result<Vec<u8>>) -> Out
         }
     } else if ended_well {
         Outcome::Text(text)
-    } else if text.is_empty() {
+    } else if text.is_empty() || crate::text::is_blank(&crate::text::sanitize(&text)) {
         Outcome::Failed(Failure::Exit)
     } else {
         Outcome::Kept(text)
@@ -173,6 +174,15 @@ mod tests {
             decide("a", failed(), Ok(Vec::new())),
             Outcome::Failed(Failure::Exit)
         );
+        // Only control characters, or nothing that shows: emptied too, as far as the
+        // composer goes. Before, that was taken, and the draft gone.
+        for blank in ["\u{0}\u{7}", "\u{200b}\u{1b}"] {
+            assert_eq!(
+                decide("a", failed(), Ok(blank.as_bytes().to_vec())),
+                Outcome::Failed(Failure::Exit),
+                "{blank:?}"
+            );
+        }
         assert_eq!(
             decide("a", failed(), Ok(vec![0xff, 0xfe])),
             Outcome::Failed(Failure::Exit)
