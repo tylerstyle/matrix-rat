@@ -1,4 +1,4 @@
-//! A fault proxy between the app and the test homeserver (1.8 H6): it passes requests on
+//! A fault proxy between the app and the test homeserver: it passes requests on
 //! and breaks some of them on purpose, the way a network and a homeserver in trouble do,
 //! so that what the app says and does then can be checked against a real server.
 //!
@@ -385,7 +385,9 @@ async fn dechunk(stream: &mut TcpStream, buffered: Vec<u8>) -> Option<Vec<u8>> {
         let size = usize::from_str_radix(size_line.split(';').next()?.trim(), 16).ok()?;
         at = line_end + 2;
         // The piece and the line end after it (after the last, empty one: the body's end).
-        while data.len() < at + size + 2 {
+        // A size beyond any memory ends the request, as one cut off does.
+        let end = at.checked_add(size)?.checked_add(2)?;
+        while data.len() < end {
             let n = stream.read(&mut chunk).await.ok()?;
             if n == 0 {
                 return None;
@@ -395,8 +397,8 @@ async fn dechunk(stream: &mut TcpStream, buffered: Vec<u8>) -> Option<Vec<u8>> {
         if size == 0 {
             return Some(body);
         }
-        body.extend_from_slice(&data[at..at + size]);
-        at += size + 2;
+        body.extend_from_slice(&data[at..end - 2]);
+        at = end;
     }
 }
 
@@ -618,6 +620,31 @@ mod tests {
         soon("the connection served", || held() == idle + 1).await;
         drop(proxy);
         soon("nothing held after the proxy", || held() == 0).await;
+    }
+
+    /// A piece of a chunked body that says it is larger than any memory ends the
+    /// request; before, adding up where it ends overflowed.
+    #[tokio::test]
+    async fn a_chunked_body_with_a_size_beyond_memory_is_no_request() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let sender = tokio::spawn(async move {
+            let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+            client
+                .write_all(
+                    b"POST /sync HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n\
+                      ffffffffffffffff\r\nhello\r\n",
+                )
+                .await
+                .unwrap();
+            client
+        });
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let request = super::read_request(&mut stream).await;
+        let _client = sender.await.unwrap();
+        assert!(request.is_none());
     }
 
     /// A request whose body comes in chunks is passed on whole, with its length: it was
