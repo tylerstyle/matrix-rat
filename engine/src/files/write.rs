@@ -125,14 +125,16 @@ impl Drop for NewFile {
 const PARTIAL: &str = ".matrix-rat-";
 
 /// Removes what a run of ours that was killed while writing left in `dir`: hidden
-/// `.part` files, which hold a decrypted attachment or archive (C3-14). Only those of a
-/// process that is gone: one of a matrix-rat that runs now is being written.
+/// `.part` files, which hold a decrypted attachment or archive. Only those of a process
+/// that is gone: one of a matrix-rat that runs now is being written.
 pub fn remove_leftovers(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
-        let Some(pid) = leftover_pid(&entry.file_name().to_string_lossy()) else {
+        // A name that is not UTF-8 is none of ours.
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(leftover_pid) else {
             continue;
         };
         // The kind of the entry itself: a link or a folder of that name is not ours.
@@ -143,14 +145,24 @@ pub fn remove_leftovers(dir: &Path) {
 }
 
 /// The process number in the name of a file [`write_new`] or [`NewFile`] writes, if
-/// `name` is one.
+/// `name` is one: three numbers written as they write them (digits only: no sign), the
+/// first a process number there can be (above 0, within `pid_t`). Anything else only
+/// looks alike, and is left alone.
 fn leftover_pid(name: &str) -> Option<u32> {
+    let number = |part: &str| {
+        (!part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+            .then(|| part.parse::<u32>().ok())
+            .flatten()
+    };
     let rest = name.strip_prefix(PARTIAL)?.strip_suffix(".part")?;
     let mut parts = rest.split('-');
-    let pid = parts.next()?.parse().ok()?;
-    let nanos = parts.next()?.parse::<u32>().is_ok();
-    let attempt = parts.next()?.parse::<u32>().is_ok();
-    (nanos && attempt && parts.next().is_none()).then_some(pid)
+    let pid = number(parts.next()?)?;
+    number(parts.next()?)?;
+    number(parts.next()?)?;
+    if parts.next().is_some() || pid == 0 || libc::pid_t::try_from(pid).is_err() {
+        return None;
+    }
+    Some(pid)
 }
 
 /// Whether a process with this number runs (or may: one of another user's is there).
@@ -217,9 +229,11 @@ fn publish(dir: &Path, name: &str, partial: &Path) -> std::io::Result<PathBuf> {
 mod tests {
     use super::*;
 
-    /// C3-14: what a killed run left while writing (a hidden, decrypted `.part`) goes at
-    /// the next start; one being written by a run that is alive stays, and so do files
-    /// that only look alike. Before, they were never removed.
+    /// What a killed run left while writing (a hidden, decrypted `.part`) goes at the
+    /// next start; one being written by a run that is alive stays, and so do files that
+    /// only look alike: another number than a process can have (a sign, 0, beyond
+    /// `pid_t`), a link, a folder. Before, they were never removed; then, those with
+    /// such numbers were.
     #[test]
     fn partial_files_of_a_run_that_is_gone_are_removed() {
         let dir = std::env::temp_dir().join(format!("matrix-rat-leftovers-{}", std::process::id()));
@@ -234,14 +248,30 @@ mod tests {
         let ours = dir.join(format!(".matrix-rat-{}-456-1.part", std::process::id()));
         let alike = dir.join(format!(".matrix-rat-{gone}-x-0.part"));
         let mine = dir.join("holiday.part");
-        for path in [&left, &ours, &alike, &mine] {
+        let signed = dir.join(format!(".matrix-rat-+{gone}-+1-+0.part"));
+        let zero = dir.join(".matrix-rat-0-1-0.part");
+        let beyond = dir.join(format!(
+            ".matrix-rat-{}-1-0.part",
+            u64::from(i32::MAX.unsigned_abs()) + 1
+        ));
+        let largest = dir.join(format!(".matrix-rat-{}-1-0.part", u32::MAX));
+        let looks_alike = [&alike, &mine, &signed, &zero, &beyond, &largest];
+        for path in [&left, &ours].into_iter().chain(looks_alike) {
             std::fs::write(path, b"data").unwrap();
         }
         let folder = dir.join(format!(".matrix-rat-{gone}-1-1.part"));
         std::fs::create_dir(&folder).unwrap();
+        let target = dir.join("target.txt");
+        std::fs::write(&target, b"kept").unwrap();
+        let link = dir.join(format!(".matrix-rat-{gone}-7-0.part"));
+        std::os::unix::fs::symlink(&target, &link).unwrap();
         remove_leftovers(&dir);
         assert!(!left.exists());
-        assert!(ours.exists() && alike.exists() && mine.exists() && folder.exists());
+        assert!(ours.exists() && folder.exists());
+        for path in looks_alike {
+            assert!(path.exists(), "{}", path.display());
+        }
+        assert!(link.symlink_metadata().is_ok() && target.exists());
         // A file that is being written right now is not taken for one.
         let file = NewFile::create(&dir, "notes.md").unwrap();
         remove_leftovers(&dir);
