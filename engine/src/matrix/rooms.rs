@@ -129,9 +129,18 @@ type PendingTimelineWork =
 type PendingTimelineWork =
     Box<dyn FnOnce(Arc<Timeline>) -> matrix_sdk::BoxFuture<'static, Result<()>> + 'static>;
 
+/// What a parked action answers instead of a toast when its timeline cannot be had.
+#[cfg(not(target_family = "wasm"))]
+type FailedTimelineWork = Box<dyn FnOnce(&anyhow::Error) + Send + 'static>;
+#[cfg(target_family = "wasm")]
+type FailedTimelineWork = Box<dyn FnOnce(&anyhow::Error) + 'static>;
+
 struct QueuedTimelineAction {
     what: &'static str,
     work: PendingTimelineWork,
+    /// Its own answer when its timeline cannot be had (a message's send: not sent, with
+    /// the reason); without one, a toast says why ([`Timelines::fail`]).
+    on_fail: Option<FailedTimelineWork>,
 }
 
 #[derive(Default)]
@@ -466,7 +475,7 @@ impl Timelines {
                         let reason = format!("{err:#}");
                         if let Some(build) = self.pending_builds.remove(&key) {
                             for action in build.actions {
-                                self.fail(action.what, anyhow!("{reason}"));
+                                self.fail_queued(action, anyhow!("{reason}"));
                             }
                         }
                     }
@@ -964,6 +973,18 @@ impl Timelines {
             .send(MatrixEvent::ActionFailed(format!("{what}: {err:#}")));
     }
 
+    /// A parked action whose timeline cannot be had: it answers by its own way if it has
+    /// one, else a toast says why.
+    fn fail_queued(&self, action: QueuedTimelineAction, err: anyhow::Error) {
+        match action.on_fail {
+            Some(on_fail) => {
+                tracing::warn!(why = %logsafe::kind_any(&err), "{}", action.what);
+                on_fail(&err);
+            }
+            None => self.fail(action.what, err),
+        }
+    }
+
     /// A [`MatrixCmd::Send`] whose message cannot reach the send queue: its text goes
     /// back to the composer. The log only gets what kind of error it was.
     fn text_not_sent(&self, send: u64, err: &anyhow::Error) {
@@ -1029,6 +1050,21 @@ impl Timelines {
         F: FnOnce(Arc<Timeline>) -> Fut + SendOutsideWasm + 'static,
         Fut: Future<Output = Result<()>> + SendOutsideWasm + 'static,
     {
+        self.with_timeline_or(room_id, what, work, None).await;
+    }
+
+    /// [`Self::with_timeline`], with `on_fail` to answer instead of a toast when the
+    /// timeline cannot be had.
+    async fn with_timeline_or<F, Fut>(
+        &mut self,
+        room_id: &str,
+        what: &'static str,
+        work: F,
+        on_fail: Option<FailedTimelineWork>,
+    ) where
+        F: FnOnce(Arc<Timeline>) -> Fut + SendOutsideWasm + 'static,
+        Fut: Future<Output = Result<()>> + SendOutsideWasm + 'static,
+    {
         let key = threads::key(room_id, self.thread.as_deref());
         if let Some(timeline) = self.cached(&key) {
             self.spawn(what, work(timeline));
@@ -1037,6 +1073,7 @@ impl Timelines {
         let queued = QueuedTimelineAction {
             what,
             work: Box::new(move |timeline| Box::pin(work(timeline))),
+            on_fail,
         };
         let opening_live = self.pending_open_room.as_ref().is_some_and(|pending| {
             threads::key(&pending.room_id, pending.thread.as_deref()) == key
@@ -1055,7 +1092,7 @@ impl Timelines {
         }
         let room = match self.room(room_id) {
             Ok(room) => room,
-            Err(err) => return self.fail(what, err),
+            Err(err) => return self.fail_queued(queued, err),
         };
         let task =
             self.spawn_standalone_build(room, room_id.to_owned(), self.thread.clone(), key.clone());
@@ -1313,7 +1350,7 @@ impl Timelines {
                 self.fail("Could not open the room", error);
                 if let Some(build) = self.pending_builds.remove(&key) {
                     for action in build.actions {
-                        self.fail(action.what, anyhow!("{reason}"));
+                        self.fail_queued(action, anyhow!("{reason}"));
                     }
                 }
             }
@@ -1335,7 +1372,7 @@ impl Timelines {
                 let Ok(room) = self.room(&room_id) else {
                     if let Some(build) = self.pending_builds.remove(&key) {
                         for action in build.actions {
-                            self.fail(action.what, anyhow!("room is no longer available"));
+                            self.fail_queued(action, anyhow!("room is no longer available"));
                         }
                     }
                     return;
@@ -1343,7 +1380,7 @@ impl Timelines {
                 if room.state() != matrix_sdk::RoomState::Joined {
                     if let Some(build) = self.pending_builds.remove(&key) {
                         for action in build.actions {
-                            self.fail(action.what, anyhow!("room is no longer joined"));
+                            self.fail_queued(action, anyhow!("room is no longer joined"));
                         }
                     }
                     return;
@@ -1377,10 +1414,10 @@ impl Timelines {
                     let reason = format!("{error:#}");
                     let mut actions = build.actions.into_iter();
                     if let Some(first) = actions.next() {
-                        self.fail(first.what, error);
+                        self.fail_queued(first, error);
                     }
                     for action in actions {
-                        self.fail(action.what, anyhow!("{reason}"));
+                        self.fail_queued(action, anyhow!("{reason}"));
                     }
                 }
             }
@@ -1854,21 +1891,35 @@ impl Timelines {
                 reply_to,
             } => {
                 // Answered either way, also when the session stops it half-way, or its
-                // timeline cannot be had (the work is then dropped unrun, and a toast
-                // says why): until the send queue holds the message, its text is still
-                // the draft of its conversation (`App::draft_not_sent`). The timeline is
+                // timeline cannot be had (then with the reason, and the work is dropped
+                // unrun): until the send queue holds the message, its text is still the
+                // draft of its conversation (`App::draft_not_sent`). The timeline is
                 // built off the session loop if it is not at hand.
                 if let Err(err) = self.room(&room_id) {
                     return self.text_not_sent(send, &err);
                 }
-                let answer = super::Owed::new(
+                // Held by the work and by its answer to a timeline that cannot be had:
+                // whichever comes takes it.
+                let answer = Arc::new(std::sync::Mutex::new(Some(super::Owed::new(
                     self.events.clone(),
                     MatrixEvent::TextNotSent {
                         send,
                         reason: super::STOPPED.to_owned(),
                     },
-                );
-                self.with_timeline(&room_id, "Could not send", move |timeline| async move {
+                ))));
+                let failed = Arc::clone(&answer);
+                let on_fail: FailedTimelineWork = Box::new(move |err: &anyhow::Error| {
+                    if let Some(failed) = lock_or_recover(&failed).take() {
+                        failed.give(MatrixEvent::TextNotSent {
+                            send,
+                            reason: format!("Could not send: {err:#}"),
+                        });
+                    }
+                });
+                let work = move |timeline: Arc<Timeline>| async move {
+                    let Some(answer) = lock_or_recover(&answer).take() else {
+                        return Ok(());
+                    };
                     let queued = async {
                         match reply_to {
                             Some(event_id) => {
@@ -1896,8 +1947,9 @@ impl Timelines {
                         }
                     });
                     Ok(())
-                })
-                .await;
+                };
+                self.with_timeline_or(&room_id, "Could not send", work, Some(on_fail))
+                    .await;
             }
             MatrixCmd::Edit {
                 room_id,
@@ -7090,6 +7142,51 @@ mod tests {
             left.clone(),
         );
         (timelines, received)
+    }
+
+    /// A message whose room's timeline cannot be built is answered as not sent, once,
+    /// with the reason the build gave, so that the toast says why. Before, a toast said
+    /// why, and then the dropped work answered that the connection stopped.
+    #[tokio::test]
+    async fn a_message_whose_timeline_cannot_be_built_is_not_sent_for_the_real_reason() {
+        use crate::matrix::spaces::fake;
+        use crate::matrix::{MatrixCmd, MatrixEvent};
+
+        let server = fake::Server::answering(
+            serde_json::json!({ "join": { "!a:localhost": fake::joined(false, vec![]) } }),
+            Box::new(|_| None),
+        )
+        .await;
+        let client = fake::client(&server).await;
+        let (mut timelines, mut events) =
+            timelines_of(client, &crate::matrix::left::LeftRooms::default());
+        timelines
+            .handle(MatrixCmd::Send {
+                send: 4,
+                room_id: "!a:localhost".to_owned(),
+                message: crate::format::parse("hello"),
+                reply_to: None,
+            })
+            .await;
+        // Its timeline is being built: the build fails.
+        assert!(timelines.pending_builds.contains_key("!a:localhost"));
+        timelines
+            .on_opened(super::OpenedTimeline::CachedFailed {
+                key: "!a:localhost".to_owned(),
+                error: anyhow::anyhow!("the stand-in build failed"),
+            })
+            .await;
+
+        let mut answers = Vec::new();
+        while let Ok(answer) = events.try_recv() {
+            answers.push(answer);
+        }
+        match answers.as_slice() {
+            [MatrixEvent::TextNotSent { send: 4, reason }] => {
+                assert_eq!(reason, "Could not send: the stand-in build failed");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     /// A worker that panics drops its timelines without stopping them first: the tasks
