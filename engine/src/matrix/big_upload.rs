@@ -710,10 +710,15 @@ pub async fn take_interrupted(client: &Client, fence: &AtomicBool) -> (Vec<Inter
         }
         more = more.min(MAX_UNNOTED);
         let store = client.state_store();
-        if let Err(err) = store.set_custom_value(UNTOLD, encode(&all, more)).await {
-            tracing::warn!(why = %logsafe::kind(&err), "could not keep the big uploads cut off");
+        let kept = store.set_custom_value(UNTOLD, encode(&all, more)).await;
+        if let Err(err) = &kept {
+            tracing::warn!(why = %logsafe::kind(err), "could not keep the big uploads cut off");
         }
-        if let Err(err) = store.remove_custom_value(UNDER_WAY).await {
+        // Kept until told: no longer noted as under way. Not kept, the note under way
+        // stays, for the next start to find (told once more then, rather than never).
+        if kept.is_ok()
+            && let Err(err) = store.remove_custom_value(UNDER_WAY).await
+        {
             tracing::warn!(why = %logsafe::kind(&err), "could not clear the big uploads under way");
         }
     }
