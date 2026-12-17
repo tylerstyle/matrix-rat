@@ -480,6 +480,9 @@ pub struct EmojiPicker {
     /// shorter rows and rows of wider cells as a text editor keeps the cursor's column
     /// across shorter lines. Forgotten when the selection moves any other way.
     pub goal: Option<u16>,
+    /// Counts `refilter()` calls so tests can verify `open()` filters once.
+    #[cfg(test)]
+    refilter_count: usize,
 }
 
 /// Hand-written: the id of the message reacted to, what was typed, recently used emoji
@@ -501,16 +504,27 @@ impl std::fmt::Debug for EmojiPicker {
 
 impl Default for EmojiPicker {
     fn default() -> Self {
-        Self {
-            react_to: None,
+        Self::build(None, Vec::new(), Vec::new(), Vec::new())
+    }
+}
+
+impl EmojiPicker {
+    fn build(
+        react_to: Option<(usize, String)>,
+        recent: Vec<emoji::RecentEntry>,
+        custom: Vec<CustomEmoji>,
+        custom_targets: Vec<Option<(String, String, bool)>>,
+    ) -> Self {
+        let mut picker = Self {
+            react_to,
             query: LineEdit::new(),
             category: emoji::EmojiCategory::All,
-            recent: Vec::new(),
+            recent,
             quick_len: 0,
             recent_len: 0,
-            custom: Vec::new(),
-            custom_targets: Vec::new(),
-            results: emoji::search("").into_iter().map(Pick::Unicode).collect(),
+            custom,
+            custom_targets,
+            results: Vec::new(),
             selected: 0,
             scroll: 0,
             columns: 12,
@@ -521,21 +535,40 @@ impl Default for EmojiPicker {
             cell_height: 1,
             reveal: true,
             goal: None,
-        }
-    }
-}
-
-impl EmojiPicker {
-    pub fn for_reaction(index: usize, message_id: String) -> Self {
-        let mut picker = Self {
-            react_to: Some((index, message_id)),
-            ..Self::default()
+            #[cfg(test)]
+            refilter_count: 0,
         };
         picker.refilter();
         picker
     }
 
+    /// Opens a picker for either composing (`react_to = None`) or reacting (`Some(...)`),
+    /// loading recent history and custom packs up front so `refilter()` runs once instead
+    /// of up to four times on open.
+    pub fn open(
+        react_to: Option<(usize, String)>,
+        recent: &[emoji::RecentEntry],
+        catalog: &EmoteCatalog,
+    ) -> Self {
+        let items = catalog.emojis_with_targets();
+        let custom: Vec<CustomEmoji> = items.iter().map(|(e, _)| (*e).clone()).collect();
+        let custom_targets: Vec<Option<(String, String, bool)>> =
+            items.into_iter().map(|(_, t)| t).collect();
+        Self::build(react_to, recent.to_vec(), custom, custom_targets)
+    }
+
+    #[cfg(test)]
+    pub fn for_reaction(index: usize, message_id: String) -> Self {
+        Self::open(Some((index, message_id)), &[], &EmoteCatalog::default())
+    }
+
+    #[cfg(test)]
+    pub fn refilter_count(&self) -> usize {
+        self.refilter_count
+    }
+
     /// Populates the picker's "recently used" history from `recent` and refreshes results.
+    #[cfg(test)]
     pub fn set_recent(&mut self, recent: &[emoji::RecentEntry]) {
         self.recent = recent.to_vec();
         self.refilter();
@@ -668,6 +701,10 @@ impl EmojiPicker {
     pub fn refilter(&mut self) {
         use emoji::EmojiCategory;
 
+        #[cfg(test)]
+        {
+            self.refilter_count += 1;
+        }
         self.quick_len = 0;
         self.recent_len = 0;
         let query_empty = self.query.is_empty();
@@ -3687,5 +3724,54 @@ pub(crate) mod tests {
         ] {
             assert!(!debug.contains(secret), "{secret} leaked in {debug}");
         }
+    }
+
+    #[test]
+    fn emoji_picker_open_populates_once_for_compose_and_reaction() {
+        use crate::emoji::RecentEntry;
+        use crate::matrix::{CustomEmoji, EmoteCatalog, EmotePack};
+
+        let catalog = EmoteCatalog {
+            packs: vec![EmotePack {
+                id: "p".into(),
+                name: "Pack".into(),
+                emojis: vec![CustomEmoji {
+                    shortcode: "blobcat".into(),
+                    url: "mxc://example.org/blobcat".into(),
+                    body: None,
+                    pack_name: "Pack".into(),
+                }],
+                stickers: Vec::new(),
+                ..EmotePack::default()
+            }],
+        };
+        let recent = vec![
+            RecentEntry::Unicode {
+                emoji: "🚀".to_owned(),
+            },
+            RecentEntry::Custom {
+                shortcode: "blobcat".to_owned(),
+                url: "mxc://example.org/blobcat".to_owned(),
+            },
+        ];
+
+        let react = EmojiPicker::open(Some((0, "$ev".into())), &recent, &catalog);
+        assert_eq!(react.refilter_count(), 1);
+        assert_eq!(react.quick_len(), 10);
+        assert_eq!(react.recent_len(), 2);
+        assert_eq!(react.custom.len(), 1);
+        assert_eq!(react.selected, 0);
+
+        let compose = EmojiPicker::open(None, &recent, &catalog);
+        assert_eq!(compose.refilter_count(), 1);
+        assert_eq!(compose.quick_len(), 0);
+        assert_eq!(compose.recent_len(), 2);
+        assert_eq!(compose.custom.len(), 1);
+        assert_eq!(compose.selected, 0);
+        assert_eq!(
+            compose.results[0],
+            Pick::Unicode(emojis::get("🚀").unwrap())
+        );
+        assert_eq!(compose.results[1], Pick::Custom(0));
     }
 }

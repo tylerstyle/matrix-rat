@@ -57,6 +57,8 @@ pub mod voice;
 mod audio_dom;
 #[cfg(target_family = "wasm")]
 mod avatars_dom;
+#[cfg(target_family = "wasm")]
+mod backdrop_dom;
 #[cfg(all(target_family = "wasm", feature = "bench-pictures"))]
 mod bench;
 #[cfg(target_family = "wasm")]

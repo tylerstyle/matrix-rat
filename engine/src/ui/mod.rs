@@ -198,8 +198,118 @@ pub(super) fn show_keybar(app: &App, screen: Rect) -> bool {
     app.key_bar && screen.height >= status::height(app, screen.width, screen.height) + 3
 }
 
+/// One non-overlapping cell rectangle covered by the browser's single-layer backdrop dim
+/// (`#backdrop`). Produced during [`draw`] on [`Platform::Browser`](crate::platform::Platform::Browser)
+/// so popups dim the grid without restyling thousands of cells with `Modifier::DIM`.
+/// Always empty on native terminals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackdropRect {
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+}
+
+impl BackdropRect {
+    pub(crate) const fn new(x: u16, y: u16, width: u16, height: u16) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    pub(crate) const fn from_rect(rect: Rect) -> Self {
+        Self::new(rect.x, rect.y, rect.width, rect.height)
+    }
+
+    /// Whether grid cell `(col, row)` falls inside this dimmed rectangle.
+    pub const fn contains(self, col: u16, row: u16) -> bool {
+        col >= self.x
+            && col < self.x.saturating_add(self.width)
+            && row >= self.y
+            && row < self.y.saturating_add(self.height)
+    }
+}
+
+/// Subtracts `cutout` from every rectangle in `rects`, splitting any overlapping
+/// rectangle into up to four non-overlapping strips (top, bottom, left, right).
+fn subtract_backdrop(rects: &mut Vec<BackdropRect>, cutout: Rect) {
+    if cutout.is_empty() || rects.is_empty() {
+        return;
+    }
+    let mut out = Vec::with_capacity(rects.len() + 3);
+    for rect in rects.drain(..) {
+        let r = Rect::new(rect.x, rect.y, rect.width, rect.height);
+        let inter = r.intersection(cutout);
+        if inter.is_empty() {
+            out.push(rect);
+            continue;
+        }
+        if inter.y > r.y {
+            out.push(BackdropRect::new(r.x, r.y, r.width, inter.y - r.y));
+        }
+        if inter.bottom() < r.bottom() {
+            out.push(BackdropRect::new(
+                r.x,
+                inter.bottom(),
+                r.width,
+                r.bottom() - inter.bottom(),
+            ));
+        }
+        if inter.x > r.x {
+            out.push(BackdropRect::new(r.x, inter.y, inter.x - r.x, inter.height));
+        }
+        if inter.right() < r.right() {
+            out.push(BackdropRect::new(
+                inter.right(),
+                inter.y,
+                r.right() - inter.right(),
+                inter.height,
+            ));
+        }
+    }
+    *rects = out;
+}
+
+/// Dims `area` behind a popup or overlay (leaving `keep`, if any, bright).
+///
+/// On native terminals (`Platform::Terminal`), sets `Modifier::DIM` on every cell in
+/// `area` (the caller then clears and draws `keep` on top).
+///
+/// In the browser (`Platform::Browser`), records non-overlapping dimmed cell rectangles
+/// on [`App::backdrop_dim`] instead of restyling every grid cell with `Modifier::DIM`, so
+/// opening or closing a popup avoids touching thousands of DOM cells on large viewports.
+pub(super) fn dim_backdrop(frame: &mut Frame, app: &mut App, area: Rect, keep: Option<Rect>) {
+    if !app.platform.is_browser() {
+        frame.buffer_mut().set_style(
+            area,
+            ratatui::style::Style::new().add_modifier(ratatui::style::Modifier::DIM),
+        );
+        return;
+    }
+    let area = area.intersection(frame.area());
+    if area.is_empty() {
+        return;
+    }
+    subtract_backdrop(&mut app.backdrop_dim, area);
+    app.backdrop_dim.push(BackdropRect::from_rect(area));
+    if let Some(keep) = keep {
+        subtract_backdrop(&mut app.backdrop_dim, keep.intersection(area));
+    }
+}
+
+/// Removes `cutout` from any browser backdrop dim rectangles recorded this frame.
+pub(super) fn undim_backdrop(app: &mut App, cutout: Rect) {
+    if app.platform.is_browser() && !app.backdrop_dim.is_empty() && !cutout.is_empty() {
+        subtract_backdrop(&mut app.backdrop_dim, cutout);
+    }
+}
+
 pub fn draw(frame: &mut Frame, app: &mut App) {
     app.hits.clear();
+    app.backdrop_dim.clear();
     app.images.begin_frame();
     // The composer says where it is when it is drawn. In a frame without it (the room
     // list alone, or too little room) what it said for an earlier, perhaps larger,
@@ -402,10 +512,12 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     app.video_bottom_rows = area.height.saturating_sub(overlay_area.height);
     image::draw_viewer(frame, app, overlay_area);
     if app.video_open() {
-        frame.buffer_mut().set_style(
-            overlay_area,
-            ratatui::style::Style::new().add_modifier(ratatui::style::Modifier::DIM),
-        );
+        if !app.platform.is_browser() {
+            frame.buffer_mut().set_style(
+                overlay_area,
+                ratatui::style::Style::new().add_modifier(ratatui::style::Modifier::DIM),
+            );
+        }
         app.hits.add(overlay_area, HitId::Backdrop);
     }
     if app.help_open {
@@ -442,10 +554,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             area.bottom().saturating_sub(overlay_area.bottom()),
         );
         if dims_backdrop {
-            frame.buffer_mut().set_style(
-                below,
-                ratatui::style::Style::new().add_modifier(ratatui::style::Modifier::DIM),
-            );
+            dim_backdrop(frame, app, below, Some(active.kb));
         }
         if has_backdrop {
             app.hits.add(below, HitId::Backdrop);
@@ -462,16 +571,20 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             .at_rect(reload_rect.x, reload_rect.y)
             .is_some_and(|(_, id)| id == HitId::Backdrop)
     {
-        let buf = frame.buffer_mut();
-        for col in status_area.x..status_area.right() {
-            for row in status_area.y..status_area.bottom() {
-                if app
-                    .hits
-                    .at_rect(col, row)
-                    .is_some_and(|(_, id)| id == HitId::Backdrop)
-                    && let Some(cell) = buf.cell_mut((col, row))
-                {
-                    cell.modifier.remove(ratatui::style::Modifier::DIM);
+        if app.platform.is_browser() {
+            undim_backdrop(app, status_area);
+        } else {
+            let buf = frame.buffer_mut();
+            for col in status_area.x..status_area.right() {
+                for row in status_area.y..status_area.bottom() {
+                    if app
+                        .hits
+                        .at_rect(col, row)
+                        .is_some_and(|(_, id)| id == HitId::Backdrop)
+                        && let Some(cell) = buf.cell_mut((col, row))
+                    {
+                        cell.modifier.remove(ratatui::style::Modifier::DIM);
+                    }
                 }
             }
         }
@@ -2928,19 +3041,28 @@ mod tests {
         {
             let mut terminal = Terminal::new(TestBackend::new(40, 20)).unwrap();
             terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
-            // Composer and status line are dimmed and covered by HitId::Backdrop while a
+            // Composer and status line are dimmed via the browser's single-layer backdrop
+            // overlay (not per-cell Modifier::DIM) and covered by HitId::Backdrop while a
             // popup is open; composer keeps its bottom border row directly above status.
             assert!(
-                terminal.backend().buffer()[(0, 19)]
+                !terminal.backend().buffer()[(0, 19)]
                     .modifier
                     .contains(ratatui::style::Modifier::DIM),
-                "status line must be dimmed under a popup"
+                "browser status line must not use per-cell Modifier::DIM under a popup"
             );
             assert!(
-                terminal.backend().buffer()[(0, 18)]
+                !terminal.backend().buffer()[(0, 18)]
                     .modifier
                     .contains(ratatui::style::Modifier::DIM),
-                "composer bottom border must be dimmed under a popup"
+                "browser composer bottom border must not use per-cell Modifier::DIM under a popup"
+            );
+            assert!(
+                app.backdrop_dim().iter().any(|r| r.contains(0, 19)),
+                "status line must be covered by browser backdrop dim under a popup"
+            );
+            assert!(
+                app.backdrop_dim().iter().any(|r| r.contains(0, 18)),
+                "composer bottom border must be covered by browser backdrop dim under a popup"
             );
             assert_eq!(
                 terminal.backend().buffer()[(0, 18)].symbol(),
@@ -2965,6 +3087,12 @@ mod tests {
                     .modifier
                     .contains(ratatui::style::Modifier::DIM),
                 "key bar must stay bright under a popup"
+            );
+            assert!(
+                !app.backdrop_dim()
+                    .iter()
+                    .any(|r| r.contains(esc_r.x, esc_r.y)),
+                "key bar must stay uncovered by browser backdrop dim under a popup"
             );
         }
         let esc_r = app.hits.rect_of(HitId::KeyBar(BarKey::Esc)).unwrap();
@@ -3756,10 +3884,14 @@ mod tests {
             );
             assert_eq!(pal.hits.at(37, 20), Some(HitId::Backdrop));
             assert!(
-                term.backend().buffer()[(37, 20)]
+                !term.backend().buffer()[(37, 20)]
                     .modifier
                     .contains(Modifier::DIM),
-                "Send block must be dimmed under a popup"
+                "browser Send block must not use per-cell Modifier::DIM under a popup"
+            );
+            assert!(
+                pal.backdrop_dim().iter().any(|r| r.contains(37, 20)),
+                "Send block must be covered by browser backdrop dim under a popup"
             );
             insta::assert_snapshot!(
                 format!("phone_send_block_palette_41_{suffix}"),
@@ -5825,6 +5957,12 @@ mod tests {
                         !buf[(col, reload_rect.y)].modifier.contains(Modifier::DIM),
                         "Reload pill dimmed over {kind} at {width}x{height} col={col}"
                     );
+                    assert!(
+                        !app.backdrop_dim()
+                            .iter()
+                            .any(|r| r.contains(col, reload_rect.y)),
+                        "Reload pill covered by browser backdrop over {kind} at {width}x{height} col={col}"
+                    );
                 }
                 let _ = app.take_os_requests();
                 app.on_event(InputEvent::Mouse(MouseEvent {
@@ -6996,9 +7134,9 @@ mod tests {
         let cases = [
             ((80, 24), false, Some((48, 15))),
             ((60, 20), false, Some((48, 15))),
-            ((120, 40), false, Some((72, 24))),
-            ((200, 60), false, Some((84, 30))),
-            ((100, 8), false, Some((60, 7))),
+            ((120, 40), false, Some((55, 16))),
+            ((200, 60), false, Some((55, 16))),
+            ((100, 8), false, Some((55, 7))),
             ((20, 6), false, Some((18, 5))),
             ((13, 24), false, None),
             ((80, 3), false, None),
@@ -7081,6 +7219,552 @@ mod tests {
             buf[(10, 4)].symbol(),
             "│",
             "popup left border must remain intact"
+        );
+    }
+
+    #[test]
+    fn emoji_picker_big_screen_cap_and_category_labels() {
+        use crate::emoji::EmojiCategory;
+        use crate::matrix::{CustomEmoji, EmoteCatalog, EmotePack};
+        use crate::modal::{EMOJI_CELL, Modal};
+        use crate::platform::Platform;
+        use ratatui::layout::Rect;
+
+        for platform in [Platform::Terminal, Platform::Browser] {
+            for (w, h) in [(210u16, 60u16), (151, 42)] {
+                let mut app = App::demo();
+                app.set_platform(platform);
+                app.emotes.catalog = EmoteCatalog {
+                    packs: vec![EmotePack {
+                        id: "p".into(),
+                        name: "Pack".into(),
+                        emojis: vec![CustomEmoji {
+                            shortcode: "rat".into(),
+                            url: "mxc://example.org/rat".into(),
+                            body: None,
+                            pack_name: "Pack".into(),
+                        }],
+                        stickers: Vec::new(),
+                        ..EmotePack::default()
+                    }],
+                };
+                app.perform(Action::OpenEmoji);
+                let _ = render(&mut app, w, h);
+                let Some(Modal::Emoji(picker)) = &app.modal else {
+                    panic!("expected emoji picker");
+                };
+                assert_eq!(picker.emoji_cell, EMOJI_CELL, "desktop spacing kept");
+                let per_page = picker.columns * picker.rows;
+                assert!(
+                    (140..=200).contains(&per_page),
+                    "expected 140..=200 emoji per page at {w}x{h} on {platform:?}, got {per_page} ({}x{})",
+                    picker.columns,
+                    picker.rows
+                );
+                // All 11 category pills (including Custom) plus every active category label
+                // (including the longest "Smileys & Emotion") must fit with zero overflow,
+                // with the label actually rendered at the right end of the category bar row.
+                let (outer_w, _) =
+                    super::modal::emoji_popup_size(Rect::new(0, 0, w, h), false).unwrap();
+                let inner_w = outer_w - 4;
+                let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+                for &cat in &EmojiCategory::ALL {
+                    let (left, right, pills) =
+                        super::modal::category_bar_layout(&EmojiCategory::ALL, cat, inner_w, false);
+                    assert!(
+                        !left && !right && pills.len() == EmojiCategory::ALL.len(),
+                        "category bar overflowed at inner_w={inner_w} for {cat:?}: left={left} right={right} pills={}",
+                        pills.len()
+                    );
+                    if let Some(Modal::Emoji(p)) = &mut app.modal {
+                        p.set_category(cat);
+                    }
+                    term.draw(|f| super::draw(f, &mut app)).unwrap();
+                    let overlay = app
+                        .hits
+                        .rect_of(super::hit::HitId::Overlay)
+                        .expect("emoji popup overlay rect");
+                    let cat_y = app
+                        .hits
+                        .rect_of(super::hit::HitId::EmojiCategory(0))
+                        .expect("category 0 pill rect")
+                        .y;
+                    let cat_right = overlay.right() - 2;
+                    let label = cat.label();
+                    let label_w = crate::text::width(label) as u16;
+                    let label_x = cat_right - label_w;
+                    let buf = term.backend().buffer();
+                    let drawn: String = (label_x..cat_right)
+                        .map(|x| buf[(x, cat_y)].symbol())
+                        .collect();
+                    assert_eq!(
+                        drawn, label,
+                        "category label at right end of category bar ({label_x}..{cat_right}, y={cat_y}) at {w}x{h} on {platform:?}"
+                    );
+                }
+            }
+        }
+
+        // 80x24 desktop and 41x23 phone touch keep their compact sizes unchanged.
+        assert_eq!(
+            super::modal::emoji_popup_size(Rect::new(0, 0, 80, 24), false),
+            Some((48, 15))
+        );
+        assert_eq!(
+            super::modal::emoji_popup_size(Rect::new(0, 0, 41, 23), true),
+            Some((39, 22))
+        );
+    }
+
+    #[test]
+    fn browser_backdrop_dim_uses_overlay_rects_without_cell_dim_and_keeps_terminal_dim() {
+        use super::hit::HitId;
+        use crate::app::UpdateBanner;
+        use crate::images::testing::remote_image;
+        use crate::modal::Modal;
+        use crate::platform::Platform;
+        use ratatui::style::Modifier;
+
+        let check_disjoint_and_exact =
+            |app: &App, w: u16, h: u16, expected_dim: &dyn Fn(u16, u16) -> bool, ctx: &str| {
+                let rects = app.backdrop_dim();
+                assert!(!rects.is_empty(), "{ctx}: expected browser backdrop rects");
+                for r in rects {
+                    assert!(r.width > 0 && r.height > 0, "{ctx}: empty rect {r:?}");
+                }
+                for y in 0..h {
+                    for x in 0..w {
+                        let hits = rects.iter().filter(|r| r.contains(x, y)).count();
+                        assert!(
+                            hits <= 1,
+                            "{ctx}: overlapping backdrop rects at ({x},{y}): {rects:?}"
+                        );
+                        assert_eq!(
+                            hits == 1,
+                            expected_dim(x, y),
+                            "{ctx}: backdrop coverage mismatch at ({x},{y}): rects={rects:?}"
+                        );
+                    }
+                }
+            };
+
+        let open_kind = |app: &mut App, kind: &str| match kind {
+            "emoji" => app.perform(Action::OpenEmoji),
+            "settings" => app.perform(Action::OpenSettings),
+            "palette" => app.perform(Action::OpenPalette),
+            "help" => app.perform(Action::ToggleHelp),
+            _ => unreachable!(),
+        };
+
+        for kind in ["emoji", "settings", "palette", "help"] {
+            // Browser: zero Modifier::DIM on backdrop cells; backdrop_dim() covers every
+            // cell outside the popup rect exactly once; closing clears backdrop_dim().
+            let mut browser = App::demo();
+            browser.set_platform(Platform::Browser);
+            let mut bterm = Terminal::new(TestBackend::new(120, 40)).unwrap();
+            bterm.draw(|f| super::draw(f, &mut browser)).unwrap();
+            assert!(
+                browser.backdrop_dim().is_empty(),
+                "{kind}: idle browser frame must have no backdrop dim"
+            );
+
+            open_kind(&mut browser, kind);
+            bterm.draw(|f| super::draw(f, &mut browser)).unwrap();
+            let overlay = browser
+                .hits
+                .rect_of(HitId::Overlay)
+                .expect("popup overlay rect");
+            let buf = bterm.backend().buffer();
+            for y in 0..40u16 {
+                for x in 0..120u16 {
+                    if browser.hits.at(x, y) == Some(HitId::Backdrop) {
+                        assert!(
+                            !buf[(x, y)].modifier.contains(Modifier::DIM),
+                            "{kind}: browser backdrop cell ({x},{y}) must not carry Modifier::DIM"
+                        );
+                    }
+                }
+            }
+            assert!(
+                browser.backdrop_dim().len() <= 4,
+                "{kind}: desktop popup should need <= 4 strips, got {:?}",
+                browser.backdrop_dim()
+            );
+            check_disjoint_and_exact(
+                &browser,
+                120,
+                40,
+                &|x, y| {
+                    !(x >= overlay.x
+                        && x < overlay.right()
+                        && y >= overlay.y
+                        && y < overlay.bottom())
+                },
+                kind,
+            );
+
+            // Close popup -> backdrop_dim clears.
+            browser.modal = None;
+            browser.help_open = false;
+            bterm.draw(|f| super::draw(f, &mut browser)).unwrap();
+            assert!(
+                browser.backdrop_dim().is_empty(),
+                "{kind}: closing popup must clear browser backdrop dim"
+            );
+
+            // Terminal: backdrop_dim stays empty and background cells still carry Modifier::DIM.
+            let mut term_app = App::demo();
+            term_app.set_platform(Platform::Terminal);
+            open_kind(&mut term_app, kind);
+            let mut tterm = Terminal::new(TestBackend::new(120, 40)).unwrap();
+            tterm.draw(|f| super::draw(f, &mut term_app)).unwrap();
+            assert!(
+                term_app.backdrop_dim().is_empty(),
+                "{kind}: terminal must never emit browser backdrop rects"
+            );
+            let tbuf = tterm.backend().buffer();
+            let mut backdrop_cells = 0usize;
+            for y in 0..40u16 {
+                for x in 0..120u16 {
+                    let wide_follower = x > 0 && crate::text::width(tbuf[(x - 1, y)].symbol()) > 1;
+                    if term_app.hits.at(x, y) == Some(HitId::Backdrop) && !wide_follower {
+                        backdrop_cells += 1;
+                        assert!(
+                            tbuf[(x, y)].modifier.contains(Modifier::DIM),
+                            "{kind}: terminal backdrop cell ({x},{y}) must still carry Modifier::DIM"
+                        );
+                    }
+                }
+            }
+            assert!(
+                backdrop_cells > 0,
+                "{kind}: expected non-empty terminal backdrop"
+            );
+        }
+
+        // Non-dimming overlays (Search bar and Context menu) emit no backdrop rects in browser.
+        let mut search_app = App::demo();
+        search_app.set_platform(Platform::Browser);
+        let mut sterm = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        sterm.draw(|f| super::draw(f, &mut search_app)).unwrap();
+        search_app.perform(Action::Search);
+        assert!(matches!(search_app.modal, Some(Modal::Search(_))));
+        sterm.draw(|f| super::draw(f, &mut search_app)).unwrap();
+        assert!(
+            search_app.backdrop_dim().is_empty(),
+            "Search bar must not dim the browser backdrop"
+        );
+        search_app.modal = None;
+        search_app.perform(Action::ContextMenu);
+        assert!(matches!(search_app.modal, Some(Modal::Menu(_))));
+        sterm.draw(|f| super::draw(f, &mut search_app)).unwrap();
+        assert!(
+            search_app.backdrop_dim().is_empty(),
+            "Context menu must not dim the browser backdrop"
+        );
+
+        // Picture viewer + stacked Command palette on desktop: palette cutout stays bright
+        // and the viewer frame behind it is dimmed via backdrop_dim().
+        let mut viewer_app = App::demo();
+        viewer_app.set_platform(Platform::Browser);
+        viewer_app
+            .images
+            .open_viewer(&remote_image("mxc://example.org/pic", Some((64, 64))));
+        let mut vterm = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        vterm.draw(|f| super::draw(f, &mut viewer_app)).unwrap();
+        assert!(
+            viewer_app.backdrop_dim().is_empty(),
+            "desktop full-screen viewer alone needs no backdrop dim"
+        );
+        viewer_app.perform(Action::OpenPalette);
+        vterm.draw(|f| super::draw(f, &mut viewer_app)).unwrap();
+        let pal_rect = viewer_app
+            .hits
+            .rect_of(HitId::Overlay)
+            .expect("palette overlay over viewer");
+        check_disjoint_and_exact(
+            &viewer_app,
+            120,
+            40,
+            &|x, y| {
+                !(x >= pal_rect.x
+                    && x < pal_rect.right()
+                    && y >= pal_rect.y
+                    && y < pal_rect.bottom())
+            },
+            "palette over viewer",
+        );
+
+        // Phone (41x23 with key bar) + picture viewer alone: viewer area and key bar stay
+        // uncovered while composer + status below the key bar are dimmed.
+        let mut phone_v = App::demo();
+        phone_v.set_platform(Platform::Browser);
+        phone_v.set_key_bar(true);
+        phone_v
+            .images
+            .open_viewer(&remote_image("mxc://example.org/pic", Some((64, 64))));
+        let mut pvterm = Terminal::new(TestBackend::new(41, 23)).unwrap();
+        pvterm.draw(|f| super::draw(f, &mut phone_v)).unwrap();
+        let esc_r = phone_v
+            .hits
+            .rect_of(HitId::KeyBar(crate::keybar::BarKey::Esc))
+            .expect("phone keybar Esc");
+        assert!(
+            !phone_v.backdrop_dim().iter().any(|r| r.contains(5, 2)),
+            "phone viewer area must stay uncovered"
+        );
+        assert!(
+            !phone_v
+                .backdrop_dim()
+                .iter()
+                .any(|r| r.contains(esc_r.x, esc_r.y)),
+            "phone keybar must stay uncovered under viewer"
+        );
+        assert!(
+            phone_v.backdrop_dim().iter().any(|r| r.contains(0, 22)),
+            "phone status line below keybar must be dimmed under viewer"
+        );
+
+        // Desktop Help + UpdateReload offer: both Help and the bottom status row stay
+        // uncovered while the rest of the screen is dimmed.
+        let mut upd_app = App::demo();
+        upd_app.set_platform(Platform::Browser);
+        upd_app.set_update_banner(UpdateBanner::Offer);
+        upd_app.perform(Action::ToggleHelp);
+        let mut uterm = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        uterm.draw(|f| super::draw(f, &mut upd_app)).unwrap();
+        let help_rect = upd_app.hits.rect_of(HitId::Overlay).expect("help rect");
+        check_disjoint_and_exact(
+            &upd_app,
+            100,
+            30,
+            &|x, y| {
+                y < 29
+                    && !(x >= help_rect.x
+                        && x < help_rect.right()
+                        && y >= help_rect.y
+                        && y < help_rect.bottom())
+            },
+            "help with update reload banner",
+        );
+
+        // Stacked Help + modal: Help stays dimmed and ONLY the topmost modal box is cut
+        // out with pairwise-disjoint strips (catches missing subtract_backdrop(area)).
+        let mut stack_app = App::demo();
+        stack_app.set_platform(Platform::Browser);
+        let mut st_term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        stack_app.perform(Action::ToggleHelp);
+        st_term.draw(|f| super::draw(f, &mut stack_app)).unwrap();
+        let stacked_help = stack_app.hits.rect_of(HitId::Overlay).expect("help rect");
+        stack_app.perform(Action::OpenSettings);
+        stack_app.help_open = true;
+        assert!(stack_app.help_open && matches!(stack_app.modal, Some(Modal::Settings(_))));
+        st_term.draw(|f| super::draw(f, &mut stack_app)).unwrap();
+        let modal_rect = stack_app
+            .hits
+            .last_rect_of(HitId::Overlay)
+            .expect("settings modal rect over help");
+        assert_ne!(modal_rect, stacked_help);
+        check_disjoint_and_exact(
+            &stack_app,
+            120,
+            40,
+            &|x, y| {
+                !(x >= modal_rect.x
+                    && x < modal_rect.right()
+                    && y >= modal_rect.y
+                    && y < modal_rect.bottom())
+            },
+            "settings modal stacked over help",
+        );
+        // Verify at least one cell inside Help (outside Settings) IS dimmed.
+        assert!(
+            stack_app
+                .backdrop_dim()
+                .iter()
+                .any(|r| r.contains(stacked_help.x, stacked_help.y)),
+            "Help box behind Settings modal must be dimmed"
+        );
+
+        // Menu drawn over Help: focus the sidebar so the room menu anchors near x=4
+        // and protrudes outside Help's centered box, genuinely exercising ui/menu.rs's
+        // undim_backdrop call.
+        let mut menu_help = App::demo();
+        menu_help.set_platform(Platform::Browser);
+        menu_help.perform(Action::Focus(crate::action::Pane::Sidebar));
+        let mut mh_term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        mh_term.draw(|f| super::draw(f, &mut menu_help)).unwrap();
+        menu_help.perform(Action::ContextMenu);
+        assert!(matches!(menu_help.modal, Some(Modal::Menu(_))));
+        menu_help.help_open = true;
+        mh_term.draw(|f| super::draw(f, &mut menu_help)).unwrap();
+        let mh_menu = menu_help
+            .hits
+            .last_rect_of(HitId::Overlay)
+            .expect("menu rect over help");
+        let mh_help_union = menu_help.hits.rect_of(HitId::Overlay).expect("union rect");
+        // Draw Help alone at the same size to obtain Help's exact rect.
+        menu_help.modal = None;
+        mh_term.draw(|f| super::draw(f, &mut menu_help)).unwrap();
+        let mh_help = menu_help.hits.rect_of(HitId::Overlay).expect("help rect");
+        assert_ne!(mh_menu, mh_help);
+        assert_eq!(mh_help_union, mh_help.union(mh_menu));
+        let menu_sticks_out = (mh_menu.y..mh_menu.bottom()).any(|y| {
+            (mh_menu.x..mh_menu.right()).any(|x| {
+                !(x >= mh_help.x && x < mh_help.right() && y >= mh_help.y && y < mh_help.bottom())
+            })
+        });
+        assert!(
+            menu_sticks_out,
+            "precondition: menu {mh_menu:?} must extend outside Help {mh_help:?} so undim_backdrop is exercised"
+        );
+        // Re-open sidebar room menu over Help and verify exact disjoint dim excluding
+        // both Help and the protruding Menu.
+        menu_help.help_open = false;
+        menu_help.perform(Action::Focus(crate::action::Pane::Sidebar));
+        mh_term.draw(|f| super::draw(f, &mut menu_help)).unwrap();
+        menu_help.perform(Action::ContextMenu);
+        assert!(matches!(menu_help.modal, Some(Modal::Menu(_))));
+        menu_help.help_open = true;
+        mh_term.draw(|f| super::draw(f, &mut menu_help)).unwrap();
+        let mh_menu = menu_help
+            .hits
+            .last_rect_of(HitId::Overlay)
+            .expect("menu rect over help");
+        check_disjoint_and_exact(
+            &menu_help,
+            120,
+            40,
+            &|x, y| {
+                let in_help =
+                    x >= mh_help.x && x < mh_help.right() && y >= mh_help.y && y < mh_help.bottom();
+                let in_menu =
+                    x >= mh_menu.x && x < mh_menu.right() && y >= mh_menu.y && y < mh_menu.bottom();
+                !(in_help || in_menu)
+            },
+            "menu over help",
+        );
+
+        // video_open() in the browser:
+        // (a) desktop: #video-overlay brings its own scrim, so backdrop_dim is empty and
+        //     zero cells carry Modifier::DIM;
+        // (b) phone with key bar: below-band dimmed with key bar cut out;
+        // (c) Help over video: Help dims overlay_area with Help box cut out.
+        let make_video_app = |phone: bool| {
+            use crate::matrix::{MatrixHandle, SyncStatus};
+            use crate::model::{
+                Attachment, ItemRef, MediaKind, Message, Room, RoomKind, SendState,
+            };
+            use matrix_sdk::ruma::events::room::MediaSource;
+            let (handle, _cmds) = MatrixHandle::for_test();
+            let mut app = App::new_in_scheme(
+                &crate::config::Config::default(),
+                Box::new(crate::storage::MemStorage::default()),
+                Box::new(crate::probes::NothingHere),
+                Some(handle),
+                crate::theme::ColorScheme::Dark,
+            );
+            let url = "mxc://example.org/vid1".to_owned();
+            let msg = Message {
+                id: "vid1".to_owned(),
+                item: Some(ItemRef::Event("$vid1".to_owned())),
+                sender: "alice".to_owned(),
+                time: "10:00".to_owned(),
+                day: "Today".to_owned(),
+                body: "🎞 clip.mp4".to_owned(),
+                state: SendState::Sent,
+                file: Some(Attachment {
+                    key: url.clone(),
+                    name: "clip.mp4".to_owned(),
+                    size: Some(1024),
+                    kind: MediaKind::Video,
+                    source: Box::new(MediaSource::Plain(url.into())),
+                    audio: None,
+                    mime: Some("video/mp4".to_owned()),
+                }),
+                ..Message::default()
+            };
+            let mut room = Room::new("!alpha", "Alpha", RoomKind::Room);
+            room.messages.push(msg);
+            app.rooms = vec![room];
+            app.active = 0;
+            app.sync = Some(SyncStatus::Synced);
+            app.set_platform(Platform::Browser);
+            app.set_coarse_pointer(phone);
+            app.set_key_bar(phone);
+            app.set_video_formats(crate::video::Formats::ALL);
+            app.perform(Action::Focus(Pane::Timeline));
+            app.timeline.selected = Some(0);
+            app.perform(Action::Open);
+            assert!(
+                app.video_open(),
+                "video overlay should open (phone={phone})"
+            );
+            app
+        };
+
+        let mut vid_desk = make_video_app(false);
+        let mut vd_term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        vd_term.draw(|f| super::draw(f, &mut vid_desk)).unwrap();
+        assert!(
+            vid_desk.backdrop_dim().is_empty(),
+            "desktop browser video overlay alone needs no #backdrop rects"
+        );
+        let vd_buf = vd_term.backend().buffer();
+        for y in 0..40u16 {
+            for x in 0..120u16 {
+                assert!(
+                    !vd_buf[(x, y)].modifier.contains(Modifier::DIM),
+                    "desktop browser video cell ({x},{y}) must not carry Modifier::DIM"
+                );
+            }
+        }
+        // Help over desktop browser video: dims everything outside Help's box.
+        vid_desk.perform(Action::ToggleHelp);
+        vd_term.draw(|f| super::draw(f, &mut vid_desk)).unwrap();
+        let vid_help = vid_desk
+            .hits
+            .rect_of(HitId::Overlay)
+            .expect("help rect over video");
+        check_disjoint_and_exact(
+            &vid_desk,
+            120,
+            40,
+            &|x, y| {
+                !(x >= vid_help.x
+                    && x < vid_help.right()
+                    && y >= vid_help.y
+                    && y < vid_help.bottom())
+            },
+            "help over desktop browser video",
+        );
+
+        // Phone with key bar + browser video: overlay_area (above band) and keybar stay
+        // uncovered, while the below-band margins, composer, and status line are dimmed.
+        let mut vid_phone = make_video_app(true);
+        let mut vp_term = Terminal::new(TestBackend::new(41, 23)).unwrap();
+        vp_term.draw(|f| super::draw(f, &mut vid_phone)).unwrap();
+        let band_top = 23u16 - vid_phone.video_bottom_rows();
+        let kb_rect = vid_phone
+            .hits
+            .last_rect_of(HitId::Overlay)
+            .expect("phone keybar overlay rect");
+        assert!(
+            band_top < 23 && kb_rect.y >= band_top,
+            "expected keybar in below band: band_top={band_top}, kb={kb_rect:?}"
+        );
+        check_disjoint_and_exact(
+            &vid_phone,
+            41,
+            23,
+            &|x, y| {
+                y >= band_top
+                    && !(x >= kb_rect.x
+                        && x < kb_rect.right()
+                        && y >= kb_rect.y
+                        && y < kb_rect.bottom())
+            },
+            "phone browser video below-band with key bar cut out",
         );
     }
 }

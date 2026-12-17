@@ -162,8 +162,9 @@ body {
   }
 }
 /* Wrapper pairing ratzilla's grid (#term) with the browser picture/avatar overlay layer
-   (#avatars) so ratzilla owns #term exclusively while #avatars stays pixel-aligned over
-   it through resizes, key-bar/field toggles, and visual-viewport changes. */
+   (#avatars) and the single-layer popup backdrop dim (#backdrop) so ratzilla owns #term
+   exclusively while both overlays stay pixel-aligned over it through resizes, key-bar/
+   field toggles, and visual-viewport changes. */
 #term-wrap {
   flex: 1;
   min-height: 0;
@@ -251,6 +252,35 @@ body {
 }
 #avatars .mr-avatar.mr-avatar-clip-both {
   border-radius: 0;
+}
+/* Single-layer browser backdrop scrim behind popups and Help (instead of setting
+   Modifier::DIM on every cell in #term). Uses opaque var(--mr-bg) child strips inside
+   an opacity: 0.5 container so adjacent strips never double-darken, fading everything
+   behind the popup (text, solid backgrounds, selections, status bar, avatar tiles, and
+   colour emoji) 50% toward --mr-bg, unlike the terminal's text-only Modifier::DIM.
+   Sits above #term (0), .mr-wide (1), and #avatars (2, earlier in DOM) via DOM order
+   at z-index: 2, and below #field.mr-field-overlay (3), #video-overlay (6), and
+   #overlay (10). */
+#backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  pointer-events: none;
+  overflow: hidden;
+  opacity: 0.5;
+}
+#backdrop[hidden],
+#backdrop .mr-backdrop-rect[hidden] {
+  display: none;
+}
+#backdrop .mr-backdrop-rect {
+  position: absolute;
+  left: calc(var(--mr-cell-w, 1ch) * var(--mr-bd-x, 0));
+  top: calc(var(--mr-cell-h, 1.2em) * var(--mr-bd-y, 0));
+  width: calc(var(--mr-cell-w, 1ch) * var(--mr-bd-w, 0));
+  height: calc(var(--mr-cell-h, 1.2em) * var(--mr-bd-h, 0));
+  background: var(--mr-bg);
+  pointer-events: none;
 }
 #term pre {
   margin: 0;

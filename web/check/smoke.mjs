@@ -2198,6 +2198,212 @@ if (part("demo")) {
   } finally {
     await monBars.close();
   }
+
+  // S3 emoji-speed: desktop 1920x1080 emoji picker size cap + single-layer #backdrop dim
+  // overlay (zero per-cell Modifier::DIM churn across background grid cells, zero steady-
+  // frame #backdrop mutations, works in both dark and light themes with zero CSP issues).
+  const s3Page = await Page.open("demo-emoji-backdrop", demoUrl, 1920, 1080);
+  try {
+    await s3Page.waitText("Rooms");
+    await sleep(150);
+    const backdropState = () => s3Page.eval(`(() => {
+      const bd = document.getElementById('backdrop');
+      if (!bd) return null;
+      const cs = getComputedStyle(bd);
+      const rects = [...bd.querySelectorAll('.mr-backdrop-rect')]
+        .filter((el) => !el.hidden && getComputedStyle(el).display !== 'none')
+        .map((el) => {
+          const r = el.getBoundingClientRect();
+          return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height, bg: getComputedStyle(el).backgroundColor };
+        });
+      return {
+        hidden: bd.hidden === true,
+        display: cs.display,
+        opacity: parseFloat(cs.opacity),
+        pointerEvents: cs.pointerEvents,
+        rects,
+      };
+    })()`);
+    const findPopupBox = (needle) => s3Page.eval(`(() => {
+      const g = ${GRID}; if (!g) return null;
+      const rows = [...g.children];
+      for (let ri = 0; ri < rows.length; ri++) {
+        const cells = [...rows[ri].children];
+        for (let l = 0; l < cells.length; l++) {
+          if (cells[l].textContent !== '╭') continue;
+          let r = l + 1;
+          while (r < cells.length && cells[r].textContent !== '╮') r++;
+          if (r >= cells.length) continue;
+          const title = cells.slice(l, r + 1).map((c) => c.textContent || '').join('');
+          if (!title.includes(${JSON.stringify(needle)})) continue;
+          const lr = cells[l].getBoundingClientRect();
+          const rr = cells[r].getBoundingClientRect();
+          let bottom = lr.bottom;
+          for (let bi = ri + 1; bi < rows.length; bi++) {
+            const bcells = [...rows[bi].children];
+            if (bcells[l]?.textContent === '╰') {
+              bottom = bcells[l].getBoundingClientRect().bottom;
+              break;
+            }
+          }
+          return { left: lr.left, top: lr.top, right: rr.right, bottom };
+        }
+      }
+      return null;
+    })()`);
+
+    const idleBd = await backdropState();
+    const totalSpans = await s3Page.eval(`document.querySelectorAll('#term_ratzilla_grid span').length`);
+    // Observe grid span style mutations while opening the emoji picker.
+    await s3Page.eval(`(() => {
+      window.__s3GridMut = new Set();
+      window.__s3GridObs = new MutationObserver((list) => {
+        for (const m of list) { if (m.target.tagName === 'SPAN') window.__s3GridMut.add(m.target); }
+      });
+      window.__s3GridObs.observe(document.getElementById('term_ratzilla_grid'), { attributes: true, attributeFilter: ['style'], subtree: true });
+      return true;
+    })()`);
+
+    await s3Page.key("e", "KeyE", 69, 1); // Alt-E
+    const emojiOpen = await s3Page.waitText("type to search", 5000);
+    await sleep(100);
+    const openMutated = await s3Page.eval(`(() => { const n = window.__s3GridMut.size; window.__s3GridMut.clear(); return n; })()`);
+    const openBd = await backdropState();
+    const emojiBox = await findPopupBox("Emoji");
+    const emojiWideCount = await s3Page.eval(`document.querySelectorAll('#term_ratzilla_grid .mr-wide').length`);
+    const emojiGridText = await s3Page.text();
+    const catsFit = emojiGridText.includes("All") && emojiGridText.includes("🏁")
+      && !emojiGridText.includes("‹") && !emojiGridText.includes("›");
+
+    const gridMetrics = await s3Page.eval(`(() => {
+      const g = ${GRID}; if (!g || !g.children.length) return null;
+      const first = g.firstElementChild.firstElementChild.getBoundingClientRect();
+      const last = g.lastElementChild.lastElementChild.getBoundingClientRect();
+      return {
+        left: first.left, top: first.top, right: last.right, bottom: last.bottom,
+        width: last.right - first.left, height: last.bottom - first.top,
+        cellW: first.width, cellH: first.height,
+      };
+    })()`);
+    const rectCoversPoint = (rects, x, y) => rects.some((r) =>
+      x >= r.left - 0.5 && x <= r.right + 0.5 && y >= r.top - 0.5 && y <= r.bottom + 0.5
+    );
+    const rectOverlapsBox = (rects, box) => !box || rects.some((r) =>
+      r.right > box.left + 1.5 && r.left < box.right - 1.5 && r.bottom > box.top + 1.5 && r.top < box.bottom - 1.5
+    );
+    const stripsCoverOutsideExact = (rects, box) => {
+      if (!box || !gridMetrics) return false;
+      // 1. Pairwise disjoint strips.
+      for (let i = 0; i < rects.length; i++) {
+        for (let j = i + 1; j < rects.length; j++) {
+          const a = rects[i], b = rects[j];
+          if (a.right > b.left + 1.5 && a.left < b.right - 1.5 && a.bottom > b.top + 1.5 && a.top < b.bottom - 1.5) {
+            return false;
+          }
+        }
+      }
+      // 2. Sum of strip areas matches (grid area - popup area) within ~1 px per edge.
+      const stripArea = rects.reduce((s, r) => s + r.width * r.height, 0);
+      const boxArea = (box.right - box.left) * (box.bottom - box.top);
+      const expected = gridMetrics.width * gridMetrics.height - boxArea;
+      const tol = 2 * (gridMetrics.width + gridMetrics.height);
+      if (Math.abs(stripArea - expected) > tol) return false;
+      // 3. Cells just outside each popup edge (within grid) are covered; corners inside are not.
+      const cx = (box.left + box.right) / 2;
+      const cy = (box.top + box.bottom) / 2;
+      const { cellW, cellH } = gridMetrics;
+      const outside = [
+        [cx, box.top - cellH / 2],
+        [cx, box.bottom + cellH / 2],
+        [box.left - cellW / 2, cy],
+        [box.right + cellW / 2, cy],
+      ].filter(([x, y]) =>
+        x >= gridMetrics.left && x <= gridMetrics.right && y >= gridMetrics.top && y <= gridMetrics.bottom
+      );
+      if (!outside.every(([x, y]) => rectCoversPoint(rects, x, y))) return false;
+      const inside = [
+        [box.left + cellW / 2, box.top + cellH / 2],
+        [box.right - cellW / 2, box.bottom - cellH / 2],
+      ];
+      return inside.every(([x, y]) => !rectCoversPoint(rects, x, y));
+    };
+    const emojiCutoutClean = !!emojiBox && openBd && !openBd.hidden
+      && openBd.rects.length >= 2 && openBd.rects.length <= 4
+      && Math.abs(openBd.opacity - 0.5) < 0.02
+      && openBd.pointerEvents === "none"
+      && !rectOverlapsBox(openBd.rects, emojiBox)
+      && stripsCoverOutsideExact(openBd.rects, emojiBox);
+
+    // Steady open frame (typing a search letter): zero DOM mutations in #backdrop.
+    await s3Page.eval(`(() => {
+      window.__s3BdMut = 0;
+      window.__s3BdObs = new MutationObserver((list) => { window.__s3BdMut += list.length; });
+      window.__s3BdObs.observe(document.getElementById('backdrop'), { childList: true, attributes: true, subtree: true });
+      return true;
+    })()`);
+    await s3Page.type("s");
+    await sleep(150);
+    const steadyBdMut = await s3Page.eval(`(() => { window.__s3BdObs.disconnect(); return window.__s3BdMut; })()`);
+
+    // Close picker: #backdrop hides again with minimal grid span style churn (not all ~12k spans).
+    await s3Page.eval(`window.__s3GridMut.clear()`);
+    await s3Page.key("Escape", "Escape", 27);
+    const emojiClosed = await s3Page.waitGone("type to search", 5000);
+    await sleep(100);
+    const closeMutated = await s3Page.eval(`(() => { window.__s3GridObs.disconnect(); return window.__s3GridMut.size; })()`);
+    const closedBd = await backdropState();
+
+    ok("S3 emoji-speed: 1920x1080 picker caps colour glyphs (<=220 .mr-wide) with all category tabs, #backdrop covers everything outside popup without restyling background grid cells or mutating on search",
+      idleBd?.hidden === true && idleBd?.display === "none" && emojiOpen && emojiClosed
+      && emojiWideCount > 100 && emojiWideCount <= 220 && catsFit && emojiCutoutClean
+      && totalSpans > 8000 && openMutated < 2000 && closeMutated < 2000
+      && steadyBdMut === 0 && closedBd?.hidden === true && closedBd?.display === "none",
+      `wide=${emojiWideCount}, cats=${catsFit}, cutout=${emojiCutoutClean}, rects=${openBd?.rects?.length}, spans=${totalSpans}, openMut=${openMutated}, closeMut=${closeMutated}, steadyBdMut=${steadyBdMut}`);
+
+    // Centered Command Palette shows 4 #backdrop strips covering everything outside it;
+    // pointer events pass through #backdrop to #term spans and clicking a dimmed cell closes it;
+    // F3 light theme tints #backdrop with rat-light --mr-bg.
+    await s3Page.key("p", "KeyP", 80, 2); // Ctrl-P
+    const palOpen = await s3Page.waitText("Command palette", 5000);
+    await sleep(100);
+    const palBd = await backdropState();
+    const palBox = await findPopupBox("Command palette");
+    const palCutoutClean = !!palBox && palBd && !palBd.hidden && palBd.rects.length === 4
+      && !rectOverlapsBox(palBd.rects, palBox)
+      && stripsCoverOutsideExact(palBd.rects, palBox);
+    // Probe a dimmed cell left of the palette: covered by #backdrop, elementFromPoint hits a #term SPAN,
+    // and clicking it closes the palette and hides #backdrop.
+    const dimX = palBox ? palBox.left - 3 * gridMetrics.cellW : 40;
+    const dimY = palBox ? palBox.top + gridMetrics.cellH : 40;
+    const dimCovered = !!palBd && rectCoversPoint(palBd.rects, dimX, dimY);
+    const dimHitSpan = await s3Page.eval(`(() => {
+      const el = document.elementFromPoint(${dimX}, ${dimY});
+      const term = document.getElementById('term');
+      return !!el && el.tagName === 'SPAN' && !!term && term.contains(el);
+    })()`);
+    await s3Page.click(dimX, dimY);
+    const palClosedByBackdropClick = await s3Page.waitGone("Command palette", 5000);
+    await sleep(100);
+    const palClosedBd = await backdropState();
+
+    await s3Page.key("F3", "F3", 114);
+    const lightOn = await s3Page.waitText("rat-light", 5000);
+    await s3Page.key("e", "KeyE", 69, 1);
+    await s3Page.waitText("type to search", 5000);
+    await sleep(100);
+    const lightBd = await backdropState();
+    await s3Page.key("Escape", "Escape", 27);
+    await s3Page.waitGone("type to search", 5000);
+    const lightTintOk = lightOn && lightBd && !lightBd.hidden && lightBd.rects.length >= 2
+      && lightBd.rects.every((r) => r.bg === "rgb(244, 241, 234)");
+
+    ok("S3 backdrop overlay: centered palette uses 4 exact cutout strips, clicks pass through #backdrop to close palette, and rat-light theme tints #backdrop with light --mr-bg",
+      palOpen && palCutoutClean && dimCovered && dimHitSpan && palClosedByBackdropClick
+      && palClosedBd?.hidden === true && lightTintOk,
+      `palOpen=${palOpen}, palRects=${palBd?.rects?.length}, palClean=${palCutoutClean}, dimCovered=${dimCovered}, dimHitSpan=${dimHitSpan}, closedByClick=${palClosedByBackdropClick}, lightOn=${lightOn}, lightBg=${lightBd?.rects?.[0]?.bg}`);
+  } finally {
+    await s3Page.close();
+  }
 }
 
 // --- 2b. Touch: tap selects, long press opens context menu, swipe scrolls, page fixed --
@@ -14911,7 +15117,14 @@ if (part("worker")) {
         const cx = (first.left + end.right) / 2;
         const cy = (first.top + first.bottom) / 2;
         const hit = document.elementFromPoint(cx, cy);
-        const dimmed = cells.slice(idx, idx + ' Reload '.length)
+        const bd = document.getElementById('backdrop');
+        const backdropCoversReload = !!bd && !bd.hidden && [...bd.querySelectorAll('.mr-backdrop-rect')]
+          .filter((el) => !el.hidden && getComputedStyle(el).display !== 'none')
+          .some((el) => {
+            const r = el.getBoundingClientRect();
+            return cx >= r.left && cx <= r.right && cy >= r.top && cy <= r.bottom;
+          });
+        const dimmed = backdropCoversReload || cells.slice(idx, idx + ' Reload '.length)
           .some((c) => parseFloat(getComputedStyle(c).opacity) < 0.8);
         reload = {
           left: first.left,

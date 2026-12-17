@@ -2,7 +2,7 @@
 
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Modifier;
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
 
@@ -160,9 +160,7 @@ pub(super) fn popup(
     footer: &str,
 ) -> Rect {
     let (footer_text, esc_span) = popup_footer(footer, rect.width.saturating_sub(2) as usize);
-    frame
-        .buffer_mut()
-        .set_style(area, Style::new().add_modifier(Modifier::DIM));
+    super::dim_backdrop(frame, app, area, Some(rect));
     app.hits.add(area, HitId::Backdrop);
     app.hits.add(rect, HitId::Overlay);
     register_popup_escape(app, rect, &footer_text, esc_span);
@@ -1931,6 +1929,17 @@ fn recovery(frame: &mut Frame, app: &mut App, area: Rect, form: &mut RecoveryFor
     }
 }
 
+/// Maximum desktop outer width for the emoji picker: `inner.width = 51` gives 17 emoji
+/// columns (`17 * EMOJI_CELL == 51`) and fits all 11 category pills (`All`, 9 Unicode
+/// groups, `Custom`) plus the longest category label (`"Smileys & Emotion"`) without
+/// truncation.
+pub(crate) const EMOJI_POPUP_MAX_WIDTH: u16 = 55;
+/// Maximum desktop outer height for the emoji picker: `inner.height = 14` gives 11 emoji
+/// rows (matching v1.5's grid height with the category bar added), bounding a desktop
+/// page to at most `17 * 11 = 187` emoji instead of painting 600+ colour glyphs on large
+/// screens.
+pub(crate) const EMOJI_POPUP_MAX_HEIGHT: u16 = 16;
+
 /// Responsive outer size `(width, height)` for the emoji picker popup, or `None` when
 /// the viewport is too small to draw it meaningfully.
 pub(crate) fn emoji_popup_size(area: Rect, touch: bool) -> Option<(u16, u16)> {
@@ -1938,14 +1947,14 @@ pub(crate) fn emoji_popup_size(area: Rect, touch: bool) -> Option<(u16, u16)> {
         area.width.saturating_sub(2).min(72)
     } else {
         ((u32::from(area.width) * 60) / 100)
-            .clamp(48, 84)
+            .clamp(48, u32::from(EMOJI_POPUP_MAX_WIDTH))
             .min(u32::from(area.width.saturating_sub(2))) as u16
     };
     let height = if touch {
         area.height.saturating_sub(1).min(24)
     } else {
         ((u32::from(area.height) * 60) / 100)
-            .clamp(15, 30)
+            .clamp(15, u32::from(EMOJI_POPUP_MAX_HEIGHT))
             .min(u32::from(area.height.saturating_sub(1))) as u16
     };
     (width >= 12 && height >= 3).then_some((width, height))

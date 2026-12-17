@@ -318,10 +318,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     register_popup_escape(app, popup, &footer_text, esc_span);
 
     // Dim everything behind the overlay.
-    frame.buffer_mut().set_style(
-        area,
-        ratatui::style::Style::new().add_modifier(ratatui::style::Modifier::DIM),
-    );
+    super::dim_backdrop(frame, app, area, Some(popup));
     frame.render_widget(Clear, popup);
     let title = match app.keymap.preset() {
         Preset::Default => " Keys ".to_owned(),
