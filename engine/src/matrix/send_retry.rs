@@ -214,8 +214,10 @@ mod tests {
                         r#"{"errcode":"M_NOT_FOUND","error":"no such state"}"#.to_owned(),
                     ));
                 }
+                // The send queue tries three times (`RequestConfig::short_retry`):
+                // all three fail.
                 (request.method == "PUT" && request.path.contains("/send/")).then(|| {
-                    if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+                    if counted.fetch_add(1, Ordering::SeqCst) < 3 {
                         fake::Reply::Status(
                             502,
                             r#"{"errcode":"M_UNKNOWN","error":"bad gateway"}"#.to_owned(),
@@ -237,8 +239,8 @@ mod tests {
             .await
             .unwrap();
 
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while room.send_queue().is_enabled() || sends.load(Ordering::SeqCst) == 0 {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while room.send_queue().is_enabled() || sends.load(Ordering::SeqCst) < 3 {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
@@ -247,11 +249,11 @@ mod tests {
         // The pause is over, but no sync answered since: it waits.
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert!(!room.send_queue().is_enabled());
-        assert_eq!(sends.load(Ordering::SeqCst), 1);
+        assert_eq!(sends.load(Ordering::SeqCst), 3);
 
         client.sync_once(SyncSettings::default()).await.unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
-            while sends.load(Ordering::SeqCst) < 2 {
+            while sends.load(Ordering::SeqCst) < 4 {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
