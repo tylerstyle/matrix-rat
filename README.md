@@ -338,7 +338,10 @@ them off; a page closed meanwhile has the next start tell of them too). Files se
 no session
 to send them in come back the same way; several files sent at once whose sending stops
 part-way (the session ended: you were signed out, or it expired) go as far as they got, and
-you are told how many were not sent, to attach them again. Messages still waiting in the
+you are told how many were not sent, to attach them again. If the connection itself stops
+unexpectedly (and restarts), the messages and files on their way come back at once, the
+oldest message on top: of files sent together, those that did not go are attached again
+(their caption went with the first). Messages still waiting in the
 send queue from an earlier run go out once the app has caught up, without opening their
 room. Others see that you are typing only while you type: not for text that comes back
 into the composer (a discarded message, the editor's, a draft), nor while you scroll or

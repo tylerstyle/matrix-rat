@@ -2963,6 +2963,63 @@ mod tests {
         assert_eq!(app.composer.text(), format!("{CAPTION}\n\n{MESSAGE}"));
     }
 
+    /// Files sent together, of which the first was in the send queue with the caption
+    /// when the worker crashed: the others come back to the composer, and the caption
+    /// does not (it went with the first). The answer of the stopped send comes before
+    /// the crash is told. Before, they were let go, and the toast that told of them was
+    /// hidden by the crash's.
+    #[test]
+    fn a_crash_part_way_through_a_send_of_files_gives_back_only_those_not_sent() {
+        use crate::matrix::{MatrixCmd, MatrixEvent};
+        use crate::upload::{Chosen, Source};
+
+        let (mut app, mut commands) = logged_in_to_a_and_b();
+        app.composer.set_text("the venue, from the north side");
+        app.attach_files(
+            (0..3u8)
+                .map(|n| Chosen {
+                    source: Source::Bytes {
+                        name: format!("venue-{n}.jpg"),
+                        mime: "image/jpeg".to_owned(),
+                        data: vec![1, 2, 3, n].into(),
+                        small: None,
+                        video: None,
+                    },
+                    name: format!("venue-{n}.jpg"),
+                    size: 4,
+                })
+                .collect(),
+        );
+        assert!(app.send_attachments());
+        let mut sends = Vec::new();
+        while let Ok(command) = commands.try_recv() {
+            if let MatrixCmd::SendFiles { send, .. } = command {
+                sends.push(send);
+            }
+        }
+        let [send] = sends.try_into().expect("one send of the files");
+
+        app.on_matrix(MatrixEvent::WorkerCrashing);
+        app.on_matrix(MatrixEvent::FilesPartlySent {
+            send,
+            from: 1,
+            reason: "The connection stopped before it was sent".to_owned(),
+        });
+        app.on_matrix(MatrixEvent::WorkerCrashed);
+
+        let names: Vec<&str> = app
+            .attachments()
+            .iter()
+            .map(|file| file.name.as_str())
+            .collect();
+        assert_eq!(names, ["venue-1.jpg", "venue-2.jpg"]);
+        assert_eq!(app.composer.text(), "", "the caption went with the first");
+        assert_eq!(
+            app.toast.as_ref().map(|(text, _)| text.as_str()),
+            Some("Connection stopped; attached files were returned to the composer")
+        );
+    }
+
     /// A message given back at a crash comes back once: the answer the stopped worker
     /// still gives for it (that it was not sent) finds nothing to give back.
     #[test]

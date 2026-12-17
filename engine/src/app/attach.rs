@@ -31,6 +31,8 @@ pub type Scope = (String, Option<String>);
 struct Handed {
     scope: Scope,
     files: Vec<Chosen>,
+    /// The first of `files` that a send stopped part-way did not send (0 until then).
+    from: usize,
 }
 
 /// Hand-written: which room and which files stay out of logs.
@@ -1173,6 +1175,7 @@ impl App {
                             Handed {
                                 scope: scope.clone(),
                                 files: group,
+                                from: 0,
                             },
                         );
                     }
@@ -1285,6 +1288,7 @@ impl App {
             Handed {
                 scope: item.scope,
                 files,
+                from: 0,
             },
         );
     }
@@ -1293,6 +1297,10 @@ impl App {
     /// reply) belonged to, and so sent none: they wait again, and so does the caption,
     /// above anything written since (`App::draft_not_sent`).
     pub(super) fn on_files_not_sent(&mut self, send: u64, reason: String) {
+        // While the worker crashes, the crash's rescue gives them back with the others.
+        if self.worker_crashing && self.attach.handed.contains_key(&send) {
+            return;
+        }
         let hand = super::drafts::Hand::Files(send);
         // Stale answers (already answered, or from before a logout) are ignored quietly
         // so they never flash an error toast over the login form.
@@ -1328,6 +1336,8 @@ impl App {
     /// So are the in-memory files still waiting behind a big upload: the worker never had
     /// them, and the upload they waited for fails with the restart. Their captions come
     /// back with the texts of the other sends that were out (`give_sends_back_on_restart`).
+    /// Of a send that stopped part-way as the worker crashed, only the files it did not
+    /// send come back; its caption went with the first.
     pub(super) fn return_handed_files_on_restart(&mut self) -> bool {
         let mut entries: Vec<(u64, Handed)> = self.attach.handed.drain().collect();
         let deferred = self.big_uploads.take_deferred();
@@ -1338,6 +1348,7 @@ impl App {
                 Handed {
                     scope: item.scope,
                     files: item.files.into_iter().map(|file| file.chosen).collect(),
+                    from: 0,
                 },
             )
         }));
@@ -1349,7 +1360,7 @@ impl App {
         for (_, handed) in entries {
             if self.rooms.iter().any(|room| room.id == handed.scope.0) {
                 let waiting = self.attach.pending.entry(handed.scope.clone()).or_default();
-                for file in handed.files {
+                for file in handed.files.into_iter().skip(handed.from) {
                     if !waiting.iter().any(|other| other.source == file.source) {
                         waiting.push(file);
                         returned = true;
@@ -1381,6 +1392,15 @@ impl App {
     /// (signed out, or the session expired) clears the composer right after. The user is
     /// told how many, to attach them again.
     pub(super) fn on_files_partly_sent(&mut self, send: u64, from: usize, reason: &str) {
+        // The worker crashes: the crash's rescue gives back the files that were not
+        // sent, and keeps them on disk. The caption went with the first file.
+        if self.worker_crashing
+            && let Some(handed) = self.attach.handed.get_mut(&send)
+        {
+            handed.from = from;
+            self.draft_queued(super::drafts::Hand::Files(send));
+            return;
+        }
         let Some(handed) = self.attach.handed.remove(&send) else {
             self.sweep_attachments();
             return;

@@ -607,6 +607,7 @@ impl Hub {
             // A token save that fails is logged by the worker, which tries again.
             MatrixEvent::LoggedOut
             | MatrixEvent::SessionRestarting
+            | MatrixEvent::WorkerCrashing
             | MatrixEvent::LoginFailed(_)
             | MatrixEvent::SessionSaved(_)
             | MatrixEvent::EarlierStores(_)

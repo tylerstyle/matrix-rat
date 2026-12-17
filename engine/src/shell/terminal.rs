@@ -3722,6 +3722,116 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Messages out when the worker crashes come back as the crash's rescue gives them,
+    /// not one by one as the stopped work answers: the oldest on top, with one toast that
+    /// says they were kept. The answers come between the worker's word that it crashes
+    /// and `WorkerCrashed`, and go through the loop's drain like any.
+    #[tokio::test]
+    async fn messages_out_at_a_crash_come_back_oldest_on_top_with_one_toast() {
+        use super::{App, Config, Duration, Instant, Paths};
+        use crate::matrix::{MatrixCmd, MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
+
+        let nowhere = std::env::temp_dir().join("matrix-rat-crash-answers-oldest-first");
+        let paths = Paths {
+            config_dir: nowhere.join("config"),
+            data_dir: nowhere.join("data"),
+            log_dir: nowhere.join("log"),
+            runtime_dir: nowhere.join("run"),
+            profile: "test-crash-answers".into(),
+        };
+        let (handle, mut commands) = MatrixHandle::for_test();
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(handle.clone()),
+            crate::theme::ColorScheme::Dark,
+        );
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        app.on_matrix(MatrixEvent::Rooms(vec![RoomSummary {
+            id: "!a:x".to_owned(),
+            name: "Room A".to_owned(),
+            category: RoomCategory::Room,
+            notifications: 0,
+            preview: None,
+            server_notifications: 0,
+            mention: false,
+            mentions: 0,
+            unread: false,
+            marked_unread: false,
+            avatar: None,
+            alias: None,
+            direct: false,
+            muted: false,
+            encrypted: true,
+            call_participants: 0,
+            lineage: Default::default(),
+        }]));
+        let mut sent = Vec::new();
+        for message in ["first", "second"] {
+            app.composer.set_text(message);
+            app.perform(crate::action::Action::Send);
+            while let Ok(command) = commands.try_recv() {
+                if let MatrixCmd::Send { send, .. } = command {
+                    sent.push(send);
+                }
+            }
+        }
+        assert_eq!(sent.len(), 2);
+        assert!(app.composer.is_empty());
+
+        // The stopped work answers oldest first, as the timelines' queued work is dropped.
+        let (events_tx, events) = crate::matrix::matrix_event_channel();
+        for event in [
+            MatrixEvent::WorkerCrashing,
+            MatrixEvent::TextNotSent {
+                send: sent[0],
+                reason: "The connection stopped before it was sent".to_owned(),
+            },
+            MatrixEvent::TextNotSent {
+                send: sent[1],
+                reason: "The connection stopped before it was sent".to_owned(),
+            },
+            MatrixEvent::WorkerCrashed,
+        ] {
+            events_tx.send(event).unwrap();
+        }
+        let mut worker = super::WorkerLoopState {
+            matrix: Some(handle),
+            events: Some(events),
+            alive: true,
+            held: super::external_editor::HeldEvents::default(),
+            budget: super::WorkerRestartBudget::default(),
+            restart_at: None,
+            dying_client: None,
+            fence_deadline: None,
+        };
+        let first = worker
+            .events
+            .as_mut()
+            .unwrap()
+            .try_recv()
+            .expect("the first event");
+        let stop = super::drain_matrix_events_with(
+            first,
+            &mut worker.held,
+            worker.events.as_mut(),
+            &mut app,
+            super::DRAIN_MAX_MATRIX,
+            Duration::from_secs(5),
+        );
+        assert!(matches!(stop, super::WorkerDrainStop::Crashed));
+        worker.on_crash(&paths, &mut app, Instant::now());
+
+        assert_eq!(app.composer.text(), "first\n\nsecond");
+        assert_eq!(
+            app.toast.as_ref().map(|(text, _)| text.as_str()),
+            Some("Connection stopped unexpectedly; restarting (unsent message kept)")
+        );
+    }
+
     /// A quit after a crash whose `WorkerCrashed` has not come yet (it waits until the
     /// stores' files close, up to seconds) writes the open draft to
     /// `pending-drafts.json`: the worker's command channel is closed, so the save the

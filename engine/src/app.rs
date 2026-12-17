@@ -699,6 +699,10 @@ pub struct App {
     is_demo: bool,
     /// True while the worker is in `run_active_session`'s 5-second error retry backoff (`M2`).
     session_restarting: bool,
+    /// The worker's session unwinds from a panic (`MatrixEvent::WorkerCrashing`): the
+    /// answers that sends were not sent are left to the crash's rescue, which gives all
+    /// back at once, until the crash is told.
+    worker_crashing: bool,
     /// Current lifecycle state of the background Matrix worker (`A4-1`).
     pub(crate) worker_state: WorkerState,
     /// Set once a worker crash occurs so the next `LoggedIn` always runs restart recovery.
@@ -1325,6 +1329,7 @@ impl App {
             crash_note_this_run: false,
             is_demo: true,
             session_restarting: false,
+            worker_crashing: false,
             worker_state: WorkerState::Running,
             worker_restarted: false,
             worker_restart_requested: false,
@@ -3486,6 +3491,7 @@ impl App {
         }
         self.stash_sent_drafts_for_restart();
         let rescue = self.clear_in_flight_for_restart();
+        self.worker_crashing = false;
         self.worker_restarted = true;
         self.worker_restart_requested = false;
         if auto_restarting {
@@ -3532,6 +3538,7 @@ impl App {
         self.session_restarting = false;
         self.stash_sent_drafts_for_restart();
         let _ = self.clear_in_flight_for_restart();
+        self.worker_crashing = false;
         self.worker_restarted = true;
         self.worker_restart_requested = false;
         self.worker_state = WorkerState::Stopped;
@@ -6650,6 +6657,7 @@ impl App {
                 }
             }
             MatrixEvent::WorkerCrashed => self.on_worker_crashed(false),
+            MatrixEvent::WorkerCrashing => self.worker_crashing = true,
             MatrixEvent::WorkerNeedsRestart => self.on_worker_stopped_with(
                 "Previous connection did not finish shutting down; please restart matrix-rat.",
             ),
@@ -6987,6 +6995,8 @@ impl App {
                 self.on_files_partly_sent(send, from, &reason);
             }
             MatrixEvent::TextQueued(send) => self.draft_queued(drafts::Hand::Text(send)),
+            // While the worker crashes, the crash's rescue gives it back with the others.
+            MatrixEvent::TextNotSent { .. } if self.worker_crashing => {}
             MatrixEvent::TextNotSent { send, reason } => {
                 self.draft_not_sent(drafts::Hand::Text(send), &reason);
             }
