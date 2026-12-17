@@ -2549,6 +2549,10 @@ enum PendingAuth {
         /// See [`session::RestoreOutcome::NeedReauth`].
         keyring_profile: Option<String>,
         reason: String,
+        /// The client of the session that just ended softly: closed, not for good, and
+        /// the SDK's own tasks may hold it a while longer. A logout from the form closes
+        /// its search index through that hold before the folders go.
+        held: Option<matrix_sdk::WeakClient>,
     },
 }
 
@@ -2630,6 +2634,7 @@ impl Worker {
                             reason: reason.unwrap_or_else(|| {
                                 "Your previous session expired. Log in again to keep this device and its verification.".to_owned()
                             }),
+                            held: None,
                         }),
                         session::RestoreOutcome::Blocked(blocked) => {
                             Some(PendingAuth::Blocked(blocked))
@@ -2646,7 +2651,7 @@ impl Worker {
                 Some(PendingAuth::Fresh { reason }) => {
                     self.emit(MatrixEvent::NeedLogin { reason });
                     let first = browser_login_back(&self.events, false);
-                    match self.wait_for_login(None, None, first).await {
+                    match self.wait_for_login(None, None, None, first).await {
                         None => return,
                         Some(LoginNext::Session(active, notice)) => (active, notice),
                         Some(LoginNext::Retry) => continue,
@@ -2665,7 +2670,7 @@ impl Worker {
                     } else {
                         browser_login_back(&self.events, false)
                     };
-                    match self.wait_for_login(None, Some(hold), first).await {
+                    match self.wait_for_login(None, None, Some(hold), first).await {
                         None => return,
                         Some(LoginNext::Session(active, notice)) => (active, notice),
                         // The restore again, from the start.
@@ -2678,6 +2683,7 @@ impl Worker {
                     in_keyring,
                     keyring_profile,
                     reason,
+                    held,
                 }) => {
                     self.emit(MatrixEvent::NeedReauth {
                         target: target.clone(),
@@ -2691,6 +2697,7 @@ impl Worker {
                     match self
                         .wait_for_login(
                             Some((target, passphrase, in_keyring, keyring_profile)),
+                            held,
                             None,
                             first,
                         )
@@ -2754,23 +2761,7 @@ impl Worker {
                 return false;
             }
             Ok(SessionEnd::SoftLogout) => {
-                let target = active.target.clone();
-                let passphrase = active.passphrase.clone();
-                let in_keyring = active.in_keyring;
-                let keyring_profile = active.keyring_profile.clone().filter(|_| in_keyring);
-                if let Err(err) = session::mark_soft_logout(&self.paths, &active).await {
-                    tracing::warn!(why = %crate::logsafe::kind_any(&err), "could not record soft logout state");
-                }
-                let joined = search::joined_room_ids(&active.client, &left);
-                end_session(&self.paths, active).await;
-                search::prune_search_dir_off_loop(&self.paths.search_dir(), joined).await;
-                *pending = Some(PendingAuth::Reauth {
-                    target,
-                    passphrase,
-                    in_keyring,
-                    keyring_profile,
-                    reason: "Your session expired (soft logout). Log in again to keep this device and its verification.".to_owned(),
-                });
+                *pending = Some(self.end_soft_logout(active, &left).await);
             }
             Ok(SessionEnd::Expired) => {
                 let target = active.target.clone();
@@ -2901,9 +2892,43 @@ impl Worker {
     /// Returns the active session and any non-fatal warning notice, or (after a start
     /// that was `blocked`) the user's "Try again"; `None` means shut down. A start
     /// blocked by a newer matrix-rat's session takes no login: it would set that aside.
+    /// A session the server ended softly (its device may log in again): recorded as
+    /// such, closed (not for good: a login again opens its stores again), and the
+    /// folders of the rooms it left pruned from the search index; then what the
+    /// re-authenticate form waits with.
+    async fn end_soft_logout(
+        &self,
+        active: session::ActiveSession,
+        left: &left::LeftRooms,
+    ) -> PendingAuth {
+        let target = active.target.clone();
+        let passphrase = active.passphrase.clone();
+        let in_keyring = active.in_keyring;
+        let keyring_profile = active.keyring_profile.clone().filter(|_| in_keyring);
+        if let Err(err) = session::mark_soft_logout(&self.paths, &active).await {
+            tracing::warn!(why = %crate::logsafe::kind_any(&err), "could not record soft logout state");
+        }
+        let joined = search::joined_room_ids(&active.client, left);
+        let held = active.client.downgrade();
+        end_session(&self.paths, active).await;
+        search::prune_search_dir_off_loop(&self.paths.search_dir(), joined).await;
+        PendingAuth::Reauth {
+            target,
+            passphrase,
+            in_keyring,
+            keyring_profile,
+            reason: "Your session expired (soft logout). Log in again to keep this device and its verification.".to_owned(),
+            held: Some(held),
+        }
+    }
+
+    /// Waits on the login screen (or the re-authenticate form, with `reauth`, and the
+    /// client of the session that ended softly, `held`) for a login, or what else ends
+    /// the wait.
     async fn wait_for_login(
         &mut self,
         mut reauth: Option<(ReauthTarget, String, bool, Option<String>)>,
+        held: Option<matrix_sdk::WeakClient>,
         blocked: Option<Hold>,
         mut first: Option<MatrixCmd>,
     ) -> Option<LoginNext> {
@@ -2954,6 +2979,11 @@ impl Worker {
                 // cannot be told); then the login screen, as after any logout.
                 MatrixCmd::Logout => {
                     if let Some((target, ..)) = reauth.take() {
+                        // It was closed, but not for good: its search index is closed
+                        // before the folders go, through what may still hold its client.
+                        if let Some(held) = &held {
+                            close_held_index_for_good(paths, held, Duration::from_secs(3)).await;
+                        }
                         session::clear(paths, Some(&target)).await;
                         keep_note_over_reload(auth::LOGGED_OUT_EXPIRED);
                         let _ = events.send(MatrixEvent::LoggedOut);
@@ -10898,32 +10928,30 @@ mod tests {
         );
     }
 
-    /// A logout during the drop fence of a restart, while the SDK's own tasks still hold
-    /// the client of the session that failed (`end_session` closed its stores, not its
-    /// search index): before the logout deletes the folders, the index of the room the
-    /// client opened is closed through that hold, and no file of the index is open.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_logout_during_the_drop_fence_closes_the_held_search_index_first() {
-        use crate::matrix::spaces::fake;
+    /// The room whose message [`an_indexed_session`] indexed, and a word of it.
+    const INDEXED_ROOM: &str = "!indexed:localhost";
+    const INDEXED_WORD: &str = "mooncake";
+
+    /// A session of a fake server, in a profile of its own under `root`, whose client
+    /// synced a room with a message and indexed it; the server goes with it.
+    async fn an_indexed_session(
+        root: &std::path::Path,
+    ) -> (super::spaces::fake::Server, Paths, session::ActiveSession) {
+        use super::spaces::fake;
         use matrix_sdk::authentication::SessionTokens;
         use matrix_sdk::authentication::matrix::MatrixSession;
-        const ROOM: &str = "!indexed:localhost";
-        const WORD: &str = "mooncake";
         let said = serde_json::json!({
             "type": "m.room.message",
-            "content": { "msgtype": "m.text", "body": format!("a {WORD} for everyone") },
+            "content": { "msgtype": "m.text", "body": format!("a {INDEXED_WORD} for everyone") },
             "sender": "@bob:localhost",
             "event_id": "$said",
             "origin_server_ts": 1_700_000_000_000_u64,
         });
         let mut room = fake::joined(false, vec![]);
         room["timeline"] = serde_json::json!({ "events": [said], "limited": false });
-        let server = fake::Server::start(serde_json::json!({ "join": { ROOM: room } })).await;
-        let root = std::env::temp_dir().join(format!(
-            "matrix-rat-fence-logout-index-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
+        let server =
+            fake::Server::start(serde_json::json!({ "join": { INDEXED_ROOM: room } })).await;
+        let _ = std::fs::remove_dir_all(root);
         let paths = Paths {
             config_dir: root.join("config"),
             data_dir: root.join("data"),
@@ -10952,49 +10980,133 @@ mod tests {
             .sync_once(matrix_sdk::config::SyncSettings::default())
             .await
             .unwrap();
-        // How many messages a search of the room's index finds.
-        async fn found(client: &Client) -> usize {
-            let room = client.get_room(ROOM.try_into().unwrap()).expect("the room");
-            room.search(WORD, 10, None)
-                .await
-                .map_or(0, |result| result.total_count)
-        }
         tokio::time::timeout(Duration::from_secs(10), async {
-            while found(&client).await == 0 {
+            while found_in_index(&client).await == 0 {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await
         .expect("the index never found it");
-
-        // The session failed and `end_session` closed it, while a task holds the client.
-        let held = client.clone();
-        let weak_client = client.downgrade();
-        session::close(
-            &paths,
-            session::ActiveSession {
-                client,
-                passphrase: "a passphrase".to_owned(),
-                in_keyring: false,
-                keyring_profile: None,
-                target: ReauthTarget {
-                    homeserver: server.url.clone(),
-                    user_id: fake::ME.to_owned(),
-                    device_id: "FAKE".to_owned(),
-                    kind: ReauthKind::Password,
-                    client_id: None,
-                },
+        let active = session::ActiveSession {
+            target: ReauthTarget {
+                homeserver: server.url.clone(),
+                user_id: fake::ME.to_owned(),
+                device_id: "FAKE".to_owned(),
+                kind: ReauthKind::Password,
+                client_id: None,
             },
-        )
-        .await;
-        close_held_index_for_good(&paths, &weak_client, Duration::from_millis(100)).await;
+            client,
+            passphrase: "a passphrase".to_owned(),
+            in_keyring: false,
+            keyring_profile: None,
+        };
+        (server, paths, active)
+    }
 
-        assert_eq!(found(&held).await, 0, "the room's index is still open");
-        assert!(!paths.search_dir().join(ROOM).exists());
+    /// How many messages a search of [`INDEXED_ROOM`]'s index finds.
+    async fn found_in_index(client: &Client) -> usize {
+        let room = client
+            .get_room(INDEXED_ROOM.try_into().unwrap())
+            .expect("the room");
+        room.search(INDEXED_WORD, 10, None)
+            .await
+            .map_or(0, |result| result.total_count)
+    }
+
+    /// Whether the search index of `paths` is closed and its room's folder gone.
+    async fn assert_index_closed_and_gone(paths: &Paths, held: &Client) {
+        assert_eq!(
+            found_in_index(held).await,
+            0,
+            "the room's index is still open"
+        );
+        assert!(!paths.search_dir().join(INDEXED_ROOM).exists());
         match session::store_open_below(paths.search_dir()).await {
             Some(open) => assert!(!open, "a file of the index is still open"),
             None => eprintln!("skipped: without /proc what is open cannot be told"),
         }
+    }
+
+    /// A logout during the drop fence of a restart, while the SDK's own tasks still hold
+    /// the client of the session that failed (`end_session` closed its stores, not its
+    /// search index): before the logout deletes the folders, the index of the room the
+    /// client opened is closed through that hold, and no file of the index is open.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_logout_during_the_drop_fence_closes_the_held_search_index_first() {
+        let root = std::env::temp_dir().join(format!(
+            "matrix-rat-fence-logout-index-{}",
+            std::process::id()
+        ));
+        let (_server, paths, active) = an_indexed_session(&root).await;
+
+        // The session failed and `end_session` closed it, while a task holds the client.
+        let held = active.client.clone();
+        let weak_client = active.client.downgrade();
+        session::close(&paths, active).await;
+        close_held_index_for_good(&paths, &weak_client, Duration::from_millis(100)).await;
+
+        assert_index_closed_and_gone(&paths, &held).await;
+        drop(held);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// "Log out" on the re-authenticate form after a soft logout, while the SDK's own
+    /// tasks still hold the client of the session that ended (closed, not for good):
+    /// before the logout deletes the folders, the index of the room the client opened is
+    /// closed through that hold, and no file of the index is open.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_logout_after_a_soft_logout_closes_the_held_search_index_first() {
+        let root = std::env::temp_dir().join(format!(
+            "matrix-rat-soft-logout-index-{}",
+            std::process::id()
+        ));
+        let (_server, paths, active) = an_indexed_session(&root).await;
+        let held = active.client.clone();
+        let (commands, command_rx) = unbounded_channel();
+        let (events, mut events_rx) = crate::matrix::matrix_event_channel();
+        let mut worker = Worker {
+            paths: paths.clone(),
+            options: WorkerOptions::app(SecretStoreMode::File, false),
+            commands: command_rx,
+            events,
+            fenced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fence_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+            client_slot: ActiveClientSlot::default(),
+        };
+
+        // The server ended the session softly; the form waits.
+        let pending = worker
+            .end_soft_logout(active, &left::LeftRooms::default())
+            .await;
+        let PendingAuth::Reauth {
+            target,
+            passphrase,
+            in_keyring,
+            keyring_profile,
+            held: weak_client,
+            ..
+        } = pending
+        else {
+            panic!("the re-authenticate form must wait");
+        };
+        commands.send(MatrixCmd::Logout).unwrap();
+        commands.send(MatrixCmd::Shutdown).unwrap();
+        let next = worker
+            .wait_for_login(
+                Some((target, passphrase, in_keyring, keyring_profile)),
+                weak_client,
+                None,
+                None,
+            )
+            .await;
+        assert!(next.is_none());
+        let mut logged_out = false;
+        while let Ok(event) = events_rx.try_recv() {
+            logged_out |= matches!(event, MatrixEvent::LoggedOut);
+        }
+        assert!(logged_out);
+
+        assert_index_closed_and_gone(&paths, &held).await;
         drop(held);
         let _ = std::fs::remove_dir_all(&root);
     }
