@@ -27,6 +27,12 @@ pub(super) const IDLE: Duration = Duration::from_secs(1);
 /// again after each pause meanwhile).
 const TELL_UNSAVED_AGAIN: Duration = Duration::from_secs(60);
 
+/// A draft the store refused is written again after this many idle pauses (5 s, 15 s,
+/// then every minute), counted from its last refusal: a store that keeps failing (a
+/// full disk, a used-up quota) is not asked every second. A change to the draft starts
+/// again from the first.
+const RETRY_PAUSES: [u32; 3] = [5, 15, 60];
+
 /// A saved draft and its mention marks kept aside while a carried `/command` stays in
 /// the composer.
 struct AsideDraft {
@@ -38,7 +44,7 @@ struct AsideDraft {
 /// message (its number is the [`MatrixCmd::Send`]'s), the caption of files (that of
 /// the [`MatrixCmd::SendFiles`]) or that of a big file the browser uploads around the
 /// send queue (the upload's number, `app::big_upload`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) enum Hand {
     Text(u64),
     Files(u64),
@@ -91,6 +97,9 @@ pub struct Drafts {
     /// Conversations whose draft the store refused, and when: written again after a
     /// pause, whatever the UI thinks is stored.
     unsaved: HashMap<Scope, Instant>,
+    /// How often in a row the store refused a conversation's draft since it last
+    /// changed: the pause before the next try grows with it (`RETRY_PAUSES`).
+    refusals: HashMap<Scope, usize>,
     /// When the user was last told that a draft could not be stored.
     told_unsaved: Option<Instant>,
     /// Messages not sent that were discarded lately (their text put back), until the
@@ -112,6 +121,7 @@ impl std::fmt::Debug for Drafts {
             .field("sends", &self.sends)
             .field("clear_when_queued", &self.clear_when_queued.len())
             .field("unsaved", &self.unsaved.len())
+            .field("refusals", &self.refusals.len())
             .field("told_unsaved", &self.told_unsaved.is_some())
             .field("discarded", &self.discarded.len())
             .finish()
@@ -149,6 +159,22 @@ impl Drafts {
         self.handed.values().any(|handed| handed.scope == *scope)
     }
 
+    /// The text of the sends from `scope` that are out, which the store is to keep
+    /// until the send queue holds them. `None` if none is out.
+    fn held_text(&self, scope: &Scope) -> Option<String> {
+        let mut held: Vec<_> = self
+            .handed
+            .iter()
+            .filter(|(_, handed)| handed.scope == *scope)
+            .collect();
+        held.sort_by_key(|(hand, _)| **hand);
+        let texts: Vec<&str> = held
+            .into_iter()
+            .map(|(_, handed)| handed.text.as_str())
+            .collect();
+        (!texts.is_empty()).then(|| texts.join("\n\n"))
+    }
+
     /// The message `item` is discarded: whether for the first time (its text is put
     /// back then, and only then). The last few are remembered: the timeline shows one
     /// gone well before that many more are discarded.
@@ -174,7 +200,7 @@ pub(super) fn is_slash_command(text: &str) -> bool {
 /// Whether `text` starts with `/` (either a slash command or a `//` literal-slash escape,
 /// both of which only work at the start of the message and keep any aside draft aside
 /// until sent or cancelled).
-fn starts_with_slash(text: &str) -> bool {
+pub(super) fn starts_with_slash(text: &str) -> bool {
     text.trim_start().starts_with('/')
 }
 
@@ -201,9 +227,15 @@ impl App {
             Some(_) => self.attach.stashed(scope),
             None => text,
         };
-        // A saved draft kept aside for a carried slash command is never dropped: while
-        // the command (or an empty composer) stays, store the aside draft; if plain text
-        // somehow sits beside it (e.g. behind an edit), keep both.
+        self.with_aside(scope, text)
+    }
+
+    /// `text`, the unsent text of `scope`, as it is to be stored. A saved draft kept
+    /// aside for a carried slash command is never dropped: while the command (or an
+    /// empty composer) stays, the aside draft is stored; if plain text somehow sits
+    /// beside it (e.g. behind an edit), both are. Also for a conversation that is not
+    /// the open one: what is kept aside stays with it.
+    pub(super) fn with_aside(&self, scope: &Scope, text: &str) -> String {
         if let Some(aside) = self.drafts.aside.get(scope) {
             return if is_slash_command(text)
                 || text.trim().is_empty()
@@ -218,6 +250,25 @@ impl App {
             String::new()
         } else {
             text.to_owned()
+        }
+    }
+
+    /// Puts `text` aside in `scope`, where a command is being written, above what is
+    /// aside there already (it was written first).
+    pub(super) fn put_aside_above(&mut self, scope: &Scope, text: &str) {
+        let aside = self
+            .drafts
+            .aside
+            .entry(scope.clone())
+            .or_insert_with(|| AsideDraft {
+                text: String::new(),
+                marks: Vec::new(),
+            });
+        if aside.text.trim().is_empty() {
+            aside.text = text.to_owned();
+        } else {
+            crate::complete::anchor_marks_in_segment(&aside.text, &mut aside.marks, text.len() + 2);
+            aside.text = format!("{text}\n\n{}", aside.text);
         }
     }
 
@@ -424,6 +475,8 @@ impl App {
                     *last = text;
                     self.drafts.touched = true;
                     self.drafts.changed = Some(Instant::now());
+                    // A new draft: the store gets its first try soon again.
+                    self.drafts.refusals.remove(&scope);
                 }
             }
             // Another conversation: what is in the composer now was not typed just now.
@@ -478,12 +531,17 @@ impl App {
         if same && !self.drafts.unsaved.contains_key(&scope) {
             return;
         }
-        self.drafts.unsaved.remove(&scope);
+        let refused = self.drafts.unsaved.remove(&scope).is_some();
         // Emptied by sending: what was sent stays the stored draft until the send queue
         // holds it (`draft_queued`), so that a failure, a crash or a kill meanwhile
-        // never loses it.
-        if text.is_empty() && self.drafts.holds(&scope) {
-            self.drafts.clear_when_queued.insert(scope);
+        // never loses it. Refused by the store, that is what is written again.
+        if text.is_empty()
+            && let Some(held) = self.drafts.held_text(&scope)
+        {
+            self.drafts.clear_when_queued.insert(scope.clone());
+            if refused {
+                self.write_draft_of(scope, held);
+            }
             return;
         }
         self.drafts.clear_when_queued.remove(&scope);
@@ -525,6 +583,7 @@ impl App {
         }
         let scope = (room_id, thread);
         self.drafts.stored.remove(&scope);
+        *self.drafts.refusals.entry(scope.clone()).or_default() += 1;
         self.drafts.unsaved.insert(scope, Instant::now());
         let tell = self
             .drafts
@@ -539,7 +598,8 @@ impl App {
         }
     }
 
-    /// Writes again, once `wait` has passed, the drafts the store refused. Those of a
+    /// Writes again the drafts the store refused, once enough idle pauses (`wait`
+    /// each) have passed: more after each refusal in a row (`RETRY_PAUSES`). Those of a
     /// room that is gone are let go.
     fn retry_unsaved_drafts(&mut self, wait: Duration) {
         if self.drafts.unsaved.is_empty() {
@@ -550,16 +610,29 @@ impl App {
             .drafts
             .unsaved
             .iter()
-            .filter(|(_, at)| at.elapsed() >= wait)
+            .filter(|(scope, at)| {
+                let refusals = self.drafts.refusals.get(*scope).copied().unwrap_or(1);
+                let pauses = RETRY_PAUSES[refusals.clamp(1, RETRY_PAUSES.len()) - 1];
+                at.elapsed() >= wait.saturating_mul(pauses)
+            })
             .map(|(scope, _)| scope.clone())
             .collect();
         for scope in due {
             if open.as_ref() == Some(&scope) {
                 self.save_draft();
             } else if let Some(text) = self.waiting_draft(&scope) {
-                self.write_draft_of(scope, text);
+                // Emptied by a send that is still out: its text is what the store is
+                // to keep until the send queue holds it, not nothing.
+                match self.drafts.held_text(&scope).filter(|_| text.is_empty()) {
+                    Some(held) => {
+                        self.drafts.clear_when_queued.insert(scope.clone());
+                        self.write_draft_of(scope, held);
+                    }
+                    None => self.write_draft_of(scope, text),
+                }
             } else {
                 self.drafts.unsaved.remove(&scope);
+                self.drafts.refusals.remove(&scope);
             }
         }
     }
@@ -668,22 +741,7 @@ impl App {
                 .merge_stashed_draft(scope.clone(), text.to_owned());
         } else if starts_with_slash(self.composer.text()) {
             // A command is being written: the text waits aside, as a saved draft does.
-            let aside = self
-                .drafts
-                .aside
-                .entry(scope.clone())
-                .or_insert_with(|| AsideDraft {
-                    text: String::new(),
-                    marks: Vec::new(),
-                });
-            if !aside.text.trim().is_empty() {
-                crate::complete::anchor_marks_in_segment(
-                    &aside.text,
-                    &mut aside.marks,
-                    text.len() + 2,
-                );
-            }
-            aside.text = above(&aside.text);
+            self.put_aside_above(scope, text);
         } else if self.composer.text().trim().is_empty() {
             self.composer.set_text(text);
             self.clear_completion_marks();
@@ -741,8 +799,13 @@ impl App {
         if carried {
             self.drafts.carried = None;
         }
-        // Something was saved since the room was opened: that is newer than the answer.
-        if self.drafts.stored.contains_key(&scope) {
+        // Something was saved since the room was opened (also a draft the store refused
+        // since, or one emptied by a send, to be removed from the store once the send
+        // queue holds what was sent): that is newer than the answer.
+        if self.drafts.stored.contains_key(&scope)
+            || self.drafts.unsaved.contains_key(&scope)
+            || self.drafts.clear_when_queued.contains(&scope)
+        {
             return;
         }
         self.drafts.stored.insert(scope.clone(), text.clone());
@@ -863,6 +926,13 @@ impl App {
         threads.dedup();
         self.drafts.stored.retain(|(room, _), _| room != room_id);
         self.drafts.aside.retain(|(room, _), _| room != room_id);
+        // Nothing is written there any more: not again after a refusal, nor emptied
+        // once a send from there is queued.
+        self.drafts.unsaved.retain(|(room, _), _| room != room_id);
+        self.drafts.refusals.retain(|(room, _), _| room != room_id);
+        self.drafts
+            .clear_when_queued
+            .retain(|(room, _)| room != room_id);
         if matches!(&self.drafts.carried, Some((room, _)) if room == room_id) {
             self.drafts.carried = None;
         }
@@ -1481,6 +1551,167 @@ mod tests {
         app.save_idle_draft(Duration::ZERO);
         app.save_idle_draft(Duration::ZERO);
         assert_eq!(saves(&mut commands), Vec::<String>::new());
+    }
+
+    /// The store says it could not keep a conversation's draft.
+    fn refused(app: &mut App, room_id: &str) {
+        app.on_matrix(MatrixEvent::DraftNotSaved {
+            room_id: room_id.to_owned(),
+            thread: None,
+        });
+    }
+
+    /// A draft the store refused while a send from its conversation is out (its text
+    /// is what the store is to keep until the send queue holds it) is written again as
+    /// that text, in the open conversation and in one left meanwhile. Before, the retry
+    /// wrote the emptied composer there, which removed the kept text from the store,
+    /// or nothing here.
+    #[test]
+    fn a_refused_draft_of_a_send_still_out_is_written_again_as_what_was_sent() {
+        for leave in [false, true] {
+            let (mut app, mut commands) = connected();
+            app.on_matrix(stored("!a", ""));
+            type_text(&mut app, "important");
+            app.save_idle_draft(Duration::ZERO);
+            app.on_event(key(KeyCode::Enter));
+            if leave {
+                app.perform(Action::OpenRoom(1));
+            }
+            assert_eq!(saves(&mut commands), ["!a=important"], "{leave}");
+            refused(&mut app, "!a");
+            app.save_idle_draft(Duration::ZERO);
+            assert_eq!(saves(&mut commands), ["!a=important"], "{leave}");
+            // Once the queue holds it, it is no draft any more.
+            queued(&mut app);
+            assert_eq!(saves(&mut commands), ["!a="], "{leave}");
+        }
+    }
+
+    /// A store that keeps refusing a draft is asked again after 5 idle pauses, then 15,
+    /// then every 60; a change to the draft starts again from 5. Before, it was asked
+    /// after every pause (each second), for good.
+    #[test]
+    fn a_draft_the_store_keeps_refusing_is_tried_less_and_less_often() {
+        let scope: Scope = ("!a".to_owned(), None);
+        let ago = |secs: u64| {
+            Instant::now()
+                .checked_sub(Duration::from_secs(secs))
+                .unwrap()
+        };
+        let (mut app, mut commands) = connected();
+        type_text(&mut app, "abc");
+        app.save_idle_draft(Duration::ZERO);
+        assert_eq!(saves(&mut commands), ["!a=abc"]);
+        for (refusal, early, due) in [(1, 4, 6), (2, 14, 16), (3, 59, 61), (4, 59, 61)] {
+            refused(&mut app, "!a");
+            app.drafts.unsaved.insert(scope.clone(), ago(early));
+            app.save_idle_draft(IDLE);
+            assert_eq!(saves(&mut commands), Vec::<String>::new(), "{refusal}");
+            app.drafts.unsaved.insert(scope.clone(), ago(due));
+            app.save_idle_draft(IDLE);
+            assert_eq!(saves(&mut commands), ["!a=abc"], "{refusal}");
+        }
+        type_text(&mut app, "d");
+        app.save_idle_draft(Duration::ZERO);
+        assert_eq!(saves(&mut commands), ["!a=abcd"]);
+        refused(&mut app, "!a");
+        app.drafts.unsaved.insert(scope, ago(6));
+        app.save_idle_draft(IDLE);
+        assert_eq!(saves(&mut commands), ["!a=abcd"]);
+    }
+
+    /// A conversation left while a command was being written there over a saved draft
+    /// (kept aside meanwhile) keeps that draft: written again after a refusal, and with
+    /// text that comes back to it from a send that failed. Before, the command was
+    /// written as its draft, and the text that came back was put above the command.
+    #[test]
+    fn what_is_kept_aside_stays_with_a_conversation_that_was_left() {
+        let scope: Scope = ("!a".to_owned(), None);
+        let (mut app, mut commands) = connected();
+        app.on_matrix(stored("!a", ""));
+        type_text(&mut app, "hello");
+        app.on_event(key(KeyCode::Enter));
+        let send = app.drafts.last_send();
+        app.composer.set_text("/topic foo");
+        app.drafts.aside.insert(
+            scope,
+            AsideDraft {
+                text: "real draft".to_owned(),
+                marks: Vec::new(),
+            },
+        );
+        app.perform(Action::OpenRoom(1));
+        assert_eq!(app.rooms[0].draft, "/topic foo");
+        assert_eq!(saves(&mut commands), ["!a=real draft"]);
+
+        refused(&mut app, "!a");
+        app.save_idle_draft(Duration::ZERO);
+        assert_eq!(saves(&mut commands), ["!a=real draft"]);
+
+        app.on_matrix(MatrixEvent::TextNotSent {
+            send,
+            reason: "Could not send".to_owned(),
+        });
+        assert_eq!(saves(&mut commands), ["!a=hello\n\nreal draft"]);
+        assert_eq!(app.rooms[0].draft, "/topic foo");
+        // Back there, the command is given up: the draft is whole again.
+        app.perform(Action::OpenRoom(0));
+        assert_eq!(app.composer.text(), "/topic foo");
+        app.on_event(key(KeyCode::Esc));
+        assert_eq!(app.composer.text(), "hello\n\nreal draft");
+    }
+
+    /// What the store held when a conversation was first opened, told after the draft
+    /// there was written since (and refused), or emptied by a send not yet queued, is
+    /// older than that and stays out, also of a conversation left meanwhile. Before, it
+    /// came back there, over what the user did.
+    #[test]
+    fn a_late_answer_from_the_store_never_brings_an_older_draft_back() {
+        // Emptied and left; the empty draft is refused.
+        let (mut app, mut commands) = connected();
+        type_text(&mut app, "x");
+        app.on_event(key(KeyCode::Backspace));
+        app.perform(Action::OpenRoom(1));
+        assert_eq!(saves(&mut commands), ["!a="]);
+        refused(&mut app, "!a");
+        app.on_matrix(stored("!a", "old"));
+        assert_eq!(app.rooms[0].draft, "");
+        app.save_idle_draft(Duration::ZERO);
+        assert_eq!(saves(&mut commands), ["!a="]);
+
+        // Sent and left before the store answered.
+        let (mut app, mut commands) = connected();
+        type_text(&mut app, "abc");
+        app.on_event(key(KeyCode::Enter));
+        app.perform(Action::OpenRoom(1));
+        app.on_matrix(stored("!a", "old"));
+        assert_eq!(app.rooms[0].draft, "");
+        queued(&mut app);
+        assert_eq!(saves(&mut commands), ["!a="]);
+    }
+
+    /// A conversation whose room is gone is written to no more: not after a refusal,
+    /// nor emptied once a send from there is queued. Before, that put its draft back
+    /// into the store, and into what the UI thinks is stored.
+    #[test]
+    fn a_room_that_is_gone_gets_no_draft_written_any_more() {
+        let (mut app, mut commands) = connected();
+        app.on_matrix(stored("!a", ""));
+        type_text(&mut app, "abc");
+        app.save_idle_draft(Duration::ZERO);
+        app.on_event(key(KeyCode::Enter));
+        app.perform(Action::OpenRoom(1));
+        refused(&mut app, "!a");
+        let _ = saves(&mut commands);
+        app.on_matrix(MatrixEvent::Rooms(vec![listed("!b")]));
+        assert_eq!(forgotten(&mut commands), ["!a[]"]);
+        app.save_idle_draft(Duration::ZERO);
+        queued(&mut app);
+        assert_eq!(saves(&mut commands), Vec::<String>::new());
+        assert!(app.drafts.stored.is_empty());
+        assert!(app.drafts.unsaved.is_empty());
+        assert!(app.drafts.refusals.is_empty());
+        assert!(app.drafts.clear_when_queued.is_empty());
     }
 
     #[test]

@@ -528,10 +528,12 @@ impl App {
                 _ => self.rooms[index].draft.as_str(),
             },
         };
-        Some(match crate::upload::command_argument(text) {
-            Some(_) => self.attach.stashed(scope).to_owned(),
-            None => text.to_owned(),
-        })
+        let text = match crate::upload::command_argument(text) {
+            Some(_) => self.attach.stashed(scope),
+            None => text,
+        };
+        // With what is kept aside there for a slash command being written.
+        Some(self.with_aside(scope, text))
     }
 
     /// The text of a message that was never sent goes back to a conversation that is
@@ -571,6 +573,13 @@ impl App {
             self.attach
                 .merge_stashed_draft(scope.clone(), text.to_owned());
             return self.attach.stashed(&scope).to_owned();
+        }
+        // A command is being written there: the text waits aside, as in the open one.
+        if super::drafts::starts_with_slash(waiting) {
+            let command = waiting.clone();
+            let scope = (room_id, thread);
+            self.put_aside_above(&scope, text);
+            return self.with_aside(&scope, &command);
         }
         *waiting = above(waiting);
         waiting.clone()
