@@ -649,6 +649,9 @@ pub struct Palette {
     /// Selected message captured when the palette opened, so message actions resolve
     /// against that exact message and refuse if it vanished or changed meanwhile.
     pub message_target: Option<PaletteMessageTarget>,
+    /// Whether `Action::PlayAudio` was offered as "Stop audio" when the palette opened
+    /// (decided alongside its label so choosing it only ever stops playback).
+    pub audio_is_stop: bool,
 }
 
 /// Hand-written: the entries are the names of rooms, spaces and themes; only how
@@ -665,8 +668,15 @@ impl std::fmt::Debug for Palette {
             .field("reveal", &self.reveal)
             .field("pick", &self.pick)
             .field("message_target", &self.message_target)
+            .field("audio_is_stop", &self.audio_is_stop)
             .finish()
     }
+}
+
+/// Whether the palette's `PlayAudio` entry represents "Stop audio" rather than playing
+/// the selected message.
+fn audio_is_stop(audio: AudioCaps) -> bool {
+    audio.active && (audio.selected || !audio.can_play)
 }
 
 impl Palette {
@@ -686,6 +696,7 @@ impl Palette {
             Target::Room(_) | Target::Space(_) | Target::Theme(_) => true,
         });
 
+        let stop_audio = audio_is_stop(ctx.audio);
         let mut palette = Self {
             query: LineEdit::new(),
             entries,
@@ -696,6 +707,7 @@ impl Palette {
             reveal: false,
             pick: None,
             message_target: None,
+            audio_is_stop: stop_audio,
         };
         palette.refilter();
         palette
@@ -748,6 +760,7 @@ impl Palette {
             reveal: false,
             pick: Some(pick),
             message_target: None,
+            audio_is_stop: false,
         };
         palette.refilter();
         palette
@@ -1776,6 +1789,7 @@ fn action_enabled(action: Action, ctx: &PaletteContext) -> bool {
                 && !ctx.chat_closed
                 && !matches!(ctx.compose_mode, ComposeMode::Edit(_))
         }
+        Action::ContextMenu => ctx.focus != Pane::Timeline || sel.has_selection,
         Action::Quit
         | Action::Suspend
         | Action::FocusNext
@@ -1819,7 +1833,6 @@ fn action_enabled(action: Action, ctx: &PaletteContext) -> bool {
         | Action::Setting(_)
         | Action::NewRoom
         | Action::Manage(_)
-        | Action::ContextMenu
         | Action::SidebarTop
         | Action::SidebarBottom
         | Action::ToggleUnread
@@ -1875,13 +1888,11 @@ fn action_meta<'a>(
         Action::Open => (Cow::Borrowed(description), &["view picture"]),
         // Stopping where something plays and `x` would stop it.
         Action::PlayAudio => (
-            Cow::Borrowed(
-                if ctx.audio.active && (ctx.audio.selected || !ctx.audio.can_play) {
-                    "Stop audio"
-                } else {
-                    "Play voice or audio message"
-                },
-            ),
+            Cow::Borrowed(if audio_is_stop(ctx.audio) {
+                "Stop audio"
+            } else {
+                "Play voice or audio message"
+            }),
             &["sound", "voice message", "listen", "stop audio"],
         ),
         Action::PauseAudio => (
@@ -2060,7 +2071,6 @@ fn action_meta<'a>(
         | Action::LeaveRoom
         | Action::InviteUser
         | Action::Manage(_)
-        | Action::ContextMenu
         | Action::ToggleUnread
         | Action::MarkAllRead
         | Action::PinMessage
@@ -2082,6 +2092,14 @@ fn action_meta<'a>(
         | Action::CatchUp
         | Action::ShowCrashNote
         | Action::ApplyUpdate => (Cow::Borrowed(description), &[]),
+        Action::ContextMenu => (
+            if ctx.focus == Pane::Timeline && !ctx.selection.has_selection {
+                Cow::Owned(format!("{description} (no message is selected)"))
+            } else {
+                Cow::Borrowed(description)
+            },
+            &[],
+        ),
         Action::Save => (
             Cow::Borrowed(description),
             &["download original", "download", "save original"],
@@ -3948,5 +3966,69 @@ mod tests {
         assert!(!action_enabled(Action::LeaveRoom, &none));
         assert!(!action_enabled(Action::InviteUser, &none));
         assert!(!action_enabled(Action::CancelCompose, &none));
+    }
+
+    #[test]
+    fn context_menu_is_greyed_on_timeline_without_selection_and_audio_stop_matches_label() {
+        let mut ctx = sample_context();
+        ctx.focus = Pane::Timeline;
+        ctx.selection.has_selection = false;
+        let p = Palette::open(ctx.clone());
+        let menu = p
+            .entries
+            .iter()
+            .find(|e| e.target == Target::Action(Action::ContextMenu))
+            .expect("ContextMenu present");
+        assert!(!menu.enabled);
+        assert!(menu.title.contains("no message is selected"));
+        assert!(!p.audio_is_stop);
+
+        // Selecting a message or focusing another pane re-enables ContextMenu cleanly.
+        let mut selected = ctx.clone();
+        selected.selection.has_selection = true;
+        let p = Palette::open(selected);
+        let menu = p
+            .entries
+            .iter()
+            .find(|e| e.target == Target::Action(Action::ContextMenu))
+            .expect("ContextMenu present");
+        assert!(menu.enabled);
+        assert!(!menu.title.contains("no message is selected"));
+
+        let mut sidebar = ctx.clone();
+        sidebar.focus = Pane::Sidebar;
+        let p = Palette::open(sidebar);
+        let menu = p
+            .entries
+            .iter()
+            .find(|e| e.target == Target::Action(Action::ContextMenu))
+            .expect("ContextMenu present");
+        assert!(menu.enabled);
+
+        // `audio_is_stop` mirrors the "Stop audio" label (active && (selected || !can_play)).
+        let mut playing_no_can_play = ctx.clone();
+        playing_no_can_play.audio.active = true;
+        playing_no_can_play.audio.can_play = false;
+        let p = Palette::open(playing_no_can_play);
+        assert!(p.audio_is_stop);
+        let play = p
+            .entries
+            .iter()
+            .find(|e| e.target == Target::Action(Action::PlayAudio))
+            .expect("PlayAudio present");
+        assert_eq!(play.title, "Stop audio");
+
+        let mut playing_other_can_play = ctx;
+        playing_other_can_play.audio.active = true;
+        playing_other_can_play.audio.can_play = true;
+        playing_other_can_play.audio.selected = false;
+        let p = Palette::open(playing_other_can_play);
+        assert!(!p.audio_is_stop);
+        let play = p
+            .entries
+            .iter()
+            .find(|e| e.target == Target::Action(Action::PlayAudio))
+            .expect("PlayAudio present");
+        assert_eq!(play.title, "Play voice or audio message");
     }
 }

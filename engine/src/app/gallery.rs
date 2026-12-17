@@ -2186,8 +2186,9 @@ mod tests {
         assert!(app.gallery_viewed().is_some());
 
         // Over the gallery viewer: timeline message actions (Delete, Forward, React, Reply,
-        // Transcribe, Translate, PlayAudio) MUST be disabled for both selected text and
-        // selected voice messages, while Save stays enabled!
+        // Transcribe, Translate, PlayAudio, and timeline ContextMenu) MUST all be present
+        // and disabled for both selected text and selected voice messages, while Save stays enabled!
+        app.focus = Pane::Timeline;
         for selected in [text_idx, voice_idx] {
             app.timeline.selected = Some(selected);
             let ctx = app.palette_context();
@@ -2209,15 +2210,24 @@ mod tests {
                 Action::Translate,
                 Action::Transcribe,
                 Action::PlayAudio,
+                Action::ContextMenu,
             ] {
-                if let Some(entry) = palette
+                let entry = palette
                     .entries
                     .iter()
                     .find(|e| e.target == crate::palette::Target::Action(disabled))
-                {
+                    .unwrap_or_else(|| {
+                        panic!("{disabled:?} entry missing from palette (selected={selected})")
+                    });
+                assert!(
+                    !entry.enabled,
+                    "{disabled:?} must be disabled over gallery viewer (selected={selected})"
+                );
+                if disabled == Action::ContextMenu {
                     assert!(
-                        !entry.enabled,
-                        "{disabled:?} must be disabled over gallery viewer (selected={selected})"
+                        entry.title.contains("no message is selected"),
+                        "ContextMenu disabled title should explain why, got {:?}",
+                        entry.title
                     );
                 }
             }
@@ -2229,5 +2239,131 @@ mod tests {
             assert!(save.enabled, "Save must stay enabled over gallery viewer");
             app.on_event(key(KeyCode::Esc));
         }
+    }
+
+    #[test]
+    fn gallery_viewer_palette_stop_audio_stops_playing_and_never_starts_selected_voice() {
+        let mut msgs = held();
+        let mut voice_a = with_file("$voxa", NOON + HOUR * 4, MediaKind::Voice);
+        voice_a.own = true;
+        let mut voice_b = with_file("$voxb", NOON + HOUR * 5, MediaKind::Voice);
+        voice_b.own = true;
+        msgs.push(voice_a);
+        msgs.push(voice_b);
+
+        let (mut app, mut commands) = app_with(msgs);
+        app.set_test_player(crate::audio::Kind::Mpv, std::path::PathBuf::from("/tmp"));
+        let idx_a = app.messages().len() - 2;
+        let idx_b = app.messages().len() - 1;
+
+        let drain_fetch_audio = |rx: &mut UnboundedReceiver<MatrixCmd>| -> usize {
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .filter(|cmd| matches!(cmd, MatrixCmd::FetchAudio { .. }))
+                .count()
+        };
+        let pick_play_audio = |app: &mut App| -> (bool, String) {
+            let (idx, title, is_stop) = match &app.modal {
+                Some(Modal::Palette(palette)) => {
+                    let pos = palette
+                        .filtered
+                        .iter()
+                        .position(|&i| {
+                            palette.entries[i].target
+                                == crate::palette::Target::Action(Action::PlayAudio)
+                        })
+                        .expect("PlayAudio entry present");
+                    let title = palette.entries[palette.filtered[pos]].title.clone();
+                    (pos, title, palette.audio_is_stop)
+                }
+                _ => panic!("palette should be open"),
+            };
+            if let Some(Modal::Palette(palette)) = &mut app.modal {
+                palette.selected = idx;
+            }
+            app.on_event(key(KeyCode::Enter));
+            (is_stop, title)
+        };
+
+        // Start voice A playing, then move timeline selection to voice B and open the
+        // gallery viewer.
+        app.focus = Pane::Timeline;
+        app.timeline.selected = Some(idx_a);
+        app.perform(Action::PlayAudio);
+        assert!(app.audio_active());
+        assert_eq!(drain_fetch_audio(&mut commands), 1);
+        app.timeline.selected = Some(idx_b);
+
+        app.perform(Action::OpenGallery);
+        done(&mut app, 1, None, None);
+        app.on_event(key(KeyCode::Enter));
+        assert!(app.gallery_viewed().is_some());
+
+        // (a) Palette over gallery viewer offers "Stop audio": picking it stops A, sends
+        //     ZERO FetchAudio requests for B, and keeps the gallery viewer open.
+        app.perform(Action::OpenPalette);
+        let (is_stop, title) = pick_play_audio(&mut app);
+        assert!(is_stop);
+        assert_eq!(title, "Stop audio");
+        assert!(!app.audio_active(), "voice A should have stopped");
+        assert_eq!(
+            drain_fetch_audio(&mut commands),
+            0,
+            "Stop audio must never start selected voice B"
+        );
+        assert!(app.gallery_viewed().is_some());
+
+        // (b) Ended-meanwhile case over gallery viewer: voice A plays when the palette
+        //     opens ("Stop audio"), ends before Enter -> says "Nothing is playing" and
+        //     never starts B.
+        app.on_event(key(KeyCode::Esc));
+        app.on_event(key(KeyCode::Esc));
+        app.timeline.selected = Some(idx_a);
+        app.perform(Action::PlayAudio);
+        assert!(app.audio_active());
+        assert_eq!(drain_fetch_audio(&mut commands), 1);
+        app.timeline.selected = Some(idx_b);
+        app.perform(Action::OpenGallery);
+        done(&mut app, 2, None, None);
+        app.on_event(key(KeyCode::Enter));
+        assert!(app.gallery_viewed().is_some());
+
+        app.perform(Action::OpenPalette);
+        // Sound ends while the palette is open.
+        app.stop_audio();
+        let _ = drain_fetch_audio(&mut commands);
+        let (is_stop, title) = pick_play_audio(&mut app);
+        assert!(is_stop);
+        assert_eq!(title, "Stop audio");
+        assert!(!app.audio_active());
+        assert_eq!(drain_fetch_audio(&mut commands), 0);
+        assert_eq!(
+            app.toast.as_ref().map(|(t, _)| t.as_str()),
+            Some("Nothing is playing")
+        );
+
+        // (c) Ended-meanwhile case in the timeline itself (voice A selected and playing
+        //     when palette opens -> ends before Enter): must NOT replay A!
+        app.on_event(key(KeyCode::Esc));
+        app.on_event(key(KeyCode::Esc));
+        app.timeline.selected = Some(idx_a);
+        app.perform(Action::PlayAudio);
+        assert!(app.audio_active());
+        assert_eq!(drain_fetch_audio(&mut commands), 1);
+        app.perform(Action::OpenPalette);
+        app.stop_audio();
+        let _ = drain_fetch_audio(&mut commands);
+        let (is_stop, title) = pick_play_audio(&mut app);
+        assert!(is_stop);
+        assert_eq!(title, "Stop audio");
+        assert!(!app.audio_active());
+        assert_eq!(
+            drain_fetch_audio(&mut commands),
+            0,
+            "Stop audio after playback ended must never replay A"
+        );
+        assert_eq!(
+            app.toast.as_ref().map(|(t, _)| t.as_str()),
+            Some("Nothing is playing")
+        );
     }
 }

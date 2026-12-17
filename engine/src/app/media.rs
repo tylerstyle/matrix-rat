@@ -19,6 +19,7 @@ pub(super) const PALETTE_MESSAGE_CHANGED: &str = "That message changed · open t
 const VIEWER_DELETED: &str = "That message was deleted or changed";
 const VIEWER_LOOKING: &str = "Looking for older pictures…";
 const VIEWER_NO_OLDER: &str = "No older pictures";
+const VIEWER_NO_NEWER: &str = "This is the newest picture";
 const VIEWER_DIG_PAUSED: &str = "No older pictures found further back · ← keeps looking";
 const VIEWER_DIG_NEWER_PAUSED: &str = "Earlier replies not loaded yet · → keeps looking";
 const VIEWER_LOAD_FAILED: &str = "Could not load older messages · ← tries again";
@@ -234,14 +235,6 @@ impl App {
     /// unbridged gap at the thread's stand-in root message.
     fn is_steppable_picture(&self, message: &Message) -> bool {
         timeline_image(message).is_some() && !self.is_unbridged_thread_root(message)
-    }
-
-    /// True when the active thread has a picture stand-in at index 0 whose gap to the
-    /// loaded replies has not yet been bridged by a `Timeline` update.
-    fn has_unbridged_thread_root_picture(&self) -> bool {
-        self.messages()
-            .first()
-            .is_some_and(|m| self.is_unbridged_thread_root(m) && timeline_image(m).is_some())
     }
 
     /// Zero-clone summary of every picture in `messages()` around `current`:
@@ -561,12 +554,13 @@ impl App {
         }
     }
 
-    /// Clears any dig-outcome toast ("Looking…", "No older pictures", or dig pause) when
-    /// a late timeline update actually delivered the target picture.
+    /// Clears any dig-outcome toast ("Looking…", "No older pictures", "This is the newest
+    /// picture", or dig pause) when a step or late timeline update delivers a picture.
     fn clear_dig_toasts(&mut self) {
         if self.toast.as_ref().is_some_and(|(text, _)| {
             text == VIEWER_LOOKING
                 || text == VIEWER_NO_OLDER
+                || text == VIEWER_NO_NEWER
                 || text == VIEWER_DIG_PAUSED
                 || text == VIEWER_DIG_NEWER_PAUSED
         }) {
@@ -817,7 +811,7 @@ impl App {
                         tv.dig_tail = false;
                     }
                     self.clear_looking_toast();
-                    self.show_toast("This is the newest picture");
+                    self.show_toast(VIEWER_NO_NEWER);
                     self.dirty = true;
                 }
                 if let Some(tv) = self.timeline_viewer.as_mut() {
@@ -885,22 +879,16 @@ impl App {
     fn viewer_dig(&mut self, rounds: u8, dir: DigDir, from_load: bool) {
         let can_load = self.viewer_can_paginate_older();
         if !can_load {
-            let waiting_on_root_timeline = from_load && self.has_unbridged_thread_root_picture();
             if let Some(tv) = self.timeline_viewer.as_mut() {
                 tv.digging = 0;
                 tv.dig_dir = dir;
                 tv.dig_tail = from_load;
             }
-            // When `Paginated{reached_start:true}` beat the trailing `Timeline` in a
-            // thread with an unbridged root stand-in, wait for that `Timeline` to bridge
-            // the gap instead of falsely announcing "No older pictures".
-            if !waiting_on_root_timeline {
-                let msg = match dir {
-                    DigDir::Older => VIEWER_NO_OLDER,
-                    DigDir::NewerFromRoot => "This is the newest picture",
-                };
-                self.show_toast(msg);
-            }
+            let msg = match dir {
+                DigDir::Older => VIEWER_NO_OLDER,
+                DigDir::NewerFromRoot => VIEWER_NO_NEWER,
+            };
+            self.show_toast(msg);
             self.dirty = true;
             return;
         }
@@ -1084,7 +1072,7 @@ impl App {
             let msg = if self.timeline.detached && !self.timeline.reached_end {
                 "This is the newest picture in the loaded messages"
             } else {
-                "This is the newest picture"
+                VIEWER_NO_NEWER
             };
             self.show_toast(msg);
             self.dirty = true;
@@ -4014,6 +4002,58 @@ mod tests {
     }
 
     #[test]
+    fn palette_refusal_flag_does_not_suppress_later_redaction_toast() {
+        let mut p1 = picture("p1", named_image("mxc://example.org/p1", "one.png"));
+        p1.own = true;
+        let mut p2 = picture("p2", named_image("mxc://example.org/p2", "two.png"));
+        p2.own = true;
+        let p3 = picture("p3", named_image("mxc://example.org/p3", "three.png"));
+
+        let (mut app, _terminal, mut commands) = app_with(
+            Graphics::halfblocks(),
+            vec![p1.clone(), p2.clone(), p3.clone()],
+        );
+        let generation = app.generation;
+        assert!(app.open_image(1));
+        app.perform(crate::action::Action::OpenPalette);
+
+        // Reset drops p2 outside the loaded window (it stays shown as a picture), then
+        // Delete refuses with PALETTE_MESSAGE_GONE while leaving that toast on screen.
+        app.on_matrix(MatrixEvent::TimelineReset {
+            room_id: "!a".into(),
+            generation,
+        });
+        app.on_matrix(MatrixEvent::Timeline {
+            room_id: "!a".into(),
+            generation,
+            messages: vec![p3.clone()],
+            reached_start: false,
+            detached: None,
+        });
+        run_palette_action(&mut app, crate::action::Action::Delete);
+        assert!(take_redacts(&mut commands).is_empty());
+        assert_eq!(viewer_toast(&app), PALETTE_MESSAGE_GONE);
+
+        // Immediately deliver a redaction Timeline with no intermediate toast: because the
+        // one-shot refusal flag was already consumed when the palette closed, the real
+        // redaction fallback MUST replace the old refusal toast with VIEWER_DELETED.
+        let mut redacted_p2 = text("p2", "Message deleted");
+        redacted_p2.kind = MsgKind::Redacted;
+        app.on_matrix(MatrixEvent::Timeline {
+            room_id: "!a".into(),
+            generation,
+            messages: vec![p1, redacted_p2, p3],
+            reached_start: true,
+            detached: None,
+        });
+        assert_eq!(viewer_toast(&app), VIEWER_DELETED);
+        assert_eq!(
+            app.images.viewer_info().map(|i| i.key.as_str()),
+            Some("mxc://example.org/p1")
+        );
+    }
+
+    #[test]
     fn reset_refill_and_empty_dig_restore_selection_invariant() {
         let mut p1 = picture("p1", named_image("mxc://example.org/p1", "one.png"));
         p1.sent_at = Some(1_000);
@@ -4251,7 +4291,7 @@ mod tests {
             Some("mxc://example.org/r1"),
             "must not jump onto unbridged root stand-in before the trailing Timeline diff"
         );
-        assert_eq!(viewer_toast(&app), VIEWER_LOOKING);
+        assert_eq!(viewer_toast(&app), VIEWER_NO_OLDER);
 
         // Trailing Timeline delivers r0 and bridges the root -> steps straight to r0!
         app.on_matrix(MatrixEvent::Timeline {
@@ -4374,6 +4414,42 @@ mod tests {
             Some("mxc://example.org/root")
         );
         assert_eq!(app.timeline.selected, Some(0));
+
+        // (e) Thread start reported by Paginated{reached_start:true} without ever delivering
+        //     the root item in a Timeline still ends the `←` dig cleanly with "No older pictures".
+        let (mut app, _terminal, mut commands) = app_with(Graphics::halfblocks(), vec![root_pic]);
+        app.open_thread(0);
+        let generation = app.generation;
+        let _ = count_in_thread_paginates(&mut commands);
+        app.on_matrix(MatrixEvent::Timeline {
+            room_id: "!a".into(),
+            generation,
+            messages: vec![r1.clone(), r2.clone()],
+            reached_start: false,
+            detached: None,
+        });
+        assert!(app.open_image(1));
+        app.on_event(key(KeyCode::Left));
+        assert_eq!(count_in_thread_paginates(&mut commands), 1);
+        app.on_matrix(MatrixEvent::Paginated {
+            generation,
+            reached_start: true,
+        });
+        assert_eq!(viewer_toast(&app), VIEWER_NO_OLDER);
+        assert_eq!(
+            app.images.viewer_info().map(|i| i.key.as_str()),
+            Some("mxc://example.org/r1")
+        );
+        // Even if a trailing Timeline arrives with no root item and no older picture,
+        // the viewer stays on r1 with "No older pictures" still reported.
+        app.on_matrix(MatrixEvent::Timeline {
+            room_id: "!a".into(),
+            generation,
+            messages: vec![text("tr0", "older text reply"), r1, r2],
+            reached_start: false,
+            detached: None,
+        });
+        assert_eq!(viewer_toast(&app), VIEWER_NO_OLDER);
     }
 
     #[test]

@@ -330,7 +330,7 @@ impl App {
     }
 
     pub(super) fn run_palette_at(&mut self, filtered_index: usize) {
-        let (entry, pick, message_target) = match &mut self.modal {
+        let (entry, pick, message_target, audio_is_stop) = match &mut self.modal {
             Some(Modal::Palette(palette)) => {
                 let entry = palette.entry_at(filtered_index).cloned();
                 let pick = entry
@@ -338,9 +338,10 @@ impl App {
                     .filter(|e| e.enabled && matches!(e.target, Target::Room(_)))
                     .and_then(|_| palette.pick.take());
                 let message_target = palette.message_target.take();
-                (entry, pick, message_target)
+                let audio_is_stop = palette.audio_is_stop;
+                (entry, pick, message_target, audio_is_stop)
             }
-            _ => (None, None, None),
+            _ => (None, None, None, false),
         };
         let Some(entry) = entry else {
             return;
@@ -351,8 +352,18 @@ impl App {
         // Close before dispatching so actions that open another modal (Settings, Emoji,
         // Verify, Logout confirmation) are not blocked by `self.modal.is_none()`.
         self.modal = None;
+        // An entry labelled "Stop audio" at open time only ever stops playback and never
+        // reads `timeline.selected` or starts another sound.
+        if entry.target == Target::Action(Action::PlayAudio) && audio_is_stop {
+            if self.audio_active() {
+                self.stop_audio();
+            } else {
+                self.show_toast("Nothing is playing");
+                self.dirty = true;
+            }
+            return;
+        }
         let viewer_saves = self.viewer_saves();
-        let audio_active = self.audio_active();
         // Refuse saving or opening a timeline picture that was redacted or edited into
         // non-picture media while the palette was open (keep working if it only left the
         // loaded window after a timeline reset).
@@ -371,7 +382,7 @@ impl App {
         // palette opened (and refuse if none was captured, or if it vanished or changed
         // kind/state meanwhile), never falling through to an unrelated selection.
         if let Target::Action(action) = entry.target
-            && palette_action_targets_message(action, viewer_saves, audio_active, self.focus)
+            && palette_action_targets_message(action, viewer_saves, self.focus)
         {
             let status = match message_target.as_ref() {
                 Some(target) => self.resolve_palette_message_target(target),
@@ -577,7 +588,6 @@ enum TargetStatus {
 fn palette_action_targets_message(
     action: Action,
     viewer_saves: bool,
-    audio_active: bool,
     focus: crate::action::Pane,
 ) -> bool {
     match action {
@@ -601,9 +611,9 @@ fn palette_action_targets_message(
         | Action::Transcribe
         | Action::TranscribeAgain
         | Action::Translate
-        | Action::TranslateAgain => true,
+        | Action::TranslateAgain
+        | Action::PlayAudio => true,
         Action::Save | Action::OpenExternal => !viewer_saves,
-        Action::PlayAudio => !audio_active,
         Action::ContextMenu => focus == crate::action::Pane::Timeline,
         Action::Quit
         | Action::Suspend
