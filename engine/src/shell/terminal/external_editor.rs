@@ -8,13 +8,12 @@
 //! Asked to end meanwhile (`SIGTERM`, `SIGHUP`: a logout, the terminal window closed),
 //! the app passes the signal on to the editor and ends after it ([`end_on_signal`]).
 
-use std::path::Path;
 use std::time::Duration;
 
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::app::App;
-use crate::editor::{Editor, Outcome, Sent};
+use crate::editor::{Editor, Kept, Outcome, Sent};
 use crate::matrix::MatrixEvent;
 use crate::rt;
 pub use crate::shell::held_events::HeldEvents;
@@ -74,11 +73,11 @@ pub async fn end_on_signal<T>(
 /// it (it would be put back the next moment). Otherwise the terminal is taken back;
 /// the screen was cleared, so pictures are sent again when drawn, and the title from
 /// before was put back for the editor, so ours is written again too. With the outcome
-/// comes the folder where a file too long to take was kept, which the user is told
-/// (and nothing else is: it is never logged). True if the app ends.
+/// comes where a file too long to take was kept, which the user is told (and nothing
+/// else is: it is never logged). True if the app ends.
 pub fn back_from_editor<E>(
     app: &mut App,
-    (outcome, kept): (Outcome, Option<&Path>),
+    (outcome, kept): (Outcome, Option<&Kept>),
     asked_to_end: bool,
     take_back: impl FnOnce() -> Result<(), E>,
 ) -> Result<bool, E> {
@@ -98,12 +97,16 @@ pub fn back_from_editor<E>(
     taken_back.map(|()| false)
 }
 
-/// What the user is told of a file too long to take, kept in the folder `kept`.
-fn kept_message(kept: &Path) -> String {
-    format!(
-        "What the editor left is longer than 1 MiB; your draft is as it was. It is kept in {}",
-        kept.display()
-    )
+/// What the user is told of a file too long to take, and where it was kept.
+fn kept_message(kept: &Kept) -> String {
+    let said = "What the editor left is longer than 1 MiB; your draft is as it was.";
+    match kept {
+        Kept::Moved(file) => format!("{said} It is kept in {}", file.display()),
+        Kept::LeftAt(folder) => format!(
+            "{said} It is still in {}; copy it, as that folder may be cleared",
+            folder.display()
+        ),
+    }
 }
 
 /// Waits for `editor` (the external editor, on a thread of its own) and meanwhile takes
@@ -340,16 +343,17 @@ mod tests {
     }
 
     /// Review M4: a file too long to take leaves the draft as it was, and the user is
-    /// told why and where it is kept.
+    /// told why and where it is kept; and if it could not be moved to the profile,
+    /// that too.
     #[test]
     fn the_user_is_told_where_a_file_too_long_is_kept() {
         let mut app = App::demo();
         app.composer.insert("draft");
         let draft = app.composer.text().to_owned();
-        let kept = std::path::Path::new("/run/user/1000/matrix-rat/p-compose/kept-0f");
+        let kept = Kept::Moved("/home/u/.local/share/matrix-rat/p/kept-edits/edit-0f.md".into());
         let ends = back_from_editor(
             &mut app,
-            (Outcome::Failed(Failure::TooLarge), Some(kept)),
+            (Outcome::Failed(Failure::TooLarge), Some(&kept)),
             false,
             || Ok::<(), ()>(()),
         );
@@ -357,7 +361,18 @@ mod tests {
         assert_eq!(app.composer.text(), draft);
         let (toast, _) = app.toast.clone().expect("a toast");
         assert!(toast.contains("longer than 1 MiB"), "{toast}");
-        assert!(toast.contains("kept-0f"), "{toast}");
+        assert!(toast.contains("kept-edits/edit-0f.md"), "{toast}");
+        let left = Kept::LeftAt("/run/user/1000/matrix-rat/p-compose/kept-0f".into());
+        back_from_editor(
+            &mut app,
+            (Outcome::Failed(Failure::TooLarge), Some(&left)),
+            false,
+            || Ok::<(), ()>(()),
+        )
+        .unwrap();
+        let (toast, _) = app.toast.clone().expect("a toast");
+        assert!(toast.contains("may be cleared"), "{toast}");
+        assert!(toast.contains("p-compose/kept-0f"), "{toast}");
     }
 
     /// Without a signal the round trip is the editor's alone.

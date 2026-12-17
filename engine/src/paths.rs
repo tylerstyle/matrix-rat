@@ -107,6 +107,13 @@ impl Paths {
         self.runtime_dir.join(format!("{}-compose", self.profile))
     }
 
+    /// What the external editor left that was too long to take (past 1 MiB): kept for
+    /// the user with the profile's data, never removed by the app. Not in the runtime
+    /// folder, which goes at logout.
+    pub fn kept_edits_dir(&self) -> PathBuf {
+        self.data_dir.join("kept-edits")
+    }
+
     /// The videos converted to be sent, until they went: on disk with the profile's
     /// data (a phone's video can be large, and the runtime folder may live in memory).
     pub fn video_dir(&self) -> PathBuf {

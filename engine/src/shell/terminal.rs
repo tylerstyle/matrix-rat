@@ -972,12 +972,16 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                 // The file goes into a folder of its own in the profile's private folder
                 // (swept at start and at the end), with what the editor puts beside it.
                 let dir = paths.compose_dir();
+                // What is too long to take is kept with the profile's data, not there.
+                let keep_in = paths.kept_edits_dir();
                 let editor = crate::editor::Editor::default();
                 let runner = editor.clone();
                 // A blocking child: the worker, a task of its own, goes on syncing; what it
                 // says meanwhile is held, each snapshot once, and handled when we are back.
                 let task = tokio::task::spawn_blocking(move || {
-                    crate::editor::edit_keeping(&request, &dir, |argv, file| runner.run(argv, file))
+                    crate::editor::edit_keeping(&request, &dir, &keep_in, |argv, file| {
+                        runner.run(argv, file)
+                    })
                 });
                 // Told to end meanwhile (a logout, the terminal window closed), the app
                 // tells the editor and ends after it.
@@ -1004,7 +1008,7 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                 ));
                 let ends = external_editor::back_from_editor(
                     &mut app,
-                    (outcome, kept.as_deref()),
+                    (outcome, kept.as_ref()),
                     asked_to_end,
                     || {
                         absorb_reader_wake();

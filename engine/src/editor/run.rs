@@ -9,7 +9,7 @@
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -24,8 +24,12 @@ pub const MAX_TEXT: u64 = 1024 * 1024;
 const COMPOSE: &str = "compose-";
 /// How they start in the system's temporary folder, shared with others.
 const FALLBACK: &str = "matrix-rat-compose-";
+/// How the files kept for the user (too long to take) start, in the profile's folder
+/// for them.
+const KEPT_FILE: &str = "edit-";
 /// What the folders of an edit whose file was too long to read are named instead, in
-/// the same place: kept for the user, never swept.
+/// the same place, when the file could not be moved to the profile: kept for the
+/// user, never swept.
 const KEPT: &str = "kept-";
 /// The same in the system's temporary folder.
 const FALLBACK_KEPT: &str = "matrix-rat-kept-";
@@ -117,11 +121,22 @@ impl TempFile {
         &self.path
     }
 
-    /// Keeps the file for the user, with its folder, which is renamed in its place so
-    /// that no sweep takes it (owner-only, as it was). Returns the folder. If it cannot
-    /// be renamed it stays as it is, all the same.
-    fn keep(mut self) -> PathBuf {
-        self.kept = true;
+    /// Keeps the file for the user: moved into `keep_in`, where nothing of the app
+    /// removes it, or else left where it is; see [`Kept`].
+    fn keep(mut self, keep_in: &Path) -> Kept {
+        match move_into(&self.path, keep_in) {
+            // Its folder goes as usual, with what else the editor left in it.
+            Ok(file) => Kept::Moved(file),
+            Err(_) => {
+                self.kept = true;
+                Kept::LeftAt(self.rename_in_place())
+            }
+        }
+    }
+
+    /// Renames the file's folder in its place so that no sweep takes it (owner-only, as
+    /// it was), and returns it. One that cannot be renamed stays as it is, all the same.
+    fn rename_in_place(&self) -> PathBuf {
         let name = self
             .own_dir
             .file_name()
@@ -138,6 +153,80 @@ impl TempFile {
         });
         renamed.unwrap_or_else(|| self.own_dir.clone())
     }
+}
+
+/// Where a file too long to take was kept.
+pub enum Kept {
+    /// The file, in the profile's folder for kept edits.
+    Moved(PathBuf),
+    /// The folder the editor had it in: it could not be moved, and the system may clear
+    /// that folder (at logout, or at a restart).
+    LeftAt(PathBuf),
+}
+
+/// Hand-written: no path in `Debug` output.
+impl fmt::Debug for Kept {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Kept::Moved(_) => "Kept::Moved",
+            Kept::LeftAt(_) => "Kept::LeftAt",
+        })
+    }
+}
+
+/// Puts the file `from` into the folder `to` (made, owner-only, if it is not there)
+/// under a name of its own, owner-only, and returns where it is now. In one file
+/// system it is linked there; across two (the runtime folder is often in memory) it is
+/// copied and written through to the disk. `from` itself is left: it goes with its
+/// folder once this succeeded. If anything fails, nothing half-written stays in `to`.
+fn move_into(from: &Path, to: &Path) -> io::Result<PathBuf> {
+    // A link the editor left is not followed.
+    if !fs::symlink_metadata(from)?.file_type().is_file() {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    crate::audio::private_dir(to)?;
+    let mut last = io::Error::from(io::ErrorKind::AlreadyExists);
+    for _ in 0..8 {
+        let target = to.join(format!("{KEPT_FILE}{}.md", crate::audio::random_hex()));
+        // Neither ever replaces a file that is there.
+        let placed = match fs::hard_link(from, &target) {
+            Ok(()) => {
+                // The editor may have written the file anew, with other permissions.
+                let _ = fs::set_permissions(&target, fs::Permissions::from_mode(0o600));
+                Ok(())
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Err(err),
+            // Another file system, or one without links.
+            Err(_) => copy_into(from, &target),
+        };
+        match placed {
+            Ok(()) => {
+                // The new name too is on the disk before the old one goes.
+                let _ = File::open(to).and_then(|dir| dir.sync_all());
+                return Ok(target);
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => last = err,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last)
+}
+
+/// Copies `from` into the new file `target` (owner-only; never one that is there) and
+/// writes it through to the disk. If that fails, the copy is removed.
+fn copy_into(from: &Path, target: &Path) -> io::Result<()> {
+    let mut source = File::open(from)?;
+    let mut copy = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(target)?;
+    let copied = io::copy(&mut source, &mut copy).and_then(|_| copy.sync_all());
+    if copied.is_err() {
+        drop(copy);
+        let _ = fs::remove_file(target);
+    }
+    copied
 }
 
 impl Drop for TempFile {
@@ -308,27 +397,30 @@ pub fn run_command(argv: &[String], file: &Path) -> io::Result<bool> {
 /// The whole round trip: the draft goes into a file in `dir`, `runner` runs the editor
 /// on it (see [`Editor::run`]), and what is left in the file, read up to [`MAX_TEXT`],
 /// is judged. The file is removed, except one longer than that: see [`edit_keeping`],
-/// which the app uses.
+/// which the app uses (here such a file is kept in `dir`'s `kept-edits`).
 #[cfg(test)]
 pub fn edit(
     request: &Request,
     dir: &Path,
     runner: impl FnOnce(&[String], &Path) -> io::Result<bool>,
 ) -> Outcome {
-    edit_keeping(request, dir, runner).0
+    edit_keeping(request, dir, &dir.join("kept-edits"), runner).0
 }
 
 /// What `edit` does, and where a file longer than [`MAX_TEXT`] was kept. Such a file is not
 /// read, and not thrown away or cut either: the draft stays as it was
-/// ([`Failure::TooLarge`]), and the file stays with its folder, renamed so that no
-/// sweep takes it; the user is told where. An editor that could not be started left
-/// nothing to read. One that ended with an error (or was killed) did: what it saved
-/// may be all there is of what was written (C3-7).
+/// ([`Failure::TooLarge`]), and the file is moved into `keep_in` (the profile's
+/// [`kept_edits_dir`](crate::paths::Paths::kept_edits_dir)), which the app never
+/// empties; if it cannot be, it stays with its folder, renamed so that no sweep takes
+/// it. The user is told where. An editor that could not be started left nothing to
+/// read. One that ended with an error (or was killed) did: what it saved may be all
+/// there is of what was written (C3-7).
 pub fn edit_keeping(
     request: &Request,
     dir: &Path,
+    keep_in: &Path,
     runner: impl FnOnce(&[String], &Path) -> io::Result<bool>,
-) -> (Outcome, Option<PathBuf>) {
+) -> (Outcome, Option<Kept>) {
     let Ok(file) = TempFile::create(dir, &request.text) else {
         return (Outcome::Failed(Failure::TempFile), None);
     };
@@ -341,7 +433,7 @@ pub fn edit_keeping(
         .as_ref()
         .is_err_and(|err| err.kind() == io::ErrorKind::FileTooLarge)
     {
-        return (Outcome::Failed(Failure::TooLarge), Some(file.keep()));
+        return (Outcome::Failed(Failure::TooLarge), Some(file.keep(keep_in)));
     }
     drop(file);
     (decide(&request.text, ran, left), None)
@@ -349,8 +441,6 @@ pub fn edit_keeping(
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
-
     use super::*;
 
     /// A fresh empty directory for one test, removed at its end.
@@ -545,55 +635,118 @@ mod tests {
         fs::remove_file(&file).unwrap();
     }
 
-    /// Review M4: a file grown past the limit is refused with a reason of its own, and
-    /// kept, whole, with its folder renamed so that the sweep does not take it; the
-    /// draft stays as it was. Before, it was thrown away, and the reason given was
-    /// that it could not be read.
+    /// Review M4: a file grown past the limit is refused with a reason of its own,
+    /// and kept, whole and owner-only, in the profile's folder for that, which outlives
+    /// a logout and a restart (the runtime folder and the system's temporary one do
+    /// not); the draft stays as it was. Before, it was thrown away, and the reason
+    /// given was that it could not be read.
     #[test]
-    fn a_file_grown_past_the_limit_is_kept_and_said_so() {
+    fn a_file_grown_past_the_limit_is_kept_with_the_profile() {
         let dir = Dir::new("kept");
+        let keep_in = dir.0.join("data").join("kept-edits");
         let request = Request {
             argv: grow(MAX_TEXT + 1),
             text: "draft".to_owned(),
         };
-        let (outcome, kept) = edit_keeping(&request, &dir.0, run_command);
+        let compose = dir.0.join("compose");
+        let (outcome, kept) = edit_keeping(&request, &compose, &keep_in, run_command);
         assert_eq!(outcome, Outcome::Failed(Failure::TooLarge));
-        let kept = kept.expect("where it is kept");
-        assert_eq!(kept.parent(), Some(dir.0.as_path()));
+        let Some(Kept::Moved(file)) = kept else {
+            panic!("moved to the profile");
+        };
+        assert_eq!(file.parent(), Some(keep_in.as_path()));
         assert!(
-            kept.file_name()
+            file.file_name()
                 .unwrap()
                 .to_string_lossy()
-                .starts_with(KEPT)
+                .starts_with(KEPT_FILE)
         );
-        let file = kept.join(FILE_NAME);
         assert_eq!(fs::metadata(&file).unwrap().len(), MAX_TEXT + 1);
         assert_eq!(
-            fs::metadata(&kept).unwrap().permissions().mode() & 0o777,
+            fs::metadata(&keep_in).unwrap().permissions().mode() & 0o777,
             0o700
         );
         assert_eq!(
             fs::metadata(&file).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        remove_leftovers(&dir.0);
-        assert!(file.exists(), "not swept");
+        // Nothing stays where the editor had it.
+        assert_eq!(fs::read_dir(&compose).unwrap().count(), 0);
         assert!(Failure::TooLarge.message().contains("1 MiB"));
-        // In the system's temporary folder, the same.
+        // From the system's temporary folder, the same; and the one kept before stays.
         let blocker = dir.0.join("blocker");
         fs::write(&blocker, "").unwrap();
-        let (outcome, kept) = edit_keeping(&request, &blocker.join("sub"), run_command);
+        let (outcome, kept) = edit_keeping(&request, &blocker.join("sub"), &keep_in, run_command);
         assert_eq!(outcome, Outcome::Failed(Failure::TooLarge));
-        let kept = kept.unwrap();
-        assert!(kept.starts_with(std::env::temp_dir()));
+        assert!(matches!(kept, Some(Kept::Moved(_))));
+        assert_eq!(fs::read_dir(&keep_in).unwrap().count(), 2);
+        assert!(file.exists());
+    }
+
+    /// Review M4: a file that cannot be moved to the profile is left where the editor
+    /// had it, its folder renamed so that the sweep does not take it, and the user is
+    /// told so. It is never lost.
+    #[test]
+    fn a_file_that_cannot_be_moved_is_left_where_it_is() {
+        let dir = Dir::new("kept-left");
+        let in_the_way = dir.0.join("in-the-way");
+        fs::write(&in_the_way, "").unwrap();
+        let request = Request {
+            argv: grow(MAX_TEXT + 1),
+            text: "draft".to_owned(),
+        };
+        let compose = dir.0.join("compose");
+        let (outcome, kept) = edit_keeping(&request, &compose, &in_the_way, run_command);
+        assert_eq!(outcome, Outcome::Failed(Failure::TooLarge));
+        let Some(Kept::LeftAt(folder)) = kept else {
+            panic!("left where it was");
+        };
+        assert_eq!(folder.parent(), Some(compose.as_path()));
         assert!(
-            kept.file_name()
+            folder
+                .file_name()
                 .unwrap()
                 .to_string_lossy()
-                .starts_with(FALLBACK_KEPT)
+                .starts_with(KEPT)
         );
-        assert!(kept.join(FILE_NAME).exists());
-        fs::remove_dir_all(&kept).unwrap();
+        let file = folder.join(FILE_NAME);
+        assert_eq!(fs::metadata(&file).unwrap().len(), MAX_TEXT + 1);
+        remove_leftovers(&compose);
+        assert!(file.exists(), "not swept");
+        assert_eq!(format!("{:?}", Kept::LeftAt(folder)), "Kept::LeftAt");
+    }
+
+    /// Review M4: across file systems the file is copied, whole and written through;
+    /// a copy that fails leaves nothing half-written, and a file that is there is
+    /// never replaced.
+    #[test]
+    fn a_copy_is_whole_or_not_there() {
+        let dir = Dir::new("kept-copy");
+        let from = dir.0.join("from");
+        fs::write(&from, vec![b'a'; 3 << 20]).unwrap();
+        let target = dir.0.join("target");
+        copy_into(&from, &target).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), fs::read(&from).unwrap());
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        // There already: refused, and left as it is.
+        fs::write(&target, "mine").unwrap();
+        assert_eq!(
+            copy_into(&from, &target).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"mine");
+        // A source that cannot be read (a folder): nothing stays.
+        let broken = dir.0.join("broken");
+        assert!(copy_into(&dir.0, &broken).is_err());
+        assert!(!broken.exists());
+        // And a link the editor left is not followed.
+        let link = dir.0.join("link");
+        std::os::unix::fs::symlink(&from, &link).unwrap();
+        assert!(move_into(&link, &dir.0.join("keep")).is_err());
+        assert!(!dir.0.join("keep").exists());
     }
 
     /// Review M4: an editor that could not be started left nothing to read, and what
@@ -606,12 +759,13 @@ mod tests {
             argv: vec!["editor".to_owned()],
             text: "draft".to_owned(),
         };
-        let (outcome, kept) = edit_keeping(&request, &dir.0, |_, file| {
-            fs::write(file, vec![b'a'; MAX_TEXT as usize + 1])?;
-            Err(io::Error::from(io::ErrorKind::NotFound))
-        });
+        let (outcome, kept) =
+            edit_keeping(&request, &dir.0, &dir.0.join("kept-edits"), |_, file| {
+                fs::write(file, vec![b'a'; MAX_TEXT as usize + 1])?;
+                Err(io::Error::from(io::ErrorKind::NotFound))
+            });
         assert_eq!(outcome, Outcome::Failed(Failure::Launch));
-        assert_eq!(kept, None);
+        assert!(kept.is_none());
         assert_eq!(dir.files(), 0);
     }
 
