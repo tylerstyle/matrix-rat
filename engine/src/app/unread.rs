@@ -1498,8 +1498,12 @@ mod tests {
         assert_eq!(sent(&mut commands), Vec::<String>::new());
         app.composer.set_text("hello");
         app.perform(Action::Send);
-        // The stored draft stays until the send queue holds the message.
-        assert_eq!(sent(&mut commands), ["Send(!a)", "SetUnread(!a, false)"]);
+        // Stored before it goes, and it stays the stored draft until the send queue
+        // holds the message.
+        assert_eq!(
+            sent(&mut commands),
+            ["SaveDraft(!a, 5 bytes)", "Send(!a)", "SetUnread(!a, false)"]
+        );
         assert!(!app.rooms[0].shows_unread());
 
         // The same entry marks a room that shows as unread as read.

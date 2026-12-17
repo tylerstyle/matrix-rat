@@ -3917,16 +3917,13 @@ impl App {
                     None => return self.show_toast("That message cannot be edited"),
                 },
             };
+            let mut handed = false;
             if matches!(command, MatrixCmd::Send { .. })
                 && let Some(scope) = self.attach_scope()
             {
                 let text = self.composer.text().to_owned();
                 self.hand_draft(drafts::Hand::Text(send), scope, text);
-            }
-            self.send_matrix(command);
-            // Whoever writes in a room has read it.
-            if let Some(open) = self.open_index() {
-                self.clear_marked_unread(open);
+                handed = true;
             }
             self.composer.take();
             self.clear_completion_marks();
@@ -3938,6 +3935,18 @@ impl App {
                 self.note_draft();
             } else {
                 self.forget_sent_draft();
+            }
+            // Stored before it goes, if it is not yet (typed within the pause before a
+            // draft is stored), as the caption of files is: until the send queue holds
+            // it, it is the draft, above what is left. Before the send, so that the store
+            // never has it after the send queue does.
+            if handed {
+                self.save_draft();
+            }
+            self.send_matrix(command);
+            // Whoever writes in a room has read it.
+            if let Some(open) = self.open_index() {
+                self.clear_marked_unread(open);
             }
             self.compose_mode = ComposeMode::Normal;
             if self.timeline.detached {
@@ -11133,13 +11142,19 @@ mod tests {
         type_text(&mut app, "x");
         app.on_event(key(KeyCode::Enter));
         let seen = drain(&mut commands);
-        // The stored draft stays until the send queue holds the message.
+        // Stored before it goes, and it stays the stored draft until the send queue
+        // holds the message.
         assert_eq!(
-            seen[seen.len() - 2..],
-            ["Send(!b)", "Typing(!b, false)"],
+            seen[seen.len() - 3..],
+            ["SaveDraft(!b, 1 bytes)", "Send(!b)", "Typing(!b, false)"],
             "{seen:?}"
         );
-        assert!(!seen.iter().any(|seen| seen.starts_with("SaveDraft")));
+        assert_eq!(
+            seen.iter()
+                .filter(|seen| seen.starts_with("SaveDraft"))
+                .count(),
+            1
+        );
 
         // A failed message offers retry on Enter and discard on Delete.
         let mut failed = remote("9", "me", "did not go");

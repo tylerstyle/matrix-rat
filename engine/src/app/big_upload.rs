@@ -1501,6 +1501,68 @@ mod tests {
         assert_eq!(draft_saves(&commands(&mut receiver)), ["!a=A\n\nbtw"]);
     }
 
+    /// While the caption of a big upload is held as the draft, what is written meanwhile
+    /// in its conversation is stored below it, not instead of it: after a pause in typing,
+    /// and when the page hides. A message sent meanwhile is stored with it until the send
+    /// queue holds the message, then the caption alone again. Before, anything written
+    /// there replaced the caption in the store, and a message sent meanwhile stayed the
+    /// stored draft until the upload ended: a page closed meanwhile lost the caption, and
+    /// brought the message back, to be sent twice.
+    #[test]
+    fn what_is_written_beside_a_big_uploads_caption_is_stored_below_it() {
+        let (mut app, mut receiver) = connected();
+        timeline(&mut app, vec![remote("one")]);
+        app.on_files(vec![big("film.mp4")]);
+        type_text(&mut app, "A");
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(draft_saves(&commands(&mut receiver)), ["!a=A"]);
+        type_text(&mut app, "B");
+        app.save_idle_draft(std::time::Duration::ZERO);
+        assert_eq!(draft_saves(&commands(&mut receiver)), ["!a=A\n\nB"]);
+        type_text(&mut app, "C");
+        app.flush_draft();
+        assert_eq!(draft_saves(&commands(&mut receiver)), ["!a=A\n\nBC"]);
+        // Sent: stored so already, until the send queue holds it.
+        key(&mut app, KeyCode::Enter);
+        assert!(app.composer.is_empty());
+        assert_eq!(draft_saves(&commands(&mut receiver)), Vec::<String>::new());
+        app.on_matrix(MatrixEvent::TextQueued(app.drafts.last_send()));
+        assert_eq!(draft_saves(&commands(&mut receiver)), ["!a=A"]);
+        // The film is in the send queue too: nothing is held any more.
+        app.on_matrix(update(1, 1, BigUploadState::Sent));
+        assert_eq!(draft_saves(&commands(&mut receiver)), ["!a="]);
+    }
+
+    /// The same for the caption of files waiting behind a big upload: what is written
+    /// meanwhile is stored below it, and a message sent meanwhile only until the send
+    /// queue holds it.
+    #[test]
+    fn what_is_written_beside_a_waiting_files_caption_is_stored_below_it() {
+        let (mut app, mut receiver) = connected();
+        timeline(&mut app, vec![remote("one")]);
+        app.on_files(vec![big("film.mp4")]);
+        key(&mut app, KeyCode::Enter);
+        commands(&mut receiver);
+        app.on_files(vec![small("photo.png")]);
+        type_text(&mut app, "A");
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(draft_saves(&commands(&mut receiver)), ["!a=A"]);
+        type_text(&mut app, "btw");
+        app.save_idle_draft(std::time::Duration::ZERO);
+        assert_eq!(draft_saves(&commands(&mut receiver)), ["!a=A\n\nbtw"]);
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(draft_saves(&commands(&mut receiver)), Vec::<String>::new());
+        app.on_matrix(MatrixEvent::TextQueued(app.drafts.last_send()));
+        assert_eq!(draft_saves(&commands(&mut receiver)), ["!a=A"]);
+        // The film is in the send queue: the photo goes, its caption stored until the
+        // send queue holds it too.
+        app.on_matrix(update(1, 1, BigUploadState::Sent));
+        let sent = commands(&mut receiver);
+        assert_eq!(draft_saves(&sent), Vec::<String>::new());
+        app.on_matrix(MatrixEvent::FilesSent(file_sends(&sent)[0]));
+        assert_eq!(draft_saves(&commands(&mut receiver)), ["!a="]);
+    }
+
     /// In a room that is not encrypted, small files go through the send queue first with
     /// the caption, and big uploads follow one at a time in pick order once the send
     /// queue confirms the preceding files (`H3-1`, `H3-2`).

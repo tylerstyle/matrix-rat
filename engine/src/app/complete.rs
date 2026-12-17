@@ -1025,7 +1025,12 @@ mod tests {
         app.on_event(key(KeyCode::Enter));
         let thread_cmd = std::iter::from_fn(|| commands.try_recv().ok())
             .find_map(|c| match c {
-                MatrixCmd::InThread { command, .. } => Some(*command),
+                // The draft is stored in the thread before the message goes.
+                MatrixCmd::InThread { command, .. }
+                    if matches!(*command, MatrixCmd::Send { .. }) =>
+                {
+                    Some(*command)
+                }
                 _ => None,
             })
             .expect("expected InThread Send");

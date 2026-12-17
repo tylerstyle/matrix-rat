@@ -2179,9 +2179,10 @@ mod tests {
             (sent, saved)
         };
 
+        // Stored before it goes (it was typed a moment ago).
         send_text(&mut app, "hello");
         let (sent, saved) = drafts_saved(&mut commands);
-        assert!(saved.is_empty(), "{saved:?}");
+        assert_eq!(saved, ["hello"]);
         assert!(app.texts_out());
         let (worker, mut events) = tokio::sync::mpsc::unbounded_channel();
         worker
@@ -2207,10 +2208,9 @@ mod tests {
         super::wait_for_text_answers(&mut app, &mut held, &mut events, Duration::from_secs(1))
             .await;
         assert!(!app.texts_out());
-        // Taken from the held events. Nothing more is written: the store has the empty
-        // draft since the first answer.
+        // Taken from the held events, and the draft emptied.
         assert!(held.is_empty());
-        assert!(drafts_saved(&mut commands).1.is_empty());
+        assert_eq!(drafts_saved(&mut commands).1, [String::new()]);
     }
 
     /// A logout held when the app closes (it came while the external editor had the
