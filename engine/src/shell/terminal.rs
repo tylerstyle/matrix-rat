@@ -1206,14 +1206,17 @@ async fn remove_pending_drafts_bounded(path: &std::path::Path) {
 /// Writes any unsaved offline drafts at quit via `storage::write_whole` inside a bounded
 /// blocking step so a stuck data directory cannot hang shutdown.
 async fn persist_pending_drafts_on_quit(app: &mut App, path: &std::path::Path) {
-    let Some(payload) = app.take_unsaved_drafts_for_quit() else {
-        return;
-    };
+    let payload = app.take_unsaved_drafts_for_quit();
     let write_path = path.to_path_buf();
     let _ = rt::timeout(
         PENDING_DRAFTS_IO_TIMEOUT,
         tokio::task::spawn_blocking(move || {
-            crate::app::write_pending_drafts(&write_path, &payload);
+            if let Some(payload) = payload {
+                crate::app::write_pending_drafts(&write_path, &payload);
+            }
+            // Cut-off write halves go after this write, never during it: a write that
+            // outlives the timeout keeps its half until it renames it.
+            crate::storage::remove_written_halves(&write_path);
         }),
     )
     .await;
@@ -1384,8 +1387,16 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
             crate::files::remove_leftovers(&downloads);
         }));
         // Sweep cut-off `pending-drafts.json.<pid>-<n>.new` write halves without
-        // touching `pending-drafts.json` itself (safe for profiles held as newer).
-        crate::storage::remove_written_halves(&paths.pending_drafts_file());
+        // touching `pending-drafts.json` itself (safe for profiles held as newer),
+        // bounded: a hung data folder does not hold the start.
+        let drafts_file = paths.pending_drafts_file();
+        let _ = rt::timeout(
+            PENDING_DRAFTS_IO_TIMEOUT,
+            tokio::task::spawn_blocking(move || {
+                crate::storage::remove_written_halves(&drafts_file);
+            }),
+        )
+        .await;
     }
     app.set_audio_dir(paths.audio_dir());
     // The demo keeps no notes in a file, as it writes no settings. Offline drafts from a
@@ -1864,11 +1875,6 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     crate::transcode::remove_leftovers(&paths.video_dir());
     crate::clipboard::remove_leftovers(&paths.compose_dir());
     crate::editor::remove_leftovers(&paths.compose_dir());
-    if !demo {
-        // Sweep cut-off `pending-drafts.json.<pid>-<n>.new` write halves without
-        // touching `pending-drafts.json` itself (safe for profiles held as newer).
-        crate::storage::remove_written_halves(&paths.pending_drafts_file());
-    }
     outcome
 }
 
@@ -3787,6 +3793,79 @@ mod tests {
             "quit wait on stuck dying Client must remain bounded"
         );
         drop(stuck_client);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The quit write sweeps cut-off write halves itself, once it has written (and also
+    /// when it has nothing to write): a sweep after a timed-out write could take the half
+    /// of a write still running.
+    #[tokio::test]
+    async fn the_quit_write_sweeps_cut_off_halves_after_writing() {
+        use super::{App, Config};
+        use crate::matrix::{MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
+
+        let dir = std::env::temp_dir().join(format!(
+            "matrix-rat-pending-drafts-quit-halves-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("pending-drafts.json");
+        let half = dir.join("pending-drafts.json.99999-0.new");
+
+        // Nothing to write: the half still goes.
+        std::fs::write(&half, b"half-written-secret").unwrap();
+        let mut idle = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            None,
+            crate::theme::ColorScheme::Dark,
+        );
+        super::persist_pending_drafts_on_quit(&mut idle, &file).await;
+        assert!(!half.exists());
+        assert!(!file.exists());
+
+        // A draft to write: written, and the half gone.
+        std::fs::write(&half, b"half-written-secret").unwrap();
+        let (handle, _commands) = MatrixHandle::for_test();
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(handle),
+            crate::theme::ColorScheme::Dark,
+        );
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        app.on_matrix(MatrixEvent::Rooms(vec![RoomSummary {
+            id: "!a:x".to_owned(),
+            name: "Room A".to_owned(),
+            category: RoomCategory::Room,
+            notifications: 0,
+            preview: None,
+            server_notifications: 0,
+            mention: false,
+            mentions: 0,
+            unread: false,
+            marked_unread: false,
+            avatar: None,
+            alias: None,
+            direct: false,
+            muted: false,
+            encrypted: true,
+            call_participants: 0,
+            lineage: Default::default(),
+        }]));
+        app.on_worker_crashed(false);
+        app.composer.set_text("offline text");
+        super::persist_pending_drafts_on_quit(&mut app, &file).await;
+        assert!(!half.exists());
+        assert!(matches!(
+            crate::app::load_pending_drafts_for_user(&file, "@alice:x"),
+            crate::app::PendingDraftsLoad::Ready(drafts) if drafts.len() == 1
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
