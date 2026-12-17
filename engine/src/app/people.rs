@@ -1434,12 +1434,13 @@ impl App {
             return;
         }
         if let Some(Modal::OwnProfile(form)) = &mut self.modal {
-            form.busy = Some("Preparing picture…");
+            form.busy = Some("Checking picture…");
         }
         let id = self.fs_queries.alloc_id();
         self.fs_queries.avatar_prepare = Some(super::fs_query::PendingAvatarPrepare {
             id,
             started_at: crate::time::Instant::now(),
+            decoding_since: None,
             modal_gen: self.modal_gen,
             target: super::fs_query::PathFieldTarget::OwnAvatar,
             room_id: None,

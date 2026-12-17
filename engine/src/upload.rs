@@ -64,6 +64,8 @@ use crate::images::{MAX_DECODE_ALLOC, MAX_DECODE_SIDE, human_size_down, human_si
 use crate::movie::Movie;
 use crate::text::sanitize_line;
 
+#[cfg(not(target_family = "wasm"))]
+pub use disk::{candidate_command_paths, candidate_complete_dir, candidate_dropped_paths};
 pub use disk::{
     check, command_files, complete, dropped_files, looks_like_dropped_paths, prepare, prepare_as,
 };

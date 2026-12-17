@@ -131,6 +131,82 @@ pub fn looks_like_dropped_paths(text: &str) -> bool {
     all_paths(&word_refs)
 }
 
+/// Pure syntactic extraction of candidate paths from a pasted drop string, without
+/// touching the filesystem (used for mount-key tracking before starting a query).
+pub fn candidate_dropped_paths(text: &str) -> Vec<PathBuf> {
+    let text = text.trim();
+    if text.is_empty() || text.len() > MAX_DROP_TEXT || text.contains('\0') {
+        return Vec::new();
+    }
+    let collect = |words: &[&str]| {
+        let mut out = Vec::new();
+        for word in words.iter().take(MAX_DROP_FILES) {
+            if let Some(path) = dropped_path(word)
+                && !out.contains(&path)
+            {
+                out.push(path);
+            }
+        }
+        out
+    };
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let from_lines = collect(&lines);
+    if !from_lines.is_empty() && from_lines.len() == lines.len().min(MAX_DROP_FILES) {
+        return from_lines;
+    }
+    let Some(words) = shell_words(text) else {
+        return from_lines;
+    };
+    let word_refs: Vec<&str> = words.iter().map(String::as_str).collect();
+    let from_words = collect(&word_refs);
+    if !from_words.is_empty() {
+        from_words
+    } else {
+        from_lines
+    }
+}
+
+/// Pure syntactic extraction of candidate paths from an `/upload` or avatar path string,
+/// without touching the filesystem.
+pub fn candidate_command_paths(argument: &str) -> Vec<PathBuf> {
+    let argument = argument.trim();
+    if argument.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec![typed_path(argument)];
+    if let Some(words) = shell_words(argument) {
+        for word in words.iter().take(MAX_DROP_FILES) {
+            let path = typed_path(word);
+            if !out.contains(&path) {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
+/// Pure syntactic extraction of the folder `complete(typed)` will list, without touching disk.
+pub fn candidate_complete_dir(typed: &str) -> PathBuf {
+    if typed == "~" {
+        return home();
+    }
+    match typed.rfind('/') {
+        Some(slash) => {
+            let (folder, _) = typed.split_at(slash + 1);
+            if folder.is_empty() {
+                PathBuf::from(".")
+            } else {
+                expand(folder)
+            }
+        }
+        None => PathBuf::from("."),
+    }
+}
+
 /// The files a paste stands for, if it consists of nothing but the paths of existing
 /// files: what a terminal types when files are dropped on it (one per line or
 /// separated by spaces, plain, quoted, backslash-escaped or as `file://` addresses).

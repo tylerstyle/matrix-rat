@@ -285,13 +285,31 @@ impl Uploads {
                 let mut reply_to = reply_to;
                 for (n, file) in files.into_iter().enumerate() {
                     #[cfg(not(target_family = "wasm"))]
-                    let ready = {
-                        let prepare = Arc::clone(&prepare);
-                        tokio::task::spawn_blocking(move || prepare(file, limit)).await
+                    let ready = match &file.source {
+                        Source::Path(path) => {
+                            let path = path.clone();
+                            let prepare = Arc::clone(&prepare);
+                            crate::user_fs::run_user_path_read(
+                                path,
+                                Duration::from_secs(30),
+                                move || prepare(file, limit),
+                            )
+                            .await
+                            .map_err(|err| err.user_message().to_owned())
+                        }
+                        Source::Bytes { .. } | Source::Picked(_) => {
+                            let prepare = Arc::clone(&prepare);
+                            tokio::task::spawn_blocking(move || prepare(file, limit))
+                                .await
+                                .map_err(|err| {
+                                    tracing::warn!(why = %logsafe::kind(&err), "preparing a file for sending failed");
+                                    "Could not send the file".to_owned()
+                                })
+                        }
                     };
                     // The browser has the page's thread only: the work is done in place.
                     #[cfg(target_family = "wasm")]
-                    let ready = Ok::<_, rt::JoinError>(prepare(file, limit));
+                    let ready = Ok::<_, String>(prepare(file, limit));
                     let outcome = match ready {
                         Ok(Ok((told, source, mime, mut config))) => {
                             // Only ever with the first file.
@@ -312,10 +330,7 @@ impl Uploads {
                             tracing::warn!("a file could not be prepared for sending");
                             Err(short(&reason))
                         }
-                        Err(err) => {
-                            tracing::warn!(why = %logsafe::kind(&err), "preparing a file for sending failed");
-                            Err("Could not send the file".to_owned())
-                        }
+                        Err(reason) => Err(reason),
                     };
                     match outcome {
                         Ok(()) => {}

@@ -3544,7 +3544,7 @@ impl App {
             return;
         }
         if let Some(Modal::RoomInfo(info)) = &mut self.modal {
-            info.busy = Some("Preparing picture…");
+            info.busy = Some("Checking picture…");
             if let Some(SettingSubview::Picture { error, notice, .. }) = &mut info.setting_view {
                 *error = None;
                 *notice = None;
@@ -3554,6 +3554,7 @@ impl App {
         self.fs_queries.avatar_prepare = Some(super::fs_query::PendingAvatarPrepare {
             id,
             started_at: Instant::now(),
+            decoding_since: None,
             modal_gen: self.modal_gen,
             target: super::fs_query::PathFieldTarget::RoomPicture,
             room_id: Some(room_id),

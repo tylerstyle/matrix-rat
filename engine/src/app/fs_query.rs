@@ -64,22 +64,13 @@ pub enum FsKindKey {
 }
 
 impl FsKindKey {
-    /// Time after which a running thread on this lane is considered hung (`Pass B N5`, `N7`).
+    /// Initial time after which a running thread on this lane is considered hung
+    /// (for `AvatarPrepare`, covers open/stat; once open succeeds and decode begins,
+    /// the runner switches the lane to [`AVATAR_PREPARE_TIMEOUT`]).
     #[cfg(not(target_family = "wasm"))]
     pub const fn timeout(self) -> Duration {
-        match self {
-            Self::AvatarPrepare => AVATAR_PREPARE_TIMEOUT,
-            Self::UploadComplete
-            | Self::UploadCommand
-            | Self::SendAttachmentsCheck
-            | Self::DefaultExportPath
-            | Self::ExportStat
-            | Self::ImportStat
-            | Self::PathFieldComplete
-            | Self::DropSingleFile
-            | Self::PastePaths
-            | Self::CheckSavedFile => FS_QUERY_TIMEOUT,
-        }
+        let _ = self;
+        FS_QUERY_TIMEOUT
     }
 }
 
@@ -262,6 +253,17 @@ pub(super) enum FsReplyKind {
         raw: String,
         result: Result<PathBuf, String>,
     },
+    /// Sent once an `AvatarPrepare` query finished open/stat on disk and began decoding
+    /// the image, switching the UI from `"Checking picture…"` (2 s) to `"Preparing picture…"`
+    /// (`AVATAR_PREPARE_TIMEOUT`, 15 s).
+    #[cfg_attr(
+        target_family = "wasm",
+        expect(
+            dead_code,
+            reason = "only constructed by native detached-thread progress updates"
+        )
+    )]
+    AvatarDecoding,
     DropSingleFile {
         target: DropFileTarget,
         first_line: String,
@@ -315,6 +317,7 @@ impl FsReplyKind {
             Self::ImportStat { .. } => "ImportStat",
             Self::PathFieldComplete { .. } => "PathFieldComplete",
             Self::AvatarPrepare { .. } => "AvatarPrepare",
+            Self::AvatarDecoding => "AvatarDecoding",
             Self::DropSingleFile { .. } => "DropSingleFile",
             Self::PastePaths { .. } => "PastePaths",
             Self::CheckSavedFile { .. } => "CheckSavedFile",
@@ -326,6 +329,15 @@ impl FsReplyKind {
 }
 
 impl FsReply {
+    /// Progress reply sent once an avatar file opened/statted cleanly and image decode began.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn avatar_decoding(id: u64) -> Self {
+        Self {
+            id,
+            kind: FsReplyKind::AvatarDecoding,
+        }
+    }
+
     /// Fallback reply sent by the shell if the background thread panics or cannot spawn.
     #[cfg(not(target_family = "wasm"))]
     pub fn failed(id: u64) -> Self {
@@ -372,9 +384,42 @@ impl FsQuery {
         self.kind.kind_key()
     }
 
+    /// Pure syntactic extraction of the disk paths this query will touch, without issuing
+    /// any filesystem calls (used by `FsRunner` to key hung mounts/folders across kinds).
+    #[cfg(not(target_family = "wasm"))]
+    pub fn target_paths(&self) -> Vec<PathBuf> {
+        match &self.kind {
+            FsQueryKind::UploadComplete { argument, .. } => {
+                vec![upload::candidate_complete_dir(argument)]
+            }
+            FsQueryKind::UploadCommand { argument, .. } => {
+                upload::candidate_command_paths(argument)
+            }
+            FsQueryKind::SendAttachmentsCheck { paths } => paths.clone(),
+            FsQueryKind::DefaultExportPath { download_dir, .. } => vec![download_dir.clone()],
+            FsQueryKind::ExportStat { path }
+            | FsQueryKind::ImportStat { path }
+            | FsQueryKind::CheckSavedFile { path } => vec![path.clone()],
+            FsQueryKind::PathFieldComplete { current, .. } => {
+                vec![upload::candidate_complete_dir(current)]
+            }
+            FsQueryKind::AvatarPrepare { raw, .. } => upload::candidate_command_paths(raw),
+            FsQueryKind::DropSingleFile { full_text, .. } => {
+                upload::candidate_dropped_paths(full_text)
+            }
+            FsQueryKind::PastePaths { text, .. } => upload::candidate_dropped_paths(text),
+        }
+    }
+
     /// Executes the filesystem query synchronously. Called on a detached OS thread by the
     /// terminal shell, or inline in headless unit tests and the browser.
     pub fn run(self) -> FsReply {
+        self.run_with_progress(|| {})
+    }
+
+    /// Executes the filesystem query synchronously, invoking `on_avatar_decoding` once an
+    /// `AvatarPrepare` query has finished open/stat and entered image decoding.
+    pub fn run_with_progress(self, on_avatar_decoding: impl FnOnce()) -> FsReply {
         let id = self.id;
         let kind = match self.kind {
             FsQueryKind::UploadComplete {
@@ -441,7 +486,7 @@ impl FsQuery {
             }
             FsQueryKind::AvatarPrepare { target, raw, limit } => FsReplyKind::AvatarPrepare {
                 target,
-                result: super::validate_avatar_path(&raw, limit),
+                result: super::validate_avatar_path_with_progress(&raw, limit, on_avatar_decoding),
                 raw,
             },
             FsQueryKind::DropSingleFile {
@@ -541,10 +586,22 @@ pub(super) struct PendingPathComplete {
 pub(super) struct PendingAvatarPrepare {
     pub id: u64,
     pub started_at: Instant,
+    /// Set once open/stat succeeds and image decode starts (switching timeout from 2 s
+    /// to `AVATAR_PREPARE_TIMEOUT`).
+    pub decoding_since: Option<Instant>,
     pub modal_gen: u64,
     pub target: PathFieldTarget,
     pub room_id: Option<String>,
     pub raw: String,
+}
+
+impl PendingAvatarPrepare {
+    fn deadline(&self) -> Instant {
+        match self.decoding_since {
+            Some(since) => since + AVATAR_PREPARE_TIMEOUT,
+            None => self.started_at + FS_QUERY_TIMEOUT,
+        }
+    }
 }
 
 pub(super) struct PendingDropFile {
@@ -693,7 +750,7 @@ impl FsQueryState {
                 .map(|p| p.started_at + FS_QUERY_TIMEOUT),
             self.avatar_prepare
                 .as_ref()
-                .map(|p| p.started_at + AVATAR_PREPARE_TIMEOUT),
+                .map(PendingAvatarPrepare::deadline),
             self.drop_single_file
                 .as_ref()
                 .map(|p| p.started_at + FS_QUERY_TIMEOUT),
@@ -879,14 +936,15 @@ impl App {
             .fs_queries
             .avatar_prepare
             .as_ref()
-            .is_some_and(|p| now.saturating_duration_since(p.started_at) >= AVATAR_PREPARE_TIMEOUT)
+            .is_some_and(|p| now >= p.deadline())
             && let Some(pending) = self.fs_queries.avatar_prepare.take()
         {
-            self.report_avatar_prepare_error(
-                pending.modal_gen,
-                pending.target,
-                "Preparing that picture took too long.",
-            );
+            let msg = if pending.decoding_since.is_some() {
+                "Preparing that picture took too long."
+            } else {
+                "That folder does not answer (a network mount?)."
+            };
+            self.report_avatar_prepare_error(pending.modal_gen, pending.target, msg);
             self.dirty = true;
         }
         if self
@@ -910,8 +968,8 @@ impl App {
             .is_some_and(|p| expired(p.started_at))
             && self.fs_queries.paste_paths.take().is_some()
         {
-            // The pasted text was already inserted immediately (`Pass B N6`); keep it
-            // intact when the disk check times out.
+            // Keep the pasted text that was inserted immediately and explain why it stayed text.
+            self.show_toast("Could not check the dropped file; kept as text");
             self.dirty = true;
         }
         if self
@@ -962,6 +1020,7 @@ impl App {
                 raw,
                 result,
             } => self.finish_avatar_prepare(reply.id, target, &raw, result),
+            FsReplyKind::AvatarDecoding => self.on_avatar_decoding(reply.id),
             FsReplyKind::DropSingleFile {
                 target,
                 first_line,
@@ -1006,6 +1065,34 @@ impl App {
             }
             PathFieldTarget::RoomPicture => {
                 self.finish_room_avatar_complete(current, completion);
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn on_avatar_decoding(&mut self, id: u64) {
+        let Some(pending) = self.fs_queries.avatar_prepare.as_mut() else {
+            return;
+        };
+        if pending.id != id {
+            return;
+        }
+        let modal_gen = pending.modal_gen;
+        let target = pending.target;
+        pending.decoding_since = Some(Instant::now());
+        if self.modal_gen != modal_gen {
+            return;
+        }
+        match target {
+            PathFieldTarget::OwnAvatar => {
+                if let Some(Modal::OwnProfile(form)) = &mut self.modal {
+                    form.busy = Some("Preparing picture…");
+                }
+            }
+            PathFieldTarget::RoomPicture => {
+                if let Some(Modal::RoomInfo(info)) = &mut self.modal {
+                    info.busy = Some("Preparing picture…");
+                }
             }
         }
         self.dirty = true;
@@ -1285,12 +1372,11 @@ impl App {
             .is_some_and(|p| p.id == id)
             && let Some(pending) = self.fs_queries.avatar_prepare.take()
         {
-            let text = match kind {
-                FsFailureKind::Failed => "Could not inspect that picture.",
-                FsFailureKind::Hung => "Still preparing an earlier picture.",
-                FsFailureKind::Busy => BUSY_MODAL,
-            };
-            self.report_avatar_prepare_error(pending.modal_gen, pending.target, text);
+            self.report_avatar_prepare_error(
+                pending.modal_gen,
+                pending.target,
+                msg_modal("Could not inspect that picture."),
+            );
             self.dirty = true;
         }
         if self
@@ -1313,8 +1399,11 @@ impl App {
             .as_ref()
             .is_some_and(|p| p.id == id)
         {
-            // Keep the pasted text that was inserted immediately (`Pass B N6`).
+            // Keep the pasted text that was inserted immediately and explain why it stayed text.
             self.fs_queries.paste_paths = None;
+            if kind != FsFailureKind::Failed {
+                self.show_toast("Could not check the dropped file; kept as text");
+            }
             self.dirty = true;
         }
         if self
@@ -1765,7 +1854,7 @@ mod tests {
             "must not upload before off-thread prepare"
         );
         if let Some(Modal::OwnProfile(form)) = &app.modal {
-            assert_eq!(form.busy, Some("Preparing picture…"));
+            assert_eq!(form.busy, Some("Checking picture…"));
         }
         let q = app.take_fs_queries().into_iter().next().unwrap();
         let r = tokio::task::spawn_blocking(move || q.run()).await.unwrap();
@@ -2017,35 +2106,68 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Pass B N7: `AvatarPrepare` uses `"Preparing picture…"` and its longer
-    /// `AVATAR_PREPARE_TIMEOUT` (15 s) so large photo decodes do not trip the 2 s
-    /// directory-stat timeout.
+    /// `AvatarPrepare` bounds open/stat to `FS_QUERY_TIMEOUT` (2 s) so a dead mount fails
+    /// fast with folder wording, and switches to `"Preparing picture…"` with
+    /// `AVATAR_PREPARE_TIMEOUT` (15 s) once open/stat succeeds and decode begins.
     #[test]
-    fn avatar_prepare_uses_preparing_label_and_longer_decode_timeout() {
+    fn avatar_prepare_uses_short_stat_timeout_and_longer_decode_timeout() {
+        // 1. Stuck during open/stat -> expires at 2 s with folder-not-answering error.
         let (mut app, _cmds) = live_app();
         let mut popup = OwnProfilePopup::new(Some("@alice:x".to_owned()), None);
-        popup.avatar_path.set("/tmp/big-48mp-photo.jpg");
+        popup.avatar_path.set("/mnt/dead/big-48mp-photo.jpg");
         app.open_modal(Modal::OwnProfile(popup));
 
         app.click_own_profile_slot(OwnProfilePopup::SET_AVATAR);
         assert!(app.fs_queries.avatar_prepare.is_some());
         if let Some(Modal::OwnProfile(form)) = &app.modal {
-            assert_eq!(form.busy, Some("Preparing picture…"));
+            assert_eq!(form.busy, Some("Checking picture…"));
         } else {
             panic!("expected OwnProfile modal");
         }
         let started = app.fs_queries.avatar_prepare.as_ref().unwrap().started_at;
         let _ = app.take_fs_queries();
 
-        // At 2 s (`FS_QUERY_TIMEOUT`), AvatarPrepare MUST still be running (not expired!).
-        app.tick_fs_queries_at(started + FS_QUERY_TIMEOUT + Duration::from_secs(1));
+        app.tick_fs_queries_at(started + FS_QUERY_TIMEOUT);
+        assert!(
+            app.fs_queries.avatar_prepare.is_none(),
+            "open/stat hang must expire at FS_QUERY_TIMEOUT (2 s)"
+        );
+        if let Some(Modal::OwnProfile(form)) = &app.modal {
+            assert!(form.busy.is_none());
+            assert_eq!(
+                form.error.as_deref(),
+                Some("That folder does not answer (a network mount?).")
+            );
+        } else {
+            panic!("expected OwnProfile modal");
+        }
+
+        // 2. Once open/stat succeeds (`AvatarDecoding`), label becomes `"Preparing picture…"`
+        // and the decode gets the full `AVATAR_PREPARE_TIMEOUT` (15 s).
+        app.click_own_profile_slot(OwnProfilePopup::SET_AVATAR);
+        let id = app.fs_queries.avatar_prepare.as_ref().unwrap().id;
+        let _ = app.take_fs_queries();
+        app.on_fs_reply(FsReply::avatar_decoding(id));
+        if let Some(Modal::OwnProfile(form)) = &app.modal {
+            assert_eq!(form.busy, Some("Preparing picture…"));
+        } else {
+            panic!("expected OwnProfile modal");
+        }
+        let decode_start = app
+            .fs_queries
+            .avatar_prepare
+            .as_ref()
+            .unwrap()
+            .decoding_since
+            .expect("decoding_since must be recorded");
+
+        app.tick_fs_queries_at(decode_start + FS_QUERY_TIMEOUT + Duration::from_secs(1));
         assert!(
             app.fs_queries.avatar_prepare.is_some(),
-            "AvatarPrepare must not trip the 2 s directory-stat timeout (N7)"
+            "image decode must not trip the 2 s open/stat timeout"
         );
 
-        // At 15 s (`AVATAR_PREPARE_TIMEOUT`), it expires cleanly with a truthful message.
-        app.tick_fs_queries_at(started + AVATAR_PREPARE_TIMEOUT);
+        app.tick_fs_queries_at(decode_start + AVATAR_PREPARE_TIMEOUT);
         assert!(app.fs_queries.avatar_prepare.is_none());
         if let Some(Modal::OwnProfile(form)) = &app.modal {
             assert!(form.busy.is_none());
@@ -2055,6 +2177,44 @@ mod tests {
             );
         } else {
             panic!("expected OwnProfile modal");
+        }
+    }
+
+    /// Dropped-path paste keeps the pasted text intact and shows a visible toast on
+    /// Hung, Busy, and timeout so the user knows why the file was not attached.
+    #[test]
+    fn paste_paths_toasts_on_hung_busy_and_timeout_while_keeping_text() {
+        for case in ["hung", "busy", "timeout"] {
+            let (mut app, _cmds) = live_app();
+            let raw = "/mnt/dead/report.pdf";
+            app.on_event(crate::input::InputEvent::Paste(raw.to_owned()));
+            assert_eq!(app.composer.text(), raw);
+            let pending = app
+                .fs_queries
+                .paste_paths
+                .as_ref()
+                .expect("path-like paste queues PastePaths");
+            let id = pending.id;
+            let started = pending.started_at;
+            let _ = app.take_fs_queries();
+
+            match case {
+                "hung" => app.on_fs_reply(FsReply::hung(id)),
+                "busy" => app.on_fs_reply(FsReply::busy(id)),
+                "timeout" => app.tick_fs_queries_at(started + FS_QUERY_TIMEOUT),
+                _ => unreachable!(),
+            }
+            assert!(app.fs_queries.paste_paths.is_none());
+            assert_eq!(
+                app.composer.text(),
+                raw,
+                "pasted text must stay intact on {case}"
+            );
+            assert_eq!(
+                app.toast.as_ref().map(|(t, _)| t.as_str()),
+                Some("Could not check the dropped file; kept as text"),
+                "expected drop-check toast on {case}"
+            );
         }
     }
 

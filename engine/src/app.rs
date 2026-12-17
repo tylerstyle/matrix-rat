@@ -61,6 +61,8 @@ pub(crate) use attach::Scope;
 #[cfg(not(target_family = "wasm"))]
 pub use drafts::{PendingDraftsLoad, load_pending_drafts_for_user, write_pending_drafts};
 #[cfg(not(target_family = "wasm"))]
+pub(crate) use fs_query::AVATAR_PREPARE_TIMEOUT;
+#[cfg(not(target_family = "wasm"))]
 pub use fs_query::{FsKindKey, FsQuery, FsReply};
 pub(crate) use media::ViewerNav;
 #[cfg(not(target_family = "wasm"))]
@@ -8937,7 +8939,14 @@ pub(super) fn format_completion_options(options: &[String]) -> Option<String> {
 }
 
 /// Validates a typed or dropped path as a single supported image within the server limit.
-pub(super) fn validate_avatar_path(raw: &str, limit: Option<u64>) -> Result<PathBuf, String> {
+/// Calls `on_open_ok` once the file has been statted and opened (before reading and
+/// decoding the full image) so the caller can switch from the short folder-stat timeout
+/// to the longer image-decode timeout.
+pub(super) fn validate_avatar_path_with_progress(
+    raw: &str,
+    limit: Option<u64>,
+    on_open_ok: impl FnOnce(),
+) -> Result<PathBuf, String> {
     let raw = raw.trim();
     if raw.is_empty() {
         return Err("Enter an image file path first.".to_owned());
@@ -8953,6 +8962,7 @@ pub(super) fn validate_avatar_path(raw: &str, limit: Option<u64>) -> Result<Path
     else {
         return Err("Choose a single image file.".to_owned());
     };
+    on_open_ok();
     avatar_file_check(path, limit)?;
     Ok(path.clone())
 }

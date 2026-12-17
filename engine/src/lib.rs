@@ -115,6 +115,8 @@ mod portal;
 #[cfg(not(target_family = "wasm"))]
 mod runtime;
 #[cfg(not(target_family = "wasm"))]
+mod user_fs;
+#[cfg(not(target_family = "wasm"))]
 mod watch;
 
 /// What a shell outside this crate drives (the web app's shell in phase 2); the terminal
