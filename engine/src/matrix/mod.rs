@@ -3863,15 +3863,7 @@ impl Worker {
                         }
                         if due.came_back {
                             tracing::info!("the sync is through again");
-                            history.online();
-                            let client = client.clone();
-                            sync_ops.enqueue(async move {
-                                let _ = rt::timeout(
-                                    SYNC_START_TIMEOUT,
-                                    client.send_queue().set_enabled(true),
-                                )
-                                .await;
-                            });
+                            sync_ops.enqueue(back_online(client, &mut history));
                             // A failure that came with this timer is the next branch's to
                             // tell (through `retry`), never as "sync error".
                             let state = sync.state().get();
@@ -5362,14 +5354,20 @@ const NOT_CONNECTED: &str = "Could not send: not connected";
 const PAUSED_FULL: &str = "Could not send: this tab is paused";
 
 /// The sync is through again after it failed: what waited for the connection goes
-/// on. The search history catches up on what an outage left short. Every room's send
-/// queue is turned on again: a failure the SDK takes as passing (a network error) stops
-/// a room's queue, and what waits in it then goes out by itself; a failure the server
-/// refused waits for the user.
-#[cfg(test)]
-async fn back_online(client: &matrix_sdk::Client, history: &mut search_history::SearchHistory) {
+/// on. The search history catches up on what an outage left short, from now. Every
+/// room's send queue is turned on again by the work returned, which the sync loop runs
+/// beside it (bounded, as the sync's own start is): a failure the SDK takes as passing
+/// (a network error) stops a room's queue, and what waits in it then goes out by
+/// itself; a failure the server refused waits for the user.
+fn back_online(
+    client: &matrix_sdk::Client,
+    history: &mut search_history::SearchHistory,
+) -> impl std::future::Future<Output = ()> + matrix_sdk::SendOutsideWasm + 'static {
     history.online();
-    client.send_queue().set_enabled(true).await;
+    let client = client.clone();
+    async move {
+        let _ = rt::timeout(SYNC_START_TIMEOUT, client.send_queue().set_enabled(true)).await;
+    }
 }
 
 /// What the room list shows under a room's name: who wrote last, and what.
