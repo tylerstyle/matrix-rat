@@ -2541,25 +2541,11 @@ impl Worker {
                 if is_browser_panic_abandoned_any() {
                     return false;
                 }
-                let retry = rt::sleep(Duration::from_secs(5));
-                tokio::pin!(retry);
-                loop {
-                    tokio::select! {
-                        biased;
-                        () = wait_panic_abandon() => return false,
-                        _ = &mut retry => break,
-                        command = self.commands.recv() => match command {
-                            Some(MatrixCmd::Shutdown | MatrixCmd::Abandon) | None => return false,
-                            Some(MatrixCmd::SearchHistory { enabled }) => {
-                                self.options.search_history = enabled;
-                            }
-                            // A message or files are answered as not sent; anything
-                            // else waits for nothing.
-                            Some(command) => {
-                                refuse_send(&self.events, &command, NOT_CONNECTED);
-                            }
-                        },
-                    }
+                let pause = Duration::from_secs(5);
+                if !wait_to_try_again(&mut self.commands, &self.events, &mut self.options, pause)
+                    .await
+                {
+                    return false;
                 }
             }
         }
@@ -4031,6 +4017,36 @@ fn refuse_send(events: &UnboundedSender<MatrixEvent>, command: &MatrixCmd, reaso
     };
     let _ = events.send(answer);
     true
+}
+
+/// After a session failed for what may be a passing reason: waits `pause` before it is
+/// tried again. A message or files that come meanwhile have no session to go in, and are
+/// answered at once as not sent; a change of the search history setting is kept; the
+/// rest waits for nothing. False if the worker is to stop.
+async fn wait_to_try_again(
+    commands: &mut UnboundedReceiver<MatrixCmd>,
+    events: &UnboundedSender<MatrixEvent>,
+    options: &mut WorkerOptions,
+    pause: Duration,
+) -> bool {
+    let retry = rt::sleep(pause);
+    tokio::pin!(retry);
+    loop {
+        tokio::select! {
+            biased;
+            () = wait_panic_abandon() => return false,
+            _ = &mut retry => return true,
+            command = commands.recv() => match command {
+                Some(MatrixCmd::Shutdown | MatrixCmd::Abandon) | None => return false,
+                Some(MatrixCmd::SearchHistory { enabled }) => {
+                    options.search_history = enabled;
+                }
+                Some(command) => {
+                    refuse_send(events, &command, NOT_CONNECTED);
+                }
+            },
+        }
+    }
 }
 
 /// Why a message or files are answered as not sent when there is no session.
@@ -7235,6 +7251,42 @@ mod tests {
 
         handle.send(MatrixCmd::Shutdown);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// After a session failed, the worker waits a moment before it tries again: a message
+    /// or files handed over meanwhile have no session to go in either, and are answered
+    /// at once as not sent, so that they go back to their conversation. A shutdown ends
+    /// the wait. Before, they were dropped there without a word.
+    #[tokio::test]
+    async fn a_message_while_a_failed_session_waits_to_be_tried_again_is_answered_as_not_sent() {
+        let (commands, mut receiver) = unbounded_channel();
+        let (events, mut answers) = unbounded_channel();
+        let mut options = WorkerOptions::agent(SecretStoreMode::File);
+        let history = options.search_history;
+        commands
+            .send(MatrixCmd::Send {
+                send: 5,
+                room_id: "!room:localhost".into(),
+                message: crate::format::parse("hello"),
+                reply_to: None,
+            })
+            .unwrap();
+        commands
+            .send(MatrixCmd::SearchHistory { enabled: !history })
+            .unwrap();
+        let pause = Duration::from_millis(100);
+        assert!(wait_to_try_again(&mut receiver, &events, &mut options, pause).await);
+        match answers.try_recv() {
+            Ok(MatrixEvent::TextNotSent { send, reason }) => {
+                assert_eq!((send, reason.as_str()), (5, NOT_CONNECTED));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(options.search_history, !history);
+
+        commands.send(MatrixCmd::Shutdown).unwrap();
+        let pause = Duration::from_secs(600);
+        assert!(!wait_to_try_again(&mut receiver, &events, &mut options, pause).await);
     }
 
     /// A message or files handed over while there is no session (here: before the login,
