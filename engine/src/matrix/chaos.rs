@@ -701,9 +701,19 @@ mod tests {
     }
 
     impl Session {
-        /// Ends the worker and waits until it has (its store closed), so that its folder
-        /// is not removed under it. (A test that panics leaves that to `drop`.)
+        /// Logs the worker's device out (the test account keeps no device of each run),
+        /// then ends the worker and waits until it has (its store closed), so that its
+        /// folder is not removed under it. (A test that panics leaves that to `drop`.)
         async fn end(mut self) {
+            self.handle.send(MatrixCmd::Logout);
+            let _ = tokio::time::timeout(Duration::from_secs(20), async {
+                while let Some(event) = self.events.recv().await {
+                    if matches!(event, MatrixEvent::LoggedOut) {
+                        return;
+                    }
+                }
+            })
+            .await;
             self.handle.send(MatrixCmd::Shutdown);
             let _ = tokio::time::timeout(Duration::from_secs(30), async {
                 while self.events.recv().await.is_some() {}
@@ -787,8 +797,32 @@ mod tests {
         found.unwrap_or_else(|_| panic!("timed out waiting for {what}; before: {trail:#?}"))
     }
 
+    /// The same account in a client of its own, straight to the homeserver, and the rooms
+    /// it made.
+    struct Helper {
+        client: Client,
+        rooms: std::sync::Mutex<Vec<matrix_sdk::ruma::OwnedRoomId>>,
+    }
+
+    impl Helper {
+        /// Leaves and forgets the rooms it made and logs its device out: what the test made
+        /// on the server goes with it, so that the tests after it (all of them on the same
+        /// account) do not find its rooms. (A test that panics leaves them; the clean-up
+        /// script of the test server takes them.)
+        async fn end(self) {
+            let rooms = std::mem::take(&mut *self.rooms.lock().unwrap());
+            for room_id in rooms {
+                if let Some(room) = self.client.get_room(&room_id) {
+                    let _ = room.leave().await;
+                    let _ = room.forget().await;
+                }
+            }
+            let _ = self.client.matrix_auth().logout().await;
+        }
+    }
+
     /// The same account in a client of its own, straight to the homeserver.
-    async fn helper() -> Client {
+    async fn helper() -> Helper {
         let client = Client::builder()
             .homeserver_url(homeserver())
             .build()
@@ -802,15 +836,20 @@ mod tests {
             .send()
             .await
             .unwrap();
-        client
+        Helper {
+            client,
+            rooms: std::sync::Mutex::new(Vec::new()),
+        }
     }
 
     /// A new room of the helper's (and so of the worker's account), with `messages` in it.
-    async fn room_with(helper: &Client, messages: usize) -> matrix_sdk::Room {
+    async fn room_with(helper: &Helper, messages: usize) -> matrix_sdk::Room {
         let room = helper
+            .client
             .create_room(matrix_sdk::ruma::api::client::room::create_room::v3::Request::new())
             .await
             .unwrap();
+        helper.rooms.lock().unwrap().push(room.room_id().to_owned());
         for n in 0..messages {
             room.send(RoomMessageEventContent::text_plain(format!("old {n}")))
                 .await
@@ -912,6 +951,7 @@ mod tests {
              {longest:?}"
         );
         session.end().await;
+        helper.end().await;
     }
 
     /// 2. Sync requests get no answer (a black-holed network): the app is told, the bar
@@ -1040,6 +1080,7 @@ mod tests {
         .expect("the message went out by itself");
         assert!(proxy.seen("/send/").len() >= 5);
         session.end().await;
+        helper.end().await;
     }
 
     /// 6. A page of older messages that fails (both tries of the request) is told as a
@@ -1105,6 +1146,7 @@ mod tests {
         })
         .await;
         session.end().await;
+        helper.end().await;
     }
 
     /// 7. Two sync answers the app cannot read: told, the sync sessions are started
