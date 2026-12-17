@@ -1260,6 +1260,8 @@ impl App {
             return;
         };
         self.note_draft();
+        // The open conversation's draft is kept as written, without what is out.
+        let mut kept_as_written = None;
         if let Some(scope) = self.draft_scope() {
             let text = self.draft_text(&scope);
             let same_as_stored = match self.drafts.stored.get(&scope) {
@@ -1267,20 +1269,28 @@ impl App {
                 None => text.is_empty() && !self.drafts.touched,
             };
             if !same_as_stored && (keep_empty || !text.is_empty()) {
+                kept_as_written = Some(scope.clone());
                 self.offline_drafts.record(Some(&owner), scope, text);
             }
         }
         self.stash_sent_drafts(keep_empty);
         // The messages and captions out, which no worker will answer now: their text goes
         // above what is kept of their conversation. What the store was last given holds
-        // it already (`Drafts::to_store`), and is not given it twice.
+        // it already, first and whole (`Drafts::to_store`), and is not given it twice; a
+        // draft kept as written never holds it, even where it begins with the same words.
         for (scope, held) in self.drafts.take_sends_out() {
             let bucket = self.offline_drafts.by_owner.get(&owner);
             let existing = bucket
                 .and_then(|bucket| bucket.dirty.get(&scope))
                 .or_else(|| bucket.and_then(|bucket| bucket.resend_only.get(&scope)));
+            let as_written = kept_as_written.as_ref() == Some(&scope);
             let merged = match existing {
-                Some(existing) if existing.starts_with(&held) => continue,
+                Some(existing)
+                    if !as_written
+                        && (*existing == held || existing.starts_with(&format!("{held}\n\n"))) =>
+                {
+                    continue;
+                }
                 Some(existing) if !existing.trim().is_empty() => format!("{held}\n\n{existing}"),
                 _ => held,
             };

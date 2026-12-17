@@ -3029,6 +3029,39 @@ mod tests {
         assert_eq!(in_a, [MESSAGE]);
     }
 
+    /// A message out at a soft logout is kept above what is being written in its
+    /// conversation, also when that begins with the message's words: the composer's text
+    /// never holds the message.
+    #[test]
+    fn a_message_out_at_a_soft_logout_is_kept_above_a_draft_that_begins_with_it() {
+        use crate::matrix::{MatrixEvent, ReauthKind, ReauthTarget};
+
+        let (mut app, _commands) = logged_in_to_a_and_b();
+        app.composer.set_text("ok");
+        app.perform(Action::Send);
+        app.composer.set_text("ok, and bring the keys");
+        app.on_matrix(MatrixEvent::NeedReauth {
+            target: ReauthTarget {
+                homeserver: "https://example.org".into(),
+                user_id: "@alice:x".into(),
+                device_id: "DEV1".into(),
+                kind: ReauthKind::Password,
+                client_id: None,
+            },
+            reason: "session expired".into(),
+        });
+        let kept = app
+            .take_unsaved_drafts_for_quit()
+            .expect("the message must be kept");
+        let in_a: Vec<&str> = kept
+            .drafts
+            .iter()
+            .filter(|draft| draft.room_id == "!a:x")
+            .map(|draft| draft.text.as_str())
+            .collect();
+        assert_eq!(in_a, ["ok\n\nok, and bring the keys"]);
+    }
+
     /// A draft of a room not open that the store refused, written again while the worker
     /// is down, is kept with the drafts written then: a quit writes it to disk.
     #[test]
