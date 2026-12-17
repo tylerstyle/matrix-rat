@@ -10155,8 +10155,17 @@ mod tests {
     /// later, and the next worker opens them again (or sets them aside).
     #[tokio::test]
     async fn a_crash_is_announced_only_once_the_stores_files_are_closed() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, Ordering};
+        /// Tells the test once the panic unwinds the task. That comes after the panic
+        /// hook, which can take long to print a backtrace: from then on the supervisor
+        /// has the crash in hand, so a window measured from here is not eaten by it.
+        struct Unwound(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for Unwound {
+            fn drop(&mut self) {
+                if let Some(told) = self.0.take() {
+                    let _ = told.send(());
+                }
+            }
+        }
 
         let store_dir = std::env::temp_dir().join(format!(
             "matrix-rat-supervise-store-open-{}",
@@ -10164,31 +10173,38 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&store_dir);
         std::fs::create_dir_all(&store_dir).unwrap();
+        // A file of the stores the unwind left open (the blocking threads close it later).
         let open = std::fs::File::create(store_dir.join("matrix-sdk-state.sqlite3")).unwrap();
-        let closed = Arc::new(AtomicBool::new(false));
-        let closed_flag = Arc::clone(&closed);
-        // What the blocking threads do after the unwind: the file closes 300 ms later.
-        let closer = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(300));
-            closed_flag.store(true, Ordering::SeqCst);
-            drop(open);
-        });
+        let (unwound_tx, unwound_rx) = tokio::sync::oneshot::channel();
         let (events_tx, mut events_rx) = crate::matrix::matrix_event_channel();
         let worker_events = events_tx.clone();
         let inner = rt::spawn(async move {
             let _hold = worker_events;
+            let _unwound = Unwound(Some(unwound_tx));
             panic!("synthetic worker panic");
         });
-        supervise_spawned_worker(inner, events_tx, store_dir.clone(), || {}).await;
-        assert!(matches!(
-            events_rx.recv().await,
-            Some(MatrixEvent::WorkerCrashed)
+        let supervisor = rt::spawn(supervise_spawned_worker(
+            inner,
+            events_tx,
+            store_dir.clone(),
+            || {},
         ));
+        tokio::time::timeout(Duration::from_secs(10), unwound_rx)
+            .await
+            .expect("the task unwinds")
+            .unwrap();
         assert!(
-            closed.load(Ordering::SeqCst),
+            tokio::time::timeout(Duration::from_millis(400), events_rx.recv())
+                .await
+                .is_err(),
             "the crash was announced while a store file was still open"
         );
-        closer.join().unwrap();
+        drop(open);
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), events_rx.recv()).await,
+            Ok(Some(MatrixEvent::WorkerCrashed))
+        ));
+        supervisor.await.unwrap();
         let _ = std::fs::remove_dir_all(&store_dir);
     }
 
