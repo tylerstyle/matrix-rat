@@ -57,7 +57,6 @@ pub(super) struct DeferredSend {
     pub(super) date: jiff::civil::Date,
     pub(super) sent_at: Option<u64>,
     pub(super) files: Vec<DeferredFile>,
-    pub(super) text: String,
     pub(super) caption: Option<Outgoing>,
     pub(super) reply_to: Option<String>,
 }
@@ -458,6 +457,7 @@ impl App {
 
     /// Registers a deferred in-memory `SendFiles` run that waits behind `after_upload`
     /// with visible, cancellable `"◌ waiting"` stand-ins (`H3-2`, `uploads N1`, `N3`).
+    /// Its caption's text is held as the draft (`Hand::Files(send_id)`) by the caller.
     #[expect(
         clippy::too_many_arguments,
         reason = "mirrors send_attachments payload fields for deferred dispatch"
@@ -469,7 +469,6 @@ impl App {
         scope: &Scope,
         files: Vec<Chosen>,
         outgoing: Vec<crate::matrix::OutgoingFile>,
-        text: String,
         caption: Option<Outgoing>,
         reply_to: Option<String>,
     ) {
@@ -515,7 +514,6 @@ impl App {
             date: self.date_clock.day_of(&now),
             sent_at,
             files: entries,
-            text,
             caption,
             reply_to,
         });
@@ -762,7 +760,13 @@ impl App {
                 }
             }
             if let Some(name) = removed_name {
-                self.show_toast(format!("{name}: upload cancelled, nothing was sent"));
+                // The last of its send: the caption it had (held as the draft) comes back.
+                let said = format!("{name}: upload cancelled, nothing was sent");
+                let back =
+                    emptied_send.is_some_and(|send| self.give_draft_back(Hand::Files(send), &said));
+                if !back {
+                    self.show_toast(said);
+                }
             }
             self.sweep_attachments();
             if let Some(send_id) = emptied_send {
@@ -877,9 +881,14 @@ impl App {
             .into_iter()
             .partition(|upload| upload.scope.0 == room_id);
         self.big_uploads.list = kept;
-        self.big_uploads
-            .deferred
-            .retain(|send| send.scope.0 != room_id);
+        let (gone_sends, kept_sends): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.big_uploads.deferred)
+                .into_iter()
+                .partition(|send| send.scope.0 == room_id);
+        self.big_uploads.deferred = kept_sends;
+        for send in gone_sends {
+            self.forget_hand(Hand::Files(send.send_id));
+        }
         for upload in gone {
             self.forget_hand(Hand::Big(upload.id));
             // One being cancelled was asked already.
@@ -1279,6 +1288,104 @@ mod tests {
         let at = app.messages().len() - 1;
         assert!(app.drop_big_upload_at(at));
         assert_eq!(app.composer.text(), "a third");
+    }
+
+    /// The `SendFiles` among `sent`: its number.
+    fn file_sends(sent: &[MatrixCmd]) -> Vec<u64> {
+        sent.iter()
+            .filter_map(|command| match command {
+                MatrixCmd::SendFiles { send, .. } => Some(*send),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Files sent while a big upload of the conversation is still on its way wait behind
+    /// it; their caption is held as the draft from Enter on, as an in-flight send's is:
+    /// the composer is free at once, a page closed (or killed) while they wait keeps
+    /// the caption stored, and the store lets it go only once the send queue holds the
+    /// files. Before, it was held only once they went, and removed from the store at
+    /// Enter: a page closed meanwhile lost it.
+    #[test]
+    fn a_caption_waiting_behind_a_big_upload_stays_the_draft_until_its_files_are_queued() {
+        let (mut app, mut receiver) = connected();
+        timeline(&mut app, vec![remote("one")]);
+        app.on_files(vec![big("film.mp4")]);
+        key(&mut app, KeyCode::Enter);
+        commands(&mut receiver);
+        app.on_files(vec![small("photo.png")]);
+        type_text(&mut app, "the photo");
+        key(&mut app, KeyCode::Enter);
+        assert!(app.composer.is_empty());
+        let sent = commands(&mut receiver);
+        assert!(file_sends(&sent).is_empty(), "it waits behind the film");
+        assert_eq!(draft_saves(&sent), ["!a=the photo"]);
+        // Typing pauses, the page hides or closes: the stored caption stays.
+        app.save_idle_draft(std::time::Duration::ZERO);
+        app.flush_draft();
+        assert_eq!(draft_saves(&commands(&mut receiver)), Vec::<String>::new());
+        // The film is in the send queue: the photo goes, and its caption stays stored
+        // until the send queue holds it too.
+        app.on_matrix(update(1, 1, BigUploadState::Sent));
+        let sent = commands(&mut receiver);
+        let send = file_sends(&sent)[0];
+        assert_eq!(draft_saves(&sent), Vec::<String>::new());
+        app.flush_draft();
+        assert_eq!(draft_saves(&commands(&mut receiver)), Vec::<String>::new());
+        app.on_matrix(MatrixEvent::FilesSent(send));
+        assert_eq!(draft_saves(&commands(&mut receiver)), ["!a="]);
+    }
+
+    /// Files waiting behind a big upload that are taken off (Del on the last of them)
+    /// were never sent: their caption comes back into the composer, and stays stored.
+    /// Gone on after the upload ahead failed, they are sent; refused there, the caption
+    /// comes back the same way. Before, the caption was neither held nor given back.
+    #[test]
+    fn a_caption_waiting_behind_a_big_upload_comes_back_when_its_files_are_not_sent() {
+        let (mut app, mut receiver) = connected();
+        timeline(&mut app, vec![remote("one")]);
+        app.on_files(vec![big("film.mp4")]);
+        key(&mut app, KeyCode::Enter);
+        app.on_files(vec![small("photo.png")]);
+        type_text(&mut app, "the photo");
+        key(&mut app, KeyCode::Enter);
+        commands(&mut receiver);
+        let at = app
+            .messages()
+            .iter()
+            .position(|m| m.local.is_some_and(|l| l.waiting))
+            .expect("the photo's stand-in");
+        app.timeline.selected = Some(at);
+        app.perform(Action::Delete);
+        assert_eq!(app.composer.text(), "the photo");
+        assert!(
+            toast(&app).contains("the text is back in the composer"),
+            "{}",
+            toast(&app)
+        );
+        app.flush_draft();
+        let sent = commands(&mut receiver);
+        assert_eq!(draft_saves(&sent), Vec::<String>::new());
+        app.on_matrix(update(1, 1, BigUploadState::Sent));
+        assert!(file_sends(&commands(&mut receiver)).is_empty());
+
+        // The upload ahead fails: the next photo goes on; the send queue cannot take it.
+        app.composer.take();
+        app.save_draft();
+        app.on_files(vec![big("second.mp4")]);
+        key(&mut app, KeyCode::Enter);
+        app.on_files(vec![small("second.png")]);
+        type_text(&mut app, "the second");
+        key(&mut app, KeyCode::Enter);
+        commands(&mut receiver);
+        app.on_matrix(update(2, 1, BigUploadState::Failed("refused".to_owned())));
+        let send = file_sends(&commands(&mut receiver))[0];
+        assert!(app.composer.is_empty());
+        app.on_matrix(MatrixEvent::FilesNotSent {
+            send,
+            reason: "No connection".to_owned(),
+        });
+        assert_eq!(app.composer.text(), "the second");
     }
 
     /// In a room that is not encrypted, small files go through the send queue first with

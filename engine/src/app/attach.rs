@@ -779,6 +779,20 @@ impl App {
                     self.attach.sends += 1;
                     let send_id = self.attach.sends;
                     last_send = Some(send_id);
+                    // Their caption stays the stored draft until the send queue holds
+                    // them, also while they wait behind a big upload: stored now if it is
+                    // not yet, as that, and reading and encrypting the files, may take a
+                    // while, and a crash or a kill meanwhile would lose it. What comes
+                    // back if none of it can be sent: the text only if it was their
+                    // caption.
+                    if !handed_text.trim().is_empty() {
+                        self.save_draft();
+                    }
+                    self.hand_draft(
+                        super::drafts::Hand::Files(send_id),
+                        scope.clone(),
+                        handed_text,
+                    );
                     if let Some(after_upload) = last_upload {
                         self.defer_small_send(
                             after_upload,
@@ -786,18 +800,10 @@ impl App {
                             &scope,
                             group,
                             outgoing,
-                            handed_text,
                             cap,
                             rep,
                         );
                     } else {
-                        // Their caption stays the stored draft until the send queue holds
-                        // them: stored now if it is not yet, as reading and encrypting
-                        // the files may take a while, and a crash or a kill meanwhile
-                        // would lose it.
-                        if !handed_text.trim().is_empty() {
-                            self.save_draft();
-                        }
                         self.send_matrix(MatrixCmd::SendFiles {
                             send: send_id,
                             room_id: room_id.clone(),
@@ -805,14 +811,6 @@ impl App {
                             caption: cap,
                             reply_to: rep,
                         });
-                        // What comes back if none of it can be sent: the text only if it
-                        // was their caption. Until the send queue holds them, it stays
-                        // the stored draft.
-                        self.hand_draft(
-                            super::drafts::Hand::Files(send_id),
-                            scope.clone(),
-                            handed_text,
-                        );
                         self.attach.handed.insert(
                             send_id,
                             Handed {
@@ -883,6 +881,12 @@ impl App {
             || item.files.is_empty()
             || !self.rooms.iter().any(|room| room.id == item.scope.0)
         {
+            // Its caption, held as the draft since Enter, goes back where it was written
+            // (quietly after a logout; with a word only, where the room is gone).
+            self.draft_not_sent(
+                super::drafts::Hand::Files(item.send_id),
+                "The files could not be sent",
+            );
             self.sweep_attachments();
             self.on_big_upload_send_finished(item.send_id);
             return;
@@ -910,11 +914,6 @@ impl App {
         if let Some(matrix) = &self.matrix {
             matrix.send(command);
         }
-        self.hand_draft(
-            super::drafts::Hand::Files(item.send_id),
-            item.scope.clone(),
-            item.text,
-        );
         self.attach.handed.insert(
             item.send_id,
             Handed {
