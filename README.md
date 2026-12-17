@@ -333,8 +333,9 @@ since, with the reason. The caption of a big file the browser uploads stays stor
 the file's message is in the send queue (a page closed meanwhile loses the file, not the
 text: the next start says which upload did not finish, and where, so you can attach it
 again), and comes back if you cancel or discard the upload; so does the caption of files
-sent while a big upload is on its way, which wait behind it (and comes back if you take
-them off). Files sent with no session
+sent while a big upload is on its way, which wait behind it (it comes back if you take
+them off; a page closed meanwhile has the next start tell of them too). Files sent with
+no session
 to send them in come back the same way; several files sent at once whose sending stops
 part-way (the connection to the server failed, and is made again) wait in the composer
 again, those not sent yet, and you are told how many. Messages still waiting in the

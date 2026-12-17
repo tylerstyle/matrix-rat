@@ -822,6 +822,7 @@ impl App {
                 }
             }
             self.pump_big_uploads();
+            self.note_queued_uploads();
             self.show_big_uploads();
         } else {
             // Demo mode: everything happens locally.
@@ -877,6 +878,8 @@ impl App {
     /// through `send_matrix` -> `in_thread` so the batch always lands in the room or
     /// thread it was originally picked in.
     pub(super) fn dispatch_deferred_send(&mut self, item: super::big_upload::DeferredSend) {
+        // No longer waiting, whether it goes now or not.
+        self.forget_waiting_files(&item);
         if self.logged_out
             || item.files.is_empty()
             || !self.rooms.iter().any(|room| room.id == item.scope.0)

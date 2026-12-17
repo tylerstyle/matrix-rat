@@ -2174,6 +2174,12 @@ impl Timelines {
             MatrixCmd::BigUpload(BigUploadCmd::Cancel { upload }) => {
                 self.big_uploads.cancel(upload).await;
             }
+            MatrixCmd::BigUpload(BigUploadCmd::Waiting { room_id, files }) => {
+                self.big_uploads.note_waiting(&room_id, files).await;
+            }
+            MatrixCmd::BigUpload(BigUploadCmd::Forget { uploads }) => {
+                self.big_uploads.forget_waiting(&uploads).await;
+            }
             _ => {}
         }
     }

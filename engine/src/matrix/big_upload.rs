@@ -87,6 +87,26 @@ pub enum BigUploadCmd {
     /// sent. Answered with [`BigUploadState::Cancelled`], the last word on it, which
     /// says whether the message had gone to the queue already.
     Cancel { upload: u64 },
+    /// Files of `room_id` the app holds back for now, to go in their turn (pick order):
+    /// noted as under way, so that a page closed before they go has them told at the
+    /// next start, as uploads cut off. Not answered. One command for all the files held
+    /// back at once: a paused tab holds only a few commands.
+    Waiting {
+        room_id: String,
+        files: Vec<WaitingFile>,
+    },
+    /// The files noted as `Waiting` under these numbers went on, or were put away: no
+    /// longer noted. Not answered.
+    Forget { uploads: Vec<u64> },
+}
+
+/// A file noted as waiting its turn (see [`BigUploadCmd::Waiting`]).
+pub struct WaitingFile {
+    /// The app's number for it: an upload's, or one of its own for a file waiting behind
+    /// an upload.
+    pub upload: u64,
+    pub name: String,
+    pub size: u64,
 }
 
 /// Hand-written: the room, the file's name, the caption and the message replied to are
@@ -109,6 +129,8 @@ impl std::fmt::Debug for BigUploadCmd {
                 reply_to.is_some()
             ),
             Self::Cancel { upload } => write!(f, "Cancel(upload {upload})"),
+            Self::Waiting { files, .. } => write!(f, "Waiting({} files)", files.len()),
+            Self::Forget { uploads } => write!(f, "Forget({} files)", uploads.len()),
         }
     }
 }
@@ -278,6 +300,26 @@ impl BigUploads {
         self.under_way.forget(upload).await;
     }
 
+    /// Files of `room_id` wait their turn (see [`BigUploadCmd::Waiting`]): noted as under
+    /// way, each under its own name only.
+    pub async fn note_waiting(&self, room_id: &str, files: Vec<WaitingFile>) {
+        let noted = files
+            .into_iter()
+            .map(|file| Noted {
+                upload: file.upload,
+                room_id: room_id.to_owned(),
+                name: noted_name(&file.name),
+                size: file.size,
+            })
+            .collect();
+        self.under_way.note_all(noted).await;
+    }
+
+    /// Files noted as waiting went on, or were put away (see [`BigUploadCmd::Forget`]).
+    pub async fn forget_waiting(&self, uploads: &[u64]) {
+        self.under_way.forget_all(uploads).await;
+    }
+
     fn cancelled(&self, upload: u64, attempt: u32, sent: bool) {
         let _ = self.events.send(MatrixEvent::BigUpload(BigUploadUpdate {
             upload,
@@ -404,8 +446,9 @@ impl Control {
 
 /// Where the uploads under way are noted in the store of the login.
 const UNDER_WAY: &[u8] = b"matrix-rat.big-uploads-under-way";
-/// The most uploads noted: a page sends a few at a time.
-const MAX_NOTED: usize = 16;
+/// The most uploads noted: a page sends one at a time, others (and files picked after
+/// them) waiting their turn. Well within [`MAX_NOTE_BYTES`], with the longest names.
+const MAX_NOTED: usize = 32;
 /// The most of a file's name that is noted, in columns.
 const MAX_NOTED_NAME: usize = 200;
 /// The most of the note that is read back: far more than [`MAX_NOTED`] notes take.
@@ -454,20 +497,32 @@ impl UnderWay {
 
     /// `noted` is under way (again, for another attempt).
     async fn note(&self, noted: Noted) {
+        self.note_all(vec![noted]).await;
+    }
+
+    /// Each of `noted` is under way, in one write. The oldest notes make room.
+    async fn note_all(&self, noted: Vec<Noted>) {
         let mut all = self.noted.lock().await;
-        all.retain(|other| other.upload != noted.upload);
-        if all.len() >= MAX_NOTED {
-            all.remove(0);
+        for noted in noted {
+            all.retain(|other| other.upload != noted.upload);
+            if all.len() >= MAX_NOTED {
+                all.remove(0);
+            }
+            all.push(noted);
         }
-        all.push(noted);
         self.write(&all).await;
     }
 
     /// The upload numbered `upload` is no longer under way.
     async fn forget(&self, upload: u64) {
+        self.forget_all(&[upload]).await;
+    }
+
+    /// The uploads numbered `uploads` are no longer under way, in one write.
+    async fn forget_all(&self, uploads: &[u64]) {
         let mut all = self.noted.lock().await;
         let before = all.len();
-        all.retain(|other| other.upload != upload);
+        all.retain(|other| !uploads.contains(&other.upload));
         if all.len() != before {
             self.write(&all).await;
         }
@@ -2041,6 +2096,55 @@ mod tests {
         assert_eq!(told[..2], ["clip.pdf", "file"]);
         assert_eq!(crate::text::width(&told[2]), MAX_NOTED_NAME);
         assert!(told[2].ends_with('…'), "{}", told[2]);
+    }
+
+    /// A file waiting its turn behind an upload is noted as under way, so that a page
+    /// closed before it goes has it told at the next start, by its clean name; one that
+    /// went on, or was put away, is forgotten. Before, only the upload that ran was
+    /// noted: those waiting behind it were lost without a word.
+    #[tokio::test]
+    async fn a_file_waiting_its_turn_is_told_at_the_next_start() {
+        let client = Client::builder()
+            .homeserver_url("http://127.0.0.1:1")
+            .build()
+            .await
+            .unwrap();
+        let (events, _answers) = tokio::sync::mpsc::unbounded_channel();
+        let uploads = BigUploads::new(client.clone(), events);
+        let waiting = |upload: u64, name: &str, size: u64| WaitingFile {
+            upload,
+            name: name.to_owned(),
+            size,
+        };
+        uploads
+            .note_waiting(
+                "!room:localhost",
+                vec![
+                    waiting(2, "../next\u{7}.mp4", 9),
+                    waiting((1 << 62) + 1, "photo.png", 3),
+                ],
+            )
+            .await;
+        uploads
+            .note_waiting("!room:localhost", vec![waiting(3, "gone.mp4", 4)])
+            .await;
+        uploads.forget_waiting(&[3]).await;
+        assert_eq!(
+            uploads.noted(),
+            [
+                (2, "next.mp4".to_owned()),
+                ((1 << 62) + 1, "photo.png".to_owned())
+            ]
+        );
+        let told: Vec<(String, u64)> = take_interrupted(&client)
+            .await
+            .into_iter()
+            .map(|cut| (cut.name, cut.size))
+            .collect();
+        assert_eq!(
+            told,
+            [("next.mp4".to_owned(), 9), ("photo.png".to_owned(), 3)]
+        );
     }
 
     /// A big file sent through the worker into an encrypted room arrives as the SDK's

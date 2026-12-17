@@ -103,7 +103,7 @@ pub use manage::{
 pub use notify::Notice;
 pub use push::{PushCmd, PushEvent};
 // For `crate::logsafe` too.
-pub use big_upload::{BigUploadCmd, BigUploadState, BigUploadUpdate, Interrupted};
+pub use big_upload::{BigUploadCmd, BigUploadState, BigUploadUpdate, Interrupted, WaitingFile};
 pub(crate) use paging::PageError;
 pub use people::{
     OwnProfile, OwnProfileAction, UserProfile, UserSharedRoom, UserVerifyStatus, fallback_localpart,
@@ -790,8 +790,9 @@ impl MatrixCmd {
                 "BigUpload",
                 vec![
                     match command {
-                        BigUploadCmd::Start { room_id, .. } => id(room_id),
-                        BigUploadCmd::Cancel { .. } => None,
+                        BigUploadCmd::Start { room_id, .. }
+                        | BigUploadCmd::Waiting { room_id, .. } => id(room_id),
+                        BigUploadCmd::Cancel { .. } | BigUploadCmd::Forget { .. } => None,
                     },
                     Some(format!("{command:?}")),
                 ],
@@ -2687,7 +2688,11 @@ impl Worker {
                 | MatrixCmd::FetchAvatar { .. }
                 | MatrixCmd::FetchEmotePicture { .. }
                 | MatrixCmd::OpenThread { .. }
-                | MatrixCmd::BigUpload(BigUploadCmd::Cancel { .. })
+                | MatrixCmd::BigUpload(
+                    BigUploadCmd::Cancel { .. }
+                    | BigUploadCmd::Waiting { .. }
+                    | BigUploadCmd::Forget { .. },
+                )
                 | MatrixCmd::FetchMembers { .. }
                 | MatrixCmd::Manage(_)
                 | MatrixCmd::SearchMessages { .. }
@@ -5437,6 +5442,21 @@ mod tests {
         );
         let command = MatrixCmd::BigUpload(BigUploadCmd::Cancel { upload: 4 });
         assert_eq!(format!("{command:?}"), "BigUpload(Cancel(upload 4))");
+        let command = MatrixCmd::BigUpload(BigUploadCmd::Waiting {
+            room_id: "!room:example.org".into(),
+            files: vec![WaitingFile {
+                upload: 5,
+                name: "secret-film.mp4".into(),
+                size: 9,
+            }],
+        });
+        assert_eq!(format!("{command:?}"), "BigUpload(Waiting(1 files))");
+        assert_eq!(
+            command.describe(),
+            "BigUpload(!room:example.org, Waiting(1 files))"
+        );
+        let command = MatrixCmd::BigUpload(BigUploadCmd::Forget { uploads: vec![5] });
+        assert_eq!(format!("{command:?}"), "BigUpload(Forget(1 files))");
         let command = MatrixCmd::SetOwnAvatar {
             source: crate::files::Source::Picked(film),
         };
