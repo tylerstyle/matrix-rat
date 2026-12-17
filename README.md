@@ -325,14 +325,16 @@ without showing it (and says **Copied**; where the browser refuses, it shows the
 selected, for you to copy by hand). A reply comes back as its text, without what it
 answered.
 A message you send stays stored that way until it is in the send queue, which keeps it
-across a restart too; one that could not get there (no connection, the message it answers
-could not be fetched) comes back into the composer, above anything written since, with
-the reason. The caption of a big file the browser uploads stays stored the same way until
+across a restart too (also while you are offline: it goes out once you are back); one that
+could not get there (no session to send it in, as while signing in again, or the message
+it answers could not be fetched) comes back into the composer, above anything written
+since, with the reason. The caption of a big file the browser uploads stays stored the same way until
 the file's message is in the send queue (a page closed meanwhile loses the file, not the
 text: the next start says which upload did not finish, and where, so you can attach it
-again), and comes back if you cancel or discard the upload. Several files sent at once
-that the app stops sending part-way (quitting, a logout) wait in the composer again,
-those not sent yet, and you are told how many went. Messages still waiting in the
+again), and comes back if you cancel or discard the upload. Files sent with no session
+to send them in come back the same way; several files sent at once whose sending stops
+part-way (the connection to the server failed, and is made again) wait in the composer
+again, those not sent yet, and you are told how many. Messages still waiting in the
 send queue from an earlier run go out once the app has caught up, without opening their
 room. Others see that you are typing only while you type: not for text that comes back
 into the composer (a discarded message, the editor's, a draft), nor while you scroll or
@@ -763,7 +765,9 @@ There is no command that lists or removes profiles; a profile is its two folders
   one, or a `✕` on the chip of your reaction. It can be on someone else's message too:
   your reaction, or your deletion as a moderator. Until it is dealt with, what you send
   after it in that room waits (`◌ waiting`). On such a message `Enter` tries again and
-  `Del` throws away what did not go out: a discarded edit brings back the text before it,
+  `Del` throws away what did not go out: a discarded message comes back into the composer
+  as you would type it again (an action with `/me`, a notice with `/notice`; nothing of a
+  file, picture, sticker or poll), a discarded edit brings back the text before it,
   a discarded deletion keeps the message (`Del` once more deletes it), a discarded
   reaction is gone. The status line and the menu say which (`Del discard edit`,
   `keep message`, `remove reaction`). What failed because the connection was lost goes
