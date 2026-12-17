@@ -14,7 +14,9 @@
 //! - when the pauses start small again: once the sync has held [`STEADY`];
 //! - whether to repair what failed ([`REPAIR_AFTER`]) and, in the browser, to offer a
 //!   reload ([`RELOAD_AFTER`]): when the app itself failed with what the server sent, several
-//!   times in a row ([`local`]).
+//!   times in a row ([`local`]);
+//! - whether to start the sync sessions anew because the server fails on them
+//!   ([`SERVER_REPAIR_AFTER`]).
 //!
 //! What it was on the iPhone, as agy found it (Task 211): one write of the event cache to
 //! IndexedDB failed, and matrix-sdk 0.20 kept in memory what it could not store; every later
@@ -49,13 +51,23 @@ pub(super) const STEADY: Duration = Duration::from_secs(10);
 pub(super) const REPAIR_AFTER: u32 = 2;
 /// Failures in a row that were the app's own after which the browser offers a reload.
 pub(super) const RELOAD_AFTER: u32 = 3;
+/// Failures in a row that were the server's own error (HTTP 500) after which the session
+/// loop starts both sync sessions anew. A server can fail on one position of a session
+/// for good: Continuwuity did so for every request from a position whose changes it could
+/// not gather (2026-12-17, "pdu should have a shortstatehash", the same position failing
+/// for over a minute until the test gave up). The SDK asks from that position again and
+/// again, so the sync never came back, and what changed meanwhile (a member who joined)
+/// never came; a fresh start asks from no position, and the server answers it. Gateways
+/// that cannot reach the server (502, 503, 504) say nothing of the position and bring no
+/// repair.
+pub(super) const SERVER_REPAIR_AFTER: u32 = 2;
 
 /// What the session loop does after a failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Failed {
     /// Wait this long before starting the sync again (zero: at once).
     pub pause: Duration,
-    /// Repair what failed before that ([`REPAIR_AFTER`]).
+    /// Repair what failed before that ([`REPAIR_AFTER`], [`SERVER_REPAIR_AFTER`]).
     pub repair: bool,
     /// The sync was through until now: what waits for it should know (the search
     /// history's catching up).
@@ -87,6 +99,8 @@ pub(super) struct Retry {
     streak: u32,
     /// The last of those in a row that were the app's own ([`local`]).
     local: u32,
+    /// The last of those in a row that were the server's own error ([`server_failed`]).
+    server: u32,
     /// The sync is failing, since this first failure; until it has held [`SETTLE`].
     down_since: Option<Instant>,
     /// The bar says offline.
@@ -115,6 +129,11 @@ impl Retry {
         } else {
             0
         };
+        self.server = if server_failed(why) {
+            self.server + 1
+        } else {
+            0
+        };
         let went_offline = !self.offline && now >= since + GRACE;
         self.offline |= went_offline;
         self.offered |= self.local >= RELOAD_AFTER;
@@ -122,7 +141,7 @@ impl Retry {
         self.start_at = (!pause.is_zero()).then(|| now + pause);
         Failed {
             pause,
-            repair: self.local == REPAIR_AFTER,
+            repair: self.local == REPAIR_AFTER || self.server == SERVER_REPAIR_AFTER,
             went_down,
             went_offline,
             in_a_row: self.streak,
@@ -240,6 +259,7 @@ impl Retry {
             self.down_since = None;
             self.offline = false;
             self.local = 0;
+            self.server = 0;
             self.offered = false;
         }
         self.steady(now);
@@ -277,6 +297,12 @@ fn local(why: Why, answered: bool) -> bool {
         why if why == logsafe::TIMED_OUT => answered,
         Why::Io(_) | Why::Word(_) => true,
     }
+}
+
+/// Whether the server itself failed on the sync (HTTP 500), as it can on one position of a
+/// session for good ([`SERVER_REPAIR_AFTER`]).
+fn server_failed(why: Why) -> bool {
+    matches!(why, Why::Http { status: 500, .. })
 }
 
 #[cfg(test)]
@@ -458,6 +484,48 @@ mod tests {
             let failed = retry.failed(SERVER, t0 + ms(n * 100 + 50));
             assert!(!failed.repair && !failed.reload);
         }
+    }
+
+    /// The server fails on the sync itself (500), start after start: the sync sessions start
+    /// anew once, at the second in a row, and not again while it goes on failing. A gateway
+    /// that cannot reach the server (502) brings no repair, nor does a 500 whose run another
+    /// failure broke; once the sync holds, a new run counts from one.
+    #[test]
+    fn a_server_that_fails_on_the_sync_twice_in_a_row_gets_fresh_sessions_once() {
+        const INTERNAL: Why = Why::Http {
+            status: 500,
+            code: None,
+        };
+        let t0 = Instant::now();
+        let mut retry = Retry::default();
+        let mut now = t0;
+        let mut repairs = Vec::new();
+        for _ in 0..5 {
+            now += ms(50);
+            let (failed, _, start) = fail_and_restart(&mut retry, INTERNAL, now);
+            repairs.push(failed.repair);
+            assert!(!failed.reload, "{failed:?}");
+            now = start;
+        }
+        assert_eq!(repairs, [false, true, false, false, false]);
+
+        let mut gateway = Retry::default();
+        for n in 0..5 {
+            assert!(!gateway.failed(SERVER, t0 + ms(n)).repair);
+        }
+
+        let mut broken = Retry::default();
+        assert!(!broken.failed(INTERNAL, t0).repair);
+        assert!(!broken.failed(NO_ANSWER, t0 + ms(1)).repair);
+        assert!(!broken.failed(INTERNAL, t0 + ms(2)).repair);
+        assert!(broken.failed(INTERNAL, t0 + ms(3)).repair);
+
+        // It holds: the trouble is over, and a new run is repaired again at its second.
+        broken.started();
+        broken.answered(t0 + ms(10));
+        assert!(broken.due(t0 + ms(10) + SETTLE).came_back);
+        assert!(!broken.failed(INTERNAL, t0 + ms(20) + SETTLE).repair);
+        assert!(broken.failed(INTERNAL, t0 + ms(30) + SETTLE).repair);
     }
 
     /// Once offered, the reload stays offered through a failure that is not the app's own

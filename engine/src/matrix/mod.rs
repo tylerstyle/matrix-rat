@@ -8910,6 +8910,12 @@ mod tests {
         messages: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         /// Every message sent is answered 503: a passing failure.
         fail_sends: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        /// Every sync asked from a position is answered 500: a server that fails on the
+        /// session's position.
+        fail_pos: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        /// Syncs asked from no position (a fresh start of a sync session) once the server
+        /// has failed on a position.
+        fresh_syncs: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         task: tokio::task::JoinHandle<()>,
     }
 
@@ -8946,6 +8952,9 @@ mod tests {
             let messages = Arc::new(AtomicUsize::new(0));
             let logins = Arc::new(AtomicUsize::new(0));
             let fail_sends = Arc::new(AtomicBool::new(false));
+            let fail_pos = Arc::new(AtomicBool::new(false));
+            let fresh_syncs = Arc::new(AtomicUsize::new(0));
+            let pos_failures = Arc::new(AtomicUsize::new(0));
 
             let es = expire_soft.clone();
             let eh = expire_hard.clone();
@@ -8956,6 +8965,9 @@ mod tests {
             let held = held_syncs.clone();
             let sent = messages.clone();
             let failing = fail_sends.clone();
+            let failing_pos = fail_pos.clone();
+            let fresh = fresh_syncs.clone();
+            let pos_failed = pos_failures.clone();
             let task = tokio::spawn(async move {
                 loop {
                     let Ok((mut stream, _)) = listener.accept().await else {
@@ -8972,6 +8984,9 @@ mod tests {
                     let logins = logins.clone();
                     let failing = failing.clone();
                     let sent = sent.clone();
+                    let failing_pos = failing_pos.clone();
+                    let fresh = fresh.clone();
+                    let pos_failed = pos_failed.clone();
                     tokio::spawn(async move {
                         let mut buf = vec![0u8; 8192];
                         let n = stream.read(&mut buf).await.unwrap_or(0);
@@ -9035,8 +9050,18 @@ mod tests {
                                 held.fetch_sub(1, Ordering::SeqCst);
                                 return;
                             }
+                            let from_pos = raw_path.contains("pos=");
+                            if !from_pos && pos_failed.load(Ordering::SeqCst) > 0 {
+                                fresh.fetch_add(1, Ordering::SeqCst);
+                            }
                             let is_tok1 = auth_tok.as_deref() == Some("tok_1");
-                            if bad.load(Ordering::SeqCst) {
+                            if from_pos && failing_pos.load(Ordering::SeqCst) {
+                                pos_failed.fetch_add(1, Ordering::SeqCst);
+                                (
+                                    "500 Internal Server Error",
+                                    r#"{"errcode":"M_UNKNOWN","error":"internal"}"#.to_owned(),
+                                )
+                            } else if bad.load(Ordering::SeqCst) {
                                 // A `pos` that is not a string: the client cannot take it in.
                                 ("200 OK", r#"{"pos":5,"lists":{},"rooms":{}}"#.to_owned())
                             } else if is_tok1 && eh.load(Ordering::SeqCst) {
@@ -9099,6 +9124,8 @@ mod tests {
                 held_syncs,
                 messages,
                 fail_sends,
+                fail_pos,
+                fresh_syncs,
                 task,
             }
         }
@@ -9977,6 +10004,94 @@ mod tests {
         }
 
         handle.send(MatrixCmd::Shutdown);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A server that fails on the session's position for good (its own error, 500, start
+    /// after start: Continuwuity did so on 2026-12-17) gets fresh sync sessions, which it
+    /// answers, and the sync comes back. Asked from that position again and again, as the
+    /// SDK does by itself, it never came back, nor did what changed meanwhile.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sync_the_server_fails_on_for_good_starts_anew_and_comes_back() {
+        use std::sync::atomic::Ordering;
+
+        let server = MockMatrixServer::start(false).await;
+        let root =
+            std::env::temp_dir().join(format!("matrix-rat-sync-anew-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            log_dir: root.join("log"),
+            runtime_dir: root.join("run"),
+            profile: "syncanew".into(),
+        };
+        paths.create_dirs().unwrap();
+        let (handle, mut events) =
+            spawn_with(paths.clone(), WorkerOptions::agent(SecretStoreMode::File));
+        assert!(matches!(
+            events.recv().await.unwrap(),
+            MatrixEvent::NeedLogin { .. }
+        ));
+        handle.send(MatrixCmd::LoginPassword {
+            homeserver: server.base_url.clone(),
+            username: "alice".into(),
+            password: String::from("pw").into(),
+        });
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                match events.recv().await.expect("worker stopped") {
+                    MatrixEvent::LoginFailed(e) | MatrixEvent::Error(e) => panic!("{e}"),
+                    MatrixEvent::Sync(SyncStatus::Synced) => return,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("the first sync");
+        // Both sync sessions run from a position by now (the mock answers at once).
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        server.fail_pos.store(true, Ordering::SeqCst);
+        let mut failed = 0_u32;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while server.fresh_syncs.load(Ordering::SeqCst) == 0 {
+                tokio::select! {
+                    event = events.recv() => {
+                        if let MatrixEvent::SyncTrouble(_) = event.expect("worker stopped") {
+                            failed += 1;
+                        }
+                    }
+                    () = tokio::time::sleep(Duration::from_millis(50)) => {}
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!("the sessions never started anew ({failed} failures told meanwhile)")
+        });
+        assert!(
+            failed >= 2,
+            "the sessions start anew only after failures: {failed}"
+        );
+        server.fail_pos.store(false, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if let MatrixEvent::Sync(SyncStatus::Synced) =
+                    events.recv().await.expect("worker stopped")
+                {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("synced again");
+
+        handle.send(MatrixCmd::Shutdown);
+        let _ = tokio::time::timeout(Duration::from_secs(10), async {
+            while events.recv().await.is_some() {}
+        })
+        .await;
         let _ = std::fs::remove_dir_all(&root);
     }
 

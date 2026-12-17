@@ -784,7 +784,10 @@ There is no command that lists or removes profiles; a profile is its two folders
 - **When the network is in trouble** the status line says so: a sync that gets no
   answer for a minute and a half is started again and shows as offline (it no longer
   says `synced` all along), and the terminal checks the connection at once when you come
-  back to its window after a while or the computer wakes from sleep. Older messages that
+  back to its window after a while or the computer wakes from sleep. A sync the server
+  itself fails on twice in a row (an error of its own, not a gateway that cannot reach it)
+  starts afresh, so that a server stuck on where the app last was does not keep it from
+  what came since. Older messages that
   could not be loaded say so (`older messages could not be loaded`) and are asked for
   again when you scroll up or the connection is back, never shown as the start of the
   room; so are newer ones after a jump, when you scroll down or the connection is back.
