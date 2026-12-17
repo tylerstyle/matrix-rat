@@ -297,12 +297,16 @@ impl FsRunner {
             // global slots consumed (one slot per dead folder after its first timeout).
             if guard.paths_hung(&target_paths, &keys) {
                 (None, hung_replies, relaunch, Some(FsReply::hung(id)))
-            } else if let Some(lane) = guard
-                .lanes
-                .values_mut()
-                .find(|lane| lane.kind == kind && lane.mount_keys == keys)
-            {
-                // A live lane of this kind on the same folders: wait on its thread.
+            } else if let Some(lane) = guard.lanes.values_mut().find(|lane| {
+                lane.kind == kind
+                    && lane.mount_keys == keys
+                    && lane
+                        .current_key
+                        .as_ref()
+                        .is_none_or(|stuck_in| keys.contains(stuck_in))
+            }) {
+                // A live lane of this kind on the same folders, not stuck in another one
+                // (a link in them may have led its walk elsewhere): wait on its thread.
                 lane.queued = Some(QueuedJob {
                     id,
                     target_paths,
@@ -1046,17 +1050,25 @@ mod tests {
         lock_or_recover(&runner.state).mounts_override = Some(Vec::new());
 
         let started = Arc::new(Barrier::new(2));
+        let go = Arc::new(Barrier::new(2));
+        let touched = Arc::new(Barrier::new(2));
         let release = Arc::new(Barrier::new(2));
-        let s = Arc::clone(&started);
-        let r = Arc::clone(&release);
+        let (s, g, t, r) = (
+            Arc::clone(&started),
+            Arc::clone(&go),
+            Arc::clone(&touched),
+            Arc::clone(&release),
+        );
         // Names one folder, hangs in another: the timeout marks only the one touched.
         runner.submit_custom_paths_with_touch(
             1,
             FsKindKey::UploadCommand,
             vec![PathBuf::from("/mnt/alive-sup/a.txt")],
             move |on_touch| {
-                on_touch(Path::new("/mnt/dead-sup/x.txt"));
                 s.wait();
+                g.wait();
+                on_touch(Path::new("/mnt/dead-sup/x.txt"));
+                t.wait();
                 r.wait();
                 FsReply::failed(1)
             },
@@ -1065,12 +1077,20 @@ mod tests {
         tokio::task::spawn_blocking(move || s_wait.wait())
             .await
             .unwrap();
+        // Queued while the lane has touched nothing yet; then it hangs elsewhere.
         runner.submit_custom_paths(
             2,
             FsKindKey::UploadCommand,
             vec![PathBuf::from("/mnt/alive-sup/b.txt")],
             || FsReply::failed(2),
         );
+        let (g_wait, t_wait) = (Arc::clone(&go), Arc::clone(&touched));
+        tokio::task::spawn_blocking(move || {
+            g_wait.wait();
+            t_wait.wait();
+        })
+        .await
+        .unwrap();
         tokio::time::sleep(Duration::from_millis(40)).await;
 
         // The newer query of that kind is refused (its folder is the hung one).
@@ -1246,6 +1266,61 @@ mod tests {
             .unwrap();
         assert_eq!(target.id, 3);
         assert!(target.is_hung(), "the link's target is marked hung");
+
+        let resume_wait = Arc::clone(&resume);
+        tokio::task::spawn_blocking(move || resume_wait.wait())
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await;
+    }
+
+    /// A query never waits behind a lane of its kind that names the same folder but is
+    /// stuck in another one: the lane's walk went through a link in that folder and
+    /// hangs in the link's target. The query gets a thread of its own and answers.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_query_never_waits_behind_a_lane_stuck_in_a_links_target() {
+        use crate::user_fs::tests::LinkedShare;
+
+        let share = LinkedShare::new("fs-runner-wait-link");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let runner = FsRunner::with_cap_and_timeout(tx, MAX_IN_FLIGHT, Duration::from_secs(10));
+        let at_hop = Arc::new(Barrier::new(2));
+        let resume = Arc::new(Barrier::new(2));
+        {
+            let mut state = lock_or_recover(&runner.state);
+            state.mounts_override = Some(share.mounts());
+            state.pause_after_hop = Some((Arc::clone(&at_hop), Arc::clone(&resume)));
+        }
+        let through_link = share.link.join("film.mkv");
+        let touched = through_link.clone();
+        runner.submit_custom_paths_with_touch(
+            1,
+            FsKindKey::UploadComplete,
+            vec![through_link],
+            move |on_touch| {
+                on_touch(&touched);
+                FsReply::failed(1)
+            },
+        );
+        let hop_wait = Arc::clone(&at_hop);
+        tokio::task::spawn_blocking(move || hop_wait.wait())
+            .await
+            .unwrap();
+
+        // The same kind, for the folder holding the link.
+        runner.submit_custom_paths(
+            2,
+            FsKindKey::UploadComplete,
+            vec![share.home.join("docs")],
+            || FsReply::failed(2),
+        );
+        let reply = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("the query waited behind the lane stuck in the link's target")
+            .unwrap();
+        assert_eq!(reply.id, 2);
+        assert_eq!(runner.spawned_threads(), 2);
 
         let resume_wait = Arc::clone(&resume);
         tokio::task::spawn_blocking(move || resume_wait.wait())
