@@ -32,10 +32,11 @@ use crate::upload::{self, Chosen, Completion};
 pub const FS_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Longer bound for [`FsQueryKind::AvatarPrepare`] once the file is open: reading the
-/// picture's start (`upload::AVATAR_SNIFF_BYTES`, 64 KiB). A share that cannot deliver
-/// that in 15 s does not answer; the whole picture is read and decoded by the Matrix
-/// worker when it is sent, under that read's own progress bounds.
-pub const AVATAR_PREPARE_TIMEOUT: Duration = Duration::from_secs(15);
+/// picture's start (`upload::AVATAR_SNIFF_BYTES`, 64 KiB). That is the rate the Matrix
+/// worker asks of the same share when it reads the whole picture to send it (one 64 KiB
+/// chunk every 30 s), so a share slow enough to fail here would fail there too. A slow
+/// read on a file that opened marks nothing as hung: the share answers.
+pub const AVATAR_PREPARE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Scope key identifying a room or thread's attachment list (`(room_id, thread_root)`).
 pub(super) type AttachScope = (String, Option<String>);
@@ -255,7 +256,7 @@ pub(super) enum FsReplyKind {
     },
     /// Sent once an `AvatarPrepare` query finished open/stat on disk and began reading the
     /// picture's start, switching the UI from `"Checking picture…"` (2 s) to
-    /// `"Reading picture…"` (`AVATAR_PREPARE_TIMEOUT`, 15 s).
+    /// `"Reading picture…"` (`AVATAR_PREPARE_TIMEOUT`, 30 s).
     #[cfg_attr(
         target_family = "wasm",
         expect(
@@ -2148,7 +2149,7 @@ mod tests {
 
     /// `AvatarPrepare` bounds open/stat to `FS_QUERY_TIMEOUT` (2 s) so a dead mount fails
     /// fast with folder wording, and switches to `"Reading picture…"` with
-    /// `AVATAR_PREPARE_TIMEOUT` (15 s) once open/stat succeeds and its start is read.
+    /// `AVATAR_PREPARE_TIMEOUT` (30 s) once open/stat succeeds and its start is read.
     #[test]
     fn avatar_prepare_uses_short_stat_timeout_and_longer_decode_timeout() {
         // 1. Stuck during open/stat -> expires at 2 s with folder-not-answering error.
@@ -2183,7 +2184,7 @@ mod tests {
         }
 
         // 2. Once open/stat succeeds (`AvatarDecoding`), label becomes `"Reading picture…"`
-        // and the decode gets the full `AVATAR_PREPARE_TIMEOUT` (15 s).
+        // and the read gets the full `AVATAR_PREPARE_TIMEOUT` (30 s).
         app.click_own_profile_slot(OwnProfilePopup::SET_AVATAR);
         let id = app.fs_queries.avatar_prepare.as_ref().unwrap().id;
         let _ = app.take_fs_queries();

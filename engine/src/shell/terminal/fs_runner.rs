@@ -66,6 +66,9 @@ struct ActiveLane {
     current_key: Option<PathBuf>,
     /// The newest query of this kind for the same folders, run next on this lane's thread.
     queued: Option<QueuedJob>,
+    /// The current job's file opened (an avatar's, whose start is now read): its folder
+    /// answers, so a read that outlives the lane is slow, and marks nothing as hung.
+    opened: bool,
 }
 
 struct QueuedJob {
@@ -150,9 +153,15 @@ impl RunnerState {
             let Some(lane) = self.lanes.remove(&token) else {
                 continue;
             };
-            let hung_keys = match lane.current_key {
-                Some(key) => vec![key],
-                None => lane.mount_keys,
+            // The thread keeps its slot until it ends either way; only a folder that did
+            // not answer is refused meanwhile.
+            let hung_keys = if lane.opened {
+                Vec::new()
+            } else {
+                match lane.current_key {
+                    Some(key) => vec![key],
+                    None => lane.mount_keys,
+                }
             };
             self.hung_threads.insert(token, hung_keys);
             if let Some(queued) = lane.queued {
@@ -332,6 +341,7 @@ impl FsRunner {
                         mount_keys: keys,
                         current_key: None,
                         queued: None,
+                        opened: false,
                     },
                 );
                 (
@@ -399,6 +409,7 @@ impl FsRunner {
                             if let Some(active) = guard.lanes.get_mut(&token) {
                                 active.started_at = Instant::now();
                                 active.timeout = decode_timeout;
+                                active.opened = true;
                             }
                         }
                         let _ = progress_tx.send(FsReply::avatar_decoding(cur_id));
@@ -467,6 +478,7 @@ impl FsRunner {
                                         active.timeout = lane_timeout;
                                         active.mount_keys = lexical;
                                         active.current_key = None;
+                                        active.opened = false;
                                     }
                                     Some((queued.id, queued.target_paths, queued.job))
                                 }
@@ -528,6 +540,18 @@ impl FsRunner {
         work: impl FnOnce(&dyn Fn(&Path)) -> FsReply + Send + 'static,
     ) {
         self.submit_job(id, kind, paths, Box::new(move |_, on_touch| work(on_touch)));
+    }
+
+    /// As [`Self::submit_custom_paths`], for a job that tells when its file opened.
+    #[cfg(test)]
+    pub(crate) fn submit_custom_paths_with_open(
+        &self,
+        id: u64,
+        kind: FsKindKey,
+        paths: Vec<PathBuf>,
+        work: impl FnOnce(&dyn Fn()) -> FsReply + Send + 'static,
+    ) {
+        self.submit_job(id, kind, paths, Box::new(move |on_open, _| work(on_open)));
     }
 
     #[cfg(test)]
@@ -1324,6 +1348,113 @@ mod tests {
 
         let resume_wait = Arc::clone(&resume);
         tokio::task::spawn_blocking(move || resume_wait.wait())
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await;
+    }
+
+    /// The UI reads an avatar's start at the rate the worker asks of the same share when
+    /// it sends the picture, so a share slow enough to fail the check would fail the send
+    /// too.
+    #[test]
+    fn the_avatar_check_reads_at_the_workers_rate() {
+        assert!(
+            crate::app::AVATAR_PREPARE_TIMEOUT
+                >= crate::user_fs::ReadBounds::for_avatar().idle_timeout,
+            "the check gives up on a share the worker would read"
+        );
+    }
+
+    /// An avatar whose file opened but whose start is read slowly outlives its lane: the
+    /// share answers, so a query for the same folder still runs. A lane that never got
+    /// its file open marks the folder as before.
+    #[tokio::test]
+    async fn a_slow_avatar_read_after_its_file_opened_marks_nothing_hung() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let runner = FsRunner::with_cap_and_timeout(tx, MAX_IN_FLIGHT, Duration::from_secs(60));
+        // No mounts: each path is keyed by its first two folders, `/mnt/slow-share`.
+        lock_or_recover(&runner.state).mounts_override = Some(Vec::new());
+        let picture = PathBuf::from("/mnt/slow-share/photos/me.jpg");
+        let release = Arc::new(Barrier::new(2));
+        let opened = Arc::new(Barrier::new(2));
+        {
+            let (opened, release) = (Arc::clone(&opened), Arc::clone(&release));
+            runner.submit_custom_paths_with_open(
+                1,
+                FsKindKey::AvatarPrepare,
+                vec![picture.clone()],
+                move |on_open| {
+                    on_open();
+                    opened.wait();
+                    release.wait();
+                    FsReply::failed(1)
+                },
+            );
+        }
+        let opened_wait = Arc::clone(&opened);
+        tokio::task::spawn_blocking(move || opened_wait.wait())
+            .await
+            .unwrap();
+        let decoding = rx.recv().await.unwrap();
+        assert_eq!(decoding.id, 1);
+
+        // The read outlives its lane.
+        let later = Instant::now() + crate::app::AVATAR_PREPARE_TIMEOUT + Duration::from_secs(1);
+        let (hung, relaunch) = lock_or_recover(&runner.state).promote_timed_out_lanes(later);
+        assert!(hung.is_empty() && relaunch.is_empty());
+
+        runner.submit_custom_paths(
+            2,
+            FsKindKey::UploadComplete,
+            vec![PathBuf::from("/mnt/slow-share/photos/")],
+            || FsReply::failed(2),
+        );
+        let beside = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(beside.id, 2);
+        assert!(
+            !beside.is_hung(),
+            "a share that opened the file is marked as not answering"
+        );
+
+        let release_wait = Arc::clone(&release);
+        tokio::task::spawn_blocking(move || release_wait.wait())
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await;
+
+        // Stuck before its file opened: the folder is refused while the thread hangs.
+        let release = Arc::new(Barrier::new(2));
+        {
+            let release = Arc::clone(&release);
+            runner.submit_custom_paths(
+                3,
+                FsKindKey::AvatarPrepare,
+                vec![picture.clone()],
+                move || {
+                    release.wait();
+                    FsReply::failed(3)
+                },
+            );
+        }
+        let later = Instant::now() + Duration::from_secs(61);
+        let _ = lock_or_recover(&runner.state).promote_timed_out_lanes(later);
+        runner.submit_custom_paths(
+            4,
+            FsKindKey::UploadComplete,
+            vec![PathBuf::from("/mnt/slow-share/photos/")],
+            || FsReply::failed(4),
+        );
+        let refused = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(refused.id, 4);
+        assert!(refused.is_hung());
+        let release_wait = Arc::clone(&release);
+        tokio::task::spawn_blocking(move || release_wait.wait())
             .await
             .unwrap();
         let _ = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await;
