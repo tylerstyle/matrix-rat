@@ -973,6 +973,7 @@ impl App {
                     "{total} files were not sent (uploads cut off, or waiting their turn). \
                      Attach them again"
                 ));
+                self.told_interrupted_uploads();
             }
             return;
         };
@@ -1011,6 +1012,13 @@ impl App {
                  among them. Attach them again"
             ),
         });
+        self.told_interrupted_uploads();
+    }
+
+    /// The user was told of the uploads a page cut off: the worker keeps them no longer
+    /// (until now, a page closed before this has them told at the next start).
+    fn told_interrupted_uploads(&self) {
+        self.send_matrix(MatrixCmd::BigUpload(BigUploadCmd::Told));
     }
 
     /// A room is gone from the list: its uploads stop, and nothing of them is sent. The
@@ -2933,7 +2941,7 @@ mod tests {
     /// name, size and room, once the rooms are listed; and only once.
     #[test]
     fn uploads_a_closed_page_cut_off_are_told_at_the_next_start() {
-        let (mut app, _commands) = connected();
+        let (mut app, mut receiver) = connected();
         app.rooms.clear();
         let cut_off = |name: &str| Interrupted {
             room_id: "!film".to_owned(),
@@ -2945,8 +2953,13 @@ mod tests {
             uploads: vec![cut_off("holiday.mp4")],
             more: 0,
         });
-        // No rooms yet: it waits for them.
+        // No rooms yet: it waits for them, and the worker keeps them.
         assert_eq!(toast(&app), "");
+        assert!(
+            !commands(&mut receiver)
+                .iter()
+                .any(|command| matches!(command, MatrixCmd::BigUpload(_)))
+        );
         let mut listed = crate::matrix::RoomSummary {
             encrypted: false,
             id: "!film".to_owned(),
@@ -2975,6 +2988,13 @@ mod tests {
                 human_size(3 * 1024 * 1024 * 1024)
             )
         );
+        // Told: the worker keeps them no longer.
+        let told: Vec<String> = commands(&mut receiver)
+            .iter()
+            .filter(|command| matches!(command, MatrixCmd::BigUpload(_)))
+            .map(|command| format!("{command:?}"))
+            .collect();
+        assert_eq!(told, ["BigUpload(Told)"]);
         // Told once.
         app.toast = None;
         listed.unread = true;

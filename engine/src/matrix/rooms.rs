@@ -2187,6 +2187,7 @@ impl Timelines {
             MatrixCmd::BigUpload(BigUploadCmd::Forget { uploads }) => {
                 self.big_uploads.forget_waiting(&uploads).await;
             }
+            MatrixCmd::BigUpload(BigUploadCmd::Told) => self.big_uploads.told().await,
             _ => {}
         }
     }
@@ -8206,7 +8207,7 @@ mod tests {
         .await;
         drop(timelines);
 
-        // The next start: what did not go, by room, name and size; then nothing more.
+        // The next start: what did not go, by room, name and size.
         let (told, more) =
             take_interrupted(&client, &std::sync::atomic::AtomicBool::default()).await;
         assert_eq!(more, 0);
@@ -8216,6 +8217,11 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(ROOM, "two.pdf", 1000), (ROOM, "four.pdf", 1000)]
         );
+        // Once the app has told of them, nothing more.
+        let (answers, _) = tokio::sync::mpsc::unbounded_channel();
+        crate::matrix::big_upload::BigUploads::new(client.clone(), answers)
+            .told()
+            .await;
         assert!(
             take_interrupted(&client, &std::sync::atomic::AtomicBool::default())
                 .await

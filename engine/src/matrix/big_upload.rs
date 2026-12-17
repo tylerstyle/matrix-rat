@@ -99,6 +99,10 @@ pub enum BigUploadCmd {
     /// The files noted as `Waiting` under these numbers are in the send queue (or their
     /// upload started), or were put away: no longer noted. Not answered.
     Forget { uploads: Vec<u64> },
+    /// The app told the user of the uploads a page cut off
+    /// ([`super::MatrixEvent::BigUploadsInterrupted`]): they are no longer kept for the
+    /// next start. Not answered.
+    Told,
 }
 
 /// A file noted as waiting its turn (see [`BigUploadCmd::Waiting`]).
@@ -132,6 +136,7 @@ impl std::fmt::Debug for BigUploadCmd {
             Self::Cancel { upload } => write!(f, "Cancel(upload {upload})"),
             Self::Waiting { files, .. } => write!(f, "Waiting({} files)", files.len()),
             Self::Forget { uploads } => write!(f, "Forget({} files)", uploads.len()),
+            Self::Told => f.write_str("Told"),
         }
     }
 }
@@ -333,6 +338,17 @@ impl BigUploads {
         self.under_way.forget_all(uploads).await;
     }
 
+    /// The app told of the uploads a page cut off (see [`BigUploadCmd::Told`]): they are
+    /// no longer kept.
+    pub async fn told(&self) {
+        if fenced(&self.under_way.fence) {
+            return;
+        }
+        if let Err(err) = self.client.state_store().remove_custom_value(UNTOLD).await {
+            tracing::warn!(why = %logsafe::kind(&err), "could not clear the big uploads told of");
+        }
+    }
+
     fn cancelled(&self, upload: u64, attempt: u32, sent: bool) {
         let _ = self.events.send(MatrixEvent::BigUpload(BigUploadUpdate {
             upload,
@@ -477,6 +493,10 @@ impl Control {
 
 /// Where the uploads under way are noted in the store of the login.
 const UNDER_WAY: &[u8] = b"matrix-rat.big-uploads-under-way";
+/// Where those a page cut off are kept from the start that found them until the app
+/// has told of them ([`BigUploadCmd::Told`]): a page closed in between has them told at
+/// the next start.
+const UNTOLD: &[u8] = b"matrix-rat.big-uploads-untold";
 /// The most uploads noted: a page sends one at a time, others (and files picked after
 /// them) waiting their turn. Well within [`MAX_NOTE_BYTES`], with the longest names.
 /// Past it, the oldest waiting one makes room; an upload that started never does.
@@ -493,7 +513,7 @@ const MAX_NOTED_NAME_BYTES: usize = 4 * MAX_NOTED_NAME;
 const MAX_NOTE_BYTES: usize = 64 * 1024;
 
 /// An upload under way, as noted in the store.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct Noted {
     upload: u64,
     room_id: String,
@@ -632,27 +652,40 @@ impl UnderWay {
 }
 
 /// The big uploads that were under way when this login's last page stopped (closed,
-/// killed, or the session ended), and how many more were (past those noted): told
-/// once, then no more noted. At the start of a session, before any upload of its own
-/// begins.
+/// killed, or the session ended), and how many more were (past those noted), with those
+/// an earlier start found and the app did not tell of yet. No longer noted as under
+/// way: kept until the app has told of them ([`BigUploadCmd::Told`]). At the start of a
+/// session, before any upload of its own begins.
 pub async fn take_interrupted(client: &Client, fence: &AtomicBool) -> (Vec<Interrupted>, usize) {
-    // Taken, they are removed: never by a page whose store is not its own to write.
+    // Taken, they are moved: never by a page whose store is not its own to write.
     if fenced(fence) {
         return (Vec::new(), 0);
     }
-    let store = client.state_store();
-    let bytes = match store.get_custom_value(UNDER_WAY).await {
-        Ok(Some(bytes)) => bytes,
-        Ok(None) => return (Vec::new(), 0),
-        Err(err) => {
-            tracing::warn!(why = %logsafe::kind(&err), "could not read the big uploads under way");
-            return (Vec::new(), 0);
+    let (mut all, mut more) = read_note(client, UNTOLD).await;
+    let (cut, cut_more) = read_note(client, UNDER_WAY).await;
+    if !cut.is_empty() || cut_more > 0 {
+        more = more.saturating_add(cut_more);
+        for noted in cut {
+            // Kept as untold already, by a start whose page closed before the note under
+            // way was removed: told once.
+            if all.contains(&noted) {
+                continue;
+            }
+            if all.len() < MAX_NOTED {
+                all.push(noted);
+            } else {
+                more = more.saturating_add(1);
+            }
         }
-    };
-    if let Err(err) = store.remove_custom_value(UNDER_WAY).await {
-        tracing::warn!(why = %logsafe::kind(&err), "could not clear the big uploads under way");
+        more = more.min(MAX_UNNOTED);
+        let store = client.state_store();
+        if let Err(err) = store.set_custom_value(UNTOLD, encode(&all, more)).await {
+            tracing::warn!(why = %logsafe::kind(&err), "could not keep the big uploads cut off");
+        }
+        if let Err(err) = store.remove_custom_value(UNDER_WAY).await {
+            tracing::warn!(why = %logsafe::kind(&err), "could not clear the big uploads under way");
+        }
     }
-    let (all, more) = decode(&bytes);
     let interrupted = all
         .into_iter()
         .map(|noted| Interrupted {
@@ -663,6 +696,19 @@ pub async fn take_interrupted(client: &Client, fence: &AtomicBool) -> (Vec<Inter
         })
         .collect();
     (interrupted, more)
+}
+
+/// The note under `key` in the store, as far as it is read: nothing if there is none,
+/// or it cannot be read.
+async fn read_note(client: &Client, key: &[u8]) -> (Vec<Noted>, usize) {
+    match client.state_store().get_custom_value(key).await {
+        Ok(Some(bytes)) => decode(&bytes),
+        Ok(None) => (Vec::new(), 0),
+        Err(err) => {
+            tracing::warn!(why = %logsafe::kind(&err), "could not read the big uploads noted");
+            (Vec::new(), 0)
+        }
+    }
 }
 
 /// Whether the worker's write fence is up, in the worker or for the whole page.
@@ -2397,6 +2443,7 @@ mod tests {
         );
 
         // A note that does not say whether it waited was of an upload that started.
+        uploads.told().await;
         client
             .state_store()
             .set_custom_value(
@@ -2518,6 +2565,53 @@ mod tests {
             .map(|cut| cut.name)
             .collect();
         assert_eq!(names, ["one.png", "two.png"]);
+    }
+
+    /// Uploads a page cut off are kept until the app has told of them: a page closed
+    /// before that has them told at the next start, with those cut off since; once
+    /// told, they are not told again. Before, they were removed from the store as the
+    /// session started, and a page closed before its rooms were listed (when they are
+    /// told) lost them without a word.
+    #[tokio::test]
+    async fn uploads_cut_off_are_kept_until_they_are_told() {
+        let client = Client::builder()
+            .homeserver_url("http://127.0.0.1:1")
+            .build()
+            .await
+            .unwrap();
+        let (events, _answers) = tokio::sync::mpsc::unbounded_channel();
+        let uploads = BigUploads::new(client.clone(), events);
+        let note = |upload: u64, name: &str| Noted {
+            upload,
+            room_id: "!room:localhost".into(),
+            name: name.to_owned(),
+            size: 1,
+            waiting: false,
+        };
+        let store = client.state_store();
+        let names = || async {
+            take_interrupted(&client, &AtomicBool::default())
+                .await
+                .0
+                .into_iter()
+                .map(|cut| cut.name)
+                .collect::<Vec<String>>()
+        };
+        store
+            .set_custom_value(UNDER_WAY, encode(&[note(1, "one.mp4")], 0))
+            .await
+            .unwrap();
+        assert_eq!(names().await, ["one.mp4"]);
+        // The page closed before they were told: told at the next start.
+        assert_eq!(names().await, ["one.mp4"]);
+        // Another cut off since (numbers start again with each page).
+        store
+            .set_custom_value(UNDER_WAY, encode(&[note(1, "two.mp4")], 0))
+            .await
+            .unwrap();
+        assert_eq!(names().await, ["one.mp4", "two.mp4"]);
+        uploads.told().await;
+        assert!(names().await.is_empty());
     }
 
     /// A big file sent through the worker into an encrypted room arrives as the SDK's

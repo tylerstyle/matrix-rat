@@ -792,7 +792,9 @@ impl MatrixCmd {
                     match command {
                         BigUploadCmd::Start { room_id, .. }
                         | BigUploadCmd::Waiting { room_id, .. } => id(room_id),
-                        BigUploadCmd::Cancel { .. } | BigUploadCmd::Forget { .. } => None,
+                        BigUploadCmd::Cancel { .. }
+                        | BigUploadCmd::Forget { .. }
+                        | BigUploadCmd::Told => None,
                     },
                     Some(format!("{command:?}")),
                 ],
@@ -2683,7 +2685,8 @@ impl Worker {
                 | MatrixCmd::BigUpload(
                     BigUploadCmd::Cancel { .. }
                     | BigUploadCmd::Waiting { .. }
-                    | BigUploadCmd::Forget { .. },
+                    | BigUploadCmd::Forget { .. }
+                    | BigUploadCmd::Told,
                 )
                 | MatrixCmd::FetchMembers { .. }
                 | MatrixCmd::Manage(_)
@@ -5484,6 +5487,8 @@ mod tests {
         );
         let command = MatrixCmd::BigUpload(BigUploadCmd::Forget { uploads: vec![5] });
         assert_eq!(format!("{command:?}"), "BigUpload(Forget(1 files))");
+        let command = MatrixCmd::BigUpload(BigUploadCmd::Told);
+        assert_eq!(format!("{command:?}"), "BigUpload(Told)");
         let command = MatrixCmd::SetOwnAvatar {
             source: crate::files::Source::Picked(film),
         };
