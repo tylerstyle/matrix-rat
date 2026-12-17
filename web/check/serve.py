@@ -23,16 +23,35 @@ a few addresses of its own for the checks. On 127.0.0.1 only.
 """
 
 import hashlib
+import http.client
 import http.server
 import json
 import mimetypes
+import os
 import sys
 import threading
+import urllib.parse
 from pathlib import Path
 
 root, port, other_port = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 # Empty argument stands for "none" (check/smoke.sh always passes the slot).
 next_root = (sys.argv[4] if len(sys.argv) > 4 else "") or None
+
+
+def parse_matrix_proxy(raw):
+    raw = (raw or "").strip()
+    if not raw:
+        return None
+    parsed = urllib.parse.urlsplit(raw)
+    if parsed.scheme != "http" or parsed.hostname not in ("127.0.0.1", "localhost"):
+        raise ValueError(f"SMOKE_MATRIX_PROXY must be http on loopback, got {raw!r}")
+    return (parsed.hostname, parsed.port or 80)
+
+
+# Optional loopback upstream (set by check/crash-panic.sh from SMOKE_SESSION_URL) so the
+# test-crash-hook dist-crash/ page can talk to the dev homeserver on its own origin under
+# `connect-src 'self'` without a second `trunk serve` build.
+matrix_proxy = parse_matrix_proxy(os.environ.get("SMOKE_MATRIX_PROXY"))
 
 ICON = b'<link rel="icon" href="data:,">'
 FRAME = (
@@ -167,8 +186,57 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == "/passthrough-check":
             return self.answer(PASSTHROUGH, "text/html; charset=utf-8")
         if path.startswith("/_matrix/"):
+            if matrix_proxy is not None:
+                return self.proxy_matrix("GET")
             return self.answer(b'{"versions":["v1.11"]}', "application/json")
         return self.file(path)
+
+    def do_POST(self):
+        return self.proxy_matrix("POST")
+
+    def do_PUT(self):
+        return self.proxy_matrix("PUT")
+
+    def do_DELETE(self):
+        return self.proxy_matrix("DELETE")
+
+    def do_OPTIONS(self):
+        return self.proxy_matrix("OPTIONS")
+
+    def proxy_matrix(self, method):
+        path = self.path.split("?", 1)[0]
+        if matrix_proxy is None or not path.startswith("/_matrix/"):
+            return self.answer(b"method not allowed", "text/plain", status=405)
+        try:
+            length = max(0, int(self.headers.get("Content-Length") or "0"))
+        except ValueError:
+            return self.answer(b"bad request", "text/plain", status=400)
+        body = self.rfile.read(length) if length > 0 else None
+        fwd_headers = {}
+        for name in ("Authorization", "Content-Type", "Accept", "User-Agent"):
+            val = self.headers.get(name)
+            if val is not None:
+                fwd_headers[name] = val
+        conn = http.client.HTTPConnection(matrix_proxy[0], matrix_proxy[1], timeout=60)
+        try:
+            conn.request(method, self.path, body=body, headers=fwd_headers)
+            resp = conn.getresponse()
+            resp_body = resp.read()
+        except OSError:
+            return self.answer(b"bad gateway", "text/plain", status=502)
+        finally:
+            conn.close()
+        try:
+            self.send_response(resp.status)
+            for name in ("Content-Type", "Cache-Control", "Retry-After"):
+                val = resp.getheader(name)
+                if val is not None:
+                    self.send_header(name, val)
+            self.send_header("Content-Length", str(len(resp_body)))
+            self.end_headers()
+            self.wfile.write(resp_body)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
 
 
 class Other(http.server.BaseHTTPRequestHandler):

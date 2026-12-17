@@ -16987,8 +16987,12 @@ if (only === "crash-note-panic") {
   // 6. Real Rust panic in a UI handler of a logged-in tab: the worker must obey the
   //    process-wide panic fence, abort its active `/sync` fetch, and stop BEFORE
   //    `mr.page`/`mr.worker` Web Locks are released for another tab.
+  //    Uses `pageUrl` (the `--features test-crash-hook` `dist-crash/` build served by
+  //    `check/serve.py` with `SMOKE_MATRIX_PROXY` forwarding `/_matrix/*` to the dev
+  //    homeserver) rather than `sessionUrl` (which serves the normal non-hooked `dist/`).
   if (sessionUrl) {
-    const homeserver = new URL(sessionUrl).origin;
+    const liveUrl = pageUrl;
+    const homeserver = new URL(liveUrl).origin;
     const panicLive = await Page.open("crash-note-panic-live", null, 1280, 800);
     let panicTab2 = null;
     let panicToken = "";
@@ -17019,7 +17023,7 @@ if (only === "crash-note-panic") {
           };
         })()`,
       });
-      await panicLive.navigate(sessionUrl);
+      await panicLive.navigate(liveUrl);
       await panicLive.waitText("Log in to Matrix", 60000);
       secret("bobpass");
       await panicLive.clearField();
@@ -17048,15 +17052,19 @@ if (only === "crash-note-panic") {
       const panicRes = await panicLive.eval(`(async () => {
         const st = window.__panicSync;
         const locksBefore = (await navigator.locks.query()).held.map((l) => l.name);
+        const hasHook = typeof window.wasmBindings?.test_crash_hook_panic === "function";
         const btn = document.createElement("button");
         btn.hidden = true;
         document.body.appendChild(btn);
         let trapped = false;
+        let trapKind = "";
         btn.addEventListener("click", () => {
+          if (!hasHook) return;
           try {
             window.wasmBindings.test_crash_hook_panic();
-          } catch (_) {
-            trapped = true;
+          } catch (err) {
+            trapKind = err?.name || String(err);
+            trapped = err instanceof WebAssembly.RuntimeError;
           }
         });
         btn.click();
@@ -17077,7 +17085,9 @@ if (only === "crash-note-panic") {
         }
         await new Promise((r) => setTimeout(r, 600));
         return {
+          hasHook,
           trapped,
+          trapKind,
           hadLocksBefore: locksBefore.includes("mr.page") && locksBefore.includes("mr.worker"),
           locksFree: locksFreeAt >= 0,
           abortedBeforeOrAtFree: abortedAtFree && st.abortAt > 0 && st.abortAt <= locksFreeAt + 15,
@@ -17088,10 +17098,10 @@ if (only === "crash-note-panic") {
           note: localStorage.getItem("mr.crash_note") || "",
         };
       })()`);
-      panicTab2 = await Page.open("crash-note-panic-live-tab2", sessionUrl, 1280, 800, "dark", panicLive.browserContextId);
+      panicTab2 = await Page.open("crash-note-panic-live-tab2", liveUrl, 1280, 800, "dark", panicLive.browserContextId);
       const tab2Synced = await panicTab2.waitFor((t) => isSyncedScreen(t), "tab 2 takes over after logged-in panic", 60000);
       ok("crash-note-panic: real UI-handler panic in logged-in tab aborts active /sync before releasing mr.worker and lets tab 2 take over",
-        synced && hasActiveSync && panicRes.trapped && panicRes.hadLocksBefore &&
+        synced && hasActiveSync && panicRes.hasHook && panicRes.trapped && panicRes.hadLocksBefore &&
         panicRes.locksFree && panicRes.abortedBeforeOrAtFree &&
         panicRes.syncsAfter === panicRes.syncsAtFree &&
         panicRes.overlayShown && panicRes.note.includes("where: web/src/start.rs:") &&
@@ -17099,7 +17109,9 @@ if (only === "crash-note-panic") {
         JSON.stringify({
           synced,
           hasActiveSync,
+          hasHook: panicRes.hasHook,
           trapped: panicRes.trapped,
+          trapKind: panicRes.trapKind,
           locksFree: panicRes.locksFree,
           abortedAtFree: panicRes.abortedAtFree,
           abortedBeforeOrAtFree: panicRes.abortedBeforeOrAtFree,
