@@ -3946,8 +3946,10 @@ impl Worker {
                     () = retry_due, if !sync_paused && !self.is_fenced() => {
                         let due = retry.due(crate::time::Instant::now());
                         if due.start {
-                            retry.started();
+                            // A sync that runs is left as it is, and what it answered since
+                            // its start still counts.
                             if !matches!(sync.state().get(), State::Running) {
+                                retry.started();
                                 let sync = sync.clone();
                                 let started = sync_started.clone();
                                 sync_ops.enqueue(async move {
@@ -9712,9 +9714,9 @@ mod tests {
         );
     }
 
-    /// C5-1, C5-2: a sync whose requests get no answer (a hung server, a black-holed
-    /// network) is noticed: the app is told it timed out, the sync starts again (with
-    /// pauses that grow), and the bar says offline after the grace. Before, it said
+    /// A sync whose requests get no answer (a hung server, a black-holed network) is
+    /// noticed: the app is told it timed out, the sync starts again at once (each time
+    /// the watchdog's wait is over), and the bar says offline after the grace. Before, it said
     /// "Synced" all along: for good in the browser, natively for about three minutes. Once
     /// the server answers again, synced.
     #[tokio::test(flavor = "multi_thread")]

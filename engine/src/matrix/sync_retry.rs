@@ -167,12 +167,13 @@ impl Retry {
         self.start_at = Some(self.start_at.map_or(at, |existing| existing.min(at)));
     }
 
-    /// Clears a pending unexpected-idle restart once `SyncService` reports `Running`
-    /// while not in an error streak (`L1`).
+    /// Clears a pending restart once `SyncService` reports `Running`: a sync that runs
+    /// needs no start. Also in a streak of failures: a stall's restart stops the sync
+    /// (`Idle`, which schedules a start) and starts it at once; that start, left waiting,
+    /// came a second later over a sync that had answered meanwhile, forgot the answer, and
+    /// put the bar offline for a long poll.
     pub(super) fn observed_running(&mut self) {
-        if self.down_since.is_none() {
-            self.start_at = None;
-        }
+        self.start_at = None;
     }
 
     /// When [`Self::due`] has something to do (`None`: nothing waits).
@@ -574,8 +575,9 @@ mod tests {
     }
 
     /// A sync that stalls (a hung server, a black-holed network): each stall is a failure
-    /// that slows the starts down and says offline after the grace, as one that got no
-    /// answer does. Never the app's own, even with answers before it (they would count a
+    /// in a row, as one that got no answer is, and says offline after the grace (the
+    /// session loop starts a stalled sync again at once, whatever pause it brings: the
+    /// watchdog's wait is longer than any). Never the app's own, even with answers before it (they would count a
     /// timeout as the app's): no repair, no reload offered.
     #[test]
     fn a_stalled_sync_fails_like_one_without_an_answer_and_is_never_the_apps_own() {
@@ -629,5 +631,28 @@ mod tests {
         let failed = held.stalled(t0 + STEADY + STALL);
         assert_eq!((failed.in_a_row, failed.pause), (1, Duration::ZERO));
         assert!(failed.went_down);
+    }
+
+    /// A stall's restart: the stop brings `Idle` (a start scheduled a second later), the
+    /// start `Running`, then an answer. The scheduled start never comes, the bar never
+    /// says offline, and the sync is through once it has held.
+    #[test]
+    fn a_stalled_sync_started_again_and_answering_is_not_put_offline_by_its_own_stop() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut retry = Retry::default();
+        retry.answered(t0);
+        let stall = t0 + Duration::from_secs(90);
+        retry.stalled(stall);
+        retry.started();
+        retry.schedule_start(stall + ms(10), Duration::from_secs(1));
+        retry.observed_running();
+        retry.answered(stall + ms(200));
+        let due = retry.due(stall + ms(1100));
+        assert!(!due.start && !due.went_offline, "{due:?}");
+        let due = retry.due(stall + GRACE + ms(1));
+        assert!(!due.start && !due.went_offline, "{due:?}");
+        let due = retry.due(stall + ms(200) + SETTLE);
+        assert!(due.came_back, "{due:?}");
     }
 }
