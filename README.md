@@ -326,8 +326,9 @@ selected, for you to copy by hand). A reply comes back as its text, without what
 answered.
 A message you send stays stored that way until it is in the send queue, which keeps it
 across a restart too (also while you are offline: it goes out once you are back); one that
-could not get there (no session to send it in, as while signing in again, or the message
-it answers could not be fetched) comes back into the composer, above anything written
+could not get there (no session to send it in, as while signing in again; too much
+waiting already while a browser tab is paused; or the message it answers could not be
+fetched) comes back into the composer, above anything written
 since, with the reason. The caption of a big file the browser uploads stays stored the same way until
 the file's message is in the send queue (a page closed meanwhile loses the file, not the
 text: the next start says which upload did not finish, and where, so you can attach it
