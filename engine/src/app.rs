@@ -7578,15 +7578,16 @@ impl App {
             }
             InputEvent::FocusGained => {
                 // Back after a while: a sync that stalled meanwhile is seen to now, not
-                // after the worker's watchdog (C5-2). The browser has its own (page shown
-                // again, back online).
+                // after the worker's watchdog. The browser has its own (page shown again,
+                // back online).
                 if self
                     .focus_lost_at
                     .take()
                     .is_some_and(|at| at.elapsed() >= AWAY_NUDGE)
                     && !self.platform.is_browser()
+                    && !self.logged_out
                 {
-                    self.nudge_sync();
+                    self.send_matrix(MatrixCmd::NudgeSyncAfterFocus);
                 }
                 self.window_focused = true;
                 self.found.focus_reports = true;
@@ -8935,7 +8936,10 @@ impl App {
     }
 
     pub fn on_tick(&mut self) {
-        self.clock_tick(Instant::now(), crate::time::SystemTime::now());
+        // The browser has its own (page shown again, back online).
+        if !self.platform.is_browser() {
+            self.clock_tick(Instant::now(), crate::time::SystemTime::now());
+        }
         self.date_tick();
         self.tick_fs_queries();
         self.older_retry_tick(crate::time::Instant::now());
@@ -8990,7 +8994,7 @@ impl App {
         let mono_gap = mono.saturating_duration_since(last_mono);
         let wall_gap = wall.duration_since(last_wall).unwrap_or_default();
         let woke = mono_gap >= CLOCK_JUMP || wall_gap.saturating_sub(mono_gap) >= CLOCK_JUMP;
-        if woke && !self.platform.is_browser() {
+        if woke && !self.platform.is_browser() && !self.logged_out && !self.is_demo() {
             tracing::info!("the clock jumped: seeing to the sync");
             self.nudge_sync();
         }
@@ -9032,7 +9036,8 @@ impl App {
 const PATH_OPTIONS_SHOWN: usize = 6;
 
 /// Away from the terminal window this long, the sync is seen to when it comes back
-/// (`MatrixCmd::NudgeSync`: started again if no answer came for a while).
+/// (`MatrixCmd::NudgeSyncAfterFocus`: started again if no answer came for longer than a
+/// long poll).
 const AWAY_NUDGE: Duration = Duration::from_secs(30);
 /// Ticks come four times a second; one that comes this much later, by either clock,
 /// follows a sleep of the machine or a stop of the app.
@@ -16187,28 +16192,28 @@ mod tests {
         assert!(commands.try_recv().is_err());
     }
 
-    /// C5-2: the terminal asks the worker to see to the sync when its window comes back
-    /// after a while away, and when the clocks say the machine slept or the app was
-    /// stopped (the worker's timers, its watchdog's too, stood still meanwhile); not for a
-    /// short blur, a steady clock, or a wall clock set back.
+    /// The terminal asks the worker to see to the sync when its window comes back after
+    /// a while away (gently: a sync that answered within a long poll is left as it is),
+    /// and when the clocks say the machine slept or the app was stopped (the worker's
+    /// timers, its watchdog's too, stood still meanwhile); not for a short blur, a steady
+    /// clock, or a wall clock set back.
     #[test]
     fn the_terminal_sees_to_the_sync_after_time_away_and_after_a_sleep() {
         let (mut app, _terminal, mut commands) = connected();
-        let nudges = |commands: &mut tokio::sync::mpsc::UnboundedReceiver<MatrixCmd>| {
-            drain(commands)
-                .iter()
-                .filter(|command| *command == "NudgeSync")
-                .count()
+        let count = |commands: &mut tokio::sync::mpsc::UnboundedReceiver<MatrixCmd>| {
+            let seen = drain(commands);
+            let of = |name: &str| seen.iter().filter(|command| *command == name).count();
+            (of("NudgeSyncAfterFocus"), of("NudgeSync"))
         };
-        nudges(&mut commands);
+        count(&mut commands);
         app.on_event(InputEvent::FocusLost);
         app.on_event(InputEvent::FocusGained);
-        assert_eq!(nudges(&mut commands), 0, "a short blur");
+        assert_eq!(count(&mut commands), (0, 0), "a short blur");
         app.on_event(InputEvent::FocusLost);
         app.focus_lost_at = Instant::now().checked_sub(Duration::from_secs(31));
         assert!(app.focus_lost_at.is_some());
         app.on_event(InputEvent::FocusGained);
-        assert_eq!(nudges(&mut commands), 1, "back after half a minute");
+        assert_eq!(count(&mut commands), (1, 0), "back after half a minute");
 
         let mono = Instant::now();
         let wall = crate::time::SystemTime::now();
@@ -16216,16 +16221,60 @@ mod tests {
         app.clock_seen = None;
         app.clock_tick(mono, wall);
         app.clock_tick(mono + ms(250), wall + ms(250));
-        assert_eq!(nudges(&mut commands), 0, "a steady clock");
+        assert_eq!(count(&mut commands), (0, 0), "a steady clock");
         // The machine slept ten minutes: the monotonic clock stood still.
         app.clock_tick(mono + ms(500), wall + Duration::from_secs(600));
-        assert_eq!(nudges(&mut commands), 1, "after a sleep");
+        assert_eq!(count(&mut commands), (0, 1), "after a sleep");
         // The app was stopped for a minute: both clocks went on, no tick came.
         app.clock_tick(mono + ms(60_500), wall + Duration::from_secs(660));
-        assert_eq!(nudges(&mut commands), 1, "after a stop");
+        assert_eq!(count(&mut commands), (0, 1), "after a stop");
         // The wall clock was set back an hour.
         app.clock_tick(mono + ms(60_750), wall);
-        assert_eq!(nudges(&mut commands), 0, "a clock set back");
+        assert_eq!(count(&mut commands), (0, 0), "a clock set back");
+    }
+
+    /// The browser has its own (page shown again, back online): neither the focus nor the
+    /// clocks nudge there, and the clocks are not even read. Logged out, nothing is sent.
+    #[test]
+    fn the_browser_and_a_logged_out_app_leave_the_sync_alone_on_focus_and_clock_jumps() {
+        let (mut app, _terminal, mut commands) = connected();
+        let ms = Duration::from_millis;
+        app.set_platform(crate::platform::Platform::Browser);
+        drain(&mut commands);
+        app.on_event(InputEvent::FocusLost);
+        app.focus_lost_at = Instant::now().checked_sub(Duration::from_secs(60));
+        app.on_event(InputEvent::FocusGained);
+        app.clock_seen = None;
+        app.on_tick();
+        assert!(
+            app.clock_seen.is_none(),
+            "the browser reads no clock for this"
+        );
+        let (mono, wall) = (Instant::now(), crate::time::SystemTime::now());
+        app.clock_tick(mono, wall);
+        app.clock_tick(mono + ms(250), wall + Duration::from_secs(600));
+        assert!(
+            !drain(&mut commands)
+                .iter()
+                .any(|c| c.starts_with("NudgeSync")),
+            "the browser"
+        );
+
+        let (mut app, _terminal, mut commands) = connected();
+        app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+        drain(&mut commands);
+        app.on_event(InputEvent::FocusLost);
+        app.focus_lost_at = Instant::now().checked_sub(Duration::from_secs(60));
+        app.on_event(InputEvent::FocusGained);
+        app.clock_seen = None;
+        app.clock_tick(mono, wall);
+        app.clock_tick(mono + ms(250), wall + Duration::from_secs(600));
+        assert!(
+            !drain(&mut commands)
+                .iter()
+                .any(|c| c.starts_with("NudgeSync")),
+            "logged out"
+        );
     }
 
     #[test]

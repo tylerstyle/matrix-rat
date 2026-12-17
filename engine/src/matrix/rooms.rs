@@ -2591,6 +2591,7 @@ impl Timelines {
             | MatrixCmd::Logout
             | MatrixCmd::Previews(_)
             | MatrixCmd::NudgeSync
+            | MatrixCmd::NudgeSyncAfterFocus
             | MatrixCmd::PauseSync
             | MatrixCmd::ResumeSync
             | MatrixCmd::Abandon

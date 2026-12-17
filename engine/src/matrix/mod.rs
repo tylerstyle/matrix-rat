@@ -167,6 +167,9 @@ const LATEST_ROOMS: usize = 500;
 const ROOMS_SETTLE: std::time::Duration = std::time::Duration::from_millis(30);
 /// Only restart a `Running` sync on `NudgeSync` if no sync response landed for this long.
 const SYNC_NUDGE_STALE: Duration = Duration::from_secs(10);
+/// The same for [`MatrixCmd::NudgeSyncAfterFocus`]: longer than a long poll of a quiet
+/// account (30 s), so that switching windows does not stop a sync that is fine.
+const SYNC_FOCUS_STALE: Duration = Duration::from_secs(40);
 /// How long after a start the sync is stopped at the soonest (on the terminal), and how
 /// often a stop that has not ended is told again to the room list's loop ([`stop_sync`]).
 const SYNC_STOP_AGAIN: Duration = Duration::from_millis(50);
@@ -376,6 +379,10 @@ pub enum MatrixCmd {
     Previews(bool),
     /// Wake or restart the sync service after returning from background or offline.
     NudgeSync,
+    /// [`Self::NudgeSync`] when the terminal's window has focus again after a while
+    /// away: nothing says the machine slept or the network went, so a sync that runs is
+    /// started again only if no answer came for longer than a long poll takes.
+    NudgeSyncAfterFocus,
     /// Pause the sync service and send queue before the browser freezes the tab (`A1-8`, `A1-9`).
     PauseSync,
     /// Resume the sync service and send queue after the browser unfreezes the tab (`A1-8`, `A1-9`).
@@ -764,6 +771,7 @@ impl MatrixCmd {
             Self::Logout => ("Logout", vec![]),
             Self::Previews(wanted) => ("Previews", vec![Some(wanted.to_string())]),
             Self::NudgeSync => ("NudgeSync", vec![]),
+            Self::NudgeSyncAfterFocus => ("NudgeSyncAfterFocus", vec![]),
             Self::PauseSync => ("PauseSync", vec![]),
             Self::ResumeSync => ("ResumeSync", vec![]),
             Self::Abandon => ("Abandon", vec![]),
@@ -3063,6 +3071,7 @@ impl Worker {
                 | MatrixCmd::Leave { .. }
                 | MatrixCmd::Previews(_)
                 | MatrixCmd::NudgeSync
+                | MatrixCmd::NudgeSyncAfterFocus
                 | MatrixCmd::PauseSync
                 | MatrixCmd::ResumeSync
                 | MatrixCmd::FetchImage { .. }
@@ -4247,7 +4256,12 @@ impl Worker {
                         }
                         break SessionEnd::LoggedOut;
                     }
-                    Some(MatrixCmd::NudgeSync) => {
+                    Some(command @ (MatrixCmd::NudgeSync | MatrixCmd::NudgeSyncAfterFocus)) => {
+                        let stale = if matches!(command, MatrixCmd::NudgeSync) {
+                            SYNC_NUDGE_STALE
+                        } else {
+                            SYNC_FOCUS_STALE
+                        };
                         // Browser refocus / nudge: flush any held timeline snapshot at
                         // once instead of waiting on a clamped background timer.
                         timelines.flush_open_timeline();
@@ -4279,7 +4293,7 @@ impl Worker {
                                 });
                             } else if should_restart_running_sync(
                                 last_sync_response.elapsed(),
-                                SYNC_NUDGE_STALE,
+                                stale,
                             ) {
                                 retry.started();
                                 last_sync_response = crate::time::Instant::now();
@@ -4866,6 +4880,7 @@ fn refuse_command_during_restart(command: MatrixCmd, events: &crate::matrix::Mat
         | MatrixCmd::Typing { .. }
         | MatrixCmd::Previews(_)
         | MatrixCmd::NudgeSync
+        | MatrixCmd::NudgeSyncAfterFocus
         | MatrixCmd::FetchImage { .. }
         | MatrixCmd::FetchAvatar { .. }
         | MatrixCmd::FetchEmotePicture { .. }
@@ -6311,6 +6326,31 @@ mod tests {
         assert!(!open, "a closed channel would be polled on in a spin");
     }
 
+    /// Back at the terminal's window, a sync that answered within a long poll (a quiet
+    /// account answers every 30 s) is left as it is: switching windows used to stop and
+    /// start a sync that was fine, two times in three. One quiet for longer is started
+    /// again.
+    #[test]
+    fn a_sync_that_answered_within_a_long_poll_is_left_alone_when_the_window_is_back() {
+        assert!(!should_restart_running_sync(
+            Duration::from_secs(15),
+            SYNC_FOCUS_STALE
+        ));
+        assert!(!should_restart_running_sync(
+            Duration::from_secs(35),
+            SYNC_FOCUS_STALE
+        ));
+        assert!(should_restart_running_sync(
+            Duration::from_secs(40),
+            SYNC_FOCUS_STALE
+        ));
+        // Woken or back online, sooner.
+        assert!(should_restart_running_sync(
+            Duration::from_secs(15),
+            SYNC_NUDGE_STALE
+        ));
+    }
+
     #[test]
     fn should_restart_running_sync_requires_stale_interval() {
         assert!(!should_restart_running_sync(
@@ -7074,6 +7114,31 @@ mod tests {
         assert!(
             refused_paginate,
             "Paginate during backoff must emit PaginateFailed"
+        );
+    }
+
+    /// A nudge of the sync that comes while the session starts again (the window back in
+    /// focus, a wake) is dropped without a word: the new session's sync starts anyway,
+    /// and a toast about it would be noise.
+    #[tokio::test]
+    async fn a_nudge_while_the_session_starts_again_is_dropped_without_a_word() {
+        let (tx, mut rx) = unbounded_channel::<MatrixCmd>();
+        let (events_tx, mut events_rx) = crate::matrix::matrix_event_channel();
+        let mut search_history = false;
+        tx.send(MatrixCmd::NudgeSyncAfterFocus).unwrap();
+        tx.send(MatrixCmd::NudgeSync).unwrap();
+        tx.send(MatrixCmd::Logout).unwrap();
+        let action = wait_session_error_retry(
+            &mut rx,
+            &mut search_history,
+            &events_tx,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(action, ErrorRetryAction::Logout);
+        assert!(
+            events_rx.try_recv().is_err(),
+            "a nudge during the restart is told nothing"
         );
     }
 
