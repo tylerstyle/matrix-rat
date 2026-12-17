@@ -121,6 +121,9 @@ const NOTICE_MOST: usize = 6;
 /// Unread counts that rise right after login are the backlog arriving, not news.
 const SESSION_SETTLE: Duration = Duration::from_secs(20);
 const WHEEL_LINES: usize = 3;
+/// Requests for newer messages of a slice that brought nothing to show (only hidden
+/// events) before giving up on filling the view by ourselves.
+const MAX_EMPTY_FORWARD: u8 = 5;
 
 /// Where a key came from, for the one step that tells them apart (`App::on_key_from`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3639,6 +3642,7 @@ impl App {
         self.timeline.loading_newer = false;
         self.timeline.want_newer = false;
         self.timeline.auto_fill_failed = false;
+        self.timeline.empty_forward_batches = 0;
         self.timeline.generation = None;
         self.cancel_viewer_dig();
         // What failed before the restart is asked for afresh, from the first pause.
@@ -5118,7 +5122,6 @@ impl App {
     /// Loads newer messages when the newest loaded message of a detached `/context` slice
     /// is on screen and either the view is not full yet or the user scrolled downward.
     fn maybe_load_newer(&mut self) {
-        const MAX_EMPTY: u8 = 5;
         let count = self.messages().len();
         let view = &mut self.timeline;
         if !view.detached {
@@ -5128,7 +5131,7 @@ impl App {
         if !std::mem::take(&mut view.want_newer) || view.loading_newer || view.reached_end {
             return;
         }
-        let filling = !view.view_full && view.empty_forward_batches < MAX_EMPTY;
+        let filling = !view.view_full && view.empty_forward_batches < MAX_EMPTY_FORWARD;
         if !(view.newer_armed || filling) {
             return;
         }
@@ -6784,6 +6787,10 @@ impl App {
                         self.timeline.older_armed |= self.timeline.at_top;
                         self.dirty = true;
                     }
+                    // So is a short slice's newer end, which stopped filling at a failure.
+                    if std::mem::take(&mut self.timeline.empty_forward_batches) > 0 {
+                        self.dirty = true;
+                    }
                     self.maybe_open_startup_target();
                 }
             }
@@ -6934,13 +6941,14 @@ impl App {
                 generation,
                 newer: true,
             } => {
-                // Not the end of the slice: scrolling down asks again; filling the view
-                // by itself gives up after a few, as for pages that bring nothing. Only a
-                // request in flight counts (a late refusal of a restart does not).
+                // Not the end of the slice: scrolling down asks again. Filling the view by
+                // itself stops at once (asking a failing server again and again brings
+                // nothing) until the sync is back. Only a request in flight counts (a
+                // late refusal of a restart does not).
                 if generation == self.generation {
                     let view = &mut self.timeline;
                     if std::mem::take(&mut view.loading_newer) {
-                        view.empty_forward_batches = view.empty_forward_batches.saturating_add(1);
+                        view.empty_forward_batches = MAX_EMPTY_FORWARD;
                     }
                     self.dirty = true;
                 }
@@ -15194,20 +15202,73 @@ mod tests {
             newer: true,
         });
         assert!(!app.timeline.loading_newer && !app.timeline.reached_end);
-        assert_eq!(app.timeline.empty_forward_batches, 1);
         redraw(&mut app, &mut terminal);
         assert!(!screen_text(&terminal).contains("loading newer messages"));
-        // A late one, of a request no longer in flight (a refusal while the session
-        // started again), counts for nothing.
-        app.on_matrix(MatrixEvent::PaginateFailed {
-            generation: app.generation,
-            newer: true,
-        });
-        assert_eq!(app.timeline.empty_forward_batches, 1);
         app.on_event(key(KeyCode::PageDown));
         redraw(&mut app, &mut terminal);
         app.after_draw();
         assert_eq!(drain(&mut commands), ["PaginateForwards(!a)"]);
+    }
+
+    /// A short slice whose newer page fails asks once, not again and again by itself:
+    /// filling it starts again when the sync is back, or after a restart.
+    #[test]
+    fn a_short_slice_whose_newer_page_fails_asks_once_until_the_sync_is_back() {
+        let (mut app, mut terminal, mut commands) = connected();
+        drain(&mut commands);
+        app.jump_to_event("!a".into(), "$ev5".into(), None);
+        let generation = app.next_gen;
+        drain(&mut commands);
+        let slice: Vec<Message> = (0..3)
+            .map(|i| remote(&i.to_string(), "bob", &format!("msg {i:02}")))
+            .collect();
+        app.on_matrix(detached_timeline(
+            "!a", generation, "$ev5", None, false, slice,
+        ));
+        let forwards = |commands: &mut tokio::sync::mpsc::UnboundedReceiver<MatrixCmd>| {
+            drain(commands)
+                .iter()
+                .filter(|c| c.starts_with("PaginateForwards"))
+                .count()
+        };
+        let mut asked = 0;
+        for _ in 0..6 {
+            frame(&mut app, &mut terminal);
+            asked += forwards(&mut commands);
+            app.on_matrix(MatrixEvent::PaginateFailed {
+                generation: app.generation,
+                newer: true,
+            });
+        }
+        frame(&mut app, &mut terminal);
+        asked += forwards(&mut commands);
+        assert!(!app.timeline.view_full, "the slice is short");
+        assert_eq!(asked, 1, "one request, not one after each failure");
+
+        app.on_matrix(MatrixEvent::Sync(SyncStatus::Synced));
+        frame(&mut app, &mut terminal);
+        assert_eq!(
+            forwards(&mut commands),
+            1,
+            "asked again when the sync is back"
+        );
+
+        app.on_matrix(MatrixEvent::PaginateFailed {
+            generation: app.generation,
+            newer: true,
+        });
+        app.clear_in_flight_for_restart();
+        assert_eq!(
+            app.timeline.empty_forward_batches, 0,
+            "a restart starts afresh"
+        );
+        // The refusal of a request that went out before the restart comes late: it
+        // stops nothing (no request is in flight).
+        app.on_matrix(MatrixEvent::PaginateFailed {
+            generation: app.generation,
+            newer: true,
+        });
+        assert_eq!(app.timeline.empty_forward_batches, 0, "a late refusal");
     }
 
     #[test]
