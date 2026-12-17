@@ -1988,6 +1988,35 @@ async fn before_logout(paths: &Paths, target: &ReauthTarget) {
 #[cfg(not(target_family = "wasm"))]
 async fn before_logout(_paths: &Paths, _target: &ReauthTarget) {}
 
+/// A session that ends here (but at quitting): natively its stores are closed, and their
+/// files, before what comes next touches them (`session::close`): a logout deletes
+/// them, a login sets them aside, a restore opens them again.
+#[cfg(not(target_family = "wasm"))]
+async fn end_session(paths: &Paths, active: session::ActiveSession) {
+    session::close(paths, active).await;
+}
+
+/// The browser's: the SDK keeps its databases open until the page goes, and nothing
+/// here moves or deletes them while it does (`session::clear`).
+#[cfg(target_family = "wasm")]
+async fn end_session(_paths: &Paths, active: session::ActiveSession) {
+    drop(active);
+}
+
+/// A session that ends for good, whose stores and search index are deleted next (a
+/// logout, an expired session): natively as [`end_session`], and its search index is
+/// closed too and its rooms' folders deleted (`session::close_for_good`).
+#[cfg(not(target_family = "wasm"))]
+async fn end_session_for_good(paths: &Paths, active: session::ActiveSession) {
+    session::close_for_good(paths, active).await;
+}
+
+/// The browser's, as [`end_session`].
+#[cfg(target_family = "wasm")]
+async fn end_session_for_good(_paths: &Paths, active: session::ActiveSession) {
+    drop(active);
+}
+
 /// What came of waiting on the login screen.
 enum LoginNext {
     /// A login: its session, and a note for the user if there is one.
@@ -2210,7 +2239,7 @@ impl Worker {
                     tracing::warn!(why = %crate::logsafe::kind_any(&err), "could not record soft logout state");
                 }
                 let joined = search::joined_room_ids(&active.client, &left);
-                drop(active);
+                end_session(&self.paths, active).await;
                 search::prune_search_dir_off_loop(&self.paths.search_dir(), joined).await;
                 *pending = Some(PendingAuth::Reauth {
                     target,
@@ -2222,7 +2251,7 @@ impl Worker {
             }
             Ok(SessionEnd::Expired) => {
                 let target = active.target.clone();
-                drop(active);
+                end_session_for_good(&self.paths, active).await;
                 session::forget(&self.paths, Some(&target)).await;
                 *pending = Some(PendingAuth::Fresh {
                     reason: Some("Your session has expired. Please log in again.".to_owned()),
@@ -2244,7 +2273,9 @@ impl Worker {
                         reason = Some(auth::LOGGED_OUT_UNTOLD.to_owned());
                     }
                 }
-                drop(active);
+                // Closed before they are deleted: what still used them would make a
+                // database again in the folder being deleted, or a room's index.
+                end_session_for_good(&self.paths, active).await;
                 session::clear(&self.paths, Some(&target)).await;
                 if let Some(note) = &reason {
                     keep_note_over_reload(note);
@@ -2253,9 +2284,9 @@ impl Worker {
                 *pending = Some(PendingAuth::Fresh { reason });
             }
             Err(err) => {
-                drop(active);
                 tracing::error!(why = %crate::logsafe::kind_any(&err), "session failed");
                 self.emit(MatrixEvent::Error(format!("{err:#}")));
+                end_session(&self.paths, active).await;
                 // Keep the session on disk: this may be a temporary problem.
                 // Try again shortly, unless told to stop first.
                 let retry = rt::sleep(Duration::from_secs(5));
@@ -6603,6 +6634,71 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A logout closes the session's stores before it deletes them (`end_session`):
+    /// once it is done no file of the store is open here, not even a deleted one that
+    /// could still be written to or made again by its name, and the store is gone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn worker_logout_closes_the_stores_before_it_deletes_them() {
+        let server = MockMatrixServer::start(false).await;
+        let root = std::env::temp_dir().join(format!("matrix-rat-logout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            log_dir: root.join("log"),
+            runtime_dir: root.join("run"),
+            profile: "logouttest".into(),
+        };
+        paths.create_dirs().unwrap();
+        // As the system names it, also once it is deleted.
+        let store = std::fs::canonicalize(&paths.data_dir)
+            .unwrap()
+            .join("store");
+        if session::store_open_below(store.clone()).await.is_none() {
+            eprintln!("skipped: without /proc what is open cannot be told");
+            return;
+        }
+
+        let (handle, mut events) =
+            spawn_with(paths.clone(), WorkerOptions::agent(SecretStoreMode::File));
+        handle.send(MatrixCmd::LoginPassword {
+            homeserver: server.base_url.clone(),
+            username: "alice".into(),
+            password: String::from("pw").into(),
+        });
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                match events.recv().await.expect("worker stopped") {
+                    MatrixEvent::LoginFailed(e) | MatrixEvent::Error(e) => panic!("{e}"),
+                    MatrixEvent::Sync(SyncStatus::Synced) => return,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for the first sync");
+        assert_eq!(session::store_open_below(store.clone()).await, Some(true));
+
+        handle.send(MatrixCmd::Logout);
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                match events.recv().await.expect("worker stopped") {
+                    MatrixEvent::LoggedOut => return,
+                    MatrixEvent::Error(e) => panic!("{e}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for the logout");
+        assert_eq!(session::store_open_below(store.clone()).await, Some(false));
+        assert!(!paths.store_dir().exists());
+
+        handle.send(MatrixCmd::Shutdown);
+        while events.recv().await.is_some() {}
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn worker_hard_logout_ends_the_session_and_device_mismatch_sets_the_store_aside() {
         // Part 1: hard logout (soft_logout = false) marks session.json ended and emits NeedLogin.
@@ -6814,7 +6910,7 @@ mod tests {
         // Server invalidates the old access token via /logout and we record soft-logout state.
         active.client.logout().await.unwrap();
         session::mark_soft_logout(&paths, &active).await.unwrap();
-        drop(active);
+        session::close(&paths, active).await;
 
         let session::RestoreOutcome::NeedReauth {
             target,
@@ -6851,9 +6947,12 @@ mod tests {
             .unwrap();
         assert_eq!(orig_key, reauth_key);
 
+        // As the worker logs out: the stores are closed before they are deleted, and
+        // nothing is made again in their place.
         reauth.session.client.logout().await.unwrap();
-        drop(reauth);
+        session::close(&paths, reauth.session).await;
         session::clear(&paths, Some(&target)).await;
+        assert!(!paths.store_dir().exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

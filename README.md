@@ -671,7 +671,11 @@ There is no command that lists or removes profiles; a profile is its two folders
   opened either (that would give the device new keys); the start says so instead. A
   message or media cache that would not open is no reason to log in again: it is set
   aside in `store/damaged-cache.1` (then `.2`, …), the session starts with an empty
-  one, and a notice says so.
+  one, and a notice says so. A session that ends (a logout, an expired session) closes
+  its stores and its search index before anything else touches them. A login sets no
+  store aside, nor a start a cache, while matrix-rat still has the store open: nothing
+  changes then, and the login screen says that the local store is still in use and
+  nothing was changed (try again in a moment).
 
 ## Good to know
 
