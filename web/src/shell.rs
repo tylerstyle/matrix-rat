@@ -381,7 +381,9 @@ pub(crate) enum Work {
     AvatarImageLoaded(u64),
     /// An active avatar `<img>` fired an `error` event: invalidate its slots/URL and back off.
     AvatarImageFailed(u64),
-    /// Flush the active room or thread draft immediately (`visibilitychange(hidden)`, `pagehide`).
+    /// Flush the active room or thread draft immediately (`visibilitychange(hidden)`,
+    /// `pagehide`). The browser relies on IndexedDB via the live worker and keeps no
+    /// separate `pending-drafts.json` / `localStorage` offline-drafts file on worker stop.
     FlushDraft,
     /// The page's audio element said something of the sound it plays: `App::on_audio`.
     Audio(PlayerUpdate),

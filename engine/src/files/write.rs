@@ -1,10 +1,74 @@
 //! Writing files on this machine: private (0600), never over an existing file, and
 //! under their name only when they are complete.
 
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+use std::time::Duration;
 
 use super::safe_name;
+
+/// Process-wide registry of `.matrix-rat-*.part` files currently held open by `write_new`
+/// or `NewFile`, so quit cleanup can unlink any partial file whose blocking thread was
+/// cut short by `runtime.shutdown_timeout`.
+static ACTIVE_PARTIALS: LazyLock<Mutex<HashSet<PathBuf>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+fn register_partial(path: &Path) {
+    crate::locks::lock_or_recover(&ACTIVE_PARTIALS).insert(path.to_path_buf());
+}
+
+fn unregister_partial(path: &Path) {
+    crate::locks::lock_or_recover(&ACTIVE_PARTIALS).remove(path);
+}
+
+/// Removes any `.matrix-rat-*.part` files still registered by blocking save/archive
+/// threads that outlived `runtime.shutdown_timeout`, bounded by `timeout` so a hung
+/// network mount cannot keep the process alive at quit.
+pub fn remove_active_partials_bounded(timeout: Duration) {
+    remove_active_partials_matching(timeout, |_| true);
+}
+
+fn remove_active_partials_matching(
+    timeout: Duration,
+    mut should_remove: impl FnMut(&Path) -> bool,
+) {
+    let paths: Vec<PathBuf> = {
+        let mut active = crate::locks::lock_or_recover(&ACTIVE_PARTIALS);
+        let matching: Vec<PathBuf> = active
+            .iter()
+            .filter(|path| should_remove(path))
+            .cloned()
+            .collect();
+        for path in &matching {
+            active.remove(path);
+        }
+        matching
+    };
+    if paths.is_empty() {
+        return;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("mr-part-cleanup".to_owned())
+        .spawn(move || {
+            for path in paths {
+                let _ = std::fs::remove_file(&path);
+            }
+            let _ = tx.send(());
+        });
+    let _ = rx.recv_timeout(timeout);
+}
+
+struct PartialGuard(PathBuf);
+
+impl Drop for PartialGuard {
+    fn drop(&mut self) {
+        unregister_partial(&self.0);
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
 
 /// Writes `bytes` into `dir` under `name`, or `name (1)`, `name (2)`… if that exists:
 /// nothing is ever overwritten, no link is followed, and the file appears under its
@@ -42,12 +106,11 @@ pub fn write_new(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<PathBu
     let Some((partial, mut file)) = partial else {
         return Err(std::io::Error::other("could not create a temporary file"));
     };
-    let result = file
-        .write_all(bytes)
+    register_partial(&partial);
+    let guard = PartialGuard(partial);
+    file.write_all(bytes)
         .and_then(|()| file.sync_all())
-        .and_then(|()| publish(dir, &name, &partial));
-    let _ = std::fs::remove_file(&partial);
-    result
+        .and_then(|()| publish(dir, &name, &guard.0))
 }
 
 /// A private file that is written piece by piece: it appears in `dir` under its name
@@ -82,6 +145,7 @@ impl NewFile {
                 .open(&partial)
             {
                 Ok(file) => {
+                    register_partial(&partial);
                     return Ok(Self {
                         dir: dir.to_owned(),
                         name: safe_name(name),
@@ -117,6 +181,7 @@ impl Write for NewFile {
 
 impl Drop for NewFile {
     fn drop(&mut self) {
+        unregister_partial(&self.partial);
         let _ = std::fs::remove_file(&self.partial);
     }
 }
@@ -366,6 +431,26 @@ mod tests {
         file.write_all(b"half").unwrap();
         drop(file);
         assert_eq!(names(&dir), ["room (1).md", "room.md"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_active_partials_unlinks_abandoned_part_files() {
+        let dir =
+            std::env::temp_dir().join(format!("matrix-rat-abandoned-part-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut file = NewFile::create(&dir, "cut-short.bin").unwrap();
+        file.write_all(b"partial secret bytes").unwrap();
+        let part_path = file.partial.clone();
+        // Simulate a blocking save thread cut short by `runtime.shutdown_timeout`, where
+        // `NewFile::drop` never gets to run.
+        std::mem::forget(file);
+        assert!(part_path.exists(), ".part file should exist before cleanup");
+        remove_active_partials_matching(Duration::from_secs(1), |path| path.starts_with(&dir));
+        assert!(
+            !part_path.exists(),
+            "quit cleanup must unlink abandoned .part files"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

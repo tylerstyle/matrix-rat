@@ -277,6 +277,9 @@ pub mod cli {
     pub mod doctor {
         pub use crate::doctor::command_line;
     }
+    pub mod files {
+        pub use crate::files::remove_active_partials_bounded;
+    }
     pub mod lock {
         pub use crate::lock::ProfileLock;
     }

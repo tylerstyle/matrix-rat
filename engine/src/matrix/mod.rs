@@ -10586,6 +10586,11 @@ mod tests {
         ));
     }
 
+    /// Verifies that a genuine panic unwind drops `SyncStopGuard` and stops `SyncService`
+    /// so the `Client` reference count drops to zero. Paired with
+    /// `worker_unwind_with_real_sync_service_stops_sync_and_drops_client` (which cancels
+    /// `run_session` directly, dropping all `run_session` locals in the same order),
+    /// this covers both real panic unwinding of the stop guard and `run_session` teardown.
     #[tokio::test]
     async fn run_session_panic_unwind_stops_sync_and_drops_client() {
         let client = left::testing::Server {
