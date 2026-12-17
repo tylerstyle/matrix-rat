@@ -157,9 +157,9 @@ for user in ("alice", "bob"):
     for _ in range(5):
         status, synced = call("GET", "/_matrix/client/v3/sync?timeout=0&filter="
                               + urllib.parse.quote(sync_filter, safe=""), token)
-        invited = [room for room in
-                   (synced.get("rooms", {}).get("invite", {}) if status == 200 else {})
-                   if room != lounge]
+        # A server may send null for a part it has nothing in.
+        rooms = (synced.get("rooms") or {}) if status == 200 and isinstance(synced, dict) else {}
+        invited = [room for room in (rooms.get("invite") or {}) if room != lounge]
         if not invited:
             break
         turned_down = 0
