@@ -25,9 +25,10 @@
 //!   key immediately receives [`FsReply::hung`] with zero threads spawned and zero global
 //!   slots consumed (one slot per dead folder after its first timeout).
 //! - A newer query of a kind waits behind a live lane of that kind only when it names the
-//!   same folders (it replaces that lane's single queued job and runs on the same thread);
-//!   for other folders it gets a lane of its own, so a healthy folder never waits behind
-//!   one that does not answer. The app waits for one answer a kind, so a newer query
+//!   same folders, and the lane is not stuck in another folder than the query's paths
+//!   lead to, by their own text or through a link walked before (it replaces that lane's
+//!   single queued job and runs on the same thread); otherwise it gets a lane of its own,
+//!   so a healthy folder never waits behind one that does not answer. The app waits for one answer a kind, so a newer query
 //!   drops any older one of its kind still queued.
 //! - Once `in_flight` reaches [`MAX_IN_FLIGHT`] across all lanes, new queries on
 //!   healthy paths receive [`FsReply::busy`] immediately.
@@ -293,6 +294,11 @@ impl FsRunner {
             let mut guard = lock_or_recover(&self.state);
             let (hung_replies, relaunch) = guard.promote_timed_out_lanes(now);
             let keys = resolve_mount_keys(&target_paths, &guard.mounts);
+            // Where this query's paths lead through links walked before.
+            let through: Vec<PathBuf> = target_paths
+                .iter()
+                .filter_map(|path| guard.aliases.target_key(path, &guard.mounts))
+                .collect();
             // The app waits for one answer a kind: an older query of this kind still
             // queued is superseded, whatever becomes of this one.
             for lane in guard.lanes.values_mut() {
@@ -309,13 +315,14 @@ impl FsRunner {
             } else if let Some(lane) = guard.lanes.values_mut().find(|lane| {
                 lane.kind == kind
                     && lane.mount_keys == keys
-                    && lane
-                        .current_key
-                        .as_ref()
-                        .is_none_or(|stuck_in| keys.contains(stuck_in))
+                    && lane.current_key.as_ref().is_none_or(|stuck_in| {
+                        keys.contains(stuck_in) || through.contains(stuck_in)
+                    })
             }) {
                 // A live lane of this kind on the same folders, not stuck in another one
-                // (a link in them may have led its walk elsewhere): wait on its thread.
+                // than these paths lead to (a link in them may have led its walk
+                // elsewhere): wait on its thread. Through the same link to where the lane
+                // is stuck, a thread of its own would only park there too.
                 lane.queued = Some(QueuedJob {
                     id,
                     target_paths,
@@ -1351,6 +1358,72 @@ mod tests {
             .await
             .unwrap();
         let _ = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await;
+    }
+
+    /// A second query through the link a lane walked into its target, where the lane is
+    /// stuck, waits on that lane instead of parking a thread of its own on the target:
+    /// a dead mount behind a link holds one slot, however often Tab is pressed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_query_through_the_link_a_lane_is_stuck_behind_waits_on_it() {
+        use crate::user_fs::tests::LinkedShare;
+
+        let share = LinkedShare::new("fs-runner-same-link");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let runner = FsRunner::with_cap_and_timeout(tx, MAX_IN_FLIGHT, Duration::from_secs(10));
+        let at_hop = Arc::new(Barrier::new(2));
+        let resume = Arc::new(Barrier::new(2));
+        {
+            let mut state = lock_or_recover(&runner.state);
+            state.mounts_override = Some(share.mounts());
+            state.pause_after_hop = Some((Arc::clone(&at_hop), Arc::clone(&resume)));
+        }
+        let through_link = share.link.join("film.mkv");
+        let touched = through_link.clone();
+        runner.submit_custom_paths_with_touch(
+            1,
+            FsKindKey::UploadComplete,
+            vec![through_link],
+            move |on_touch| {
+                on_touch(&touched);
+                FsReply::failed(1)
+            },
+        );
+        let hop_wait = Arc::clone(&at_hop);
+        tokio::task::spawn_blocking(move || hop_wait.wait())
+            .await
+            .unwrap();
+
+        // The same kind, through the same link.
+        runner.submit_custom_paths(
+            2,
+            FsKindKey::UploadComplete,
+            vec![share.link.join("other")],
+            || FsReply::failed(2),
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), rx.recv())
+                .await
+                .is_err(),
+            "the query through the link took a thread of its own"
+        );
+        assert_eq!(runner.spawned_threads(), 1);
+
+        // Once the lane goes on, the query runs on its thread.
+        let resume_wait = Arc::clone(&resume);
+        tokio::task::spawn_blocking(move || resume_wait.wait())
+            .await
+            .unwrap();
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let reply = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            ids.push(reply.id);
+        }
+        assert_eq!(ids, vec![1, 2]);
+        assert_eq!(runner.spawned_threads(), 1);
     }
 
     /// The UI reads an avatar's start at the rate the worker asks of the same share when
