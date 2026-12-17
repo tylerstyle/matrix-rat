@@ -109,6 +109,26 @@ impl CompleteState {
         self.dismissed_start = None;
     }
 
+    /// Drops any in-flight `FetchMembers` marker whose answer has not arrived yet so a
+    /// restarted session can re-request the room's members.
+    pub(super) fn clear_pending_member_fetch(&mut self) {
+        if let Some(asked) = &self.opened_for_room
+            && !self.room_members.contains_key(asked)
+        {
+            self.opened_for_room = None;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn clear_asked_members(&mut self) {
+        self.opened_for_room = None;
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_asked_members(&self) -> bool {
+        self.opened_for_room.is_some()
+    }
+
     /// [`crate::model::mark_namesakes`] on `messages` of the room `room_id`, where the
     /// members the app holds of it (for `@` completion) count too: someone a line is
     /// about who wrote nothing loaded (banned, say) and goes by a member's name is
@@ -127,6 +147,9 @@ impl CompleteState {
 impl App {
     /// Requests room members from the Matrix worker at most once per room open (never on keystrokes).
     pub(super) fn request_members_for_open_room(&mut self) {
+        if !self.is_demo() && !self.worker_live() {
+            return;
+        }
         let Some(room) = self.room() else {
             return;
         };

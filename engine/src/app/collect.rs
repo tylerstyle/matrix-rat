@@ -96,6 +96,11 @@ impl CollectState {
     fn look_up(&mut self, probes: &dyn Probes) {
         self.command = probes.summary(&self.summary_setting);
     }
+
+    #[cfg(test)]
+    pub(super) fn has_archive(&self) -> bool {
+        self.archive.is_some()
+    }
 }
 
 /// Where a finished archive ended up, for the popup to name (the bytes of a browser
@@ -404,6 +409,10 @@ impl App {
                 ..
             })))
         ) {
+            return;
+        }
+        if !self.is_demo() && !self.worker_live() {
+            self.show_toast(self.offline_or_demo_reason());
             return;
         }
         let request = self.next_collect_request();

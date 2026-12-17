@@ -1944,4 +1944,377 @@ mod tests {
             "SaveDraft queued before SessionRestarting must be re-sent on LoggedIn: {resent:?}"
         );
     }
+
+    #[test]
+    fn offline_guards_prevent_stuck_archive_threads_transcript_members_and_recovery_confirm() {
+        use crate::action::{Action, Pane};
+        use crate::config::Config;
+        use crate::devices::{Click, KeysPopup, KeysStage};
+        use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
+        use crate::matrix::{
+            DevicesCmd, MatrixCmd, MatrixEvent, MatrixHandle, RoomCategory, RoomSummary,
+        };
+        use crate::modal::{Modal, ThreadsLoad, ThreadsPopup};
+        use crate::model::{Attachment, AudioMeta, ItemRef, MediaKind, Message};
+
+        let make_room = || {
+            vec![RoomSummary {
+                id: "!a:x".to_owned(),
+                name: "Room A".to_owned(),
+                category: RoomCategory::Room,
+                notifications: 0,
+                preview: None,
+                server_notifications: 0,
+                mention: false,
+                mentions: 0,
+                unread: false,
+                marked_unread: false,
+                avatar: None,
+                alias: None,
+                direct: false,
+                muted: false,
+                encrypted: true,
+                call_participants: 0,
+                lineage: Default::default(),
+            }]
+        };
+
+        let (handle, _cmds) = MatrixHandle::for_test();
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(handle),
+            crate::theme::ColorScheme::Dark,
+        );
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        app.on_matrix(MatrixEvent::Rooms(make_room()));
+        app.complete.clear_asked_members();
+
+        // Crash worker into Restarting (offline).
+        app.on_worker_crashed(true);
+        assert!(!app.worker_live());
+
+        // 1. Archive start while disconnected stays Asking and does not set collect.archive.
+        app.open_modal(Modal::Collect(crate::app::collect::Popup::Archive(
+            crate::app::collect::ArchivePopup {
+                room_id: "!a:x".to_owned(),
+                room_name: "Room A".to_owned(),
+                held: Some(5),
+                selected: 0,
+                dir: std::path::PathBuf::from("/tmp"),
+                file_name: "room-a.md".to_owned(),
+                stage: crate::app::collect::ArchiveStage::Asking,
+            },
+        )));
+        app.on_event(InputEvent::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        assert!(
+            matches!(
+                &app.modal,
+                Some(Modal::Collect(crate::app::collect::Popup::Archive(p)))
+                    if matches!(p.stage, crate::app::collect::ArchiveStage::Asking)
+            ),
+            "offline archive submit must stay in Asking stage"
+        );
+        assert!(!app.collect.has_archive());
+
+        // 2. Thread list load_more while disconnected stays More (not stuck Loading).
+        let mut threads_popup =
+            ThreadsPopup::new("!a:x".to_owned(), "Room A".to_owned(), 1, Vec::new(), false);
+        threads_popup.add_page(Vec::new(), Some("tok2".to_owned()));
+        assert_eq!(threads_popup.load, ThreadsLoad::More);
+        app.open_modal(Modal::Threads(threads_popup));
+        app.load_more_threads();
+        assert!(
+            matches!(
+                &app.modal,
+                Some(Modal::Threads(p)) if p.load == ThreadsLoad::More
+            ),
+            "offline load_more_threads must stay More"
+        );
+
+        // 3. Member fetch while disconnected must not mark opened_for_room as fetched.
+        app.modal = None;
+        app.request_members_for_open_room();
+        assert!(
+            !app.complete.has_asked_members(),
+            "offline FetchMembers must not lock opened_for_room"
+        );
+
+        // 4. Transcript start while disconnected must not push a stuck Fetching run.
+        let address = "mxc://example.org/v1".to_owned();
+        let voice_msg = Message {
+            id: "v1".to_owned(),
+            item: Some(ItemRef::Event("$v1".to_owned())),
+            sender: "Bob".to_owned(),
+            time: "10:00".to_owned(),
+            day: "Today".to_owned(),
+            body: "voice.ogg".to_owned(),
+            file: Some(Attachment {
+                key: address.clone(),
+                name: "voice.ogg".to_owned(),
+                size: Some(1234),
+                kind: MediaKind::Voice,
+                source: Box::new(matrix_sdk::ruma::events::room::MediaSource::Plain(
+                    address.as_str().into(),
+                )),
+                audio: Some(std::sync::Arc::new(AudioMeta {
+                    duration: Some(std::time::Duration::from_secs(3)),
+                    waveform: Vec::new(),
+                    mime: Some("audio/ogg".to_owned()),
+                })),
+                mime: None,
+            }),
+            ..Message::default()
+        };
+        app.rooms[0].messages.push(voice_msg);
+        app.set_test_notes(std::env::temp_dir(), true);
+        app.focus = Pane::Timeline;
+        app.timeline.selected = Some(0);
+        app.perform(Action::Transcribe);
+        assert!(
+            app.notes()
+                .get("$v1", crate::notes::NoteKind::Transcript)
+                .is_none(),
+            "offline transcript must not wedge a Fetching run"
+        );
+
+        // 5. Recovery hint Esc queues pending_dismiss_hint; KeySaved refuses while offline.
+        let mut shown = crate::recovery::ShownKey::new(
+            crate::matrix::RecoveryKey::new("EsTh test key".to_owned()),
+            false,
+            false,
+        );
+        if let Some(earlier) = shown
+            .shown_at
+            .checked_sub(std::time::Duration::from_secs(60))
+        {
+            shown.shown_at = earlier;
+        }
+        let shown_popup = KeysPopup {
+            stage: KeysStage::Key(shown),
+            ..KeysPopup::default()
+        };
+        app.open_modal(Modal::Keys(Box::new(shown_popup)));
+        app.recovery_click(Click::KeySaved);
+        assert!(
+            matches!(&app.modal, Some(Modal::Keys(p)) if matches!(p.stage, KeysStage::Key(_))),
+            "offline KeySaved must keep the recovery key shown instead of dropping KeyConfirmed"
+        );
+
+        app.modal = None;
+        let hint_popup = KeysPopup {
+            stage: KeysStage::SetUp(crate::recovery::SetUpForm::new(false, true)),
+            ..KeysPopup::default()
+        };
+        app.open_modal(Modal::Keys(Box::new(hint_popup)));
+        app.recovery_click(Click::Cancel);
+        assert!(app.modal.is_none(), "Esc on recovery hint closes popup");
+        assert!(
+            app.devices.pending_dismiss_hint,
+            "dismissing hint offline must queue DismissRecoveryHint for reconnect"
+        );
+
+        // Respawn + LoggedIn -> FetchMembers and DismissRecoveryHint both flush cleanly!
+        let (handle2, mut cmds2) = MatrixHandle::for_test();
+        app.attach_worker(handle2);
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        let mut saw_fetch_members = false;
+        let mut saw_dismiss_hint = false;
+        while let Ok(cmd) = cmds2.try_recv() {
+            match cmd {
+                MatrixCmd::FetchMembers { ref room_id } if room_id == "!a:x" => {
+                    saw_fetch_members = true;
+                }
+                MatrixCmd::Devices(DevicesCmd::DismissRecoveryHint) => {
+                    saw_dismiss_hint = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_fetch_members, "reconnect must re-request room members");
+        assert!(saw_dismiss_hint, "reconnect must flush DismissRecoveryHint");
+    }
+
+    #[test]
+    fn text_send_tracking_acknowledges_across_room_switch_ignores_stale_sending_and_restores_on_failure()
+     {
+        use crate::action::Action;
+        use crate::config::Config;
+        use crate::matrix::{MatrixCmd, MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
+        use crate::model::{ItemRef, Message, SendState};
+
+        let make_rooms = || {
+            vec![
+                RoomSummary {
+                    id: "!a:x".to_owned(),
+                    name: "Room A".to_owned(),
+                    category: RoomCategory::Room,
+                    notifications: 0,
+                    preview: None,
+                    server_notifications: 0,
+                    mention: false,
+                    mentions: 0,
+                    unread: false,
+                    marked_unread: false,
+                    avatar: None,
+                    alias: None,
+                    direct: false,
+                    muted: false,
+                    encrypted: true,
+                    call_participants: 0,
+                    lineage: Default::default(),
+                },
+                RoomSummary {
+                    id: "!b:x".to_owned(),
+                    name: "Room B".to_owned(),
+                    category: RoomCategory::Room,
+                    notifications: 0,
+                    preview: None,
+                    server_notifications: 0,
+                    mention: false,
+                    mentions: 0,
+                    unread: false,
+                    marked_unread: false,
+                    avatar: None,
+                    alias: None,
+                    direct: false,
+                    muted: false,
+                    encrypted: true,
+                    call_participants: 0,
+                    lineage: Default::default(),
+                },
+            ]
+        };
+
+        let (handle, mut cmds) = MatrixHandle::for_test();
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(handle),
+            crate::theme::ColorScheme::Dark,
+        );
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        app.on_matrix(MatrixEvent::Rooms(make_rooms()));
+        while cmds.try_recv().is_ok() {}
+
+        let next_send_id = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<MatrixCmd>| -> u64 {
+            while let Ok(cmd) = rx.try_recv() {
+                if let MatrixCmd::Send { send_id, .. } = cmd {
+                    return send_id;
+                }
+            }
+            panic!("expected MatrixCmd::Send");
+        };
+
+        // 1. Room switch after send + TextSendOutcome ok -> NOT restored on subsequent crash.
+        app.composer.set_text("sent before switch");
+        app.perform(Action::Send);
+        let id1 = next_send_id(&mut cmds);
+        assert_ne!(id1, 0);
+        app.show_room(1);
+        app.on_matrix(MatrixEvent::TextSendOutcome {
+            send_id: id1,
+            error: None,
+        });
+        app.on_worker_crashed(true);
+        assert!(
+            app.rooms[0].draft.is_empty(),
+            "acknowledged send before room switch must NOT be restored on crash"
+        );
+
+        let (handle2, mut cmds2) = MatrixHandle::for_test();
+        app.attach_worker(handle2);
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        app.show_room(0);
+        while cmds2.try_recv().is_ok() {}
+
+        // 2. Unrelated older Sending message MUST NOT falsely acknowledge a new pending send.
+        app.composer.set_text("brand new message");
+        app.perform(Action::Send);
+        let _id2 = next_send_id(&mut cmds2);
+        let timeline_gen = app.generation;
+        app.on_matrix(MatrixEvent::Timeline {
+            room_id: "!a:x".to_owned(),
+            generation: timeline_gen,
+            messages: vec![Message {
+                id: "$old".to_owned(),
+                item: Some(ItemRef::Event("$old".to_owned())),
+                sender: "Alice".to_owned(),
+                own: true,
+                state: SendState::Sending,
+                body: "older stuck message".to_owned(),
+                ..Message::default()
+            }],
+            reached_start: true,
+            detached: None,
+        });
+        app.on_matrix(MatrixEvent::SessionRestarting);
+        assert_eq!(
+            app.composer.text(),
+            "brand new message",
+            "older Sending message must NOT falsely acknowledge new send"
+        );
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|(t, _)| t.contains("restarting") && !t.contains("restarted")),
+            "SessionRestarting toast must not say 'restarted' while restarting: {:?}",
+            app.toast
+        );
+
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        app.composer.take();
+        while cmds2.try_recv().is_ok() {}
+
+        // 3. Failure without echo restores text into the RIGHT room even after room switch.
+        app.composer.set_text("failed send text");
+        app.perform(Action::Send);
+        let id3 = next_send_id(&mut cmds2);
+        app.show_room(1);
+        app.on_matrix(MatrixEvent::TextSendOutcome {
+            send_id: id3,
+            error: Some("Could not send: forbidden".to_owned()),
+        });
+        assert_eq!(
+            app.rooms[0].draft, "failed send text",
+            "failed send without echo must restore text into originating room"
+        );
+        assert_eq!(
+            app.toast.as_ref().map(|(t, _)| t.as_str()),
+            Some("Could not send: forbidden")
+        );
+
+        // 4. Two rapid sends in the same room: neither overwrites the other on crash.
+        app.rooms[0].draft.clear();
+        app.show_room(0);
+        while cmds2.try_recv().is_ok() {}
+        app.composer.set_text("first rapid msg");
+        app.perform(Action::Send);
+        let _id4 = next_send_id(&mut cmds2);
+        app.composer.set_text("second rapid msg");
+        app.perform(Action::Send);
+        let _id5 = next_send_id(&mut cmds2);
+        app.on_worker_crashed(true);
+        assert!(
+            app.composer.text().contains("first rapid msg")
+                && app.composer.text().contains("second rapid msg"),
+            "both rapid unacknowledged sends must be restored: {:?}",
+            app.composer.text()
+        );
+    }
 }

@@ -228,6 +228,9 @@ impl App {
     /// Asks for the next page of the server's list, unless there is none or one is
     /// on its way already.
     pub(super) fn load_more_threads(&mut self) {
+        if !self.is_demo() && !self.worker_live() {
+            return;
+        }
         let Some(Modal::Threads(popup)) = &mut self.modal else {
             return;
         };

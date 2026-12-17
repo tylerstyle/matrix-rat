@@ -776,6 +776,7 @@ mod tests {
                 room_id: room_id.clone(),
                 message: parse(body),
                 reply_to: reply_to.map(str::to_owned),
+                send_id: 0,
             };
             handle.send(match root {
                 Some(root) => MatrixCmd::InThread {

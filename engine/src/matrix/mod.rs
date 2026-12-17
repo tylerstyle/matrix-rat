@@ -233,6 +233,8 @@ pub enum MatrixCmd {
         message: Outgoing,
         /// Event id of the message being replied to.
         reply_to: Option<String>,
+        /// Per-send correlation ID allocated by `App` (`0` for direct worker callers).
+        send_id: u64,
     },
     Edit {
         room_id: String,
@@ -1214,6 +1216,13 @@ pub enum MatrixEvent {
         generation: u64,
         names: Vec<String>,
     },
+    /// Outcome of a text [`MatrixCmd::Send`] with a non-zero `send_id`: `error: None`
+    /// once queued into the SDK send queue, or `Some(reason)` when sending failed before
+    /// any local echo existed so the UI restores the unsent text into the right scope.
+    TextSendOutcome {
+        send_id: u64,
+        error: Option<String>,
+    },
     /// Something the user did could not be carried out.
     ActionFailed(String),
     Error(String),
@@ -1658,6 +1667,14 @@ impl MatrixEvent {
                 generation: g,
                 names,
             } => ("Typing", vec![generation(g), Some(names.len().to_string())]),
+            Self::TextSendOutcome { send_id, error } => (
+                "TextSendOutcome",
+                vec![
+                    Some(format!("send {send_id}")),
+                    ok(error.is_none()),
+                    error.as_deref().and_then(text),
+                ],
+            ),
             Self::ActionFailed(error) => ("ActionFailed", vec![text(error)]),
             Self::Error(error) => ("Error", vec![text(error)]),
             Self::Image {
@@ -2496,10 +2513,17 @@ impl Worker {
             let auth = match pending.take() {
                 Some(step) => Some(step),
                 None => {
+                    // The restore registers its `Client` in the slot as soon as it is
+                    // built, so the drop fence sees it even if what follows fails.
+                    #[cfg(not(target_family = "wasm"))]
+                    let restoring =
+                        session::restore_tracked(&self.paths, &self.options, Some(&self.client_slot));
+                    #[cfg(target_family = "wasm")]
+                    let restoring = session::restore(&self.paths, &self.options);
                     let restored = tokio::select! {
                         biased;
                         () = wait_panic_abandon() => return,
-                        outcome = session::restore(&self.paths, &self.options) => outcome,
+                        outcome = restoring => outcome,
                     };
                     match restored {
                         session::RestoreOutcome::Restored(active) => {
@@ -2623,6 +2647,24 @@ impl Worker {
         post_notice: Option<String>,
         pending: &mut Option<PendingAuth>,
     ) -> bool {
+        self.run_active_session_with_delays(
+            active,
+            post_notice,
+            pending,
+            Duration::from_secs(5),
+            Duration::from_secs(3),
+        )
+        .await
+    }
+
+    async fn run_active_session_with_delays(
+        &mut self,
+        active: session::ActiveSession,
+        post_notice: Option<String>,
+        pending: &mut Option<PendingAuth>,
+        retry_delay: Duration,
+        fence_timeout: Duration,
+    ) -> bool {
         #[cfg(not(target_family = "wasm"))]
         self.client_slot.set(&active.client);
         // Rooms left in this session, which a late sync answer must not bring back.
@@ -2714,7 +2756,7 @@ impl Worker {
                     &mut self.commands,
                     &mut self.options.search_history,
                     &self.events,
-                    Duration::from_secs(5),
+                    retry_delay,
                 )
                 .await
                 {
@@ -2722,14 +2764,14 @@ impl Worker {
                         end_session(&self.paths, active).await;
                         // Never open a second `Client` on the same SingleProcess SQLite /
                         // IndexedDB stores if an old background task still holds a strong
-                        // clone (`H2`, `L4`). Keep polling commands during the fence so
-                        // `Shutdown`/`Logout` take effect immediately (`L5`).
+                        // clone. Keep polling commands during the fence so `Shutdown`/`Logout`
+                        // take effect immediately.
                         match wait_client_drop_fence(
                             || weak_client.get().is_some(),
                             &mut self.commands,
                             &mut self.options.search_history,
                             &self.events,
-                            Duration::from_secs(3),
+                            fence_timeout,
                         )
                         .await
                         {
@@ -2971,6 +3013,17 @@ impl Worker {
                         username,
                         password,
                     } => {
+                        #[cfg(not(target_family = "wasm"))]
+                        let s = session::login_password_tracked(
+                            paths,
+                            homeserver,
+                            username,
+                            password,
+                            &login_options,
+                            Some(client_slot),
+                        )
+                        .await?;
+                        #[cfg(target_family = "wasm")]
                         let s = session::login_password(
                             paths,
                             homeserver,
@@ -2982,6 +3035,16 @@ impl Worker {
                         Ok((s, None))
                     }
                     MatrixCmd::LoginBrowser { homeserver } => {
+                        #[cfg(not(target_family = "wasm"))]
+                        let s = session::login_browser_tracked(
+                            paths,
+                            homeserver,
+                            &oauth_tx,
+                            &login_options,
+                            Some(client_slot),
+                        )
+                        .await?;
+                        #[cfg(target_family = "wasm")]
                         let s =
                             session::login_browser(paths, homeserver, &oauth_tx, &login_options)
                                 .await?;
@@ -2995,6 +3058,19 @@ impl Worker {
                                 "session is not awaiting re-authentication; please log in again"
                             );
                         };
+                        #[cfg(not(target_family = "wasm"))]
+                        let outcome = session::reauth_password_tracked(
+                            paths,
+                            target,
+                            password,
+                            passphrase,
+                            *in_keyring,
+                            keyring_profile.as_deref(),
+                            &login_options,
+                            Some(client_slot),
+                        )
+                        .await?;
+                        #[cfg(target_family = "wasm")]
                         let outcome = session::reauth_password(
                             paths,
                             target,
@@ -3018,6 +3094,19 @@ impl Worker {
                                 "session is not awaiting re-authentication; please log in again"
                             );
                         };
+                        #[cfg(not(target_family = "wasm"))]
+                        let outcome = session::reauth_browser_tracked(
+                            paths,
+                            target,
+                            &oauth_tx,
+                            passphrase,
+                            *in_keyring,
+                            keyring_profile.as_deref(),
+                            &login_options,
+                            Some(client_slot),
+                        )
+                        .await?;
+                        #[cfg(target_family = "wasm")]
                         let outcome = session::reauth_browser(
                             paths,
                             target,
@@ -4530,6 +4619,31 @@ fn refuse_command_during_restart(command: MatrixCmd, events: &crate::matrix::Mat
                 reason: NOT_CONNECTED.to_owned(),
             });
         }
+        MatrixCmd::Collect(cmd) => match cmd {
+            CollectCmd::Archive { request, .. } => {
+                let _ = events.send(MatrixEvent::Collect(CollectEvent::Archived {
+                    request,
+                    result: Err(MSG.to_owned()),
+                }));
+            }
+            CollectCmd::Unread { request, .. } | CollectCmd::Last { request, .. } => {
+                let _ = events.send(MatrixEvent::Collect(CollectEvent::Unread {
+                    request,
+                    result: Err(MSG.to_owned()),
+                }));
+            }
+            CollectCmd::Gallery { request, from, .. } => {
+                let _ = events.send(MatrixEvent::Collect(CollectEvent::GalleryDone {
+                    request,
+                    end: GalleryEnd {
+                        cut: Some(crate::collect::Cut::LoadFailed),
+                        from,
+                    },
+                    memory: None,
+                }));
+            }
+            CollectCmd::Cancel => {}
+        },
         MatrixCmd::Edit { .. }
         | MatrixCmd::Redact { .. }
         | MatrixCmd::ToggleReaction { .. }
@@ -4551,7 +4665,6 @@ fn refuse_command_during_restart(command: MatrixCmd, events: &crate::matrix::Mat
         | MatrixCmd::Verification(_)
         | MatrixCmd::Keywords(_)
         | MatrixCmd::Identity(_)
-        | MatrixCmd::Collect(_)
         | MatrixCmd::Push(_)
         | MatrixCmd::Saved(_) => {
             let _ = events.send(MatrixEvent::ActionFailed(MSG.to_owned()));
@@ -4955,8 +5068,10 @@ async fn keep_tokens_saved<F: Future<Output = bool>>(
 }
 
 /// Runs the token-saver loop, saving immediately when `save_now` is true (after a
-/// supervised restart, `A4-5`), on every `TokensRefreshed`/`Lagged` broadcast, and every
-/// `retry` after a failed save (`H1`).
+/// supervised restart), on every `TokensRefreshed`/`Lagged` broadcast, and every
+/// `retry` after a failed save. Starts with unknown saved state (`None`) so the first
+/// save of each saver instance always reports `SessionSaved(saved)` and clears any stale
+/// `"session not saved"` status left from an earlier saver or worker.
 async fn keep_tokens_saved_with_initial<F: Future<Output = bool>>(
     mut changes: tokio::sync::broadcast::Receiver<SessionChange>,
     mut save_now: bool,
@@ -4965,12 +5080,12 @@ async fn keep_tokens_saved_with_initial<F: Future<Output = bool>>(
     retry: Duration,
 ) {
     use tokio::sync::broadcast::error::RecvError;
-    let mut unsaved = false;
+    let mut last_saved: Option<bool> = None;
     loop {
         if save_now {
             save_now = false;
         } else {
-            let change = if unsaved {
+            let change = if last_saved == Some(false) {
                 // The time to try again is a reason to save as good as news.
                 rt::timeout(retry, changes.recv()).await.ok()
             } else {
@@ -4984,8 +5099,8 @@ async fn keep_tokens_saved_with_initial<F: Future<Output = bool>>(
             }
         }
         let saved = save().await;
-        if saved == unsaved {
-            unsaved = !saved;
+        if last_saved != Some(saved) {
+            last_saved = Some(saved);
             tell(saved);
         }
     }
@@ -6459,6 +6574,7 @@ mod tests {
                 mentions: None,
             },
             reply_to: None,
+            send_id: 0,
             send: 3,
         })
         .unwrap();
@@ -6738,6 +6854,7 @@ mod tests {
                 mentions: None,
             },
             reply_to: Some("$event:example.org".into()),
+            send_id: 0,
         };
         assert_eq!(format!("{command:?}"), "Send");
         let event = MatrixEvent::TextQueued(3);
@@ -7846,6 +7963,7 @@ mod tests {
                                     room_id: room.id.clone(),
                                     message: crate::format::parse(&text),
                                     reply_to: None,
+                                    send_id: 0,
                                 });
                             }
                             if let Some(preview) = &room.preview
@@ -7983,6 +8101,7 @@ mod tests {
                                 room_id: room.id.clone(),
                                 message: crate::format::parse(&format!("**{body}**")),
                                 reply_to: None,
+                                send_id: 0,
                             });
                         }
                     }
@@ -8754,6 +8873,7 @@ mod tests {
                 room_id: "!room:localhost".into(),
                 message: crate::format::parse("hello"),
                 reply_to: None,
+                send_id: 0,
             })
             .unwrap();
         commands
@@ -8813,6 +8933,7 @@ mod tests {
             room_id: "!room:localhost".into(),
             message: crate::format::parse("hello"),
             reply_to: None,
+            send_id: 0,
         };
         let files = |send: u64| MatrixCmd::SendFiles {
             send,
@@ -9879,6 +10000,7 @@ mod tests {
             room_id: "!none:localhost".to_owned(),
             message: crate::format::parse("hello"),
             reply_to: None,
+            send_id: 0,
         });
         handle.send(MatrixCmd::SendFiles {
             send: 8,
@@ -10260,6 +10382,7 @@ mod tests {
                 mentions: None,
             },
             reply_to: None,
+            send_id: 0,
             send: 7,
         })
         .unwrap();
@@ -10393,5 +10516,224 @@ mod tests {
             rx.try_recv(),
             Ok(MatrixEvent::ReportResult(Err(_)))
         ));
+    }
+
+    #[tokio::test]
+    async fn respawned_token_saver_emits_session_saved_true_on_initial_good_save() {
+        use std::sync::{Arc, Mutex};
+
+        let (news, changes) = tokio::sync::broadcast::channel(4);
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let told_clone = Arc::clone(&told);
+        let saver = tokio::spawn(keep_tokens_saved_with_initial(
+            changes,
+            true,
+            || std::future::ready(true),
+            move |saved| told_clone.lock().unwrap().push(saved),
+            Duration::from_millis(20),
+        ));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while told.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("initial good save on respawned saver must emit SessionSaved(true)");
+        assert_eq!(*told.lock().unwrap(), vec![true]);
+        drop(news);
+        saver.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn error_backoff_refuses_collect_archive_with_typed_archived_error() {
+        let (tx, mut rx) = unbounded_channel::<MatrixCmd>();
+        let (events_tx, mut events_rx) = crate::matrix::matrix_event_channel();
+        let mut search_history = false;
+        tx.send(MatrixCmd::Collect(CollectCmd::Archive {
+            request: 42,
+            room_id: "!a:x".to_owned(),
+            span: crate::collect::Span::Everything,
+            to: crate::files::SaveTo::Download,
+            room_name: "Room A".to_owned(),
+            file_name: "room-a.md".to_owned(),
+        }))
+        .unwrap();
+        tx.send(MatrixCmd::Shutdown).unwrap();
+
+        let action = wait_session_error_retry(
+            &mut rx,
+            &mut search_history,
+            &events_tx,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(action, ErrorRetryAction::Shutdown);
+        assert!(matches!(
+            events_rx.try_recv(),
+            Ok(MatrixEvent::Collect(CollectEvent::Archived {
+                request: 42,
+                result: Err(_),
+            }))
+        ));
+    }
+
+    #[tokio::test]
+    async fn run_session_panic_unwind_stops_sync_and_drops_client() {
+        let client = left::testing::Server {
+            hold_sliding_sync: true,
+            ..Default::default()
+        }
+        .client()
+        .await;
+        let slot = ActiveClientSlot::default();
+        slot.set(&client);
+        let sync = std::sync::Arc::new(
+            SyncService::builder(client.clone())
+                .build()
+                .await
+                .expect("build SyncService against sliding-sync stand-in"),
+        );
+        sync.start().await;
+        let mut state_stream = sync.state();
+        let running = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if matches!(
+                    state_stream.get(),
+                    matrix_sdk_ui::sync_service::State::Running
+                ) {
+                    return true;
+                }
+                if state_stream.next().await.is_none() {
+                    return false;
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert!(
+            running,
+            "SyncService must reach State::Running before panic"
+        );
+        drop(state_stream);
+        drop(client);
+
+        let guard_handle = rt::spawn(async move {
+            let _stop_guard = SyncStopGuard::new(sync);
+            panic!("synthetic mid-session panic unwind");
+        });
+        let join_err = guard_handle
+            .await
+            .expect_err("task must unwind via real panic");
+        assert!(join_err.is_panic(), "must be a real panic, not an abort");
+
+        assert!(
+            slot.wait_until_dropped(Duration::from_secs(4)).await,
+            "SyncStopGuard unwind drop must stop SyncService and drop Client"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_active_session_emits_worker_needs_restart_when_client_outlives_fence() {
+        let client = matrix_sdk::Client::builder()
+            .homeserver_url("http://127.0.0.1:1")
+            .build()
+            .await
+            .unwrap();
+        // Hold a strong clone outside `ActiveSession` so the drop fence times out.
+        let _pinned = client.clone();
+
+        let (_cmd_tx, cmd_rx) = unbounded_channel();
+        let (events_tx, mut events_rx) = crate::matrix::matrix_event_channel();
+        let nowhere = std::env::temp_dir().join("matrix-rat-active-session-fence");
+        let mut worker = Worker {
+            paths: Paths {
+                config_dir: nowhere.join("config"),
+                data_dir: nowhere.join("data"),
+                log_dir: nowhere.join("log"),
+                runtime_dir: nowhere.join("run"),
+                profile: "test-active-session-fence".into(),
+            },
+            options: WorkerOptions::app(SecretStoreMode::File, false),
+            commands: cmd_rx,
+            events: events_tx,
+            fenced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fence_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+            client_slot: ActiveClientSlot::default(),
+        };
+        let active = session::ActiveSession {
+            client,
+            target: ReauthTarget {
+                homeserver: "http://127.0.0.1:1".to_owned(),
+                user_id: "@alice:example.org".to_owned(),
+                device_id: "DEV".to_owned(),
+                kind: ReauthKind::Password,
+                client_id: None,
+            },
+            passphrase: String::new(),
+            in_keyring: false,
+            keyring_profile: None,
+        };
+        let mut pending = None;
+        let keep_running = worker
+            .run_active_session_with_delays(
+                active,
+                None,
+                &mut pending,
+                Duration::from_millis(20),
+                Duration::from_millis(60),
+            )
+            .await;
+        assert!(
+            !keep_running,
+            "run_active_session must stop worker when old Client outlives fence"
+        );
+        let mut saw_restarting = false;
+        let mut saw_needs_restart = false;
+        while let Ok(ev) = events_rx.try_recv() {
+            if matches!(ev, MatrixEvent::SessionRestarting) {
+                saw_restarting = true;
+            }
+            if matches!(ev, MatrixEvent::WorkerNeedsRestart) {
+                saw_needs_restart = true;
+            }
+        }
+        assert!(saw_restarting, "expected SessionRestarting before retry");
+        assert!(
+            saw_needs_restart,
+            "expected WorkerNeedsRestart when Client stayed alive past fence"
+        );
+    }
+
+    #[tokio::test]
+    async fn offline_client_tracked_registers_client_in_slot_immediately() {
+        let dir =
+            std::env::temp_dir().join(format!("matrix-rat-tracked-slot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths {
+            config_dir: dir.join("config"),
+            data_dir: dir.join("data"),
+            log_dir: dir.join("log"),
+            runtime_dir: dir.join("run"),
+            profile: "test-tracked-slot".into(),
+        };
+        paths.create_dirs().unwrap();
+        let slot = ActiveClientSlot::default();
+        assert!(!slot.is_alive());
+        let client = session::offline_client_tracked(
+            &paths,
+            "http://127.0.0.1:1",
+            "test-secret",
+            false,
+            Some(&slot),
+        )
+        .await
+        .unwrap();
+        assert!(
+            slot.is_alive(),
+            "offline_client_tracked must register Client immediately after build"
+        );
+        drop(client);
+        assert!(!slot.is_alive());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

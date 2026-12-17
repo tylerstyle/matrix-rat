@@ -132,12 +132,14 @@ enum KeyFrom {
 /// An unacknowledged text send kept briefly so a mid-send worker crash restores the
 /// message into the composer just like `attach.handed` does for files (`Pass A L8`).
 struct PendingTextSend {
+    send_id: u64,
+    scope: attach::Scope,
     raw: String,
     body: String,
     at: Instant,
 }
 
-/// How long an unacknowledged text send stays eligible for crash restoration (`Pass A L8`).
+/// How long an unacknowledged text send stays eligible for crash restoration.
 const PENDING_TEXT_SEND_TTL: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -706,8 +708,10 @@ pub struct App {
     worker_restarted: bool,
     /// Set when the user clicks `[ Restart ]` or invokes `Action::RestartWorker`.
     worker_restart_requested: bool,
-    /// Last unacknowledged text send per scope, cleared once echoed or expired (`Pass A L8`).
-    pending_text_sends: std::collections::HashMap<attach::Scope, PendingTextSend>,
+    /// Unacknowledged text sends keyed by monotonic `send_id` so each send is
+    /// acknowledged independently across room switches and restored on failure/crash.
+    pending_text_sends: Vec<PendingTextSend>,
+    next_text_send_id: u64,
     /// Cancellable background filesystem queries (`/upload`, key export/import stat checks).
     fs_queries: fs_query::FsQueryState,
     /// Monotonic generation bumped whenever a modal opens, closes, or is replaced so late
@@ -1332,7 +1336,8 @@ impl App {
             worker_state: WorkerState::Running,
             worker_restarted: false,
             worker_restart_requested: false,
-            pending_text_sends: std::collections::HashMap::new(),
+            pending_text_sends: Vec::new(),
+            next_text_send_id: 1,
             fs_queries: fs_query::FsQueryState::default(),
             modal_gen: 0,
             pending_pastes: std::collections::VecDeque::new(),
@@ -3481,13 +3486,17 @@ impl App {
         self.matrix = None;
         self.session_restarting = false;
         self.stash_sent_drafts_for_restart();
-        self.clear_in_flight_for_restart();
+        let restored_text = self.clear_in_flight_for_restart();
         self.worker_restarted = true;
         self.worker_restart_requested = false;
         if auto_restarting {
             self.worker_state = WorkerState::Restarting;
             self.sync = Some(SyncStatus::Connecting);
-            self.show_toast("Connection stopped unexpectedly; restarting…");
+            self.show_toast(if restored_text {
+                "Connection stopped unexpectedly; restarting (unsent message kept)"
+            } else {
+                "Connection stopped unexpectedly; restarting…"
+            });
         } else {
             self.worker_state = WorkerState::Stopped;
             self.sync = Some(SyncStatus::Stopped);
@@ -3506,7 +3515,7 @@ impl App {
         self.matrix = None;
         self.session_restarting = false;
         self.stash_sent_drafts_for_restart();
-        self.clear_in_flight_for_restart();
+        let _ = self.clear_in_flight_for_restart();
         self.worker_restarted = true;
         self.worker_restart_requested = false;
         self.worker_state = WorkerState::Stopped;
@@ -3567,8 +3576,8 @@ impl App {
 
     /// Clears all in-flight worker request guards and modal busy flags while preserving
     /// user-visible UI state (`composer`, `drafts`, `rooms`, `active`, `threads`, open
-    /// modals). Shared by both session restart (`A4-4`) and worker crash recovery (`A4-1`).
-    pub(crate) fn clear_in_flight_for_restart(&mut self) {
+    /// modals). Returns `true` if any unacknowledged text send was restored.
+    pub(crate) fn clear_in_flight_for_restart(&mut self) -> bool {
         self.saving.clear();
         self.confirm_large = None;
         self.timeline.loading_older = false;
@@ -3577,14 +3586,11 @@ impl App {
         self.timeline.generation = None;
         self.pending_jump = None;
         self.pending_date_jump = None;
+        self.complete.clear_pending_member_fetch();
         if self.return_handed_files_on_restart() {
             self.show_toast("Connection restarted; attached files were returned to the composer");
         }
-        if self.restore_pending_text_sends_on_restart() {
-            self.show_toast(
-                "Connection restarted; your unsent message was returned to the composer",
-            );
-        }
+        let restored_text = self.restore_pending_text_sends_on_restart();
         if self.big_uploads.fail_running_on_restart() {
             self.timeline_rev += 1;
         }
@@ -3719,11 +3725,12 @@ impl App {
                 | Modal::Toast(_) => {}
             }
         }
+        restored_text
     }
 
     /// Re-opens the active room/thread with a fresh generation, flushes any unsent draft,
     /// and re-issues active modal watches/fetches (`Devices`, `Manage`, `Keywords`,
-    /// `Identity`, `UserInfo`, `Pinned`) after a session or worker restart (`A4-4`, `A4-1`).
+    /// `Identity`, `UserInfo`, `Pinned`) after a session or worker restart.
     fn resume_after_restart(&mut self) {
         if !self.chat_closed && self.room().is_some_and(|room| !room.is_pending()) {
             if let Some(root) = self.threads.open_root().map(str::to_owned) {
@@ -3739,6 +3746,12 @@ impl App {
             } else {
                 self.request_timeline();
             }
+            self.request_members_for_open_room();
+        }
+        if std::mem::take(&mut self.devices.pending_dismiss_hint) {
+            self.send_matrix(MatrixCmd::Devices(
+                crate::matrix::DevicesCmd::DismissRecoveryHint,
+            ));
         }
         self.save_draft();
         self.flush_offline_drafts();
@@ -4377,25 +4390,25 @@ impl App {
             // the message, the text stays the stored draft (`Self::draft_queued`).
             let send = self.drafts.next_send();
             let is_edit = matches!(self.compose_mode, ComposeMode::Edit(_));
-            let pending_send_record = if !is_edit {
+            let (send_id, pending_send_record) = if !is_edit {
+                let send_id = self.next_text_send_id;
+                self.next_text_send_id = self.next_text_send_id.wrapping_add(1).max(1);
                 let body = match &outgoing {
                     Outgoing::Text { plain, .. }
                     | Outgoing::Emote { plain, .. }
                     | Outgoing::Notice { plain, .. } => plain.clone(),
                     Outgoing::Rejected(_) => String::new(),
                 };
-                self.attach_scope().map(|scope| {
-                    (
-                        scope,
-                        PendingTextSend {
-                            raw: self.composer.text().to_owned(),
-                            body,
-                            at: Instant::now(),
-                        },
-                    )
-                })
+                let record = self.attach_scope().map(|scope| PendingTextSend {
+                    send_id,
+                    scope,
+                    raw: self.composer.text().to_owned(),
+                    body,
+                    at: Instant::now(),
+                });
+                (send_id, record)
             } else {
-                None
+                (0, None)
             };
             let command = match self.compose_mode {
                 ComposeMode::Normal => MatrixCmd::Send {
@@ -4403,6 +4416,7 @@ impl App {
                     room_id,
                     message: outgoing,
                     reply_to: None,
+                    send_id,
                 },
                 ComposeMode::Reply(i) => {
                     match self.messages().get(i).and_then(|m| m.item.clone()) {
@@ -4411,6 +4425,7 @@ impl App {
                             room_id,
                             message: outgoing,
                             reply_to: Some(event_id),
+                            send_id,
                         },
                         _ => return self.show_toast("That message has not been sent yet"),
                     }
@@ -4451,8 +4466,13 @@ impl App {
                 self.save_draft();
             }
             self.send_matrix(command);
-            if let Some((scope, pending)) = pending_send_record {
-                self.pending_text_sends.insert(scope, pending);
+            if let Some(pending) = pending_send_record {
+                self.pending_text_sends
+                    .retain(|entry| entry.at.elapsed() < PENDING_TEXT_SEND_TTL);
+                if self.pending_text_sends.len() >= 16 {
+                    self.pending_text_sends.remove(0);
+                }
+                self.pending_text_sends.push(pending);
             }
             // Whoever writes in a room has read it.
             if let Some(open) = self.open_index() {
@@ -6604,8 +6624,11 @@ impl App {
             MatrixEvent::SessionRestarting => {
                 self.session_restarting = true;
                 self.stash_sent_drafts_for_restart();
-                self.clear_in_flight_for_restart();
+                let restored_text = self.clear_in_flight_for_restart();
                 self.sync = Some(SyncStatus::Connecting);
+                if restored_text {
+                    self.show_toast("Connection restarting; your unsent message was kept");
+                }
                 self.dirty = true;
             }
             MatrixEvent::LoggedIn { user_id } => {
@@ -6618,8 +6641,10 @@ impl App {
                 self.worker_restarted = false;
                 self.session_restarting = false;
                 self.worker_state = WorkerState::Running;
-                if restarted && !already_cleared {
-                    self.clear_in_flight_for_restart();
+                if restarted && !already_cleared && self.clear_in_flight_for_restart() {
+                    self.show_toast(
+                        "Connection restarted; your unsent message was returned to the composer",
+                    );
                 }
                 if matches!(self.modal, Some(Modal::Login(_))) {
                     self.modal = None;
@@ -6832,11 +6857,29 @@ impl App {
                     room.typing = (!names.is_empty()).then(|| names.join(", "));
                 }
             }
+            MatrixEvent::TextSendOutcome { send_id, error } => {
+                let entry = self
+                    .pending_text_sends
+                    .iter()
+                    .position(|p| p.send_id == send_id)
+                    .map(|idx| self.pending_text_sends.remove(idx));
+                if let Some(reason) = error {
+                    if let Some(entry) = entry {
+                        self.restore_text_send_into_scope(entry.scope, entry.raw);
+                    }
+                    self.show_toast(reason);
+                }
+            }
             MatrixEvent::ActionFailed(error) => {
                 if error.starts_with("Could not send")
                     && let Some(scope) = self.attach_scope()
+                    && let Some(idx) = self
+                        .pending_text_sends
+                        .iter()
+                        .rposition(|entry| entry.scope == scope)
                 {
-                    self.pending_text_sends.remove(&scope);
+                    let entry = self.pending_text_sends.remove(idx);
+                    self.restore_text_send_into_scope(entry.scope, entry.raw);
                 }
                 self.show_toast(error);
             }
@@ -8796,7 +8839,7 @@ impl App {
         self.date_tick();
         self.tick_fs_queries();
         self.pending_text_sends
-            .retain(|_, pending| pending.at.elapsed() < PENDING_TEXT_SEND_TTL);
+            .retain(|pending| pending.at.elapsed() < PENDING_TEXT_SEND_TTL);
         self.verify_tick();
         // Also after a window closed by itself (`on_event` sees the others close).
         self.gallery_back();
@@ -8855,67 +8898,78 @@ impl App {
         }
     }
 
-    /// Clears a recently sent text message from `pending_text_sends` once its local echo
-    /// or sent event appears in the timeline (`Pass A L8`).
+    /// Clears a recently sent text message from `pending_text_sends` if its own body
+    /// appears in the open timeline (fallback for headless tests without a live worker;
+    /// live sessions also receive exact per-`send_id` `MatrixEvent::TextSendOutcome`).
     fn acknowledge_pending_text_send(&mut self, messages: &[Message]) {
         let Some(scope) = self.attach_scope() else {
             return;
         };
-        let Some(pending) = self.pending_text_sends.get(&scope) else {
+        if self.pending_text_sends.is_empty() {
             return;
-        };
-        let echoed = messages.iter().rev().take(32).any(|msg| {
-            msg.own
-                && (msg.state == SendState::Sending
-                    || (!pending.body.is_empty() && msg.body == pending.body))
+        }
+        self.pending_text_sends.retain(|pending| {
+            if pending.scope != scope || pending.body.is_empty() {
+                return true;
+            }
+            !messages
+                .iter()
+                .rev()
+                .take(32)
+                .any(|msg| msg.own && msg.body == pending.body)
         });
-        if echoed {
-            self.pending_text_sends.remove(&scope);
+    }
+
+    fn restore_text_send_into_scope(&mut self, scope: attach::Scope, raw: String) -> bool {
+        if raw.trim().is_empty() || !self.rooms.iter().any(|r| r.id == scope.0) {
+            return false;
+        }
+        let open_scope = self.attach_scope();
+        if open_scope.as_ref() == Some(&scope) {
+            if self.composer.is_empty() && self.compose_mode == ComposeMode::Normal {
+                self.composer.set_text(&raw);
+            } else {
+                self.merge_saved_draft(&scope, &raw, false);
+            }
+            true
+        } else if let Some(thread_key) = scope.1 {
+            let slot = self
+                .threads
+                .drafts
+                .entry((scope.0, thread_key))
+                .or_default();
+            if slot.trim().is_empty() {
+                *slot = raw;
+            } else {
+                *slot = format!("{raw}\n\n{slot}");
+            }
+            true
+        } else if let Some(room) = self.rooms.iter_mut().find(|r| r.id == scope.0) {
+            if room.draft.trim().is_empty() {
+                room.draft = raw;
+            } else {
+                room.draft = format!("{raw}\n\n{}", room.draft);
+            }
+            true
+        } else {
+            false
         }
     }
 
-    /// Restores any recent unacknowledged text sends back into the composer or room/thread
-    /// draft on a worker crash/restart (`Pass A L8`). Returns `true` if any text returned.
+    /// Restores any recent unacknowledged text sends back into their exact room/thread
+    /// draft or composer on a worker crash/restart. Returns `true` if any text returned.
     fn restore_pending_text_sends_on_restart(&mut self) -> bool {
-        let pending: Vec<(attach::Scope, PendingTextSend)> = self
+        let pending: Vec<PendingTextSend> = self
             .pending_text_sends
-            .drain()
-            .filter(|(_, entry)| entry.at.elapsed() < PENDING_TEXT_SEND_TTL)
+            .drain(..)
+            .filter(|entry| entry.at.elapsed() < PENDING_TEXT_SEND_TTL)
             .collect();
         if pending.is_empty() {
             return false;
         }
-        let open_scope = self.attach_scope();
         let mut restored = false;
-        for (scope, entry) in pending {
-            if entry.raw.trim().is_empty() || !self.rooms.iter().any(|r| r.id == scope.0) {
-                continue;
-            }
-            if open_scope.as_ref() == Some(&scope) {
-                if self.composer.is_empty() && self.compose_mode == ComposeMode::Normal {
-                    self.composer.set_text(&entry.raw);
-                } else {
-                    self.merge_saved_draft(&scope, &entry.raw, false);
-                }
-                restored = true;
-            } else if let Some(thread_key) = scope.1 {
-                let slot = self
-                    .threads
-                    .drafts
-                    .entry((scope.0, thread_key))
-                    .or_default();
-                if slot.trim().is_empty() {
-                    *slot = entry.raw;
-                } else {
-                    *slot = format!("{}\n\n{slot}", entry.raw);
-                }
-                restored = true;
-            } else if let Some(room) = self.rooms.iter_mut().find(|r| r.id == scope.0) {
-                if room.draft.trim().is_empty() {
-                    room.draft = entry.raw;
-                } else {
-                    room.draft = format!("{}\n\n{}", entry.raw, room.draft);
-                }
+        for entry in pending.into_iter().rev() {
+            if self.restore_text_send_into_scope(entry.scope, entry.raw) {
                 restored = true;
             }
         }

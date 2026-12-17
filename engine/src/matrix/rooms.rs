@@ -131,6 +131,7 @@ type PendingTimelineWork =
 
 struct QueuedTimelineAction {
     what: &'static str,
+    send_id: Option<u64>,
     work: PendingTimelineWork,
 }
 
@@ -466,7 +467,7 @@ impl Timelines {
                         let reason = format!("{err:#}");
                         if let Some(build) = self.pending_builds.remove(&key) {
                             for action in build.actions {
-                                self.fail(action.what, anyhow!("{reason}"));
+                                self.fail_action(action.what, action.send_id, anyhow!("{reason}"));
                             }
                         }
                     }
@@ -516,7 +517,7 @@ impl Timelines {
         let actions: Vec<_> = build
             .actions
             .into_iter()
-            .map(|action| (action.what, action.work))
+            .map(|action| (action.what, action.send_id, action.work))
             .collect();
         let events = self.events.clone();
         self.spawn_action(run_parked_actions_with(actions, timeline, events));
@@ -962,10 +963,20 @@ impl Timelines {
     /// Tells the user what went wrong, in full; the log only gets what kind of error
     /// it was, as its text can name rooms, people and servers.
     fn fail(&self, what: &'static str, err: anyhow::Error) {
+        self.fail_action(what, None, err);
+    }
+
+    fn fail_action(&self, what: &'static str, send_id: Option<u64>, err: anyhow::Error) {
         tracing::warn!(why = %logsafe::kind_any(&err), "{what}");
-        let _ = self
-            .events
-            .send(MatrixEvent::ActionFailed(format!("{what}: {err:#}")));
+        let msg = format!("{what}: {err:#}");
+        if let Some(send_id) = send_id {
+            let _ = self.events.send(MatrixEvent::TextSendOutcome {
+                send_id,
+                error: Some(msg),
+            });
+        } else {
+            let _ = self.events.send(MatrixEvent::ActionFailed(msg));
+        }
     }
 
     /// A [`MatrixCmd::Send`] whose message cannot reach the send queue: its text goes
@@ -1007,30 +1018,84 @@ impl Timelines {
     where
         F: Future<Output = Result<()>> + SendOutsideWasm + 'static,
     {
-        let events = self.events.clone();
-        self.spawn_action(async move {
-            if let Err(err) = work.await {
-                tracing::warn!(why = %logsafe::kind_any(&err), "{what}");
-                let _ = events.send(MatrixEvent::ActionFailed(format!("{what}: {err:#}")));
-            }
-        });
+        self.spawn_tracked(what, None, work);
+    }
+
+    fn spawn_tracked<F>(&mut self, what: &'static str, send_id: Option<u64>, work: F)
+    where
+        F: Future<Output = Result<()>> + SendOutsideWasm + 'static,
+    {
+        let events_ok = self.events.clone();
+        let events_panic = self.events.clone();
+        self.spawn_action(crate::reply_guard::run_or_reply_on_panic(
+            "rooms::timeline_action",
+            async move {
+                match work.await {
+                    Ok(()) => {
+                        if let Some(send_id) = send_id {
+                            let _ = events_ok.send(MatrixEvent::TextSendOutcome {
+                                send_id,
+                                error: None,
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(why = %logsafe::kind_any(&err), "{what}");
+                        let msg = format!("{what}: {err:#}");
+                        if let Some(send_id) = send_id {
+                            let _ = events_ok.send(MatrixEvent::TextSendOutcome {
+                                send_id,
+                                error: Some(msg),
+                            });
+                        } else {
+                            let _ = events_ok.send(MatrixEvent::ActionFailed(msg));
+                        }
+                    }
+                }
+            },
+            move || {
+                let msg = format!("{what}: unexpected error");
+                if let Some(send_id) = send_id {
+                    let _ = events_panic.send(MatrixEvent::TextSendOutcome {
+                        send_id,
+                        error: Some(msg),
+                    });
+                } else {
+                    let _ = events_panic.send(MatrixEvent::ActionFailed(msg));
+                }
+            },
+        ));
     }
 
     /// Looks up the room's live timeline (parking behind any in-flight build for the same
     /// view or spawning one shared off-loop build on cache miss so SQLite contention never
-    /// blocks the worker loop and queued sends run in strict FIFO order — `A4-8`, `Pass 1 M3`).
+    /// blocks the worker loop and queued sends run in strict FIFO order).
     async fn with_timeline<F, Fut>(&mut self, room_id: &str, what: &'static str, work: F)
     where
         F: FnOnce(Arc<Timeline>) -> Fut + SendOutsideWasm + 'static,
         Fut: Future<Output = Result<()>> + SendOutsideWasm + 'static,
     {
+        self.with_timeline_tracked(room_id, what, None, work).await;
+    }
+
+    async fn with_timeline_tracked<F, Fut>(
+        &mut self,
+        room_id: &str,
+        what: &'static str,
+        send_id: Option<u64>,
+        work: F,
+    ) where
+        F: FnOnce(Arc<Timeline>) -> Fut + SendOutsideWasm + 'static,
+        Fut: Future<Output = Result<()>> + SendOutsideWasm + 'static,
+    {
         let key = threads::key(room_id, self.thread.as_deref());
         if let Some(timeline) = self.cached(&key) {
-            self.spawn(what, work(timeline));
+            self.spawn_tracked(what, send_id, work(timeline));
             return;
         }
         let queued = QueuedTimelineAction {
             what,
+            send_id,
             work: Box::new(move |timeline| Box::pin(work(timeline))),
         };
         let opening_live = self.pending_open_room.as_ref().is_some_and(|pending| {
@@ -1050,7 +1115,7 @@ impl Timelines {
         }
         let room = match self.room(room_id) {
             Ok(room) => room,
-            Err(err) => return self.fail(what, err),
+            Err(err) => return self.fail_action(what, send_id, err),
         };
         let task =
             self.spawn_standalone_build(room, room_id.to_owned(), self.thread.clone(), key.clone());
@@ -1308,7 +1373,7 @@ impl Timelines {
                 self.fail("Could not open the room", error);
                 if let Some(build) = self.pending_builds.remove(&key) {
                     for action in build.actions {
-                        self.fail(action.what, anyhow!("{reason}"));
+                        self.fail_action(action.what, action.send_id, anyhow!("{reason}"));
                     }
                 }
             }
@@ -1330,7 +1395,11 @@ impl Timelines {
                 let Ok(room) = self.room(&room_id) else {
                     if let Some(build) = self.pending_builds.remove(&key) {
                         for action in build.actions {
-                            self.fail(action.what, anyhow!("room is no longer available"));
+                            self.fail_action(
+                                action.what,
+                                action.send_id,
+                                anyhow!("room is no longer available"),
+                            );
                         }
                     }
                     return;
@@ -1338,7 +1407,11 @@ impl Timelines {
                 if room.state() != matrix_sdk::RoomState::Joined {
                     if let Some(build) = self.pending_builds.remove(&key) {
                         for action in build.actions {
-                            self.fail(action.what, anyhow!("room is no longer joined"));
+                            self.fail_action(
+                                action.what,
+                                action.send_id,
+                                anyhow!("room is no longer joined"),
+                            );
                         }
                     }
                     return;
@@ -1372,10 +1445,10 @@ impl Timelines {
                     let reason = format!("{error:#}");
                     let mut actions = build.actions.into_iter();
                     if let Some(first) = actions.next() {
-                        self.fail(first.what, error);
+                        self.fail_action(first.what, first.send_id, error);
                     }
                     for action in actions {
-                        self.fail(action.what, anyhow!("{reason}"));
+                        self.fail_action(action.what, action.send_id, anyhow!("{reason}"));
                     }
                 }
             }
@@ -1847,6 +1920,7 @@ impl Timelines {
                 room_id,
                 message,
                 reply_to,
+                send_id: _,
             } => {
                 // Answered either way, also when the session stops it half-way, or its
                 // timeline cannot be had (the work is then dropped unrun, and a toast
@@ -3967,32 +4041,56 @@ fn apply_diff_batches<T: Clone>(items: &mut Vector<T>, batches: Vec<Vec<VectorDi
 }
 
 /// Runs parked cache-miss actions sequentially in FIFO order, wrapping EACH action in its
-/// own panic guard so a panic in one action reports `ActionFailed` without dropping
-/// subsequent actions queued behind it (`Pass A L7`).
+/// own panic guard so a panic in one action reports failure without dropping subsequent
+/// actions queued behind it.
 async fn run_parked_actions_with<T, F>(
-    actions: Vec<(&'static str, F)>,
+    actions: Vec<(&'static str, Option<u64>, F)>,
     target: T,
     events: crate::matrix::MatrixEventTx,
 ) where
     T: Clone,
     F: FnOnce(T) -> matrix_sdk::BoxFuture<'static, Result<()>>,
 {
-    for (what, work) in actions {
+    for (what, send_id, work) in actions {
         let events_ok = events.clone();
         let events_panic = events.clone();
         let arg = target.clone();
         crate::reply_guard::run_or_reply_on_panic(
             "rooms::pending_action",
             async move {
-                if let Err(err) = work(arg).await {
-                    tracing::warn!(why = %logsafe::kind_any(&err), "{what}");
-                    let _ = events_ok.send(MatrixEvent::ActionFailed(format!("{what}: {err:#}")));
+                match work(arg).await {
+                    Ok(()) => {
+                        if let Some(send_id) = send_id {
+                            let _ = events_ok.send(MatrixEvent::TextSendOutcome {
+                                send_id,
+                                error: None,
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(why = %logsafe::kind_any(&err), "{what}");
+                        let msg = format!("{what}: {err:#}");
+                        if let Some(send_id) = send_id {
+                            let _ = events_ok.send(MatrixEvent::TextSendOutcome {
+                                send_id,
+                                error: Some(msg),
+                            });
+                        } else {
+                            let _ = events_ok.send(MatrixEvent::ActionFailed(msg));
+                        }
+                    }
                 }
             },
             move || {
-                let _ = events_panic.send(MatrixEvent::ActionFailed(format!(
-                    "{what}: unexpected error"
-                )));
+                let msg = format!("{what}: unexpected error");
+                if let Some(send_id) = send_id {
+                    let _ = events_panic.send(MatrixEvent::TextSendOutcome {
+                        send_id,
+                        error: Some(msg),
+                    });
+                } else {
+                    let _ = events_panic.send(MatrixEvent::ActionFailed(msg));
+                }
             },
         )
         .await;
@@ -5584,13 +5682,15 @@ mod tests {
 
         type TestParkedWork =
             Box<dyn FnOnce(()) -> matrix_sdk::BoxFuture<'static, anyhow::Result<()>> + Send>;
-        let actions: Vec<(&'static str, TestParkedWork)> = vec![
+        let actions: Vec<(&'static str, Option<u64>, TestParkedWork)> = vec![
             (
                 "Could not send",
+                None,
                 Box::new(|()| Box::pin(async move { panic!("synthetic parked action panic") })),
             ),
             (
                 "Could not send",
+                None,
                 Box::new(move |()| {
                     Box::pin(async move {
                         second_flag.store(true, Ordering::SeqCst);
@@ -9251,6 +9351,7 @@ mod tests {
             room_id: room_id.clone(),
             message: outgoing,
             reply_to: None,
+            send_id: 0,
         });
 
         // Confirm Alice's worker sees the sent event on the timeline before polling Bob.
@@ -9487,6 +9588,7 @@ mod tests {
             room_id: room_id.clone(),
             message: crate::format::parse(&text),
             reply_to: None,
+            send_id: 0,
         });
         let sent = async {
             loop {
@@ -9685,6 +9787,7 @@ mod tests {
             room_id: room_id.clone(),
             message: crate::format::parse(&ours),
             reply_to: None,
+            send_id: 0,
         });
         until(&mut events, 1, "our message to be sent", |messages| {
             let sent = messages.iter().find(|m| m.body == ours)?;
@@ -11337,6 +11440,7 @@ mod tests {
                     mentions: Default::default(),
                 },
                 reply_to: None,
+                send_id: 0,
             });
 
             let target_item = tokio::time::timeout(Duration::from_secs(30), async {
@@ -11728,6 +11832,7 @@ mod tests {
                         mentions: Default::default(),
                     },
                     reply_to: None,
+                    send_id: 0,
                 })
                 .await;
             let mut sent_ok = false;
@@ -11980,6 +12085,7 @@ mod tests {
                     mentions: Default::default(),
                 },
                 reply_to: None,
+                send_id: 0,
             });
             let (orig_item, orig_event_id) = tokio::time::timeout(Duration::from_secs(30), async {
                 loop {

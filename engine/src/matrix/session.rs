@@ -221,6 +221,21 @@ const STORES_NOT_OPENED: &str = "could not open the local stores";
 ///
 /// `back_pagination`: with the SDK's back-pagination queue (see
 /// [`WorkerOptions::back_pagination`]), which cannot be added later.
+#[cfg(test)]
+pub(super) async fn offline_client(
+    paths: &Paths,
+    homeserver: &str,
+    passphrase: &str,
+    back_pagination: bool,
+) -> Result<Client> {
+    offline_client_tracked(paths, homeserver, passphrase, back_pagination, None).await
+}
+
+/// Opens the profile's SQLite/crypto-store `Client` and immediately registers it in
+/// `slot` (when provided) right after `Client::builder().build()` so the respawn/quit
+/// drop fence observes the SQLite `Client` even if session restore or token save fails
+/// or panics before returning `ActiveSession`. (In-memory clients built during login via
+/// `discover_memory_client` hold no SQLite/crypto store files on disk.)
 ///
 /// The four stores open side by side, as the SDK's builder opens them, but each to its
 /// end: the builder stops at the first that fails and drops the others half way, and
@@ -229,11 +244,12 @@ const STORES_NOT_OPENED: &str = "could not open the local stores";
 /// failed open (the caches set aside, [`open_store`]) waits for the store's files to
 /// be closed ([`open_in`]), which only sees a database once it is open. Those that
 /// opened are closed before a failed open returns ([`close_opened`]).
-pub(super) async fn offline_client(
+pub(super) async fn offline_client_tracked(
     paths: &Paths,
     homeserver: &str,
     passphrase: &str,
     back_pagination: bool,
+    slot: Option<&super::ActiveClientSlot>,
 ) -> Result<Client> {
     let config = sqlite_store_config(paths, passphrase);
     let (state, events, media, crypto) = futures::join!(
@@ -259,7 +275,7 @@ pub(super) async fn offline_client(
             };
         }
     };
-    Client::builder()
+    let client = Client::builder()
         .homeserver_url(homeserver)
         .store_config(stores)
         .search_index_store(
@@ -282,10 +298,14 @@ pub(super) async fn offline_client(
         .handle_refresh_tokens()
         .build()
         .await
-        .context(STORES_NOT_OPENED)
+        .context(STORES_NOT_OPENED)?;
+    if let Some(slot) = slot {
+        slot.set(&client);
+    }
+    Ok(client)
 }
 
-/// Closes those of the stores that opened when another did not ([`offline_client`]),
+/// Closes those of the stores that opened when another did not ([`offline_client_tracked`]),
 /// at most [`CLOSE_MOST`]: each writes its journal into its database and lets its
 /// connection to write go, on every system. (What closes their files last still runs
 /// later on the blocking threads, which [`until_closed`] waits for where it can tell.)
@@ -645,11 +665,13 @@ async fn open_store(
     homeserver: &str,
     passphrase: &str,
     back_pagination: bool,
+    slot: Option<&super::ActiveClientSlot>,
 ) -> Result<(Client, bool)> {
-    let err = match offline_client(paths, homeserver, passphrase, back_pagination).await {
-        Ok(client) => return Ok((client, false)),
-        Err(err) => err,
-    };
+    let err =
+        match offline_client_tracked(paths, homeserver, passphrase, back_pagination, slot).await {
+            Ok(client) => return Ok((client, false)),
+            Err(err) => err,
+        };
     // What the first try opened closes after it failed; the caches move once it has
     // ([`open_in`]).
     if !until_closed(&paths.store_dir()).await {
@@ -663,7 +685,7 @@ async fn open_store(
     let Some(aside) = on_disk(move |disk| move_caches_aside(disk, &files)).await else {
         return Err(err);
     };
-    match offline_client(paths, homeserver, passphrase, back_pagination).await {
+    match offline_client_tracked(paths, homeserver, passphrase, back_pagination, slot).await {
         Ok(client) => {
             tracing::warn!(
                 why = %crate::logsafe::kind_any(&err),
@@ -1211,8 +1233,17 @@ pub async fn mark_soft_logout(paths: &Paths, active: &ActiveSession) -> Result<(
 }
 
 /// Restores the saved session, if there is one.
+#[cfg(test)]
 pub async fn restore(paths: &Paths, options: &WorkerOptions) -> RestoreOutcome {
     restore_with(paths, options, &SecretServiceKeyring::new()).await
+}
+
+pub(super) async fn restore_tracked(
+    paths: &Paths,
+    options: &WorkerOptions,
+    slot: Option<&super::ActiveClientSlot>,
+) -> RestoreOutcome {
+    restore_with_slot(paths, options, &SecretServiceKeyring::new(), slot).await
 }
 
 /// What a start's first look at the profile found ([`first_look`]).
@@ -1257,10 +1288,20 @@ fn first_look(disk: &OnDisk, paths: &Paths) -> FirstLook {
     }
 }
 
+#[cfg(test)]
 pub async fn restore_with<K: KeyringBackend>(
     paths: &Paths,
     options: &WorkerOptions,
     keyring: &K,
+) -> RestoreOutcome {
+    restore_with_slot(paths, options, keyring, None).await
+}
+
+async fn restore_with_slot<K: KeyringBackend>(
+    paths: &Paths,
+    options: &WorkerOptions,
+    keyring: &K,
+    slot: Option<&super::ActiveClientSlot>,
 ) -> RestoreOutcome {
     let path = paths.session_file();
     let look = {
@@ -1372,6 +1413,7 @@ pub async fn restore_with<K: KeyringBackend>(
         &saved.homeserver,
         &resolved.passphrase,
         options.back_pagination,
+        slot,
     )
     .await
     {
@@ -1422,11 +1464,22 @@ pub async fn restore_with<K: KeyringBackend>(
     }
 }
 
+#[cfg(test)]
 async fn commit_fresh_session<K: KeyringBackend>(
     paths: &Paths,
     mem_client: Client,
     options: &WorkerOptions,
     keyring: &K,
+) -> Result<ActiveSession> {
+    commit_fresh_session_tracked(paths, mem_client, options, keyring, None).await
+}
+
+async fn commit_fresh_session_tracked<K: KeyringBackend>(
+    paths: &Paths,
+    mem_client: Client,
+    options: &WorkerOptions,
+    keyring: &K,
+    slot: Option<&super::ActiveClientSlot>,
 ) -> Result<ActiveSession> {
     let homeserver = mem_client.homeserver().to_string();
     let (auth, auth_session, target) = client_auth(&mem_client)?;
@@ -1593,8 +1646,14 @@ async fn commit_fresh_session<K: KeyringBackend>(
     }
 
     let result: Result<ActiveSession> = async {
-        let client =
-            offline_client(paths, &homeserver, &new_passphrase, options.back_pagination).await?;
+        let client = offline_client_tracked(
+            paths,
+            &homeserver,
+            &new_passphrase,
+            options.back_pagination,
+            slot,
+        )
+        .await?;
         let started: Result<()> = async {
             client.restore_session(auth_session).await?;
             let saved = Saved {
@@ -1637,6 +1696,10 @@ async fn commit_fresh_session<K: KeyringBackend>(
 /// where it is not the profile's own (a store set aside by a login of the same device
 /// and moved back by hand), as the restore or the soft logout found it
 /// ([`RestoreOutcome::NeedReauth`]): it is kept, so that the store goes on opening.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "preserves reauth session metadata and tracks the newly built SQLite Client"
+)]
 async fn commit_preserved_reauth<K: KeyringBackend>(
     paths: &Paths,
     mem_client: Client,
@@ -1645,6 +1708,7 @@ async fn commit_preserved_reauth<K: KeyringBackend>(
     kept_profile: Option<&str>,
     options: &WorkerOptions,
     keyring: &K,
+    slot: Option<&super::ActiveClientSlot>,
 ) -> Result<ActiveSession> {
     let homeserver = mem_client.homeserver().to_string();
     let (auth, auth_session, target) = client_auth(&mem_client)?;
@@ -1684,6 +1748,7 @@ async fn commit_preserved_reauth<K: KeyringBackend>(
         &homeserver,
         existing_passphrase,
         options.back_pagination,
+        slot,
     )
     .await?;
     let started: Result<()> = async {
@@ -1723,6 +1788,7 @@ async fn commit_preserved_reauth<K: KeyringBackend>(
     })
 }
 
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "what a login again keeps of the session it renews, one value each"
@@ -1736,6 +1802,35 @@ async fn finish_reauth<K: KeyringBackend>(
     keyring_profile: Option<&str>,
     options: &WorkerOptions,
     keyring: &K,
+) -> Result<ReauthOutcome> {
+    finish_reauth_tracked(
+        paths,
+        mem_client,
+        expected,
+        existing_passphrase,
+        was_in_keyring,
+        keyring_profile,
+        options,
+        keyring,
+        None,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "what a login again keeps of the session it renews, one value each"
+)]
+async fn finish_reauth_tracked<K: KeyringBackend>(
+    paths: &Paths,
+    mem_client: Client,
+    expected: &ReauthTarget,
+    existing_passphrase: &str,
+    was_in_keyring: bool,
+    keyring_profile: Option<&str>,
+    options: &WorkerOptions,
+    keyring: &K,
+    slot: Option<&super::ActiveClientSlot>,
 ) -> Result<ReauthOutcome> {
     let actual_user = mem_client.user_id().map(|u| u.to_string());
     let actual_device = mem_client.device_id().map(|d| d.to_string());
@@ -1761,6 +1856,7 @@ async fn finish_reauth<K: KeyringBackend>(
                 keyring_profile,
                 options,
                 keyring,
+                slot,
             )
             .await?;
             Ok(ReauthOutcome {
@@ -1770,7 +1866,8 @@ async fn finish_reauth<K: KeyringBackend>(
         }
         ReauthDecision::ReplaceStore { reason } => {
             tracing::warn!(%reason, "re-authentication cannot reuse the existing store; starting fresh");
-            let session = commit_fresh_session(paths, mem_client, options, keyring).await?;
+            let session =
+                commit_fresh_session_tracked(paths, mem_client, options, keyring, slot).await?;
             Ok(ReauthOutcome {
                 session,
                 kept_device: false,
@@ -1779,12 +1876,24 @@ async fn finish_reauth<K: KeyringBackend>(
     }
 }
 
+#[cfg(test)]
 pub async fn login_password(
     paths: &Paths,
     homeserver: &str,
     username: &str,
     password: &str,
     options: &WorkerOptions,
+) -> Result<ActiveSession> {
+    login_password_tracked(paths, homeserver, username, password, options, None).await
+}
+
+pub(super) async fn login_password_tracked(
+    paths: &Paths,
+    homeserver: &str,
+    username: &str,
+    password: &str,
+    options: &WorkerOptions,
+    slot: Option<&super::ActiveClientSlot>,
 ) -> Result<ActiveSession> {
     if homeserver.trim().is_empty() || username.trim().is_empty() || password.is_empty() {
         bail!("homeserver, username and password are all needed");
@@ -1798,9 +1907,10 @@ pub async fn login_password(
         .send()
         .await
         .map_err(|err| anyhow!("login was refused: {err}"))?;
-    commit_fresh_session(paths, client, options, &SecretServiceKeyring::new()).await
+    commit_fresh_session_tracked(paths, client, options, &SecretServiceKeyring::new(), slot).await
 }
 
+#[cfg(test)]
 pub async fn reauth_password(
     paths: &Paths,
     target: &ReauthTarget,
@@ -1809,6 +1919,33 @@ pub async fn reauth_password(
     was_in_keyring: bool,
     keyring_profile: Option<&str>,
     options: &WorkerOptions,
+) -> Result<ReauthOutcome> {
+    reauth_password_tracked(
+        paths,
+        target,
+        password,
+        existing_passphrase,
+        was_in_keyring,
+        keyring_profile,
+        options,
+        None,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "reauth helper passes session renewal metadata explicitly"
+)]
+pub(super) async fn reauth_password_tracked(
+    paths: &Paths,
+    target: &ReauthTarget,
+    password: &str,
+    existing_passphrase: &str,
+    was_in_keyring: bool,
+    keyring_profile: Option<&str>,
+    options: &WorkerOptions,
+    slot: Option<&super::ActiveClientSlot>,
 ) -> Result<ReauthOutcome> {
     if password.is_empty() {
         bail!("a password is needed");
@@ -1823,7 +1960,7 @@ pub async fn reauth_password(
         .send()
         .await
         .map_err(|err| anyhow!("login was refused: {err}"))?;
-    finish_reauth(
+    finish_reauth_tracked(
         paths,
         client,
         target,
@@ -1832,6 +1969,7 @@ pub async fn reauth_password(
         keyring_profile,
         options,
         &SecretServiceKeyring::new(),
+        slot,
     )
     .await
 }
@@ -1892,21 +2030,26 @@ async fn run_oauth_login(
 /// OAuth 2.0 login: the user approves in a browser, which then redirects to a
 /// temporary web server on this machine. Dropping the future cancels the login and
 /// closes that server.
-pub async fn login_browser(
+pub(super) async fn login_browser_tracked(
     paths: &Paths,
     homeserver: &str,
     events: &UnboundedSender<MatrixEvent>,
     options: &WorkerOptions,
+    slot: Option<&super::ActiveClientSlot>,
 ) -> Result<ActiveSession> {
     if homeserver.trim().is_empty() {
         bail!("a homeserver is needed");
     }
     let client = discover_memory_client(homeserver.trim()).await?;
     run_oauth_login(&client, events, None).await?;
-    commit_fresh_session(paths, client, options, &SecretServiceKeyring::new()).await
+    commit_fresh_session_tracked(paths, client, options, &SecretServiceKeyring::new(), slot).await
 }
 
-pub async fn reauth_browser(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "reauth helper passes session renewal metadata explicitly"
+)]
+pub(super) async fn reauth_browser_tracked(
     paths: &Paths,
     target: &ReauthTarget,
     events: &UnboundedSender<MatrixEvent>,
@@ -1914,10 +2057,11 @@ pub async fn reauth_browser(
     was_in_keyring: bool,
     keyring_profile: Option<&str>,
     options: &WorkerOptions,
+    slot: Option<&super::ActiveClientSlot>,
 ) -> Result<ReauthOutcome> {
     let client = discover_memory_client(&target.homeserver).await?;
     run_oauth_login(&client, events, Some(target)).await?;
-    finish_reauth(
+    finish_reauth_tracked(
         paths,
         client,
         target,
@@ -1926,6 +2070,7 @@ pub async fn reauth_browser(
         keyring_profile,
         options,
         &SecretServiceKeyring::new(),
+        slot,
     )
     .await
 }
@@ -2571,6 +2716,7 @@ mod tests {
                     None,
                     &in_keyring,
                     &keyring,
+                    None,
                 )
                 .await
                 .unwrap();
@@ -3687,6 +3833,7 @@ mod tests {
             None,
             &options,
             &keyring,
+            None,
         )
         .await;
         mode(0o700).unwrap();

@@ -3791,6 +3791,7 @@ mod tests {
                     mentions: None,
                 },
                 reply_to: None,
+                send_id: 0,
             });
             recv_until(
                 &mut events,

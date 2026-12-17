@@ -135,6 +135,8 @@ impl App {
 
     /// A control of the set-up steps or of the key page.
     pub(super) fn recovery_click(&mut self, click: Click) {
+        let connected = self.is_demo() || self.worker_live();
+        let offline_reason = self.offline_or_demo_reason();
         let Some(Modal::Keys(popup)) = &mut self.modal else {
             return;
         };
@@ -144,6 +146,10 @@ impl App {
                 Click::Cancel => self.recovery_back(),
                 // "I have it", on the offer of a new key: no start asks again.
                 Click::KeySaved if form.unconfirmed && form.armed() && form.request.is_none() => {
+                    if !connected {
+                        self.show_toast(offline_reason);
+                        return;
+                    }
                     self.modal = None;
                     self.send_matrix(MatrixCmd::Devices(DevicesCmd::KeyConfirmed));
                     self.show_toast("Keep your recovery key safe.");
@@ -283,7 +289,11 @@ impl App {
         if busy {
             self.show_toast("Still under way: the recovery key is shown when it is ready.");
         } else if from_hint {
-            self.send_matrix(MatrixCmd::Devices(DevicesCmd::DismissRecoveryHint));
+            if !self.is_demo() && !self.worker_live() {
+                self.devices.pending_dismiss_hint = true;
+            } else {
+                self.send_matrix(MatrixCmd::Devices(DevicesCmd::DismissRecoveryHint));
+            }
         }
     }
 
@@ -372,6 +382,10 @@ impl App {
 
     /// "I've saved it": the key goes, back to the status page.
     fn recovery_key_saved(&mut self) {
+        if !self.is_demo() && !self.worker_live() {
+            self.show_toast(self.offline_or_demo_reason());
+            return;
+        }
         let Some(Modal::Keys(popup)) = &mut self.modal else {
             return;
         };

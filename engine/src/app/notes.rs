@@ -584,6 +584,10 @@ impl App {
                     ));
                     return;
                 }
+                if !self.is_demo() && !self.worker_live() {
+                    self.show_toast(self.offline_or_demo_reason());
+                    return;
+                }
                 let one = self
                     .notes
                     .transcriber
