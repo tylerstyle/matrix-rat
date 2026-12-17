@@ -921,6 +921,32 @@ impl WorkerLoopState {
         }
     }
 
+    /// At quit: a worker whose command channel has closed has crashed, though its
+    /// `WorkerCrashed` may still be held back until its stores' files close. The app
+    /// takes it as down now, so the quit writes the open draft and the recent saves to
+    /// `pending-drafts.json` instead of sending them into the closed channel.
+    fn take_gone_worker_at_quit(&mut self, app: &mut App) {
+        if !self
+            .matrix
+            .as_ref()
+            .is_some_and(matrix::MatrixHandle::is_gone)
+        {
+            return;
+        }
+        let prev_slot = self.matrix.take().map(|handle| handle.client_slot());
+        if self
+            .dying_client
+            .as_ref()
+            .is_none_or(|slot| !slot.is_alive())
+        {
+            self.dying_client = prev_slot;
+        }
+        self.events = None;
+        self.alive = false;
+        self.restart_at = None;
+        app.on_worker_crashed(false);
+    }
+
     /// Handles [`MatrixEvent::WorkerNeedsRestart`] without scheduling an auto-restart or
     /// flashing a contradictory `"restarting…"` toast.
     fn on_needs_restart(&mut self, app: &mut App) {
@@ -1232,6 +1258,38 @@ async fn persist_pending_drafts_on_quit(app: &mut App, path: &std::path::Path) {
         }),
     )
     .await;
+}
+
+/// The quit's last steps for the drafts and the worker, in this order: a worker that
+/// crashed without its crash being told yet is taken as down; what is still due for
+/// `pending-drafts.json` is read; the drafts are written and the worker stopped, both
+/// bounded.
+async fn finish_drafts_and_worker_at_quit(
+    app: &mut App,
+    mut worker: WorkerLoopState,
+    drafts_io: PendingDraftsIo,
+    pending_drafts_path: &std::path::Path,
+    demo: bool,
+) {
+    worker.take_gone_worker_at_quit(app);
+    // What is still due for `pending-drafts.json` before the drafts are written: a load
+    // on its way, a file the write would replace unread, removals that were started.
+    if !demo {
+        drafts_io.finish_at_quit(app).await;
+    } else {
+        drop(drafts_io);
+    }
+    // Let the worker finish handing any queued files to the send queue and stop
+    // syncing cleanly, while `app` stays alive so temporary voice and picture files
+    // stay on disk until the worker has read them. Also wait (bounded) for any dying
+    // crashed `Client` slot so `runtime.shutdown_timeout` never cuts a SQLite store
+    // write mid-flight.
+    let wait = if app.sends_out() {
+        Duration::from_secs(7)
+    } else {
+        Duration::from_secs(3)
+    };
+    finish_worker_shutdown(app, worker, pending_drafts_path, demo, wait).await;
 }
 
 /// Persists any unsaved offline drafts, shuts down the active worker, drains any final
@@ -1864,24 +1922,14 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     drop(conversions);
     // A summary command that still runs is killed as its task is dropped.
     drop(summaries);
-    // What is still due for `pending-drafts.json` before the drafts are written: a load
-    // on its way, a file the write would replace unread, removals that were started.
-    if !demo {
-        drafts_io.finish_at_quit(&mut app).await;
-    } else {
-        drop(drafts_io);
-    }
-    // Let the worker finish handing any queued files to the send queue and stop
-    // syncing cleanly, while `app` stays alive so temporary voice and picture files
-    // stay on disk until the worker has read them. Also wait (bounded) for any dying
-    // crashed `Client` slot so `runtime.shutdown_timeout` never cuts a SQLite store
-    // write mid-flight.
-    let wait = if app.sends_out() {
-        Duration::from_secs(7)
-    } else {
-        Duration::from_secs(3)
-    };
-    finish_worker_shutdown(&mut app, worker, &paths.pending_drafts_file(), demo, wait).await;
+    finish_drafts_and_worker_at_quit(
+        &mut app,
+        worker,
+        drafts_io,
+        &paths.pending_drafts_file(),
+        demo,
+    )
+    .await;
     drop(app);
     crate::audio::remove_leftovers(&paths.audio_dir());
     crate::transcode::remove_leftovers(&paths.video_dir());
@@ -3563,6 +3611,84 @@ mod tests {
             .map(|d| (d.room_id.as_str(), d.text.as_str()))
             .collect();
         assert_eq!(texts, vec![("!a:x", "text for A"), ("!b:x", "text for B")]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A quit after a crash whose `WorkerCrashed` has not come yet (it waits until the
+    /// stores' files close, up to seconds) writes the open draft to
+    /// `pending-drafts.json`: the worker's command channel is closed, so the save the
+    /// quit would send there is lost.
+    #[tokio::test]
+    async fn a_quit_before_a_crash_is_told_keeps_the_open_draft() {
+        use super::{App, Config};
+        use crate::matrix::{MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
+
+        let dir = std::env::temp_dir().join(format!(
+            "matrix-rat-pending-drafts-untold-crash-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("pending-drafts.json");
+        let (handle, commands) = MatrixHandle::for_test();
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(handle.clone()),
+            crate::theme::ColorScheme::Dark,
+        );
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        app.on_matrix(MatrixEvent::Rooms(vec![RoomSummary {
+            id: "!a:x".to_owned(),
+            name: "Room A".to_owned(),
+            category: RoomCategory::Room,
+            notifications: 0,
+            preview: None,
+            server_notifications: 0,
+            mention: false,
+            mentions: 0,
+            unread: false,
+            marked_unread: false,
+            avatar: None,
+            alias: None,
+            direct: false,
+            muted: false,
+            encrypted: true,
+            call_participants: 0,
+            lineage: Default::default(),
+        }]));
+        app.composer.set_text("half-written reply");
+        // The worker crashed: its command receiver went with the unwind, and the event
+        // that tells it has not come.
+        drop(commands);
+        let (events_tx, events) = crate::matrix::matrix_event_channel();
+        drop(events_tx);
+        let worker = super::WorkerLoopState {
+            matrix: Some(handle),
+            events: Some(events),
+            alive: true,
+            held: super::external_editor::HeldEvents::default(),
+            budget: super::WorkerRestartBudget::default(),
+            restart_at: None,
+            dying_client: None,
+            fence_deadline: None,
+        };
+        let io = super::PendingDraftsIo::new(file.clone());
+        super::finish_drafts_and_worker_at_quit(&mut app, worker, io, &file, false).await;
+
+        let crate::app::PendingDraftsLoad::Ready(drafts) =
+            crate::app::load_pending_drafts_for_user(&file, "@alice:x")
+        else {
+            panic!("the open draft must be written at quit");
+        };
+        let texts: Vec<(&str, &str)> = drafts
+            .iter()
+            .map(|d| (d.room_id.as_str(), d.text.as_str()))
+            .collect();
+        assert_eq!(texts, vec![("!a:x", "half-written reply")]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

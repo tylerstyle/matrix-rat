@@ -2067,8 +2067,17 @@ impl MatrixHandle {
     }
 
     pub(crate) fn send(&self, command: MatrixCmd) {
-        // A closed channel means the worker is gone, which only happens at shutdown.
+        // A closed channel means the worker is gone: at shutdown, or after a crash whose
+        // `WorkerCrashed` is still held back until the stores' files have closed. A save
+        // sent then is lost here; the app stashes recent saves when the crash is told,
+        // and the quit asks `is_gone` before it writes the drafts.
         let _ = self.commands.send(command);
+    }
+
+    /// Whether the worker is gone: its command channel is closed. A crash closes it at
+    /// once, while its `WorkerCrashed` may wait seconds for the stores' files to close.
+    pub fn is_gone(&self) -> bool {
+        self.commands.is_closed()
     }
 
     /// Arms the session write fence synchronously (`H1` / `M1`): stops token saves, draft
