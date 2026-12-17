@@ -27,4 +27,5 @@ cargo test --workspace  # server-backed tests are extra — run against BOTH Con
 python3 -I -B web/tools/test_tools.py
 python3 -I -B .forgejo/test_release.py
 python3 -I -B fuzz/test_run.py
+python3 -I -B scripts/test_typing_latency.py
 cargo build  # keep target/debug/matrix-rat current for manual runs

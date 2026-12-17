@@ -296,6 +296,7 @@ fn main() -> Result<std::process::ExitCode> {
         watch::signal_running_instances(&paths);
         return Ok(std::process::ExitCode::SUCCESS);
     }
+    let paths = run_paths(paths, args.demo, serve);
     paths.create_dirs()?;
     if !args.demo {
         crash::set_note_path(&paths);
@@ -334,6 +335,18 @@ fn main() -> Result<std::process::ExitCode> {
         }
     }
     result.map(|()| std::process::ExitCode::SUCCESS)
+}
+
+/// The folders a run of the app uses. The demo's are its own (`Paths::for_demo`): it
+/// writes nothing of the profile's, so it needs neither its lock nor its log, and it
+/// would sweep the profile's leftovers (sounds, videos, notification icons) from under
+/// an instance that runs on it. `serve` has no demo.
+fn run_paths(paths: paths::Paths, demo: bool, serve: bool) -> paths::Paths {
+    if demo && !serve {
+        paths.for_demo()
+    } else {
+        paths
+    }
 }
 
 /// `matrix-rat push-gateway …`. It reads no profile and makes no folder; `run` logs to
@@ -534,6 +547,25 @@ mod tests {
         let shown = format!("{:?}", parse(&["@bob:example.org"]));
         assert!(!shown.contains("bob"), "{shown}");
         assert!(format!("{:?}", parse(&["doctor"])).contains("Doctor"));
+    }
+
+    #[test]
+    fn the_demo_runs_on_a_profile_of_its_own() {
+        let profile = paths::Paths::new("default").unwrap();
+        let demo = run_paths(profile.clone(), true, false);
+        assert!(demo.is_demo());
+        // Its lock is not the profile's, so it starts beside a matrix-rat that runs on it.
+        assert_ne!(demo.lock_file(), profile.lock_file());
+        assert_eq!(demo.config_file(), profile.config_file());
+        // Without `--demo`, and for `serve`, which has no demo: the profile's own.
+        assert_eq!(
+            run_paths(profile.clone(), false, false).lock_file(),
+            profile.lock_file()
+        );
+        assert_eq!(
+            run_paths(profile.clone(), true, true).lock_file(),
+            profile.lock_file()
+        );
     }
 
     #[test]

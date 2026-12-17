@@ -14,6 +14,11 @@ use anyhow::{Result, bail};
 #[cfg(any(not(target_family = "wasm"), test))]
 const APP: &str = "matrix-rat";
 
+/// The profile of the demo (`--demo`): a name no user can give one of theirs (see
+/// [`validate_profile`]), so the demo's lock, log and runtime files are never those of
+/// a profile in use, and it starts beside any running matrix-rat.
+pub const DEMO_PROFILE: &str = ".demo";
+
 #[derive(Clone)]
 pub struct Paths {
     /// `~/.config/matrix-rat` — config and themes, shared by all profiles.
@@ -125,6 +130,30 @@ impl Paths {
     pub fn crash_note_file(&self) -> PathBuf {
         self.log_dir.join("last-crash.txt")
     }
+
+    /// The folders of the demo: the same configuration and themes (it reads them and
+    /// writes nothing there), and the demo's own profile beside this one for what it
+    /// does write or sweep (lock, pid file, log, recent emoji, the leftovers of sounds,
+    /// videos and notification icons), which would otherwise be this profile's while it
+    /// runs.
+    pub fn for_demo(&self) -> Self {
+        let beside = |dir: &PathBuf| match dir.parent() {
+            Some(parent) => parent.join(DEMO_PROFILE),
+            None => dir.join(DEMO_PROFILE),
+        };
+        Self {
+            config_dir: self.config_dir.clone(),
+            data_dir: beside(&self.data_dir),
+            log_dir: beside(&self.log_dir),
+            runtime_dir: self.runtime_dir.clone(),
+            profile: DEMO_PROFILE.to_owned(),
+        }
+    }
+
+    /// Whether these are the demo's folders.
+    pub fn is_demo(&self) -> bool {
+        self.profile == DEMO_PROFILE
+    }
 }
 
 /// Profiles become directory names, so keep them to a safe character set.
@@ -158,6 +187,39 @@ mod tests {
         for private in ["alice", "/home", "/run", "secret-profile"] {
             assert!(!shown.contains(private), "{private} in {shown}");
         }
+    }
+
+    #[test]
+    fn the_demo_has_a_profile_of_its_own_that_no_user_can_name() {
+        let paths = Paths {
+            config_dir: "/home/alice/.config/matrix-rat".into(),
+            data_dir: "/home/alice/.local/share/matrix-rat/default".into(),
+            log_dir: "/home/alice/.local/state/matrix-rat/default".into(),
+            runtime_dir: "/run/user/1000/matrix-rat".into(),
+            profile: "default".into(),
+        };
+        let demo = paths.for_demo();
+        assert!(demo.is_demo() && !paths.is_demo());
+        // Everything it writes or sweeps is its own.
+        assert_ne!(demo.lock_file(), paths.lock_file());
+        assert_ne!(demo.pid_file(), paths.pid_file());
+        assert_ne!(demo.log_dir, paths.log_dir);
+        assert_ne!(demo.audio_dir(), paths.audio_dir());
+        assert_ne!(demo.video_dir(), paths.video_dir());
+        assert_ne!(demo.notify_icons_dir(), paths.notify_icons_dir());
+        assert_ne!(demo.recent_emoji_file(), paths.recent_emoji_file());
+        // Beside the profiles, with the settings and themes of all of them.
+        assert_eq!(demo.data_dir.parent(), paths.data_dir.parent());
+        assert_eq!(demo.log_dir.parent(), paths.log_dir.parent());
+        assert_eq!(demo.config_file(), paths.config_file());
+        assert_eq!(demo.runtime_dir, paths.runtime_dir);
+        // No `--profile` reaches it.
+        assert!(validate_profile(DEMO_PROFILE).is_err());
+        // `--reload-theme` finds it by its pid file, as any running instance.
+        assert_eq!(
+            demo.pid_file().extension().and_then(|ext| ext.to_str()),
+            Some("pid")
+        );
     }
 
     #[test]

@@ -23,12 +23,13 @@ use std::collections::VecDeque;
 use std::io::{self, Stdout, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::Poll;
 use std::time::Duration;
 
 use anyhow::Result;
 use crossterm::event::{
     DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
-    EnableFocusChange, Event as CrosstermEvent, EventStream, KeyboardEnhancementFlags,
+    EnableFocusChange, Event as CrosstermEvent, KeyboardEnhancementFlags,
     MouseEventKind as CrosstermMouseEventKind, PopKeyboardEnhancementFlags,
     PushKeyboardEnhancementFlags,
 };
@@ -37,7 +38,7 @@ use crossterm::terminal::{
     SetTitle, disable_raw_mode, enable_raw_mode,
 };
 use crossterm::{execute, queue};
-use futures::{FutureExt, StreamExt};
+use futures::StreamExt;
 use ratatui::Terminal;
 use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::layout::Rect;
@@ -674,33 +675,78 @@ fn apply_input_queue(pending: &mut VecDeque<CrosstermEvent>, app: &mut App) {
     }
 }
 
-/// Drains additional already-ready input events (up to [`DRAIN_MAX_INPUT`]) alongside
-/// `first`, coalescing resize/drag bursts before applying them to `app`. Returns `Err` on
-/// stream error or `Ok(false)` on stream EOF.
-fn drain_input_events(
-    first: CrosstermEvent,
-    events: &mut EventStream,
-    pending: &mut VecDeque<CrosstermEvent>,
-    app: &mut App,
-) -> Result<bool> {
-    let mut batch = vec![first];
-    let mut eof = false;
-    while batch.len() < DRAIN_MAX_INPUT {
-        match events.next().now_or_never() {
-            Some(Some(Ok(event))) => batch.push(event),
-            Some(Some(Err(err))) => {
-                apply_input_batch(batch, pending, app);
-                return Err(err.into());
+/// What one turn of the loop read from the terminal: the events that were there, in
+/// order, and whether the input ended after them. No `Debug`: the events are what was
+/// typed, and the error is the system's text.
+#[derive(Default)]
+struct InputBatch {
+    events: Vec<CrosstermEvent>,
+    end: Option<InputEnd>,
+}
+
+enum InputEnd {
+    Closed,
+    Failed(io::Error),
+}
+
+/// Waits for the terminal's next input event and takes every one already behind it (up
+/// to [`DRAIN_MAX_INPUT`]) in the same poll, so a burst is handled in one frame.
+///
+/// Every poll of `events` here is made with the waker of the task that awaits this
+/// future, also the one that finds nothing more: crossterm's `EventStream` keeps the
+/// waker of the first poll that found nothing and wakes only that one when the next key
+/// comes, ignoring the wakers of later polls until then. A poll with a waker of no task
+/// (`now_or_never`) left nobody to wake, and every key after it waited for the loop's
+/// next tick, up to 250 ms (1.7.0).
+fn next_input_batch<S>(events: &mut S) -> impl Future<Output = InputBatch> + '_
+where
+    S: futures::Stream<Item = io::Result<CrosstermEvent>> + Unpin,
+{
+    std::future::poll_fn(move |cx| {
+        let mut batch = InputBatch::default();
+        while batch.events.len() < DRAIN_MAX_INPUT {
+            match events.poll_next_unpin(cx) {
+                Poll::Ready(Some(Ok(event))) => batch.events.push(event),
+                Poll::Ready(Some(Err(err))) => {
+                    batch.end = Some(InputEnd::Failed(err));
+                    break;
+                }
+                Poll::Ready(None) => {
+                    batch.end = Some(InputEnd::Closed);
+                    break;
+                }
+                Poll::Pending if batch.events.is_empty() => return Poll::Pending,
+                Poll::Pending => break,
             }
-            Some(None) => {
-                eof = true;
-                break;
-            }
-            None => break,
+        }
+        Poll::Ready(batch)
+    })
+}
+
+/// The terminal's input, in a module of its own so that the rest of this file cannot
+/// reach the stream inside it.
+mod input {
+    use crossterm::event::EventStream;
+
+    use super::{InputBatch, next_input_batch};
+
+    /// crossterm's input stream behind the one way the loop may read it,
+    /// [`next_input_batch`] on the loop's own waker. Its field is private to this module:
+    /// polling the stream with a borrowed waker (`now_or_never`, as 1.7.0 did) does not
+    /// compile outside it.
+    pub(super) struct TerminalInput(EventStream);
+
+    impl TerminalInput {
+        /// Starts crossterm's reader of the terminal (on its first poll).
+        pub(super) fn new() -> Self {
+            Self(EventStream::new())
+        }
+
+        /// The next batch of input; see [`next_input_batch`].
+        pub(super) fn next_batch(&mut self) -> impl Future<Output = InputBatch> + '_ {
+            next_input_batch(&mut self.0)
         }
     }
-    apply_input_batch(batch, pending, app);
-    Ok(!eof)
 }
 
 /// Drains already-queued worker events through [`external_editor::HeldEvents`] snapshot
@@ -833,7 +879,7 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
         }
     };
 
-    let mut events = EventStream::new();
+    let mut events = input::TerminalInput::new();
     let mut tick = rt::interval(Duration::from_millis(250));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut app = App::new_in_scheme(
@@ -965,7 +1011,7 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                 // Its reader thread would take the keys meant for the editor: the stream
                 // is dropped, and a new one is read from once we are back.
                 pending_input.clear();
-                drop(std::mem::replace(&mut events, EventStream::new()));
+                drop(std::mem::replace(&mut events, input::TerminalInput::new()));
                 rt::sleep(Duration::from_millis(50)).await;
                 absorb_reader_wake();
                 release();
@@ -1127,15 +1173,14 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                 continue;
             }
             tokio::select! {
-                event = events.next() => match event {
-                    Some(Ok(event)) => {
-                        if !drain_input_events(event, &mut events, &mut pending_input, &mut app)? {
-                            break;
-                        }
+                batch = events.next_batch() => {
+                    apply_input_batch(batch.events, &mut pending_input, &mut app);
+                    match batch.end {
+                        None => {}
+                        Some(InputEnd::Closed) => break,
+                        Some(InputEnd::Failed(err)) => return Err(err.into()),
                     }
-                    Some(Err(err)) => return Err(err.into()),
-                    None => break,
-                },
+                }
                 Some(event) = external_editor::next_matrix_event(
                     &mut held_events,
                     matrix_events.as_mut(),
@@ -1699,6 +1744,133 @@ mod tests {
                 Event::Resize(120, 40),
             ]
         );
+    }
+
+    /// A stand-in for crossterm's `EventStream`: what is pushed is read in order and, as
+    /// there, only the first poll that finds nothing has its waker kept, until the next
+    /// event wakes it; the wakers of the polls after it are not looked at.
+    #[derive(Default)]
+    struct ArmOnce {
+        queued: std::collections::VecDeque<std::io::Result<crossterm::event::Event>>,
+        armed: Option<std::task::Waker>,
+        closed: bool,
+    }
+
+    impl ArmOnce {
+        fn push(&mut self, event: std::io::Result<crossterm::event::Event>) {
+            self.queued.push_back(event);
+            if let Some(waker) = self.armed.take() {
+                waker.wake();
+            }
+        }
+    }
+
+    impl futures::Stream for ArmOnce {
+        type Item = std::io::Result<crossterm::event::Event>;
+
+        fn poll_next(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            if let Some(event) = self.queued.pop_front() {
+                return std::task::Poll::Ready(Some(event));
+            }
+            if self.closed {
+                return std::task::Poll::Ready(None);
+            }
+            if self.armed.is_none() {
+                self.armed = Some(cx.waker().clone());
+            }
+            std::task::Poll::Pending
+        }
+    }
+
+    /// A waker that counts how often the loop's task was woken.
+    struct Woken(std::sync::atomic::AtomicUsize);
+
+    impl futures::task::ArcWake for Woken {
+        fn wake_by_ref(arc_self: &std::sync::Arc<Self>) {
+            arc_self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    fn typed(letter: char) -> std::io::Result<crossterm::event::Event> {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        Ok(Event::Key(KeyEvent::new(
+            KeyCode::Char(letter),
+            KeyModifiers::NONE,
+        )))
+    }
+
+    /// One turn of the loop: `next_input_batch` polled once with the loop's waker.
+    fn turn(input: &mut ArmOnce, cx: &mut std::task::Context<'_>) -> Option<super::InputBatch> {
+        let mut next = std::pin::pin!(super::next_input_batch(input));
+        match std::future::Future::poll(next.as_mut(), cx) {
+            std::task::Poll::Ready(batch) => Some(batch),
+            std::task::Poll::Pending => None,
+        }
+    }
+
+    #[test]
+    fn the_next_key_wakes_the_loop_that_read_the_last_one() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let woken = Arc::new(Woken(AtomicUsize::new(0)));
+        let waker = futures::task::waker(Arc::clone(&woken));
+        let mut cx = std::task::Context::from_waker(&waker);
+        let mut input = ArmOnce::default();
+
+        // Nothing typed yet: the loop waits, and the first key wakes it.
+        assert!(turn(&mut input, &mut cx).is_none());
+        input.push(typed('a'));
+        assert_eq!(woken.0.load(Ordering::SeqCst), 1);
+
+        // The key is read, and the poll behind it that finds nothing more arms the
+        // stream: with the loop's waker, so the next key, typed while the loop waits in
+        // `select!` (whose own poll is not looked at), wakes it again. Armed with a waker
+        // of no task (`now_or_never`), nothing woke the loop until its next tick.
+        for (n, letter) in "bcd".chars().enumerate() {
+            let batch = turn(&mut input, &mut cx).expect("the key typed");
+            assert_eq!(batch.events.len(), 1);
+            assert!(batch.end.is_none());
+            assert!(
+                turn(&mut input, &mut cx).is_none(),
+                "nothing more was typed"
+            );
+            input.push(typed(letter));
+            assert_eq!(
+                woken.0.load(Ordering::SeqCst),
+                n + 2,
+                "{letter} woke the loop"
+            );
+        }
+    }
+
+    #[test]
+    fn a_burst_is_read_in_one_turn_up_to_its_cap_and_the_end_of_the_input_with_it() {
+        let waker = futures::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        let mut input = ArmOnce::default();
+        for _ in 0..super::DRAIN_MAX_INPUT + 6 {
+            input.push(typed('x'));
+        }
+        let first = turn(&mut input, &mut cx).unwrap();
+        assert_eq!(first.events.len(), super::DRAIN_MAX_INPUT);
+        assert_eq!(turn(&mut input, &mut cx).unwrap().events.len(), 6);
+        assert!(turn(&mut input, &mut cx).is_none());
+
+        // What was read before an error or the end is handed on with it.
+        input.push(typed('y'));
+        input.push(Err(std::io::Error::other("gone")));
+        input.push(typed('z'));
+        let failed = turn(&mut input, &mut cx).unwrap();
+        assert_eq!(failed.events.len(), 1);
+        assert!(matches!(failed.end, Some(super::InputEnd::Failed(_))));
+        input.closed = true;
+        let closed = turn(&mut input, &mut cx).unwrap();
+        assert_eq!(closed.events, vec![typed('z').unwrap()]);
+        assert!(matches!(closed.end, Some(super::InputEnd::Closed)));
     }
 
     #[test]

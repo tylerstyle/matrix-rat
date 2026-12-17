@@ -4,3 +4,4 @@
 /.agents/
 /web/dist
 /web/dist-*
+__pycache__/

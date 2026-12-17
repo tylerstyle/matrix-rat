@@ -3,16 +3,22 @@
 //! messages are the worker's own for a sample room (`crate::matrix::sample_messages`),
 //! so they are as big as real ones of that mix.
 
-use ratatui::Terminal;
-use ratatui::backend::TestBackend;
+use ratatui::backend::{CrosstermBackend, TestBackend};
+use ratatui::layout::Rect;
+use ratatui::{Terminal, TerminalOptions, Viewport};
 
 use super::App;
+use crate::action::Pane;
+use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
 use crate::matrix::MatrixEvent;
 use crate::measure::{Times, grew, heap_in_use, mb, time_runs};
 use crate::model::{Message, Room, RoomKind};
 
 /// Runs of each timed step.
 const RUNS: usize = 9;
+
+/// Keys typed, one after the other, for the cost of one typed character.
+const KEYS: usize = 101;
 
 /// What glibc takes for a block of `len` bytes: 8 bytes of header, in steps of 16,
 /// 32 at the least.
@@ -462,6 +468,86 @@ async fn measure_interface_cost_of_a_change_and_a_frame() {
         "[per frame] first frame at another width (layout of all rows): {}",
         Times(resized)
     );
+}
+
+/// Counts what the terminal's backend writes (its own writer is not for borrowing back).
+#[derive(Clone, Default)]
+struct Written(std::rc::Rc<std::cell::Cell<usize>>);
+
+impl std::io::Write for Written {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.set(self.0.get() + buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// One character typed into the composer of an open room of 5000 messages: the key
+/// taken in (`on_event`), the frame after it and the bytes that frame writes, at 80x24
+/// and at 320x90 (a full screen), with an empty composer and with 500 characters in it.
+/// The frame goes through the terminal's own backend (crossterm) into memory, so making
+/// its escape codes is part of what is timed; handing them to a terminal is not (the
+/// pty harness, scripts/typing-latency.py, times that).
+#[tokio::test]
+#[ignore = "a measurement: run alone and in release, see crate::measure"]
+async fn measure_one_typed_character() {
+    if !crate::measure::wanted() {
+        return;
+    }
+    let messages = crate::matrix::sample_messages(5000).await;
+    for (cols, rows) in [(80, 24), (320, 90)] {
+        for long in [0, 500] {
+            let mut app = app_with_rooms(150);
+            app.on_matrix(change(&app, messages.clone()));
+            app.focus = Pane::Composer;
+            let draft: String = "the quick brown rat jumps over the lazy cat "
+                .chars()
+                .cycle()
+                .take(long)
+                .collect();
+            app.composer.set_text(&draft);
+            let viewport = Viewport::Fixed(Rect::new(0, 0, cols, rows));
+            let written = Written::default();
+            let backend = CrosstermBackend::new(written.clone());
+            let mut terminal =
+                Terminal::with_options(backend, TerminalOptions { viewport }).unwrap();
+            terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+            app.after_draw();
+            let mut keys = Vec::with_capacity(KEYS);
+            let mut frames = Vec::with_capacity(KEYS);
+            let mut bytes = Vec::with_capacity(KEYS);
+            for n in 0..KEYS {
+                let letter = char::from(b'a' + u8::try_from(n % 26).unwrap());
+                let key = InputEvent::Key(KeyEvent::new(KeyCode::Char(letter), KeyModifiers::NONE));
+                let start = crate::time::Instant::now();
+                app.on_event(key);
+                keys.push(start.elapsed());
+                // The shell draws only what changed: every key must ask for a frame.
+                assert!(app.take_dirty());
+                written.0.set(0);
+                let start = crate::time::Instant::now();
+                terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+                app.after_draw();
+                frames.push(start.elapsed());
+                bytes.push(written.0.get());
+            }
+            assert_eq!(app.composer.text().chars().count(), long + KEYS);
+            keys.sort();
+            frames.sort();
+            bytes.sort();
+            let what = format!("[{cols}x{rows}, {long} characters before]");
+            println!("{what} the key: {}", Times(keys));
+            println!("{what} the frame after it: {}", Times(frames));
+            println!(
+                "{what} bytes the frame writes: median {}, max {}",
+                bytes[KEYS / 2],
+                bytes[KEYS - 1]
+            );
+        }
+    }
 }
 
 /// The worker's news of a busy open room while the external editor has the terminal:

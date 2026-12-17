@@ -833,6 +833,17 @@ class Preflight(unittest.TestCase):
         self.assertIn("web/tools/precompress.py", workflow)
         self.assertEqual(workflow.count("--require-precompressed"), 3)
 
+    def test_ci_runs_every_tool_test_the_local_gate_runs(self) -> None:
+        gate = (HERE.parent / "scripts" / "check.sh").read_text(encoding="utf-8")
+        checks = (HERE / "workflows" / "checks.yml").read_text(encoding="utf-8")
+        tool_tests = re.findall(r"(?m)^python3 -I -B (\S+)$", gate)
+        self.assertGreaterEqual(len(tool_tests), 4)
+        steps = {line.strip() for line in checks.splitlines()}
+        for path in tool_tests:
+            with self.subTest(path=path):
+                self.assertTrue(f"sh .forgejo/as-builder.sh python3 -I -B {path}" in steps,
+                                f"checks.yml does not run {path}")
+
 
 if __name__ == "__main__":
     unittest.main()

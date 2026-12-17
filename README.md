@@ -603,9 +603,9 @@ the very first start.
 - **The same profile cannot be opened twice.** Whoever starts first holds the profile
   until it ends (also when it is killed). A second start ends at once with
   `matrix-rat is already running with profile "work"; use --profile <name> to start a
-  second account`. `matrix-rat serve` holds its profile exactly like a window does, and
-  so does `--demo`: to look at the demo beside a running matrix-rat, give it a profile
-  of its own (`matrix-rat --profile demo --demo`). `rooms`, `send`, `read`, `listen` and `mcp`
+  second account`. `matrix-rat serve` holds its profile exactly like a window does.
+  `--demo` runs on a profile of its own, whatever `--profile` says, so it starts beside
+  a running matrix-rat; one demo runs at a time. `rooms`, `send`, `read`, `listen` and `mcp`
   hold nothing themselves, but they only work while a `matrix-rat serve` runs on that
   profile: they talk to it. `matrix-rat doctor` holds nothing and runs anywhere, also
   beside a running matrix-rat.
@@ -1110,6 +1110,7 @@ MATRIX_RAT_TEST_USER=alice MATRIX_RAT_TEST_PASSWORD=alicepass \
   cargo test matrix:: -- --ignored --test-threads=1 --skip measure_
 cargo test write_screenshots -- --ignored   # regenerate the terminal pictures above
 nix-shell fuzz/shell.nix --run 'fuzz/run.sh all 1800'   # the fuzzers, 30 minutes each (fuzz/README.md)
+scripts/typing-latency.py target/release/matrix-rat   # key to frame in the demo, in a pty (--help)
 ```
 
 The code is a Cargo workspace of three packages: the `matrix-rat` command at the root
