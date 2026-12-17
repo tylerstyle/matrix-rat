@@ -1324,6 +1324,36 @@ mod tests {
         assert_eq!(label(&app, 2), "◌ uploading 0%");
     }
 
+    /// Files sent before a big one, whose send stopped part-way (the session ended once
+    /// the first was in the send queue): that send is settled, and the big file waiting
+    /// behind it starts. Before, it waited for an answer that had come already.
+    #[test]
+    fn a_big_upload_behind_files_whose_send_stopped_part_way_starts() {
+        let (mut app, mut receiver) = connected();
+        app.show_room(1);
+        commands(&mut receiver);
+        app.on_files(vec![small("notes.txt"), small("more.txt"), big("film.mp4")]);
+        key(&mut app, KeyCode::Enter);
+        let sent = commands(&mut receiver);
+        assert!(starts(&sent).is_empty());
+        let send = sent
+            .iter()
+            .find_map(|command| match command {
+                MatrixCmd::SendFiles { send, .. } => Some(*send),
+                _ => None,
+            })
+            .expect("the small files for the send queue");
+        app.on_matrix(MatrixEvent::FilesPartlySent {
+            send,
+            from: 1,
+            reason: "The connection stopped before it was sent".to_owned(),
+        });
+        assert_eq!(
+            starts(&commands(&mut receiver)),
+            [(1, 1, "!b".to_owned(), None, false, None)]
+        );
+    }
+
     #[test]
     fn ten_picked_uploads_run_one_at_a_time_in_pick_order() {
         let (mut app, mut receiver) = connected();

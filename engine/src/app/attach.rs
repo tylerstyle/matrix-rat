@@ -1000,6 +1000,8 @@ impl App {
                 format!("{reason}: {waiting} of {count} files wait to be sent again")
             });
         }
+        // The send is settled: a big upload picked after its files may start.
+        self.on_big_upload_send_finished(send);
     }
 }
 
