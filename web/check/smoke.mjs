@@ -7290,25 +7290,34 @@ if (sessionUrl && part("session")) {
         return top.includes("‹ Rooms") && Math.abs(leftPad - rightPad) <= 1 && !/[●◌○✕]/.test(bot);
       }, "live phone ‹ Rooms and centered @2", 15000);
       const phoneBot = ((await page.text()).split("\n").at(-1) ?? "");
-      const pt2 = await page.findInRow("@2", -1);
-      if (pt2) await page.tap(pt2[0], pt2[1], 91);
+      // The status line is drawn anew whenever something in it changes: a tap aimed at it
+      // just before then lands on something else (`pressInRowSteady`).
+      const tapTwo = await page.pressInRowSteady("@2", -1, 91);
       jumpedFirst = await page.waitFor((t) => {
         const lines = t.split("\n");
         const hdr = lines.slice(0, 2).join("\n");
         const bot = lines[lines.length - 1] ?? "";
         return (hdr.includes("Mention Bar One") || hdr.includes("Mention Bar Two")) && bot.includes("@1");
       }, "tap @2 jumps to first mentioned room", 15000);
-      const firstHeader = (await page.text()).split("\n").slice(0, 2).join("\n");
-      const pt1 = await page.findInRow("@1", -1);
-      if (pt1) await page.tap(pt1[0], pt1[1], 92);
+      const afterFirst = await page.text();
+      const firstHeader = afterFirst.split("\n").slice(0, 2).join("\n");
+      const tapOne = await page.pressInRowSteady("@1", -1, 92);
       jumpedSecond = await page.waitFor((t) => {
         const hdr = t.split("\n").slice(0, 2).join("\n");
         const other = firstHeader.includes("Mention Bar One") ? "Mention Bar Two" : "Mention Bar One";
         return hdr.includes(other);
       }, "tap @1 jumps to second mentioned room", 15000);
+      // What the screen showed after each tap, for a failure to say where it went.
+      const shown = (t) => {
+        const lines = t.split("\n");
+        return [lines[0], lines[1], lines.at(-1)].map((line) => (line ?? "").trim());
+      };
+      const after = jumpedFirst && jumpedSecond ? ""
+        : `, after first=${JSON.stringify(shown(afterFirst))}, after second=${JSON.stringify(shown(await page.text()))}`;
       ok("live session @2 across 2 rooms: monitor shows @2 in 2 rooms, phone shows centered @2 + ‹ Rooms and taps through both",
-        monSawTwo && phoneSawTwo && jumpedFirst && jumpedSecond,
-        `mon=${monSawTwo}, phone=${phoneSawTwo}, bot=${JSON.stringify(phoneBot)}, first=${jumpedFirst}, second=${jumpedSecond}`);
+        monSawTwo && phoneSawTwo && tapTwo.landed && jumpedFirst && tapOne.landed && jumpedSecond,
+        `mon=${monSawTwo}, phone=${phoneSawTwo}, bot=${JSON.stringify(phoneBot)}, tapped=${tapTwo.landed}/${tapOne.landed}, ` +
+        `first=${jumpedFirst}, second=${jumpedSecond}${after}`);
     } finally {
       // Wait for the browser's mark-read sequence (m.read -> m.fully_read) on the rooms we
       // just jumped into to finish before leaving them out-of-band via currentToken;
