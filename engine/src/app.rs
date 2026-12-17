@@ -563,6 +563,9 @@ pub struct TimelineState {
     pub selected_in_view: bool,
     /// Set by the draw when the oldest loaded message is on screen.
     pub want_older: bool,
+    /// The oldest loaded message was on screen in the last draw (kept, where
+    /// `want_older` is taken by the request it brings).
+    pub at_top: bool,
     pub loading_older: bool,
     /// When the last request for older history could not be loaded (not the start). It
     /// is asked again once the sync is back, when the user scrolls up, or after a pause
@@ -630,6 +633,7 @@ impl std::fmt::Debug for TimelineState {
             .field("reached_start", &self.reached_start)
             .field("older_armed", &self.older_armed)
             .field("view_full", &self.view_full)
+            .field("at_top", &self.at_top)
             .field("count_at_request", &self.count_at_request)
             .field("empty_batches", &self.empty_batches)
             .field("auto_fill_failed", &self.auto_fill_failed)
@@ -3637,6 +3641,9 @@ impl App {
         self.timeline.auto_fill_failed = false;
         self.timeline.generation = None;
         self.cancel_viewer_dig();
+        // What failed before the restart is asked for afresh, from the first pause.
+        self.timeline.older_failed = None;
+        self.timeline.older_failures = 0;
         self.pending_jump = None;
         self.pending_date_jump = None;
         self.complete.clear_pending_member_fetch();
@@ -6770,9 +6777,11 @@ impl App {
                 self.sync = Some(status);
                 if self.sync == Some(SyncStatus::Synced) {
                     // The connection is back: older history that could not be loaded is
-                    // asked for again, as soon as it is on screen.
+                    // asked for again: at once if its place is on screen (also in a full
+                    // view, where only scrolling up asks otherwise), else once it is.
                     if self.timeline.older_failed.take().is_some() {
                         self.timeline.auto_fill_failed = false;
+                        self.timeline.older_armed |= self.timeline.at_top;
                         self.dirty = true;
                     }
                     self.maybe_open_startup_target();
@@ -6878,6 +6887,7 @@ impl App {
                     self.timeline.auto_fill_failed = false;
                     self.timeline.loading_older = false;
                     self.timeline.older_failed = None;
+                    self.timeline.older_failures = 0;
                     self.timeline.reached_end = false;
                     self.timeline.empty_forward_batches = 0;
                     self.timeline.loading_newer = false;
@@ -6920,7 +6930,25 @@ impl App {
                     self.viewer_after_load();
                 }
             }
-            MatrixEvent::PaginateFailed { generation } => {
+            MatrixEvent::PaginateFailed {
+                generation,
+                newer: true,
+            } => {
+                // Not the end of the slice: scrolling down asks again; filling the view
+                // by itself gives up after a few, as for pages that bring nothing. Only a
+                // request in flight counts (a late refusal of a restart does not).
+                if generation == self.generation {
+                    let view = &mut self.timeline;
+                    if std::mem::take(&mut view.loading_newer) {
+                        view.empty_forward_batches = view.empty_forward_batches.saturating_add(1);
+                    }
+                    self.dirty = true;
+                }
+            }
+            MatrixEvent::PaginateFailed {
+                generation,
+                newer: false,
+            } => {
                 if generation == self.generation {
                     let view = &mut self.timeline;
                     let was_loading = view.loading_older;
@@ -9001,11 +9029,12 @@ impl App {
     }
 
     /// Older history that could not be loaded is asked for again once its pause is over
-    /// (if it is still on screen and the view is not full; else scrolling up asks): the
-    /// view may fill itself once more.
+    /// (if it is still on screen and the view is not full; in a full one scrolling up
+    /// asks, and the note stays until then): the view may fill itself once more.
     fn older_retry_tick(&mut self, now: crate::time::Instant) {
         let view = &mut self.timeline;
         if let Some(at) = view.older_failed
+            && !view.view_full
             && now.saturating_duration_since(at) >= older_retry_pause(view.older_failures)
         {
             view.older_failed = None;
@@ -11564,6 +11593,7 @@ mod tests {
 
         app.on_matrix(MatrixEvent::PaginateFailed {
             generation: app.generation,
+            newer: false,
         });
         assert!(!app.timeline.reached_start && !app.timeline.loading_older);
         redraw(&mut app, &mut terminal);
@@ -11584,6 +11614,7 @@ mod tests {
         // It fails again: the second pause is longer than the first.
         app.on_matrix(MatrixEvent::PaginateFailed {
             generation: app.generation,
+            newer: false,
         });
         let failed = crate::time::Instant::now();
         app.older_retry_tick(failed + Duration::from_secs(14));
@@ -11619,6 +11650,7 @@ mod tests {
         assert!(drain(&mut commands).contains(&"Paginate(!b)".to_owned()));
         app.on_matrix(MatrixEvent::PaginateFailed {
             generation: app.generation,
+            newer: false,
         });
         redraw(&mut app, &mut terminal);
         find(&terminal, "Could not load the messages");
@@ -11626,6 +11658,57 @@ mod tests {
             !screen_text(&terminal).contains("No messages yet"),
             "an empty room it is not"
         );
+    }
+
+    /// In a room with more than a screen of messages, older history that could not be
+    /// loaded keeps its note while its place is on screen (the pause alone asks nothing
+    /// there: scrolling up does), is asked for again once the sync is back, and its note
+    /// is not drawn over newer messages once scrolled down.
+    #[test]
+    fn a_failed_page_in_a_full_room_keeps_its_note_and_is_asked_again_when_the_sync_is_back() {
+        let paginate = "Paginate(!a)".to_owned();
+        let (mut app, mut terminal, mut commands) = connected();
+        let messages: Vec<Message> = (0..80)
+            .map(|n| remote(&n.to_string(), "ann", &format!("message {n}")))
+            .collect();
+        app.on_matrix(timeline(&app, messages));
+        redraw(&mut app, &mut terminal);
+        app.after_draw();
+        assert!(app.timeline.view_full);
+        drain(&mut commands);
+        // Up to the oldest: asked for.
+        app.perform(Action::JumpToOldest);
+        redraw(&mut app, &mut terminal);
+        app.after_draw();
+        assert!(drain(&mut commands).contains(&paginate));
+        app.on_matrix(MatrixEvent::PaginateFailed {
+            generation: app.generation,
+            newer: false,
+        });
+        redraw(&mut app, &mut terminal);
+        find(&terminal, "could not");
+
+        // The pause is over: in a full view nothing is asked by itself, and the note stays.
+        app.older_retry_tick(crate::time::Instant::now() + Duration::from_secs(6));
+        redraw(&mut app, &mut terminal);
+        app.after_draw();
+        assert!(!drain(&mut commands).contains(&paginate));
+        find(&terminal, "could not");
+
+        // The sync is back: asked again at once.
+        app.on_matrix(MatrixEvent::Sync(SyncStatus::Synced));
+        redraw(&mut app, &mut terminal);
+        app.after_draw();
+        assert!(drain(&mut commands).contains(&paginate));
+
+        // It fails again; scrolled down to the newest, the note is not drawn.
+        app.on_matrix(MatrixEvent::PaginateFailed {
+            generation: app.generation,
+            newer: false,
+        });
+        app.perform(Action::JumpToNewest);
+        redraw(&mut app, &mut terminal);
+        assert!(!screen_text(&terminal).contains("could not"));
     }
 
     /// The start of the room was reached, then the SDK cleared it and kept only its
@@ -11732,6 +11815,7 @@ mod tests {
         // Pagination error stops auto-fill without setting reached_start.
         app.on_matrix(MatrixEvent::PaginateFailed {
             generation: app.generation,
+            newer: false,
         });
         assert!(!app.timeline.loading_older);
         assert!(!app.timeline.reached_start);
@@ -15082,6 +15166,48 @@ mod tests {
                 .iter()
                 .any(|c| c.contains("PaginateForwards"))
         );
+    }
+
+    /// A page of newer messages of a detached slice that could not be loaded is not its
+    /// end: the pill goes, and scrolling down asks again.
+    #[test]
+    fn a_failed_page_of_newer_messages_is_not_the_end_of_the_slice() {
+        let (mut app, mut terminal, mut commands) = connected();
+        drain(&mut commands);
+        app.jump_to_event("!a".into(), "$ev5".into(), None);
+        let generation = app.next_gen;
+        drain(&mut commands);
+        let slice: Vec<Message> = (0..25)
+            .map(|i| remote(&i.to_string(), "bob", &format!("msg {i:02}")))
+            .collect();
+        app.on_matrix(detached_timeline(
+            "!a", generation, "$ev5", None, false, slice,
+        ));
+        for _ in 0..8 {
+            app.on_event(key(KeyCode::PageDown));
+        }
+        frame(&mut app, &mut terminal);
+        assert_eq!(drain(&mut commands), ["PaginateForwards(!a)"]);
+
+        app.on_matrix(MatrixEvent::PaginateFailed {
+            generation: app.generation,
+            newer: true,
+        });
+        assert!(!app.timeline.loading_newer && !app.timeline.reached_end);
+        assert_eq!(app.timeline.empty_forward_batches, 1);
+        redraw(&mut app, &mut terminal);
+        assert!(!screen_text(&terminal).contains("loading newer messages"));
+        // A late one, of a request no longer in flight (a refusal while the session
+        // started again), counts for nothing.
+        app.on_matrix(MatrixEvent::PaginateFailed {
+            generation: app.generation,
+            newer: true,
+        });
+        assert_eq!(app.timeline.empty_forward_batches, 1);
+        app.on_event(key(KeyCode::PageDown));
+        redraw(&mut app, &mut terminal);
+        app.after_draw();
+        assert_eq!(drain(&mut commands), ["PaginateForwards(!a)"]);
     }
 
     #[test]

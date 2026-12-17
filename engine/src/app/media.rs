@@ -4693,7 +4693,10 @@ mod tests {
         assert!(app.viewer_loading_older());
 
         // Network/server error -> PaginateFailed MUST NOT set reached_start or grey `‹`!
-        app.on_matrix(MatrixEvent::PaginateFailed { generation });
+        app.on_matrix(MatrixEvent::PaginateFailed {
+            generation,
+            newer: false,
+        });
         assert!(!app.timeline.reached_start);
         assert!(!app.timeline.loading_older);
         assert!(!app.viewer_loading_older());

@@ -2255,6 +2255,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
         );
         // Ask for history: an empty view may just not have loaded any yet.
         app.timeline.want_older = true;
+        app.timeline.at_top = true;
         app.timeline.want_newer = false;
         app.timeline.view_full = false;
         if ready {
@@ -2417,6 +2418,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
 
     // Showing the oldest loaded row: more history is wanted.
     view.want_older = top == 0;
+    view.at_top = top == 0;
     // Showing the newest loaded row in a detached slice: more forward history is wanted.
     view.want_newer = view.detached && !view.reached_end && scroll == 0;
 
@@ -2689,8 +2691,12 @@ fn corner_pills(
         let label = " loading older messages… ";
         let rect = Rect::new(content.x + 1, content.y, width(label) as u16, 1);
         pills.push((rect, label, None));
-    } else if app.timeline.older_failed.is_some() && !app.timeline.reached_start {
+    } else if app.timeline.older_failed.is_some()
+        && !app.timeline.reached_start
+        && app.timeline.at_top
+    {
         // Scrolling up asks again (`older_armed`), as do the sync coming back and a pause.
+        // Only over the oldest message: scrolled down, it would float over newer ones.
         let label = if content.width > 52 {
             " older messages could not be loaded · scroll up "
         } else {

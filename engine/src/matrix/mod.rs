@@ -1211,12 +1211,15 @@ pub enum MatrixEvent {
         generation: u64,
         reached_start: bool,
     },
-    /// A request for older messages could not be loaded (the server failed, the network
-    /// did, or it took longer than its budget): not the start of the room, so the user
-    /// can ask again, and nothing asks again in a loop. The answer to that request, in
-    /// place of [`Self::Paginated`].
+    /// A request for older messages (or, with `newer`, for newer ones of a detached
+    /// slice) could not be loaded (the server failed, the network did, or it took longer
+    /// than its budget, or the session was starting again): not the start of the room,
+    /// nor the end of the slice, so the user can ask again, and nothing asks again in a
+    /// loop. The answer to that request, in place of [`Self::Paginated`] or
+    /// [`Self::PaginatedForwards`].
     PaginateFailed {
         generation: u64,
+        newer: bool,
     },
     /// A request for newer messages on a detached timeline finished.
     PaginatedForwards {
@@ -1667,7 +1670,13 @@ impl MatrixEvent {
                 "Paginated",
                 vec![generation(g), Some(format!("start: {reached_start}"))],
             ),
-            Self::PaginateFailed { generation: g } => ("PaginateFailed", vec![generation(g)]),
+            Self::PaginateFailed {
+                generation: g,
+                newer,
+            } => (
+                "PaginateFailed",
+                vec![generation(g), newer.then(|| "newer".to_owned())],
+            ),
             Self::PaginatedForwards {
                 generation: g,
                 reached_end,
@@ -4644,12 +4653,16 @@ fn refuse_command_during_restart(command: MatrixCmd, events: &crate::matrix::Mat
             });
         }
         MatrixCmd::Paginate { generation, .. } => {
-            let _ = events.send(MatrixEvent::PaginateFailed { generation });
-        }
-        MatrixCmd::PaginateForwards { generation, .. } => {
-            let _ = events.send(MatrixEvent::PaginatedForwards {
+            let _ = events.send(MatrixEvent::PaginateFailed {
                 generation,
-                reached_end: false,
+                newer: false,
+            });
+        }
+        // A failed page of newer messages, as any other: not the end of the slice.
+        MatrixCmd::PaginateForwards { generation, .. } => {
+            let _ = events.send(MatrixEvent::PaginateFailed {
+                generation,
+                newer: true,
             });
         }
         MatrixCmd::OpenEvent { generation, .. } => {
@@ -7069,6 +7082,11 @@ mod tests {
             generation: 42,
         })
         .unwrap();
+        tx.send(MatrixCmd::PaginateForwards {
+            room_id: "!a:x".to_owned(),
+            generation: 43,
+        })
+        .unwrap();
         tx.send(MatrixCmd::Logout).unwrap();
 
         let started = crate::time::Instant::now();
@@ -7090,12 +7108,20 @@ mod tests {
         let mut refused_files = false;
         let mut refused_recover = false;
         let mut refused_paginate = false;
+        let mut refused_newer_page = false;
         while let Ok(ev) = events_rx.try_recv() {
             match ev {
                 MatrixEvent::TextNotSent { send: 3, .. } => refused_send = true,
                 MatrixEvent::FilesNotSent { send: 9, .. } => refused_files = true,
                 MatrixEvent::RecoverResult(Err(_)) => refused_recover = true,
-                MatrixEvent::PaginateFailed { generation: 42 } => refused_paginate = true,
+                MatrixEvent::PaginateFailed {
+                    generation: 42,
+                    newer: false,
+                } => refused_paginate = true,
+                MatrixEvent::PaginateFailed {
+                    generation: 43,
+                    newer: true,
+                } => refused_newer_page = true,
                 _ => {}
             }
         }
@@ -7114,6 +7140,10 @@ mod tests {
         assert!(
             refused_paginate,
             "Paginate during backoff must emit PaginateFailed"
+        );
+        assert!(
+            refused_newer_page,
+            "PaginateForwards during backoff is a failed page of newer messages, not the end"
         );
     }
 
@@ -8167,8 +8197,16 @@ mod tests {
             "{text}"
         );
         // A page of history that failed says which request, and nothing of why.
-        let failed = MatrixEvent::PaginateFailed { generation: 7 };
+        let failed = MatrixEvent::PaginateFailed {
+            generation: 7,
+            newer: false,
+        };
         assert_eq!(format!("{failed:?}"), "PaginateFailed(generation 7)");
+        let failed = MatrixEvent::PaginateFailed {
+            generation: 7,
+            newer: true,
+        };
+        assert_eq!(format!("{failed:?}"), "PaginateFailed(generation 7, newer)");
     }
 
     /// A sync brings several changes of the room list at once: they are summarized once

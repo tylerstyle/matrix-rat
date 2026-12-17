@@ -833,13 +833,21 @@ mod tests {
         let answer = until(&mut session.events, 60, "the page's answer", |event| {
             matches!(
                 event,
-                MatrixEvent::PaginateFailed { generation: 1 }
-                    | MatrixEvent::Paginated { generation: 1, .. }
+                MatrixEvent::PaginateFailed {
+                    generation: 1,
+                    newer: false
+                } | MatrixEvent::Paginated { generation: 1, .. }
             )
         })
         .await;
         assert!(
-            matches!(answer, MatrixEvent::PaginateFailed { generation: 1 }),
+            matches!(
+                answer,
+                MatrixEvent::PaginateFailed {
+                    generation: 1,
+                    newer: false
+                }
+            ),
             "a failed page is no start of the room: {answer:?} after {} requests for a page",
             proxy.seen("/messages").len() - pages_before
         );

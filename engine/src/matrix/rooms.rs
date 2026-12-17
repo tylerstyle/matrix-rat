@@ -1825,7 +1825,10 @@ impl Timelines {
                         self.fail("Could not load older messages", err);
                         // The UI waits for an answer to every request; report failure
                         // without claiming the room's start was reached.
-                        let _ = self.events.send(MatrixEvent::PaginateFailed { generation });
+                        let _ = self.events.send(MatrixEvent::PaginateFailed {
+                            generation,
+                            newer: false,
+                        });
                     }
                 }
             }
@@ -1882,24 +1885,16 @@ impl Timelines {
                 let ctl = self.forward_ctl.clone();
                 self.forward_paginator = Some(Paging::spawn_with(
                     async move {
-                        let reached_end = if !is_joined(timeline.room(), &left) {
-                            true
+                        let page = if is_joined(timeline.room(), &left) {
+                            paging::within(PAGE_BUDGET, paging::forwards(&timeline, PAGE)).await
                         } else {
-                            match paging::within(PAGE_BUDGET, paging::forwards(&timeline, PAGE))
-                                .await
-                            {
-                                Ok(reached_end) => reached_end,
-                                Err(err) => {
-                                    tracing::warn!(why = %logsafe::kind(&err), "could not load newer messages");
-                                    true
-                                }
-                            }
+                            Ok(true)
                         };
-                        reached_end_flag.store(reached_end, Ordering::Release);
-                        MatrixEvent::PaginatedForwards {
-                            generation,
-                            reached_end,
+                        let (answer, reached_end) = forward_answer(generation, page);
+                        if let Some(reached_end) = reached_end {
+                            reached_end_flag.store(reached_end, Ordering::Release);
                         }
+                        answer
                     },
                     move |answer| deliver_after_forward_flush(&ctl, &events, answer, None),
                 ));
@@ -3991,6 +3986,31 @@ async fn page_back(
     }
 }
 
+/// What the UI is told of a page of newer messages of a detached slice, and what the
+/// slice's end flag becomes (`None`: as it was). A failure is not the end: it used to be,
+/// and the slice then stayed short of the newer messages until it was opened again.
+fn forward_answer(generation: u64, page: Result<bool, PageError>) -> (MatrixEvent, Option<bool>) {
+    match page {
+        Ok(reached_end) => (
+            MatrixEvent::PaginatedForwards {
+                generation,
+                reached_end,
+            },
+            Some(reached_end),
+        ),
+        Err(err) => {
+            tracing::warn!(why = %logsafe::kind(&err), "could not load newer messages");
+            (
+                MatrixEvent::PaginateFailed {
+                    generation,
+                    newer: true,
+                },
+                None,
+            )
+        }
+    }
+}
+
 /// Coalescing timer and reset flags for timeline diffs inside [`forward`].
 #[derive(Default)]
 struct TimelineDue {
@@ -4331,7 +4351,13 @@ where
         ),
         Err(err) => {
             tracing::warn!(why = %logsafe::kind(&err), "could not load older messages");
-            (MatrixEvent::PaginateFailed { generation }, None)
+            (
+                MatrixEvent::PaginateFailed {
+                    generation,
+                    newer: false,
+                },
+                None,
+            )
         }
     }
 }
@@ -5435,6 +5461,33 @@ mod tests {
         flags.stop();
     }
 
+    /// A page of newer messages of a detached slice that could not be loaded is told as
+    /// such, and leaves the slice's end as it was; before, it marked the end, and the
+    /// slice stayed short of the newer messages until it was opened again.
+    #[test]
+    fn a_failed_page_of_newer_messages_is_not_the_end_of_the_slice() {
+        use super::{MatrixEvent, PageError, forward_answer};
+
+        let (failed, end) = forward_answer(7, Err(PageError::TimedOut));
+        assert!(matches!(
+            failed,
+            MatrixEvent::PaginateFailed {
+                generation: 7,
+                newer: true
+            }
+        ));
+        assert_eq!(end, None);
+        let (loaded, end) = forward_answer(7, Ok(false));
+        assert!(matches!(
+            loaded,
+            MatrixEvent::PaginatedForwards {
+                generation: 7,
+                reached_end: false
+            }
+        ));
+        assert_eq!(end, Some(false));
+    }
+
     /// A page of older messages with no answer within its budget fails, where the
     /// browser used to wait for good, and is told as a failed page: never as the start
     /// of the room (which a failure was: older history stayed out of reach until the
@@ -5464,7 +5517,13 @@ mod tests {
             .await;
             assert!(began.elapsed() < Duration::from_secs(2));
             assert!(
-                matches!(answer, MatrixEvent::PaginateFailed { generation: 7 }),
+                matches!(
+                    answer,
+                    MatrixEvent::PaginateFailed {
+                        generation: 7,
+                        newer: false
+                    }
+                ),
                 "{answer:?}"
             );
             assert_eq!(fence, None, "no diff follows a failed page");
@@ -7179,7 +7238,10 @@ mod tests {
         assert!(!err_detached.load(Ordering::Acquire));
         assert!(matches!(
             ev,
-            crate::matrix::MatrixEvent::PaginateFailed { generation: 16 }
+            crate::matrix::MatrixEvent::PaginateFailed {
+                generation: 16,
+                newer: false
+            }
         ));
 
         // 7. Uncleared panic also reports `PaginateFailed` without setting `detached_start`.
@@ -7196,7 +7258,10 @@ mod tests {
         assert!(!err_detached.load(Ordering::Acquire));
         assert!(matches!(
             ev,
-            crate::matrix::MatrixEvent::PaginateFailed { generation: 17 }
+            crate::matrix::MatrixEvent::PaginateFailed {
+                generation: 17,
+                newer: false
+            }
         ));
 
         // Privacy check: PageEffectFence Debug never prints event or transaction IDs.
@@ -10168,7 +10233,10 @@ mod tests {
                 // falsely claiming `reached_start`.
                 if matches!(
                     events.recv().await,
-                    Some(MatrixEvent::PaginateFailed { generation: 4 })
+                    Some(MatrixEvent::PaginateFailed {
+                        generation: 4,
+                        newer: false
+                    })
                 ) {
                     return;
                 }
