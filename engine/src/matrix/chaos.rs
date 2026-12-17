@@ -610,15 +610,17 @@ mod tests {
         .await;
     }
 
-    async fn open(session: &mut Session, room_id: &str, generation: u64) {
+    /// Opens a room; whether its first timeline shows messages.
+    async fn open(session: &mut Session, room_id: &str, generation: u64) -> bool {
         session.handle.send(MatrixCmd::OpenRoom {
             room_id: room_id.to_owned(),
             generation,
         });
-        until(&mut session.events, 30, "the room's messages", |event| {
+        let first = until(&mut session.events, 30, "the room's messages", |event| {
             matches!(event, MatrixEvent::Timeline { room_id: r, generation: g, .. } if r == room_id && *g == generation)
         })
         .await;
+        matches!(first, MatrixEvent::Timeline { messages, .. } if !messages.is_empty())
     }
 
     /// 1. The homeserver restarts: the bar says offline once (after the grace), the sync
@@ -809,13 +811,14 @@ mod tests {
         let mut session = log_in(&proxy, "paging", options(crate::matrix::SYNC_STALL)).await;
         // "Synced" may come before the room list has loaded.
         listed(&mut session, &room_id).await;
-        open(&mut session, &room_id, 1).await;
         // The first page of a timeline that shows nothing yet is asked for twice (see
         // `rooms::page_back`): wait for the latest messages the sync brings.
-        until(&mut session.events, 30, "the latest messages", |event| {
-            matches!(event, MatrixEvent::Timeline { generation: 1, messages, .. } if !messages.is_empty())
-        })
-        .await;
+        if !open(&mut session, &room_id, 1).await {
+            until(&mut session.events, 30, "the latest messages", |event| {
+                matches!(event, MatrixEvent::Timeline { generation: 1, messages, .. } if !messages.is_empty())
+            })
+            .await;
+        }
         let pages_before = proxy.seen("/messages").len();
         let bad_gateway = Fault::Status {
             code: 502,
