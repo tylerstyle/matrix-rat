@@ -1771,6 +1771,9 @@ impl Shell {
 
     /// Tears down session-owned DOM and media resources when a session ends.
     fn on_session_ended(self: &Rc<Self>) {
+        // What was being written belonged to the session too: a page that stops before
+        // the next look at the composer (`settle`) offers none of it.
+        crate::unsent::mirror("");
         // Sound, video, and any active recording belonged to the session.
         self.stop_audio(false);
         self.close_video(false);
