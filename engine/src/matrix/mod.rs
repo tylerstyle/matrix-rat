@@ -3937,10 +3937,11 @@ impl Worker {
                     // once: the watchdog's own wait is longer than any of `retry`'s pauses.
                     // Looked at again a stall from now on, whatever the state.
                     // Not while paused or fenced: nothing may start the sync then.
-                    () = stall_due, if !sync_paused && !self.is_fenced() => {
+                    () = stall_due => {
                         let now = crate::time::Instant::now();
                         last_sync_response = now;
-                        if matches!(sync.state().get(), State::Running) {
+                        let running = matches!(sync.state().get(), State::Running);
+                        if restarts_stalled(running, sync_paused, self.is_fenced()) {
                             let failed = retry.stalled(now);
                             tracing::warn!(in_a_row = failed.in_a_row, "the sync stalled");
                             if failed.went_down {
@@ -5259,6 +5260,13 @@ async fn run_nudge_restart<Stop, WaitIdle, Start, Enable>(
     let _ = rt::timeout(start_timeout, enable_send_queue).await;
 }
 
+/// Whether the session loop's watchdog starts a sync again that got no answer for long:
+/// only one that runs, and never while the session is paused (a frozen tab) or fenced,
+/// when nothing may start the sync.
+fn restarts_stalled(running: bool, paused: bool, fenced: bool) -> bool {
+    running && !paused && !fenced
+}
+
 /// Starts a sync again that runs but got no answer for long (the session loop's
 /// watchdog): its request is dropped with the stop. Each step bounded, as for a nudge.
 async fn restart_stalled(sync: std::sync::Arc<SyncService>) {
@@ -6345,6 +6353,17 @@ mod tests {
         );
         assert!(on_session_change(Err(RecvError::Closed), &mut open).is_none());
         assert!(!open, "a closed channel would be polled on in a spin");
+    }
+
+    /// The watchdog starts again only a sync that runs, and never one of a session that is
+    /// paused (a frozen tab) or fenced: nothing may start the sync then.
+    #[test]
+    fn the_watchdog_starts_only_a_running_sync_of_a_session_that_may_write() {
+        assert!(restarts_stalled(true, false, false));
+        assert!(!restarts_stalled(false, false, false), "not running");
+        assert!(!restarts_stalled(true, true, false), "paused");
+        assert!(!restarts_stalled(true, false, true), "fenced");
+        assert!(!restarts_stalled(true, true, true), "paused and fenced");
     }
 
     /// Back at the terminal's window, a sync that answered within a long poll (a quiet
