@@ -365,9 +365,16 @@ impl BigUploads {
 }
 
 /// A file's name as it is noted, and told at the next start: what the browser says
-/// may carry a path or control characters, and is of any length.
+/// may carry a path or control characters, and is of any length (in columns, and in
+/// bytes: characters of no width take none).
 fn noted_name(name: &str) -> String {
-    truncate(&upload::bytes_name(name), MAX_NOTED_NAME)
+    let mut name = truncate(&upload::bytes_name(name), MAX_NOTED_NAME);
+    if name.len() > MAX_NOTED_NAME_BYTES {
+        let cut = name.floor_char_boundary(MAX_NOTED_NAME_BYTES - '…'.len_utf8());
+        name.truncate(cut);
+        name.push('…');
+    }
+    name
 }
 
 /// Where an upload is, for a cancel: until its message is handed to the send queue it
@@ -464,9 +471,12 @@ const UNDER_WAY: &[u8] = b"matrix-rat.big-uploads-under-way";
 /// them) waiting their turn. Well within [`MAX_NOTE_BYTES`], with the longest names.
 /// Past it, the oldest waiting one makes room; an upload that started never does.
 const MAX_NOTED: usize = 32;
-/// The most of a file's name that is noted, in columns.
+/// The most of a file's name that is noted, in columns,
 const MAX_NOTED_NAME: usize = 200;
-/// The most of the note that is read back: far more than [`MAX_NOTED`] notes take.
+/// and in bytes: characters that take no room would make a name of a few columns long.
+const MAX_NOTED_NAME_BYTES: usize = 4 * MAX_NOTED_NAME;
+/// The most of the note that is read back: far more than [`MAX_NOTED`] notes take. Of
+/// a longer one (written by something else), what fits is read.
 const MAX_NOTE_BYTES: usize = 64 * 1024;
 
 /// An upload under way, as noted in the store.
@@ -476,8 +486,8 @@ struct Noted {
     room_id: String,
     name: String,
     size: u64,
-    /// A file waiting its turn, never started ([`BigUploadCmd::Waiting`]). Notes of
-    /// earlier versions have none: they were all started uploads.
+    /// A file waiting its turn, never started ([`BigUploadCmd::Waiting`]). A note
+    /// without it is of an upload that started.
     #[serde(default)]
     waiting: bool,
 }
@@ -565,10 +575,10 @@ impl UnderWay {
         let written = if all.is_empty() {
             store.remove_custom_value(UNDER_WAY).await.map(drop)
         } else {
-            match serde_json::to_vec(all) {
-                Ok(bytes) => store.set_custom_value(UNDER_WAY, bytes).await.map(drop),
-                Err(_) => Ok(()),
-            }
+            store
+                .set_custom_value(UNDER_WAY, encode(all))
+                .await
+                .map(drop)
         };
         if let Err(err) = written {
             tracing::warn!(why = %logsafe::kind(&err), "could not note the big uploads under way");
@@ -592,19 +602,45 @@ pub async fn take_interrupted(client: &Client) -> Vec<Interrupted> {
     if let Err(err) = store.remove_custom_value(UNDER_WAY).await {
         tracing::warn!(why = %logsafe::kind(&err), "could not clear the big uploads under way");
     }
-    if bytes.len() > MAX_NOTE_BYTES {
-        return Vec::new();
-    }
-    serde_json::from_slice::<Vec<Noted>>(&bytes)
-        .unwrap_or_default()
+    decode(&bytes)
         .into_iter()
-        .take(MAX_NOTED)
         .map(|noted| Interrupted {
             room_id: noted.room_id,
             name: noted_name(&noted.name),
             size: noted.size,
             waiting: noted.waiting,
         })
+        .collect()
+}
+
+/// The note as it is stored: a line for each upload (JSON, which holds no line break
+/// of its own), so that what fits of a note too long to read whole can be read.
+fn encode(all: &[Noted]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for noted in all {
+        // Of plain fields, into memory: it does not fail.
+        if let Ok(line) = serde_json::to_vec(noted) {
+            bytes.extend(line);
+            bytes.push(b'\n');
+        }
+    }
+    bytes
+}
+
+/// What a note in the store holds, as far as it is read: whole lines of its first
+/// [`MAX_NOTE_BYTES`], up to [`MAX_NOTED`] uploads. A line that is no note is passed
+/// over. Before, a note past the bytes read gave nothing at all.
+fn decode(bytes: &[u8]) -> Vec<Noted> {
+    let (read, rest) = bytes.split_at(bytes.len().min(MAX_NOTE_BYTES));
+    let mut lines: Vec<&[u8]> = read.split(|byte| *byte == b'\n').collect();
+    if !rest.is_empty() {
+        // Cut within its last line.
+        lines.pop();
+    }
+    lines
+        .into_iter()
+        .filter_map(|line| serde_json::from_slice::<Noted>(line).ok())
+        .take(MAX_NOTED)
         .collect()
 }
 
@@ -2169,7 +2205,7 @@ mod tests {
         ];
         client
             .state_store()
-            .set_custom_value(UNDER_WAY, serde_json::to_vec(&all).unwrap())
+            .set_custom_value(UNDER_WAY, encode(&all))
             .await
             .unwrap();
         let told: Vec<String> = take_interrupted(&client)
@@ -2180,6 +2216,48 @@ mod tests {
         assert_eq!(told[..2], ["clip.pdf", "file"]);
         assert_eq!(crate::text::width(&told[2]), MAX_NOTED_NAME);
         assert!(told[2].ends_with('…'), "{}", told[2]);
+    }
+
+    /// A name of few columns but many bytes (characters that take no room) is noted
+    /// within a bound in bytes too; and of a note too long to be read whole, what fits
+    /// is read. Before, such a name was noted whole (tens of kilobytes for one file),
+    /// and a note past the bytes read was told as nothing at all.
+    #[tokio::test]
+    async fn a_note_too_long_is_read_as_far_as_it_fits_and_names_are_bounded_in_bytes() {
+        let wide = format!("a{}.mp4", "\u{200b}".repeat(10_000));
+        let name = noted_name(&wide);
+        assert!(name.len() <= MAX_NOTED_NAME_BYTES, "{}", name.len());
+        assert!(name.starts_with('a') && name.ends_with('…'));
+
+        let client = Client::builder()
+            .homeserver_url("http://127.0.0.1:1")
+            .build()
+            .await
+            .unwrap();
+        // Forty notes of 3000 bytes each, as something else could have written them.
+        let all: Vec<Noted> = (0..40)
+            .map(|upload| Noted {
+                upload,
+                room_id: "!room:localhost".into(),
+                name: format!("{upload}-{}", "x".repeat(3000)),
+                size: 1,
+                waiting: false,
+            })
+            .collect();
+        let bytes = encode(&all);
+        assert!(bytes.len() > MAX_NOTE_BYTES);
+        client
+            .state_store()
+            .set_custom_value(UNDER_WAY, bytes)
+            .await
+            .unwrap();
+        let told = take_interrupted(&client).await;
+        assert!((20..=21).contains(&told.len()), "{}", told.len());
+        assert!(told[0].name.starts_with("0-x"), "{}", told[0].name);
+        assert!(
+            told.iter()
+                .all(|cut| crate::text::width(&cut.name) == MAX_NOTED_NAME)
+        );
     }
 
     /// A file waiting its turn behind an upload is noted as under way, so that a page
@@ -2233,13 +2311,12 @@ mod tests {
             ]
         );
 
-        // As an earlier version noted them: started uploads.
+        // A note that does not say whether it waited was of an upload that started.
         client
             .state_store()
             .set_custom_value(
                 UNDER_WAY,
-                br#"[{"upload":1,"room_id":"!room:localhost","name":"film.mp4","size":5}]"#
-                    .to_vec(),
+                br#"{"upload":1,"room_id":"!room:localhost","name":"film.mp4","size":5}"#.to_vec(),
             )
             .await
             .unwrap();
