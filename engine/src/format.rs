@@ -926,6 +926,13 @@ mod tests {
         assert_eq!(shown("> > a\n>\n> > b").0, ["┃ ┃ a", "┃ ", "┃ ┃ b"]);
         // Without the blank line it is one quote, and its lines are as they were.
         assert_eq!(shown("> a\n> b").0, ["┃ a", "┃ b"]);
+        // Whatever the first quote ends with: after code the next `>` line still goes on
+        // with the same quote, so two quotes mean a blank line was typed.
+        let (one, one_html) = shown("> ```\n> x\n> ```\n> b");
+        let (two, two_html) = shown("> ```\n> x\n> ```\n\n> b");
+        assert_ne!(one_html, two_html);
+        assert_eq!(one, ["┃ x", "┃ b"], "{one_html}");
+        assert_eq!(two, ["┃ x", "", "┃ b"], "{two_html}");
     }
 
     /// Where Markdown makes the same HTML with or without a blank line, none is added:
