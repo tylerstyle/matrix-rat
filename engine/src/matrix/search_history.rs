@@ -280,6 +280,10 @@ pub(super) struct SearchHistory {
     /// awaited by the next run so a quick off->on toggle never races `has(INDEXING)`.
     #[cfg(not(target_family = "wasm"))]
     pending_indexing: Option<tokio::task::JoinHandle<()>>,
+    /// In-flight background `DONE` mark write from [`Self::on_report`], awaited by
+    /// [`Self::stop`] so shutdown or logout never races the mark write.
+    #[cfg(not(target_family = "wasm"))]
+    pending_done: Option<tokio::task::JoinHandle<()>>,
     /// True when `stop_in_background` scheduled an `INDEXING` mark that the next run
     /// should take ownership of even before reading disk.
     indexing_mark_pending: bool,
@@ -312,6 +316,8 @@ impl SearchHistory {
             going: Arc::new(AtomicBool::new(false)),
             #[cfg(not(target_family = "wasm"))]
             pending_indexing: None,
+            #[cfg(not(target_family = "wasm"))]
+            pending_done: None,
             indexing_mark_pending: false,
         };
         // The browser keeps no index and has no queue: nothing to fetch for.
@@ -367,6 +373,11 @@ impl SearchHistory {
                 // outage on the way (the rules say done only then). Written off-thread so
                 // `run_session`'s `select!` never awaits a blocking write.
                 if clean && self.rules.done {
+                    #[cfg(not(target_family = "wasm"))]
+                    {
+                        self.pending_done = Marks::new(self.index_dir.clone()).put_background(DONE);
+                    }
+                    #[cfg(target_family = "wasm")]
                     Marks::new(self.index_dir.clone()).put_background(DONE);
                 }
             }
@@ -376,13 +387,23 @@ impl SearchHistory {
     }
 
     /// Cancels the run going, at the end of the session, writing any needed index mark
-    /// off the async runtime thread (`A4-9`).
+    /// off the async runtime thread (`A4-9`) and waiting briefly for any in-flight
+    /// background mark writes to settle before shutdown or logout.
     pub(super) async fn stop(&mut self) {
         self.run += 1;
         if let Some(task) = self.task.take() {
             task.abort();
             if self.going.swap(false, Ordering::Relaxed) {
                 Marks::new(self.index_dir.clone()).put(INDEXING).await;
+            }
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            if let Some(handle) = self.pending_indexing.take() {
+                let _ = rt::timeout(Duration::from_secs(1), handle).await;
+            }
+            if let Some(handle) = self.pending_done.take() {
+                let _ = rt::timeout(Duration::from_secs(1), handle).await;
             }
         }
     }
@@ -398,7 +419,7 @@ impl SearchHistory {
                 #[cfg(not(target_family = "wasm"))]
                 {
                     self.pending_indexing =
-                        Marks::new(self.index_dir.clone()).put_background_handle(INDEXING);
+                        Marks::new(self.index_dir.clone()).put_background(INDEXING);
                 }
                 #[cfg(target_family = "wasm")]
                 Marks::new(self.index_dir.clone()).put_background(INDEXING);
@@ -604,7 +625,7 @@ impl Marks {
     }
 
     #[cfg(not(target_family = "wasm"))]
-    fn put_background_handle(&self, name: &'static str) -> Option<tokio::task::JoinHandle<()>> {
+    fn put_background(&self, name: &'static str) -> Option<tokio::task::JoinHandle<()>> {
         let dir = self.dir.clone()?;
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             Some(handle.spawn_blocking(move || Self::put_file_sync(&dir, name)))
@@ -614,10 +635,8 @@ impl Marks {
         }
     }
 
+    #[cfg(target_family = "wasm")]
     fn put_background(&self, name: &'static str) {
-        #[cfg(not(target_family = "wasm"))]
-        drop(self.put_background_handle(name));
-        #[cfg(target_family = "wasm")]
         let _ = (&self.dir, name);
     }
 
@@ -1429,6 +1448,18 @@ mod tests {
             .unwrap_or_else(|_| panic!("{mark} stayed"));
         }
 
+        /// Until `mark` in `dir` is present, within 5 s (marks such as `DONE` are written
+        /// on a background blocking task after `HistoryRun::Done` is emitted).
+        async fn until_present(dir: &std::path::Path, mark: &str) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !dir.join(mark).exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{mark} never appeared"));
+        }
+
         /// A session that ends before the index has settled leaves `history-indexing`, and
         /// the next start has the SDK index the stored events again: what the index lost
         /// is found, though the server sends it no more. With no mark left, a later start
@@ -1482,7 +1513,7 @@ mod tests {
             until(&mut history, &mut shown, done).await;
             until_found(&client, WORD).await;
             for mark in [INDEXING, DONE, REINDEXED] {
-                assert!(dir.join(mark).exists(), "{mark}");
+                until_present(&dir, mark).await;
             }
             end(history, client).await;
             assert!(dir.join(ROOM).is_dir(), "the room's index");
@@ -1682,13 +1713,7 @@ mod tests {
                 matches!(run, HistoryRun::Done { .. })
             })
             .await;
-            tokio::time::timeout(Duration::from_secs(2), async {
-                while !dir.join(DONE).exists() {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .expect("the catch-up did not count");
+            until_present(&dir, DONE).await;
             let _ = std::fs::remove_dir_all(root);
         }
 
@@ -2869,6 +2894,50 @@ mod tests {
         );
         marks.remove(INDEXING).await;
         assert!(!marks.has(INDEXING).await);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `SearchHistory::stop()` waits for an in-flight background `DONE` mark write so
+    /// shutdown or logout never races it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stop_awaits_in_flight_done_mark_before_returning() {
+        let dir = std::env::temp_dir().join(format!(
+            "matrix-rat-stop-done-{}-{}",
+            std::process::id(),
+            crate::time::Instant::now().elapsed().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let client = Client::builder()
+            .homeserver_url("http://127.0.0.1:9")
+            .build()
+            .await
+            .unwrap();
+        let (events, _rx) = crate::matrix::matrix_event_channel();
+        let mut history = SearchHistory::new(client, events, true, Some(dir.clone()));
+        history.rules.running = true;
+        history.rules.done = false;
+        history.run = 1;
+
+        history.on_report(Report::Ended {
+            run: 1,
+            finished: true,
+            clean: true,
+        });
+        assert!(
+            history.pending_done.is_some(),
+            "clean finish must retain background DONE mark handle"
+        );
+        history.stop().await;
+        assert!(
+            history.pending_done.is_none(),
+            "stop() must drain pending_done handle"
+        );
+        assert!(
+            dir.join(DONE).exists(),
+            "DONE mark must be on disk before stop().await returns"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
