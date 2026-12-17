@@ -888,7 +888,7 @@ impl Timelines {
                                 generation,
                                 reached_start,
                             },
-                            live,
+                            live && is_joined(timeline.room(), &left),
                         )
                     }
                     // All caches were cleared after a panic: the timeline starts afresh, and
@@ -4674,8 +4674,14 @@ async fn forward(
         let flush_at = next_forward_deadline(due.at, deferred_emit.as_ref().map(|(_, at)| *at));
         tokio::select! {
             stream_event = next_diff_or_pin(&mut changes, flush_at, &mut pin_stream, &mut pin_open, &mut initial_pin_rx, &mut ctl, &mut ctl_open) => {
-                let is_pin_or_ctl = matches!(stream_event, DiffPinEvent::Pinned(_) | DiffPinEvent::Ctl(_));
-                if !is_pin_or_ctl && !is_joined(&room, &left) {
+                if !is_joined(&room, &left) {
+                    if let Some((ev, _)) = deferred_emit.take() {
+                        let _ = events.send(ev);
+                    }
+                    if let DiffPinEvent::Ctl(ForwardCtl::FlushAndEmit { event, .. }) = stream_event
+                    {
+                        let _ = events.send(event);
+                    }
                     return;
                 }
                 let step = handle_forward_stream_event(
