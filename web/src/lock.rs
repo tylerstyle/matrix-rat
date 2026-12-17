@@ -636,14 +636,14 @@ pub(crate) fn on_resume(shell: &Rc<Shell>) {
                             ReacquireDecision::KeepAndResumeSync => {
                                 if let Some(worker) = worker {
                                     *here.worker.borrow_mut() = Some(worker);
-                                }
-                                if !shell.stopped() {
-                                    shell.disarm_write_fence();
-                                    dom::log_kind(
-                                        "page resumed: re-acquired worker lock and resumed sync",
-                                    );
-                                    shell.run(Work::ResumeSync);
-                                    shell.nudge_sync();
+                                    if !shell.stopped() && here.worker.borrow().is_some() {
+                                        shell.disarm_write_fence();
+                                        dom::log_kind(
+                                            "page resumed: re-acquired worker lock and resumed sync",
+                                        );
+                                        shell.run(Work::ResumeSync);
+                                        shell.nudge_sync();
+                                    }
                                 }
                             }
                             ReacquireDecision::ReleaseStale => {
@@ -651,6 +651,7 @@ pub(crate) fn on_resume(shell: &Rc<Shell>) {
                                     worker.release();
                                 }
                             }
+                            ReacquireDecision::Ignore => {}
                             ReacquireDecision::ReleaseAndStopTakenOver
                             | ReacquireDecision::StopTakenOver => {
                                 if let Some(worker) = worker {
@@ -999,7 +1000,25 @@ impl PeerSession {
             )
     }
 
-    fn write_heartbeat(&self) {
+    /// Writes this tab's heartbeat into `mr.tab_owner` ONLY if no other tab currently
+    /// holds a fresh heartbeat there. Returns `false` when another live owner is present
+    /// (caller must stop and abandon instead of overwriting).
+    fn write_heartbeat(&self) -> bool {
+        if self.lost.get() {
+            return false;
+        }
+        let now = js_sys::Date::now();
+        let stored = dom::local_get(PEER_STORAGE_OWNER);
+        if tab_lock::peer_heartbeat_taken_over(&self.tab_id, stored.as_deref(), now) {
+            return false;
+        }
+        let value = tab_lock::format_peer_owner(&self.tab_id, now);
+        let _ = dom::local_set(PEER_STORAGE_OWNER, &value);
+        true
+    }
+
+    /// Writes the initial heartbeat unconditionally when taking ownership as a new owner.
+    fn claim_heartbeat(&self) {
         if !self.lost.get() {
             let value = tab_lock::format_peer_owner(&self.tab_id, js_sys::Date::now());
             let _ = dom::local_set(PEER_STORAGE_OWNER, &value);
@@ -1253,7 +1272,7 @@ async fn start_peer_owner(tab_id: String, transport: PeerTransport, fonts: Optio
         transport,
         shell: RefCell::new(None),
     });
-    session.write_heartbeat();
+    session.claim_heartbeat();
     {
         let weak = Rc::downgrade(&session);
         session.transport.set_handler(move |msg| {
@@ -1263,8 +1282,14 @@ async fn start_peer_owner(tab_id: String, transport: PeerTransport, fonts: Optio
             match tab_lock::owner_reaction(&peer.tab_id, peer.lost.get(), &msg) {
                 OwnerReaction::Ignore => {}
                 OwnerReaction::ReplyAlive => {
-                    peer.write_heartbeat();
-                    peer.transport.send(&PeerMsg::Alive(peer.tab_id.clone()));
+                    if peer.write_heartbeat() {
+                        peer.transport.send(&PeerMsg::Alive(peer.tab_id.clone()));
+                    } else {
+                        let peer = peer.clone();
+                        wasm_bindgen_futures::spawn_local(async move {
+                            peer.stop_taken_over(false, true).await;
+                        });
+                    }
                 }
                 OwnerReaction::YieldToStealer => {
                     let peer = peer.clone();
@@ -1308,7 +1333,10 @@ async fn start_peer_owner(tab_id: String, transport: PeerTransport, fonts: Optio
                     if !running {
                         return;
                     }
-                    peer.write_heartbeat();
+                    if !peer.write_heartbeat() {
+                        peer.stop_taken_over(false, true).await;
+                        return;
+                    }
                 }
             });
         }

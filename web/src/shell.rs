@@ -532,8 +532,8 @@ pub(crate) struct Shell {
     /// Rate-limiter for sync nudges on return from background (`<= once per 2 s`).
     sync_nudge: Cell<page::SyncNudgeGate>,
     /// The `<audio>` element voice and audio messages play in; `None` where the browser
-    /// has none (then the app offers none).
-    audio: Option<audio_dom::AudioOut>,
+    /// has none (then the app offers none) or once the shell stops and drops it.
+    audio: RefCell<Option<Rc<audio_dom::AudioOut>>>,
     /// The static `#video-overlay` / `#video-player` element videos play in; `None` if
     /// missing from `index.html`.
     video: Option<video_dom::VideoOut>,
@@ -755,7 +755,7 @@ impl Shell {
             viewport_watch,
             badge: Cell::new(page::BadgeSync::default()),
             sync_nudge: Cell::new(page::SyncNudgeGate::default()),
-            audio,
+            audio: RefCell::new(audio.map(Rc::new)),
             video,
             video_interactive: Cell::new(false),
             voice: voice_dom::VoiceRecorder::default(),
@@ -920,14 +920,16 @@ impl Shell {
         &self.files
     }
 
-    pub(crate) fn audio(&self) -> Option<&audio_dom::AudioOut> {
-        self.audio.as_ref()
+    pub(crate) fn audio(&self) -> Option<Rc<audio_dom::AudioOut>> {
+        self.audio
+            .try_borrow()
+            .ok()
+            .and_then(|slot| slot.clone())
     }
 
     pub(crate) fn audio_active(&self) -> bool {
-        self.audio
-            .as_ref()
-            .is_some_and(audio_dom::AudioOut::has_media_session)
+        self.audio()
+            .is_some_and(|out| out.has_media_session())
     }
 
     pub(crate) fn video(&self) -> Option<&video_dom::VideoOut> {
@@ -2774,10 +2776,15 @@ impl Shell {
         if let Ok(mut bitmaps) = self.bitmaps.try_borrow_mut() {
             bitmaps.clear();
         }
-        // Sound, video, and any active recording stop with the app; mic tracks and Blobs go.
+        // Sound, video, and any active recording stop with the app; mic tracks, Blobs,
+        // and the off-DOM `AudioOut` (which unregisters itself from crash teardown on
+        // drop) are released cleanly.
         self.voice.cancel();
-        if let Some(out) = self.audio() {
+        if let Ok(mut slot) = self.audio.try_borrow_mut()
+            && let Some(out) = slot.take()
+        {
             let _ = out.close(false);
+            drop(out);
         }
         self.close_video(true);
         self.field.clear_on_stop();
