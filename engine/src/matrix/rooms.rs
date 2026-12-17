@@ -2160,7 +2160,7 @@ impl Timelines {
                         caption,
                         reply_to,
                     };
-                    self.big_uploads.start(start, timeline);
+                    self.big_uploads.start(start, timeline).await;
                 }
                 Err(err) => {
                     tracing::warn!(why = %logsafe::kind_any(&err), "no timeline for a big upload");
@@ -8202,6 +8202,70 @@ mod tests {
             [(ROOM, "two.pdf", 1000), (ROOM, "four.pdf", 1000)]
         );
         assert!(take_interrupted(&client).await.is_empty());
+    }
+
+    /// A big upload is noted as under way before the worker takes its next command (a
+    /// cancel, say), under its file's own name only: one thread, so the upload's task
+    /// has not run yet when that is looked at. Before, its task noted it, which could
+    /// come after the cancel had removed the note, and the note stayed.
+    #[tokio::test]
+    async fn a_big_upload_is_noted_under_a_clean_name_before_it_starts() {
+        use crate::files::PickedFile;
+        use crate::matrix::left::LeftRooms;
+        use crate::matrix::spaces::fake;
+        use crate::matrix::{BigUploadCmd, MatrixCmd};
+
+        const ROOM: &str = "!noted:localhost";
+        let server = fake::Server::answering(
+            serde_json::json!({ "join": { ROOM: fake::joined(false, vec![]) } }),
+            Box::new(|request| {
+                let path = request.path.as_str();
+                if request.method == "GET" && path.contains("/state/m.room.encryption") {
+                    return Some(fake::Reply::Status(
+                        404,
+                        serde_json::json!({ "errcode": "M_NOT_FOUND", "error": "no" }).to_string(),
+                    ));
+                }
+                if path.ends_with("/media/config") {
+                    return Some(fake::Reply::Json(
+                        serde_json::json!({ "m.upload.size": 1_000_000 }).to_string(),
+                    ));
+                }
+                (request.method == "POST" && path.ends_with("/media/v3/upload"))
+                    .then_some(fake::Reply::Never)
+            }),
+        )
+        .await;
+        let client = fake_client_with_cache(&server.url).await;
+        let (mut timelines, mut events, _watches) =
+            live_timelines_of(client.clone(), &LeftRooms::default());
+        timelines
+            .handle(MatrixCmd::OpenRoom {
+                room_id: ROOM.to_owned(),
+                generation: 1,
+            })
+            .await;
+        timeline_where(&mut events, ROOM, 1, |_| true).await;
+        timelines
+            .handle(MatrixCmd::BigUpload(BigUploadCmd::Start {
+                upload: 1,
+                attempt: 1,
+                room_id: ROOM.to_owned(),
+                file: PickedFile::from_bytes(
+                    "../../dir/clip\u{7}.pdf",
+                    "application/pdf",
+                    vec![7; 1000],
+                ),
+                caption: None,
+                reply_to: None,
+            }))
+            .await;
+        assert_eq!(timelines.big_uploads.noted(), [(1, "clip.pdf".to_owned())]);
+        timelines
+            .handle(MatrixCmd::BigUpload(BigUploadCmd::Cancel { upload: 1 }))
+            .await;
+        assert!(timelines.big_uploads.noted().is_empty());
+        timelines.stop();
     }
 
     /// A file on its way shows in the room at once as ours and being sent, with how much

@@ -187,8 +187,11 @@ impl BigUploads {
     }
 
     /// Starts an upload into `timeline` (the room's, or the thread's the command was
-    /// for). Another attempt at the same one stops what may be left of the last.
-    pub fn start(&mut self, command: Started, timeline: Arc<Timeline>) {
+    /// for). Another attempt at the same one stops what may be left of the last. It is
+    /// noted as under way before this returns: a cancel, which the worker takes after
+    /// it, then always finds the note to remove (noted by the upload's task, the note
+    /// could come after the cancel, and stay).
+    pub async fn start(&mut self, command: Started, timeline: Arc<Timeline>) {
         while self.tasks.try_join_next().is_some() {}
         self.running.retain(|_, running| {
             !running.task.is_finished() || running.control.step() == Step::Queued
@@ -200,6 +203,14 @@ impl BigUploads {
         let events = self.events.clone();
         let under_way = self.under_way.clone();
         let (upload, attempt) = (command.upload, command.attempt);
+        under_way
+            .note(Noted {
+                upload,
+                room_id: timeline.room().room_id().to_string(),
+                name: noted_name(command.file.name()),
+                size: command.file.size(),
+            })
+            .await;
         let control = Arc::new(Control::default());
         let task = self.tasks.spawn({
             let control = Arc::clone(&control);
@@ -211,14 +222,6 @@ impl BigUploads {
                         state,
                     }));
                 };
-                under_way
-                    .note(Noted {
-                        upload,
-                        room_id: timeline.room().room_id().to_string(),
-                        name: truncate(command.file.name(), MAX_NOTED_NAME),
-                        size: command.file.size(),
-                    })
-                    .await;
                 let outcome = send(&client, &timeline, command, &tell, &control).await;
                 if let Some(state) = control.end(outcome) {
                     // Sent or cancelled: nothing is left to tell at the next start. One
@@ -289,6 +292,26 @@ impl BigUploads {
         self.running.clear();
         self.tasks.abort_all();
     }
+
+    /// The uploads noted as under way, by number and name, as they are right now.
+    #[cfg(test)]
+    pub(super) fn noted(&self) -> Vec<(u64, String)> {
+        self.under_way
+            .noted
+            .try_lock()
+            .map(|all| {
+                all.iter()
+                    .map(|noted| (noted.upload, noted.name.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+/// A file's name as it is noted, and told at the next start: what the browser says
+/// may carry a path or control characters, and is of any length.
+fn noted_name(name: &str) -> String {
+    truncate(&upload::bytes_name(name), MAX_NOTED_NAME)
 }
 
 /// Where an upload is, for a cancel: until its message is handed to the send queue it
@@ -491,7 +514,7 @@ pub async fn take_interrupted(client: &Client) -> Vec<Interrupted> {
         .take(MAX_NOTED)
         .map(|noted| Interrupted {
             room_id: noted.room_id,
-            name: truncate(&noted.name, MAX_NOTED_NAME),
+            name: noted_name(&noted.name),
             size: noted.size,
         })
         .collect()
@@ -1975,6 +1998,49 @@ mod tests {
             format!("{:?}", BigUploadState::Uploading { sent: 5, total: 10 }),
             "Uploading(5/10)"
         );
+        let cut = Interrupted {
+            room_id: "!secret-room:example.org".into(),
+            name: "secret-holiday.mov".into(),
+            size: 3,
+        };
+        assert_eq!(format!("{cut:?}"), "Interrupted(3 bytes)");
+    }
+
+    /// What is told of an upload cut off names its file as it is shown anywhere: its
+    /// own name only, without control characters, of a bounded length, "file" if it has
+    /// none. Before, the name was told as the browser gave it, path and all.
+    #[tokio::test]
+    async fn a_cut_off_upload_is_told_under_a_clean_name() {
+        let client = Client::builder()
+            .homeserver_url("http://127.0.0.1:1")
+            .build()
+            .await
+            .unwrap();
+        let noted = |upload: u64, name: String| Noted {
+            upload,
+            room_id: "!room:localhost".into(),
+            name,
+            size: 5,
+        };
+        // As an earlier version noted them.
+        let all = [
+            noted(1, "../../dir/clip\u{7}.pdf".into()),
+            noted(2, " .. ".into()),
+            noted(3, "x".repeat(500)),
+        ];
+        client
+            .state_store()
+            .set_custom_value(UNDER_WAY, serde_json::to_vec(&all).unwrap())
+            .await
+            .unwrap();
+        let told: Vec<String> = take_interrupted(&client)
+            .await
+            .into_iter()
+            .map(|cut| cut.name)
+            .collect();
+        assert_eq!(told[..2], ["clip.pdf", "file"]);
+        assert_eq!(crate::text::width(&told[2]), MAX_NOTED_NAME);
+        assert!(told[2].ends_with('…'), "{}", told[2]);
     }
 
     /// A big file sent through the worker into an encrypted room arrives as the SDK's
