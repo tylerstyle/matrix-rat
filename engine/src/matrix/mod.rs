@@ -4623,6 +4623,22 @@ mod tests {
         assert!(!previews.listening.contains(gone));
     }
 
+    /// Waits until the SDK has worked out `room`'s latest message. A sync only asks for
+    /// it: the SDK's own task reads the event cache and stores the message in the room's
+    /// info a moment later. A preview hydrated before then has no message to show, and
+    /// its stamp is out of date as soon as the SDK has one (`Previews::took` drops it).
+    async fn until_latest_message_known(room: &matrix_sdk::Room) {
+        let mut info = room.subscribe_info();
+        let known = async {
+            while room.latest_event_timestamp().is_none() {
+                info.next().await.expect("the room's info is gone");
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), known)
+            .await
+            .expect("the SDK never worked out the room's latest message");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn first_summarize_comes_before_any_preview_read_then_background_pass_fills_lines() {
         use super::spaces::fake;
@@ -4668,7 +4684,10 @@ mod tests {
         assert!(previews.lines.is_empty());
         assert!(previews.hydrating.is_empty());
 
-        // Background hydration computes the preview off the loop and updates the cache.
+        // Background hydration computes the preview off the loop and updates the cache,
+        // once the SDK knows the latest message (the session loop hydrates again when
+        // the room list tells it so).
+        until_latest_message_known(&rooms[0]).await;
         let _ = previews.hydrate(&rooms, &left, &ignored);
         assert_eq!(previews.hydrating.len(), 1);
         let done = previews.finished().await;
@@ -4717,6 +4736,7 @@ mod tests {
         };
         // Seed an older stamp and line (as from the previous message before the new one).
         let old_stamp = Some(MilliSecondsSinceUnixEpoch(1_000u32.into()));
+        until_latest_message_known(&rooms[0]).await;
         assert_ne!(rooms[0].latest_event_timestamp(), old_stamp);
         previews.lines.insert(
             "!chat:localhost".into(),
@@ -4750,6 +4770,77 @@ mod tests {
         )
         .await;
         assert_eq!(after[0].preview.as_deref(), Some("bob: newest message"));
+    }
+
+    /// The session loop hydrates a room's line as soon as the room list has the room,
+    /// which can be before the SDK has worked out the room's latest message. That line
+    /// is empty, and it is filled in once the SDK has the message: the stamp it was kept
+    /// for has moved on (the room list tells the session loop, which hydrates again).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_line_hydrated_before_the_sdk_knew_the_latest_message_is_filled_in_once_it_does() {
+        use super::spaces::fake;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // The first sync brings the room without a message; every later one brings one.
+        let syncs = AtomicUsize::new(0);
+        let server = fake::Server::answering(
+            serde_json::json!({ "join": { "!chat:localhost": fake::joined(false, vec![]) } }),
+            Box::new(move |request| {
+                if !request.path.ends_with("/sync") || syncs.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return None;
+                }
+                let message = serde_json::json!({
+                    "type": "m.room.message",
+                    "event_id": "$later",
+                    "sender": "@bob:localhost",
+                    "origin_server_ts": 1_700_000_005_000u64,
+                    "content": { "msgtype": "m.text", "body": "hello later" },
+                });
+                Some(fake::Reply::Json(
+                    serde_json::json!({
+                        "next_batch": "s2",
+                        "rooms": { "join": { "!chat:localhost": {
+                            "timeline": { "events": [message], "limited": false },
+                        } } },
+                    })
+                    .to_string(),
+                ))
+            }),
+        )
+        .await;
+        let client = fake::client(&server).await;
+        let rooms: Vector<RoomListItem> =
+            client.rooms().into_iter().map(RoomListItem::from).collect();
+        let (_ignore, ignored) = tokio::sync::watch::channel(safety::IgnoredSet::default());
+        let left = left::LeftRooms::default();
+        let mut previews = Previews {
+            enabled: true,
+            ..Previews::default()
+        };
+
+        // No message yet: no line, kept for the room's stamp, and not asked for again
+        // while the stamp stays.
+        assert_eq!(rooms[0].latest_event_timestamp(), None);
+        let _ = previews.hydrate(&rooms, &left, &ignored);
+        let done = previews.finished().await;
+        assert!(!previews.took(done, &rooms, &left));
+        assert_eq!(previews.lines.get("!chat:localhost"), Some(&(None, None)));
+        let _ = previews.hydrate(&rooms, &left, &ignored);
+        assert!(previews.hydrating.is_empty());
+
+        // The message comes, the SDK works it out, and the next pass fills the line in.
+        client
+            .sync_once(matrix_sdk::config::SyncSettings::default())
+            .await
+            .unwrap();
+        until_latest_message_known(&rooms[0]).await;
+        let _ = previews.hydrate(&rooms, &left, &ignored);
+        let done = previews.finished().await;
+        assert!(previews.took(done, &rooms, &left));
+        assert_eq!(
+            previews.cached(&rooms[0]).as_deref(),
+            Some("bob: hello later")
+        );
     }
 
     #[test]

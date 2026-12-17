@@ -779,6 +779,61 @@ class Page {
       if (i >= 0 && i < ${to}) { const r = cells[i].getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; }
       return null; })()`);
   }
+  // Presses the first `needle` in row `rowIndex`: a click, or a tap with `touchId`.
+  //
+  // The app takes a press where its last drawn frame had things, and a status line can
+  // be drawn anew between reading it here and the press: a notice that comes in moves
+  // what follows it, a toast takes the place of it. The press then lands on something
+  // else, and the check fails for a reason that is not the app's. So the row is read
+  // again in the page as the press comes in, before the app sees it: when the needle is
+  // no longer where it was, the press is held back from the app (`landed` false) and
+  // nothing was done, for the caller to read the row and press again. A tap is acted on
+  // as it ends, with the cell where it began, so for a tap it is read then too; a tap
+  // held back as it ends is dropped by the app (it loses its pointer capture). `pt` is
+  // null when the needle is not in the row.
+  async pressInRow(needle, rowIndex = -1, touchId = null) {
+    const found = await this.eval(`(() => {
+      const rowText = () => { const g = ${GRID}; if (!g || !g.children.length) return null;
+        const row = g.children[${rowIndex} < 0 ? g.children.length + ${rowIndex} : ${rowIndex}];
+        return row ? [...row.children].map(s => s.textContent || ' ').join('') : null; };
+      const needle = ${JSON.stringify(needle)};
+      const seen = rowText(); const i = seen === null ? -1 : seen.indexOf(needle);
+      if (i < 0) return null;
+      const g = ${GRID}; const row = g.children[${rowIndex} < 0 ? g.children.length + ${rowIndex} : ${rowIndex}];
+      const r = row.children[i].getBoundingClientRect();
+      const press = { seen, at: [], held: false };
+      window.__mrPress = press;
+      const phases = ${touchId === null} ? ['pointerdown'] : ['pointerdown', 'pointerup'];
+      for (const type of phases) {
+        document.addEventListener(type, (event) => {
+          const now = rowText();
+          press.at.push(now);
+          if (press.held || now === null || !now.startsWith(needle, i)) {
+            press.held = true;
+            event.stopImmediatePropagation();
+            event.preventDefault();
+          }
+        }, { capture: true, once: true });
+      }
+      return [r.left + r.width / 2, r.top + r.height / 2]; })()`);
+    if (!found) return { pt: null, landed: false, seen: null, at: [] };
+    if (touchId === null) await this.click(found[0], found[1]);
+    else await this.tap(found[0], found[1], touchId);
+    const { seen, at, held } = await this.eval("window.__mrPress");
+    const landed = !held && at.length === (touchId === null ? 1 : 2);
+    return { pt: found, landed, seen, at };
+  }
+  // Presses `needle` in row `rowIndex` as `pressInRow` does, again while a press was held
+  // back because the row changed under it (at most `tries` presses). The last press.
+  async pressInRowSteady(needle, rowIndex = -1, touchId = null, tries = 3) {
+    let press = await this.pressInRow(needle, rowIndex, touchId);
+    for (let n = 1; n < tries && press.pt && !press.landed; n++) {
+      info(`[${this.name}] the row changed under the press on ${JSON.stringify(needle)} ` +
+        `(${JSON.stringify(press.seen?.trim())} -> ${JSON.stringify(press.at.map((row) => row?.trim()))}); pressing again`);
+      press = await this.pressInRow(needle, rowIndex, touchId);
+    }
+    return press;
+  }
   async mouse(type, x, y, extra = {}) {
     await this.cmd("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1, ...extra });
   }
@@ -7171,6 +7226,10 @@ if (sessionUrl && part("session")) {
     const barRooms = [];
     let jumpedFirst = false;
     let jumpedSecond = false;
+    let monSawOne = false;
+    let readMs = 0;
+    let oneMs = 0;
+    let atOne = "";
     try {
       // Ensure Test Lounge is open so created rooms stay unread in background.
       await page.key("k", "KeyK", 75, 2);
@@ -7192,30 +7251,70 @@ if (sessionUrl && part("session")) {
       const bobUserId = bobLogin.json?.user_id ?? "";
       if (bobToken) secret(bobToken);
 
-      for (const name of ["Mention Bar One", "Mention Bar Two"]) {
+      // The two rooms made below have to be the only ones with mentions, or `@2 in 2 rooms`
+      // is reached by one of them and some other room before the second one is there.
+      // The test homeserver's admin room, which alice (its first user) cannot leave, gets
+      // an `@room` notice from the server whenever a test reports an event. So her rooms
+      // are marked read first; then the first room is made, and its mention is waited for
+      // alone before the second room is made: any other room still counted fails it there.
+      const readFrom = Date.now();
+      const joinedBefore = await hsCall("GET", "/_matrix/client/v3/joined_rooms", currentToken);
+      for (const rid of joinedBefore.json?.joined_rooms ?? []) {
+        const room = encodeURIComponent(rid);
+        const last = await hsCall("GET", `/_matrix/client/v3/rooms/${room}/messages?dir=b&limit=1`, currentToken);
+        const eventId = last.json?.chunk?.[0]?.event_id;
+        if (eventId) {
+          await hsCall("POST", `/_matrix/client/v3/rooms/${room}/read_markers`, currentToken, {
+            "m.fully_read": eventId,
+            "m.read": eventId,
+          });
+        }
+      }
+      readMs = Date.now() - readFrom;
+
+      const makeBarRoom = async (name) => {
         const res = await hsCall("POST", "/_matrix/client/v3/createRoom", currentToken, {
           name,
           preset: "public_chat",
           invite: bobUserId ? [bobUserId] : [],
         });
         const rid = res.json?.room_id;
-        if (rid) {
-          barRooms.push(rid);
-          if (bobToken) {
-            await hsCall("POST", `/_matrix/client/v3/join/${encodeURIComponent(rid)}`, bobToken, {});
-            await hsCall(
-              "PUT",
-              `/_matrix/client/v3/rooms/${encodeURIComponent(rid)}/send/m.room.message/smoke-bar-${Date.now()}-${barRooms.length}`,
-              bobToken,
-              {
-                msgtype: "m.text",
-                body: `${aliceUserId || "@alice"} ping ${name}`,
-                "m.mentions": aliceUserId ? { user_ids: [aliceUserId] } : {},
-              },
-            );
-          }
+        if (!rid) return;
+        barRooms.push(rid);
+        if (bobToken) {
+          await hsCall("POST", `/_matrix/client/v3/join/${encodeURIComponent(rid)}`, bobToken, {});
+          await hsCall(
+            "PUT",
+            `/_matrix/client/v3/rooms/${encodeURIComponent(rid)}/send/m.room.message/smoke-bar-${Date.now()}-${barRooms.length}`,
+            bobToken,
+            {
+              msgtype: "m.text",
+              body: `${aliceUserId || "@alice"} ping ${name}`,
+              "m.mentions": aliceUserId ? { user_ids: [aliceUserId] } : {},
+            },
+          );
         }
-      }
+      };
+      // The rows of the room list (the left pane) that show a count, and the status line.
+      const counted = (t) => {
+        const lines = t.split("\n");
+        const rows = lines.filter((line) => /^[│┃][^│┃]*\s\d+\+?\s*[│┃]/.test(line));
+        return [(lines.at(-1) ?? "").trim(), ...rows.map((line) => (line.split(/[│┃]/)[1] ?? "").trim())];
+      };
+
+      await makeBarRoom("Mention Bar One");
+      // The first room's mention alone: the status line counts one mention in one room while
+      // that room's row in the room list shows its count. The row's count and the room's
+      // mentions come with the same room summary, so the one mention counted is that room's
+      // (another room's mention, counted before the first room is there, does not pass).
+      const oneFrom = Date.now();
+      monSawOne = await page.waitFor((t) => {
+        const [bot, ...rows] = counted(t);
+        return bot.includes("@1 in 1 room") && rows.some((row) => row.startsWith("Mention B"));
+      }, "live monitor @1 in 1 room, Mention Bar One's", 30000);
+      oneMs = Date.now() - oneFrom;
+      if (!monSawOne) atOne = `, at @1=${JSON.stringify(counted(await page.text()))}`;
+      await makeBarRoom("Mention Bar Two");
 
       const monSawTwo = await page.waitFor(
         (t) => (t.split("\n").at(-1) ?? "").includes("@2 in 2 rooms"),
@@ -7235,25 +7334,34 @@ if (sessionUrl && part("session")) {
         return top.includes("‹ Rooms") && Math.abs(leftPad - rightPad) <= 1 && !/[●◌○✕]/.test(bot);
       }, "live phone ‹ Rooms and centered @2", 15000);
       const phoneBot = ((await page.text()).split("\n").at(-1) ?? "");
-      const pt2 = await page.findInRow("@2", -1);
-      if (pt2) await page.tap(pt2[0], pt2[1], 91);
+      // The status line is drawn anew whenever something in it changes: a tap aimed at it
+      // just before then lands on something else (`pressInRowSteady`).
+      const tapTwo = await page.pressInRowSteady("@2", -1, 91);
       jumpedFirst = await page.waitFor((t) => {
         const lines = t.split("\n");
         const hdr = lines.slice(0, 2).join("\n");
         const bot = lines[lines.length - 1] ?? "";
         return (hdr.includes("Mention Bar One") || hdr.includes("Mention Bar Two")) && bot.includes("@1");
       }, "tap @2 jumps to first mentioned room", 15000);
-      const firstHeader = (await page.text()).split("\n").slice(0, 2).join("\n");
-      const pt1 = await page.findInRow("@1", -1);
-      if (pt1) await page.tap(pt1[0], pt1[1], 92);
+      const afterFirst = await page.text();
+      const firstHeader = afterFirst.split("\n").slice(0, 2).join("\n");
+      const tapOne = await page.pressInRowSteady("@1", -1, 92);
       jumpedSecond = await page.waitFor((t) => {
         const hdr = t.split("\n").slice(0, 2).join("\n");
         const other = firstHeader.includes("Mention Bar One") ? "Mention Bar Two" : "Mention Bar One";
         return hdr.includes(other);
       }, "tap @1 jumps to second mentioned room", 15000);
+      // What the screen showed after each tap, for a failure to say where it went.
+      const shown = (t) => {
+        const lines = t.split("\n");
+        return [lines[0], lines[1], lines.at(-1)].map((line) => (line ?? "").trim());
+      };
+      const after = jumpedFirst && jumpedSecond ? ""
+        : `, after first=${JSON.stringify(shown(afterFirst))}, after second=${JSON.stringify(shown(await page.text()))}`;
       ok("live session @2 across 2 rooms: monitor shows @2 in 2 rooms, phone shows centered @2 + ‹ Rooms and taps through both",
-        monSawTwo && phoneSawTwo && jumpedFirst && jumpedSecond,
-        `mon=${monSawTwo}, phone=${phoneSawTwo}, bot=${JSON.stringify(phoneBot)}, first=${jumpedFirst}, second=${jumpedSecond}`);
+        monSawOne && monSawTwo && phoneSawTwo && tapTwo.landed && jumpedFirst && tapOne.landed && jumpedSecond,
+        `one=${monSawOne} (marked read in ${readMs} ms, @1 seen after ${oneMs} ms)${atOne}, mon=${monSawTwo}, phone=${phoneSawTwo}, bot=${JSON.stringify(phoneBot)}, tapped=${tapTwo.landed}/${tapOne.landed}, ` +
+        `first=${jumpedFirst}, second=${jumpedSecond}${after}`);
     } finally {
       // Wait for the browser's mark-read sequence (m.read -> m.fully_read) on the rooms we
       // just jumped into to finish before leaving them out-of-band via currentToken;
@@ -16527,9 +16635,11 @@ if (part("crash-note")) {
       const pillShown = await live.waitFor((t) => t.includes("Last run crashed") && t.includes("View"),
         "crash pill after reload", 10000);
 
-      // Click the View pill on the bottom status row.
-      const viewPt = await live.findInRow("View", -1);
-      if (viewPt) await live.click(viewPt[0], viewPt[1]);
+      // Click the View pill on the bottom status row. The notice that this device is not
+      // verified can come in after the sync and goes before the pill, which it moves: a
+      // click aimed just before then landed on the notice (`pressInRowSteady`).
+      const viewPress = await live.pressInRowSteady("View", -1);
+      const viewPt = viewPress.pt;
       const modalOpened = await live.waitText("Last crash note", 5000);
       const modalText = await live.text();
       // Copy via 'c' key into the real clipboard.
@@ -16547,14 +16657,14 @@ if (part("crash-note")) {
       await live.key("Escape", "Escape", 27);
       const modalClosed = await live.waitGone("Last crash note", 5000);
       ok("crash-note: clicking View opens Modal::CrashNote with honest hint, 'c' and clicking Copy both copy exact note",
-        syncedFirst && syncedAfter && pillShown && !!viewPt && modalOpened &&
+        syncedFirst && syncedAfter && pillShown && !!viewPt && viewPress.landed && modalOpened &&
         modalText.includes("web/src/shell.rs:123") &&
         modalText.includes("nothing is sent") &&
         modalText.includes("automatically.") &&
         modalText.includes("no note can be saved.") &&
         modalClip === sampleNote && !!copyBtnPt && modalClickClip === sampleNote &&
         copiedToast && modalClosed,
-        `viewPt=${!!viewPt}, open=${modalOpened}, keyClip=${modalClip === sampleNote}, clickPt=${!!copyBtnPt}, clickClip=${modalClickClip === sampleNote}, toast=${copiedToast}, closed=${modalClosed}`);
+        `viewPt=${!!viewPt}, landed=${viewPress.landed}, open=${modalOpened}${modalOpened ? "" : `, bot=${JSON.stringify(modalText.split("\n").at(-1)?.trim())}`}, keyClip=${modalClip === sampleNote}, clickPt=${!!copyBtnPt}, clickClip=${modalClickClip === sampleNote}, toast=${copiedToast}, closed=${modalClosed}`);
 
       // Doctor shows Last crash section and stays strictly read-only.
       await live.key("p", "KeyP", 80, 2);
