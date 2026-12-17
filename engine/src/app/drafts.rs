@@ -140,6 +140,10 @@ pub struct OfflineDrafts {
     /// True when the on-disk file belongs to a newer version, could not be read within
     /// the timeout, or could not be set aside; quitting will not overwrite it.
     file_locked: bool,
+    /// The account's `pending-drafts.json` as read but not merged yet (the worker was
+    /// down when it came): a quit before the merge writes it back below this run's
+    /// edits instead of over it.
+    unmerged_file: Option<(String, Vec<PendingDraft>)>,
 }
 
 /// Hand-written: never print account IDs, room IDs, thread IDs, or draft text.
@@ -160,6 +164,10 @@ impl std::fmt::Debug for OfflineDrafts {
             .field("pending_restore", &pending_restore)
             .field("file_applied", &self.applied_file_owner.is_some())
             .field("file_locked", &self.file_locked)
+            .field(
+                "unmerged_file",
+                &self.unmerged_file.as_ref().map(|(_, drafts)| drafts.len()),
+            )
             .finish()
     }
 }
@@ -170,6 +178,7 @@ impl OfflineDrafts {
         self.by_owner.clear();
         self.applied_file_owner = None;
         self.file_locked = false;
+        self.unmerged_file = None;
     }
 
     pub(super) fn mark_file_locked(&mut self) {
@@ -263,6 +272,30 @@ impl OfflineDrafts {
 
     fn total_dirty(&self) -> usize {
         self.by_owner.values().map(|b| b.dirty.len()).sum()
+    }
+
+    /// The account a quit writes `pending-drafts.json` for: the logged-in one, else the
+    /// last that recorded drafts, else any, of those with drafts to write.
+    fn quit_owner(&self, user_id: Option<&str>) -> Option<String> {
+        let has_dirty = |owner: &str| {
+            self.by_owner
+                .get(owner)
+                .is_some_and(|bucket| !bucket.dirty.is_empty())
+        };
+        user_id
+            .filter(|owner| has_dirty(owner))
+            .or_else(|| {
+                self.active_owner
+                    .as_deref()
+                    .filter(|owner| has_dirty(owner))
+            })
+            .or_else(|| {
+                self.by_owner
+                    .iter()
+                    .find(|(_, bucket)| !bucket.dirty.is_empty())
+                    .map(|(owner, _)| owner.as_str())
+            })
+            .map(str::to_owned)
     }
 }
 
@@ -1327,13 +1360,19 @@ impl App {
         if !self.worker_live() || self.user_id.as_deref() != Some(user_id) {
             // Re-queue for when this account's worker becomes live again, without
             // merging stale on-disk entries over offline edits made during the outage.
-            #[cfg(not(target_family = "wasm"))]
+            // What was read is kept: a quit before then writes it back with this run's
+            // edits instead of over it.
             if self.user_id.as_deref() == Some(user_id) {
-                self.pending_drafts_load_user = Some(user_id.to_owned());
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    self.pending_drafts_load_user = Some(user_id.to_owned());
+                }
+                self.offline_drafts.unmerged_file = Some((user_id.to_owned(), drafts));
             }
             return false;
         }
         self.restore_pending_drafts(user_id, drafts);
+        self.offline_drafts.unmerged_file = None;
         self.offline_drafts.applied_file_owner = Some(user_id.to_owned());
         self.flush_offline_drafts();
         self.apply_pending_restored_drafts();
@@ -1420,22 +1459,7 @@ impl App {
         if self.is_demo() || self.explicit_logout {
             return None;
         }
-        if !self.worker_live() {
-            // Snapshot the currently open conversation's composer text while disconnected.
-            self.save_draft();
-            // Also capture any non-empty open draft that hasn't been touched since before
-            // the crash if it was never confirmed stored.
-            if let Some(scope) = self.draft_scope() {
-                let text = self.draft_text(&scope);
-                let owner = self.user_id.as_deref();
-                if !text.is_empty()
-                    && !self.offline_drafts.dirty_contains(owner, &scope)
-                    && self.drafts.stored.get(&scope).map(String::as_str) != Some(text.as_str())
-                {
-                    self.offline_drafts.record(owner, scope, text);
-                }
-            }
-        }
+        self.snapshot_open_draft_for_quit();
         if self.offline_drafts.file_locked {
             let count = self.offline_drafts.total_dirty();
             if count > 0 {
@@ -1446,33 +1470,27 @@ impl App {
             }
             return None;
         }
-        let owner = self
-            .user_id
-            .as_deref()
-            .filter(|o| {
-                self.offline_drafts
-                    .by_owner
-                    .get(*o)
-                    .is_some_and(|b| !b.dirty.is_empty())
-            })
-            .or_else(|| {
-                self.offline_drafts.active_owner.as_deref().filter(|o| {
-                    self.offline_drafts
-                        .by_owner
-                        .get(*o)
-                        .is_some_and(|b| !b.dirty.is_empty())
-                })
-            })
-            .or_else(|| {
-                self.offline_drafts
-                    .by_owner
-                    .iter()
-                    .find(|(_, b)| !b.dirty.is_empty())
-                    .map(|(o, _)| o.as_str())
-            })?
-            .to_owned();
-        let bucket = self.offline_drafts.by_owner.remove(&owner)?;
+        let owner = self.offline_drafts.quit_owner(self.user_id.as_deref())?;
+        let mut bucket = self.offline_drafts.by_owner.remove(&owner)?;
         self.offline_drafts.clear_owner_if_empty();
+        // The file as read but not merged: what it holds stays, below what this run
+        // wrote (also to the store: newer than the file).
+        if let Some((file_owner, file_drafts)) = self.offline_drafts.unmerged_file.take()
+            && file_owner == owner
+        {
+            for draft in file_drafts {
+                if draft.room_id.is_empty() {
+                    continue;
+                }
+                let scope = (draft.room_id, draft.thread);
+                if bucket.resend_only.contains_key(&scope)
+                    || self.drafts.sent_by_us.contains_key(&scope)
+                {
+                    continue;
+                }
+                bucket.dirty.entry(scope).or_insert(draft.text);
+            }
+        }
         let mut drafts: Vec<PendingDraft> = bucket
             .dirty
             .into_iter()
@@ -1495,6 +1513,56 @@ impl App {
             owner,
             drafts,
         })
+    }
+
+    /// The account whose `pending-drafts.json` a quit would write over unread: it has
+    /// drafts to write, its file was neither merged in this run nor read and kept
+    /// (`unmerged_file`). The terminal shell reads the file first and hands it over
+    /// ([`Self::keep_unmerged_pending_drafts`]), so a quit while the worker is down
+    /// never loses what an earlier run left there.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn pending_drafts_to_read_before_quit(&mut self) -> Option<String> {
+        if self.is_demo() || self.explicit_logout || self.offline_drafts.file_locked {
+            return None;
+        }
+        self.snapshot_open_draft_for_quit();
+        let owner = self.offline_drafts.quit_owner(self.user_id.as_deref())?;
+        let held = self
+            .offline_drafts
+            .unmerged_file
+            .as_ref()
+            .is_some_and(|(file_owner, _)| *file_owner == owner);
+        (!held && !self.offline_drafts.is_file_applied_for(&owner)).then_some(owner)
+    }
+
+    /// Keeps `pending-drafts.json` as read at quit for `owner`
+    /// ([`Self::pending_drafts_to_read_before_quit`]), for the quit write.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn keep_unmerged_pending_drafts(&mut self, owner: &str, drafts: Vec<PendingDraft>) {
+        if !owner.is_empty() {
+            self.offline_drafts.unmerged_file = Some((owner.to_owned(), drafts));
+        }
+    }
+
+    /// While the worker is down: the open conversation's composer text goes into the
+    /// offline drafts, so a quit writes it.
+    fn snapshot_open_draft_for_quit(&mut self) {
+        if !self.worker_live() {
+            // Snapshot the currently open conversation's composer text while disconnected.
+            self.save_draft();
+            // Also capture any non-empty open draft that hasn't been touched since before
+            // the crash if it was never confirmed stored.
+            if let Some(scope) = self.draft_scope() {
+                let text = self.draft_text(&scope);
+                let owner = self.user_id.as_deref();
+                if !text.is_empty()
+                    && !self.offline_drafts.dirty_contains(owner, &scope)
+                    && self.drafts.stored.get(&scope).map(String::as_str) != Some(text.as_str())
+                {
+                    self.offline_drafts.record(owner, scope, text);
+                }
+            }
+        }
     }
 
     /// Every tick: saves the draft once nothing was typed for `wait`.

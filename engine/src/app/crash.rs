@@ -2727,6 +2727,80 @@ mod tests {
         assert_eq!(app.composer.text(), "newer offline edit");
     }
 
+    /// A drafts file read while the worker is down is not merged yet, but it is kept: a
+    /// quit before the merge writes its drafts back below this run's offline edits.
+    #[test]
+    fn a_drafts_file_read_while_down_is_written_back_with_offline_edits_at_quit() {
+        use crate::config::Config;
+        use crate::matrix::{MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
+
+        let room = |id: &str, name: &str| RoomSummary {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            category: RoomCategory::Room,
+            notifications: 0,
+            preview: None,
+            server_notifications: 0,
+            mention: false,
+            mentions: 0,
+            unread: false,
+            marked_unread: false,
+            avatar: None,
+            alias: None,
+            direct: false,
+            muted: false,
+            encrypted: true,
+            call_participants: 0,
+            lineage: Default::default(),
+        };
+        let on_disk = vec![
+            crate::app::drafts::PendingDraft {
+                room_id: "!b:x".to_owned(),
+                thread: None,
+                text: "text for B".to_owned(),
+            },
+            crate::app::drafts::PendingDraft {
+                room_id: "!a:x".to_owned(),
+                thread: None,
+                text: "older text for A".to_owned(),
+            },
+        ];
+        let (h1, _c1) = MatrixHandle::for_test();
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(h1),
+            crate::theme::ColorScheme::Dark,
+        );
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        app.on_matrix(MatrixEvent::Rooms(vec![
+            room("!a:x", "Room A"),
+            room("!b:x", "Room B"),
+        ]));
+        app.on_worker_crashed(false);
+        assert!(!app.restore_and_flush_pending_drafts("@alice:x", on_disk));
+        app.composer.set_text("text for A");
+        // Nothing to read again at quit: what was read is held.
+        assert!(app.pending_drafts_to_read_before_quit().is_none());
+        let payload = app
+            .take_unsaved_drafts_for_quit()
+            .expect("the quit writes the drafts");
+        let mut texts: Vec<(&str, &str)> = payload
+            .drafts
+            .iter()
+            .map(|d| (d.room_id.as_str(), d.text.as_str()))
+            .collect();
+        texts.sort();
+        assert_eq!(
+            texts,
+            vec![("!a:x", "text for A"), ("!b:x", "text for B")],
+            "the file's B stays, and A is this run's newer edit"
+        );
+    }
+
     /// The drafts file's text for the open room takes the place of a composer that only
     /// shows the store's older draft of that room: shown once, not merged, and saved.
     #[test]
