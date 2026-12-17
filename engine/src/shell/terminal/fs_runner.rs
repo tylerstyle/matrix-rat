@@ -28,8 +28,8 @@
 //!   same folders, and the lane is not stuck in another folder than the query's paths
 //!   lead to, by their own text or through a link walked before (it replaces that lane's
 //!   single queued job and runs on the same thread); otherwise it gets a lane of its own,
-//!   so a healthy folder never waits behind one that does not answer. The app waits for one answer a kind, so a newer query
-//!   drops any older one of its kind still queued.
+//!   so a healthy folder never waits behind one that does not answer. The app waits for
+//!   one answer a kind, so a newer query drops any older one of its kind still queued.
 //! - Once `in_flight` reaches [`MAX_IN_FLIGHT`] across all lanes, new queries on
 //!   healthy paths receive [`FsReply::busy`] immediately.
 

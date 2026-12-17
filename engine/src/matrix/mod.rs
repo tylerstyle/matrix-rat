@@ -2870,11 +2870,6 @@ impl Worker {
         true
     }
 
-    /// Handles login (and soft-logout re-authentication) commands until one succeeds,
-    /// starting with `first` if given (the browser's login started again by itself).
-    /// Returns the active session and any non-fatal warning notice, or (after a start
-    /// that was `blocked`) the user's "Try again"; `None` means shut down. A start
-    /// blocked by a newer matrix-rat's session takes no login: it would set that aside.
     /// A session the server ended softly (its device may log in again): recorded as
     /// such, closed (not for good: a login again opens its stores again), and the
     /// folders of the rooms it left pruned from the search index; then what the
@@ -2905,7 +2900,12 @@ impl Worker {
         }
     }
 
-    /// Waits on the login screen (or the re-authenticate form, with `reauth`, and the
+    /// Handles login (and soft-logout re-authentication) commands until one succeeds,
+    /// starting with `first` if given (the browser's login started again by itself).
+    /// Returns the active session and any non-fatal warning notice, or (after a start
+    /// that was `blocked`) the user's "Try again"; `None` means shut down. A start
+    /// blocked by a newer matrix-rat's session takes no login: it would set that aside.
+    /// It waits on the login screen (or the re-authenticate form, with `reauth`, and the
     /// client of the session that ended softly, `held`) for a login, or what else ends
     /// the wait.
     async fn wait_for_login(
