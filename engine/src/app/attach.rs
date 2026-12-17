@@ -1349,17 +1349,18 @@ impl App {
             // The caption is held with the drafts until the send queue has it.
             let caption = self.drafts.take_handed(super::drafts::Hand::Files(send));
             if self.rooms.iter().any(|room| room.id == handed.scope.0) {
-                let here = self.attach_scope().as_ref() == Some(&handed.scope);
-                let waiting = self.attach.pending.entry(handed.scope).or_default();
+                let waiting = self.attach.pending.entry(handed.scope.clone()).or_default();
                 for file in handed.files {
                     if !waiting.iter().any(|other| other.source == file.source) {
                         waiting.push(file);
                         returned = true;
                     }
                 }
-                if here && self.composer.is_empty() && self.compose_mode == ComposeMode::Normal {
-                    self.composer.set_text(&caption);
-                }
+                // The caption was cleared from the draft when the files went; it goes
+                // back where a text send's goes: into an empty open composer, merged
+                // with what is typed there, or into its room's or thread's draft, which
+                // is saved (or kept offline while the worker is down) like any draft.
+                self.restore_text_send_into_scope(handed.scope, caption);
             }
         }
         self.sweep_attachments();

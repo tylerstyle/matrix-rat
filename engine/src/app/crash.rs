@@ -2642,6 +2642,121 @@ mod tests {
         );
     }
 
+    /// The caption of files handed to the worker comes back with them after a crash,
+    /// also when their room is no longer open (its draft keeps it: a reconnect saves it,
+    /// a quit while down writes it) and when the user has typed in it again (merged).
+    #[test]
+    fn a_crash_returns_a_file_sends_caption_to_a_room_not_open_or_typed_in() {
+        use crate::config::Config;
+        use crate::matrix::{MatrixCmd, MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
+        use crate::upload::{Chosen, Source};
+
+        const CAPTION: &str = "the venue, from the north side";
+        let room = |id: &str, name: &str| RoomSummary {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            category: RoomCategory::Room,
+            notifications: 0,
+            preview: None,
+            server_notifications: 0,
+            mention: false,
+            mentions: 0,
+            unread: false,
+            marked_unread: false,
+            avatar: None,
+            alias: None,
+            direct: false,
+            muted: false,
+            encrypted: true,
+            call_participants: 0,
+            lineage: Default::default(),
+        };
+        // Files with a caption go out in A, then `after` runs, then the worker crashes.
+        let sent_in_a = |after: &dyn Fn(&mut App)| {
+            let (h1, _c1) = MatrixHandle::for_test();
+            let mut app = App::new_in_scheme(
+                &Config::default(),
+                Box::new(crate::storage::MemStorage::default()),
+                Box::new(crate::probes::TestProbes::default()),
+                Some(h1),
+                crate::theme::ColorScheme::Dark,
+            );
+            app.on_matrix(MatrixEvent::LoggedIn {
+                user_id: "@alice:x".to_owned(),
+            });
+            app.on_matrix(MatrixEvent::Rooms(vec![
+                room("!a:x", "Room A"),
+                room("!b:x", "Room B"),
+            ]));
+            app.composer.set_text(CAPTION);
+            app.attach_files(vec![Chosen {
+                source: Source::Bytes {
+                    name: "venue.jpg".to_owned(),
+                    mime: "image/jpeg".to_owned(),
+                    data: vec![1, 2, 3].into(),
+                    small: None,
+                    video: None,
+                },
+                name: "venue.jpg".to_owned(),
+                size: 3,
+            }]);
+            assert!(app.send_attachments());
+            assert!(app.composer.is_empty(), "the caption went with the files");
+            after(&mut app);
+            app.on_worker_crashed(false);
+            app
+        };
+        let open_b = |app: &mut App| {
+            app.show_room(1);
+            app.on_tick();
+        };
+
+        // A is no longer open: a quit while down writes the caption as A's draft.
+        let mut app = sent_in_a(&open_b);
+        let payload = app
+            .take_unsaved_drafts_for_quit()
+            .expect("the caption must be written at quit");
+        assert!(
+            payload
+                .drafts
+                .iter()
+                .any(|d| d.room_id == "!a:x" && d.text == CAPTION),
+            "{:?}",
+            payload.drafts
+        );
+
+        // A is no longer open: a reconnect saves the caption as A's draft.
+        let mut app = sent_in_a(&open_b);
+        let (h2, mut c2) = MatrixHandle::for_test();
+        app.attach_worker(h2);
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        let mut saves = Vec::new();
+        while let Ok(cmd) = c2.try_recv() {
+            if let MatrixCmd::SaveDraft { room_id, text } = cmd {
+                saves.push((room_id, text));
+            }
+        }
+        assert!(
+            saves.contains(&("!a:x".to_owned(), CAPTION.to_owned())),
+            "the caption must be saved for A: {saves:?}"
+        );
+
+        // A stays open and the user typed in it again: the caption is merged in.
+        let app = sent_in_a(&|app: &mut App| {
+            app.composer.set_text("and the car park");
+            app.note_draft();
+        });
+        assert_eq!(app.room_id().as_deref(), Some("!a:x"));
+        assert!(
+            app.composer.text().contains(CAPTION)
+                && app.composer.text().contains("and the car park"),
+            "{:?}",
+            app.composer.text()
+        );
+    }
+
     /// A `pending-drafts.json` load arriving when the worker is not live (e.g. `LoggedIn`
     /// and `WorkerCrashed` in the same batch) merges nothing; after an offline edit and
     /// respawn `LoggedIn`, only the newer text is kept and the file is never applied twice.
