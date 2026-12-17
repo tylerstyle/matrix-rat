@@ -18,6 +18,8 @@
 //! an earlier attempt or another session says is dropped. A reload loses the file, and the
 //! failure says to attach it again.
 
+use std::collections::HashMap;
+
 use super::App;
 use super::attach::Scope;
 use super::drafts::Hand;
@@ -156,6 +158,9 @@ pub(crate) struct BigUploads {
     /// Uploads a closed or killed page cut off, as the worker found them noted at the
     /// start: told once the rooms are listed.
     interrupted: Vec<Interrupted>,
+    /// Files that waited behind a big upload and went to the worker: the numbers they
+    /// are noted under, by send, until it answers (`App::on_big_upload_send_finished`).
+    dispatched: HashMap<u64, Vec<u64>>,
 }
 
 /// Hand-written: names, captions and rooms stay out of logs; counts say enough.
@@ -177,6 +182,18 @@ impl BigUploads {
         self.deferred.clear();
         // Those of the session that ended, not told yet, are not the next one's.
         self.interrupted.clear();
+        self.dispatched.clear();
+    }
+
+    /// The files of `send` went to the worker: their notes as waiting stay until it
+    /// answers.
+    pub(super) fn noted_until_answered(&mut self, send: &DeferredSend) {
+        let noted = send
+            .files
+            .iter()
+            .map(|file| WAITING_FILE + file.id)
+            .collect();
+        self.dispatched.insert(send.send_id, noted);
     }
 
     /// Some upload is still on its way (queued, encrypting, or uploading): leaving the
@@ -553,7 +570,7 @@ impl App {
         }
     }
 
-    /// The files of a deferred send go on, or are put away: no longer noted as waiting.
+    /// The files of a deferred send are put away, not sent: no longer noted as waiting.
     pub(super) fn forget_waiting_files(&self, send: &DeferredSend) {
         self.forget_waiting(
             send.files
@@ -625,6 +642,11 @@ impl App {
     /// Called when `MatrixEvent::FilesSent` or `FilesNotSent` settles `send_id`: unblocks
     /// any queued big uploads that followed it in the same mixed batch and pumps the queue.
     pub(super) fn on_big_upload_send_finished(&mut self, send_id: u64) {
+        // Files of it that waited behind a big upload are in the send queue now, or were
+        // not sent: no longer noted as waiting.
+        if let Some(noted) = self.big_uploads.dispatched.remove(&send_id) {
+            self.forget_waiting(noted);
+        }
         let mut unblocked = false;
         for upload in &mut self.big_uploads.list {
             if upload.wait_for_send == Some(send_id) {
@@ -2669,14 +2691,20 @@ mod tests {
         );
 
         // Gone on: p2 and p2b, once v0 (which they now wait behind) is in the send queue.
+        // They stay noted until the send queue holds them too (before, they were
+        // forgotten as they went to the worker, which may take a while to read them).
         app.on_matrix(update(1, 1, BigUploadState::Sent));
+        let sent = commands(&mut receiver);
+        assert!(waiting_notes(&sent).is_empty());
+        let sends = file_sends(&sent);
+        assert_eq!(sends.len(), 1);
+        app.on_matrix(MatrixEvent::FilesSent(sends[0]));
         let sent = commands(&mut receiver);
         assert_eq!(
             waiting_notes(&sent),
             [(WAITING_FILE + 1, None), (WAITING_FILE + 2, None)]
         );
         assert_eq!(worker_notes(&sent), 1);
-        assert_eq!(file_sends(&sent).len(), 1);
 
         // Their room gone: waiting files are forgotten with it.
         app.on_files(vec![big("v4.mp4")]);

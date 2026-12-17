@@ -882,12 +882,12 @@ impl App {
     /// through `send_matrix` -> `in_thread` so the batch always lands in the room or
     /// thread it was originally picked in.
     pub(super) fn dispatch_deferred_send(&mut self, item: super::big_upload::DeferredSend) {
-        // No longer waiting, whether it goes now or not.
-        self.forget_waiting_files(&item);
         if self.logged_out
             || item.files.is_empty()
             || !self.rooms.iter().any(|room| room.id == item.scope.0)
         {
+            // Not sent: no longer noted as waiting.
+            self.forget_waiting_files(&item);
             // Its caption, held as the draft since Enter, goes back where it was written
             // (quietly after a logout; with a word only, where the room is gone).
             self.draft_not_sent(
@@ -898,6 +898,10 @@ impl App {
             self.on_big_upload_send_finished(item.send_id);
             return;
         }
+        // Still noted as waiting until the send queue holds them, or the worker says it
+        // does not (`App::on_big_upload_send_finished`): a page closed while they are
+        // read and encrypted has them told at the next start.
+        self.big_uploads.noted_until_answered(&item);
         let mut files = Vec::with_capacity(item.files.len());
         let mut outgoing = Vec::with_capacity(item.files.len());
         for entry in item.files {

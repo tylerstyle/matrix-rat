@@ -95,8 +95,8 @@ pub enum BigUploadCmd {
         room_id: String,
         files: Vec<WaitingFile>,
     },
-    /// The files noted as `Waiting` under these numbers went on, or were put away: no
-    /// longer noted. Not answered.
+    /// The files noted as `Waiting` under these numbers are in the send queue (or their
+    /// upload started), or were put away: no longer noted. Not answered.
     Forget { uploads: Vec<u64> },
 }
 
