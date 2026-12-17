@@ -163,6 +163,9 @@ pub(crate) struct BigUploads {
     /// Files that waited behind a big upload and went to the worker: the numbers they
     /// are noted under, by send, until it answers (`App::on_big_upload_send_finished`).
     dispatched: HashMap<u64, Vec<u64>>,
+    /// The uploads a page cut off were told of in this session: the worker is told so
+    /// again on every resume (`App::renote_big_uploads`), as it may have dropped the word.
+    told: bool,
 }
 
 /// Hand-written: names, captions and rooms stay out of logs; counts say enough.
@@ -189,6 +192,7 @@ impl BigUploads {
         self.interrupted.clear();
         self.interrupted_more = 0;
         self.dispatched.clear();
+        self.told = false;
     }
 
     /// The files of `send` went to the worker: their notes as waiting stay until it
@@ -623,11 +627,18 @@ impl App {
     }
 
     /// After a pause of the worker, which holds only so many commands meanwhile and
-    /// drops what the app says of big uploads past them: says it again in full. Uploads
-    /// and files waiting their turn are noted again, only what the app still has stays
-    /// noted (`BigUploadCmd::Keep`), and a cancel not answered yet is asked again (one
-    /// answer is taken; a second finds the upload gone).
+    /// drops what the app says of big uploads past them: says it again in full. The
+    /// uploads a page cut off, once told of, are said to be told again (the worker keeps
+    /// them until then, and a page closed later would have them told twice). Uploads and
+    /// files waiting their turn are noted again, only what the app still has stays noted
+    /// (`BigUploadCmd::Keep`), and a cancel not answered yet is asked again (one answer is
+    /// taken; a second finds the upload gone).
     pub(super) fn renote_big_uploads(&self) {
+        // Saying it twice does no harm: what a start finds cut off is new, and comes with
+        // its own word to tell (`on_big_uploads_interrupted`), which this waits for again.
+        if self.big_uploads.told {
+            self.send_matrix(MatrixCmd::BigUpload(BigUploadCmd::Told));
+        }
         if !self.big_uploads.ever_noted() {
             return;
         }
@@ -1014,6 +1025,8 @@ impl App {
     ) {
         self.big_uploads.interrupted = interrupted;
         self.big_uploads.interrupted_more = more;
+        // Not told yet: until they are, the worker keeps them.
+        self.big_uploads.told = false;
         self.tell_interrupted_uploads();
     }
 
@@ -1077,7 +1090,8 @@ impl App {
 
     /// The user was told of the uploads a page cut off: the worker keeps them no longer
     /// (until now, a page closed before this has them told at the next start).
-    fn told_interrupted_uploads(&self) {
+    fn told_interrupted_uploads(&mut self) {
+        self.big_uploads.told = true;
         self.send_matrix(MatrixCmd::BigUpload(BigUploadCmd::Told));
     }
 
@@ -3172,6 +3186,51 @@ mod tests {
                 (3, Some("three.mp4".to_owned()))
             ]
         );
+    }
+
+    /// Once the uploads a page cut off are told of, every resume says so to the worker
+    /// again, in case the word was dropped while it was paused: they are told once. Not
+    /// before they are told of, and not after a logout. Before, a word dropped while the
+    /// worker was paused was never said again, and the next start told them again.
+    #[test]
+    fn the_word_that_uploads_cut_off_were_told_of_is_said_again_on_resume() {
+        let (mut app, mut receiver) = connected();
+        let said = |receiver: &mut UnboundedReceiver<MatrixCmd>| -> Vec<String> {
+            commands(receiver)
+                .iter()
+                .map(|command| format!("{command:?}"))
+                .collect()
+        };
+        let cut = vec![Interrupted {
+            room_id: "!a".to_owned(),
+            name: "film.mp4".to_owned(),
+            size: 5,
+            waiting: false,
+        }];
+        // No rooms to name yet: not told, and nothing to say on resume.
+        let rooms = std::mem::take(&mut app.rooms);
+        app.on_big_uploads_interrupted(cut.clone(), 0);
+        app.resume_sync();
+        assert_eq!(said(&mut receiver), ["ResumeSync"]);
+        app.rooms = rooms;
+        app.tell_interrupted_uploads();
+        assert_eq!(said(&mut receiver), ["BigUpload(Told)"]);
+        app.resume_sync();
+        assert_eq!(said(&mut receiver), ["ResumeSync", "BigUpload(Told)"]);
+        app.resume_sync();
+        assert_eq!(said(&mut receiver), ["ResumeSync", "BigUpload(Told)"]);
+        // A new start found more: not said until they are told of.
+        let rooms = std::mem::take(&mut app.rooms);
+        app.on_big_uploads_interrupted(cut, 0);
+        app.resume_sync();
+        assert_eq!(said(&mut receiver), ["ResumeSync"]);
+        app.rooms = rooms;
+        app.tell_interrupted_uploads();
+        assert_eq!(said(&mut receiver), ["BigUpload(Told)"]);
+        // A logout: what was told belongs to the session that ended.
+        app.big_uploads.clear();
+        app.resume_sync();
+        assert_eq!(said(&mut receiver), ["ResumeSync"]);
     }
 
     /// A file that was still waiting its turn when the page closed never started: it is
