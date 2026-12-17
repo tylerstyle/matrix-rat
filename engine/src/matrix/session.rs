@@ -397,12 +397,16 @@ fn put_caches_back(_: &OnDisk, paths: &Paths, aside: CachesAside, tried: bool) {
 }
 
 /// The longest the work on a store's folder waits for the store to be closed
-/// ([`until_closed`]): a session's end for its own stores, a restore for what its first
-/// try opened.
+/// ([`until_closed`]): a session's end for its own stores, a login for those of the
+/// session before, a restore for what its first try opened.
 const CLOSE_MOST: Duration = Duration::from_secs(5);
 
 /// How often [`until_closed`] looks again.
 const CLOSE_LOOK: Duration = Duration::from_millis(10);
+
+/// Said when a login finds the store of the session before still open.
+const STORE_STILL_OPEN: &str = "The local store of the session before is still in use; \
+     nothing was changed. Try again in a moment.";
 
 /// Whether a file in `dir` (below it, not `dir` itself) is open in this process; `None`
 /// where that cannot be told (without `/proc`, as off Linux, or without `dir`). A file
@@ -1256,6 +1260,13 @@ async fn commit_fresh_session<K: KeyringBackend>(
     let homeserver = mem_client.homeserver().to_string();
     let (auth, auth_session, target) = client_auth(&mem_client)?;
     drop(mem_client);
+
+    // The store of the session before is closed before anything changes ([`open_in`]):
+    // the end of that session closed it ([`close`]); whatever still holds it open would
+    // delete the journal of the new store made in its place.
+    if !until_closed(&paths.store_dir()).await {
+        bail!(STORE_STILL_OPEN);
+    }
 
     // The new passphrase, the old session, and where its store goes (with every name
     // taken, nothing is changed), with the name of an entry of its own for a passphrase
@@ -3197,6 +3208,34 @@ mod tests {
         for paths in [alone, paths] {
             let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
         }
+    }
+
+    /// A login sets no store aside that this process still has open: what holds it open
+    /// would delete the journal of the new store made in its place when it closes
+    /// (`open_in`). Nothing changes; once the store is closed the login goes on.
+    #[tokio::test]
+    async fn a_login_sets_no_store_aside_that_is_still_open() {
+        let paths = temp_paths("aside-still-open");
+        let keyring = TestKeyring::default();
+        let options = WorkerOptions::agent(SecretStoreMode::File);
+        let held = commit_fresh_session(&paths, logged_in("DEV1").await, &options, &keyring)
+            .await
+            .unwrap();
+        let session = std::fs::read(paths.session_file()).unwrap();
+        let err = commit_fresh_session(&paths, logged_in("DEV2").await, &options, &keyring)
+            .await
+            .err()
+            .expect("the login stops");
+        assert_eq!(format!("{err:#}"), STORE_STILL_OPEN);
+        assert!(set_aside_paths(&DISK, &paths).is_empty());
+        assert_eq!(std::fs::read(paths.session_file()).unwrap(), session);
+        end(&paths, held).await;
+        let next = commit_fresh_session(&paths, logged_in("DEV2").await, &options, &keyring)
+            .await
+            .unwrap();
+        end(&paths, next).await;
+        assert_eq!(set_aside_paths(&DISK, &paths).len(), 1);
+        let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
     }
 
     /// A restore sets no cache aside while a file in the store is open in this process,
