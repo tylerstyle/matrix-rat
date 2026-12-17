@@ -66,6 +66,11 @@ const SESSION_REFUSED: &str = "the server did not accept this session";
 /// The most of the server's answer to an upload that is read.
 #[cfg(any(target_family = "wasm", test))]
 const MAX_ANSWER: usize = 64 * 1024;
+/// How long the end of a session waits for an upload whose message is being handed to
+/// the send queue to learn whether it is in it: the store's write, a moment.
+const QUEUEING_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// How often that wait looks again.
+const QUEUEING_LOOK: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// What the app asks of a big upload.
 pub enum BigUploadCmd {
@@ -374,8 +379,22 @@ impl BigUploads {
     /// At the end of the session: every upload stops, nothing more is sent. Those not
     /// sent stay noted: the next start tells of them. One whose message is in the send
     /// queue already goes out: its note goes, also where its task, stopped now, had not
-    /// removed it yet.
+    /// removed it yet. One whose message is being handed to the send queue right now may
+    /// be in it already: it is given [`QUEUEING_WAIT`] to learn whether it is. What is
+    /// still being handed over then is stopped, and stays noted: if it reached the queue
+    /// all the same, it goes out at the next login and is told as not sent (the window
+    /// that remains, for a store that takes that long to write).
     pub async fn stop(&mut self) {
+        let handing = async {
+            while self
+                .running
+                .values()
+                .any(|running| matches!(running.control.step(), Step::Queueing { .. }))
+            {
+                rt::sleep(QUEUEING_LOOK).await;
+            }
+        };
+        let _ = rt::timeout(QUEUEING_WAIT, handing).await;
         let queued: Vec<u64> = self
             .running
             .iter()
@@ -2194,6 +2213,64 @@ mod tests {
                 .await;
         }
         uploads.stop().await;
+        let told: Vec<String> = take_interrupted(&client, &AtomicBool::default())
+            .await
+            .0
+            .into_iter()
+            .map(|cut| cut.name)
+            .collect();
+        assert_eq!(told, ["2.mp4"]);
+    }
+
+    /// At the end of the session, an upload whose message is being handed to the send
+    /// queue is given a moment to learn whether it is in it: one that is no longer
+    /// noted as under way. One that takes longer than the wait is stopped and stays
+    /// noted, and the end of the session waits no longer than that. Before, one being
+    /// handed over was stopped at once and stayed noted: told as not sent at the next
+    /// start, though the send queue sent it (attached again, it went twice).
+    #[tokio::test(start_paused = true)]
+    async fn an_upload_being_handed_to_the_send_queue_is_waited_for_at_the_end_of_the_session() {
+        let client = Client::builder()
+            .homeserver_url("http://127.0.0.1:1")
+            .build()
+            .await
+            .unwrap();
+        let (events, _answers) = tokio::sync::mpsc::unbounded_channel();
+        let mut uploads = BigUploads::new(client.clone(), events);
+        let mut controls = Vec::new();
+        for upload in [1, 2] {
+            let task = uploads.tasks.spawn(std::future::pending::<()>());
+            let control = Arc::new(Control::default());
+            assert!(control.begin_queueing());
+            controls.push(Arc::clone(&control));
+            uploads.running.insert(
+                upload,
+                Running {
+                    attempt: 1,
+                    task,
+                    control,
+                },
+            );
+            uploads
+                .under_way
+                .note(Noted {
+                    upload,
+                    room_id: "!room:localhost".into(),
+                    name: format!("{upload}.mp4"),
+                    size: 1,
+                    waiting: false,
+                })
+                .await;
+        }
+        // The first is in the send queue a moment later; the second never learns.
+        let first = Arc::clone(&controls[0]);
+        let _queued = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            assert_eq!(first.end(Ok(())), Some(BigUploadState::Sent));
+        });
+        let begun = tokio::time::Instant::now();
+        uploads.stop().await;
+        assert!(begun.elapsed() < QUEUEING_WAIT + std::time::Duration::from_millis(100));
         let told: Vec<String> = take_interrupted(&client, &AtomicBool::default())
             .await
             .0
