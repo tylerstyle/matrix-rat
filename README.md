@@ -840,13 +840,14 @@ There is no command that lists or removes profiles; a profile is its two folders
   without a logout (it expired, or another login is asked for). A file left by an earlier
   run is read before a quit replaces it, and what it holds is kept below this run's
   edits; one that cannot be read within 2 seconds is left as it is, and this run's drafts
-  are then not written. Once its drafts are back in the store the file is removed; if it cannot be, it
-  is renamed `pending-drafts.json.flushed`, or else emptied where it is, so it is never
-  applied twice. A damaged file is put aside next to it (`pending-drafts.json.damaged`);
-  a file written by a newer matrix-rat is left untouched. A file of another account is
-  kept while you are logged in as a different one, but a quit while disconnected that has
-  drafts of its own to write replaces it (the file holds one account). Logging out
-  removes it along with anything set aside or half-written.
+  are then not written. Once its drafts are back in the store the file is removed; if it
+  cannot be, it is renamed `pending-drafts.json.flushed`, or else emptied where it is, so
+  it is never applied twice. A damaged file is put aside next to it
+  (`pending-drafts.json.damaged`); a file written by a newer matrix-rat is left
+  untouched. A file of another account is kept while you are logged in as a different
+  one, but a quit while disconnected that has drafts of its own to write replaces it (the
+  file holds one account). Logging out removes it along with anything set aside or
+  half-written.
 - **Pasting a picture** (`Alt-I`, or "Paste picture from clipboard" in the command
   palette): a terminal pastes only text, so matrix-rat asks the desktop's clipboard tool
   for the picture: `wl-paste` from **wl-clipboard** on Wayland, else `xclip` on X11
