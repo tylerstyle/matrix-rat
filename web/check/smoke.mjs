@@ -16337,7 +16337,7 @@ if (only === "crash-note-panic") {
         firstStored === afterPanic.stored && firstStored === afterPanic.noteText &&
         afterPanic.overlayShown && afterPanic.overlayRole === "alert" &&
         afterPanic.recordedAttr === "1" && afterPanic.noteShown && afterPanic.hintShown &&
-        afterPanic.actionsShown && afterPanic.resetShown &&
+        afterPanic.actionsShown && !afterPanic.resetShown &&
         afterPanic.fieldHidden && afterPanic.secretVal === "" &&
         /^[0-9]+$/.test(afterPanic.crashLoop) &&
         afterPanic.noteText.startsWith("matrix-rat crash note\n") &&
@@ -16350,7 +16350,7 @@ if (only === "crash-note-panic") {
         afterClear.stored === null && afterClear.noteHidden && afterClear.hintHidden &&
         afterClear.actionsHidden && afterClear.resetHidden && afterClear.activeId === "overlay-link" &&
         sanitizedLogs.length === 1,
-        `trapped=${trapped.name}/${trapped2.name}, sameNote=${firstStored === afterPanic.stored}, fieldHidden=${afterPanic.fieldHidden}, secretEmpty=${afterPanic.secretVal === ""}, loop=${afterPanic.crashLoop}, logs=${sanitizedLogs.length}`);
+        `trapped=${trapped.name}/${trapped2.name}, sameNote=${firstStored === afterPanic.stored}, resetShown=${afterPanic.resetShown}, fieldHidden=${afterPanic.fieldHidden}, secretEmpty=${afterPanic.secretVal === ""}, loop=${afterPanic.crashLoop}, logs=${sanitizedLogs.length}`);
     }
   } finally {
     await page.close().catch(() => {});
