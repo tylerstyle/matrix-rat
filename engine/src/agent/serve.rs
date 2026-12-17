@@ -637,7 +637,7 @@ impl Hub {
             | MatrixEvent::TextQueued(_)
             | MatrixEvent::TextNotSent { .. }
             | MatrixEvent::BigUpload(_)
-            | MatrixEvent::BigUploadsInterrupted(_)
+            | MatrixEvent::BigUploadsInterrupted { .. }
             | MatrixEvent::RoomMembers { .. }
             | MatrixEvent::Manage(_)
             | MatrixEvent::SearchHistory(_)

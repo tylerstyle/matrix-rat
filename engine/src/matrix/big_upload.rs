@@ -23,7 +23,7 @@
 #[cfg(target_family = "wasm")]
 mod browser;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::sync::Arc;
 
@@ -355,8 +355,10 @@ impl BigUploads {
         self.under_way
             .noted
             .try_lock()
-            .map(|all| {
-                all.iter()
+            .map(|notes| {
+                notes
+                    .all
+                    .iter()
                     .map(|noted| (noted.upload, noted.name.clone()))
                     .collect()
             })
@@ -470,7 +472,10 @@ const UNDER_WAY: &[u8] = b"matrix-rat.big-uploads-under-way";
 /// The most uploads noted: a page sends one at a time, others (and files picked after
 /// them) waiting their turn. Well within [`MAX_NOTE_BYTES`], with the longest names.
 /// Past it, the oldest waiting one makes room; an upload that started never does.
+/// Those left out are counted.
 const MAX_NOTED: usize = 32;
+/// The most uploads counted past those noted.
+const MAX_UNNOTED: usize = 1024;
 /// The most of a file's name that is noted, in columns,
 const MAX_NOTED_NAME: usize = 200;
 /// and in bytes: characters that take no room would make a name of a few columns long.
@@ -515,7 +520,26 @@ impl std::fmt::Debug for Interrupted {
 #[derive(Clone)]
 struct UnderWay {
     client: Client,
-    noted: Arc<tokio::sync::Mutex<Vec<Noted>>>,
+    noted: Arc<tokio::sync::Mutex<Notes>>,
+}
+
+/// The uploads under way: those noted, and those past [`MAX_NOTED`], only counted.
+#[derive(Default)]
+struct Notes {
+    all: Vec<Noted>,
+    /// The numbers of those only counted (the oldest go past [`MAX_UNNOTED`]): one that
+    /// ends is counted no more.
+    unnoted: VecDeque<u64>,
+}
+
+impl Notes {
+    /// `upload` is under way, but not noted: it is counted.
+    fn left_out(&mut self, upload: u64) {
+        if self.unnoted.len() >= MAX_UNNOTED {
+            self.unnoted.pop_front();
+        }
+        self.unnoted.push_back(upload);
+    }
 }
 
 impl UnderWay {
@@ -532,27 +556,31 @@ impl UnderWay {
     }
 
     /// Each of `noted` is under way, in one write. Past [`MAX_NOTED`], the oldest file
-    /// waiting its turn makes room: an upload that started is the one most worth telling
-    /// of, and is never dropped for another. With nothing waiting to drop, the new one
-    /// is not noted.
+    /// waiting its turn makes room: an upload that started (or failed, to be tried
+    /// again) is the one most worth naming, and is never dropped for another. With
+    /// nothing waiting to drop, the new one is not noted. The one left out is counted
+    /// either way: the next start tells how many were not sent, not only those named.
     async fn note_all(&self, noted: Vec<Noted>) {
-        let mut all = self.noted.lock().await;
+        let mut notes = self.noted.lock().await;
         for noted in noted {
-            all.retain(|other| other.upload != noted.upload);
-            if all.len() >= MAX_NOTED {
-                match all.iter().position(|other| other.waiting) {
+            notes.all.retain(|other| other.upload != noted.upload);
+            notes.unnoted.retain(|other| *other != noted.upload);
+            if notes.all.len() >= MAX_NOTED {
+                match notes.all.iter().position(|other| other.waiting) {
                     Some(oldest) => {
-                        all.remove(oldest);
+                        let out = notes.all.remove(oldest);
+                        notes.left_out(out.upload);
                     }
                     None => {
-                        tracing::warn!("too many uploads under way: one is not noted");
+                        tracing::warn!("too many uploads under way: one is only counted");
+                        notes.left_out(noted.upload);
                         continue;
                     }
                 }
             }
-            all.push(noted);
+            notes.all.push(noted);
         }
-        self.write(&all).await;
+        self.write(&notes).await;
     }
 
     /// The upload numbered `upload` is no longer under way.
@@ -562,21 +590,22 @@ impl UnderWay {
 
     /// The uploads numbered `uploads` are no longer under way, in one write.
     async fn forget_all(&self, uploads: &[u64]) {
-        let mut all = self.noted.lock().await;
-        let before = all.len();
-        all.retain(|other| !uploads.contains(&other.upload));
-        if all.len() != before {
-            self.write(&all).await;
+        let mut notes = self.noted.lock().await;
+        let before = (notes.all.len(), notes.unnoted.len());
+        notes.all.retain(|other| !uploads.contains(&other.upload));
+        notes.unnoted.retain(|other| !uploads.contains(other));
+        if (notes.all.len(), notes.unnoted.len()) != before {
+            self.write(&notes).await;
         }
     }
 
-    async fn write(&self, all: &[Noted]) {
+    async fn write(&self, notes: &Notes) {
         let store = self.client.state_store();
-        let written = if all.is_empty() {
+        let written = if notes.all.is_empty() && notes.unnoted.is_empty() {
             store.remove_custom_value(UNDER_WAY).await.map(drop)
         } else {
             store
-                .set_custom_value(UNDER_WAY, encode(all))
+                .set_custom_value(UNDER_WAY, encode(&notes.all, notes.unnoted.len()))
                 .await
                 .map(drop)
         };
@@ -587,22 +616,24 @@ impl UnderWay {
 }
 
 /// The big uploads that were under way when this login's last page stopped (closed,
-/// killed, or the session ended): told once, then no more noted. At the start of a
-/// session, before any upload of its own begins.
-pub async fn take_interrupted(client: &Client) -> Vec<Interrupted> {
+/// killed, or the session ended), and how many more were (past those noted): told
+/// once, then no more noted. At the start of a session, before any upload of its own
+/// begins.
+pub async fn take_interrupted(client: &Client) -> (Vec<Interrupted>, usize) {
     let store = client.state_store();
     let bytes = match store.get_custom_value(UNDER_WAY).await {
         Ok(Some(bytes)) => bytes,
-        Ok(None) => return Vec::new(),
+        Ok(None) => return (Vec::new(), 0),
         Err(err) => {
             tracing::warn!(why = %logsafe::kind(&err), "could not read the big uploads under way");
-            return Vec::new();
+            return (Vec::new(), 0);
         }
     };
     if let Err(err) = store.remove_custom_value(UNDER_WAY).await {
         tracing::warn!(why = %logsafe::kind(&err), "could not clear the big uploads under way");
     }
-    decode(&bytes)
+    let (all, more) = decode(&bytes);
+    let interrupted = all
         .into_iter()
         .map(|noted| Interrupted {
             room_id: noted.room_id,
@@ -610,13 +641,27 @@ pub async fn take_interrupted(client: &Client) -> Vec<Interrupted> {
             size: noted.size,
             waiting: noted.waiting,
         })
-        .collect()
+        .collect();
+    (interrupted, more)
 }
 
-/// The note as it is stored: a line for each upload (JSON, which holds no line break
-/// of its own), so that what fits of a note too long to read whole can be read.
-fn encode(all: &[Noted]) -> Vec<u8> {
+/// How many uploads under way were not noted, as the note in the store says.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct More {
+    more: usize,
+}
+
+/// The note as it is stored: how many were left out (if any), then a line for each
+/// upload (JSON, which holds no line break of its own), so that what fits of a note too
+/// long to read whole can be read.
+fn encode(all: &[Noted], more: usize) -> Vec<u8> {
     let mut bytes = Vec::new();
+    if more > 0
+        && let Ok(line) = serde_json::to_vec(&More { more })
+    {
+        bytes.extend(line);
+        bytes.push(b'\n');
+    }
     for noted in all {
         // Of plain fields, into memory: it does not fail.
         if let Ok(line) = serde_json::to_vec(noted) {
@@ -628,20 +673,30 @@ fn encode(all: &[Noted]) -> Vec<u8> {
 }
 
 /// What a note in the store holds, as far as it is read: whole lines of its first
-/// [`MAX_NOTE_BYTES`], up to [`MAX_NOTED`] uploads. A line that is no note is passed
-/// over. Before, a note past the bytes read gave nothing at all.
-fn decode(bytes: &[u8]) -> Vec<Noted> {
+/// [`MAX_NOTE_BYTES`], up to [`MAX_NOTED`] uploads, and how many more there were (said
+/// so, past [`MAX_NOTED`], or past the bytes read: a line each). A line that is no note
+/// is passed over. Before, a note past the bytes read gave nothing at all.
+fn decode(bytes: &[u8]) -> (Vec<Noted>, usize) {
     let (read, rest) = bytes.split_at(bytes.len().min(MAX_NOTE_BYTES));
     let mut lines: Vec<&[u8]> = read.split(|byte| *byte == b'\n').collect();
     if !rest.is_empty() {
-        // Cut within its last line.
+        // Cut within its last line: that one is counted with the rest.
         lines.pop();
     }
-    lines
-        .into_iter()
-        .filter_map(|line| serde_json::from_slice::<Noted>(line).ok())
-        .take(MAX_NOTED)
-        .collect()
+    let mut all = Vec::new();
+    let mut more = rest.iter().filter(|byte| **byte == b'\n').count();
+    for line in lines {
+        if let Ok(noted) = serde_json::from_slice::<Noted>(line) {
+            if all.len() < MAX_NOTED {
+                all.push(noted);
+            } else {
+                more = more.saturating_add(1);
+            }
+        } else if let Ok(More { more: left_out }) = serde_json::from_slice(line) {
+            more = more.saturating_add(left_out);
+        }
+    }
+    (all, more.min(MAX_UNNOTED))
 }
 
 /// A [`BigUploadCmd::Start`], taken apart.
@@ -2034,6 +2089,7 @@ mod tests {
         uploads.stop().await;
         let told: Vec<String> = take_interrupted(&client)
             .await
+            .0
             .into_iter()
             .map(|cut| cut.name)
             .collect();
@@ -2205,11 +2261,12 @@ mod tests {
         ];
         client
             .state_store()
-            .set_custom_value(UNDER_WAY, encode(&all))
+            .set_custom_value(UNDER_WAY, encode(&all, 0))
             .await
             .unwrap();
         let told: Vec<String> = take_interrupted(&client)
             .await
+            .0
             .into_iter()
             .map(|cut| cut.name)
             .collect();
@@ -2244,15 +2301,17 @@ mod tests {
                 waiting: false,
             })
             .collect();
-        let bytes = encode(&all);
+        let bytes = encode(&all, 0);
         assert!(bytes.len() > MAX_NOTE_BYTES);
         client
             .state_store()
             .set_custom_value(UNDER_WAY, bytes)
             .await
             .unwrap();
-        let told = take_interrupted(&client).await;
+        let (told, more) = take_interrupted(&client).await;
         assert!((20..=21).contains(&told.len()), "{}", told.len());
+        // Those past what was read are counted.
+        assert_eq!(told.len() + more, 40);
         assert!(told[0].name.starts_with("0-x"), "{}", told[0].name);
         assert!(
             told.iter()
@@ -2300,6 +2359,7 @@ mod tests {
         );
         let told: Vec<(String, u64, bool)> = take_interrupted(&client)
             .await
+            .0
             .into_iter()
             .map(|cut| (cut.name, cut.size, cut.waiting))
             .collect();
@@ -2320,7 +2380,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let told = take_interrupted(&client).await;
+        let (told, _) = take_interrupted(&client).await;
         assert_eq!(
             (told[0].name.as_str(), told[0].waiting),
             ("film.mp4", false)
@@ -2328,11 +2388,13 @@ mod tests {
     }
 
     /// Past the most notes kept, the oldest file waiting its turn makes room, never an
-    /// upload that started: that one is the most worth telling of after a closed page.
-    /// With only started ones noted, a new note is not taken. Before, the oldest note
-    /// of all went, which was the upload under way.
+    /// upload that started: that one is the most worth naming after a closed page. With
+    /// only started ones noted, a new note is not taken. Each one left out is counted,
+    /// and the next start has the count (one that ends meanwhile is counted no more).
+    /// Before, the oldest note of all went, which was the upload under way, and the
+    /// next start told fewer files than were lost, as if that were all.
     #[tokio::test]
-    async fn a_started_uploads_note_is_never_dropped_for_another() {
+    async fn waiting_notes_make_room_first_and_those_left_out_are_counted() {
         let client = Client::builder()
             .homeserver_url("http://127.0.0.1:1")
             .build()
@@ -2350,7 +2412,7 @@ mod tests {
             under_way
                 .noted
                 .try_lock()
-                .map(|all| all.iter().map(|noted| noted.upload).collect())
+                .map(|notes| notes.all.iter().map(|noted| noted.upload).collect())
                 .unwrap_or_default()
         };
         // The upload under way first, two files waiting, then more uploads up to the most.
@@ -2378,6 +2440,13 @@ mod tests {
         assert_eq!(noted[0], 1);
         assert!(noted.contains(&102), "{noted:?}");
         assert!(!noted.contains(&103) && !noted.contains(&104), "{noted:?}");
+
+        // Left out: 2, 3, 103 and 104. One of them is put away, and is counted no more.
+        under_way.forget(3).await;
+        let (told, more) = take_interrupted(&client).await;
+        assert_eq!(told.len(), MAX_NOTED);
+        assert_eq!(told[0].name, "1.mp4");
+        assert_eq!(more, 3);
     }
 
     /// A big file sent through the worker into an encrypted room arrives as the SDK's

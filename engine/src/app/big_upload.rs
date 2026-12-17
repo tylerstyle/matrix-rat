@@ -158,6 +158,8 @@ pub(crate) struct BigUploads {
     /// Uploads a closed or killed page cut off, as the worker found them noted at the
     /// start: told once the rooms are listed.
     interrupted: Vec<Interrupted>,
+    /// How many more there were, past those the worker noted.
+    interrupted_more: usize,
     /// Files that waited behind a big upload and went to the worker: the numbers they
     /// are noted under, by send, until it answers (`App::on_big_upload_send_finished`).
     dispatched: HashMap<u64, Vec<u64>>,
@@ -170,7 +172,10 @@ impl std::fmt::Debug for BigUploads {
             .field("list", &self.list)
             .field("deferred", &self.deferred)
             .field("next", &self.next)
-            .field("interrupted", &self.interrupted.len())
+            .field(
+                "interrupted",
+                &self.interrupted.len().saturating_add(self.interrupted_more),
+            )
             .finish()
     }
 }
@@ -182,6 +187,7 @@ impl BigUploads {
         self.deferred.clear();
         // Those of the session that ended, not told yet, are not the next one's.
         self.interrupted.clear();
+        self.interrupted_more = 0;
         self.dispatched.clear();
     }
 
@@ -939,9 +945,15 @@ impl App {
     }
 
     /// At the start of a session: big uploads that a closed or killed page cut off, never
-    /// sent. Told once the rooms are listed, so that the room has its name.
-    pub(super) fn on_big_uploads_interrupted(&mut self, interrupted: Vec<Interrupted>) {
+    /// sent, and how many more there were. Told once the rooms are listed, so that the
+    /// room has its name.
+    pub(super) fn on_big_uploads_interrupted(
+        &mut self,
+        interrupted: Vec<Interrupted>,
+        more: usize,
+    ) {
         self.big_uploads.interrupted = interrupted;
+        self.big_uploads.interrupted_more = more;
         self.tell_interrupted_uploads();
     }
 
@@ -952,7 +964,16 @@ impl App {
             return;
         }
         let interrupted = std::mem::take(&mut self.big_uploads.interrupted);
+        let more = std::mem::take(&mut self.big_uploads.interrupted_more);
+        // Those past what the worker noted count too, though they are not named.
+        let total = interrupted.len().saturating_add(more);
         let Some(first) = interrupted.first() else {
+            if total > 0 {
+                self.show_toast(format!(
+                    "{total} files were not sent (uploads cut off, or waiting their turn). \
+                     Attach them again"
+                ));
+            }
             return;
         };
         let what = format!("{} ({})", first.name, human_size(first.size));
@@ -964,22 +985,28 @@ impl App {
             .unwrap_or_default();
         // A file that was waiting its turn never started: it did not "not finish".
         let waited = interrupted.iter().filter(|cut| cut.waiting).count();
-        self.show_toast(match (interrupted.len(), waited) {
-            (1, 0) => {
+        // Of those only counted, it is not known whether they started: told as a mix.
+        let (started, waited) = if more > 0 {
+            (true, true)
+        } else {
+            (waited < interrupted.len(), waited > 0)
+        };
+        self.show_toast(match (total, started, waited) {
+            (1, true, false) => {
                 format!("An upload did not finish and was not sent: {what}{place}. Attach it again")
             }
-            (1, _) => {
+            (1, _, _) => {
                 format!("A file waiting to be sent was not sent: {what}{place}. Attach it again")
             }
-            (n, 0) => format!(
+            (n, true, false) => format!(
                 "{n} uploads did not finish and were not sent, {what}{place} among them. Attach \
                  them again"
             ),
-            (n, waited) if waited == n => format!(
+            (n, false, _) => format!(
                 "{n} files waiting to be sent were not sent, {what}{place} among them. Attach \
                  them again"
             ),
-            (n, _) => format!(
+            (n, true, true) => format!(
                 "{n} files were not sent (uploads cut off, or waiting their turn), {what}{place} \
                  among them. Attach them again"
             ),
@@ -2914,9 +2941,10 @@ mod tests {
             size: 3 * 1024 * 1024 * 1024,
             waiting: false,
         };
-        app.on_matrix(MatrixEvent::BigUploadsInterrupted(vec![cut_off(
-            "holiday.mp4",
-        )]));
+        app.on_matrix(MatrixEvent::BigUploadsInterrupted {
+            uploads: vec![cut_off("holiday.mp4")],
+            more: 0,
+        });
         // No rooms yet: it waits for them.
         assert_eq!(toast(&app), "");
         let mut listed = crate::matrix::RoomSummary {
@@ -2954,14 +2982,36 @@ mod tests {
         assert_eq!(toast(&app), "");
 
         // Several: how many, and the first.
-        app.on_matrix(MatrixEvent::BigUploadsInterrupted(vec![
-            cut_off("one.mp4"),
-            cut_off("two.mp4"),
-        ]));
+        app.on_matrix(MatrixEvent::BigUploadsInterrupted {
+            uploads: vec![cut_off("one.mp4"), cut_off("two.mp4")],
+            more: 0,
+        });
         assert!(
             toast(&app).starts_with("2 uploads did not finish and were not sent, one.mp4 ("),
             "{}",
             toast(&app)
+        );
+
+        // More than were noted: all of them are counted, the first named.
+        app.on_matrix(MatrixEvent::BigUploadsInterrupted {
+            uploads: vec![cut_off("one.mp4"), cut_off("two.mp4")],
+            more: 5,
+        });
+        assert!(
+            toast(&app).starts_with(
+                "7 files were not sent (uploads cut off, or waiting their turn), one.mp4 ("
+            ),
+            "{}",
+            toast(&app)
+        );
+        // Only counted, none named.
+        app.on_matrix(MatrixEvent::BigUploadsInterrupted {
+            uploads: Vec::new(),
+            more: 3,
+        });
+        assert_eq!(
+            toast(&app),
+            "3 files were not sent (uploads cut off, or waiting their turn). Attach them again"
         );
     }
 
@@ -2977,7 +3027,7 @@ mod tests {
             size: 5,
             waiting,
         };
-        app.on_big_uploads_interrupted(vec![cut("photo.png", true)]);
+        app.on_big_uploads_interrupted(vec![cut("photo.png", true)], 0);
         assert_eq!(
             toast(&app),
             format!(
@@ -2985,13 +3035,13 @@ mod tests {
                 human_size(5)
             )
         );
-        app.on_big_uploads_interrupted(vec![cut("one.png", true), cut("two.png", true)]);
+        app.on_big_uploads_interrupted(vec![cut("one.png", true), cut("two.png", true)], 0);
         assert!(
             toast(&app).starts_with("2 files waiting to be sent were not sent, one.png ("),
             "{}",
             toast(&app)
         );
-        app.on_big_uploads_interrupted(vec![cut("film.mp4", false), cut("two.png", true)]);
+        app.on_big_uploads_interrupted(vec![cut("film.mp4", false), cut("two.png", true)], 0);
         assert!(
             toast(&app).starts_with(
                 "2 files were not sent (uploads cut off, or waiting their turn), film.mp4 ("
@@ -2999,7 +3049,7 @@ mod tests {
             "{}",
             toast(&app)
         );
-        app.on_big_uploads_interrupted(vec![cut("film.mp4", false)]);
+        app.on_big_uploads_interrupted(vec![cut("film.mp4", false)], 0);
         assert!(
             toast(&app).starts_with("An upload did not finish and was not sent: film.mp4 ("),
             "{}",

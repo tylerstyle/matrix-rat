@@ -6315,8 +6315,8 @@ impl App {
                 self.draft_not_sent(drafts::Hand::Text(send), &reason);
             }
             MatrixEvent::BigUpload(update) => self.on_big_upload(update),
-            MatrixEvent::BigUploadsInterrupted(interrupted) => {
-                self.on_big_uploads_interrupted(interrupted);
+            MatrixEvent::BigUploadsInterrupted { uploads, more } => {
+                self.on_big_uploads_interrupted(uploads, more);
             }
             MatrixEvent::RoomMembers {
                 room_id,

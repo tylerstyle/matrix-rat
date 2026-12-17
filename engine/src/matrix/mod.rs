@@ -1331,8 +1331,11 @@ pub enum MatrixEvent {
     BigUpload(BigUploadUpdate),
     /// At the start of a session: big uploads that were under way when the last page of
     /// this login stopped (closed, killed, or its session ended), and so were never
-    /// sent. Told once.
-    BigUploadsInterrupted(Vec<Interrupted>),
+    /// sent, and how many more were (past those noted). Told once.
+    BigUploadsInterrupted {
+        uploads: Vec<Interrupted>,
+        more: usize,
+    },
     /// Joined members and `@room` permission for a room, used for `@` completions.
     /// The members come in the order of their names (see `App::on_room_members`).
     RoomMembers {
@@ -1716,9 +1719,12 @@ impl MatrixEvent {
             // A failure's reason may be the server's words: its `Debug` leaves it out.
             Self::BigUpload(update) => ("BigUpload", vec![Some(format!("{update:?}"))]),
             // The rooms and the names are the user's.
-            Self::BigUploadsInterrupted(interrupted) => (
+            Self::BigUploadsInterrupted { uploads, more } => (
                 "BigUploadsInterrupted",
-                vec![Some(format!("{} uploads", interrupted.len()))],
+                vec![Some(format!(
+                    "{} uploads",
+                    uploads.len().saturating_add(*more)
+                ))],
             ),
             // Member display names and user ids are omitted from the log.
             Self::RoomMembers {
@@ -3017,9 +3023,9 @@ impl Worker {
         ));
         // Big uploads a closed or killed page cut off: told once, before an upload of
         // this session's own begins.
-        let interrupted = big_upload::take_interrupted(client).await;
-        if !interrupted.is_empty() {
-            self.emit(MatrixEvent::BigUploadsInterrupted(interrupted));
+        let (uploads, more) = big_upload::take_interrupted(client).await;
+        if !uploads.is_empty() || more > 0 {
+            self.emit(MatrixEvent::BigUploadsInterrupted { uploads, more });
         }
         let mut timelines = rooms::Timelines::new(
             client.clone(),
@@ -5295,13 +5301,16 @@ mod tests {
         };
         assert_eq!(format!("{event:?}"), "FilesPartlySent(from 1)");
         // Big uploads cut off: how many, never the room or the name.
-        let event = MatrixEvent::BigUploadsInterrupted(vec![Interrupted {
-            room_id: "!room:example.org".into(),
-            name: "secret plans.mp4".into(),
-            size: 5,
-            waiting: false,
-        }]);
-        assert_eq!(format!("{event:?}"), "BigUploadsInterrupted(1 uploads)");
+        let event = MatrixEvent::BigUploadsInterrupted {
+            uploads: vec![Interrupted {
+                room_id: "!room:example.org".into(),
+                name: "secret plans.mp4".into(),
+                size: 5,
+                waiting: false,
+            }],
+            more: 2,
+        };
+        assert_eq!(format!("{event:?}"), "BigUploadsInterrupted(3 uploads)");
         let bridges_ev = MatrixEvent::RoomBridges {
             room_id: "!room:example.org".into(),
             networks: vec!["Signal".into()],

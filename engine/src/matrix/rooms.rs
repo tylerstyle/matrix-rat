@@ -8200,14 +8200,15 @@ mod tests {
         drop(timelines);
 
         // The next start: what did not go, by room, name and size; then nothing more.
-        let told = take_interrupted(&client).await;
+        let (told, more) = take_interrupted(&client).await;
+        assert_eq!(more, 0);
         assert_eq!(
             told.iter()
                 .map(|cut| (cut.room_id.as_str(), cut.name.as_str(), cut.size))
                 .collect::<Vec<_>>(),
             [(ROOM, "two.pdf", 1000), (ROOM, "four.pdf", 1000)]
         );
-        assert!(take_interrupted(&client).await.is_empty());
+        assert!(take_interrupted(&client).await.0.is_empty());
     }
 
     /// A big upload is noted as under way before the worker takes its next command (a
