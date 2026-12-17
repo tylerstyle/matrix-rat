@@ -1267,21 +1267,16 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
         } else {
             Duration::from_secs(3)
         };
-        wait_for_text_answers(&mut app, &mut events, TEXT_ANSWER_WAIT).await;
+        wait_for_text_answers(&mut app, &mut held_events, &mut events, TEXT_ANSWER_WAIT).await;
         // The worker takes commands in order: the draft is written before it stops.
         app.shut_down_worker();
         // Close every command sender so the worker also sees the channel end.
         drop(matrix);
-        let drained = async {
-            while let Some(event) = events.recv().await {
-                // A logout that ends while the app closes still takes along what the
-                // account kept here.
-                if matches!(event, MatrixEvent::LoggedOut) {
-                    app.on_matrix(event);
-                }
-            }
-        };
-        let _ = rt::timeout(wait, drained).await;
+        let _ = rt::timeout(
+            wait,
+            drain_at_close(&mut app, &mut held_events, &mut events),
+        )
+        .await;
     }
     drop(app);
     crate::audio::remove_leftovers(&paths.audio_dir());
@@ -1314,21 +1309,38 @@ async fn save_draft_after_panic(
 /// At quit: a message sent a moment ago is still the stored draft until the worker says
 /// the send queue holds it. Its answer is waited for, up to `wait`, so that the draft is
 /// removed if it went (it would come back at the next start), and written again with
-/// the text if it did not.
+/// the text if it did not. What the worker said already and was held (while the
+/// external editor had the terminal, or past a batch's budget) comes first: the answer
+/// may be among it.
 async fn wait_for_text_answers(
     app: &mut App,
+    held: &mut external_editor::HeldEvents,
     events: &mut tokio::sync::mpsc::UnboundedReceiver<MatrixEvent>,
     wait: Duration,
 ) {
     let answered = async {
         while app.texts_out() {
-            match events.recv().await {
+            match external_editor::next_matrix_event(held, Some(&mut *events)).await {
                 Some(event) => app.on_matrix(event),
                 None => break,
             }
         }
     };
     let _ = rt::timeout(wait, answered).await;
+}
+
+/// Once the worker was told to stop: what it says until it has, held events first. A
+/// logout that ends while the app closes still takes along what the account kept here.
+async fn drain_at_close(
+    app: &mut App,
+    held: &mut external_editor::HeldEvents,
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<MatrixEvent>,
+) {
+    while let Some(event) = external_editor::next_matrix_event(held, Some(&mut *events)).await {
+        if matches!(event, MatrixEvent::LoggedOut) {
+            app.on_matrix(event);
+        }
+    }
 }
 
 async fn wait_deadline(deadline: Option<Instant>) {
@@ -2169,16 +2181,48 @@ mod tests {
         worker
             .send(MatrixEvent::TextQueued(sent.expect("the message")))
             .unwrap();
-        super::wait_for_text_answers(&mut app, &mut events, Duration::from_secs(5)).await;
+        let mut held = super::external_editor::HeldEvents::default();
+        super::wait_for_text_answers(&mut app, &mut held, &mut events, Duration::from_secs(5))
+            .await;
         assert!(!app.texts_out());
         assert_eq!(drafts_saved(&mut commands).1, [String::new()]);
 
         // No answer: the wait ends, and nothing is cleared.
         send_text(&mut app, "again");
-        let _ = drafts_saved(&mut commands);
-        super::wait_for_text_answers(&mut app, &mut events, Duration::from_millis(50)).await;
+        let (again, _) = drafts_saved(&mut commands);
+        super::wait_for_text_answers(&mut app, &mut held, &mut events, Duration::from_millis(50))
+            .await;
         assert!(app.texts_out());
         assert!(drafts_saved(&mut commands).1.is_empty());
+
+        // The answer was held already (it came while the external editor had the
+        // terminal): taken from there at once. Before, it was waited for in vain.
+        held.push(MatrixEvent::TextQueued(again.expect("the message")));
+        super::wait_for_text_answers(&mut app, &mut held, &mut events, Duration::from_secs(1))
+            .await;
+        assert!(!app.texts_out());
+        assert_eq!(drafts_saved(&mut commands).1, [String::new()]);
+    }
+
+    /// A logout held when the app closes (it came while the external editor had the
+    /// terminal) is still carried out, after which what the worker says is read on.
+    /// Before, only the channel was read, and the held logout was lost.
+    #[tokio::test]
+    async fn a_held_logout_is_carried_out_at_close() {
+        use crate::app::App;
+        use crate::matrix::MatrixEvent;
+
+        let mut app = App::demo();
+        // A selection in the composer is one of the things a logout lets go of.
+        app.composer.insert("words");
+        app.composer.set_selection(Some((0, 5)));
+        let mut held = super::external_editor::HeldEvents::default();
+        held.push(MatrixEvent::LoggedOut);
+        let (worker, mut events) = tokio::sync::mpsc::unbounded_channel::<MatrixEvent>();
+        drop(worker);
+        super::drain_at_close(&mut app, &mut held, &mut events).await;
+        assert_eq!(app.composer.selection(), None);
+        assert!(held.is_empty());
     }
 
     #[test]
