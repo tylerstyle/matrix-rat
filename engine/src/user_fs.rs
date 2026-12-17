@@ -293,7 +293,7 @@ pub(crate) fn read_mount_points() -> Vec<MountEntry> {
 }
 
 /// Normalizes a path purely lexically (resolving `.` and `..` without touching the disk).
-fn normalize_lexical(path: &Path) -> PathBuf {
+pub(crate) fn normalize_lexical(path: &Path) -> PathBuf {
     let full = if path.is_absolute() {
         path.to_path_buf()
     } else if let Ok(cwd) = std::env::current_dir() {

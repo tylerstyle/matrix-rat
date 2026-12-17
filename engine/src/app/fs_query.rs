@@ -305,6 +305,16 @@ pub(super) enum FsReplyKind {
         )
     )]
     Busy,
+    /// The file is still being read by an earlier query of this kind, whose file opened
+    /// (an avatar's): it is not read a second time beside it.
+    #[cfg_attr(
+        target_family = "wasm",
+        expect(
+            dead_code,
+            reason = "only constructed by the native detached-thread runner"
+        )
+    )]
+    StillReading,
 }
 
 impl FsReplyKind {
@@ -325,6 +335,7 @@ impl FsReplyKind {
             Self::Failed => "Failed",
             Self::Hung => "Hung",
             Self::Busy => "Busy",
+            Self::StillReading => "StillReading",
         }
     }
 }
@@ -365,6 +376,21 @@ impl FsReply {
             id,
             kind: FsReplyKind::Busy,
         }
+    }
+
+    /// Immediate reply sent by the shell when an earlier query of this kind still reads
+    /// the same file after it opened, so a file whose read hangs holds one slot only.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn still_reading(id: u64) -> Self {
+        Self {
+            id,
+            kind: FsReplyKind::StillReading,
+        }
+    }
+
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(crate) fn is_still_reading(&self) -> bool {
+        matches!(self.kind, FsReplyKind::StillReading)
     }
 
     #[cfg(all(test, not(target_family = "wasm")))]
@@ -1078,6 +1104,9 @@ impl App {
             FsReplyKind::Failed => self.handle_failed_fs_query(reply.id, FsFailureKind::Failed),
             FsReplyKind::Hung => self.handle_failed_fs_query(reply.id, FsFailureKind::Hung),
             FsReplyKind::Busy => self.handle_failed_fs_query(reply.id, FsFailureKind::Busy),
+            FsReplyKind::StillReading => {
+                self.handle_failed_fs_query(reply.id, FsFailureKind::StillReading);
+            }
         }
     }
 
@@ -1304,16 +1333,20 @@ impl App {
         const BUSY_TOAST: &str = "All disk checks are busy with slow folders; try again or restart";
         const BUSY_MODAL: &str =
             "All disk checks are busy with slow folders; try again or restart.";
+        const READING_TOAST: &str = "Still reading that file; try again later or restart";
+        const READING_MODAL: &str = "Still reading that file; try again later or restart.";
 
         let msg_toast = |fallback: &'static str| match kind {
             FsFailureKind::Failed => fallback,
             FsFailureKind::Hung => HUNG_TOAST,
             FsFailureKind::Busy => BUSY_TOAST,
+            FsFailureKind::StillReading => READING_TOAST,
         };
         let msg_modal = |fallback: &'static str| match kind {
             FsFailureKind::Failed => fallback,
             FsFailureKind::Hung => HUNG_MODAL,
             FsFailureKind::Busy => BUSY_MODAL,
+            FsFailureKind::StillReading => READING_MODAL,
         };
 
         if self
@@ -1465,6 +1498,7 @@ enum FsFailureKind {
     Failed,
     Hung,
     Busy,
+    StillReading,
 }
 
 #[cfg(test)]
@@ -2279,6 +2313,34 @@ mod tests {
             None => eprintln!("skipped the count: without /proc this thread's reads are not told"),
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A picture whose earlier read still runs is refused with its own words in the
+    /// form, which say what frees it.
+    #[test]
+    fn an_avatar_refused_while_its_file_is_still_read_says_so_in_the_form() {
+        let (mut app, mut cmds) = live_app();
+        while cmds.try_recv().is_ok() {}
+        let mut popup = OwnProfilePopup::new(Some("@alice:x".to_owned()), None);
+        popup.avatar_path.set("/mnt/slow-share/photos/me.jpg");
+        app.open_modal(Modal::OwnProfile(popup));
+        app.click_own_profile_slot(OwnProfilePopup::SET_AVATAR);
+        let query = app.take_fs_queries().into_iter().next().unwrap();
+
+        app.on_fs_reply(FsReply::still_reading(query.id));
+
+        let Some(Modal::OwnProfile(form)) = &app.modal else {
+            panic!("expected the profile form");
+        };
+        assert_eq!(form.busy, None);
+        assert_eq!(
+            form.error.as_deref(),
+            Some("Still reading that file; try again later or restart.")
+        );
+        assert!(
+            cmds.try_recv().is_err(),
+            "nothing is sent for a refused picture"
+        );
     }
 
     /// Dropped-path paste keeps the pasted text intact and shows a visible toast on
