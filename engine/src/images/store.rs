@@ -422,6 +422,8 @@ struct Small {
     used: u64,
     /// How many fetches failed in a row.
     failures: u32,
+    /// How many browser downscale decode timeouts happened for this avatar in this session.
+    timeouts: u32,
 }
 
 impl Small {
@@ -586,18 +588,25 @@ fn needs_browser_avatar_reencode(bytes: &[u8], mime: &str, original: (u32, u32))
         || (mime == "image/png" && super::is_animated_png(bytes))
 }
 
-/// Why a browser [`OsRequest::DownscaleAvatar`] job did not produce PNG bytes (`R3-2`).
+/// Why a browser [`OsRequest::DownscaleAvatar`] job did not produce PNG bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AvatarScaleError {
-    /// Queue full, transient borrow/Blob contention, or job timeout: keep the avatar
-    /// retryable with exponential backoff instead of permanently failing it for the session.
+    /// Queue full, transient borrow, Blob, or canvas contention: retry with exponential
+    /// backoff without a per-session cap.
     RetryLater,
-    /// Permanent decode or canvas encode failure on the bytes themselves.
+    /// Downscale decode timed out: retry with exponential backoff up to
+    /// [`AVATAR_TIMEOUT_RETRIES_MAX`] attempts per session, then mark the avatar failed
+    /// so a permanently hanging decode cannot monopolize the single downscale slot.
+    TimedOut,
+    /// Permanent decode failure on the bytes themselves.
     Failed,
 }
 
-/// Retry pause for an inline picture whose download hit [`crate::matrix::BUSY_DOWNLOAD`]
-/// (`R3-1`).
+/// Maximum consecutive downscale decode timeouts per avatar before marking it failed
+/// for the rest of the session.
+const AVATAR_TIMEOUT_RETRIES_MAX: u32 = 3;
+
+/// Retry pause for an inline picture whose download hit [`crate::matrix::BUSY_DOWNLOAD`].
 const BUSY_PICTURE_RETRY_DELAY: Duration = Duration::from_secs(10);
 
 enum SmallState {
@@ -609,11 +618,12 @@ enum SmallState {
     Failed {
         retry_at: Instant,
     },
-    /// Browser avatar whose downscale job hit queue overflow or job timeout (`R3-2`):
-    /// shows the coloured tile until `retry_at`, then automatically requests again with
-    /// exponential backoff (`retry_wait`).
+    /// Browser avatar whose downscale job hit queue overflow or decode timeout: shows the
+    /// coloured tile until `retry_at`, then automatically requests again with exponential
+    /// backoff. Once `tick()` wakes the frame for a due deadline it sets `retry_at = None`
+    /// so an off-screen avatar never causes repeated idle redraws.
     RetryLater {
-        retry_at: Instant,
+        retry_at: Option<Instant>,
     },
     Ready {
         pixels: Pixels,
@@ -715,8 +725,9 @@ pub struct ImageStore {
     /// Browser bitmap IDs to `.close()` and drop via `OsRequest::ReleaseImages`.
     released_bitmaps: Vec<u64>,
     /// Per-picture retry deadlines for inline pictures that hit
-    /// [`crate::matrix::BUSY_DOWNLOAD`] (`R3-1`).
-    busy_picture_retries: HashMap<String, Instant>,
+    /// [`crate::matrix::BUSY_DOWNLOAD`]. `None` means the deadline already fired its
+    /// one-shot redraw wake in `tick()` and awaits the next on-screen `request()`.
+    busy_picture_retries: HashMap<String, Option<Instant>>,
     /// Queued browser bitmap `DecodeImage` / `SampleBitmapRgba` requests.
     bitmap_requests: Vec<OsRequest>,
 }
@@ -1070,11 +1081,19 @@ impl ImageStore {
                 }
             }
         }
-        if self.avatars.values().any(
-            |small| matches!(small.state, SmallState::RetryLater { retry_at } if retry_at <= now),
-        ) || self.busy_picture_retries.values().any(|&at| at <= now)
-        {
-            retry_due = true;
+        for small in self.avatars.values_mut() {
+            if let SmallState::RetryLater { retry_at } = &mut small.state
+                && retry_at.is_some_and(|at| at <= now)
+            {
+                *retry_at = None;
+                retry_due = true;
+            }
+        }
+        for retry_at in self.busy_picture_retries.values_mut() {
+            if retry_at.is_some_and(|at| at <= now) {
+                *retry_at = None;
+                retry_due = true;
+            }
         }
         self.animating || retry_due
     }
@@ -1101,7 +1120,7 @@ impl ImageStore {
                     if self
                         .busy_picture_retries
                         .get(&info.key)
-                        .is_some_and(|&at| Instant::now() >= at)
+                        .is_some_and(|retry_at| retry_at.is_none_or(|at| Instant::now() >= at))
                     {
                         self.busy_picture_retries.remove(&info.key);
                     } else {
@@ -1333,7 +1352,9 @@ impl ImageStore {
         let wanted = match self.avatars.get(url).map(|avatar| &avatar.state) {
             None => true,
             Some(SmallState::Loading { since }) => since.elapsed() >= REQUEST_TIMEOUT,
-            Some(SmallState::RetryLater { retry_at }) => Instant::now() >= *retry_at,
+            Some(SmallState::RetryLater { retry_at }) => {
+                retry_at.is_none_or(|at| Instant::now() >= at)
+            }
             Some(
                 SmallState::Failed { .. }
                 | SmallState::Ready { .. }
@@ -1341,10 +1362,10 @@ impl ImageStore {
             ) => false,
         };
         if wanted {
-            let failures = self
+            let (failures, timeouts) = self
                 .avatars
                 .get(url)
-                .map_or(0, |existing| existing.failures);
+                .map_or((0, 0), |existing| (existing.failures, existing.timeouts));
             self.avatars.insert(
                 url.to_owned(),
                 Small {
@@ -1353,6 +1374,7 @@ impl ImageStore {
                     },
                     used: self.frame,
                     failures,
+                    timeouts,
                 },
             );
             self.avatar_requests.push(url.to_owned());
@@ -1663,7 +1685,7 @@ impl ImageStore {
         if let Some(avatar) = self.avatars.get_mut(url)
             && let SmallState::RetryLater { retry_at } = &mut avatar.state
         {
-            *retry_at = Instant::now() - Duration::from_millis(1);
+            *retry_at = Some(Instant::now() - Duration::from_millis(1));
         }
     }
 
@@ -1988,6 +2010,7 @@ impl ImageStore {
             return;
         }
         avatar.failures = 0;
+        avatar.timeouts = 0;
         let id = self.next_avatar_id;
         self.next_avatar_id = self.next_avatar_id.wrapping_add(1).max(1);
         avatar.state = SmallState::BrowserReady { id };
@@ -2014,6 +2037,7 @@ impl ImageStore {
         match result {
             Ok((bytes, mime)) if !bytes.is_empty() => {
                 avatar.failures = 0;
+                avatar.timeouts = 0;
                 let avatar_id = self.next_avatar_id;
                 self.next_avatar_id = self.next_avatar_id.wrapping_add(1).max(1);
                 avatar.state = SmallState::BrowserReady { id: avatar_id };
@@ -2024,8 +2048,20 @@ impl ImageStore {
             Err(AvatarScaleError::RetryLater) => {
                 avatar.failures = avatar.failures.saturating_add(1);
                 avatar.state = SmallState::RetryLater {
-                    retry_at: Instant::now() + browser_avatar_retry_wait(avatar.failures),
+                    retry_at: Some(Instant::now() + browser_avatar_retry_wait(avatar.failures)),
                 };
+                true
+            }
+            Err(AvatarScaleError::TimedOut) => {
+                avatar.timeouts = avatar.timeouts.saturating_add(1);
+                avatar.failures = avatar.failures.saturating_add(1);
+                if avatar.timeouts >= AVATAR_TIMEOUT_RETRIES_MAX {
+                    avatar.fail();
+                } else {
+                    avatar.state = SmallState::RetryLater {
+                        retry_at: Some(Instant::now() + browser_avatar_retry_wait(avatar.failures)),
+                    };
+                }
                 true
             }
             Ok(_) | Err(AvatarScaleError::Failed) => {
@@ -2154,6 +2190,7 @@ impl ImageStore {
                     },
                     used: frame,
                     failures: 0,
+                    timeouts: 0,
                 },
             );
             self.emote_requests.push(url.to_owned());
@@ -2305,8 +2342,10 @@ impl ImageStore {
             }
             Err(reason) => {
                 if reason == crate::matrix::BUSY_DOWNLOAD {
-                    self.busy_picture_retries
-                        .insert(key.to_owned(), Instant::now() + BUSY_PICTURE_RETRY_DELAY);
+                    self.busy_picture_retries.insert(
+                        key.to_owned(),
+                        Some(Instant::now() + BUSY_PICTURE_RETRY_DELAY),
+                    );
                 } else {
                     self.busy_picture_retries.remove(key);
                 }
@@ -3884,6 +3923,7 @@ mod tests {
                     },
                     used: 0,
                     failures: 1,
+                    timeouts: 0,
                 },
             );
         }
@@ -5098,6 +5138,7 @@ mod tests {
                 },
                 used: store.frame,
                 failures: 0,
+                timeouts: 0,
             },
         );
         let _ = store.take_os_requests();
@@ -5530,45 +5571,115 @@ mod tests {
         let _ = store.place_avatar(url, Rect::new(2, 1, 2, 1), 0, 1, AvatarKind::Room, false);
         assert!(store.take_avatar_requests().is_empty());
 
-        // Expire the retry deadline: `tick()` requests a redraw and the next placement
-        // re-requests the avatar while keeping `failures` so a second overflow backs off longer.
+        // Expire the retry deadline while the avatar stays off screen: `tick()` wakes
+        // exactly ONCE (edge-triggered) so an off-screen avatar does not redraw 4x/s,
+        // and the later placement still consumes the due retry and re-requests it.
         let first_wait = match store.avatars.get(url).unwrap().state {
-            SmallState::RetryLater { retry_at } => {
-                retry_at.saturating_duration_since(Instant::now())
+            SmallState::RetryLater { retry_at: Some(at) } => {
+                at.saturating_duration_since(Instant::now())
             }
-            _ => panic!("expected SmallState::RetryLater"),
+            _ => panic!("expected SmallState::RetryLater with deadline"),
         };
         store.avatars.get_mut(url).unwrap().state = SmallState::RetryLater {
-            retry_at: Instant::now() - Duration::from_millis(1),
+            retry_at: Some(Instant::now() - Duration::from_millis(1)),
         };
         assert!(
             store.tick(),
-            "elapsed avatar RetryLater must request redraw"
+            "elapsed avatar RetryLater must request one redraw"
+        );
+        assert!(
+            !store.tick(),
+            "off-screen elapsed avatar RetryLater must not keep waking subsequent ticks"
         );
         store.begin_frame();
         let _ = store.place_avatar(url, Rect::new(2, 1, 2, 1), 0, 1, AvatarKind::Room, false);
         assert_eq!(
             store.take_avatar_requests(),
             vec![url.to_owned()],
-            "overflow/timeout avatar must be requested again after backoff"
+            "overflow avatar must be requested again after backoff"
         );
 
-        // Second overflow backs off longer (`failures` preserved, ~2 s vs ~1 s).
+        // Second overflow backs off longer (`failures` preserved, ~2 s vs ~1 s), and
+        // overflow retries remain uncapped even past `AVATAR_TIMEOUT_RETRIES_MAX`.
         store.on_avatar_bytes(url, vec![0xBB; 128], "image/gif", (96, 96));
         let [OsRequest::DownscaleAvatar { id: id2, .. }] = store.take_os_requests()[..] else {
             panic!("expected second DownscaleAvatar");
         };
         assert!(store.on_browser_avatar_scaled(id2, Err(AvatarScaleError::RetryLater)));
         let second_wait = match store.avatars.get(url).unwrap().state {
-            SmallState::RetryLater { retry_at } => {
-                retry_at.saturating_duration_since(Instant::now())
+            SmallState::RetryLater { retry_at: Some(at) } => {
+                at.saturating_duration_since(Instant::now())
             }
-            _ => panic!("expected second SmallState::RetryLater"),
+            _ => panic!("expected second SmallState::RetryLater with deadline"),
         };
         assert!(
             second_wait > first_wait,
             "consecutive RetryLater must double backoff ({first_wait:?} -> {second_wait:?})"
         );
+        for _ in 0..5 {
+            store.expire_avatar_retry_for_test(url);
+            store.begin_frame();
+            let _ = store.place_avatar(url, Rect::new(2, 1, 2, 1), 0, 1, AvatarKind::Room, false);
+            assert_eq!(store.take_avatar_requests(), vec![url.to_owned()]);
+            store.on_avatar_bytes(url, vec![0xBB; 128], "image/gif", (96, 96));
+            let [OsRequest::DownscaleAvatar { id, .. }] = store.take_os_requests()[..] else {
+                panic!("expected DownscaleAvatar during overflow retries");
+            };
+            assert!(store.on_browser_avatar_scaled(id, Err(AvatarScaleError::RetryLater)));
+            assert!(matches!(
+                store.avatars[url].state,
+                SmallState::RetryLater { .. }
+            ));
+        }
+
+        // Decode timeouts (`AvatarScaleError::TimedOut`) retry up to
+        // `AVATAR_TIMEOUT_RETRIES_MAX` attempts, then turn permanently `Failed` so a
+        // hanging avatar cannot hold the single downscale slot forever.
+        let hang_url = "mxc://example.org/hanging-avatar";
+        for attempt in 1..=AVATAR_TIMEOUT_RETRIES_MAX {
+            store.begin_frame();
+            let _ = store.place_avatar(
+                hang_url,
+                Rect::new(2, 2, 2, 1),
+                0,
+                1,
+                AvatarKind::Room,
+                false,
+            );
+            assert_eq!(
+                store.take_avatar_requests(),
+                vec![hang_url.to_owned()],
+                "attempt {attempt} should request hanging avatar"
+            );
+            store.on_avatar_bytes(hang_url, vec![0xDD; 128], "image/gif", (96, 96));
+            let [OsRequest::DownscaleAvatar { id, .. }] = store.take_os_requests()[..] else {
+                panic!("expected DownscaleAvatar on attempt {attempt}");
+            };
+            assert!(store.on_browser_avatar_scaled(id, Err(AvatarScaleError::TimedOut)));
+            if attempt < AVATAR_TIMEOUT_RETRIES_MAX {
+                assert!(matches!(
+                    store.avatars[hang_url].state,
+                    SmallState::RetryLater { retry_at: Some(_) }
+                ));
+                store.expire_avatar_retry_for_test(hang_url);
+            } else {
+                assert!(matches!(
+                    store.avatars[hang_url].state,
+                    SmallState::Failed { .. }
+                ));
+            }
+        }
+        // After reaching the timeout cap, the hanging avatar is never fetched again.
+        store.begin_frame();
+        let _ = store.place_avatar(
+            hang_url,
+            Rect::new(2, 2, 2, 1),
+            0,
+            1,
+            AvatarKind::Room,
+            false,
+        );
+        assert!(store.take_avatar_requests().is_empty());
 
         // Permanent decode failure (`AvatarScaleError::Failed`) still stays permanently Failed.
         let bad_url = "mxc://example.org/corrupt-avatar";
@@ -5641,11 +5752,17 @@ mod tests {
         store.request(&info);
         assert!(store.take_requests().is_empty());
 
-        // Expire busy cooldown: `tick()` wakes and `request()` re-requests.
-        store
-            .busy_picture_retries
-            .insert(info.key.clone(), Instant::now() - Duration::from_millis(1));
-        assert!(store.tick());
+        // Expire busy cooldown while off screen: `tick()` wakes exactly ONCE, then stays
+        // quiet on subsequent ticks, and drawing the picture later still triggers the retry.
+        store.busy_picture_retries.insert(
+            info.key.clone(),
+            Some(Instant::now() - Duration::from_millis(1)),
+        );
+        assert!(store.tick(), "elapsed busy picture retry must wake once");
+        assert!(
+            !store.tick(),
+            "off-screen elapsed busy picture retry must not keep waking subsequent ticks"
+        );
         store.begin_frame();
         store.request(&info);
         assert_eq!(store.take_requests().len(), 1);

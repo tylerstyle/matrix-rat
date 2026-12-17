@@ -9411,6 +9411,12 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let ct = Arc::new(ciphertext);
         let ev = Arc::new(event_json);
+        let state_checked = Arc::new(tokio::sync::Notify::new());
+        let enc_hit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let enc_hit_notify = Arc::new(tokio::sync::Notify::new());
+        let state_checked_srv = Arc::clone(&state_checked);
+        let enc_hit_srv = Arc::clone(&enc_hit);
+        let enc_hit_notify_srv = Arc::clone(&enc_hit_notify);
         tokio::spawn(async move {
             loop {
                 let Ok((mut sock, _)) = listener.accept().await else {
@@ -9418,6 +9424,9 @@ mod tests {
                 };
                 let ct = Arc::clone(&ct);
                 let ev = Arc::clone(&ev);
+                let state_checked = Arc::clone(&state_checked_srv);
+                let enc_hit = Arc::clone(&enc_hit_srv);
+                let enc_hit_notify = Arc::clone(&enc_hit_notify_srv);
                 tokio::spawn(async move {
                     let mut req = Vec::new();
                     let mut chunk = [0u8; 4096];
@@ -9459,6 +9468,7 @@ mod tests {
                         )
                         .into_bytes()
                     };
+                    let mut notify_state_checked = false;
                     if path_only.ends_with("/sync") {
                         let sync = json!({
                             "next_batch": "b1",
@@ -9483,6 +9493,8 @@ mod tests {
                     } else if path_only.contains("/relations/") {
                         let _ = sock.write_all(&write_json(json!({ "chunk": [] }))).await;
                     } else if path_only.ends_with("/enc-fwd") {
+                        enc_hit.store(true, std::sync::atomic::Ordering::SeqCst);
+                        enc_hit_notify.notify_one();
                         let hdr = format!(
                             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                             ct.len()
@@ -9506,11 +9518,15 @@ mod tests {
                             body.len()
                         );
                         let _ = sock.write_all(resp.as_bytes()).await;
+                        notify_state_checked = true;
                     } else {
                         let _ = sock.write_all(&write_json(json!({}))).await;
                     }
                     let _ = sock.flush().await;
                     let _ = sock.shutdown().await;
+                    if notify_state_checked {
+                        state_checked.notify_one();
+                    }
                 });
             }
         });
@@ -9573,19 +9589,31 @@ mod tests {
             }
         }
 
-        if let Ok((to_room_id, result)) =
-            tokio::time::timeout(Duration::from_millis(80), next_forward_result(&mut events)).await
+        // Wait until the forward task has completed `/event/`, `/relations/`, and
+        // `/state/m.room.encryption` so we know it has reached the media download step.
+        tokio::time::timeout(Duration::from_secs(5), state_checked.notified())
+            .await
+            .expect("forward must finish room encryption check before waiting on budget");
+        if tokio::time::timeout(Duration::from_millis(100), enc_hit_notify.notified())
+            .await
+            .is_ok()
         {
-            panic!(
-                "ForwardMessage bypassed self.media.budget_handle(): got ForwardResult({to_room_id}, {result:?})"
-            );
+            panic!("ForwardMessage fetched encrypted media while download budget was held");
         }
+        assert!(
+            !enc_hit.load(std::sync::atomic::Ordering::SeqCst),
+            "encrypted media endpoint must not be hit while download budget is held"
+        );
         drop(exclusive);
 
         let (to_room_id, result) =
             tokio::time::timeout(Duration::from_secs(5), next_forward_result(&mut events))
                 .await
                 .expect("ForwardResult timed out after releasing budget");
+        assert!(
+            enc_hit.load(std::sync::atomic::Ordering::SeqCst),
+            "encrypted media endpoint must be hit once budget is released"
+        );
         assert_eq!(to_room_id, "!dst:localhost");
         result.expect("forwarded message must succeed once budget is released");
     }

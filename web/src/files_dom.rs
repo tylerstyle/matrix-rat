@@ -12,8 +12,8 @@ use std::sync::Arc;
 
 use js_sys::Uint8Array;
 use matrix_rat_engine::engine::{
-    BrowserThumbnail, Instant, Picked, PickedFile, SmallVersionProbe, Source,
-    probe_small_version_box, sleep_until, small_version_box,
+    BrowserThumbnail, Instant, Picked, PickedFile, Source, probe_small_version_box, sleep_until,
+    small_version_box,
 };
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
@@ -150,16 +150,14 @@ async fn extract_image_small(file: &File, size: u64) -> (Option<BrowserThumbnail
     };
     let head = Uint8Array::new(&buf).to_vec();
     drop(buf);
-    match probe_small_version_box(&head, size) {
-        SmallVersionProbe::NeedsResize(wanted) => {
-            drop(head);
-            let thumb = picture_small_dom::extract(file, wanted, orig_len).await;
-            (thumb, HeaderProbe::Resolved)
-        }
-        SmallVersionProbe::FitsBox | SmallVersionProbe::Unsupported => {
-            (None, HeaderProbe::Resolved)
-        }
-        SmallVersionProbe::HeaderIncomplete => (None, HeaderProbe::HeaderMissing),
+    let (wanted, probe) = files::classify_header_probe(probe_small_version_box(&head, size));
+    drop(head);
+    match wanted {
+        Some(wanted) => (
+            picture_small_dom::extract(file, wanted, orig_len).await,
+            probe,
+        ),
+        None => (None, probe),
     }
 }
 
@@ -233,12 +231,11 @@ async fn read_batch(weak: &Weak<Shell>, batch: Vec<File>) -> Vec<Picked> {
                 let Some((live_existing, picking_avatar)) = weak
                     .upgrade()
                     .filter(|shell| !shell.stopped())
-                    .map(|shell| (shell.pending_browser_bytes(), shell.picking_avatar()))
+                    .map(|shell| (shell.try_pending_browser_bytes(), shell.picking_avatar()))
                 else {
                     return Vec::new();
                 };
-                budget.sync_existing(live_existing);
-                if !budget.take_whole(size, picking_avatar) {
+                if !files::resync_and_take_whole(&mut budget, live_existing, size, picking_avatar) {
                     let held = PickedFile::new(file, name, mime, size, video, small);
                     picked.push(Picked::Read(Source::Picked(held)));
                     continue;

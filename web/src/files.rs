@@ -213,11 +213,52 @@ pub enum HeaderProbe {
     HeaderMissing,
 }
 
+/// Maps the engine's leading-slice probe result to an optional target thumbnail box and
+/// whether a full-file header retry is warranted once bytes are in memory.
+pub fn classify_header_probe(
+    probe: matrix_rat_engine::engine::SmallVersionProbe,
+) -> (
+    Option<matrix_rat_engine::engine::SmallVersionBox>,
+    HeaderProbe,
+) {
+    match probe {
+        matrix_rat_engine::engine::SmallVersionProbe::NeedsResize(wanted) => {
+            (Some(wanted), HeaderProbe::Resolved)
+        }
+        matrix_rat_engine::engine::SmallVersionProbe::FitsBox
+        | matrix_rat_engine::engine::SmallVersionProbe::Unsupported => {
+            (None, HeaderProbe::Resolved)
+        }
+        matrix_rat_engine::engine::SmallVersionProbe::HeaderIncomplete => {
+            (None, HeaderProbe::HeaderMissing)
+        }
+    }
+}
+
 /// Whether `read_batch` should fall back to scanning full in-memory bytes for a small
-/// version box (`H3-7`): only when the pre-read 256 KiB probe missed the header and the
+/// version box: only when the pre-read 256 KiB probe missed the header and the
 /// file is actually larger than 256 KiB.
 pub fn should_retry_image_small(probe: HeaderProbe, is_video: bool, data_len: u64) -> bool {
     !is_video && probe == HeaderProbe::HeaderMissing && data_len > IMAGE_HEADER_SLICE_BYTES
+}
+
+/// Returns the live in-memory attachment byte count when the app can be borrowed,
+/// or `u64::MAX` when the app is busy so incoming files spill safely rather than
+/// being read whole and later refused.
+pub fn fail_closed_pending_bytes(borrowed: Option<u64>) -> u64 {
+    borrowed.unwrap_or(u64::MAX)
+}
+
+/// Refreshes a batch budget with the latest in-memory pending byte count (failing closed
+/// when the app cannot be borrowed) and decides whether `size` may be read whole.
+pub fn resync_and_take_whole(
+    budget: &mut BatchMemoryBudget,
+    live_existing: Option<u64>,
+    size: u64,
+    picking_avatar: bool,
+) -> bool {
+    budget.sync_existing(fail_closed_pending_bytes(live_existing));
+    budget.take_whole(size, picking_avatar)
 }
 
 /// Cumulative byte budget deciding whether each file in a picked/dropped/pasted batch
@@ -570,6 +611,80 @@ mod tests {
             HeaderProbe::HeaderMissing,
             false,
             IMAGE_HEADER_SLICE_BYTES + 1
+        ));
+    }
+
+    #[test]
+    fn classify_header_probe_maps_incomplete_headers_to_retryable_missing() {
+        use matrix_rat_engine::engine::{SmallVersionBox, SmallVersionProbe};
+
+        let wanted = SmallVersionBox {
+            width: 800,
+            height: 600,
+            original: (2400, 1800),
+            alpha: false,
+        };
+        assert_eq!(
+            classify_header_probe(SmallVersionProbe::NeedsResize(wanted)),
+            (Some(wanted), HeaderProbe::Resolved)
+        );
+        assert_eq!(
+            classify_header_probe(SmallVersionProbe::FitsBox),
+            (None, HeaderProbe::Resolved)
+        );
+        assert_eq!(
+            classify_header_probe(SmallVersionProbe::Unsupported),
+            (None, HeaderProbe::Resolved)
+        );
+        let (box_opt, probe) = classify_header_probe(SmallVersionProbe::HeaderIncomplete);
+        assert_eq!(box_opt, None);
+        assert_eq!(probe, HeaderProbe::HeaderMissing);
+        assert!(should_retry_image_small(
+            probe,
+            false,
+            IMAGE_HEADER_SLICE_BYTES + 1
+        ));
+        assert!(!should_retry_image_small(
+            classify_header_probe(SmallVersionProbe::Unsupported).1,
+            false,
+            IMAGE_HEADER_SLICE_BYTES + 1
+        ));
+    }
+
+    #[test]
+    fn resync_and_fail_closed_spills_on_concurrent_growth_or_busy_borrow() {
+        assert_eq!(fail_closed_pending_bytes(Some(123)), 123);
+        assert_eq!(fail_closed_pending_bytes(None), u64::MAX);
+
+        // File 1 fits under 20 MB, then a concurrent attachment grows live pending bytes
+        // to 15 MB before file 2 (8 MB) is read -> resync forces file 2 to spill.
+        let mut budget = BatchMemoryBudget::new(0, 3);
+        assert!(resync_and_take_whole(
+            &mut budget,
+            Some(0),
+            6 * 1024 * 1024,
+            false
+        ));
+        assert!(!resync_and_take_whole(
+            &mut budget,
+            Some(15 * 1024 * 1024),
+            8 * 1024 * 1024,
+            false
+        ));
+
+        // When the app cannot be borrowed (`None`), resync fails closed to `u64::MAX` so
+        // even a 1 KiB file spills rather than risking an unbounded in-memory copy.
+        let mut busy_budget = BatchMemoryBudget::new(0, 1);
+        assert!(!resync_and_take_whole(&mut busy_budget, None, 1024, false));
+
+        // Closing the avatar picker before `arrayBuffer()` (`picking_avatar` turns false)
+        // respects the live pending bytes and spills instead of reading whole.
+        let mut avatar_closed = BatchMemoryBudget::new(0, 1);
+        assert!(!resync_and_take_whole(
+            &mut avatar_closed,
+            Some(MAX_WHOLE_BATCH_BYTES),
+            2048,
+            false
         ));
     }
 

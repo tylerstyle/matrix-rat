@@ -681,23 +681,16 @@ fn finalize_take(shell: &Rc<Shell>, id: u64, mut take: ActiveTake, from_failsafe
                 Ok(ab) => {
                     let view = Uint8Array::new(&ab);
                     let len = view.length() as usize;
-                    if len > limits.bytes {
-                        drop(view);
-                        drop(ab);
-                        stream_err = Some(RecordFailure::TooLarge);
-                        break;
-                    }
-                    if len > 0
-                        && let Err(failure) = voice::push_chunk_sliced(
-                            &mut remuxer,
-                            &mut scratch,
-                            len,
-                            |offset, dst| {
-                                let end = (offset + dst.len()) as u32;
-                                view.subarray(offset as u32, end).copy_to(dst);
-                            },
-                        )
-                    {
+                    if let Err(failure) = voice::feed_chunk_sliced(
+                        &mut remuxer,
+                        &mut scratch,
+                        len,
+                        limits.bytes,
+                        |offset, dst| {
+                            let end = (offset + dst.len()) as u32;
+                            view.subarray(offset as u32, end).copy_to(dst);
+                        },
+                    ) {
                         drop(view);
                         drop(ab);
                         stream_err = Some(failure);

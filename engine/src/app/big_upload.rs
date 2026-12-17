@@ -2227,4 +2227,53 @@ mod tests {
         })]);
         assert_eq!(app.pending_browser_bytes(), 18 * 1024 * 1024);
     }
+
+    /// A later send's big upload in the same room waits behind an earlier send's deferred
+    /// in-memory run until that deferred send settles (`FilesSent` or `FilesNotSent`),
+    /// preserving message order across separate sends.
+    #[test]
+    fn later_send_picked_upload_waits_for_earlier_send_deferred_in_memory_run() {
+        for settle_ok in [true, false] {
+            let (mut app, mut receiver) = connected();
+            // Send 1: V1 (spilled) + p2 (in-memory, deferred behind V1).
+            app.on_files(vec![big("v1.mp4"), small("p2.png")]);
+            key(&mut app, KeyCode::Enter);
+            let first_starts = starts(&commands(&mut receiver));
+            assert_eq!(first_starts.len(), 1);
+            let v1_id = first_starts[0].0;
+
+            // Send 2 while V1 uploads: V4 (spilled) must chain behind deferred p2.
+            app.on_files(vec![big("v4.mp4")]);
+            key(&mut app, KeyCode::Enter);
+            assert!(starts(&commands(&mut receiver)).is_empty());
+
+            // V1 finishes -> p2 dispatches as SendFiles, and V4 MUST NOT start yet.
+            app.on_matrix(update(v1_id, 1, BigUploadState::Sent));
+            let after_v1 = commands(&mut receiver);
+            let p2_send = after_v1
+                .iter()
+                .find_map(|c| match c {
+                    MatrixCmd::SendFiles { send, .. } => Some(*send),
+                    _ => None,
+                })
+                .expect("deferred p2 must dispatch when V1 finishes");
+            assert!(
+                starts(&after_v1).is_empty(),
+                "V4 must wait until deferred p2 settles before starting"
+            );
+
+            // Once p2 settles (either sent or failed), V4 starts.
+            if settle_ok {
+                app.on_matrix(MatrixEvent::FilesSent(p2_send));
+            } else {
+                app.on_matrix(MatrixEvent::FilesNotSent {
+                    send: p2_send,
+                    reason: "offline".to_owned(),
+                });
+            }
+            let after_p2 = starts(&commands(&mut receiver));
+            assert_eq!(after_p2.len(), 1, "V4 must start once deferred p2 settles");
+            assert_eq!(after_p2[0].0, 2);
+        }
+    }
 }

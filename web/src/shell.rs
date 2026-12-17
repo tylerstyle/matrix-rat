@@ -868,14 +868,21 @@ impl Shell {
             .map_or(BROWSER_SEND_LIMIT, |app| app.send_limit())
     }
 
+    /// Bytes currently held in wasm memory by pending/in-flight browser attachments when
+    /// the app can be borrowed (`None` if the app is busy).
+    pub(crate) fn try_pending_browser_bytes(&self) -> Option<u64> {
+        self.app
+            .try_borrow()
+            .ok()
+            .map(|app| app.pending_browser_bytes())
+    }
+
     /// Bytes currently held in wasm memory by pending/in-flight browser attachments
     /// (`App::pending_browser_bytes`). Fails closed to `u64::MAX` if the app is busy so
     /// incoming files spill safely to `Source::Picked` instead of being read whole and
-    /// later refused (`H3-4`).
+    /// later refused.
     pub(crate) fn pending_browser_bytes(&self) -> u64 {
-        self.app
-            .try_borrow()
-            .map_or(u64::MAX, |app| app.pending_browser_bytes())
+        crate::files::fail_closed_pending_bytes(self.try_pending_browser_bytes())
     }
 
     /// Whether an avatar picker modal is open (`App::picking_avatar`), in which case a
@@ -2479,45 +2486,39 @@ impl Shell {
                     original,
                 } => {
                     // Check queue capacity BEFORE allocating a JS Blob so refused overflow
-                    // jobs drop wasm bytes without creating Blob garbage (`images D`), and
-                    // answer overflow/contention with `AvatarScaleError::RetryLater` so the
-                    // avatar retries with backoff instead of staying Failed for the session
-                    // (`R3-2`).
+                    // jobs drop wasm bytes without creating Blob garbage, and answer
+                    // overflow/contention with `AvatarScaleError::RetryLater` so the avatar
+                    // retries with backoff instead of staying Failed for the session.
                     let byte_len = bytes.len();
                     let is_pending = |job_id: u64| {
                         self.app
                             .try_borrow()
                             .is_ok_and(|app| app.has_pending_avatar_rescale(job_id))
                     };
-                    let rejected =
+                    let mut bytes = Some(bytes);
+                    let enqueue_res =
                         if let Ok(mut queue) = self.avatar_downscale_queue.try_borrow_mut() {
-                            queue.prune(is_pending);
-                            if !queue.can_admit(byte_len) {
-                                drop(bytes);
-                                Some(id)
-                            } else {
-                                let blob = bitmaps::make_blob(&bytes, mime);
-                                drop(bytes);
-                                match blob {
-                                    Ok(blob) => queue
-                                        .enqueue(bitmaps::AvatarDownscaleJob {
-                                            id,
-                                            payload: blob,
-                                            byte_len,
-                                            original,
-                                        })
-                                        .err(),
-                                    Err(_) => Some(id),
-                                }
-                            }
+                            bitmaps::enqueue_avatar_job(
+                                &mut queue,
+                                id,
+                                byte_len,
+                                original,
+                                is_pending,
+                                || {
+                                    let raw = bytes.take()?;
+                                    let blob = bitmaps::make_blob(&raw, mime).ok();
+                                    drop(raw);
+                                    blob
+                                },
+                            )
                         } else {
-                            drop(bytes);
-                            Some(id)
+                            Err(matrix_rat_engine::engine::AvatarScaleError::RetryLater)
                         };
-                    if let Some(rejected_id) = rejected {
+                    drop(bytes);
+                    if let Err(err) = enqueue_res {
                         self.run(Work::BrowserAvatarScaled {
-                            id: rejected_id,
-                            result: Err(matrix_rat_engine::engine::AvatarScaleError::RetryLater),
+                            id,
+                            result: Err(err),
                         });
                     }
                     self.pump_avatar_downscale_queue();
@@ -2882,15 +2883,13 @@ impl Shell {
                 shell.pump_avatar_downscale_queue();
                 return;
             }
-            let result = match matrix_rat_engine::engine::timeout(
-                bitmaps::AVATAR_DOWNSCALE_TIMEOUT,
+            let result = bitmaps::run_avatar_downscale_with_deadline(
                 bitmaps::downscale_avatar_blob(job.payload, job.original),
+                matrix_rat_engine::engine::sleep_until(
+                    matrix_rat_engine::engine::Instant::now() + bitmaps::AVATAR_DOWNSCALE_TIMEOUT,
+                ),
             )
-            .await
-            {
-                Ok(res) => res,
-                Err(_) => Err(matrix_rat_engine::engine::AvatarScaleError::RetryLater),
-            };
+            .await;
             let Some(shell) = weak.upgrade() else {
                 return;
             };

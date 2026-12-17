@@ -185,9 +185,27 @@ pub fn classify_control(
 /// even when a browser ignores the 1 s timeslice and delivers one large 16 MiB chunk.
 pub const STREAM_SLICE_BYTES: usize = 64 * 1024;
 
+/// Checks one recorded WebM chunk's byte length against `max_bytes`, skips empty chunks,
+/// and streams non-empty chunks into `remuxer` in bounded [`STREAM_SLICE_BYTES`] slices.
+pub fn feed_chunk_sliced(
+    remuxer: &mut matrix_rat_engine::engine::WebmOpusStream,
+    scratch: &mut Vec<u8>,
+    total_len: usize,
+    max_bytes: usize,
+    fill: impl FnMut(usize, &mut [u8]),
+) -> Result<(), RecordFailure> {
+    if total_len > max_bytes {
+        return Err(RecordFailure::TooLarge);
+    }
+    if total_len == 0 {
+        return Ok(());
+    }
+    push_chunk_sliced(remuxer, scratch, total_len, fill)
+}
+
 /// Feeds a single WebM chunk of `total_len` bytes into `remuxer` in bounded
 /// [`STREAM_SLICE_BYTES`] slices using `scratch`, calling `fill(offset, dst)` to populate
-/// each slice without ever sizing `scratch` above [`STREAM_SLICE_BYTES`] (`images N4`).
+/// each slice without ever sizing `scratch` above [`STREAM_SLICE_BYTES`].
 pub fn push_chunk_sliced(
     remuxer: &mut matrix_rat_engine::engine::WebmOpusStream,
     scratch: &mut Vec<u8>,
@@ -677,6 +695,114 @@ mod tests {
         assert_eq!(got.ogg, expected.ogg);
         assert_eq!(got.duration, expected.duration);
         assert_eq!(got.packets, expected.packets);
+    }
+
+    #[test]
+    fn feed_chunk_sliced_enforces_size_limit_empty_skip_and_slice_boundaries() {
+        let mut base = Vec::new();
+        for b in CHROMIUM_WEBM_300MS_HEX
+            .bytes()
+            .filter(|b| !b.is_ascii_whitespace())
+            .collect::<Vec<_>>()
+            .as_chunks::<2>()
+            .0
+        {
+            base.push(u8::from_str_radix(std::str::from_utf8(b).unwrap(), 16).unwrap());
+        }
+        let cluster_start = base
+            .windows(4)
+            .position(|w| w == [0x1F, 0x43, 0xB6, 0x75])
+            .unwrap();
+        let next_cluster = base[cluster_start + 4..]
+            .windows(4)
+            .position(|w| w == [0x1F, 0x43, 0xB6, 0x75])
+            .unwrap()
+            + cluster_start
+            + 4;
+        let one_cluster = &base[cluster_start..next_cluster];
+        let mut payload = base[..cluster_start].to_vec();
+        while payload.len() < STREAM_SLICE_BYTES + 1 {
+            payload.extend_from_slice(one_cluster);
+        }
+
+        let max_bytes = 256 * 1024;
+        let mut remuxer =
+            matrix_rat_engine::engine::WebmOpusStream::new(max_bytes, max_bytes, payload.len());
+        let mut scratch = Vec::new();
+
+        // Empty chunk: no-op, never invokes fill.
+        feed_chunk_sliced(&mut remuxer, &mut scratch, 0, max_bytes, |_, _| {
+            panic!("empty chunk must not copy bytes");
+        })
+        .expect("empty chunk skipped");
+
+        // Oversized single chunk: fails immediately without invoking fill.
+        assert_eq!(
+            feed_chunk_sliced(
+                &mut remuxer,
+                &mut scratch,
+                max_bytes + 1,
+                max_bytes,
+                |_, _| panic!("oversized chunk must not copy bytes"),
+            )
+            .unwrap_err(),
+            RecordFailure::TooLarge
+        );
+
+        // Exact 64 KiB slice -> one fill call of (0, 65536).
+        let exact_prefix = &payload[..STREAM_SLICE_BYTES];
+        let mut exact_calls = Vec::new();
+        feed_chunk_sliced(
+            &mut remuxer,
+            &mut scratch,
+            exact_prefix.len(),
+            max_bytes,
+            |off, dst| {
+                exact_calls.push((off, dst.len()));
+                dst.copy_from_slice(&exact_prefix[off..off + dst.len()]);
+            },
+        )
+        .expect("exact slice accepted");
+        assert_eq!(exact_calls, vec![(0, STREAM_SLICE_BYTES)]);
+
+        // 64 KiB + 1 chunk -> splits into (0, 65536) and (65536, 1) without growing scratch past 64 KiB.
+        let mut remuxer2 =
+            matrix_rat_engine::engine::WebmOpusStream::new(max_bytes, max_bytes, payload.len());
+        let mut scratch2 = Vec::new();
+        let over_one = &payload[..STREAM_SLICE_BYTES + 1];
+        let mut split_calls = Vec::new();
+        feed_chunk_sliced(
+            &mut remuxer2,
+            &mut scratch2,
+            over_one.len(),
+            max_bytes,
+            |off, dst| {
+                split_calls.push((off, dst.len()));
+                dst.copy_from_slice(&over_one[off..off + dst.len()]);
+            },
+        )
+        .expect("over-one-slice chunk accepted");
+        assert_eq!(
+            split_calls,
+            vec![(0, STREAM_SLICE_BYTES), (STREAM_SLICE_BYTES, 1)]
+        );
+        assert!(scratch2.capacity() <= STREAM_SLICE_BYTES);
+
+        // Feeding the remaining tail finishes cleanly and matches full remux.
+        let tail = &payload[STREAM_SLICE_BYTES + 1..];
+        feed_chunk_sliced(
+            &mut remuxer2,
+            &mut scratch2,
+            tail.len(),
+            max_bytes,
+            |off, dst| {
+                dst.copy_from_slice(&tail[off..off + dst.len()]);
+            },
+        )
+        .expect("tail accepted");
+        let expected = remux_webm_opus(&payload, max_bytes).expect("reference remux");
+        let got = remuxer2.finish(false).expect("stream finish");
+        assert_eq!(got.ogg, expected.ogg);
     }
 
     const CHROMIUM_WEBM_300MS_HEX: &str = "\

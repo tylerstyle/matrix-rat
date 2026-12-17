@@ -264,3 +264,11 @@ fn a_background_colour_with_e_acute_is_refused() {
 fn a_room_id_that_starts_with_e_acute_is_refused() {
     replay_case("addresses", "e-acute");
 }
+
+/// Found by the differential fuzzer: a truncated known-size Cluster whose child element
+/// declared a size past the Cluster's declared end was salvaged by `remux_salvage_bounded`
+/// while rejected by `WebmOpusStream` (webm_opus.rs).
+#[test]
+fn webm_child_exceeding_known_parent_is_malformed() {
+    replay_case("webm_opus", "child-exceeds-parent-cluster");
+}

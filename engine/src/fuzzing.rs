@@ -524,8 +524,8 @@ fn decoded(bytes: &[u8], max: (u32, u32)) {
 
 /// F14: differential check between the streaming WebM/Opus remuxer (`WebmOpusStream`)
 /// and the whole-slice remuxer (`remux_bounded` / `remux_salvage_bounded`) across
-/// fuzzer-chosen input bytes and split points (including 1-byte, 1–255 B, 64 KiB sliced,
-/// and whole-payload one-chunk modes; `R3-10`).
+/// fuzzer-chosen input bytes and split points (1-byte, 1–255 B, variable splits,
+/// whole-payload single-chunk, and 512 B–8 KiB multi-slice modes).
 ///
 /// Asserts:
 /// - zero panics on hostile bytes in either strict or salvage mode;
@@ -535,10 +535,14 @@ fn decoded(bytes: &[u8], max: (u32, u32)) {
 ///   (non-tautological streaming memory bound: skipped/consumed elements are never retained);
 /// - in strict mode, `remux_bounded` succeeding implies `WebmOpusStream::finish(false)`
 ///   succeeds with byte-identical Ogg, duration, channels, pre-skip, and packet count
-///   (the converse `Err/Ok` is allowed because `WebmOpusStream` skips redundant `Tracks`
-///   entries once the Opus track is found);
+///   (the converse `Err/Ok` is permitted because once `WebmOpusStream` has located the Opus
+///   track it skips redundant subsequent `Tracks` entries rather than re-parsing them);
 /// - in salvage mode, `remux_salvage_bounded` succeeding implies `WebmOpusStream::finish(true)`
-///   succeeds with byte-identical Ogg, duration, channels, pre-skip, and packet count.
+///   succeeds with byte-identical Ogg, duration, channels, pre-skip, and packet count
+///   (the converse `Err/Ok` is permitted for the same redundant-`Tracks` skipping and
+///   because `WebmOpusStream::can_salvage_eof` salvages a truncated trailing top-level
+///   element header after valid Opus packets have already been written, whereas the slice
+///   parser reads trailing top-level elements after a known-size `Segment` strictly).
 pub fn webm_opus(data: &[u8]) {
     use crate::audio::webm_opus::{
         DEFAULT_MAX_OUTPUT, RemuxError, WebmOpusStream, remux_bounded, remux_salvage_bounded,
@@ -560,13 +564,17 @@ pub fn webm_opus(data: &[u8]) {
                 let sizes = if sizes.is_empty() { vec![1] } else { sizes };
                 (sizes, &data[end..])
             }
-            // One-chunk browser delivery (whole payload at once, I-N4).
+            // One-chunk browser delivery (whole payload at once).
             3 => {
                 let body = &data[1..];
                 (vec![body.len().max(1)], body)
             }
-            // 64 KiB browser slice delivery (`push_chunk_sliced`, I-N4).
-            _ => (vec![64 * 1024], &data[1..]),
+            // Larger multi-chunk browser slices (512 B ..= 8 KiB) that genuinely split
+            // inputs well below `fuzz/run.sh`'s 64 KiB `max_len`.
+            _ => {
+                let slice = (usize::from(data[1] & 15) + 1) * 512;
+                (vec![slice], &data[2..])
+            }
         }
     };
 

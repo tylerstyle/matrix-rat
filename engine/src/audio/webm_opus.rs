@@ -2694,4 +2694,76 @@ a3100000528200f000789c52f77d1ee385d4a6929d1573ca39982d31ca153ee7d6877e170face4ec
             }
         }
     }
+
+    /// Regression test for parent-boundary validation in salvage mode: a truncated
+    /// known-size `Cluster` or `Segment` whose child element declares a length extending
+    /// past the parent's declared end is malformed EBML (not EOF truncation), so both
+    /// `remux_salvage_bounded` and `WebmOpusStream::finish(true)` must reject it with
+    /// `RemuxError::Malformed`.
+    #[test]
+    fn salvage_rejects_child_declaring_size_past_known_parent_end() {
+        let opus_head = [
+            b'O', b'p', b'u', b's', b'H', b'e', b'a', b'd', 1, 1, 0, 0, 0x80, 0xBB, 0, 0, 0, 0, 0,
+        ];
+        let track = ebml_elem(
+            &[0xAE],
+            &[
+                ebml_elem(&[0xD7], &[1]),
+                ebml_elem(&[0x83], &[2]),
+                ebml_elem(&[0x86], b"A_OPUS"),
+                ebml_elem(&[0x63, 0xA2], &opus_head),
+            ]
+            .concat(),
+        );
+        let tracks = ebml_elem(&[0x16, 0x54, 0xAE, 0x6B], &track);
+        let valid_block = ebml_elem(&[0xA3], &[0x81, 0x00, 0x00, 0x00, 0xF8, 0x11, 0x22]);
+
+        // Case 1: known-size Cluster (declared 40 bytes) cut short after a valid packet and
+        // a trailing unknown child element (0xBA) declaring 100 bytes (> remaining Cluster).
+        let mut cluster_body = Vec::new();
+        cluster_body.extend_from_slice(&ebml_elem(&[0xE7], &[0]));
+        cluster_body.extend_from_slice(&valid_block);
+        // Element 0xBA with 1-byte VINT size 100 (0x80 | 100 = 0xE4), truncated to 4 bytes.
+        cluster_body.extend_from_slice(&[0xBA, 0xE4, 0x00, 0x01, 0x02, 0x03]);
+        let mut overrun_cluster = minimal_ebml_header();
+        // Known-size Segment declaring 120 bytes (cut short at EOF).
+        overrun_cluster.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0x80 | 120]);
+        overrun_cluster.extend_from_slice(&tracks);
+        // Known-size Cluster declaring 40 bytes (cut short at EOF).
+        overrun_cluster.extend_from_slice(&[0x1F, 0x43, 0xB6, 0x75, 0x80 | 40]);
+        overrun_cluster.extend_from_slice(&cluster_body);
+
+        assert_eq!(
+            remux_salvage_bounded(&overrun_cluster, DEFAULT_MAX_OUTPUT).err(),
+            Some(RemuxError::Malformed)
+        );
+        let mut stream = WebmOpusStream::new(
+            DEFAULT_MAX_OUTPUT,
+            DEFAULT_MAX_OUTPUT,
+            overrun_cluster.len(),
+        );
+        let stream_res = stream
+            .push(&overrun_cluster)
+            .and_then(|()| stream.finish(true));
+        assert_eq!(stream_res.err(), Some(RemuxError::Malformed));
+
+        // Case 2: known-size Segment (declared `tracks.len() + 30` bytes) cut short after a
+        // known-size Cluster claiming 100 bytes (> remaining Segment) containing a valid packet.
+        let seg_declared = (tracks.len() + 30) as u8;
+        let mut overrun_seg = minimal_ebml_header();
+        overrun_seg.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0x80 | seg_declared]);
+        overrun_seg.extend_from_slice(&tracks);
+        overrun_seg.extend_from_slice(&[0x1F, 0x43, 0xB6, 0x75, 0x80 | 100]);
+        overrun_seg.extend_from_slice(&ebml_elem(&[0xE7], &[0]));
+        overrun_seg.extend_from_slice(&valid_block);
+
+        assert_eq!(
+            remux_salvage_bounded(&overrun_seg, DEFAULT_MAX_OUTPUT).err(),
+            Some(RemuxError::Malformed)
+        );
+        let mut stream =
+            WebmOpusStream::new(DEFAULT_MAX_OUTPUT, DEFAULT_MAX_OUTPUT, overrun_seg.len());
+        let stream_res = stream.push(&overrun_seg).and_then(|()| stream.finish(true));
+        assert_eq!(stream_res.err(), Some(RemuxError::Malformed));
+    }
 }

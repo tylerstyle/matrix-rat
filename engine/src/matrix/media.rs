@@ -3207,9 +3207,9 @@ mod tests {
             true,
             None,
         );
-        let busy_event = rx
-            .recv()
+        let busy_event = tokio::time::timeout(BUDGET_WAIT + Duration::from_secs(30), rx.recv())
             .await
+            .expect("budget wait was not bounded")
             .expect("Media::fetch must emit busy event after BUDGET_WAIT");
         let busy_elapsed = busy_start.elapsed();
         match busy_event {
