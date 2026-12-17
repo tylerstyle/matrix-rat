@@ -309,6 +309,8 @@ impl Timelines {
         self.actions.abort_all();
         self.lookups.abort_all();
         self.unread_flags.stop();
+        // Files being sent go no further, and are answered as not sent.
+        self.uploads.stop();
         // A big file being sent goes no further: its page keeps it, for another try.
         self.big_uploads.stop();
     }
@@ -7947,8 +7949,9 @@ mod tests {
             })
             .await;
         tokio::time::sleep(Duration::from_millis(300)).await;
-        // The session ends.
-        drop(timelines);
+        // The session ends (stopped, as after a logout: the timelines stay until the
+        // worker lets go of them).
+        timelines.stop();
         let answer = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 match events.recv().await {
@@ -7961,6 +7964,7 @@ mod tests {
         })
         .await
         .expect("files stopped half-way are answered");
+        drop(timelines);
         assert_eq!(answer.0, 4);
         assert_eq!(answer.1, "The connection stopped before it was sent");
     }
@@ -8029,8 +8033,8 @@ mod tests {
         })
         .await
         .expect("the second file is made ready");
-        // The session ends.
-        drop(timelines);
+        // The session ends (stopped, as after a logout).
+        timelines.stop();
         let answer = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 match events.recv().await {
@@ -8046,6 +8050,7 @@ mod tests {
         })
         .await
         .expect("files stopped part-way are answered");
+        drop(timelines);
         let _ = release.send(());
         assert_eq!(
             answer,

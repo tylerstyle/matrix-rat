@@ -220,6 +220,15 @@ impl Uploads {
         drain_set(&mut self.sends, wait).await;
     }
 
+    /// At the end of a session that is not let finish (a logout, a session the server
+    /// refused): nothing more is read, uploaded or queued. A send stopped this way
+    /// answers what it owes ([`MatrixEvent::FilesNotSent`] or
+    /// [`MatrixEvent::FilesPartlySent`]).
+    pub fn stop(&mut self) {
+        self.limit_task.abort_all();
+        self.sends.abort_all();
+    }
+
     /// Sends `files` in order. The caption and the reply belong to the first: if that
     /// one cannot be sent, none is ([`MatrixEvent::FilesNotSent`]). A later file that
     /// cannot be read is reported and the rest still goes, and then
