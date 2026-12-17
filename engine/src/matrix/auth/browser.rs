@@ -142,6 +142,8 @@ pub fn is_browser_panic_abandoned() -> bool {
     BROWSER_PANIC_ABANDON.load(Ordering::SeqCst)
 }
 
+pub(crate) use page::notify_crash_worker_stopped;
+
 /// Resolves once [`abandon_browser_on_panic`] has been called (immediately if already set).
 pub(crate) async fn wait_browser_panic_abandon() {
     loop {

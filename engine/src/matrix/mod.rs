@@ -1979,16 +1979,20 @@ pub(super) fn next_timeline_prefix() -> String {
     format!("t{n}-")
 }
 
-/// Count of live worker tasks currently running in this process.
+/// Count of live worker tasks currently running in the browser page.
+#[cfg(target_family = "wasm")]
 static ACTIVE_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Whether at least one worker task is currently running.
+/// Whether at least one worker task is currently running in the browser page.
+#[cfg(target_family = "wasm")]
 pub fn has_active_worker() -> bool {
     ACTIVE_WORKERS.load(std::sync::atomic::Ordering::SeqCst) > 0
 }
 
+#[cfg(target_family = "wasm")]
 struct WorkerActiveGuard;
 
+#[cfg(target_family = "wasm")]
 impl WorkerActiveGuard {
     fn enter() -> Self {
         ACTIVE_WORKERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1996,15 +2000,23 @@ impl WorkerActiveGuard {
     }
 }
 
+#[cfg(target_family = "wasm")]
 impl Drop for WorkerActiveGuard {
     fn drop(&mut self) {
         let prev = ACTIVE_WORKERS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-        #[cfg(target_family = "wasm")]
         if prev == 1 && session::is_browser_panic_abandoned() {
-            auth::page::notify_crash_worker_stopped();
+            session::notify_crash_worker_stopped();
         }
-        #[cfg(not(target_family = "wasm"))]
-        let _ = prev;
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+struct WorkerActiveGuard;
+
+#[cfg(not(target_family = "wasm"))]
+impl WorkerActiveGuard {
+    fn enter() -> Self {
+        Self
     }
 }
 
@@ -3150,288 +3162,288 @@ impl Worker {
                 let retry_due = until(retry.next_due());
                 let rooms_now = until(rooms_due.at);
                 tokio::select! {
-                    () = wait_panic_abandon() => {
-                        self.fenced.store(true, std::sync::atomic::Ordering::SeqCst);
-                        paused_commands.clear();
-                        break SessionEnd::Abandoned;
-                    }
-                    () = self.fence_notify.notified(), if !sync_paused => {
-                        if self.is_fenced() {
-                            sync_paused = true;
-                            client.send_queue().set_enabled(false).await;
-                            sync.stop().await;
+                        () = wait_panic_abandon() => {
+                            self.fenced.store(true, std::sync::atomic::Ordering::SeqCst);
+                            paused_commands.clear();
+                            break SessionEnd::Abandoned;
                         }
-                    }
-                () = rooms_now => {
-                    rooms_due.made();
-                    self.emit(MatrixEvent::Rooms(
-                        summarize(&rooms, &previews, &ignored, left, &notification_settings, &mut own_members).await,
-                    ));
-                }
-                () = timelines_idle => timelines.drop_idle(crate::time::Instant::now()),
-                Some(diffs) = space_changes.next() => {
-                    for diff in diffs {
-                        diff.apply(&mut space_filters);
-                    }
-                    self.emit(MatrixEvent::Spaces(
-                        spaces::summarize(client, &space_filters, left).await,
-                    ));
-                    manage::bump_watched(&manager.refresh_signal());
-                    emote_mgr.space_changed();
-                }
-                () = spaces_poke.notified() => {
-                    self.emit(MatrixEvent::Spaces(
-                        spaces::summarize(client, &space_filters, left).await,
-                    ));
-                }
-                change = notify_changes.recv(), if notify_open => {
-                    match change {
-                        Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            rooms_due.soon(crate::time::Instant::now());
+                        () = self.fence_notify.notified(), if !sync_paused => {
+                            if self.is_fenced() {
+                                sync_paused = true;
+                                client.send_queue().set_enabled(false).await;
+                                sync.stop().await;
+                            }
                         }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                            notify_open = false;
-                        }
-                    }
-                }
-                // A room kept out of the list is one the account is in after all, an
-                // invitation or a knock for one came (making the list showed it), or it
-                // is time to ask the server about one. (A space can be such a room, and
-                // the spaces leave out the rooms that were left: they are told again too.)
-                () = left.due() => {
-                    // One that is back has its latest message followed and hydrated from now on.
-                    let _ = own_members.ensure(&rooms, left);
-                    previews.listen(client, &rooms, left);
-                    let _ = previews.hydrate(&rooms, left, &ignored);
-                    rooms_due.soon(crate::time::Instant::now());
-                    self.emit(MatrixEvent::Spaces(
-                        spaces::summarize(client, &space_filters, left).await,
-                    ));
-                }
-                () = relist.notified() => rooms_due.soon(crate::time::Instant::now()),
-                incoming = verifier.next_incoming() => verifier.on_incoming(incoming).await,
-                // Keys came in from a file: what is on screen may be readable now.
-                () = devices.next_imported() => timelines.retry_decryption().await,
-                Some(diffs) = entries.next() => {
-                    for diff in diffs {
-                        diff.apply(&mut rooms);
-                    }
-                    // Batches that came meanwhile are taken in with it: the members and
-                    // the previews are seen to once for them all.
-                    while let Some(Some(diffs)) = futures::FutureExt::now_or_never(entries.next()) {
-                        for diff in diffs {
-                            diff.apply(&mut rooms);
-                        }
-                    }
-                    // Emit the first room list right away from in-memory metadata so
-                    // startup never blocks on per-room store reads (`OwnMembers` or
-                    // `Previews` profile loads).
-                    if rooms_due.rooms_came(crate::time::Instant::now()) {
+                    () = rooms_now => {
                         rooms_due.made();
                         self.emit(MatrixEvent::Rooms(
                             summarize(&rooms, &previews, &ignored, left, &notification_settings, &mut own_members).await,
                         ));
                     }
-                    let more_own = own_members.ensure(&rooms, left);
-                    // The SDK works out a room's latest message only for rooms it was
-                    // asked to; ask once for each (from the event cache), then hydrate
-                    // preview lines in bounded background batches (top rooms first).
-                    previews.listen(client, &rooms, left);
-                    let more_previews = previews.hydrate(&rooms, left, &ignored);
-                    if more_own || more_previews {
-                        rooms_due.soon(crate::time::Instant::now());
-                    }
-                    _notices.arm();
-                }
-                // The timelines stay: the SDK clears every room's event cache in place
-                // when the list changes (each timeline, shown or kept, starts over from
-                // the same empty cache a new one would), and their forwarders, and any
-                // opened later, leave out who is ignored now.
-                Ok(()) = ignored.changed() => {
-                    previews.invalidate();
-                    let _ = previews.hydrate(&rooms, left, &ignored);
-                    rooms_due.soon(crate::time::Instant::now());
-                }
-                recount = own_members.finished() => {
-                    let more = own_members.ensure(&rooms, left);
-                    // Our membership in a room with unread messages came: what came
-                    // before it is counted now (see `OwnMembers::late_counts`).
-                    if recount || more {
-                        rooms_due.soon(crate::time::Instant::now());
-                    }
-                }
-                done = previews.finished() => {
-                    let changed = previews.took(done, &rooms, left);
-                    let more = previews.hydrate(&rooms, left, &ignored);
-                    if changed || more {
-                        rooms_due.soon(crate::time::Instant::now());
-                    }
-                }
-                Some(opened) = timelines.next_opened() => timelines.on_opened(opened).await,
-                () = &mut beat => {
-                    beat.set(client.wait_for_sync());
-                    let now = crate::time::Instant::now();
-                    last_sync_response = now;
-                    retry.answered(now);
-                }
-                () = retry_due, if !sync_paused && !self.is_fenced() => {
-                    let due = retry.due(crate::time::Instant::now());
-                    if due.start {
-                        retry.started();
-                        sync.start().await;
-                        last_sync_response = crate::time::Instant::now();
-                    }
-                    if due.went_offline {
-                        self.emit(MatrixEvent::Sync(SyncStatus::Offline));
-                    }
-                    if due.came_back {
-                        tracing::info!("the sync is through again");
-                        back_online(client, &mut history).await;
-                        // A failure that came with this timer is the next branch's to
-                        // tell (through `retry`), never as "sync error".
-                        let state = sync.state().get();
-                        if !matches!(state, State::Error(_)) {
-                            self.emit(MatrixEvent::Sync(sync_status(&state)));
+                    () = timelines_idle => timelines.drop_idle(crate::time::Instant::now()),
+                    Some(diffs) = space_changes.next() => {
+                        for diff in diffs {
+                            diff.apply(&mut space_filters);
                         }
-                        if let Some(trouble) = trouble.as_mut().filter(|trouble| trouble.reload) {
-                            trouble.reload = false;
-                            self.emit(MatrixEvent::SyncTrouble(trouble.clone()));
-                        }
+                        self.emit(MatrixEvent::Spaces(
+                            spaces::summarize(client, &space_filters, left).await,
+                        ));
+                        manage::bump_watched(&manager.refresh_signal());
+                        emote_mgr.space_changed();
                     }
-                }
-                Some(state) = sync_state.next() => {
-                    if sync_paused || self.is_fenced() {
-                        // Expected transition (or 401 after another tab refreshed tokens)
-                        // while frozen/fenced: never spin retry timers, emit churn, or
-                        // mutate shared `mr.session` with soft/hard logout (`H1`).
-                    } else if let State::Error(err) = &state
-                        && let Some(soft_logout) = token_rejected(err)
-                    {
-                        // Since matrix-sdk-ui 0.20 a token the server no longer takes ends
-                        // the service with an error (it went offline before). The session
-                        // change below says the same and comes first; this ends the
-                        // session the same way should that one be missed, so that it never
-                        // just stops with "sync error".
-                        tracing::warn!(
-                            soft_logout,
-                            "the server no longer accepts this session"
-                        );
-                        if soft_logout {
-                            break SessionEnd::SoftLogout;
-                        }
-                        break SessionEnd::Expired;
-                    } else if let State::Error(err) = &state {
-                        let why = sync_why(err);
-                        let failed = retry.failed(why, crate::time::Instant::now());
-                        tracing::warn!(
-                            %why,
-                            in_a_row = failed.in_a_row,
-                            pause_s = failed.pause.as_secs(),
-                            "the sync failed"
-                        );
-                        if failed.went_down {
-                            history.offline();
-                        }
-                        if failed.went_offline {
-                            self.emit(MatrixEvent::Sync(SyncStatus::Offline));
-                        }
-                        let now = SyncTrouble {
-                            why: why.to_string(),
-                            at: crate::time::Zone::Local.now().strftime("%H:%M").to_string(),
-                            in_a_row: failed.in_a_row,
-                            reload: failed.reload,
-                        };
-                        self.emit(MatrixEvent::SyncTrouble(now.clone()));
-                        trouble = Some(now);
-                        if failed.repair {
-                            if event_cache_failed(err) {
-                                let cleared = paging::clear_caches(client.clone()).await;
-                                tracing::info!(cleared, "starting the event cache anew");
-                            } else {
-                                tracing::info!("starting the sync sessions anew");
-                                sync.expire_sessions().await;
+                    () = spaces_poke.notified() => {
+                        self.emit(MatrixEvent::Spaces(
+                            spaces::summarize(client, &space_filters, left).await,
+                        ));
+                    }
+                    change = notify_changes.recv(), if notify_open => {
+                        match change {
+                            Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                rooms_due.soon(crate::time::Instant::now());
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                notify_open = false;
                             }
                         }
-                        if failed.pause.is_zero() {
+                    }
+                    // A room kept out of the list is one the account is in after all, an
+                    // invitation or a knock for one came (making the list showed it), or it
+                    // is time to ask the server about one. (A space can be such a room, and
+                    // the spaces leave out the rooms that were left: they are told again too.)
+                    () = left.due() => {
+                        // One that is back has its latest message followed and hydrated from now on.
+                        let _ = own_members.ensure(&rooms, left);
+                        previews.listen(client, &rooms, left);
+                        let _ = previews.hydrate(&rooms, left, &ignored);
+                        rooms_due.soon(crate::time::Instant::now());
+                        self.emit(MatrixEvent::Spaces(
+                            spaces::summarize(client, &space_filters, left).await,
+                        ));
+                    }
+                    () = relist.notified() => rooms_due.soon(crate::time::Instant::now()),
+                    incoming = verifier.next_incoming() => verifier.on_incoming(incoming).await,
+                    // Keys came in from a file: what is on screen may be readable now.
+                    () = devices.next_imported() => timelines.retry_decryption().await,
+                    Some(diffs) = entries.next() => {
+                        for diff in diffs {
+                            diff.apply(&mut rooms);
+                        }
+                        // Batches that came meanwhile are taken in with it: the members and
+                        // the previews are seen to once for them all.
+                        while let Some(Some(diffs)) = futures::FutureExt::now_or_never(entries.next()) {
+                            for diff in diffs {
+                                diff.apply(&mut rooms);
+                            }
+                        }
+                        // Emit the first room list right away from in-memory metadata so
+                        // startup never blocks on per-room store reads (`OwnMembers` or
+                        // `Previews` profile loads).
+                        if rooms_due.rooms_came(crate::time::Instant::now()) {
+                            rooms_due.made();
+                            self.emit(MatrixEvent::Rooms(
+                                summarize(&rooms, &previews, &ignored, left, &notification_settings, &mut own_members).await,
+                            ));
+                        }
+                        let more_own = own_members.ensure(&rooms, left);
+                        // The SDK works out a room's latest message only for rooms it was
+                        // asked to; ask once for each (from the event cache), then hydrate
+                        // preview lines in bounded background batches (top rooms first).
+                        previews.listen(client, &rooms, left);
+                        let more_previews = previews.hydrate(&rooms, left, &ignored);
+                        if more_own || more_previews {
+                            rooms_due.soon(crate::time::Instant::now());
+                        }
+                        _notices.arm();
+                    }
+                    // The timelines stay: the SDK clears every room's event cache in place
+                    // when the list changes (each timeline, shown or kept, starts over from
+                    // the same empty cache a new one would), and their forwarders, and any
+                    // opened later, leave out who is ignored now.
+                    Ok(()) = ignored.changed() => {
+                        previews.invalidate();
+                        let _ = previews.hydrate(&rooms, left, &ignored);
+                        rooms_due.soon(crate::time::Instant::now());
+                    }
+                    recount = own_members.finished() => {
+                        let more = own_members.ensure(&rooms, left);
+                        // Our membership in a room with unread messages came: what came
+                        // before it is counted now (see `OwnMembers::late_counts`).
+                        if recount || more {
+                            rooms_due.soon(crate::time::Instant::now());
+                        }
+                    }
+                    done = previews.finished() => {
+                        let changed = previews.took(done, &rooms, left);
+                        let more = previews.hydrate(&rooms, left, &ignored);
+                        if changed || more {
+                            rooms_due.soon(crate::time::Instant::now());
+                        }
+                    }
+                    Some(opened) = timelines.next_opened() => timelines.on_opened(opened).await,
+                    () = &mut beat => {
+                        beat.set(client.wait_for_sync());
+                        let now = crate::time::Instant::now();
+                        last_sync_response = now;
+                        retry.answered(now);
+                    }
+                    () = retry_due, if !sync_paused && !self.is_fenced() => {
+                        let due = retry.due(crate::time::Instant::now());
+                        if due.start {
                             retry.started();
                             sync.start().await;
                             last_sync_response = crate::time::Instant::now();
                         }
-                    } else if !retry.down() {
-                        // While it fails, the bar says what `retry` says: the state says
-                        // running on each start.
-                        self.emit(MatrixEvent::Sync(sync_status(&state)));
+                        if due.went_offline {
+                            self.emit(MatrixEvent::Sync(SyncStatus::Offline));
+                        }
+                        if due.came_back {
+                            tracing::info!("the sync is through again");
+                            back_online(client, &mut history).await;
+                            // A failure that came with this timer is the next branch's to
+                            // tell (through `retry`), never as "sync error".
+                            let state = sync.state().get();
+                            if !matches!(state, State::Error(_)) {
+                                self.emit(MatrixEvent::Sync(sync_status(&state)));
+                            }
+                            if let Some(trouble) = trouble.as_mut().filter(|trouble| trouble.reload) {
+                                trouble.reload = false;
+                                self.emit(MatrixEvent::SyncTrouble(trouble.clone()));
+                            }
+                        }
+                    }
+                    Some(state) = sync_state.next() => {
+                        if sync_paused || self.is_fenced() {
+                            // Expected transition (or 401 after another tab refreshed tokens)
+                            // while frozen/fenced: never spin retry timers, emit churn, or
+                            // mutate shared `mr.session` with soft/hard logout (`H1`).
+                        } else if let State::Error(err) = &state
+                            && let Some(soft_logout) = token_rejected(err)
+                        {
+                            // Since matrix-sdk-ui 0.20 a token the server no longer takes ends
+                            // the service with an error (it went offline before). The session
+                            // change below says the same and comes first; this ends the
+                            // session the same way should that one be missed, so that it never
+                            // just stops with "sync error".
+                            tracing::warn!(
+                                soft_logout,
+                                "the server no longer accepts this session"
+                            );
+                            if soft_logout {
+                                break SessionEnd::SoftLogout;
+                            }
+                            break SessionEnd::Expired;
+                        } else if let State::Error(err) = &state {
+                            let why = sync_why(err);
+                            let failed = retry.failed(why, crate::time::Instant::now());
+                            tracing::warn!(
+                                %why,
+                                in_a_row = failed.in_a_row,
+                                pause_s = failed.pause.as_secs(),
+                                "the sync failed"
+                            );
+                            if failed.went_down {
+                                history.offline();
+                            }
+                            if failed.went_offline {
+                                self.emit(MatrixEvent::Sync(SyncStatus::Offline));
+                            }
+                            let now = SyncTrouble {
+                                why: why.to_string(),
+                                at: crate::time::Zone::Local.now().strftime("%H:%M").to_string(),
+                                in_a_row: failed.in_a_row,
+                                reload: failed.reload,
+                            };
+                            self.emit(MatrixEvent::SyncTrouble(now.clone()));
+                            trouble = Some(now);
+                            if failed.repair {
+                                if event_cache_failed(err) {
+                                    let cleared = paging::clear_caches(client.clone()).await;
+                                    tracing::info!(cleared, "starting the event cache anew");
+                                } else {
+                                    tracing::info!("starting the sync sessions anew");
+                                    sync.expire_sessions().await;
+                                }
+                            }
+                            if failed.pause.is_zero() {
+                                retry.started();
+                                sync.start().await;
+                                last_sync_response = crate::time::Instant::now();
+                            }
+                        } else if !retry.down() {
+                            // While it fails, the bar says what `retry` says: the state says
+                            // running on each start.
+                            self.emit(MatrixEvent::Sync(sync_status(&state)));
+                        }
+                    }
+                    Some(state) = list_state.next(), if !caught_up => {
+                        if caught_up_in(&state) {
+                            caught_up = true;
+                            start_check.caught_up(client, left);
+                            verifier.caught_up();
+                            history.caught_up();
+                            calls.set_caught_up();
+                            self.emit(MatrixEvent::CaughtUp);
+                        }
+                    }
+                    report = history.next() => history.on_report(report),
+                    Some(_) = recovery_states.next() => {
+                        self.emit(MatrixEvent::Recovery(verify::recovery_here(client).await));
+                    }
+                    change = session_changes.recv(), if session_open => {
+                        if let Some(end) = on_session_change(change, &mut session_open)
+                            && !sync_paused
+                            && !self.is_fenced()
+                        {
+                            break end;
+                        }
+                    }
+                    command = self.commands.recv() => {
+                        recv_cmd = Some(command);
                     }
                 }
-                Some(state) = list_state.next(), if !caught_up => {
-                    if caught_up_in(&state) {
-                        caught_up = true;
-                        start_check.caught_up(client, left);
-                        verifier.caught_up();
-                        history.caught_up();
-                        calls.set_caught_up();
-                        self.emit(MatrixEvent::CaughtUp);
-                    }
-                }
-                report = history.next() => history.on_report(report),
-                Some(_) = recovery_states.next() => {
-                    self.emit(MatrixEvent::Recovery(verify::recovery_here(client).await));
-                }
-                change = session_changes.recv(), if session_open => {
-                    if let Some(end) = on_session_change(change, &mut session_open)
-                        && !sync_paused
-                        && !self.is_fenced()
-                    {
-                        break end;
-                    }
-                }
-                command = self.commands.recv() => {
-                    recv_cmd = Some(command);
-                }
-            }
-            recv_cmd
-        };
-        if let Some(command) = incoming_cmd {
-            match command {
-                Some(MatrixCmd::Abandon) => {
-                    self.fenced.store(true, std::sync::atomic::Ordering::SeqCst);
-                    paused_commands.clear();
-                    break SessionEnd::Abandoned;
-                }
-                Some(MatrixCmd::Shutdown) | None => {
-                    if self.is_fenced() {
+                recv_cmd
+            };
+            if let Some(command) = incoming_cmd {
+                match command {
+                    Some(MatrixCmd::Abandon) => {
+                        self.fenced.store(true, std::sync::atomic::Ordering::SeqCst);
                         paused_commands.clear();
                         break SessionEnd::Abandoned;
                     }
-                    break SessionEnd::Shutdown;
-                }
-                Some(MatrixCmd::PauseSync) => {
-                    if !sync_paused {
-                        sync_paused = true;
-                        client.send_queue().set_enabled(false).await;
-                        sync.stop().await;
-                    }
-                }
-                Some(MatrixCmd::ResumeSync) => {
-                    if !self.is_fenced() {
-                        let was_paused = std::mem::replace(&mut sync_paused, false);
-                        let current = sync.state().get();
-                        if was_paused || retry.nudged() || !matches!(current, State::Running) {
-                            retry.started();
-                            sync.start().await;
-                            last_sync_response = crate::time::Instant::now();
+                    Some(MatrixCmd::Shutdown) | None => {
+                        if self.is_fenced() {
+                            paused_commands.clear();
+                            break SessionEnd::Abandoned;
                         }
-                        client.send_queue().set_enabled(true).await;
+                        break SessionEnd::Shutdown;
                     }
-                }
-                // While fenced or paused during a freeze, buffer commands (bounded) so a
-                // plain resume delivers them in order while `Abandon` drops them untouched.
-                Some(command) if self.is_fenced() || sync_paused => {
-                    if paused_commands.len() >= MAX_PAUSED_COMMANDS {
-                        let _ = paused_commands.pop_front();
+                    Some(MatrixCmd::PauseSync) => {
+                        if !sync_paused {
+                            sync_paused = true;
+                            client.send_queue().set_enabled(false).await;
+                            sync.stop().await;
+                        }
                     }
-                    paused_commands.push_back(command);
-                }
+                    Some(MatrixCmd::ResumeSync) => {
+                        if !self.is_fenced() {
+                            let was_paused = std::mem::replace(&mut sync_paused, false);
+                            let current = sync.state().get();
+                            if was_paused || retry.nudged() || !matches!(current, State::Running) {
+                                retry.started();
+                                sync.start().await;
+                                last_sync_response = crate::time::Instant::now();
+                            }
+                            client.send_queue().set_enabled(true).await;
+                        }
+                    }
+                    // While fenced or paused during a freeze, buffer commands (bounded) so a
+                    // plain resume delivers them in order while `Abandon` drops them untouched.
+                    Some(command) if self.is_fenced() || sync_paused => {
+                        if paused_commands.len() >= MAX_PAUSED_COMMANDS {
+                            let _ = paused_commands.pop_front();
+                        }
+                        paused_commands.push_back(command);
+                    }
                     Some(MatrixCmd::Recover { key }) => {
                         // Can take a while (downloads keys); must not block the loop.
                         let recovery = client.encryption().recovery();
@@ -3514,8 +3526,7 @@ impl Worker {
                         let events = self.events.clone();
                         while session_tasks.try_join_next().is_some() {}
                         session_tasks.spawn(async move {
-                            safety::report_content(client, events, room_id, event_id, reason)
-                                .await;
+                            safety::report_content(client, events, room_id, event_id, reason).await;
                         });
                     }
                     Some(MatrixCmd::SearchUsers { generation, query }) => {

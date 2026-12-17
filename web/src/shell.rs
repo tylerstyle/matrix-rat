@@ -921,15 +921,11 @@ impl Shell {
     }
 
     pub(crate) fn audio(&self) -> Option<Rc<audio_dom::AudioOut>> {
-        self.audio
-            .try_borrow()
-            .ok()
-            .and_then(|slot| slot.clone())
+        self.audio.try_borrow().ok().and_then(|slot| slot.clone())
     }
 
     pub(crate) fn audio_active(&self) -> bool {
-        self.audio()
-            .is_some_and(|out| out.has_media_session())
+        self.audio().is_some_and(|out| out.has_media_session())
     }
 
     pub(crate) fn video(&self) -> Option<&video_dom::VideoOut> {

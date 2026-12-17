@@ -206,9 +206,12 @@ pub(crate) fn is_crash_recorded() -> bool {
 /// accepted the deferral; returns `false` when running unwrapped so the caller can release
 /// locks synchronously.
 pub(crate) fn js_defer_crash_lock_release(timeout_ms: u32) -> bool {
-    call_crash_overlay("deferLockRelease", Some(&JsValue::from_f64(f64::from(timeout_ms))))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
+    call_crash_overlay(
+        "deferLockRelease",
+        Some(&JsValue::from_f64(f64::from(timeout_ms))),
+    )
+    .and_then(|v| v.as_bool())
+    .unwrap_or(false)
 }
 
 /// Invokes the pure-JS crash teardown helper (releasing registered Web Locks, wiping
