@@ -21,6 +21,7 @@ const VIEWER_LOOKING: &str = "Looking for older pictures…";
 const VIEWER_LOOKING_NEWER: &str = "Looking for newer pictures…";
 const VIEWER_NO_OLDER: &str = "No older pictures";
 const VIEWER_NO_NEWER: &str = "This is the newest picture";
+const VIEWER_NO_NEWER_LOADED: &str = "This is the newest picture in the loaded messages";
 const VIEWER_DIG_PAUSED: &str = "No older pictures found further back · ← keeps looking";
 const VIEWER_DIG_NEWER_PAUSED: &str = "Earlier replies not loaded yet · → keeps looking";
 const VIEWER_LOAD_FAILED: &str = "Could not load older messages · ← tries again";
@@ -580,6 +581,7 @@ impl App {
                 || text == VIEWER_LOOKING_NEWER
                 || text == VIEWER_NO_OLDER
                 || text == VIEWER_NO_NEWER
+                || text == VIEWER_NO_NEWER_LOADED
                 || text == VIEWER_DIG_PAUSED
                 || text == VIEWER_DIG_NEWER_PAUSED
         }) {
@@ -831,7 +833,7 @@ impl App {
                     }
                     self.clear_looking_toast();
                     let msg = if self.timeline.detached && !self.timeline.reached_end {
-                        "This is the newest picture in the loaded messages"
+                        VIEWER_NO_NEWER_LOADED
                     } else {
                         VIEWER_NO_NEWER
                     };
@@ -913,7 +915,7 @@ impl App {
                 DigDir::Older => self.show_toast(VIEWER_NO_OLDER),
                 DigDir::NewerFromRoot if !has_newer => {
                     let msg = if self.timeline.detached && !self.timeline.reached_end {
-                        "This is the newest picture in the loaded messages"
+                        VIEWER_NO_NEWER_LOADED
                     } else {
                         VIEWER_NO_NEWER
                     };
@@ -1110,7 +1112,7 @@ impl App {
             // Turning around calls off any active older-history dig.
             self.cancel_viewer_dig();
             let msg = if self.timeline.detached && !self.timeline.reached_end {
-                "This is the newest picture in the loaded messages"
+                VIEWER_NO_NEWER_LOADED
             } else {
                 VIEWER_NO_NEWER
             };
@@ -3518,16 +3520,13 @@ mod tests {
         app.on_event(key(KeyCode::Left));
         assert_eq!(viewer_toast(&app), VIEWER_NO_OLDER);
         app.on_event(key(KeyCode::Right));
-        assert_eq!(viewer_toast(&app), "This is the newest picture");
+        assert_eq!(viewer_toast(&app), VIEWER_NO_NEWER);
 
         // Detached timeline (`!reached_end`) reports "in the loaded messages" on newest end.
         app.timeline.detached = true;
         app.timeline.reached_end = false;
         app.on_event(key(KeyCode::Right));
-        assert_eq!(
-            viewer_toast(&app),
-            "This is the newest picture in the loaded messages"
-        );
+        assert_eq!(viewer_toast(&app), VIEWER_NO_NEWER_LOADED);
 
         // When 1 loaded picture pages back and DOES find an older picture, it steps straight into it!
         app.timeline.detached = false;
@@ -3557,6 +3556,19 @@ mod tests {
         );
         assert_eq!(app.timeline.selected, Some(0));
         assert_eq!(app.viewer_nav().map(|n| (n.at, n.of)), Some((1, 2)));
+
+        // Stepping away clears the detached-newest end toast.
+        app.on_event(key(KeyCode::Right));
+        app.timeline.detached = true;
+        app.timeline.reached_end = false;
+        app.on_event(key(KeyCode::Right));
+        assert_eq!(viewer_toast(&app), VIEWER_NO_NEWER_LOADED);
+        app.on_event(key(KeyCode::Left));
+        assert_eq!(
+            app.images.viewer_info().map(|i| i.key.as_str()),
+            Some("mxc://example.org/earlier")
+        );
+        assert_eq!(viewer_toast(&app), "");
     }
 
     #[test]
