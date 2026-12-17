@@ -422,10 +422,13 @@ impl App {
     /// menu and the hints. With no message for it selected: why it is not set up, if
     /// it is not.
     pub(crate) fn note_caps(&self) -> NoteCaps {
-        let selected = self
-            .timeline
-            .selected
-            .and_then(|index| self.messages().get(index));
+        self.note_caps_for(self.timeline.selected)
+    }
+
+    /// Same as [`Self::note_caps`] for a specific message selection (used by the command
+    /// palette so it obeys the same selection eligibility as message actions).
+    pub(crate) fn note_caps_for(&self, index: Option<usize>) -> NoteCaps {
+        let selected = index.and_then(|index| self.messages().get(index));
         let offer = |kind: NoteKind, why: Option<&'static str>| match selected
             .map(|message| self.note_offer(message, kind))
         {

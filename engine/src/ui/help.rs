@@ -16,6 +16,48 @@ const KEYBAR_HINT: &str = "Ctrl/Alt: tap = next key, hold = lock, tap = release"
 const MISMATCH_LEGEND: &str =
     "by a sender's name: sent on their behalf (not this room's bridge); press i for details";
 
+/// Appends the picture-viewer keys (`← → / h l`, browser `1×` swipe, and `Esc`) so
+/// stepping controls are discoverable in Help (`F1`) on both desktop and phones.
+fn append_viewer_help(
+    columns: &mut [Vec<Line<'static>>],
+    theme: &Theme,
+    platform: Platform,
+    col_w: usize,
+    spaced: bool,
+) {
+    let Some(target) = columns.last_mut() else {
+        return;
+    };
+    if spaced && !target.is_empty() {
+        target.push(Line::default());
+    }
+    target.push(Line::from(Span::styled(
+        "Picture viewer",
+        theme.style(Role::SidebarSection),
+    )));
+    let mut rows: Vec<(&str, &str)> = vec![("← → / h l", "Older / newer (gallery: + videos)")];
+    if platform.is_browser() {
+        rows.push(("Swipe (1×)", "Older (right) / newer (left)"));
+    }
+    rows.push(("Esc", "Back to chat (gallery: back to list)"));
+    for (key, description) in rows {
+        let label = format!(" {key:<11} ");
+        for (idx, (prefix, part)) in super::wrap_choice(&label, description, col_w)
+            .into_iter()
+            .enumerate()
+        {
+            if idx == 0 {
+                target.push(Line::from(vec![
+                    Span::styled(prefix, theme.style(Role::StatusKey)),
+                    Span::raw(part),
+                ]));
+            } else {
+                target.push(Line::from(vec![Span::raw(prefix), Span::raw(part)]));
+            }
+        }
+    }
+}
+
 /// Appends the short timeline warning-sign legend at the end of the flowed columns so it
 /// stays reachable when scrolling `?` on both desktop and narrow phone screens.
 fn append_signs_legend(
@@ -255,9 +297,11 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     let room = area.height.saturating_sub(3) as usize;
     let rows_of = |columns: &[Vec<Line>]| columns.iter().map(Vec::len).max().unwrap_or(0);
     let mut columns = flow(&theme, &sections, columns_wanted, true);
+    append_viewer_help(&mut columns, &theme, app.platform, col_w, true);
     append_signs_legend(&mut columns, &theme, col_w, true);
     if rows_of(&columns) > room {
         columns = flow(&theme, &sections, columns_wanted, false);
+        append_viewer_help(&mut columns, &theme, app.platform, col_w, false);
         append_signs_legend(&mut columns, &theme, col_w, false);
     }
     let rows = rows_of(&columns);
@@ -479,6 +523,34 @@ mod tests {
                     .any(|s| s.content == "\u{26a0}" && s.style == warn_style),
                 "legend ⚠ should use Role::Error"
             );
+        }
+    }
+
+    #[test]
+    fn viewer_help_documents_keys_and_fits_column_width() {
+        let theme = Theme::builtin(crate::theme::DEFAULT_THEME).unwrap();
+        for platform in [Platform::Terminal, Platform::Browser] {
+            for col_w in [20, 32, 46] {
+                let mut cols = vec![vec![Line::from("existing")]];
+                append_viewer_help(&mut cols, &theme, platform, col_w, true);
+                for line in &cols[0] {
+                    assert!(
+                        crate::text::width(&line.to_string()) <= col_w,
+                        "viewer help line wider than {col_w} on {platform:?}: {:?}",
+                        line.to_string()
+                    );
+                }
+                let joined: String = cols[0]
+                    .iter()
+                    .map(|l| l.to_string().trim().to_owned())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                assert!(joined.contains("Picture viewer"), "{joined}");
+                assert!(joined.contains("← → / h l"), "{joined}");
+                assert!(joined.contains("Older / newer"), "{joined}");
+                assert_eq!(joined.contains("Swipe (1×)"), platform.is_browser());
+                assert!(joined.contains("Esc"), "{joined}");
+            }
         }
     }
 }

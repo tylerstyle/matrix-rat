@@ -580,6 +580,9 @@ pub struct ImageStore {
     /// Changes whenever the space a picture takes in the timeline may have changed.
     pub layout_rev: u64,
     pub viewer: Option<Viewer>,
+    /// Monotonic counter incremented each time the viewer opens or switches entries so
+    /// the browser resets zoom/pan immediately (even while the next image is loading).
+    viewer_seq: u64,
     spinner: usize,
     /// A loading indicator was drawn in the current frame.
     animating: bool,
@@ -682,6 +685,7 @@ impl ImageStore {
             frame: 0,
             layout_rev: 0,
             viewer: None,
+            viewer_seq: 0,
             spinner: 0,
             animating: false,
             unverified: Vec::new(),
@@ -2679,9 +2683,15 @@ impl ImageStore {
         self.viewer.is_some()
     }
 
+    /// Monotonic generation of the currently open viewer entry, or `None` when closed.
+    pub fn viewer_generation(&self) -> Option<u64> {
+        self.viewer.is_some().then_some(self.viewer_seq)
+    }
+
     /// Opens the full-window view and asks for the whole file.
     pub fn open_viewer(&mut self, info: &ImageInfo) {
         self.close_viewer();
+        self.viewer_seq = self.viewer_seq.wrapping_add(1).max(1);
         let mut viewer = Viewer {
             info: info.clone(),
             state: ViewerState::Loading,
@@ -2731,6 +2741,7 @@ impl ImageStore {
     /// without a still picture): it shows its name and `why`.
     pub fn open_viewer_without_picture(&mut self, info: &ImageInfo, why: &str) {
         self.close_viewer();
+        self.viewer_seq = self.viewer_seq.wrapping_add(1).max(1);
         self.viewer = Some(Viewer {
             info: info.clone(),
             state: ViewerState::Failed(why.to_owned()),
@@ -4827,5 +4838,42 @@ mod tests {
             store.take_os_requests().as_slice(),
             [OsRequest::DecodeImage { .. }]
         ));
+    }
+
+    #[test]
+    fn viewer_generation_increments_on_open_and_step_and_clears_on_close() {
+        let mut store = ImageStore::new(Graphics::halfblocks());
+        let first = remote_image("mxc://example.org/gen-1", Some((400, 300)));
+        let second = remote_image("mxc://example.org/gen-2", Some((400, 300)));
+
+        assert_eq!(store.viewer_generation(), None);
+
+        store.open_viewer(&first);
+        let g1 = store.viewer_generation().expect("open viewer has gen");
+        assert!(g1 >= 1);
+
+        // Stepping to another picture increments the generation immediately.
+        store.open_viewer(&second);
+        let g2 = store.viewer_generation().expect("stepped viewer has gen");
+        assert!(g2 > g1);
+
+        // Stepping to the same media key (e.g. two messages sharing an mxc:// URL) also bumps it.
+        store.open_viewer(&second);
+        let g3 = store.viewer_generation().expect("re-opened viewer has gen");
+        assert!(g3 > g2);
+
+        // Opening a video-without-still entry bumps it too.
+        store.open_viewer_without_picture(&first, "no still picture");
+        let g4 = store
+            .viewer_generation()
+            .expect("placeholder viewer has gen");
+        assert!(g4 > g3);
+
+        // Closing clears the active generation back to None; reopening continues monotonically.
+        store.close_viewer();
+        assert_eq!(store.viewer_generation(), None);
+        store.open_viewer(&first);
+        let g5 = store.viewer_generation().expect("reopened viewer has gen");
+        assert!(g5 > g4);
     }
 }

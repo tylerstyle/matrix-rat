@@ -1157,6 +1157,11 @@ pub enum MatrixEvent {
         generation: u64,
         reached_start: bool,
     },
+    /// A request for older messages failed (network/server error); `reached_start` stays
+    /// false so the user can retry without automatic loops.
+    PaginateFailed {
+        generation: u64,
+    },
     /// A request for newer messages on a detached timeline finished.
     PaginatedForwards {
         generation: u64,
@@ -1542,6 +1547,7 @@ impl MatrixEvent {
                 "Paginated",
                 vec![generation(g), Some(format!("start: {reached_start}"))],
             ),
+            Self::PaginateFailed { generation: g } => ("PaginateFailed", vec![generation(g)]),
             Self::PaginatedForwards {
                 generation: g,
                 reached_end,

@@ -22,6 +22,9 @@ impl App {
         if let Some(item) = self.gallery_viewed() {
             return item.attachment();
         }
+        if let Some(tv) = self.timeline_viewed() {
+            return tv.attachment.clone();
+        }
         if let Some(info) = self.images.viewer_info() {
             return info.attachment();
         }

@@ -6,7 +6,9 @@ use crate::input::{KeyCode, KeyModifiers};
 use crate::lineedit::{EditKeys, LineEdit};
 use crate::modal::{Modal, Setting, SettingsMenu};
 use crate::model::{MsgKind, RoomKind};
-use crate::palette::{MessageCaps, Palette, PaletteContext, Pick, RoomItem, SpaceItem, Target};
+use crate::palette::{
+    MessageCaps, Palette, PaletteContext, PaletteMessageTarget, Pick, RoomItem, SpaceItem, Target,
+};
 use crate::theme::Theme;
 
 impl App {
@@ -36,7 +38,8 @@ impl App {
         let in_knock = self.room().is_some_and(|r| r.kind == RoomKind::Knock);
         let in_pending = in_invite || in_knock;
         let thread_open = self.thread_open();
-        let selected = self.timeline.selected.and_then(|i| self.messages().get(i));
+        let selected_idx = self.palette_selected_index();
+        let selected = selected_idx.and_then(|i| self.messages().get(i));
         let room = self.room();
         let selection = match selected {
             Some(m) => {
@@ -67,10 +70,7 @@ impl App {
                     can_pin: room.is_some_and(|r| Self::can_pin_message(r, m)),
                     can_forward: Self::can_forward_message(m),
                     can_user_info: m.sender_id.is_some(),
-                    can_keep: self
-                        .timeline
-                        .selected
-                        .is_some_and(|i| self.saved_key(i).is_some()),
+                    can_keep: selected_idx.is_some_and(|i| self.saved_key(i).is_some()),
                     kept: m.saved,
                 }
             }
@@ -124,8 +124,8 @@ impl App {
             recording: self.recording().is_some(),
             can_play_voice_note: self.can_play_voice_note(),
             playing_voice_note: self.playing_voice_note_here(),
-            audio: self.audio_caps(),
-            notes: self.note_caps(),
+            audio: self.audio_caps_for(selected_idx),
+            notes: self.note_caps_for(selected_idx),
             transcribe_command: self.notes.transcribe_text(),
             translate_command: self.notes.translate_text(),
             translate_language: crate::notes::language(&self.notes.translate_language),
@@ -203,13 +203,82 @@ impl App {
         }
     }
 
+    /// Selected message index eligible for command-palette message actions: `None` while
+    /// a gallery viewer is open or while the timeline viewer's shown picture does not
+    /// match `timeline.selected`.
+    fn palette_selected_index(&self) -> Option<usize> {
+        if self.gallery_viewed().is_some() {
+            return None;
+        }
+        let idx = self.timeline.selected?;
+        if self.timeline_viewed().is_some() && !self.timeline_viewer_matches_index(idx) {
+            return None;
+        }
+        self.messages().get(idx).map(|_| idx)
+    }
+
+    /// Captures the identity and state of `index` when the command palette opens.
+    fn capture_palette_message_target(&self, index: usize) -> Option<PaletteMessageTarget> {
+        let message = self.messages().get(index)?;
+        Some(PaletteMessageTarget {
+            room_id: self.room_id()?,
+            thread: self.thread_key().map(str::to_owned),
+            item: message.item.clone(),
+            id: message.id.clone(),
+            index,
+            kind: message.kind,
+            state: message.state,
+        })
+    }
+
+    /// Resolves a message target captured when the palette opened, distinguishing a
+    /// vanished message (removed or outside the window) from one still present whose
+    /// kind or send state changed (e.g. redacted in place, decrypted, or echo sent).
+    fn resolve_palette_message_target(&self, target: &PaletteMessageTarget) -> TargetStatus {
+        if self.room_id().as_deref() != Some(target.room_id.as_str())
+            || self.thread_key() != target.thread.as_deref()
+        {
+            return TargetStatus::Gone;
+        }
+        let msgs = self.messages();
+        let by_item = target
+            .item
+            .as_ref()
+            .and_then(|wanted| msgs.iter().position(|m| m.item.as_ref() == Some(wanted)));
+        let idx = by_item.or_else(|| {
+            if !target.id.is_empty() {
+                msgs.iter().position(|m| m.id == target.id)
+            } else if target.item.is_none() {
+                (target.index < msgs.len()).then_some(target.index)
+            } else {
+                None
+            }
+        });
+        let Some(idx) = idx else {
+            return TargetStatus::Gone;
+        };
+        let Some(msg) = msgs.get(idx) else {
+            return TargetStatus::Gone;
+        };
+        if msg.kind == target.kind && msg.state == target.state {
+            TargetStatus::Ready(idx)
+        } else {
+            TargetStatus::Changed
+        }
+    }
+
     pub(super) fn open_palette(&mut self) {
         if self.modal.is_some() || self.help_open {
             return;
         }
         self.theme_names = Theme::available(self.storage.as_ref());
+        let target = self
+            .palette_selected_index()
+            .and_then(|idx| self.capture_palette_message_target(idx));
         let ctx = self.palette_context();
-        self.open_modal(Modal::Palette(Palette::open(ctx)));
+        let mut palette = Palette::open(ctx);
+        palette.message_target = target;
+        self.open_modal(Modal::Palette(palette));
     }
 
     pub(super) fn on_palette_key(&mut self, code: KeyCode, mods: KeyModifiers) {
@@ -261,16 +330,18 @@ impl App {
     }
 
     pub(super) fn run_palette_at(&mut self, filtered_index: usize) {
-        let (entry, pick) = match &mut self.modal {
+        let (entry, pick, message_target, audio_is_stop) = match &mut self.modal {
             Some(Modal::Palette(palette)) => {
                 let entry = palette.entry_at(filtered_index).cloned();
                 let pick = entry
                     .as_ref()
                     .filter(|e| e.enabled && matches!(e.target, Target::Room(_)))
                     .and_then(|_| palette.pick.take());
-                (entry, pick)
+                let message_target = palette.message_target.take();
+                let audio_is_stop = palette.audio_is_stop;
+                (entry, pick, message_target, audio_is_stop)
             }
-            _ => (None, None),
+            _ => (None, None, None, false),
         };
         let Some(entry) = entry else {
             return;
@@ -281,6 +352,58 @@ impl App {
         // Close before dispatching so actions that open another modal (Settings, Emoji,
         // Verify, Logout confirmation) are not blocked by `self.modal.is_none()`.
         self.modal = None;
+        // An entry labelled "Stop audio" at open time only ever stops playback and never
+        // reads `timeline.selected` or starts another sound.
+        if entry.target == Target::Action(Action::PlayAudio) && audio_is_stop {
+            if self.audio_active() {
+                self.stop_audio();
+            } else {
+                self.show_toast("Nothing is playing");
+                self.dirty = true;
+            }
+            return;
+        }
+        let viewer_saves = self.viewer_saves();
+        // Refuse saving or opening a timeline picture that was redacted or edited into
+        // non-picture media while the palette was open (keep working if it only left the
+        // loaded window after a timeline reset).
+        if viewer_saves
+            && matches!(
+                entry.target,
+                Target::Action(Action::Save | Action::OpenExternal)
+            )
+            && self.timeline_viewer_redacted_or_changed()
+        {
+            self.mark_timeline_viewer_palette_refused();
+            self.show_toast(super::media::PALETTE_MESSAGE_CHANGED);
+            return;
+        }
+        // Message-targeting actions always resolve against the message captured when the
+        // palette opened (and refuse if none was captured, or if it vanished or changed
+        // kind/state meanwhile), never falling through to an unrelated selection.
+        if let Target::Action(action) = entry.target
+            && palette_action_targets_message(action, viewer_saves, self.focus)
+        {
+            let status = match message_target.as_ref() {
+                Some(target) => self.resolve_palette_message_target(target),
+                None => TargetStatus::Gone,
+            };
+            match status {
+                TargetStatus::Ready(idx) => {
+                    self.timeline.selected = Some(idx);
+                }
+                TargetStatus::Gone => {
+                    self.mark_timeline_viewer_palette_refused();
+                    self.show_toast(super::media::PALETTE_MESSAGE_GONE);
+                    return;
+                }
+                TargetStatus::Changed => {
+                    self.mark_timeline_viewer_palette_refused();
+                    self.show_toast(super::media::PALETTE_MESSAGE_CHANGED);
+                    return;
+                }
+            }
+        }
         // When opened over the picture viewer, keep the viewer underneath for overlays,
         // theme/setting tweaks, and viewer-compatible actions; close it before navigating
         // rooms/spaces or running room/timeline/composer commands so their effect is visible.
@@ -307,7 +430,7 @@ impl App {
                 )
         );
         if self.images.viewer_open() && !keeps_viewer {
-            self.images.close_viewer();
+            self.close_viewer_for_palette();
         }
         if self.video_open() && !keeps_viewer {
             self.drop_video();
@@ -317,6 +440,7 @@ impl App {
         // showed went meanwhile).
         if !keeps_viewer {
             self.gallery_behind = None;
+            self.timeline_viewer = None;
         }
         match entry.target {
             Target::Action(action) => self.perform(action),
@@ -448,6 +572,143 @@ impl App {
             | Setting::SidebarWidth
             | Setting::TextSize => self.change_setting(setting, 1),
         }
+    }
+}
+
+/// Outcome of resolving a [`PaletteMessageTarget`] captured when the palette opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetStatus {
+    Ready(usize),
+    Changed,
+    Gone,
+}
+
+/// Whether `action`, invoked from the command palette, targets the timeline's selected
+/// message (and must therefore resolve against the message captured when the palette opened).
+fn palette_action_targets_message(
+    action: Action,
+    viewer_saves: bool,
+    focus: crate::action::Pane,
+) -> bool {
+    match action {
+        Action::Reply
+        | Action::Edit
+        | Action::React
+        | Action::Delete
+        | Action::DeleteWithReason
+        | Action::PinMessage
+        | Action::ForwardMessage
+        | Action::RetryDecryption
+        | Action::UserInfo
+        | Action::MessageDetails
+        | Action::SaveForLater
+        | Action::RemindMe
+        | Action::Copy
+        | Action::CopyCode
+        | Action::Open
+        | Action::OpenThread
+        | Action::JumpToReply
+        | Action::Transcribe
+        | Action::TranscribeAgain
+        | Action::Translate
+        | Action::TranslateAgain
+        | Action::PlayAudio => true,
+        Action::Save | Action::OpenExternal => !viewer_saves,
+        Action::ContextMenu => focus == crate::action::Pane::Timeline,
+        Action::Quit
+        | Action::Suspend
+        | Action::FocusNext
+        | Action::FocusPrev
+        | Action::Focus(_)
+        | Action::FocusDir(_)
+        | Action::FocusRoomFilter
+        | Action::ToggleHelp
+        | Action::CycleTheme
+        | Action::ToggleSidebar
+        | Action::Back
+        | Action::CloseChat
+        | Action::PageUp
+        | Action::PageDown
+        | Action::JumpToNewest
+        | Action::SidebarUp
+        | Action::SidebarDown
+        | Action::SidebarOpen
+        | Action::SelectOlder
+        | Action::SelectNewer
+        | Action::Send
+        | Action::Newline
+        | Action::CancelCompose
+        | Action::EditLast
+        | Action::ComposeInEditor
+        | Action::OpenEmoji
+        | Action::AcceptInvite
+        | Action::DeclineInvite
+        | Action::WithdrawKnock
+        | Action::LoginSubmit
+        | Action::LoginBrowser
+        | Action::LoginLogout
+        | Action::LoginRetry
+        | Action::RecoverySubmit
+        | Action::CloseModal
+        | Action::OpenSettings
+        | Action::StartVerification
+        | Action::RoomPrev
+        | Action::RoomNext
+        | Action::RoomActive
+        | Action::Search
+        | Action::SearchEverywhere
+        | Action::SpaceNext
+        | Action::SpacePrev
+        | Action::SpaceInfo
+        | Action::FilterUnread
+        | Action::FilterPeople
+        | Action::Verify(_)
+        | Action::CloseThread
+        | Action::Attach
+        | Action::RecordVoice
+        | Action::PastePicture
+        | Action::OpenPalette
+        | Action::OpenRoom(_)
+        | Action::SelectTheme(_)
+        | Action::Setting(_)
+        | Action::NewRoom
+        | Action::RoomInfo
+        | Action::LeaveRoom
+        | Action::InviteUser
+        | Action::Manage(_)
+        | Action::JumpToOldest
+        | Action::SidebarTop
+        | Action::SidebarBottom
+        | Action::JumpToUnread
+        | Action::ToggleUnread
+        | Action::MarkAllRead
+        | Action::OpenPinned
+        | Action::OpenThreads
+        | Action::OpenGallery
+        | Action::Devices(_)
+        | Action::CreatePoll
+        | Action::OpenStickers
+        | Action::PlayVoiceNote
+        | Action::PauseAudio
+        | Action::SeekAudio(_)
+        | Action::PlaybackSpeed
+        | Action::OpenSaved
+        | Action::Doctor
+        | Action::ShowCrashNote
+        | Action::ArchiveRoom
+        | Action::CatchUp
+        | Action::ApplyUpdate
+        | Action::OpenCall
+        | Action::DeclineCall
+        | Action::LastRoom
+        | Action::JumpToDate
+        | Action::SendNotice
+        | Action::GoToNewRoom
+        | Action::GoToOldRoom
+        | Action::IdentityChanges
+        | Action::AcceptIdentity
+        | Action::WithdrawVerification
+        | Action::Identity(_) => false,
     }
 }
 

@@ -826,6 +826,16 @@ class Page {
     await sleep(15);
     await this.cmd("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
   }
+  async swipeX(startX, endX, y, steps = 10, id = 4) {
+    await this.cmd("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: startX, y, id }] });
+    for (let i = 1; i <= steps; i++) {
+      const x = startX + ((endX - startX) * i) / steps;
+      await sleep(15);
+      await this.cmd("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x, y, id }] });
+    }
+    await sleep(15);
+    await this.cmd("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  }
   async pinch(cx, cy, startHalfSpan, endHalfSpan, steps = 8) {
     const p1 = { x: cx - startHalfSpan, y: cy, id: 10 };
     const p2 = { x: cx + startHalfSpan, y: cy, id: 11 };
@@ -10267,6 +10277,43 @@ if (sessionUrl && part("decode")) {
       });
     }
 
+    // Room 2c: Viewer Steps Room (first.png, clip.mp4 video, second.png) for timeline + gallery stepping & touch swipe.
+    const rSteps = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
+      name: "Viewer Steps Room",
+      preset: "private_chat",
+    });
+    const stepsRoomId = rSteps.json?.room_id;
+    if (stepsRoomId) {
+      createdRooms.push(stepsRoomId);
+      const firstBuf = makePng(200, 120, [210, 80, 60, 255]);
+      const secondBuf = makePng(200, 120, [50, 150, 220, 255]);
+      const thumbBuf = makePng(160, 100, [40, 180, 90, 255]);
+      const firstMxc = await csUploadPlain(bobToken, "first.png", firstBuf, "image/png");
+      const secondMxc = await csUploadPlain(bobToken, "second.png", secondBuf, "image/png");
+      const thumbMxc = await csUploadPlain(bobToken, "thumb.png", thumbBuf, "image/png");
+      const vidMxc = await csUploadPlain(bobToken, "between.mp4", Buffer.from("fake-mp4-steps"), "video/mp4");
+      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(stepsRoomId)}/send/m.room.message/step-first`, bobToken, {
+        msgtype: "m.image", body: "first.png", url: firstMxc, info: { mimetype: "image/png", w: 200, h: 120, size: firstBuf.length },
+      });
+      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(stepsRoomId)}/send/m.room.message/step-video`, bobToken, {
+        msgtype: "m.video",
+        body: "between.mp4",
+        url: vidMxc,
+        info: {
+          mimetype: "video/mp4",
+          w: 160,
+          h: 100,
+          size: 14,
+          duration: 3000,
+          thumbnail_url: thumbMxc,
+          thumbnail_info: { mimetype: "image/png", w: 160, h: 100, size: thumbBuf.length },
+        },
+      });
+      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(stepsRoomId)}/send/m.room.message/step-second`, bobToken, {
+        msgtype: "m.image", body: "second.png", url: secondMxc, info: { mimetype: "image/png", w: 200, h: 120, size: secondBuf.length },
+      });
+    }
+
     // Room 3: Corrupt bytes, 30000x30000 PNG, 30000x30000 JPEG.
     const rRefuse = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
       name: "Decode Refusal Room",
@@ -10676,6 +10723,142 @@ if (sessionUrl && part("decode")) {
       openedReal && realReady && !!stickerCanvas && !!videoCanvas &&
       clippedOk && occludedSnap.count === 0 && restoredSnap.inlineCount === 3,
       `ready=${realReady} sticker=${!!stickerCanvas} video=${!!videoCanvas} clipped=${clippedOk} occluded=${occludedSnap.count} restored=${restoredSnap.inlineCount}`);
+
+    // 2c. Timeline picture viewer (pictures only, Left=older, Right=newer,
+    // ‹/› click, 1x touch swipe vs zoomed pan, Esc back to chat) + flipped gallery viewer.
+    const openedSteps = await openRoomByQuickJump("Viewer Steps Room", "viewer steps");
+    let stepsReady = false;
+    for (let i = 0; i < 120; i++) {
+      const snap = await scanPictures();
+      if (snap.inlineCount === 3 && snap.items.every((it) => it.bw > 0)) {
+        stepsReady = true;
+        break;
+      }
+      await sleep(100);
+    }
+    // Open newest picture (second.png) via Alt-2 -> o: Alt-2 selects the newest message (second.png),
+    // and the timeline viewer shows 2/2 (skipping between.mp4!).
+    await decPage.key("2", "Digit2", 50, 1);
+    await sleep(100);
+    await decPage.key("o", "KeyO", 79);
+    const tlOpenSecond = await decPage.waitFor(
+      (t) => t.includes("2/2 · second.png") && t.includes("Esc close"),
+      "timeline viewer on 2/2 second.png",
+      10000,
+    );
+    // Click on-screen `‹` (older) -> skips between.mp4 straight to 1/2 · first.png, then `›` -> 2/2 · second.png!
+    const leftArrowPt = await decPage.find("‹");
+    if (leftArrowPt) {
+      await decPage.click(leftArrowPt[0], leftArrowPt[1]);
+    }
+    const tlClickOlder = !!leftArrowPt && (await decPage.waitText("1/2 · first.png", 8000));
+    const rightArrowPt = await decPage.find("›");
+    if (rightArrowPt) {
+      await decPage.click(rightArrowPt[0], rightArrowPt[1]);
+    }
+    const tlClickNewer = !!rightArrowPt && (await decPage.waitText("2/2 · second.png", 8000));
+    // ArrowLeft -> older (1/2 · first.png), ArrowRight -> newer (2/2 · second.png).
+    await decPage.key("ArrowLeft", "ArrowLeft", 37);
+    const tlKeyOlder = await decPage.waitText("1/2 · first.png", 8000);
+    await decPage.key("ArrowRight", "ArrowRight", 39);
+    const tlKeyNewer = await decPage.waitText("2/2 · second.png", 8000);
+    // Touch swipe at 1.0x zoom: swipe right -> older (1/2 · first.png), swipe left -> newer (2/2 · second.png),
+    // then swipe right -> older (1/2 · first.png).
+    const gStep = await decPage.geometry();
+    const scx = gStep.term.left + gStep.columns * gStep.cellW * 0.5;
+    const scy = gStep.term.top + gStep.rows * gStep.cellH * 0.5;
+    await decPage.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 2 });
+    await decPage.swipeX(scx - 110, scx + 110, scy, 8, 21);
+    const tlSwipeOlder = await decPage.waitText("1/2 · first.png", 8000);
+    await decPage.swipeX(scx + 110, scx - 110, scy, 8, 22);
+    const tlSwipeNewer = await decPage.waitText("2/2 · second.png", 8000);
+    await decPage.swipeX(scx - 110, scx + 110, scy, 8, 23);
+    const tlSwipeOlder2 = await decPage.waitText("1/2 · first.png", 8000);
+    // Wait for first.png viewer canvas to render, then pinch-zoom > 1.5x and drag horizontally:
+    // MUST pan without stepping!
+    let firstCanvasReady = false;
+    for (let i = 0; i < 80; i++) {
+      const snap = await scanPictures();
+      if (snap.viewerCount === 1) {
+        firstCanvasReady = true;
+        break;
+      }
+      await sleep(100);
+    }
+    let zoomBeforeDrag = 0;
+    let zoomAfterDrag = 0;
+    let zoomedDragDidNotStep = false;
+    let stepResetsZoom = false;
+    if (firstCanvasReady) {
+      await decPage.pinch(scx, scy, 40, 120, 6);
+      await sleep(150);
+      zoomBeforeDrag = await decPage.eval(`parseFloat(document.querySelector("#avatars canvas.mr-picture-viewer")?.getAttribute("data-zoom") ?? "0")`);
+      await decPage.swipeX(scx + 110, scx - 110, scy, 8, 24);
+      await sleep(200);
+      const txtAfterZoomDrag = await decPage.text();
+      zoomAfterDrag = await decPage.eval(`parseFloat(document.querySelector("#avatars canvas.mr-picture-viewer")?.getAttribute("data-zoom") ?? "0")`);
+      zoomedDragDidNotStep = zoomBeforeDrag > 1.5 && zoomAfterDrag > 1.5 && txtAfterZoomDrag.includes("1/2 · first.png");
+      // Stepping with ArrowRight while zoomed resets zoom cleanly to 1.0x on the next picture.
+      await decPage.key("ArrowRight", "ArrowRight", 39);
+      const steppedToSecond = await decPage.waitText("2/2 · second.png", 8000);
+      await sleep(150);
+      const zoomAfterStep = await decPage.eval(`parseFloat(document.querySelector("#avatars canvas.mr-picture-viewer")?.getAttribute("data-zoom") ?? "0")`);
+      stepResetsZoom = steppedToSecond && Math.abs(zoomAfterStep - 1.0) < 0.01;
+    }
+    await decPage.cmd("Emulation.setTouchEmulationEnabled", { enabled: false });
+    // Esc returns straight to chat (NOT Gallery list!).
+    await decPage.key("Escape", "Escape", 27);
+    const tlEscToChat = await decPage.waitFor(
+      (t) => !t.includes("2/2 · second.png") && !t.includes("1/2 · first.png") && t.includes("#Viewer Steps Room") && !t.includes("Media and files —"),
+      "Esc from timeline viewer back to chat",
+      5000,
+    );
+    ok("viewer-steps: timeline viewer steps pictures only (‹/› click, Left=older/Right=newer, 1x touch swipe vs zoomed pan, Esc to chat)",
+      openedSteps && stepsReady && !!tlOpenSecond && tlClickOlder && tlClickNewer && tlKeyOlder && tlKeyNewer &&
+      tlSwipeOlder && tlSwipeNewer && tlSwipeOlder2 && firstCanvasReady && zoomedDragDidNotStep && stepResetsZoom && !!tlEscToChat,
+      `open=${!!tlOpenSecond} click=${tlClickOlder}/${tlClickNewer} keys=${tlKeyOlder}/${tlKeyNewer} swipe=${tlSwipeOlder}/${tlSwipeNewer}/${tlSwipeOlder2} zoom=${zoomBeforeDrag}->${zoomAfterDrag} stay=${zoomedDragDidNotStep} reset=${stepResetsZoom} esc=${!!tlEscToChat}`);
+
+    // Gallery viewer in Viewer Steps Room: flipped Left=older / Right=newer (3/3 second -> 2/3 between.mp4 -> 1/3 first -> 2/3 between.mp4, Esc -> list).
+    await decPage.key("p", "KeyP", 80, 2);
+    await decPage.waitText("Command palette", 5000);
+    await decPage.type("media and files");
+    await decPage.waitText("Media and files of this room", 5000);
+    await decPage.key("Enter", "Enter", 13);
+    const galStepsWalked = await decPage.waitFor(
+      (t) => t.includes("Media and files —") && t.includes("That is all, back to the room's start"),
+      "Viewer Steps gallery walked",
+      30000,
+    );
+    await decPage.key("Enter", "Enter", 13);
+    const galTopNewest = await decPage.waitFor(
+      (t) => t.includes("3/3 · second.png") && t.includes("Esc back"),
+      "gallery viewer on 3/3 second.png",
+      8000,
+    );
+    await decPage.key("ArrowLeft", "ArrowLeft", 37);
+    const galLeftVideo = await decPage.waitFor(
+      (t) => t.includes("2/3 · between.mp4") && t.includes("Enter play"),
+      "gallery viewer Left -> 2/3 between.mp4",
+      8000,
+    );
+    await decPage.key("ArrowLeft", "ArrowLeft", 37);
+    const galLeftOldest = await decPage.waitText("1/3 · first.png", 8000);
+    await decPage.key("ArrowRight", "ArrowRight", 39);
+    const galRightVideo = await decPage.waitText("2/3 · between.mp4", 8000);
+    // Gallery viewer 1.0x horizontal touch swipe: swipe right -> older (1/3 first.png), swipe left -> newer (2/3 between.mp4).
+    await decPage.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 2 });
+    await decPage.swipeX(scx - 110, scx + 110, scy, 8, 25);
+    const galSwipeOlder = await decPage.waitText("1/3 · first.png", 8000);
+    await decPage.swipeX(scx + 110, scx - 110, scy, 8, 26);
+    const galSwipeNewer = await decPage.waitText("2/3 · between.mp4", 8000);
+    await decPage.cmd("Emulation.setTouchEmulationEnabled", { enabled: false });
+    await decPage.key("Escape", "Escape", 27);
+    const galEscToList = await decPage.waitText("Media and files —", 5000);
+    await decPage.key("Escape", "Escape", 27);
+    await decPage.waitGone("Media and files —", 5000);
+    ok("viewer-steps: gallery viewer flipped direction + 1x touch swipe (Left=older 3/3->2/3->1/3, Right=newer 1/3->2/3, Esc back to gallery list)",
+      !!galStepsWalked && !!galTopNewest && !!galLeftVideo && galLeftOldest && galRightVideo && galSwipeOlder && galSwipeNewer && !!galEscToList,
+      `walked=${!!galStepsWalked} top=${!!galTopNewest} leftVid=${!!galLeftVideo} oldest=${galLeftOldest} rightVid=${galRightVideo} swipe=${galSwipeOlder}/${galSwipeNewer} esc=${!!galEscToList}`);
 
     // 3. Decode Refusal Room: 30000x30000 PNG, 30000x30000 JPEG, and corrupt bytes are refused cleanly and Save works.
     if (downloadsDir) {

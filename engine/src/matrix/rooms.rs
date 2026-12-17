@@ -522,24 +522,27 @@ impl Timelines {
         let live = detached_start.is_none() && !timeline.is_threaded();
         let left = self.left.clone();
         let paging = Paging::spawn(self.events.clone(), async move {
-            let reached_start = match page_back(&timeline, live, &left).await {
-                Ok(reached_start) => reached_start,
+            match page_back(&timeline, live, &left).await {
+                Ok(reached_start) => {
+                    if let Some(flag) = detached_start {
+                        flag.store(reached_start, Ordering::Release);
+                    }
+                    MatrixEvent::Paginated {
+                        generation,
+                        reached_start,
+                    }
+                }
                 // All caches were cleared after a panic: the timeline starts afresh, and
                 // its reset reaches the UI on its own, perhaps before this answer, which
                 // must not then say the start of what is loaded anew was reached.
-                Err(PageError::Panicked { cleared: true }) => false,
+                Err(PageError::Panicked { cleared: true }) => MatrixEvent::Paginated {
+                    generation,
+                    reached_start: false,
+                },
                 Err(err) => {
                     tracing::warn!(why = %logsafe::kind(&err), "could not load older messages");
-                    // Report "done" so the UI does not retry in a loop.
-                    true
+                    MatrixEvent::PaginateFailed { generation }
                 }
-            };
-            if let Some(flag) = detached_start {
-                flag.store(reached_start, Ordering::Release);
-            }
-            MatrixEvent::Paginated {
-                generation,
-                reached_start,
             }
         });
         // One of an older generation would never answer this one: nobody waits for it.
@@ -1239,11 +1242,9 @@ impl Timelines {
                     }
                     Err(err) => {
                         self.fail("Could not load older messages", err);
-                        // The UI waits for an answer to every request.
-                        let _ = self.events.send(MatrixEvent::Paginated {
-                            generation,
-                            reached_start: true,
-                        });
+                        // The UI waits for an answer to every request; report failure
+                        // without claiming the room's start was reached.
+                        let _ = self.events.send(MatrixEvent::PaginateFailed { generation });
                     }
                 }
             }
@@ -6078,9 +6079,12 @@ mod tests {
             .await;
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
+                // The fake server answers `/messages` with `{"chunk":[]}` (missing Ruma's
+                // required `start`), so `spawn_paginate` reports `PaginateFailed` without
+                // falsely claiming `reached_start`.
                 if matches!(
                     events.recv().await,
-                    Some(MatrixEvent::Paginated { generation: 4, .. })
+                    Some(MatrixEvent::PaginateFailed { generation: 4 })
                 ) {
                     return;
                 }

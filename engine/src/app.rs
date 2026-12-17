@@ -57,6 +57,7 @@ mod voice;
 
 pub use attach::AttachState;
 pub(crate) use attach::Scope;
+pub(crate) use media::ViewerNav;
 pub use playback::{AudioState, AudioView};
 pub use text_field::{EnterHint, TextFocus, TextKind};
 pub use transcode::ConvertView;
@@ -512,6 +513,9 @@ pub struct TimelineState {
     pub count_at_request: usize,
     /// Consecutive history requests that added nothing visible.
     pub empty_batches: u8,
+    /// A history request failed: stop automatic viewport filling from looping, while
+    /// leaving `reached_start == false` so explicit user retries still work.
+    pub auto_fill_failed: bool,
     /// The messages were drawn in the last frame.
     pub drawn: bool,
     /// Event id of the newest message a read receipt was sent for.
@@ -558,6 +562,7 @@ impl std::fmt::Debug for TimelineState {
             .field("view_full", &self.view_full)
             .field("count_at_request", &self.count_at_request)
             .field("empty_batches", &self.empty_batches)
+            .field("auto_fill_failed", &self.auto_fill_failed)
             .field("drawn", &self.drawn)
             .field("marked_read", &self.marked_read.is_some())
             .field("hidden_read_state", &self.hidden_read_state.is_some())
@@ -905,6 +910,9 @@ pub struct App {
     /// The gallery's list while the picture viewer shows one of its entries: it comes
     /// back when the viewer closes, and ← / → step through it meanwhile.
     gallery_behind: Option<Box<crate::gallery::GalleryPopup>>,
+    /// State for stepping through pictures when the viewer was opened from a chat
+    /// message (the active room's or open thread's loaded pictures, pictures only).
+    timeline_viewer: Option<media::TimelineViewer>,
     /// Incoming call (`m.rtc.notification`) currently ringing.
     pub(crate) ringing_call: Option<crate::matrix::RingingCall>,
     /// What the machine has (colours, programs, SSH), asked of the shell's probes at
@@ -934,6 +942,7 @@ impl std::fmt::Debug for App {
             .field("help_open", &self.help_open)
             .field("modal", &self.modal)
             .field("gallery_behind", &self.gallery_behind)
+            .field("timeline_viewer", &self.timeline_viewer)
             .field("connected", &self.matrix.is_some())
             .field("sync", &self.sync)
             .field("logged_in", &self.user_id.is_some())
@@ -1357,6 +1366,7 @@ impl App {
             notes: Default::default(),
             collect: Default::default(),
             gallery_behind: None,
+            timeline_viewer: None,
             ringing_call: None,
             probes,
             os_requests: Vec::new(),
@@ -1999,6 +2009,11 @@ impl App {
     /// by Help or a popup such as the Command Palette).
     pub fn viewer_open(&self) -> bool {
         self.images.viewer_open()
+    }
+
+    /// Monotonic generation of the currently open viewer entry, or `None` when closed.
+    pub fn viewer_generation(&self) -> Option<u64> {
+        self.images.viewer_generation()
     }
 
     /// Whether the full-window picture viewer is open and topmost (not covered by Help or a
@@ -3082,6 +3097,7 @@ impl App {
         // A video makes way too, the gallery's or one of the timeline's (playing over
         // the room the notification is about, or over the saved messages it opens).
         self.gallery_behind = None;
+        self.timeline_viewer = None;
         self.end_lost_gallery_walk();
         self.drop_video();
         if let Some((event_id, _)) = &event
@@ -3338,6 +3354,7 @@ impl App {
             self.modal = None;
         }
         self.gallery_behind = None;
+        self.timeline_viewer = None;
         self.toast = None;
         self.toast_truncated = false;
         self.toast_room = None;
@@ -3444,6 +3461,7 @@ impl App {
         // begun in.
         self.stop_audio();
         self.close_room_video();
+        self.close_timeline_viewer();
         self.stop_recording();
         if self.typing_sent.take().is_some()
             && let Some(room_id) = self.room_id()
@@ -4350,7 +4368,7 @@ impl App {
         if !std::mem::take(&mut view.want_older) || view.loading_older || view.reached_start {
             return;
         }
-        let filling = !view.view_full && view.empty_batches < MAX_EMPTY;
+        let filling = !view.view_full && !view.auto_fill_failed && view.empty_batches < MAX_EMPTY;
         if !(view.older_armed || filling) {
             return;
         }
@@ -4519,6 +4537,7 @@ impl App {
         } else {
             self.remap_compose_mode_by_item(compose_item.as_ref());
         }
+        self.sync_timeline_viewer_on_timeline();
     }
 
     /// The user's own latest message that can be edited, if the composer is free for
@@ -5969,10 +5988,13 @@ impl App {
                     self.timeline.generation = None;
                     self.timeline.reached_start = false;
                     self.timeline.empty_batches = 0;
+                    self.timeline.auto_fill_failed = false;
                     self.timeline.loading_older = false;
                     self.timeline.reached_end = false;
                     self.timeline.empty_forward_batches = 0;
                     self.timeline.loading_newer = false;
+                    self.reset_thread_start_confirmed();
+                    self.cancel_viewer_dig_on_reset();
                 }
             }
             MatrixEvent::DetachedNew { generation, count } => {
@@ -5995,8 +6017,26 @@ impl App {
                     view.loading_older = false;
                     view.reached_start |= reached_start;
                     let grew = shown > view.count_at_request;
-                    view.empty_batches = if grew { 0 } else { view.empty_batches + 1 };
+                    view.empty_batches = if grew {
+                        0
+                    } else {
+                        view.empty_batches.saturating_add(1)
+                    };
+                    if grew || view.reached_start {
+                        view.auto_fill_failed = false;
+                    }
                     self.search_after_load();
+                    self.viewer_after_load();
+                }
+            }
+            MatrixEvent::PaginateFailed { generation } => {
+                if generation == self.generation {
+                    let view = &mut self.timeline;
+                    view.loading_older = false;
+                    view.older_armed = false;
+                    view.auto_fill_failed = true;
+                    self.search_after_load_failed();
+                    self.viewer_after_load_failed();
                 }
             }
             MatrixEvent::PaginatedForwards {
@@ -6012,7 +6052,7 @@ impl App {
                     view.empty_forward_batches = if grew {
                         0
                     } else {
-                        view.empty_forward_batches + 1
+                        view.empty_forward_batches.saturating_add(1)
                     };
                 }
             }
@@ -6434,6 +6474,7 @@ impl App {
                 // vanished room has nowhere to go.
                 self.auto_opened = true;
                 self.threads.open = None;
+                self.close_timeline_viewer();
                 self.active = self
                     .rooms
                     .iter()
@@ -6635,6 +6676,7 @@ impl App {
         // A window or the help that was over the gallery's viewer or video, gone
         // meanwhile, closed: the gallery shows again.
         self.gallery_back();
+        self.resume_timeline_viewer();
         self.prune_pending_pastes();
         // A replaced room kept in the list while it was open goes once another room is
         // open, however that came about (the list, the rooms bar, a key, the palette, a
@@ -7552,7 +7594,7 @@ impl App {
                     Some(HitId::ThreadsMine) => self.toggle_threads_mine(),
                     Some(HitId::GalleryRow(index)) => self.click_gallery_row(index),
                     Some(HitId::GalleryMore) => self.walk_gallery_on(),
-                    Some(HitId::ViewerStep(older)) => self.step_gallery_viewer(older),
+                    Some(HitId::ViewerStep(older)) => self.step_viewer(older),
                     Some(HitId::ViewerPlay) => self.play_gallery_video(),
                     Some(HitId::KeywordRow(index)) => self.click_keyword_row(index),
                     Some(HitId::KeywordRemove(index)) => self.remove_keyword(Some(index)),
@@ -7956,6 +7998,7 @@ impl App {
         // Also after a window closed by itself (`on_event` sees the others close).
         self.gallery_back();
         self.end_lost_gallery_walk();
+        self.resume_timeline_viewer();
         self.maybe_open_startup_target();
         self.recovery_prompt_tick();
         self.recovery_tick();
@@ -10608,6 +10651,62 @@ mod tests {
         app.on_matrix(slice(&app, false));
         assert!(app.timeline.detached);
         assert!(!app.timeline.reached_start && !app.timeline.reached_end);
+    }
+
+    #[test]
+    fn failed_pagination_stops_auto_fill_without_overflow_or_false_start() {
+        let (mut app, mut terminal, mut commands) = connected();
+        app.on_matrix(timeline(&app, vec![remote("1", "ann", "hello")]));
+        let _ = drain(&mut commands);
+        // Unfilled viewport auto-fills once on draw.
+        redraw(&mut app, &mut terminal);
+        app.after_draw();
+        assert!(drain(&mut commands).contains(&"Paginate(!a)".to_owned()));
+        assert!(app.timeline.loading_older);
+
+        // Pagination error stops auto-fill without setting reached_start.
+        app.on_matrix(MatrixEvent::PaginateFailed {
+            generation: app.generation,
+        });
+        assert!(!app.timeline.loading_older);
+        assert!(!app.timeline.reached_start);
+        assert!(app.timeline.auto_fill_failed);
+
+        // Drawing again MUST NOT auto-fill in a loop.
+        redraw(&mut app, &mut terminal);
+        app.after_draw();
+        assert!(!drain(&mut commands).contains(&"Paginate(!a)".to_owned()));
+
+        // Explicit user retry (arming older pagination) sends Paginate; an empty answer
+        // afterward does not overflow `empty_batches` and keeps auto-fill paused.
+        app.timeline.older_armed = true;
+        redraw(&mut app, &mut terminal);
+        app.after_draw();
+        assert!(drain(&mut commands).contains(&"Paginate(!a)".to_owned()));
+        app.on_matrix(MatrixEvent::Paginated {
+            generation: app.generation,
+            reached_start: false,
+        });
+        assert!(!app.timeline.reached_start);
+        assert!(app.timeline.auto_fill_failed);
+        redraw(&mut app, &mut terminal);
+        app.after_draw();
+        assert!(!drain(&mut commands).contains(&"Paginate(!a)".to_owned()));
+
+        // Once a later retry actually grows the timeline, auto-fill re-arms cleanly.
+        app.timeline.older_armed = true;
+        redraw(&mut app, &mut terminal);
+        app.after_draw();
+        assert!(drain(&mut commands).contains(&"Paginate(!a)".to_owned()));
+        app.on_matrix(timeline(
+            &app,
+            vec![remote("0", "ann", "older"), remote("1", "ann", "hello")],
+        ));
+        app.on_matrix(MatrixEvent::Paginated {
+            generation: app.generation,
+            reached_start: false,
+        });
+        assert!(!app.timeline.auto_fill_failed);
     }
 
     #[test]
