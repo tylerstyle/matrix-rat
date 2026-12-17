@@ -1254,19 +1254,34 @@ impl App {
             return;
         }
         let open_scope = self.draft_scope();
-        let open_edited = open_scope
-            .as_ref()
-            .is_some_and(|scope| self.drafts.touched || !self.draft_text(scope).is_empty());
+        // A composer that only shows the store's own draft holds nothing the user wrote:
+        // the file's text, written by a later quit, is newer and takes its place.
+        let open_shows_stored = open_scope.as_ref().is_some_and(|scope| {
+            !self.drafts.touched
+                && matches!(
+                    self.compose_mode,
+                    ComposeMode::Normal | ComposeMode::Reply(_)
+                )
+                && self
+                    .drafts
+                    .stored
+                    .get(scope)
+                    .is_some_and(|stored| !stored.is_empty() && stored == self.composer.text())
+        });
+        let open_edited = open_scope.as_ref().is_some_and(|scope| {
+            self.drafts.touched || (!self.draft_text(scope).is_empty() && !open_shows_stored)
+        });
         let same_logged_in = self.user_id.as_deref() == Some(owner);
         let mut inserted_any = false;
+        let mut replaces_open = false;
         for draft in drafts {
             if draft.room_id.is_empty() {
                 continue;
             }
             let scope = (draft.room_id, draft.thread);
+            let is_open = open_scope.as_ref() == Some(&scope);
             if same_logged_in
-                && (self.drafts.sent_by_us.contains_key(&scope)
-                    || (open_edited && open_scope.as_ref() == Some(&scope)))
+                && (self.drafts.sent_by_us.contains_key(&scope) || (open_edited && is_open))
             {
                 continue;
             }
@@ -1282,9 +1297,16 @@ impl App {
             bucket.dirty.insert(scope.clone(), draft.text.clone());
             bucket.pending_restore.entry(scope).or_insert(draft.text);
             inserted_any = true;
+            replaces_open |= is_open && same_logged_in && open_shows_stored;
         }
         if inserted_any {
             self.offline_drafts.active_owner = Some(owner.to_owned());
+        }
+        if replaces_open {
+            // Emptied, the composer takes the file's text whole when it is applied
+            // (`apply_pending_restored_drafts`), not merged above the older one.
+            self.composer.take();
+            self.drafts.seen = None;
         }
     }
 

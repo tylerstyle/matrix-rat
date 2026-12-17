@@ -2727,6 +2727,126 @@ mod tests {
         assert_eq!(app.composer.text(), "newer offline edit");
     }
 
+    /// The drafts file's text for the open room takes the place of a composer that only
+    /// shows the store's older draft of that room: shown once, not merged, and saved.
+    #[test]
+    fn drafts_file_text_replaces_an_untouched_stored_draft_in_the_open_composer() {
+        use crate::config::Config;
+        use crate::matrix::{MatrixCmd, MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
+
+        let (h1, mut c1) = MatrixHandle::for_test();
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(h1),
+            crate::theme::ColorScheme::Dark,
+        );
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        app.on_matrix(MatrixEvent::Rooms(vec![RoomSummary {
+            id: "!a:x".to_owned(),
+            name: "Room A".to_owned(),
+            category: RoomCategory::Room,
+            notifications: 0,
+            preview: None,
+            server_notifications: 0,
+            mention: false,
+            mentions: 0,
+            unread: false,
+            marked_unread: false,
+            avatar: None,
+            alias: None,
+            direct: false,
+            muted: false,
+            encrypted: true,
+            call_participants: 0,
+            lineage: Default::default(),
+        }]));
+        // The store's draft arrives first and is shown, untouched.
+        app.on_matrix(MatrixEvent::Draft {
+            room_id: "!a:x".to_owned(),
+            thread: None,
+            text: "See you".to_owned(),
+        });
+        assert_eq!(app.composer.text(), "See you");
+        while c1.try_recv().is_ok() {}
+
+        let file = vec![crate::app::drafts::PendingDraft {
+            room_id: "!a:x".to_owned(),
+            thread: None,
+            text: "See you at 6, bring the keys".to_owned(),
+        }];
+        assert!(app.restore_and_flush_pending_drafts("@alice:x", file));
+        assert_eq!(app.composer.text(), "See you at 6, bring the keys");
+        let mut saves = Vec::new();
+        while let Ok(cmd) = c1.try_recv() {
+            if let MatrixCmd::SaveDraft { room_id, text } = cmd {
+                saves.push((room_id, text));
+            }
+        }
+        assert_eq!(
+            saves,
+            vec![("!a:x".to_owned(), "See you at 6, bring the keys".to_owned())]
+        );
+        // Nothing more goes to the store at the next pause: it holds what is shown.
+        app.save_draft();
+        assert!(c1.try_recv().is_err());
+    }
+
+    /// What the user typed over the store's draft still wins over the file's text.
+    #[test]
+    fn drafts_file_text_never_replaces_text_the_user_typed_in_the_open_composer() {
+        use crate::config::Config;
+        use crate::matrix::{MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
+
+        let (h1, _c1) = MatrixHandle::for_test();
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(h1),
+            crate::theme::ColorScheme::Dark,
+        );
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        app.on_matrix(MatrixEvent::Rooms(vec![RoomSummary {
+            id: "!a:x".to_owned(),
+            name: "Room A".to_owned(),
+            category: RoomCategory::Room,
+            notifications: 0,
+            preview: None,
+            server_notifications: 0,
+            mention: false,
+            mentions: 0,
+            unread: false,
+            marked_unread: false,
+            avatar: None,
+            alias: None,
+            direct: false,
+            muted: false,
+            encrypted: true,
+            call_participants: 0,
+            lineage: Default::default(),
+        }]));
+        app.on_matrix(MatrixEvent::Draft {
+            room_id: "!a:x".to_owned(),
+            thread: None,
+            text: "See you".to_owned(),
+        });
+        app.composer.set_text("See you soon");
+        app.note_draft();
+        let file = vec![crate::app::drafts::PendingDraft {
+            room_id: "!a:x".to_owned(),
+            thread: None,
+            text: "an older text from the file".to_owned(),
+        }];
+        app.restore_and_flush_pending_drafts("@alice:x", file);
+        assert_eq!(app.composer.text(), "See you soon");
+    }
+
     /// Older session `SaveDraft`s (> 10 s before crash) are kept in memory for reconnect
     /// re-sync only and are NEVER written in plain text to `pending-drafts.json` on quit,
     /// whereas recent saves and offline edits ARE written.
