@@ -4,9 +4,10 @@
 //!
 //! A new build's worker installs next to the one that runs the page and waits. The bar
 //! offers "Update available, reload?"; Reload tells the waiting worker to take over, and
-//! once it has taken over the page loads again, now in the new build. Never while
-//! something is being sent (`App::sends_out`): the bar says the update waits, and it goes
-//! on when sending is done. A worker that takes over from another tab (its Reload) is
+//! once it has taken over the page loads again, now in the new build. Never while a
+//! reload would lose something (`App::reload_held`: a send on its way, a recovery key
+//! being given, a voice message recorded here, an archive being made): the bar says the
+//! update waits, and it goes on once that is done. A worker that takes over from another tab (its Reload) is
 //! followed the same way.
 
 use std::time::Duration;
@@ -54,8 +55,8 @@ pub enum Prompt {
     Nothing,
     /// "Update available, reload?", with the Reload button.
     Offer,
-    /// Reload was chosen (or another tab's new build took over) while something is
-    /// being sent.
+    /// Reload was chosen (or another tab's new build took over) while a reload would
+    /// lose something: a send on its way, or another thing `App::reload_held` names.
     AfterSending,
     /// The new build is on its way in.
     Updating,
@@ -67,7 +68,7 @@ impl Prompt {
         match self {
             Prompt::Nothing => "",
             Prompt::Offer => "Update available, reload?",
-            Prompt::AfterSending => "Updating when sending is done…",
+            Prompt::AfterSending => "Updating when it is safe…",
             Prompt::Updating => "Updating…",
         }
     }
@@ -304,7 +305,7 @@ mod tests {
         assert_eq!(update.prompt(), Prompt::Offer);
         assert_eq!(update.choose(), Step::Wait);
         assert_eq!(update.prompt(), Prompt::AfterSending);
-        assert_eq!(update.prompt().text(), "Updating when sending is done…");
+        assert_eq!(update.prompt().text(), "Updating when it is safe…");
         assert_eq!(update.prompt().button(), None);
         // Still sending: still waiting.
         assert_eq!(update.sending(true), Step::Wait);

@@ -22,8 +22,10 @@ const UPDATE_OFFER_SHORT: &str = "New build";
 /// The browser's offer to load the page anew when the sync keeps failing there.
 const SYNC_RELOAD: &str = "Sync keeps failing";
 const SYNC_RELOAD_SHORT: &str = "Sync stuck";
-const UPDATE_AFTER_SEND: &str = "Updating when sending is done…";
-const UPDATE_AFTER_SEND_SHORT: &str = "Updating after send…";
+/// The update waits for what a reload would lose: a send on its way, but also a recovery
+/// key being given, a voice message recorded here, a room archive being made.
+const UPDATE_AFTER_SEND: &str = "Updating when it is safe…";
+const UPDATE_AFTER_SEND_SHORT: &str = "Updating soon…";
 const UPDATE_UPDATING: &str = "Updating…";
 
 enum UpdateBannerLayout {
