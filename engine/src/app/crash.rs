@@ -2805,6 +2805,50 @@ mod tests {
         assert_eq!(app.composer.text(), CAPTION);
     }
 
+    /// Captions of several sends come back in the order the text of sends does: the
+    /// oldest on top.
+    #[test]
+    fn a_crash_returns_the_captions_of_several_sends_oldest_first() {
+        const FIRST: &str = "the venue, from the north side";
+        const SECOND: &str = "and the car park behind it";
+
+        let app = files_sent_in_a(&[FIRST, SECOND], &|_: &mut App| {});
+        assert_eq!(app.composer.text(), format!("{FIRST}\n\n{SECOND}"));
+        let names: Vec<&str> = app
+            .attachments()
+            .iter()
+            .map(|file| file.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            ["venue-0.jpg", "venue-1.jpg"],
+            "the files keep their order"
+        );
+
+        // Two text sends in flight come back the same way.
+        let (h1, _c1) = crate::matrix::MatrixHandle::for_test();
+        let mut app = App::new_in_scheme(
+            &crate::config::Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(h1),
+            crate::theme::ColorScheme::Dark,
+        );
+        app.on_matrix(crate::matrix::MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        app.on_matrix(crate::matrix::MatrixEvent::Rooms(vec![listed_room(
+            "!a:x", "Room A",
+        )]));
+        for text in [FIRST, SECOND] {
+            app.composer.set_text(text);
+            app.perform(Action::Send);
+            assert!(app.composer.is_empty());
+        }
+        app.on_worker_crashed(false);
+        assert_eq!(app.composer.text(), format!("{FIRST}\n\n{SECOND}"));
+    }
+
     /// A `pending-drafts.json` load arriving when the worker is not live (e.g. `LoggedIn`
     /// and `WorkerCrashed` in the same batch) merges nothing; after an offline edit and
     /// respawn `LoggedIn`, only the newer text is kept and the file is never applied twice.

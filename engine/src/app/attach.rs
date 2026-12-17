@@ -1345,6 +1345,7 @@ impl App {
         }
         entries.sort_by_key(|(id, _)| *id);
         let mut returned = false;
+        let mut captions = Vec::new();
         for (send, handed) in entries {
             // The caption is held with the drafts until the send queue has it.
             let caption = self.drafts.take_handed(super::drafts::Hand::Files(send));
@@ -1356,12 +1357,16 @@ impl App {
                         returned = true;
                     }
                 }
-                // The caption was cleared from the draft when the files went; it goes
-                // back where a text send's goes: into an empty open composer, merged
-                // with what is typed there, or into its room's or thread's draft, which
-                // is saved (or kept offline while the worker is down) like any draft.
-                self.restore_text_send_into_scope(handed.scope, caption);
+                captions.push((handed.scope, caption));
             }
+        }
+        // The caption was cleared from the draft when the files went; it goes back where
+        // a text send's goes: into an empty open composer, merged with what is typed
+        // there, or into its room's or thread's draft, which is saved (or kept offline
+        // while the worker is down) like any draft. Each goes above what is there, so the
+        // newest goes first and the oldest ends up on top, as with the text sends.
+        for (scope, text) in captions.into_iter().rev() {
+            self.restore_text_send_into_scope(scope, text);
         }
         self.sweep_attachments();
         if had_deferred {
