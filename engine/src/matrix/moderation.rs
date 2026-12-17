@@ -39,7 +39,13 @@ const MAX_PINNED_FETCH: usize = 50;
 /// Bounded concurrency for `/event` lookups of unloaded pins.
 const PINNED_CONCURRENCY: usize = 4;
 const PINNED_SNIPPET_MAX: usize = 120;
+/// The upload of a forwarded file, and the download of its thumbnail (a small picture).
 const FORWARD_TIMEOUT: Duration = Duration::from_secs(60);
+/// The download of a file to forward goes on as long as data comes: one that brings
+/// nothing (less than 4 kB in 30 s) ends there, as every download does, so this bounds
+/// only the whole, as for a save through the browser's downloads. A minute in all cut a
+/// large file on a slow line (100 MB in a minute takes 13 Mbit/s).
+const FORWARD_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// What stands for an event that could not be loaded.
 const UNAVAILABLE: &str = "[message unavailable]";
 /// What stands for an event that has no text to show.
@@ -688,7 +694,7 @@ async fn forward_media_reupload(
         &media.source,
         declared_size,
         max_bytes,
-        FORWARD_TIMEOUT,
+        FORWARD_DOWNLOAD_TIMEOUT,
         budget,
     )
     .await
@@ -816,6 +822,18 @@ mod tests {
     use std::panic::AssertUnwindSafe;
     use std::path::PathBuf;
     use std::time::Duration;
+
+    /// A file to forward is downloaded as long as data comes, within half an hour in all:
+    /// a stalled one ends when idle (every download's rule, see `media::Progress`). A
+    /// minute in all, as the upload has, cut a large file on a slow line.
+    #[test]
+    fn a_file_to_forward_is_downloaded_as_long_as_data_comes() {
+        assert_eq!(
+            super::FORWARD_DOWNLOAD_TIMEOUT,
+            Duration::from_secs(30 * 60)
+        );
+        assert!(super::FORWARD_DOWNLOAD_TIMEOUT > super::FORWARD_TIMEOUT);
+    }
 
     /// Discriminates `L-1`, `downloads N2`, and `downloads N3` end-to-end on
     /// `forward_media_reupload` -> `download_for_forward`:
