@@ -1064,7 +1064,7 @@ const crashOverlay = (() => {{
       recordTrap(classifyTrap(ev && ev.reason, "unhandled-rejection"));
     }});
   }}
-  // "Copy unsent draft" (C3-6): here, not in the module, which may run no more.
+  // "Copy unsent draft": here, not in the module, which may run no more.
   const draftBtn = byId("overlay-draft");
   if (draftBtn) {{
     draftBtn.addEventListener("click", () => {{
@@ -1084,6 +1084,8 @@ const crashOverlay = (() => {{
           try {{
             field.focus();
             field.select();
+            // iOS Safari selects nothing of a read-only field on select() alone.
+            field.setSelectionRange(0, field.value.length);
           }} catch (_) {{}}
         }}
       }};
@@ -1096,6 +1098,17 @@ const crashOverlay = (() => {{
         Promise.resolve(cb.writeText(value)).then(
           () => {{
             draftBtn.textContent = DRAFT_COPY_DONE;
+            // Copied after a refusal: the failure and the text shown for it go.
+            const status = byId("overlay-draft-status");
+            const field = byId("overlay-draft-text");
+            if (status) {{
+              status.textContent = "";
+              status.hidden = true;
+            }}
+            if (field) {{
+              field.value = "";
+              field.hidden = true;
+            }}
           }},
           onFail,
         );

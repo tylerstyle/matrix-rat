@@ -1505,7 +1505,9 @@ function runScaffold({
         contains(c) { return classes.has(c); },
       },
       selected: false,
+      selection: null,
       select() { el.selected = true; },
+      setSelectionRange(start, end) { el.selection = [start, end]; },
       setAttribute(k, v) { attrs.set(k, String(v)); },
       getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
       removeAttribute(k) { attrs.delete(k); },
@@ -1572,6 +1574,7 @@ function runScaffold({
   };
   let clipboardText = null;
   const domMedia = [attrsMap.get("video-player"), makeEl("extra-audio")];
+  let refusedOnce = false;
   const document = {
     get activeElement() { return activeElement; },
     getElementById(id) { return attrsMap.get(id) || null; },
@@ -1667,6 +1670,10 @@ function runScaffold({
       clipboard: {
         writeText(v) {
           if (clipboard === "refuse") return Promise.reject(new Error("NotAllowedError"));
+          if (clipboard === "refuse-once" && !refusedOnce) {
+            refusedOnce = true;
+            return Promise.reject(new Error("NotAllowedError"));
+          }
           clipboardText = v;
           return Promise.resolve();
         },
@@ -2073,7 +2080,26 @@ Promise.all([checkBarReload(), checkRegisterStop()]).catch((err) => { console.er
     assert.strictEqual(field.hidden, false, clipboard);
     assert.strictEqual(field.value, "half a sentence", clipboard);
     assert.strictEqual(field.selected, true, clipboard);
+    assert.deepStrictEqual(field.selection, [0, "half a sentence".length], clipboard);
     assert.strictEqual(getActive().id, "overlay-draft-text", clipboard);
+  }
+  // Refused, then copied (the user allowed it): the failure and the text shown for it go.
+  {
+    const { byId, getClip } = runScaffold({ clipboard: "refuse-once" });
+    const button = byId("overlay-draft");
+    button.__mrDraft = "half a sentence";
+    button.click();
+    await settle();
+    assert.strictEqual(byId("overlay-draft-status").hidden, false);
+    assert.strictEqual(byId("overlay-draft-text").hidden, false);
+    button.click();
+    await settle();
+    assert.strictEqual(getClip(), "half a sentence");
+    assert.strictEqual(button.textContent, "Copied");
+    assert.strictEqual(byId("overlay-draft-status").hidden, true);
+    assert.strictEqual(byId("overlay-draft-status").textContent, "");
+    assert.strictEqual(byId("overlay-draft-text").hidden, true);
+    assert.strictEqual(byId("overlay-draft-text").value, "");
   }
 })().catch((err) => {
   console.error(err);
