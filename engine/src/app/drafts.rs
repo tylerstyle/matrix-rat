@@ -56,6 +56,8 @@ pub(super) enum Hand {
 struct Handed {
     scope: Scope,
     text: String,
+    /// When it was handed, among the others: their texts are stored in that order.
+    order: u64,
 }
 
 /// Hand-written: what was written stays out of logs.
@@ -91,6 +93,8 @@ pub struct Drafts {
     /// Messages numbered so far; kept by `clear`, so that an answer from before a logout
     /// is never taken for that of a new message.
     sends: u64,
+    /// Texts handed so far (`Handed::order`).
+    hands: u64,
     /// Conversations emptied by sending: their stored draft is removed once the send
     /// queue holds what was sent (see `write_draft`).
     clear_when_queued: HashSet<Scope>,
@@ -119,6 +123,7 @@ impl std::fmt::Debug for Drafts {
             .field("aside", &self.aside.len())
             .field("handed", &self.handed)
             .field("sends", &self.sends)
+            .field("hands", &self.hands)
             .field("clear_when_queued", &self.clear_when_queued.len())
             .field("unsaved", &self.unsaved.len())
             .field("refusals", &self.refusals.len())
@@ -160,17 +165,18 @@ impl Drafts {
     }
 
     /// The text of the sends from `scope` that are out, which the store is to keep
-    /// until the send queue holds them. `None` if none is out.
+    /// until the send queue holds them, in the order it was written (whatever sent it).
+    /// `None` if none is out.
     fn held_text(&self, scope: &Scope) -> Option<String> {
-        let mut held: Vec<_> = self
+        let mut held: Vec<&Handed> = self
             .handed
-            .iter()
-            .filter(|(_, handed)| handed.scope == *scope)
+            .values()
+            .filter(|handed| handed.scope == *scope)
             .collect();
-        held.sort_by_key(|(hand, _)| **hand);
+        held.sort_by_key(|handed| handed.order);
         let texts: Vec<&str> = held
             .into_iter()
-            .map(|(_, handed)| handed.text.as_str())
+            .map(|handed| handed.text.as_str())
             .collect();
         (!texts.is_empty()).then(|| texts.join("\n\n"))
     }
@@ -644,7 +650,11 @@ impl App {
         if text.trim().is_empty() {
             return;
         }
-        self.drafts.handed.insert(hand, Handed { scope, text });
+        self.drafts.hands += 1;
+        let order = self.drafts.hands;
+        self.drafts
+            .handed
+            .insert(hand, Handed { scope, text, order });
     }
 
     /// The send queue holds what `hand` sent: its text is no draft any more, and the
@@ -682,7 +692,7 @@ impl App {
     /// Puts the text `hand` took back, saying `said` and where it went. False if `hand`
     /// took no text or was answered already.
     pub(super) fn give_draft_back(&mut self, hand: Hand, said: &str) -> bool {
-        let Some(Handed { scope, text }) = self.drafts.handed.remove(&hand) else {
+        let Some(Handed { scope, text, .. }) = self.drafts.handed.remove(&hand) else {
             return false;
         };
         if self.logged_out {

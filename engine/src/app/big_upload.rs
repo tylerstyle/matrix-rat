@@ -1479,6 +1479,28 @@ mod tests {
         assert_eq!(app.composer.text(), "the second");
     }
 
+    /// Texts held as the draft are stored in the order they were written, whatever sent
+    /// them: the caption of a big upload above a message sent after it. Before, they were
+    /// ordered by what sent them, the message first.
+    #[test]
+    fn held_texts_are_stored_in_the_order_they_were_written() {
+        let (mut app, mut receiver) = connected();
+        timeline(&mut app, vec![remote("one")]);
+        app.on_files(vec![big("film.mp4")]);
+        type_text(&mut app, "A");
+        key(&mut app, KeyCode::Enter);
+        type_text(&mut app, "btw");
+        key(&mut app, KeyCode::Enter);
+        commands(&mut receiver);
+        // The store refuses the draft: it is written again, the caption first.
+        app.on_matrix(MatrixEvent::DraftNotSaved {
+            room_id: "!a".to_owned(),
+            thread: None,
+        });
+        app.save_idle_draft(std::time::Duration::ZERO);
+        assert_eq!(draft_saves(&commands(&mut receiver)), ["!a=A\n\nbtw"]);
+    }
+
     /// In a room that is not encrypted, small files go through the send queue first with
     /// the caption, and big uploads follow one at a time in pick order once the send
     /// queue confirms the preceding files (`H3-1`, `H3-2`).
