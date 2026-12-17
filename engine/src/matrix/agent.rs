@@ -379,7 +379,7 @@ impl Agent {
 
 /// Spawns `work` for a watched room under `run_or_reply_on_panic` so a panic emits
 /// [`AgentEvent::WatchEnded`] instead of starving `listen` / `mcp wait_for_message`
-/// forever (`Pass 1 L2`).
+/// forever.
 fn spawn_guarded_watch(
     room_id: String,
     events: crate::matrix::MatrixEventTx,
@@ -2010,7 +2010,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// Pass 1 L2: a panic inside an agent room watcher emits `AgentEvent::WatchEnded`
+    /// A panic inside an agent room watcher emits `AgentEvent::WatchEnded`
     /// instead of silently starving `listen` / `mcp wait_for_message` forever.
     #[tokio::test]
     async fn panicking_agent_watch_emits_watch_ended() {

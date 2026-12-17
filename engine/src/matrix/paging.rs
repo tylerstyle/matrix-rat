@@ -42,7 +42,7 @@ impl Paging {
 
     /// Loads the page with `load` and delivers the answer through `deliver` (used by
     /// `rooms.rs` to route `Paginated*` through the open room's forwarder so held
-    /// `Timeline` snapshots always flush first — `Pass 2 M2`).
+    /// `Timeline` snapshots always flush first).
     pub(super) fn spawn_with<T>(
         load: impl Future<Output = T> + SendOutsideWasm + 'static,
         deliver: impl FnOnce(T) + SendOutsideWasm + 'static,
@@ -137,7 +137,7 @@ pub(super) async fn forwards(timeline: &Timeline, count: u16) -> Result<bool, Pa
     forwards_with(page, LOOK_AGAIN).await
 }
 
-/// Inner testable seam for [`forwards`] (`Pass 2 L2`).
+/// Inner testable seam for [`forwards`].
 pub(super) async fn forwards_with(
     page: impl Future<Output = Result<bool, TimelineError>>,
     look_again: Duration,
@@ -441,7 +441,7 @@ mod tests {
         );
     }
 
-    /// A4-6 / Pass 2 L2: A panic inside `paging::forwards_with` (the real `forwards`
+    /// A panic inside `paging::forwards_with` (the real `forwards`
     /// seam) is caught and converted into `MatrixEvent::PaginatedForwards { reached_end: true }`
     /// so `loading_newer` clears instead of wedging forever.
     #[tokio::test]

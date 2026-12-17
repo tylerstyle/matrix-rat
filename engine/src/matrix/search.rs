@@ -167,7 +167,7 @@ impl Searcher {
 }
 
 /// Panic-guarded wrapper for global message search so a panic finishes the loading state
-/// with an explicit error note instead of spinning forever (`Pass B N3`).
+/// with an explicit error note instead of spinning forever.
 async fn run_guarded_search(
     generation: u64,
     events: crate::matrix::MatrixEventTx,
@@ -1839,7 +1839,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// Pass B N3: a panic inside global message search delivers a terminal `SearchResults`
+    /// A panic inside global message search delivers a terminal `SearchResults`
     /// (`done: true` with an error note) instead of leaving the popup spinning.
     #[tokio::test]
     async fn panicking_global_search_emits_done_results_with_error_note() {

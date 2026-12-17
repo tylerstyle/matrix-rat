@@ -16,7 +16,7 @@ use crate::logsafe;
 /// moment later. A failure is said as `None` and logged by its kind alone.
 ///
 /// Tracks which replies were already sent so a late panic during media measurement never
-/// overwrites real `DoctorStoreSizes` with `None` (`Pass 2 L5`).
+/// overwrites real `DoctorStoreSizes` with `None`.
 pub(super) async fn measure_stores(
     client: Client,
     events: crate::matrix::MatrixEventTx,
@@ -128,7 +128,7 @@ fn media_cache_metrics(found: &matrix_sdk::MediaMetrics) -> MediaCacheMetrics {
 mod tests {
     use super::*;
 
-    /// Pass 2 L5: a late panic during media metrics measurement keeps the already-sent
+    /// A late panic during media metrics measurement keeps the already-sent
     /// `DoctorStoreSizes` intact and fills only the missing `DoctorMediaMetrics(None)`,
     /// whereas an early panic fills both with `None`.
     #[tokio::test]

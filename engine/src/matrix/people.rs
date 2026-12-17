@@ -962,7 +962,7 @@ impl Drop for People {
     }
 }
 
-/// Panic-guarded wrapper for `People::fetch_user_profile` (`Pass 2 L1`).
+/// Panic-guarded wrapper for `People::fetch_user_profile`.
 async fn run_guarded_profile_fetch(
     request: u64,
     events: crate::matrix::MatrixEventTx,
@@ -985,7 +985,7 @@ async fn run_guarded_profile_fetch(
     .await;
 }
 
-/// Panic-guarded wrapper for own-profile mutations (`Pass 2 L1`).
+/// Panic-guarded wrapper for own-profile mutations.
 async fn run_guarded_own_profile_action(
     label: &'static str,
     what: OwnProfileAction,
@@ -4098,7 +4098,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// Pass 2 L1 / Pass B N10: panics inside `people` fetch and own-profile mutation tasks
+    /// Panics inside `people` fetch and own-profile mutation tasks
     /// emit their error replies so User Info and Own Profile modals never wedge busy.
     #[tokio::test]
     async fn panicking_people_tasks_emit_error_fallbacks() {

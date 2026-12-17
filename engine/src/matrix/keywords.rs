@@ -64,7 +64,7 @@ pub enum KeywordsEvent {
         request: u64,
         result: Result<(), String>,
     },
-    /// The watcher stopped unexpectedly (`Pass 1 L2`).
+    /// The watcher stopped unexpectedly.
     WatchEnded { watch: u64, reason: String },
 }
 
@@ -228,8 +228,7 @@ async fn watch(
 }
 
 /// Runs one request and tells its outcome; the open popup is then sent the list as
-/// it is now. Guarded with `run_or_reply_on_panic` so a panic never wedges `popup.pending`
-/// (`Pass 2 L1`).
+/// it is now. Guarded with `run_or_reply_on_panic` so a panic never wedges `popup.pending`.
 async fn answer(
     events: crate::matrix::MatrixEventTx,
     refresh: Arc<Notify>,
@@ -446,7 +445,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// Pass 2 L1: a panic inside `keywords::answer` delivers `KeywordsEvent::Done(Err)`
+    /// A panic inside `keywords::answer` delivers `KeywordsEvent::Done(Err)`
     /// and notifies `refresh` so `popup.pending` clears instead of staying wedged.
     #[tokio::test]
     async fn panicking_keyword_request_delivers_done_error() {

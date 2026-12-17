@@ -105,7 +105,7 @@ fn existing_files<'a>(words: impl Iterator<Item = &'a str>) -> Option<Vec<PathBu
 
 /// Pure syntactic pre-check for [`dropped_files`]: returns `true` only when `text` could
 /// possibly parse as one or more absolute / `~/` / `file:` paths, without touching the
-/// filesystem (`fs L1`). Normal text pastes skip off-thread statting completely.
+/// filesystem. Normal text pastes skip off-thread statting completely.
 pub fn looks_like_dropped_paths(text: &str) -> bool {
     let text = text.trim();
     if text.is_empty() || text.len() > MAX_DROP_TEXT || text.contains('\0') {

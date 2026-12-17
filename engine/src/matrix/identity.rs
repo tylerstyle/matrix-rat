@@ -86,7 +86,7 @@ pub enum IdentityEvent {
         request: u64,
         result: Result<(), String>,
     },
-    /// The watcher stopped unexpectedly (`Pass 1 L2`).
+    /// The watcher stopped unexpectedly.
     WatchEnded { watch: u64, reason: String },
 }
 
@@ -169,7 +169,7 @@ impl Identities {
     }
 }
 
-/// Panic-guarded wrapper for `Identity`'s room watcher (`Pass 1 L2`, `Pass 2 L5`).
+/// Panic-guarded wrapper for `Identity`'s room watcher.
 async fn run_guarded_identity_watch(
     watch_id: u64,
     events: crate::matrix::MatrixEventTx,
@@ -184,7 +184,7 @@ async fn run_guarded_identity_watch(
     .await;
 }
 
-/// Panic-guarded wrapper for `IdentityCmd::Resolve` (`A4-6`, `Pass 2 L5`).
+/// Panic-guarded wrapper for `IdentityCmd::Resolve`.
 async fn run_guarded_identity_resolve(
     request: u64,
     events: crate::matrix::MatrixEventTx,
@@ -771,7 +771,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Pass 2 L5: panics inside identity watch and resolve tasks emit `WatchEnded` /
+    /// Panics inside identity watch and resolve tasks emit `WatchEnded` /
     /// `Resolved(Err)` fallbacks instead of wedging the identity modal.
     #[tokio::test]
     async fn panicking_identity_watch_and_resolve_emit_fallbacks() {

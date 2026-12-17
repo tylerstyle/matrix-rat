@@ -818,7 +818,7 @@ impl Drop for EmoteManager {
     }
 }
 
-/// Panic-guarded wrapper for `EmoteManager::set_enabled_globally` (`Pass B N3`).
+/// Panic-guarded wrapper for `EmoteManager::set_enabled_globally`.
 async fn run_guarded_image_pack_toggle<F, Fut>(
     room_id: String,
     state_key: String,
@@ -2305,7 +2305,7 @@ mod tests {
         }
     }
 
-    /// Pass B N3: a panic while toggling a room's image pack globally emits an `Err`
+    /// A panic while toggling a room's image pack globally emits an `Err`
     /// `ImagePackGlobalResult` so Room Info never stays stuck in busy state.
     #[tokio::test]
     async fn panicking_image_pack_toggle_emits_error_fallback() {

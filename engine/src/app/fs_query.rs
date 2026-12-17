@@ -28,19 +28,18 @@ use crate::time::Instant;
 use crate::upload::{self, Chosen, Completion};
 
 /// Maximum time the UI waits for a quick filesystem check (stat, directory completion,
-/// dropped-path check) before abandoning the pending slot and showing a truthful error
-/// (`fs M3`).
+/// dropped-path check) before abandoning the pending slot and showing a truthful error.
 pub const FS_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Longer bound for [`FsQueryKind::AvatarPrepare`], which reads and decodes a full image
 /// file so a large high-resolution photo or healthy SMB share does not falsely trip the
-/// 2 s directory-stat timeout (`Pass B N7`).
+/// 2 s directory-stat timeout.
 pub const AVATAR_PREPARE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Scope key identifying a room or thread's attachment list (`(room_id, thread_root)`).
 pub(super) type AttachScope = (String, Option<String>);
 
-/// Coalescing lane for [`FsQuery`] in the terminal shell's detached-thread runner (`fs H1`).
+/// Coalescing lane for [`FsQuery`] in the terminal shell's detached-thread runner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(
     target_family = "wasm",
@@ -81,7 +80,7 @@ pub(super) enum PathFieldTarget {
     RoomPicture,
 }
 
-/// Which modal field received a terminal paste that looks like a file path (`fs L1`/`M4`).
+/// Which modal field received a terminal paste that looks like a file path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DropFileTarget {
     OwnProfile,
@@ -286,7 +285,7 @@ pub(super) enum FsReplyKind {
         )
     )]
     Failed,
-    /// This query's lane already has an earlier thread hung past its timeout (`Pass B N5`).
+    /// This query's lane already has an earlier thread hung past its timeout.
     #[cfg_attr(
         target_family = "wasm",
         expect(
@@ -348,7 +347,7 @@ impl FsReply {
     }
 
     /// Immediate reply sent by the shell when this kind's single thread is already hung
-    /// past its timeout (`Pass B N5`), so one dead folder never claims extra global slots.
+    /// past its timeout, so one dead folder never claims extra global slots.
     #[cfg(not(target_family = "wasm"))]
     pub fn hung(id: u64) -> Self {
         Self {
@@ -552,11 +551,11 @@ pub(super) struct PendingSendAttachments {
     pub text: String,
     pub caption: Option<Outgoing>,
     pub reply_to: Option<String>,
-    /// Exact composer text at Enter (`fs M1`): if edited while the check ran, abort send.
+    /// Exact composer text at Enter: if edited while the check ran, abort send.
     pub composer_snapshot: String,
-    /// Whether the composer was in `ComposeMode::Edit` at Enter (`fs M1`, `Pass B N8`).
+    /// Whether the composer was in `ComposeMode::Edit` at Enter.
     pub compose_edit: bool,
-    /// Event ID of the reply target at Enter (`Pass B N8`): compared by event ID rather
+    /// Event ID of the reply target at Enter: compared by event ID rather
     /// than `ComposeMode::Reply(index)` so back-pagination shifting indices does not abort
     /// a valid send.
     pub reply_target_event_id: Option<String>,
@@ -618,9 +617,9 @@ pub(super) struct PendingPastePaths {
     pub started_at: Instant,
     pub focus: Pane,
     pub scope: Option<AttachScope>,
-    /// Composer or sidebar-filter text immediately BEFORE the paste was inserted (`Pass B N6`).
+    /// Composer or sidebar-filter text immediately BEFORE the paste was inserted.
     pub pre_paste_text: String,
-    /// Composer or sidebar-filter text immediately AFTER the paste was inserted (`Pass B N6`).
+    /// Composer or sidebar-filter text immediately AFTER the paste was inserted.
     pub expected_after_paste: String,
     /// Exact text inserted (fallback suffix check if earlier text was edited).
     pub inserted_text: String,
@@ -782,7 +781,7 @@ impl App {
         self.fs_queries.earliest_deadline()
     }
 
-    /// Visible status-bar hint while a non-modal background filesystem query is pending (`fs M3`).
+    /// Visible status-bar hint while a non-modal background filesystem query is pending.
     pub(crate) fn fs_busy_hint(&self) -> Option<&'static str> {
         if self.fs_queries.pending_send.is_some() {
             Some("Checking attached files…")
@@ -1529,7 +1528,7 @@ mod tests {
         while cmds.try_recv().is_ok() {}
 
         // 1. Tab completion emits FsQuery without mutating composer synchronously, and shows
-        // a visible "Looking…" busy hint (`fs M3`).
+        // a visible "Looking…" busy hint.
         let prefix = format!("/upload {}/not", dir.display());
         app.composer.set_text(&prefix);
         assert!(app.attach_key(KeyCode::Tab, KeyModifiers::NONE));
@@ -1611,7 +1610,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// fs M1: Typing into the composer (or switching compose mode) while `SendAttachmentsCheck`
+    /// Typing into the composer (or switching compose mode) while `SendAttachmentsCheck`
     /// runs MUST abort the send, keep the newly typed text intact, and show a toast asking the
     /// user to press Enter again.
     #[tokio::test]
@@ -1658,7 +1657,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// fs M2: A hung `pending_send` check clears on removing the attachment, switching rooms,
+    /// A hung `pending_send` check clears on removing the attachment, switching rooms,
     /// or hitting `FS_QUERY_TIMEOUT` (2 s), so sending in any room is never wedged.
     #[test]
     fn pending_send_clears_on_attachment_removal_room_switch_and_timeout() {
@@ -1709,7 +1708,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// fs L2 + fs M3: Closing Keys from `Status` cancels an in-flight `DefaultExportPath`, so
+    /// Closing Keys from `Status` cancels an in-flight `DefaultExportPath`, so
     /// reopening Keys and receiving the late reply keeps the popup in `Status`. Also verifies
     /// Keys busy states (`Checking path…`) and 2 s timeout errors on hung mounts.
     #[tokio::test]
@@ -1811,7 +1810,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// fs M4 (S-8): OwnProfile avatar field and RoomInfo Picture subview complete paths and
+    /// OwnProfile avatar field and RoomInfo Picture subview complete paths and
     /// validate/decode avatars off the UI thread, drop stale replies, and time out cleanly.
     #[tokio::test]
     async fn own_profile_and_room_picture_path_fields_run_off_ui_thread() {
@@ -1921,7 +1920,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// fs L1: Pasting path-like text into the composer and opening an already-saved file both
+    /// Pasting path-like text into the composer and opening an already-saved file both
     /// run off the UI thread (while plain text pastes stay instant and synchronous).
     #[tokio::test]
     async fn paste_paths_and_open_saved_file_run_off_ui_thread() {
@@ -1938,7 +1937,7 @@ mod tests {
         assert_eq!(app.composer.text(), "hello world");
         app.composer.take();
 
-        // 2. Path-like paste of an existing file inserts text immediately (`N6`) and swaps
+        // 2. Path-like paste of an existing file inserts text immediately and swaps
         // it for an attachment once the off-thread check confirms it is a local file.
         let pasted = file_path.display().to_string();
         app.on_event(crate::input::InputEvent::Paste(pasted.clone()));
@@ -1950,7 +1949,7 @@ mod tests {
         assert_eq!(app.attachments().len(), 1);
         assert!(app.composer.is_empty());
 
-        // 3. Pass B N6: pasting a non-existent path inserts immediately and typing right
+        // 3. pasting a non-existent path inserts immediately and typing right
         // after keeps BOTH the pasted path and the typed text (never dropped!).
         let missing = format!("{}/does-not-exist.txt", dir.display());
         app.on_event(crate::input::InputEvent::Paste(missing.clone()));
@@ -2006,7 +2005,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// fs L3: Non-vacuous privacy check while `FsQueryState` slots (`export_stat`, `pending_send`
+    /// Non-vacuous privacy check while `FsQueryState` slots (`export_stat`, `pending_send`
     /// with secret room ID and caption, `path_complete`, `avatar_prepare`, `saved_file`) AND the
     /// `outbox` hold real sensitive paths/captions/IDs, plus `handle_failed_fs_query` coverage for
     /// both `Failed` and `Busy`.
@@ -2070,7 +2069,7 @@ mod tests {
             app.toast
         );
 
-        // `Busy` reply clears matching slot and shows truthful busy toast (`Pass B N5`).
+        // `Busy` reply clears matching slot and shows truthful busy toast.
         let def_id = app.fs_queries.default_export.as_ref().unwrap().id;
         app.on_fs_reply(FsReply::busy(def_id));
         assert!(app.fs_queries.default_export.is_none());
@@ -2082,7 +2081,7 @@ mod tests {
             app.toast
         );
 
-        // `Hung` reply clears matching slot and shows hung-folder wording (`Pass B N5`).
+        // `Hung` reply clears matching slot and shows hung-folder wording.
         app.fs_queries.upload_command = Some(PendingUploadCommand {
             id: 778,
             started_at: Instant::now(),
@@ -2218,7 +2217,7 @@ mod tests {
         }
     }
 
-    /// Pass B N8: back-pagination prepending older messages while `SendAttachmentsCheck` is
+    /// Back-pagination prepending older messages while `SendAttachmentsCheck` is
     /// in flight remaps `ComposeMode::Reply(index)` to a new index pointing at the SAME
     /// event ID — the send MUST still proceed instead of spuriously aborting!
     #[tokio::test]

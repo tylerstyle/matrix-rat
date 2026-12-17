@@ -35,7 +35,7 @@ struct CacheState {
     next_tmp: u64,
     /// Ordered from least recently used (`front`) to most recently used (`back`), tagged
     /// with the cache epoch at which each file was written so a deferred background clear
-    /// never deletes icons written for a newer epoch (`fs N3`).
+    /// never deletes icons written for a newer epoch.
     entries: VecDeque<(Vec<u8>, PathBuf, u64)>,
 }
 
@@ -77,7 +77,7 @@ impl IconCache {
     /// Bumps the cache epoch immediately (lock-free) and offloads directory removal to
     /// Tokio's blocking pool when running inside a Tokio runtime (`A4-9`). Preserves any
     /// icon already written for `new_epoch` or later so a notification right after logout
-    /// never points at a deleted file (`fs N3`; note `runtime_dir` is typically tmpfs so
+    /// never points at a deleted file (note `runtime_dir` is typically tmpfs so
     /// this mainly defends against unusual non-tmpfs `XDG_RUNTIME_DIR` mounts).
     pub fn clear_in_background(self: &Arc<Self>) -> Option<tokio::task::JoinHandle<()>> {
         let new_epoch = self.epoch.fetch_add(1, Ordering::AcqRel) + 1;

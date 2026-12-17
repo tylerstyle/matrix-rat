@@ -338,7 +338,7 @@ impl UserSearcher {
 }
 
 /// Panic-guarded wrapper for user directory search so a panic finishes the loading state
-/// with empty results instead of spinning forever (`Pass B N3`).
+/// with empty results instead of spinning forever.
 async fn run_guarded_user_search(
     generation: u64,
     events: crate::matrix::MatrixEventTx,
@@ -946,7 +946,7 @@ mod tests {
         }
     }
 
-    /// Pass B N3: a panic inside user directory search emits an empty `UserSearchResults`
+    /// A panic inside user directory search emits an empty `UserSearchResults`
     /// reply so the UI search spinner clears instead of hanging.
     #[tokio::test]
     async fn panicking_user_search_emits_empty_results_fallback() {

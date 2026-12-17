@@ -700,7 +700,7 @@ mod tests {
         );
     }
 
-    /// Session H1 + M2: a crashed worker or A4-4 5-second `SessionRestarting` backoff
+    // + M2: a crashed worker or A4-4 5-second `SessionRestarting` backoff
     /// must NEVER fall into `--demo` mode: Send, SendFiles, Delete/Redact, and Logout
     /// (when worker is down) refuse cleanly with a toast and keep composer/attachments/
     /// timeline intact.
@@ -879,7 +879,7 @@ mod tests {
         );
     }
 
-    /// Pass 1 M1 & L4: restart resets verification flow counters (`newest`/`dismissed`)
+    /// Restart resets verification flow counters (`newest`/`dismissed`)
     /// so flow 1 from a respawned `Verifier` opens its popup; restores handed files to the
     /// composer; resets `GlobalSearch`/`StickerPicker` spinners; and re-fetches open
     /// `UserInfo` and `Pinned` modals.
@@ -1057,7 +1057,7 @@ mod tests {
         );
     }
 
-    /// Pass 1 L6: a crash note written during the current run is labelled
+    /// A crash note written during the current run is labelled
     /// `"Connection crashed"` rather than `"Last run crashed"`.
     #[test]
     fn mid_run_crash_note_says_connection_crashed_not_last_run_crashed() {
@@ -1101,7 +1101,7 @@ mod tests {
         );
     }
 
-    /// Pass A finding A: quitting while the live worker is down persists both the open
+    /// Quitting while the live worker is down persists both the open
     /// composer draft AND drafts edited in other rooms during the outage to a private
     /// (`0600`) profile file, and the next start restores and flushes them to the store.
     #[test]
@@ -1247,7 +1247,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Pass A finding B: after `attach_worker`, the worker remains `Restarting` (not live)
+    /// After `attach_worker`, the worker remains `Restarting` (not live)
     /// until `LoggedIn`, so commands in the startup window are cleanly refused without being
     /// lost or duplicated on `LoggedIn`; and `LoggedIn` does not re-clear in-flight work.
     #[test]
@@ -1334,7 +1334,7 @@ mod tests {
         assert!(app.composer.is_empty());
     }
 
-    /// Pass A finding C + L1, L2, L3: while the live worker is down, polls (vote/end/edit),
+    /// While the live worker is down, polls (vote/end/edit),
     /// stickers, read markers, invites, and modal submits (Sessions sign-out, Keys export/
     /// import, Recovery, Verify SetUp) are all refused cleanly without local mutation or
     /// consuming typed passwords/passphrases/recovery keys.
@@ -1596,7 +1596,7 @@ mod tests {
         }
     }
 
-    /// Pass A finding L8: an unacknowledged text send in flight when the worker crashes is
+    /// An unacknowledged text send in flight when the worker crashes is
     /// restored into the composer; once echoed in the timeline it is cleared and never
     /// spuriously reappears on a later crash.
     #[test]

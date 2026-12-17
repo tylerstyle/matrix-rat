@@ -130,7 +130,7 @@ enum KeyFrom {
 }
 
 /// An unacknowledged text send kept briefly so a mid-send worker crash restores the
-/// message into the composer just like `attach.handed` does for files (`Pass A L8`).
+/// message into the composer just like `attach.handed` does for files.
 struct PendingTextSend {
     send_id: u64,
     scope: attach::Scope,
@@ -715,7 +715,7 @@ pub struct App {
     /// Cancellable background filesystem queries (`/upload`, key export/import stat checks).
     fs_queries: fs_query::FsQueryState,
     /// Monotonic generation bumped whenever a modal opens, closes, or is replaced so late
-    /// modal-scoped background filesystem replies never apply to a reopened modal (`fs L2`).
+    /// modal-scoped background filesystem replies never apply to a reopened modal.
     modal_gen: u64,
     /// Bounded queue of `(request_id, active text target)` pairs recorded when async
     /// `OsRequest::ReadClipboard { id }` calls were issued, so late or out-of-order

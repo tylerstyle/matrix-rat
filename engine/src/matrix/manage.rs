@@ -1030,7 +1030,7 @@ impl Manager {
     }
 
     /// Starts `work` among [`Self::tasks`] under `run_or_reply_on_panic` so a panic always
-    /// delivers `fallback` (clearing modal `busy` state — `Pass 2 L1`).
+    /// delivers `fallback` (clearing modal `busy` state).
     fn spawn_guarded_task(
         &mut self,
         label: &'static str,
@@ -3505,7 +3505,7 @@ pub(super) mod tests {
         assert!(outcome.is_err(), "it ended without finishing");
     }
 
-    /// Pass 2 L1: a panic inside a `Manager::spawn_guarded_task` delivers its fallback
+    /// A panic inside a `Manager::spawn_guarded_task` delivers its fallback
     /// `ManageEvent` so modal `busy` state clears instead of spinning forever.
     #[tokio::test]
     async fn panicking_manage_task_delivers_fallback_event() {

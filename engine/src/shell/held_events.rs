@@ -184,7 +184,7 @@ impl HeldEvents {
 
     /// Queues `event`, returning any replaced or moot earlier snapshot events so callers
     /// holding a mutex (such as [`crate::matrix::MatrixEventTx`]) can free large payloads
-    /// after releasing the lock (`Pass B N4`).
+    /// after releasing the lock.
     pub fn push_returning_replaced(&mut self, event: MatrixEvent) -> Vec<MatrixEvent> {
         if Self::is_session_boundary(&event) {
             self.events.push_back(event);
@@ -199,7 +199,7 @@ impl HeldEvents {
             // A reset makes any earlier `Timeline` or `TimelineReset` of the same key
             // within this session segment moot; drop them while still appending the new
             // reset at the back so it stays ordered after intervening events (such as
-            // `Paginated`). At most one reset and one timeline per key stay queued (`N4`).
+            // `Paginated`). At most one reset and one timeline per key stay queued.
             let target = Snapshot::Timeline(room_id.as_str(), *generation);
             let mut dropped = Vec::new();
             let mut i = self.session_start;
@@ -273,7 +273,7 @@ impl HeldEvents {
     }
 
     /// Empties the queue and returns all drained events so callers holding a lock can
-    /// free large payloads after releasing the lock (`Pass B N4`).
+    /// free large payloads after releasing the lock.
     pub fn clear_returning(&mut self) -> Vec<MatrixEvent> {
         self.session_start = 0;
         self.events.drain(..).collect()

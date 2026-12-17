@@ -131,7 +131,7 @@ pub enum Failure {
     TimedOut,
     /// The app gave it up.
     Cancelled,
-    /// The task running the command stopped unexpectedly (`Pass 2 L5`).
+    /// The task running the command stopped unexpectedly.
     Unexpected,
 }
 

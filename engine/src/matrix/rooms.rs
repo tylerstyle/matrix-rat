@@ -196,7 +196,7 @@ pub struct Timelines {
     forwarder: Option<JoinHandle<()>>,
     /// Control channel into the active [`forward`] task so pagination answers and
     /// `NudgeSync` flushes drain and emit any held `Timeline` snapshot strictly before
-    /// `Paginated*` (`Pass 2 M2`, browser refocus nit).
+    /// `Paginated*` (browser refocus nit).
     forward_ctl: Option<UnboundedSender<ForwardCtl>>,
     /// Number of times the active view's forwarder was restarted after a panic.
     forwarder_restarts: usize,
@@ -219,7 +219,7 @@ pub struct Timelines {
     pending_open_room: Option<PendingOpenRoom>,
     /// Cache-miss actions parked behind an in-flight timeline build keyed by
     /// `threads::key(room_id, thread)` so at most one build runs per view and queued
-    /// sends execute in strict FIFO order (`Pass 1 M3`).
+    /// sends execute in strict FIFO order.
     pending_builds: std::collections::HashMap<String, PendingBuild>,
     open_tx: UnboundedSender<OpenedTimeline>,
     open_rx: UnboundedReceiver<OpenedTimeline>,
@@ -4084,7 +4084,7 @@ async fn run_parked_actions_with<T, F>(
     }
 }
 
-/// Panic-guarded wrapper for `spawn_standalone_build` (`Pass B N3`).
+/// Panic-guarded wrapper for `spawn_standalone_build`.
 async fn run_guarded_standalone_build<F, Fut>(
     open_tx: UnboundedSender<OpenedTimeline>,
     key: String,
@@ -4108,7 +4108,7 @@ async fn run_guarded_standalone_build<F, Fut>(
     .await;
 }
 
-/// Panic-guarded wrapper for cache-miss `room_opener` (`Pass B N3`).
+/// Panic-guarded wrapper for cache-miss `room_opener`.
 async fn run_guarded_open_room<F, Fut>(
     open_tx: UnboundedSender<OpenedTimeline>,
     generation: u64,
@@ -4130,7 +4130,7 @@ async fn run_guarded_open_room<F, Fut>(
     .await;
 }
 
-/// Panic-guarded wrapper for `event_opener` (`Pass B N3`).
+/// Panic-guarded wrapper for `event_opener`.
 async fn run_guarded_open_event<F, Fut>(
     open_tx: UnboundedSender<OpenedTimeline>,
     generation: u64,
@@ -4149,7 +4149,7 @@ async fn run_guarded_open_event<F, Fut>(
     .await;
 }
 
-/// Panic-guarded wrapper for `FetchEditHistory` (`Pass B N3`).
+/// Panic-guarded wrapper for `FetchEditHistory`.
 async fn run_guarded_edit_history<F, Fut>(
     request: u64,
     events: crate::matrix::MatrixEventTx,
@@ -4175,7 +4175,7 @@ async fn run_guarded_edit_history<F, Fut>(
     .await;
 }
 
-/// Panic-guarded wrapper for `EventByTimestamp` (`Pass B N3`).
+/// Panic-guarded wrapper for `EventByTimestamp`.
 async fn run_guarded_date_lookup<F, Fut>(
     request: u64,
     room_id: String,
@@ -4208,7 +4208,7 @@ async fn run_guarded_date_lookup<F, Fut>(
     .await;
 }
 
-/// Panic-guarded wrapper for `ListThreads` (`Pass B N3`).
+/// Panic-guarded wrapper for `ListThreads`.
 async fn run_guarded_list_threads<F, Fut>(
     room_id: String,
     generation: u64,
@@ -6590,7 +6590,7 @@ mod tests {
         ));
     }
 
-    /// Pass A L7: a panic inside one parked cache-miss action reports `ActionFailed` for
+    /// A panic inside one parked cache-miss action reports `ActionFailed` for
     /// that action and STILL executes subsequent actions parked behind it in FIFO order.
     #[tokio::test]
     async fn panicking_parked_action_reports_failure_and_still_runs_following_actions() {
@@ -6637,7 +6637,7 @@ mod tests {
         assert!(events_rx.try_recv().is_err());
     }
 
-    /// Pass B N3: panics inside cache-miss room/standalone/event openers and edit-history,
+    /// Panics inside cache-miss room/standalone/event openers and edit-history,
     /// thread-list, and date-lookup tasks emit their failure replies instead of wedging UI
     /// loading states.
     #[tokio::test]
@@ -6887,7 +6887,7 @@ mod tests {
         );
     }
 
-    /// Pass 1 M3: actions arriving during a cache-miss `OpenRoom` park behind the single
+    /// Actions arriving during a cache-miss `OpenRoom` park behind the single
     /// in-flight build and execute strictly in FIFO order on that same `Arc<Timeline>`,
     /// so two quick sends cannot race or build parallel timelines.
     #[tokio::test]
@@ -6964,7 +6964,7 @@ mod tests {
         );
     }
 
-    /// Pass 1 L7: `next_background` observes a panicking timeline forwarder,
+    /// `next_background` observes a panicking timeline forwarder,
     /// `ForwarderPanicked` / `ForwarderRestartDue` restarts it with bounded retries, and
     /// exhausting the budget reports `MatrixEvent::ActionFailed` visibly.
     #[tokio::test]

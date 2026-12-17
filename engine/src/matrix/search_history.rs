@@ -277,11 +277,11 @@ pub(super) struct SearchHistory {
     /// The run going is at its work: past its delay, not yet through.
     going: Arc<AtomicBool>,
     /// In-flight background `INDEXING` mark write from [`Self::stop_in_background`],
-    /// awaited by the next run so a quick off->on toggle never races `has(INDEXING)` (`fs N2`).
+    /// awaited by the next run so a quick off->on toggle never races `has(INDEXING)`.
     #[cfg(not(target_family = "wasm"))]
     pending_indexing: Option<tokio::task::JoinHandle<()>>,
     /// True when `stop_in_background` scheduled an `INDEXING` mark that the next run
-    /// should take ownership of even before reading disk (`fs N2`).
+    /// should take ownership of even before reading disk.
     indexing_mark_pending: bool,
 }
 
@@ -365,7 +365,7 @@ impl SearchHistory {
                 self.apply(Input::Ended { finished });
                 // The profile's run went through: every room as far as it goes, and no
                 // outage on the way (the rules say done only then). Written off-thread so
-                // `run_session`'s `select!` never awaits a blocking write (`fs N2`).
+                // `run_session`'s `select!` never awaits a blocking write.
                 if clean && self.rules.done {
                     Marks::new(self.index_dir.clone()).put_background(DONE);
                 }
@@ -523,7 +523,7 @@ struct Marks {
     dir: Option<PathBuf>,
     /// This run wrote `history-indexing`.
     indexing: bool,
-    /// Records the OS thread that executed the last blocking mark I/O (`Pass B L3`),
+    /// Records the OS thread that executed the last blocking mark I/O,
     /// proving real production `has`/`put`/`remove` run off the async worker thread.
     #[cfg(all(test, not(target_family = "wasm")))]
     last_io_thread: Arc<std::sync::Mutex<Option<std::thread::ThreadId>>>,
@@ -705,7 +705,7 @@ async fn run(client: Client, how: How, mut marks: Marks, mut ended: EndReport) {
         marks.catch_up_on_leftovers().await;
     }
     // A mark of this session's last run, stopped before the index settled: this run takes
-    // it over, and removes it once it has settled in turn (`fs N2`).
+    // it over, and removes it once it has settled in turn.
     marks.indexing = how.start_with_indexing || marks.has(INDEXING).await;
     let sweep = plan(marks.has(DONE).await, !marks.has(REINDEXED).await);
     let rooms = client.joined_rooms().len();
@@ -2820,7 +2820,7 @@ mod tests {
         }
     }
 
-    /// A4-9 / Pass B L3: real production `Marks::put`, `Marks::has`, and `Marks::remove`
+    /// Real production `Marks::put`, `Marks::has`, and `Marks::remove`
     /// all execute disk I/O on a Tokio blocking thread (different `ThreadId` from a
     /// `current_thread` async runtime), never inline on the async worker thread.
     #[tokio::test(flavor = "current_thread")]

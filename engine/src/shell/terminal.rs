@@ -771,7 +771,7 @@ enum WorkerDrainStop {
 /// held events) with a single-pass `HeldEvents` deduplication within [`DRAIN_BUDGET`].
 ///
 /// Stops immediately on [`MatrixEvent::WorkerCrashed`] or [`MatrixEvent::WorkerNeedsRestart`]
-/// so the shell can run its bounded restart or manual-restart handler (`A4-1`, `N-a`).
+/// so the shell can run its bounded restart or manual-restart handler.
 fn drain_matrix_events(
     first: MatrixEvent,
     held: &mut external_editor::HeldEvents,
@@ -871,7 +871,7 @@ impl WorkerRestartBudget {
 }
 
 /// Maximum grace time to wait for a crashed worker's previous `Client` (and its
-/// SingleProcess SQLite/crypto stores) to finish dropping before respawning (`H2`).
+/// SingleProcess SQLite/crypto stores) to finish dropping before respawning.
 const WORKER_CLIENT_DROP_FENCE: Duration = Duration::from_secs(4);
 /// Non-blocking poll interval while waiting on `WORKER_CLIENT_DROP_FENCE`.
 const WORKER_CLIENT_FENCE_POLL: Duration = Duration::from_millis(50);
@@ -884,10 +884,10 @@ struct WorkerLoopState {
     budget: WorkerRestartBudget,
     restart_at: Option<Instant>,
     /// Weak `Client` slot from the crashed worker; respawn is fenced until `!is_alive()`
-    /// so we never open a second `Client` on the same SingleProcess SQLite stores (`H2`).
+    /// so we never open a second `Client` on the same SingleProcess SQLite stores.
     dying_client: Option<matrix::ActiveClientSlot>,
     /// Deadline after which an un-dropped `dying_client` transitions directly to `Stopped`
-    /// with a manual-restart notice instead of auto-respawning (`H2`).
+    /// with a manual-restart notice instead of auto-respawning.
     fence_deadline: Option<Instant>,
 }
 
@@ -905,7 +905,7 @@ impl WorkerLoopState {
         self.alive = false;
         self.held = external_editor::HeldEvents::default();
         self.fence_deadline = None;
-        // Tiny bounded local file read (~300 B `last-crash.txt` in data dir, `Pass 1 N6`).
+        // Tiny bounded local file read (~300 B `last-crash.txt` in data dir).
         app.reload_crash_note_if_new(
             crate::crash::read_note_file(&paths.crash_note_file()).map(|note| note.format()),
         );
@@ -922,7 +922,7 @@ impl WorkerLoopState {
     }
 
     /// Handles [`MatrixEvent::WorkerNeedsRestart`] without scheduling an auto-restart or
-    /// flashing a contradictory `"restarting…"` toast (`Pass A N-a`).
+    /// flashing a contradictory `"restarting…"` toast.
     fn on_needs_restart(&mut self, app: &mut App) {
         let prev_slot = self.matrix.take().map(|handle| handle.client_slot());
         if self
@@ -999,7 +999,7 @@ impl WorkerLoopState {
         self.events = Some(rx);
         self.alive = true;
         app.attach_worker(handle);
-        // Tiny bounded local file read (~300 B `last-crash.txt` in data dir, `Pass 1 N6`).
+        // Tiny bounded local file read (~300 B `last-crash.txt` in data dir).
         app.reload_crash_note_if_new(
             crate::crash::read_note_file(&paths.crash_note_file()).map(|note| note.format()),
         );
@@ -1797,8 +1797,7 @@ async fn spawn_guarded_shell_child<F, T>(
     .await;
 }
 
-/// Creates a transcription WAV temp file off the async UI thread via `spawn_blocking`
-/// (`A4-9`, `Pass B L3`).
+/// Creates a transcription WAV temp file off the async UI thread via `spawn_blocking`.
 fn spawn_wav_temp_file(
     request: crate::app::WavRequest,
     back: tokio::sync::mpsc::UnboundedSender<(
@@ -3047,7 +3046,7 @@ mod tests {
             super::WorkerDrainStop::Crashed
         );
 
-        // Direct WorkerNeedsRestart returns NeedsRestart immediately (Pass A N-a).
+        // Direct WorkerNeedsRestart returns NeedsRestart immediately.
         assert_eq!(
             super::drain_matrix_events(
                 MatrixEvent::WorkerNeedsRestart,
@@ -3072,7 +3071,7 @@ mod tests {
         assert_eq!(app.sync, Some(crate::matrix::SyncStatus::Offline));
     }
 
-    /// Session H2 + Pass 1 L7: `WorkerLoopState::on_crash` / `try_respawn_with` enforces
+    /// `WorkerLoopState::on_crash` / `try_respawn_with` enforces
     /// the `dying_client` drop fence (refusing respawn while the old `Client` stays alive
     /// and transitioning to `Stopped` once the fence expires, then respawning cleanly once
     /// the old `Client` actually drops), and enforces the 3-in-5-min restart budget.
@@ -3182,7 +3181,7 @@ mod tests {
         assert!(worker.restart_at.is_none());
     }
 
-    /// Pass B L3: production `spawn_wav_temp_file` (called by `terminal::run`) executes
+    /// Production `spawn_wav_temp_file` (called by `terminal::run`) executes
     /// `TempAudio::create` off the async UI thread (different `ThreadId` on a
     /// `current_thread` runtime) and delivers the created file on the reply channel.
     #[tokio::test(flavor = "current_thread")]

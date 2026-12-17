@@ -1452,7 +1452,7 @@ impl Served {
 
 /// Tells the worker to stop and gives it a moment to do so (it stops syncing and
 /// saves the session), then waits bounded for any unwinding `Client` to release its
-/// SingleProcess SQLite/crypto store handles (`H2`), without ever hanging on the way out.
+/// SingleProcess SQLite/crypto store handles, without ever hanging on the way out.
 async fn stop_worker(matrix: &MatrixHandle, limit: Duration) {
     matrix.send(MatrixCmd::Shutdown);
     let _ = tokio::time::timeout(limit, matrix.stopped()).await;

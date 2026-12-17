@@ -416,7 +416,7 @@ impl App {
     /// when files are dropped on it) attaches them. False: it is plain text (or handled
     /// synchronously without touching the filesystem).
     ///
-    /// Pass B N6: path-like pastes are inserted into the active input immediately so
+    /// Path-like pastes are inserted into the active input immediately so
     /// typing right after a non-existent path, pasting two paths quickly, or hitting a
     /// hung/busy disk check never drops the user's pasted text. If the async check finds
     /// local files and the pasted text is still intact, it swaps the text for attachments.
@@ -503,7 +503,7 @@ impl App {
             return;
         };
         let Some(results) = dropped else {
-            // Not existing local files: the pasted text is already in the input (`N6`).
+            // Not existing local files: the pasted text is already in the input.
             self.dirty = true;
             return;
         };
@@ -517,7 +517,7 @@ impl App {
         }
         // Only swap the pasted text for attachments if the text is still untouched at the
         // tail (or matches the exact post-paste snapshot). If the user typed after it, keep
-        // their text untouched (`Pass B N6`).
+        // their text untouched.
         let swapped = match pending.focus {
             Pane::Sidebar => {
                 if self.sidebar.filter.as_str() == pending.expected_after_paste {
@@ -968,7 +968,7 @@ impl App {
         true
     }
 
-    /// Snapshot of edit mode and reply target event ID (`Pass B N8`): avoids false aborts
+    /// Snapshot of edit mode and reply target event ID: avoids false aborts
     /// when back-pagination shifts `ComposeMode::Reply(index)` to a higher index for the
     /// same message.
     fn compose_target_snapshot(&self) -> (bool, Option<String>) {
@@ -1005,7 +1005,7 @@ impl App {
         {
             return;
         }
-        // fs M1 + Pass B N8: if the user kept typing, switched to Edit, or changed the
+        // if the user kept typing, switched to Edit, or changed the
         // reply target event while the file stat ran, never send a stale caption or wipe
         // what they typed since. Back-pagination remapping `Reply(idx)` to the same event
         // ID stays valid!
@@ -1324,7 +1324,7 @@ impl App {
     }
 
     /// Returns any file batches that were in flight to the worker when the connection
-    /// crashed or restarted back into the composer instead of silently dropping them (`L4`).
+    /// crashed or restarted back into the composer instead of silently dropping them.
     /// So are the in-memory files still waiting behind a big upload: the worker never had
     /// them, and the upload they waited for fails with the restart.
     pub(super) fn return_handed_files_on_restart(&mut self) -> bool {

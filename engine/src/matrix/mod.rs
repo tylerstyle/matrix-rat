@@ -1550,10 +1550,10 @@ pub enum MatrixEvent {
     /// right after this. On unwind [`SyncStopGuard`] triggers an asynchronous
     /// `SyncService::stop()`; callers must fence any respawn against [`ActiveClientSlot`]
     /// so a second `Client` is never opened while the previous `Client` and its SQLite
-    /// stores are still shutting down (`H2`).
+    /// stores are still shutting down.
     WorkerCrashed,
     /// The worker refused to open a second `Client` after a session error because the
-    /// previous `Client` did not drop within the drop fence (`H2`, `N-a`). The shell
+    /// previous `Client` did not drop within the drop fence. The shell
     /// transitions directly to `Stopped` with a single consistent manual-restart message.
     WorkerNeedsRestart,
     /// `run_session` failed and entered its 5-second retry backoff; the worker cannot
@@ -1974,7 +1974,7 @@ type ClientLivenessFn = Box<dyn Fn() -> bool + Send + Sync>;
 
 /// Tracks the live worker's `Client` weakly so a crash-respawn or daemon shutdown never
 /// opens a second `Client` on the same SQLite/crypto stores (`SingleProcess`) while the
-/// previous `SyncService` is still tearing down (`H2`).
+/// previous `SyncService` is still tearing down.
 #[cfg(not(target_family = "wasm"))]
 #[derive(Clone, Default)]
 pub struct ActiveClientSlot(std::sync::Arc<std::sync::Mutex<Option<ClientLivenessFn>>>);
@@ -2060,7 +2060,7 @@ impl MatrixHandle {
 
     /// Weak reference slot for the worker's active `Client`, used to fence crash respawns
     /// and daemon restarts until the old `Client` and its SQLite stores have actually
-    /// dropped (`H2`).
+    /// dropped.
     #[cfg(not(target_family = "wasm"))]
     pub fn client_slot(&self) -> ActiveClientSlot {
         self.client_slot.clone()
@@ -2288,7 +2288,7 @@ pub fn spawn_with(paths: Paths, options: WorkerOptions) -> (MatrixHandle, Matrix
             events_for_supervisor,
             || {
                 // Tiny bounded libc write (~300 B to local data dir) right after worker
-                // unwind; acceptable on the supervisor task (`Pass 1 N6`).
+                // unwind; acceptable on the supervisor task.
                 let _ = crate::crash::record_worker_panic();
             },
         ));
@@ -2737,10 +2737,11 @@ impl Worker {
             Err(err) => {
                 let target = active.target.clone();
                 // Track a weak handle to the outgoing `Client` on BOTH native and wasm32
-                // (`Pass A L4`), so the A4-4 retry path never opens a second `Client` over
-                // the same SQLite/IndexedDB stores while a stuck `SyncService` task still
-                // holds a strong clone.
+                // so the A4-4 retry path never opens a second `Client` over the same
+                // SQLite/IndexedDB stores while a stuck `SyncService` task still holds a
+                // strong clone.
                 let weak_client = active.client.downgrade();
+
                 tracing::error!(why = %crate::logsafe::kind_any(&err), "session failed");
                 self.emit(MatrixEvent::SessionRestarting);
                 self.emit(MatrixEvent::Error(format!("{err:#}")));
@@ -3266,7 +3267,7 @@ impl Worker {
         );
         // Ensures `sync.stop()` still runs if `run_session` exits early (`?`) or unwinds
         // on panic, so `SyncService`'s background tasks drop their strong `Client` clones
-        // instead of becoming zombies over the SingleProcess SQLite stores (`H2`).
+        // instead of becoming zombies over the SingleProcess SQLite stores.
         let mut sync_guard = SyncStopGuard::new(sync.clone());
         let mut sync_ops = SyncOpRunner::default();
         // When the sync is started again after it failed, and what the bar says meanwhile.
@@ -3296,7 +3297,7 @@ impl Worker {
             Ok(list) => list,
             Err(err) => {
                 // Stop `SyncService` before returning `Err` so the retry loop never opens
-                // a second `Client` while this sync is still running (`H2`).
+                // a second `Client` while this sync is still running.
                 unwedge.stop();
                 let _ = rt::timeout(SYNC_STOP_TIMEOUT, sync.stop()).await;
                 sync_guard.disarm();
@@ -4078,7 +4079,7 @@ impl Worker {
                     }
                     Some(MatrixCmd::NudgeSync) => {
                         // Browser refocus / nudge: flush any held timeline snapshot at
-                        // once instead of waiting on a clamped background timer (`Pass 2 nit`).
+                        // once instead of waiting on a clamped background timer.
                         timelines.flush_open_timeline();
                         if !sync_paused {
                             let current = sync.state().get();
@@ -4309,7 +4310,7 @@ impl Worker {
     }
 }
 
-/// Panic-guarded wrapper for `MatrixCmd::Recover` (`A4-6`, `Pass 2 L5`).
+/// Panic-guarded wrapper for `MatrixCmd::Recover`.
 async fn run_guarded_recover(
     events: crate::matrix::MatrixEventTx,
     work: impl std::future::Future<Output = Result<(), String>>,
@@ -4330,7 +4331,7 @@ async fn run_guarded_recover(
     .await;
 }
 
-/// Panic-guarded wrapper for `MatrixCmd::ReportContent` (`A4-6`, `Pass 2 L5`).
+/// Panic-guarded wrapper for `MatrixCmd::ReportContent`.
 async fn run_guarded_report_content(
     events: crate::matrix::MatrixEventTx,
     work: impl std::future::Future<Output = ()>,
@@ -4354,8 +4355,8 @@ enum ErrorRetryAction {
 }
 
 /// Answers a command that reached the worker during A4-4 session-error backoff or the
-/// `Client` drop fence so no user-intent command or in-flight request is dropped silently
-/// (`Pass A M2`, `L5`). Idempotent/background commands that `LoggedIn` re-issues anyway
+/// `Client` drop fence so no user-intent command or in-flight request is dropped silently.
+/// Idempotent/background commands that `LoggedIn` re-issues anyway
 /// are skipped quietly without spamming toasts.
 fn refuse_command_during_restart(command: MatrixCmd, events: &crate::matrix::MatrixEventTx) {
     const MSG: &str = "Not connected; connection is restarting";
@@ -4711,7 +4712,7 @@ fn refuse_command_during_restart(command: MatrixCmd, events: &crate::matrix::Mat
 
 /// Waits `delay` before retrying a failed session while still honoring `Shutdown`,
 /// `Logout`, and `SearchHistory` updates immediately and refusing any other queued
-/// user-intent command visibly instead of dropping it silently (`A4-4`, `Pass A M2`).
+/// user-intent command visibly instead of dropping it silently.
 async fn wait_session_error_retry(
     commands: &mut UnboundedReceiver<MatrixCmd>,
     search_history: &mut bool,
@@ -4764,7 +4765,7 @@ enum FenceOutcome {
 
 /// Waits up to `timeout` for the previous `Client` (`is_alive`) to drop while continuing
 /// to honor `Shutdown`, `Logout`, and `SearchHistory` immediately and refusing queued
-/// user-intent commands cleanly (`H2`, `Pass A L4`, `L5`).
+/// user-intent commands cleanly.
 async fn wait_client_drop_fence(
     is_alive: impl Fn() -> bool,
     commands: &mut UnboundedReceiver<MatrixCmd>,
@@ -4818,7 +4819,7 @@ fn emit_session_started(
 
 /// Ensures `SyncService::stop()` still runs if `run_session` exits early (`?`) or unwinds
 /// on panic, so the SDK's background sliding-sync and encryption-sync tasks drop their
-/// strong `Client` clones instead of remaining alive over SingleProcess SQLite stores (`H2`).
+/// strong `Client` clones instead of remaining alive over SingleProcess SQLite stores.
 struct SyncStopGuard {
     sync: Option<std::sync::Arc<SyncService>>,
 }
@@ -4852,7 +4853,7 @@ impl Drop for SyncStopGuard {
 }
 
 /// Single-slot coalescing off-loop runner for `spaces::summarize` so SQLite reads for
-/// space children/power levels never block `run_session`'s `select!` loop (`Pass 1 L5`).
+/// space children/power levels never block `run_session`'s `select!` loop.
 #[derive(Default)]
 struct SpacesSummarizer {
     task: Option<rt::JoinHandle<Vec<SpaceSummary>>>,
@@ -4942,7 +4943,7 @@ type SyncOpFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'st
 
 /// Sequential off-loop runner for `SyncService` control operations (`start`, `stop`,
 /// `expire_sessions`, `clear_caches`, send-queue re-enable). Operations chain in FIFO
-/// order so a second nudge never aborts an in-flight `stop -> start` (`Pass 1 L1`);
+/// order so a second nudge never aborts an in-flight `stop -> start`;
 /// `cancel()` aborts immediately on `Shutdown`, `Logout`, or `Drop` (`A4-8`).
 #[derive(Default)]
 struct SyncOpRunner {
@@ -4986,7 +4987,7 @@ impl Drop for SyncOpRunner {
 }
 
 /// Waits until `sync` leaves `State::Running` (used after a timed-out `sync.stop()` so
-/// `sync.start()` is not called while the supervisor is still `Running`, `Pass 1 L1`).
+/// `sync.start()` is not called while the supervisor is still `Running`).
 async fn wait_sync_not_running(sync: &SyncService) {
     let mut states = sync.state();
     if !matches!(states.get(), State::Running) {
@@ -5001,7 +5002,7 @@ async fn wait_sync_not_running(sync: &SyncService) {
 
 /// Runs a stale-sync restart (`stop` -> optional bounded wait to leave `Running` ->
 /// `start` -> `enable_send_queue`) with explicit timeouts on every step so a stalled
-/// `sync.stop()` cannot hang the worker or leave sync stuck `Idle` (`A4-8`, `Pass 1 L1`).
+/// `sync.stop()` cannot hang the worker or leave sync stuck `Idle`.
 async fn run_nudge_restart<Stop, WaitIdle, Start, Enable>(
     stop: Stop,
     wait_not_running: WaitIdle,
@@ -5765,7 +5766,7 @@ async fn summarize_rooms(
         // messages sitting before an ignored latest message.
         // What the SDK took in before our membership was known, it counts as neither.
         // Read synchronously from `OwnMembers`'s background cache so `summarize()` never
-        // awaits event-cache reads on the hot session loop (`Pass 1 L5`).
+        // awaits event-cache reads on the hot session loop.
         let (late_notifications, late_mentions) = own_members.cached_late_counts(room);
         let notifications = room.num_unread_notifications() + late_notifications;
         let call_participants = if !invited && !knocked && room.has_active_room_call() {
@@ -6524,7 +6525,7 @@ mod tests {
         assert!(started_sync.load(Ordering::SeqCst));
         assert!(enabled_queue.load(Ordering::SeqCst));
 
-        // Pass 1 L1: SyncOpRunner chains operations in FIFO order rather than aborting
+        // SyncOpRunner chains operations in FIFO order rather than aborting
         // an in-flight stop -> start when a second nudge arrives.
         let order = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
         let mut runner = SyncOpRunner::default();
@@ -6545,7 +6546,7 @@ mod tests {
             .expect("second queued sync op must run after first completes");
         assert_eq!(*order.lock().unwrap(), vec![1, 2]);
 
-        // Pass 1 L1: unexpected Idle / Terminated schedules a start via Retry, and
+        // unexpected Idle / Terminated schedules a start via Retry, and
         // observing Running clears it when not in an error streak.
         let mut retry = sync_retry::Retry::default();
         let t0 = crate::time::Instant::now();
@@ -6557,7 +6558,7 @@ mod tests {
         assert_eq!(retry.next_due(), None);
     }
 
-    /// A4-4 + Pass A M2: `MatrixCmd::Logout` preempts the 5 s backoff immediately, AND
+    /// `MatrixCmd::Logout` preempts the 5 s backoff immediately, AND
     /// user-intent commands (`Send`, `SendFiles`, `Recover`, `SaveFile`, `InThread(Send)`)
     /// arriving during backoff receive explicit failure events instead of being dropped.
     #[tokio::test]
@@ -10227,7 +10228,7 @@ mod tests {
         );
     }
 
-    /// Session H2 + Test Note T1: unwinding a task that started a REAL `SyncService`
+    /// Unwinding a task that started a REAL `SyncService`
     /// genuinely held in `State::Running` (sliding-sync request held open by the stand-in
     /// server) drops `SyncStopGuard`, which stops `SyncService` so the `Client` drops
     /// before any respawn. Without `SyncStopGuard`, `SyncService` stays running forever.
@@ -10274,7 +10275,7 @@ mod tests {
         );
     }
 
-    /// Test Note T2: cancelling/dropping `Worker::run_session` itself mid-session against
+    /// cancelling/dropping `Worker::run_session` itself mid-session against
     /// a running sliding-sync stand-in drops `SyncStopGuard` and every handler/manager so
     /// the `Client` drops cleanly and `events` closes.
     #[tokio::test]
@@ -10364,7 +10365,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Pass A L5 + Test Note T2: `wait_client_drop_fence` honors `Shutdown` and `Logout`
+    /// `wait_client_drop_fence` honors `Shutdown` and `Logout`
     /// immediately while waiting on a stuck `Client`, refuses non-control commands visibly,
     /// and returns `FenceOutcome::TimedOut` when the `Client` stays alive past the bound.
     #[tokio::test]
@@ -10441,7 +10442,7 @@ mod tests {
         assert_eq!(out, FenceOutcome::Dropped);
     }
 
-    /// Pass 1 L7 / A4-4: `run_session` emits `LoggedIn` only after `SyncService::build()`
+    /// `run_session` emits `LoggedIn` only after `SyncService::build()`
     /// and `all_rooms()` both succeed — an unauthenticated / failing setup emits no
     /// `MatrixEvent::LoggedIn`.
     #[tokio::test]
@@ -10494,7 +10495,7 @@ mod tests {
         }
     }
 
-    /// Pass 2 L5: panics inside `MatrixCmd::Recover` and `MatrixCmd::ReportContent` emit
+    /// Panics inside `MatrixCmd::Recover` and `MatrixCmd::ReportContent` emit
     /// `RecoverResult(Err)` and `ReportResult(Err)` instead of wedging UI modals.
     #[tokio::test]
     async fn panicking_recover_and_report_content_emit_error_fallbacks() {

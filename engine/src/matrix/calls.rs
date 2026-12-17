@@ -479,7 +479,7 @@ pub(super) fn is_rtc_notification(event: &AnySyncTimelineEvent) -> bool {
     )
 }
 
-/// Panic-guarded wrapper for `Calls::decline_call` (`Pass 2 L1`).
+/// Panic-guarded wrapper for `Calls::decline_call`.
 async fn run_guarded_decline_call(
     room_id: String,
     event_id: String,
@@ -510,7 +510,7 @@ async fn run_guarded_decline_call(
     .await;
 }
 
-/// Panic-guarded wrapper for `Calls::open_call_link` (`Pass 2 L1`).
+/// Panic-guarded wrapper for `Calls::open_call_link`.
 async fn run_guarded_call_link(
     room_id: String,
     events: crate::matrix::MatrixEventTx,
@@ -1017,7 +1017,7 @@ mod tests {
         }
     }
 
-    /// Pass 2 L1 / Pass B N10: panics inside call decline and call link tasks emit error
+    /// Panics inside call decline and call link tasks emit error
     /// replies so call controls never stay stuck.
     #[tokio::test]
     async fn panicking_call_tasks_emit_error_fallbacks() {

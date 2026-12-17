@@ -1,4 +1,4 @@
-//! Coalescing worker-to-UI event channel (`S-9` / `A4-10` / Guards M1 / Pass B N4).
+//! Coalescing worker-to-UI event channel.
 //!
 //! Latest-value snapshots (`Timeline`, `Rooms`, `Spaces`, `Typing`, `DetachedNew`,
 //! `PinnedEvents`, `OwnProfile`) overwrite their single slot per snapshot key in
@@ -222,7 +222,7 @@ mod tests {
         }])
     }
 
-    /// Guards M1 / S-9: pushing thousands of high-rate latest-value snapshots while the
+    /// Pushing thousands of high-rate latest-value snapshots while the
     /// receiver is paused (e.g. frozen SSH stdout) stays strictly O(1) in memory while
     /// preserving all one-shot events in exact FIFO order and delivering the latest snapshots.
     #[tokio::test]
@@ -310,7 +310,7 @@ mod tests {
 
     /// Sender drop wakes awaiting `recv()` with `None`, receiver drop closes sends, and
     /// repeated `TimelineReset` + `Timeline` bursts keep at most one reset and one
-    /// timeline per key while preserving ordering after intervening one-shots (`Pass B N4`).
+    /// timeline per key while preserving ordering after intervening one-shots.
     #[tokio::test]
     async fn channel_close_wakeups_and_barriers_work() {
         let (tx, mut rx) = matrix_event_channel();

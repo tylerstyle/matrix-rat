@@ -171,7 +171,7 @@ pub enum Failure {
     MicBusy,
     /// Browser lacks `MediaRecorder` + `audio/webm;codecs=opus` or secure context.
     Unsupported,
-    /// The recording task stopped unexpectedly (`Pass 2 L5`).
+    /// The recording task stopped unexpectedly.
     Unexpected,
 }
 

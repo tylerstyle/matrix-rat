@@ -522,7 +522,7 @@ pub(super) mod testing {
         /// What a request for a single event gets.
         pub event: Option<Value>,
         /// Hold MSC3575/MSC4186 sliding-sync requests open until the client closes the
-        /// connection so a real `SyncService` stays genuinely `State::Running` (`T1`).
+        /// connection so a real `SyncService` stays genuinely `State::Running`.
         pub hold_sliding_sync: bool,
         /// The paths asked for, in order.
         pub seen: Arc<Mutex<Vec<String>>>,

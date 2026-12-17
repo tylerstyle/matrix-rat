@@ -452,7 +452,7 @@ mod tests {
         assert_eq!(outcomes.last(), Some(&SupervisedOutcome::Exhausted));
     }
 
-    /// Pass 1 L3: running steadily past `steady_reset` resets the restart count so
+    /// Running steadily past `steady_reset` resets the restart count so
     /// rare isolated panics do not permanently exhaust the budget, and
     /// `supervise_background_loop_with` recovers from panics cleanly.
     #[tokio::test]

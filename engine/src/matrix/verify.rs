@@ -960,7 +960,7 @@ impl Verifier {
     }
 }
 
-/// Panic-guarded wrapper for `VerifyCmd::SetUp` (`A4-6`, `Pass 2 L5`).
+/// Panic-guarded wrapper for `VerifyCmd::SetUp`.
 async fn run_guarded_set_up(
     events: crate::matrix::MatrixEventTx,
     refresh: Arc<Notify>,
@@ -987,7 +987,7 @@ async fn run_guarded_set_up(
 
 /// Spawns a verification flow guarded by both `ReplyOnDrop` (clears `finished` even on
 /// abort/cancel) and `run_or_reply_on_panic` (sends a final `Cancelled` stage on panic so
-/// the popup and `Verifier::busy()` never wedge — `Pass 2 M3`).
+/// the popup and `Verifier::busy()` never wedge).
 fn spawn_guarded_flow(
     flow_id: u64,
     peer: String,
@@ -3485,7 +3485,7 @@ pub(super) mod tests {
         );
     }
 
-    /// Pass 2 M3: a panic inside a verification flow clears `busy()` (`finished` becomes
+    /// A panic inside a verification flow clears `busy()` (`finished` becomes
     /// true and the task ends) and emits a final `VerifyStage::Cancelled` update so the
     /// verification popup and session never wedge permanently.
     #[tokio::test]
@@ -3525,7 +3525,7 @@ pub(super) mod tests {
         verifier.stop().await;
     }
 
-    /// Pass 2 L5: a panic inside `VerifyCmd::SetUp` emits `CrossSigningSetUp(Failed)` and
+    /// A panic inside `VerifyCmd::SetUp` emits `CrossSigningSetUp(Failed)` and
     /// nudges `refresh` so `verify.setting_up` never wedges.
     #[tokio::test]
     async fn panicking_verify_set_up_emits_failed_and_notifies_refresh() {

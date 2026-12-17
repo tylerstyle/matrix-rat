@@ -663,7 +663,7 @@ impl Drop for Devices {
     }
 }
 
-/// Panic-guarded wrapper for `Devices`'s sessions watcher (`Pass 1 L2`, `Pass 2 L5`).
+/// Panic-guarded wrapper for `Devices`'s sessions watcher.
 async fn run_guarded_devices_watch(
     watch_id: u64,
     events: crate::matrix::MatrixEventTx,
@@ -2239,7 +2239,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// Pass 2 L5: panics inside `Devices` tasks and the sessions watcher emit their error
+    /// Panics inside `Devices` tasks and the sessions watcher emit their error
     /// replies so modal busy states and `recovery_request` guards never wedge.
     #[tokio::test]
     async fn panicking_devices_watch_and_tasks_emit_fallbacks() {

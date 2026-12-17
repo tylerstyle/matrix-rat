@@ -376,7 +376,7 @@ impl Uploads {
 /// taken for the worker's: unwinding drops the batch's `answer`, which tells what the
 /// stop left. Before the first file is in the send queue none was sent, and the files
 /// go back to the composer; after it, those after the last one queued, so that what was
-/// sent is not sent twice (`A4-6`, `Pass 2 L5`).
+/// sent is not sent twice.
 async fn run_guarded_send<F, Fut>(answer: super::Owed, work: F)
 where
     F: FnOnce(super::Owed) -> Fut,
@@ -1607,7 +1607,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// Pass 2 L5: a panic in a `SendFiles` batch before the first file is in the send
+    /// A panic in a `SendFiles` batch before the first file is in the send
     /// queue answers `FilesNotSent`, so the files go back to the composer; after it, the
     /// answer owed from there on (the files after the last one queued), so that what was
     /// sent is not sent twice. Nothing more is said.

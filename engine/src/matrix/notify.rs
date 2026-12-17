@@ -340,7 +340,7 @@ enum CheckOutcome {
     Panicked { room_id: OwnedRoomId },
 }
 
-/// Outcome of one background late-notification recount (`A4-8` / Pass 1 L5).
+/// Outcome of one background late-notification recount.
 struct LateCountOutcome {
     room_id: OwnedRoomId,
     counts: (u64, u64),
@@ -384,7 +384,7 @@ pub struct OwnMembers {
     late_stamp: HashMap<OwnedRoomId, LateStamp>,
     /// Rooms whose late counts are currently being computed in [`Self::late_tasks`].
     late_counting: HashSet<OwnedRoomId>,
-    /// Background event-cache reads for late counts (`A4-8` / Pass 1 L5).
+    /// Background event-cache reads for late counts.
     late_tasks: rt::JoinSet<Option<LateCountOutcome>>,
 }
 
@@ -529,8 +529,7 @@ impl OwnMembers {
 
     /// Returns the last precomputed `(notifications, mentions)` among `room`'s unread
     /// messages that arrived before our membership was known. Pure in-memory lookup so
-    /// `summarize()` never awaits SQLite or event-cache reads on the hot session loop
-    /// (`A4-8` / Pass 1 L5).
+    /// `summarize()` never awaits SQLite or event-cache reads on the hot session loop.
     pub fn cached_late_counts(&self, room: &Room) -> (u64, u64) {
         if room.num_unread_messages() == 0 {
             return (0, 0);
