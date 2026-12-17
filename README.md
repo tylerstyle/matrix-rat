@@ -787,12 +787,16 @@ There is no command that lists or removes profiles; a profile is its two folders
   back to its window after a while or the computer wakes from sleep. Older messages that
   could not be loaded say so (`older messages could not be loaded`) and are asked for
   again when you scroll up or the connection is back, never shown as the start of the
-  room. A download that brings less than 4 kB in 30 seconds is given up; a slow one goes
-  on, within its own time (a picture gets a minute, a sound ten minutes, a video in the
-  browser fifteen). Saving an attachment into your download folder writes it as it
-  arrives and goes on as long as data comes (up to 4 GB, and a day at most); it leaves
-  nothing behind if it fails, and a file that says it is larger is refused at once. A
-  disk that is full says so. The browser's own downloads get up to 30 minutes.
+  room; so are newer ones after a jump, when you scroll down or the connection is back.
+  A popup that waits on the server (sessions, keywords, ignoring, reporting, room and
+  space settings) says when the server did not answer in time, and the search for people
+  in the new chat and invite popups stops after 30 seconds. A download that brings less
+  than 4 kB in 30 seconds is given up; a slow one goes on, within its own time (a picture
+  gets a minute, a sound ten minutes, a video in the browser fifteen). Saving an
+  attachment into your download folder writes it as it arrives and goes on as long as
+  data comes (up to 4 GB, and a day at most); it leaves nothing behind if it fails, and a
+  file that says it is larger is refused at once. A disk that is full says so. The
+  browser's own downloads get up to 30 minutes.
 - **Over SSH** notifications go through the terminal, and the dark/light mode is detected
   once at start.
 - **Notifications (terminal, browser, and Web Push):** See

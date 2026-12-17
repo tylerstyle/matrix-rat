@@ -297,6 +297,9 @@ pub(super) struct UserSearcher {
     events: crate::matrix::MatrixEventTx,
     ignored: watch::Receiver<IgnoredSet>,
     task: Option<JoinHandle<()>>,
+    /// How long a search may take: the popup says "Searching…" until it is answered,
+    /// and the browser's SDK bounds no request.
+    budget: Duration,
 }
 
 impl UserSearcher {
@@ -310,6 +313,7 @@ impl UserSearcher {
             events,
             ignored,
             task: None,
+            budget: super::requests::STEP,
         }
     }
 
@@ -326,12 +330,14 @@ impl UserSearcher {
         let client = self.client.clone();
         let events = self.events.clone();
         let ignored = self.ignored.clone();
+        let budget = self.budget;
         self.task = Some(rt::spawn(run_guarded_user_search(
             generation,
             events.clone(),
             async move {
-                let results = match client.search_users(&trimmed, USER_SEARCH_LIMIT).await {
-                    Ok(response) => response
+                let search = client.search_users(&trimmed, USER_SEARCH_LIMIT);
+                let results = match rt::timeout(budget, search).await {
+                    Ok(Ok(response)) => response
                         .results
                         .into_iter()
                         .filter(|user| !is_ignored_in(&ignored, &user.user_id))
@@ -344,9 +350,19 @@ impl UserSearcher {
                             avatar: user.avatar_url.as_deref().and_then(safe_mxc),
                         })
                         .collect(),
-                    Err(err) => {
+                    Ok(Err(err)) => {
                         // User directory may be disabled on the homeserver; degrade silently.
                         tracing::debug!(why = %crate::logsafe::kind(&err), generation, "user directory search failed");
+                        Vec::new()
+                    }
+                    // As a failure: the popup stops saying "Searching…", and an address
+                    // typed in full is still taken.
+                    Err(_) => {
+                        tracing::debug!(
+                            why = super::requests::TOO_SLOW,
+                            generation,
+                            "user directory search failed"
+                        );
                         Vec::new()
                     }
                 };
@@ -472,6 +488,47 @@ mod tests {
         assert_eq!(
             reported,
             Err("the server did not answer in time".to_owned())
+        );
+    }
+
+    /// A search of the user directory the server never answers ends after its budget,
+    /// with nothing found: the popup said "Searching…" until the user typed again.
+    #[tokio::test]
+    async fn a_user_search_the_server_never_answers_ends_after_its_budget() {
+        use crate::matrix::spaces::fake;
+        let server = fake::Server::answering(
+            serde_json::json!({ "join": {} }),
+            Box::new(|request| {
+                request
+                    .path
+                    .contains("/user_directory/")
+                    .then_some(fake::Reply::Never)
+            }),
+        )
+        .await;
+        let client = fake::client(&server).await;
+        let (events, mut shown) = crate::matrix::matrix_event_channel();
+        let (_ignored, watched) = watch::channel(IgnoredSet::default());
+        let mut searcher = UserSearcher::new(client, events, watched);
+        searcher.budget = Duration::from_millis(300);
+        searcher.start(7, "bob".to_owned());
+        let answer = tokio::time::timeout(Duration::from_secs(5), shown.recv())
+            .await
+            .expect("the search waited on");
+        let Some(MatrixEvent::UserSearchResults {
+            generation: 7,
+            results,
+        }) = answer
+        else {
+            panic!("not answered");
+        };
+        assert!(results.is_empty());
+        assert!(
+            server
+                .requests()
+                .iter()
+                .any(|request| request.path.contains("/user_directory/")),
+            "the server was asked"
         );
     }
 
