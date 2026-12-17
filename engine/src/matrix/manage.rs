@@ -26,7 +26,7 @@ use matrix_sdk::ruma::events::{MessageLikeEventType, StateEventType, TimelineEve
 use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{
     Int, OwnedRoomAliasId, OwnedRoomOrAliasId, OwnedServerName, OwnedUserId, RoomAliasId, RoomId,
-    RoomOrAliasId, ServerName, UInt, UserId,
+    RoomOrAliasId, RoomVersionId, ServerName, UInt, UserId,
 };
 use matrix_sdk::{
     Client, NotificationSettingsError, Room, RoomMemberships, RoomState, SendOutsideWasm,
@@ -58,6 +58,10 @@ const VIA_MAX: usize = 5;
 /// room's state over, which takes a while in a big room. Asked once, never again on its
 /// own: a second request would make a second new room.
 const UPGRADE_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long a command may take in all before the user is told it failed: more than
+/// any of them needs (an upgrade: the suggested version, then [`UPGRADE_TIMEOUT`]). The
+/// browser's SDK bounds no request at all, and natively a 429 may ask for minutes.
+const TASK_BUDGET: Duration = Duration::from_secs(180);
 
 pub enum ManageCmd {
     /// Join by `#alias:server` or `!id:server`. Answered with [`ManageEvent::Opened`].
@@ -913,6 +917,8 @@ pub struct Manager {
     /// The commands still running (see `handle`). They hold the session's client: given
     /// up with the session (see `stop`).
     tasks: rt::JoinSet<()>,
+    /// [`TASK_BUDGET`]; shorter in tests.
+    task_budget: Duration,
 }
 
 /// Wakes the open room info watcher when the watched room changes.
@@ -1000,6 +1006,7 @@ impl Manager {
             space_service,
             bridges: super::bridge::BridgeStates::default(),
             tasks: rt::JoinSet::new(),
+            task_budget: TASK_BUDGET,
         }
     }
 
@@ -1030,7 +1037,9 @@ impl Manager {
     }
 
     /// Starts `work` among [`Self::tasks`] under `run_or_reply_on_panic` so a panic always
-    /// delivers `fallback` (clearing modal `busy` state).
+    /// delivers `fallback` (clearing modal `busy` state), as does work that runs out of
+    /// [`Self::task_budget`], saying so: the popup waiting for it would wait for ever on
+    /// a request the browser never gives up.
     fn spawn_guarded_task(
         &mut self,
         label: &'static str,
@@ -1039,9 +1048,24 @@ impl Manager {
     ) {
         while self.tasks.try_join_next().is_some() {}
         let events = self.events.clone();
+        let events_late = self.events.clone();
+        let budget = self.task_budget;
+        // Told once: either the work ran out of time or it panicked, never both.
+        let fallback = Arc::new(std::sync::Mutex::new(Some(fallback)));
+        let fallback_late = Arc::clone(&fallback);
+        let bounded = async move {
+            if rt::timeout(budget, work).await.is_err() {
+                tracing::warn!(task = label, why = %crate::logsafe::TIMED_OUT, "room management gave up");
+                if let Some(fallback) = crate::locks::lock_or_recover(&fallback_late).take() {
+                    let _ = events_late.send(MatrixEvent::Manage(too_slow(fallback)));
+                }
+            }
+        };
         self.tasks.spawn(async move {
-            crate::reply_guard::run_or_reply_on_panic(label, work, move || {
-                let _ = events.send(MatrixEvent::Manage(fallback));
+            crate::reply_guard::run_or_reply_on_panic(label, bounded, move || {
+                if let Some(fallback) = crate::locks::lock_or_recover(&fallback).take() {
+                    let _ = events.send(MatrixEvent::Manage(fallback));
+                }
             })
             .await;
         });
@@ -2083,16 +2107,12 @@ async fn upgrade(
     if !bridge.bots.is_empty() || !bridge.networks.is_empty() {
         return Err(crate::manage::BRIDGED_NO_UPGRADE.to_owned());
     }
-    let versions = client
-        .homeserver_capabilities()
-        .room_versions()
-        .await
-        .map_err(|err| failed("upgrade the room", &err))?;
-    let request = UpgradeRequest::new(room.room_id().to_owned(), versions.default);
+    let version = suggested_version(client, super::requests::STEP).await?;
+    let request = UpgradeRequest::new(room.room_id().to_owned(), version);
     let config = RequestConfig::new()
         .disable_retry()
         .timeout(UPGRADE_TIMEOUT);
-    // The browser's SDK does not apply a request's timeout: bounded here too (C5-8).
+    // The browser's SDK does not apply a request's timeout: bounded here too.
     let response = rt::timeout(
         UPGRADE_TIMEOUT,
         client.send(request).with_request_config(config),
@@ -2104,6 +2124,41 @@ async fn upgrade(
     })?
     .map_err(|err| failed("upgrade the room", &err.into()))?;
     Ok(response.replacement_room.to_string())
+}
+
+/// The room version the server suggests for new rooms, asked within `budget`: nothing
+/// else bounds the request in the browser, and natively a 429 may ask for minutes.
+async fn suggested_version(client: &Client, budget: Duration) -> Result<RoomVersionId, String> {
+    let versions = rt::timeout(budget, client.homeserver_capabilities().room_versions())
+        .await
+        .map_err(|_| {
+            tracing::warn!(why = %crate::logsafe::TIMED_OUT, "could not upgrade the room");
+            format!("Could not upgrade the room: {}", super::requests::TOO_SLOW)
+        })?
+        .map_err(|err| failed("upgrade the room", &err))?;
+    Ok(versions.default)
+}
+
+/// What a command that ran out of its budget tells the user: its own failure, and why.
+fn too_slow(mut fallback: ManageEvent) -> ManageEvent {
+    let text = match &mut fallback {
+        ManageEvent::Opened { result, .. }
+        | ManageEvent::Knocked { result, .. }
+        | ManageEvent::SpaceCreated { result, .. } => result.as_mut().err(),
+        ManageEvent::Left { result, .. }
+        | ManageEvent::Done { result, .. }
+        | ManageEvent::SpaceEdited { result, .. } => result.as_mut().err(),
+        ManageEvent::Info { result, .. } => result.as_mut().err(),
+        ManageEvent::Preview { result, .. } => result.as_mut().err(),
+        ManageEvent::NoDirectChat { .. } | ManageEvent::Gone { .. } => None,
+    };
+    if let Some(text) = text {
+        let stem = text.trim_end_matches('.').len();
+        text.truncate(stem);
+        text.push_str(": ");
+        text.push_str(super::requests::TOO_SLOW);
+    }
+    fallback
 }
 
 /// The room's power levels as read from the store, or why they cannot be checked: in
@@ -3590,6 +3645,90 @@ pub(super) mod tests {
                 result: Err(_),
             })
         ));
+    }
+
+    /// A command that runs out of its budget (in the browser a request that is never
+    /// answered is never given up) is told as failed, saying why, and only once.
+    #[tokio::test]
+    async fn a_command_that_runs_out_of_its_budget_is_told_as_failed_in_time() {
+        let client = crate::matrix::left::testing::Server::default()
+            .client()
+            .await;
+        let settings = client.notification_settings().await;
+        let space_service =
+            Arc::new(matrix_sdk_ui::spaces::SpaceService::new(client.clone()).await);
+        let (events, mut received) = crate::matrix::matrix_event_channel();
+        let mut manager = Manager::new(
+            client,
+            events,
+            crate::matrix::people::OwnRoomNames::default(),
+            Arc::new(Notify::new()),
+            Arc::new(watch::Sender::new(0)),
+            LeftRooms::default(),
+            settings,
+            Arc::new(Notify::new()),
+            space_service,
+        );
+        manager.task_budget = Duration::from_millis(200);
+        manager.spawn_guarded_task(
+            "manage::join",
+            std::future::pending(),
+            ManageEvent::Opened {
+                request: 56,
+                result: Err("Could not join the room.".to_owned()),
+            },
+        );
+        let event = tokio::time::timeout(Duration::from_secs(5), received.recv())
+            .await
+            .expect("the popup would wait for ever")
+            .expect("events closed");
+        let MatrixEvent::Manage(ManageEvent::Opened {
+            request: 56,
+            result: Err(text),
+        }) = event
+        else {
+            panic!("not the command's answer");
+        };
+        assert_eq!(
+            text,
+            "Could not join the room: the server did not answer in time"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), received.recv())
+                .await
+                .is_err(),
+            "told once"
+        );
+    }
+
+    /// The version an upgrade asks the server for is asked within a budget of its own:
+    /// it was asked with none, and a server that did not answer held the upgrade (in
+    /// the browser for ever).
+    #[tokio::test]
+    async fn an_upgrade_gives_up_on_a_server_that_does_not_say_which_version() {
+        use crate::matrix::spaces::fake;
+
+        let server = fake::Server::answering(
+            serde_json::json!({}),
+            Box::new(|request| {
+                request
+                    .path
+                    .ends_with("/capabilities")
+                    .then_some(fake::Reply::Never)
+            }),
+        )
+        .await;
+        let client = fake::client(&server).await;
+        let asked = tokio::time::timeout(
+            Duration::from_secs(5),
+            suggested_version(&client, Duration::from_millis(300)),
+        )
+        .await
+        .expect("the upgrade waited on");
+        assert_eq!(
+            asked,
+            Err("Could not upgrade the room: the server did not answer in time".to_owned())
+        );
     }
 
     /// The room list's notification levels come from what the store has. A room whose
