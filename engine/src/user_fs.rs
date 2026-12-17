@@ -194,7 +194,7 @@ impl UserPathError {
             }
             Self::SlowRead => "Reading that file is too slow.",
             Self::SlowDecode => "That file took too long to process.",
-            Self::StillReading => "That file is still being read; try again in a moment.",
+            Self::StillReading => "That file is still being read; try again later or restart.",
             Self::Busy => "Too many slow file reads are waiting; try again or restart.",
             Self::Failed => "Could not read that file.",
         }
@@ -1218,7 +1218,7 @@ pub(crate) mod tests {
         assert_eq!(again, UserPathError::StillReading);
         assert_eq!(
             again.user_message(),
-            "That file is still being read; try again in a moment."
+            "That file is still being read; try again later or restart."
         );
         assert_eq!(lock_or_recover(&runner.state).spawned_threads, 1);
 
