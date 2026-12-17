@@ -2265,6 +2265,19 @@ async function runLoaderCatch(err) {
         self.assertIn("hidden", by_id["overlay-draft-text"][1])
         self.assertIn("readonly", by_id["overlay-draft-text"][1])
         self.assertIn(f'type="button" hidden>{post_build.DRAFT_COPY_LABEL}</button>', html)
+        # Hidden, the button takes no room: no paragraph of its own around it.
+        self.assertNotRegex(html, r'<p>\s*<button id="overlay-draft"')
+        # On a phone: a finger-sized button, and a field iOS Safari does not zoom into.
+        css = (REPO_ROOT / "web" / "style.css").read_text(encoding="utf-8")
+        coarse = re.findall(r"@media \(pointer: coarse\) \{(.*?)\n\}", css, re.S)
+        self.assertTrue(
+            any("#overlay-draft" in block and "min-height: 44px" in block for block in coarse),
+            coarse,
+        )
+        draft_text = re.search(r"\n#overlay-draft-text \{(.*?)\}", css, re.S)
+        self.assertIsNotNone(draft_text)
+        self.assertIn("font-size: var(--mr-field-font-size, 16px);", draft_text.group(1))
+        self.assertRegex(css, r"\n#overlay-draft-status \{[^}]*font-size: 13px;")
         unsent_rs = (REPO_ROOT / "web" / "src" / "unsent.rs").read_text(encoding="utf-8")
         self.assertIn(f'const LABEL: &str = "{post_build.DRAFT_COPY_LABEL}";', unsent_rs)
 
