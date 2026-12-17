@@ -779,6 +779,61 @@ class Page {
       if (i >= 0 && i < ${to}) { const r = cells[i].getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; }
       return null; })()`);
   }
+  // Presses the first `needle` in row `rowIndex`: a click, or a tap with `touchId`.
+  //
+  // The app takes a press where its last drawn frame had things, and a status line can
+  // be drawn anew between reading it here and the press: a notice that comes in moves
+  // what follows it, a toast takes the place of it. The press then lands on something
+  // else, and the check fails for a reason that is not the app's. So the row is read
+  // again in the page as the press comes in, before the app sees it: when the needle is
+  // no longer where it was, the press is held back from the app (`landed` false) and
+  // nothing was done, for the caller to read the row and press again. A tap is acted on
+  // as it ends, with the cell where it began, so for a tap it is read then too; a tap
+  // held back as it ends is dropped by the app (it loses its pointer capture). `pt` is
+  // null when the needle is not in the row.
+  async pressInRow(needle, rowIndex = -1, touchId = null) {
+    const found = await this.eval(`(() => {
+      const rowText = () => { const g = ${GRID}; if (!g || !g.children.length) return null;
+        const row = g.children[${rowIndex} < 0 ? g.children.length + ${rowIndex} : ${rowIndex}];
+        return row ? [...row.children].map(s => s.textContent || ' ').join('') : null; };
+      const needle = ${JSON.stringify(needle)};
+      const seen = rowText(); const i = seen === null ? -1 : seen.indexOf(needle);
+      if (i < 0) return null;
+      const g = ${GRID}; const row = g.children[${rowIndex} < 0 ? g.children.length + ${rowIndex} : ${rowIndex}];
+      const r = row.children[i].getBoundingClientRect();
+      const press = { seen, at: [], held: false };
+      window.__mrPress = press;
+      const phases = ${touchId === null} ? ['pointerdown'] : ['pointerdown', 'pointerup'];
+      for (const type of phases) {
+        document.addEventListener(type, (event) => {
+          const now = rowText();
+          press.at.push(now);
+          if (press.held || now === null || !now.startsWith(needle, i)) {
+            press.held = true;
+            event.stopImmediatePropagation();
+            event.preventDefault();
+          }
+        }, { capture: true, once: true });
+      }
+      return [r.left + r.width / 2, r.top + r.height / 2]; })()`);
+    if (!found) return { pt: null, landed: false, seen: null, at: [] };
+    if (touchId === null) await this.click(found[0], found[1]);
+    else await this.tap(found[0], found[1], touchId);
+    const { seen, at, held } = await this.eval("window.__mrPress");
+    const landed = !held && at.length === (touchId === null ? 1 : 2);
+    return { pt: found, landed, seen, at };
+  }
+  // Presses `needle` in row `rowIndex` as `pressInRow` does, again while a press was held
+  // back because the row changed under it (at most `tries` presses). The last press.
+  async pressInRowSteady(needle, rowIndex = -1, touchId = null, tries = 3) {
+    let press = await this.pressInRow(needle, rowIndex, touchId);
+    for (let n = 1; n < tries && press.pt && !press.landed; n++) {
+      info(`[${this.name}] the row changed under the press on ${JSON.stringify(needle)} ` +
+        `(${JSON.stringify(press.seen?.trim())} -> ${JSON.stringify(press.at.map((row) => row?.trim()))}); pressing again`);
+      press = await this.pressInRow(needle, rowIndex, touchId);
+    }
+    return press;
+  }
   async mouse(type, x, y, extra = {}) {
     await this.cmd("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1, ...extra });
   }
@@ -16527,9 +16582,11 @@ if (part("crash-note")) {
       const pillShown = await live.waitFor((t) => t.includes("Last run crashed") && t.includes("View"),
         "crash pill after reload", 10000);
 
-      // Click the View pill on the bottom status row.
-      const viewPt = await live.findInRow("View", -1);
-      if (viewPt) await live.click(viewPt[0], viewPt[1]);
+      // Click the View pill on the bottom status row. The notice that this device is not
+      // verified can come in after the sync and goes before the pill, which it moves: a
+      // click aimed just before then landed on the notice (`pressInRowSteady`).
+      const viewPress = await live.pressInRowSteady("View", -1);
+      const viewPt = viewPress.pt;
       const modalOpened = await live.waitText("Last crash note", 5000);
       const modalText = await live.text();
       // Copy via 'c' key into the real clipboard.
@@ -16547,14 +16604,14 @@ if (part("crash-note")) {
       await live.key("Escape", "Escape", 27);
       const modalClosed = await live.waitGone("Last crash note", 5000);
       ok("crash-note: clicking View opens Modal::CrashNote with honest hint, 'c' and clicking Copy both copy exact note",
-        syncedFirst && syncedAfter && pillShown && !!viewPt && modalOpened &&
+        syncedFirst && syncedAfter && pillShown && !!viewPt && viewPress.landed && modalOpened &&
         modalText.includes("web/src/shell.rs:123") &&
         modalText.includes("nothing is sent") &&
         modalText.includes("automatically.") &&
         modalText.includes("no note can be saved.") &&
         modalClip === sampleNote && !!copyBtnPt && modalClickClip === sampleNote &&
         copiedToast && modalClosed,
-        `viewPt=${!!viewPt}, open=${modalOpened}, keyClip=${modalClip === sampleNote}, clickPt=${!!copyBtnPt}, clickClip=${modalClickClip === sampleNote}, toast=${copiedToast}, closed=${modalClosed}`);
+        `viewPt=${!!viewPt}, landed=${viewPress.landed}, open=${modalOpened}${modalOpened ? "" : `, bot=${JSON.stringify(modalText.split("\n").at(-1)?.trim())}`}, keyClip=${modalClip === sampleNote}, clickPt=${!!copyBtnPt}, clickClip=${modalClickClip === sampleNote}, toast=${copiedToast}, closed=${modalClosed}`);
 
       // Doctor shows Last crash section and stays strictly read-only.
       await live.key("p", "KeyP", 80, 2);
