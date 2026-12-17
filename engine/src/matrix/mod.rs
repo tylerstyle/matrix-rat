@@ -8906,8 +8906,10 @@ mod tests {
         hold_sync: std::sync::Arc<std::sync::atomic::AtomicBool>,
         /// Sync requests held now ([`Self::hold_sync`]).
         held_syncs: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-        /// Messages sent so far (`PUT …/send/m.room.message/…`).
+        /// Messages sent so far (`PUT …/send/m.room.message/…`), each try.
         messages: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        /// Every message sent is answered 503: a passing failure.
+        fail_sends: std::sync::Arc<std::sync::atomic::AtomicBool>,
         task: tokio::task::JoinHandle<()>,
     }
 
@@ -8943,6 +8945,7 @@ mod tests {
             let held_syncs = Arc::new(AtomicUsize::new(0));
             let messages = Arc::new(AtomicUsize::new(0));
             let logins = Arc::new(AtomicUsize::new(0));
+            let fail_sends = Arc::new(AtomicBool::new(false));
 
             let es = expire_soft.clone();
             let eh = expire_hard.clone();
@@ -8952,6 +8955,7 @@ mod tests {
             let hold = hold_sync.clone();
             let held = held_syncs.clone();
             let sent = messages.clone();
+            let failing = fail_sends.clone();
             let task = tokio::spawn(async move {
                 loop {
                     let Ok((mut stream, _)) = listener.accept().await else {
@@ -8966,6 +8970,8 @@ mod tests {
                     let held = held.clone();
                     let sent = sent.clone();
                     let logins = logins.clone();
+                    let failing = failing.clone();
+                    let sent = sent.clone();
                     tokio::spawn(async move {
                         let mut buf = vec![0u8; 8192];
                         let n = stream.read(&mut buf).await.unwrap_or(0);
@@ -9053,7 +9059,14 @@ mod tests {
                             }
                         } else if method == "PUT" && path.contains("/send/m.room.message/") {
                             let n = sent.fetch_add(1, Ordering::SeqCst);
-                            ("200 OK", format!(r#"{{"event_id":"$sent{n}:localhost"}}"#))
+                            if failing.load(Ordering::SeqCst) {
+                                (
+                                    "503 Service Unavailable",
+                                    r#"{"errcode":"M_UNKNOWN","error":"unavailable"}"#.to_owned(),
+                                )
+                            } else {
+                                ("200 OK", format!(r#"{{"event_id":"$sent{n}:localhost"}}"#))
+                            }
                         } else if method == "GET" && path.contains("/state/m.room.encryption") {
                             // No room here is encrypted: sending asks before it sends.
                             (
@@ -9085,6 +9098,7 @@ mod tests {
                 hold_sync,
                 held_syncs,
                 messages,
+                fail_sends,
                 task,
             }
         }
@@ -9963,6 +9977,120 @@ mod tests {
         }
 
         handle.send(MatrixCmd::Shutdown);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A room's send queue that a passing failure stopped is started again by the retry
+    /// only while the session may write: while the tab is frozen (the sync paused) the
+    /// restart waits, and the message goes out once the tab is back. Started at once, it
+    /// sent while the page was frozen (a room's queue runs on its own flag).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stopped_send_queue_is_not_started_again_while_the_sync_is_paused() {
+        use std::sync::atomic::Ordering;
+
+        let server = MockMatrixServer::start_with_room(false).await;
+        server.fail_sends.store(true, Ordering::SeqCst);
+        let root =
+            std::env::temp_dir().join(format!("matrix-rat-send-paused-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            log_dir: root.join("log"),
+            runtime_dir: root.join("run"),
+            profile: "sendpaused".into(),
+        };
+        paths.create_dirs().unwrap();
+        let (handle, mut events) =
+            spawn_with(paths.clone(), WorkerOptions::agent(SecretStoreMode::File));
+        assert!(matches!(
+            events.recv().await.unwrap(),
+            MatrixEvent::NeedLogin { .. }
+        ));
+        handle.send(MatrixCmd::LoginPassword {
+            homeserver: server.base_url.clone(),
+            username: "alice".into(),
+            password: String::from("pw").into(),
+        });
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let mut synced = false;
+            let mut saw_room = false;
+            while !(synced && saw_room) {
+                match events.recv().await.expect("worker stopped") {
+                    MatrixEvent::LoginFailed(e) | MatrixEvent::Error(e) => panic!("{e}"),
+                    MatrixEvent::Sync(SyncStatus::Synced) => synced = true,
+                    MatrixEvent::Rooms(rooms)
+                        if rooms.iter().any(|r| r.id == "!room:localhost") =>
+                    {
+                        saw_room = true;
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("initial sync with room");
+        // A message is sent from an open room, as in the app.
+        handle.send(MatrixCmd::OpenRoom {
+            room_id: "!room:localhost".to_owned(),
+            generation: 1,
+        });
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if let MatrixEvent::Timeline { generation: 1, .. } =
+                    events.recv().await.expect("worker stopped")
+                {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("the room's timeline");
+        // The worker's events are not looked at from here on; they must not fill up.
+        let drain = tokio::spawn(async move { while events.recv().await.is_some() {} });
+
+        handle.send(MatrixCmd::Send {
+            room_id: "!room:localhost".to_owned(),
+            message: Outgoing::Text {
+                plain: "through the trouble".to_owned(),
+                html: None,
+                mentions: None,
+            },
+            reply_to: None,
+            send: 1,
+        });
+        // The send queue's own tries fail, and it stops the room's queue; the syncs go on
+        // answering, so the retry's first pause starts.
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while server.messages.load(Ordering::SeqCst) < 3 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the send queue's own tries");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        handle.send(MatrixCmd::PauseSync);
+        server.fail_sends.store(false, Ordering::SeqCst);
+        let tried = server.messages.load(Ordering::SeqCst);
+        // Past the retry's first pause (5 s).
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        assert_eq!(
+            server.messages.load(Ordering::SeqCst),
+            tried,
+            "a paused session sends nothing"
+        );
+
+        handle.send(MatrixCmd::ResumeSync);
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while server.messages.load(Ordering::SeqCst) == tried {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the message goes out once the tab is back");
+
+        handle.send(MatrixCmd::Shutdown);
+        let _ = tokio::time::timeout(Duration::from_secs(10), drain).await;
         let _ = std::fs::remove_dir_all(&root);
     }
 
