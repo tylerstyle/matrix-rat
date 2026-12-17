@@ -2642,20 +2642,12 @@ mod tests {
         );
     }
 
-    /// The caption of files handed to the worker comes back with them after a crash,
-    /// also when their room is no longer open (its draft keeps it: a reconnect saves it,
-    /// a quit while down writes it) and when the user has typed in it again (merged).
-    #[test]
-    fn a_crash_returns_a_file_sends_caption_to_a_room_not_open_or_typed_in() {
-        use crate::config::Config;
-        use crate::matrix::{MatrixCmd, MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
-        use crate::upload::{Chosen, Source};
-
-        const CAPTION: &str = "the venue, from the north side";
-        let room = |id: &str, name: &str| RoomSummary {
+    /// A room of the list, as the worker reports it.
+    fn listed_room(id: &str, name: &str) -> crate::matrix::RoomSummary {
+        crate::matrix::RoomSummary {
             id: id.to_owned(),
             name: name.to_owned(),
-            category: RoomCategory::Room,
+            category: crate::matrix::RoomCategory::Room,
             notifications: 0,
             preview: None,
             server_notifications: 0,
@@ -2670,42 +2662,62 @@ mod tests {
             encrypted: true,
             call_participants: 0,
             lineage: Default::default(),
-        };
-        // Files with a caption go out in A, then `after` runs, then the worker crashes.
-        let sent_in_a = |after: &dyn Fn(&mut App)| {
-            let (h1, _c1) = MatrixHandle::for_test();
-            let mut app = App::new_in_scheme(
-                &Config::default(),
-                Box::new(crate::storage::MemStorage::default()),
-                Box::new(crate::probes::TestProbes::default()),
-                Some(h1),
-                crate::theme::ColorScheme::Dark,
-            );
-            app.on_matrix(MatrixEvent::LoggedIn {
-                user_id: "@alice:x".to_owned(),
-            });
-            app.on_matrix(MatrixEvent::Rooms(vec![
-                room("!a:x", "Room A"),
-                room("!b:x", "Room B"),
-            ]));
-            app.composer.set_text(CAPTION);
+        }
+    }
+
+    /// Logged in with rooms A and B, A open: files go out in A, one send for each of
+    /// `captions` (with it as their caption), then `after` runs, then the worker crashes.
+    fn files_sent_in_a(captions: &[&str], after: &dyn Fn(&mut App)) -> App {
+        use crate::config::Config;
+        use crate::matrix::{MatrixEvent, MatrixHandle};
+        use crate::upload::{Chosen, Source};
+
+        let (h1, _c1) = MatrixHandle::for_test();
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(h1),
+            crate::theme::ColorScheme::Dark,
+        );
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        app.on_matrix(MatrixEvent::Rooms(vec![
+            listed_room("!a:x", "Room A"),
+            listed_room("!b:x", "Room B"),
+        ]));
+        for (n, caption) in captions.iter().enumerate() {
+            let name = format!("venue-{n}.jpg");
+            app.composer.set_text(caption);
             app.attach_files(vec![Chosen {
                 source: Source::Bytes {
-                    name: "venue.jpg".to_owned(),
+                    name: name.clone(),
                     mime: "image/jpeg".to_owned(),
-                    data: vec![1, 2, 3].into(),
+                    data: vec![1, 2, 3, u8::try_from(n).unwrap()].into(),
                     small: None,
                     video: None,
                 },
-                name: "venue.jpg".to_owned(),
-                size: 3,
+                name,
+                size: 4,
             }]);
             assert!(app.send_attachments());
             assert!(app.composer.is_empty(), "the caption went with the files");
-            after(&mut app);
-            app.on_worker_crashed(false);
-            app
-        };
+        }
+        after(&mut app);
+        app.on_worker_crashed(false);
+        app
+    }
+
+    /// The caption of files handed to the worker comes back with them after a crash,
+    /// also when their room is no longer open (its draft keeps it: a reconnect saves it,
+    /// a quit while down writes it) and when the user has typed in it again (merged).
+    #[test]
+    fn a_crash_returns_a_file_sends_caption_to_a_room_not_open_or_typed_in() {
+        use crate::matrix::{MatrixCmd, MatrixEvent, MatrixHandle};
+
+        const CAPTION: &str = "the venue, from the north side";
+        let sent_in_a = |after: &dyn Fn(&mut App)| files_sent_in_a(&[CAPTION], after);
         let open_b = |app: &mut App| {
             app.show_room(1);
             app.on_tick();
@@ -2755,6 +2767,42 @@ mod tests {
             "{:?}",
             app.composer.text()
         );
+    }
+
+    /// A caption that comes back while an edit is under way in its room goes where the
+    /// draft the edit put aside waits, not into the edit: it is kept as the room's draft,
+    /// and ending the edit brings it back to the composer.
+    #[test]
+    fn a_crash_during_an_edit_keeps_a_file_sends_caption_for_after_the_edit() {
+        use crate::app::ComposeMode;
+
+        const CAPTION: &str = "the venue, from the north side";
+        const EDITED: &str = "see you at eight";
+        let editing = |app: &mut App| app.begin_edit(0, EDITED);
+
+        let app = files_sent_in_a(&[CAPTION], &editing);
+        assert!(matches!(app.compose_mode, ComposeMode::Edit(_)));
+        assert_eq!(app.composer.text(), EDITED, "the edit is left as it was");
+
+        // A quit while down writes the caption as A's draft.
+        let mut quitting = files_sent_in_a(&[CAPTION], &editing);
+        let payload = quitting
+            .take_unsaved_drafts_for_quit()
+            .expect("the caption must be written at quit");
+        assert!(
+            payload
+                .drafts
+                .iter()
+                .any(|d| d.room_id == "!a:x" && d.text == CAPTION),
+            "{:?}",
+            payload.drafts
+        );
+
+        // Ending the edit brings it back.
+        let mut app = app;
+        app.perform(Action::CancelCompose);
+        assert_eq!(app.compose_mode, ComposeMode::Normal);
+        assert_eq!(app.composer.text(), CAPTION);
     }
 
     /// A `pending-drafts.json` load arriving when the worker is not live (e.g. `LoggedIn`

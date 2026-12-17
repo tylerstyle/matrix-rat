@@ -686,6 +686,51 @@ impl App {
         self.merge_draft_with_marks(draft, draft_marks);
     }
 
+    /// Puts `text` that came back to the open conversation while an edit is under way
+    /// where the draft the edit put aside waits, above it, as a stored draft goes
+    /// there: the edit's text in the composer is not touched, and ending the edit brings
+    /// both back. Behind an `/upload` command it joins the waiting caption, behind
+    /// another command it is kept aside with what is kept there already.
+    pub(super) fn merge_into_edit_stash(&mut self, scope: &Scope, text: &str) {
+        let stash = self.edit_stash.clone().unwrap_or_default();
+        if stash.trim().is_empty() {
+            self.edit_stash = Some(text.to_owned());
+            return;
+        }
+        if stash.trim() == text.trim() {
+            // It is there already.
+            return;
+        }
+        if crate::upload::command_argument(&stash).is_some() {
+            self.attach
+                .merge_stashed_draft(scope.clone(), text.to_owned());
+        } else if starts_with_slash(&stash) {
+            let aside = self
+                .drafts
+                .aside
+                .entry(scope.clone())
+                .or_insert_with(|| AsideDraft {
+                    text: String::new(),
+                    marks: Vec::new(),
+                });
+            if aside.text.trim().is_empty() {
+                aside.text = text.to_owned();
+                aside.marks.clear();
+            } else if aside.text.trim() != text.trim() {
+                let earlier = std::mem::take(&mut aside.text);
+                crate::complete::anchor_marks_in_segment(
+                    &earlier,
+                    &mut aside.marks,
+                    text.len() + 2,
+                );
+                aside.text = format!("{text}\n\n{earlier}");
+            }
+        } else {
+            self.anchor_edit_stash_marks(&stash, text.len() + 2);
+            self.edit_stash = Some(format!("{text}\n\n{stash}"));
+        }
+    }
+
     /// Puts a saved draft (and its marks) kept aside for a carried `/command` back into
     /// the composer: directly if the composer is empty, or merged above any plain text.
     pub(super) fn restore_aside_draft(&mut self) -> bool {

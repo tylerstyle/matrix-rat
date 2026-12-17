@@ -9007,7 +9007,10 @@ impl App {
         }
         let open_scope = self.attach_scope();
         if open_scope.as_ref() == Some(&scope) {
-            if self.composer.is_empty() && self.compose_mode == ComposeMode::Normal {
+            if matches!(self.compose_mode, ComposeMode::Edit(_)) {
+                // The composer holds the edit; the draft it put aside is where this goes.
+                self.merge_into_edit_stash(&scope, &raw);
+            } else if self.composer.is_empty() && self.compose_mode == ComposeMode::Normal {
                 self.composer.set_text(&raw);
             } else {
                 self.merge_saved_draft(&scope, &raw, false);
