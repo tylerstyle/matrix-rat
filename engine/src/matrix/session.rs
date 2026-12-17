@@ -213,23 +213,44 @@ pub(crate) fn sqlite_store_config(
         .pool_max_size(SQLITE_POOL_MAX_SIZE)
 }
 
+/// Said when the stores of a session do not open.
+const STORES_NOT_OPENED: &str = "could not open the local stores";
+
 /// For a saved session: uses the known URL and makes no network request, so the app
 /// starts from its local stores even when offline.
 ///
 /// `back_pagination`: with the SDK's back-pagination queue (see
 /// [`WorkerOptions::back_pagination`]), which cannot be added later.
+///
+/// The four stores open side by side, as the SDK's builder opens them, but each to its
+/// end: the builder stops at the first that fails and drops the others half way, and
+/// a database one of them had begun to open on the blocking threads is then opened
+/// after all, a moment later and by nothing that is waited for. Whatever follows a
+/// failed open (the caches set aside, [`open_store`]) waits for the store's files to
+/// be closed ([`open_in`]), which only sees a database once it is open.
 pub(super) async fn offline_client(
     paths: &Paths,
     homeserver: &str,
     passphrase: &str,
     back_pagination: bool,
 ) -> Result<Client> {
+    let config = sqlite_store_config(paths, passphrase);
+    let (state, events, media, crypto) = futures::join!(
+        matrix_sdk::SqliteStateStore::open_with_config(&config),
+        matrix_sdk::SqliteEventCacheStore::open_with_config(&config),
+        matrix_sdk::SqliteMediaStore::open_with_config(&config),
+        matrix_sdk::SqliteCryptoStore::open_with_config(&config),
+    );
+    let stores = matrix_sdk::config::StoreConfig::new(
+        matrix_sdk_base::cross_process_lock::CrossProcessLockConfig::SingleProcess,
+    )
+    .state_store(state.context(STORES_NOT_OPENED)?)
+    .event_cache_store(events.context(STORES_NOT_OPENED)?)
+    .media_store(media.context(STORES_NOT_OPENED)?)
+    .crypto_store(crypto.context(STORES_NOT_OPENED)?);
     Client::builder()
         .homeserver_url(homeserver)
-        .sqlite_store_with_config_and_cache_path(
-            sqlite_store_config(paths, passphrase),
-            None::<std::path::PathBuf>,
-        )
+        .store_config(stores)
         .search_index_store(
             matrix_sdk::search_index::SearchIndexStoreKind::EncryptedDirectory(
                 paths.search_dir(),
@@ -250,7 +271,7 @@ pub(super) async fn offline_client(
         .handle_refresh_tokens()
         .build()
         .await
-        .context("could not open the local stores")
+        .context(STORES_NOT_OPENED)
 }
 
 fn generate_passphrase(disk: &OnDisk) -> Result<String> {
@@ -3086,6 +3107,8 @@ mod tests {
                 ..
             })
         ));
+        // Nothing the two tries opened is open any more.
+        assert_eq!(store_open(&paths).await, Some(false));
         assert_eq!(
             std::fs::read(&events).unwrap(),
             b"damaged again ".repeat(200)
@@ -3126,6 +3149,54 @@ mod tests {
         );
         drop(held);
         let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
+    }
+
+    /// A store that does not open lets the others open to their end before the open
+    /// fails ([`offline_client`]): none is dropped half way, with a database it had
+    /// begun to open opened a moment later by nothing that is waited for. Each cache
+    /// then has the tables of the same cache opened alone.
+    #[tokio::test]
+    async fn a_store_that_does_not_open_leaves_none_of_the_others_half_opened() {
+        let alone = temp_paths("opened-alone");
+        let config = sqlite_store_config(&alone, "a passphrase");
+        drop(
+            matrix_sdk::SqliteEventCacheStore::open_with_config(&config)
+                .await
+                .unwrap(),
+        );
+        drop(
+            matrix_sdk::SqliteMediaStore::open_with_config(&config)
+                .await
+                .unwrap(),
+        );
+        assert!(until_closed(&alone.store_dir()).await);
+        // The schema cookie, which every change to a database's tables counts up. (Not
+        // of the keys' database: opened whole, it is one higher in some opens than in
+        // others.)
+        let tables = |paths: &Paths, name: &str| -> Vec<u8> {
+            let bytes = std::fs::read(paths.store_dir().join(name)).unwrap_or_default();
+            bytes.get(40..44).unwrap_or_default().to_vec()
+        };
+        let paths = temp_paths("opened-half");
+        std::fs::create_dir_all(paths.store_dir()).unwrap();
+        std::fs::write(
+            paths.store_dir().join("matrix-sdk-state.sqlite3"),
+            b"the state is damaged ".repeat(200),
+        )
+        .unwrap();
+        assert!(
+            offline_client(&paths, OFFLINE, "a passphrase", false)
+                .await
+                .is_err()
+        );
+        assert!(until_closed(&paths.store_dir()).await);
+        for name in CACHE_DBS {
+            assert_ne!(tables(&alone, name), [0; 4], "{name}");
+            assert_eq!(tables(&paths, name), tables(&alone, name), "{name}");
+        }
+        for paths in [alone, paths] {
+            let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
+        }
     }
 
     /// A restore sets no cache aside while a file in the store is open in this process,
