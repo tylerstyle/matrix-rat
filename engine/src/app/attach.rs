@@ -750,7 +750,7 @@ impl App {
                         // the file, not the text. Stored now if it is not yet, as the
                         // upload may take minutes.
                         if carries_text && !raw_text.trim().is_empty() {
-                            self.save_draft();
+                            self.save_draft_before_files();
                             self.hand_draft(
                                 super::drafts::Hand::Big(id),
                                 scope.clone(),
@@ -790,7 +790,7 @@ impl App {
                     // back if none of it can be sent: the text only if it was their
                     // caption.
                     if !handed_text.trim().is_empty() {
-                        self.save_draft();
+                        self.save_draft_before_files();
                     }
                     self.hand_draft(
                         super::drafts::Hand::Files(send_id),
@@ -867,6 +867,8 @@ impl App {
         self.composer.take();
         self.clear_completion_marks();
         self.compose_mode = ComposeMode::Normal;
+        // A draft kept aside for a command is back, and still unsent, as after a message.
+        self.restore_aside_draft();
         // The caption was the draft.
         self.forget_sent_draft();
         if self.timeline.detached {

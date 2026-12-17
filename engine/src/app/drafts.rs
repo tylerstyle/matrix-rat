@@ -480,6 +480,12 @@ impl App {
     /// everything the user does, and before the draft is judged.
     pub(super) fn note_draft(&mut self) {
         self.reclaim_aside_if_plain();
+        self.note_draft_as_it_is();
+    }
+
+    /// `note_draft`, without putting a draft kept aside for a command back into the
+    /// composer first.
+    fn note_draft_as_it_is(&mut self) {
         let Some(scope) = self.draft_scope() else {
             self.drafts.seen = None;
             return;
@@ -510,6 +516,16 @@ impl App {
         self.write_draft(false);
     }
 
+    /// Before files go with a caption: the conversation's draft is stored as it is, if
+    /// it is not yet. Unlike `save_draft`, a draft kept aside for a command is not put
+    /// back into the composer first (it is stored beside the caption all the same): the
+    /// caption goes alone, and the draft kept aside comes back once it went, as after a
+    /// message (`send_attachments`).
+    pub(super) fn save_draft_before_files(&mut self) {
+        self.note_draft_as_it_is();
+        self.write_noted_draft(false);
+    }
+
     /// Saves the active room or thread draft to the worker immediately if connected and
     /// different from what is known to be stored (called when the browser tab is hidden
     /// or unloading, without waiting for the idle pause).
@@ -534,6 +550,11 @@ impl App {
     /// does: whatever is stored is older than what the user did.
     fn write_draft(&mut self, unknown_differs: bool) {
         self.note_draft();
+        self.write_noted_draft(unknown_differs);
+    }
+
+    /// `write_draft`, once the draft was looked at (`note_draft`).
+    fn write_noted_draft(&mut self, unknown_differs: bool) {
         let Some(scope) = self.draft_scope() else {
             return;
         };

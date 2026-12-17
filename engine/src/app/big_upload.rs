@@ -1680,6 +1680,41 @@ mod tests {
         assert_eq!(draft_saves(&commands(&mut receiver)), ["!a="]);
     }
 
+    /// A draft kept aside for a command, beside a caption that goes with files (small
+    /// ones, or a big one): the caption goes alone, the draft kept aside comes back into
+    /// the composer, and the store holds both until the send queue holds the files, then
+    /// the draft alone. Before, storing the caption before the files went put the draft
+    /// kept aside into the composer, and the composer was emptied with the caption: the
+    /// draft was gone from both once the files were in the send queue. A caption written
+    /// with the `//` escape left the draft kept aside out of the composer.
+    #[test]
+    fn a_draft_kept_aside_beside_a_caption_of_files_comes_back_once_they_go() {
+        for (picked, is_big, caption) in [
+            (small("photo.png"), false, "caption"),
+            (big("film.mp4"), true, "caption"),
+            (small("photo.png"), false, "//caption"),
+        ] {
+            let (mut app, mut receiver) = connected();
+            timeline(&mut app, vec![remote("one")]);
+            let scope = app.attach_scope().expect("a conversation is open");
+            app.put_aside_above(&scope, "kept");
+            app.on_files(vec![picked]);
+            app.composer.set_text(caption);
+            key(&mut app, KeyCode::Enter);
+            assert_eq!(app.composer.text(), "kept", "{caption}: {}", toast(&app));
+            let sent = commands(&mut receiver);
+            let saves = draft_saves(&sent);
+            assert_eq!(saves.last(), Some(&format!("!a={caption}\n\nkept")));
+            if is_big {
+                app.on_matrix(update(1, 1, BigUploadState::Sent));
+            } else {
+                app.on_matrix(MatrixEvent::FilesSent(file_sends(&sent)[0]));
+            }
+            assert_eq!(draft_saves(&commands(&mut receiver)), ["!a=kept"]);
+            assert_eq!(app.composer.text(), "kept");
+        }
+    }
+
     /// In a room that is not encrypted, small files go through the send queue first with
     /// the caption, and big uploads follow one at a time in pick order once the send
     /// queue confirms the preceding files (`H3-1`, `H3-2`).
