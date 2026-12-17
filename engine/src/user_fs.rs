@@ -170,27 +170,46 @@ pub(crate) enum UserPathError {
     Hung,
     /// Open/metadata timed out (its mount/folder is now marked hung until the thread exits).
     TimedOut,
-    /// Bytes arrived after open, then reading stalled past its progress bound (or the
-    /// same file's earlier read, given up on, is still stuck).
+    /// Bytes arrived after open, then reading stalled past its progress bound.
     SlowRead,
-    /// The file was read, and decoding it ran past its bound.
+    /// The file was read, and working on it (decoding a picture, rewriting a video) ran
+    /// past its bound.
     SlowDecode,
-    /// All detached worker user-path slots are currently busy with other slow reads.
+    /// The same file's earlier read, given up on, still runs (it stalled, its work ran
+    /// long, or a restart dropped its waiter): a second one is not started beside it.
+    StillReading,
+    /// All detached worker user-path slots are busy with other slow reads; one parked on
+    /// a mount that never answers holds its slot until the app ends.
     Busy,
     /// The detached thread panicked or could not be spawned.
     Failed,
 }
 
 impl UserPathError {
+    /// What to tell the user of a file of any kind (an upload's).
     pub(crate) const fn user_message(self) -> &'static str {
         match self {
             Self::Hung | Self::TimedOut => {
                 "The disk with that file did not answer (a network mount?)."
             }
             Self::SlowRead => "Reading that file is too slow.",
-            Self::SlowDecode => "That picture took too long to decode.",
-            Self::Busy => "Too many slow file reads are waiting; try again shortly.",
+            Self::SlowDecode => "That file took too long to process.",
+            Self::StillReading => "That file is still being read; try again in a moment.",
+            Self::Busy => "Too many slow file reads are waiting; try again or restart.",
             Self::Failed => "Could not read that file.",
+        }
+    }
+
+    /// What to tell the user of a file read as a picture (an avatar's).
+    pub(crate) const fn picture_message(self) -> &'static str {
+        match self {
+            Self::SlowDecode => "That picture took too long to decode.",
+            Self::Hung
+            | Self::TimedOut
+            | Self::SlowRead
+            | Self::StillReading
+            | Self::Busy
+            | Self::Failed => self.user_message(),
         }
     }
 }
@@ -615,7 +634,7 @@ impl WorkerFsRunner {
                 .values()
                 .any(|entry| entry.path == lexical && entry.cancel.load(Ordering::Acquire))
             {
-                return Err(UserPathError::SlowRead);
+                return Err(UserPathError::StillReading);
             }
             if guard.in_flight >= self.max_in_flight {
                 return Err(UserPathError::Busy);
@@ -1196,7 +1215,11 @@ pub(crate) mod tests {
             )
             .await
             .unwrap_err();
-        assert_eq!(again, UserPathError::SlowRead);
+        assert_eq!(again, UserPathError::StillReading);
+        assert_eq!(
+            again.user_message(),
+            "That file is still being read; try again in a moment."
+        );
         assert_eq!(lock_or_recover(&runner.state).spawned_threads, 1);
 
         // Its read returns: the reader stops at once and its slot is free well within
@@ -1330,11 +1353,70 @@ pub(crate) mod tests {
             .await
             .unwrap_err();
         assert_eq!(err, UserPathError::SlowDecode);
-        assert_eq!(err.user_message(), "That picture took too long to decode.");
+        // Only a picture is decoded; an upload's work may be a video's rewrite.
+        assert_eq!(
+            err.picture_message(),
+            "That picture took too long to decode."
+        );
+        assert_eq!(err.user_message(), "That file took too long to process.");
         let r_wait = Arc::clone(&release);
         tokio::task::spawn_blocking(move || r_wait.wait())
             .await
             .unwrap();
+        wait_until_idle(&runner).await;
+    }
+
+    /// With every slot held by a slow read, another read is refused, and the user is told
+    /// that a restart frees them: a read parked on a mount that never answers holds its
+    /// slot until the app ends.
+    #[tokio::test]
+    async fn a_read_refused_for_want_of_a_slot_says_a_restart_frees_one() {
+        let runner = Arc::new(WorkerFsRunner::new(1));
+        let parked = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let holder = {
+            let (runner, parked, release) = (
+                Arc::clone(&runner),
+                Arc::clone(&parked),
+                Arc::clone(&release),
+            );
+            tokio::spawn(async move {
+                runner
+                    .run_with_progress(
+                        PathBuf::from("/mnt/slow-one/a.bin"),
+                        ReadBounds {
+                            open_timeout: Duration::from_secs(10),
+                            ..quick_bounds()
+                        },
+                        move |_progress| {
+                            parked.wait();
+                            release.wait();
+                            0usize
+                        },
+                    )
+                    .await
+            })
+        };
+        let parked_wait = Arc::clone(&parked);
+        tokio::task::spawn_blocking(move || parked_wait.wait())
+            .await
+            .unwrap();
+        let err = runner
+            .run_with_progress(PathBuf::from("/mnt/other/b.bin"), quick_bounds(), |_| {
+                1usize
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err, UserPathError::Busy);
+        assert_eq!(
+            err.user_message(),
+            "Too many slow file reads are waiting; try again or restart."
+        );
+        let r_wait = Arc::clone(&release);
+        tokio::task::spawn_blocking(move || r_wait.wait())
+            .await
+            .unwrap();
+        let _ = holder.await;
         wait_until_idle(&runner).await;
     }
 

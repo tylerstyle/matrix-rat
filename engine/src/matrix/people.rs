@@ -1872,7 +1872,7 @@ pub(super) async fn prepare_avatar_upload(
         },
     )
     .await
-    .map_err(|err| err.user_message().to_owned())??;
+    .map_err(|err| err.picture_message().to_owned())??;
     // The browser has the page's thread only: the work is done in place.
     #[cfg(target_family = "wasm")]
     let prepared = upload::prepare(&owned_path, limit)?;
