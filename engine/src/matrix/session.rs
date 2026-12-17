@@ -2761,7 +2761,7 @@ mod tests {
         };
         write_saved(&DISK, &paths.session_file(), &old).unwrap();
         assert!(!paths.store_dir().exists());
-        commit_fresh_session(
+        let active = commit_fresh_session(
             &paths,
             logged_in("DEV1").await,
             &WorkerOptions::agent(SecretStoreMode::Keyring),
@@ -2778,6 +2778,7 @@ mod tests {
                 .map(String::as_str),
             Some("not the old session's")
         );
+        end(&paths, active).await;
         let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
     }
 
@@ -3818,14 +3819,14 @@ mod tests {
         // `serve`'s client: no back-pagination queue, so no backfill of any room.
         let cache = crate::matrix::cache::of(&client).expect("an event cache");
         assert!(cache.back_pagination_queue().is_none());
-        drop(client);
+        assert!(close_stores(client, &paths.store_dir()).await);
         // The app's: with the queue, which the search history needs.
         let client = offline_client(&paths, "http://127.0.0.1:1", "unit-test-secret", true)
             .await
             .unwrap();
         let cache = crate::matrix::cache::of(&client).expect("an event cache");
         assert!(cache.back_pagination_queue().is_some());
-        drop(client);
+        assert!(close_stores(client, &paths.store_dir()).await);
         let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
     }
 }
