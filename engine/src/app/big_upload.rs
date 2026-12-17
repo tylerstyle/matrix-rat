@@ -697,9 +697,14 @@ impl App {
                 if self.rooms.iter().any(|room| &room.id == room_id) {
                     self.big_uploads.list[at].phase = Phase::Failed(reason);
                 } else {
-                    // The room is gone: there is no conversation to try again in.
+                    // The room is gone: there is no conversation to try again in. The
+                    // worker forgets it too, or the next start would tell of it as cut
+                    // off.
                     let upload = self.big_uploads.list.remove(at);
                     self.forget_hand(Hand::Big(upload.id));
+                    self.send_matrix(MatrixCmd::BigUpload(BigUploadCmd::Cancel {
+                        upload: upload.id,
+                    }));
                     self.show_toast(format!("{} was not sent: {reason}", upload.name));
                 }
                 finished_id = Some(id);
@@ -784,8 +789,12 @@ impl App {
             let id = upload.id;
             self.send_matrix(MatrixCmd::BigUpload(BigUploadCmd::Cancel { upload: id }));
         } else {
-            // A failed one is discarded: its caption comes back.
+            // A failed one is discarded: its caption comes back, and the worker forgets
+            // it (a failed one stays noted as under way until it is put away).
             let upload = self.big_uploads.list.remove(at);
+            self.send_matrix(MatrixCmd::BigUpload(BigUploadCmd::Cancel {
+                upload: upload.id,
+            }));
             self.give_draft_back(
                 Hand::Big(upload.id),
                 &format!("{}: discarded, nothing was sent", upload.name),
@@ -861,7 +870,8 @@ impl App {
         });
     }
 
-    /// A room is gone from the list: its uploads stop, and nothing of them is sent.
+    /// A room is gone from the list: its uploads stop, and nothing of them is sent. The
+    /// worker is told of the failed ones too, so that it forgets them as under way.
     pub(super) fn forget_big_uploads(&mut self, room_id: &str) {
         let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.big_uploads.list)
             .into_iter()
@@ -872,7 +882,8 @@ impl App {
             .retain(|send| send.scope.0 != room_id);
         for upload in gone {
             self.forget_hand(Hand::Big(upload.id));
-            if upload.active() {
+            // One being cancelled was asked already.
+            if upload.phase != Phase::Cancelling {
                 self.send_matrix(MatrixCmd::BigUpload(BigUploadCmd::Cancel {
                     upload: upload.id,
                 }));
@@ -1471,7 +1482,8 @@ mod tests {
         app.on_matrix(update(1, 1, BigUploadState::Failed("late".into())));
         app.on_matrix(update(1, 1, BigUploadState::Sent));
         assert_eq!(label(&app, 1), "◌ encrypting…");
-        // Failed again, then discarded: gone, nothing asked of the worker.
+        // Failed again, then discarded: gone, and the worker is told, so that it no
+        // longer has it as under way (the next start would tell of it as cut off).
         app.on_matrix(update(
             1,
             2,
@@ -1480,7 +1492,7 @@ mod tests {
         app.timeline.selected = Some(app.messages().len() - 1);
         app.perform(Action::Delete);
         assert!(stand_in(&app, 1).is_none());
-        assert!(commands(&mut receiver).is_empty());
+        assert_eq!(cancels(&commands(&mut receiver)), [1]);
     }
 
     /// Del on a running upload's stand-in cancels it: the stand-in goes at once, the
@@ -1731,7 +1743,7 @@ mod tests {
             }
             app.timeline.selected = Some(app.messages().len() - 1);
             app.perform(Action::Delete);
-            assert_eq!(cancels(&commands(&mut receiver)).len(), usize::from(cancel));
+            assert_eq!(cancels(&commands(&mut receiver)), [1]);
             assert!(stand_in(&app, 1).is_none());
             open(&mut app, "!b");
             app.on_tick();
@@ -1762,6 +1774,38 @@ mod tests {
         key(&mut app, KeyCode::Enter);
         commands(&mut receiver);
         app.forget_big_uploads("!a");
+        assert_eq!(cancels(&commands(&mut receiver)), [1]);
+        assert!(!app.big_uploads.running());
+    }
+
+    /// A failed upload that goes with its room, or that fails once its room is gone, is
+    /// put away in the worker too: else the worker keeps it as under way, and the next
+    /// start tells of it as cut off.
+    #[test]
+    fn a_failed_upload_gone_with_its_room_is_put_away_in_the_worker_too() {
+        // Failed, then its room is left.
+        let (mut app, mut receiver) = connected();
+        app.on_files(vec![big("film.mp4")]);
+        key(&mut app, KeyCode::Enter);
+        app.on_matrix(update(1, 1, BigUploadState::Failed("no".into())));
+        commands(&mut receiver);
+        app.forget_big_uploads("!a");
+        assert_eq!(cancels(&commands(&mut receiver)), [1]);
+
+        // Failing once its room is gone.
+        let (mut app, mut receiver) = connected();
+        app.on_files(vec![big("film.mp4")]);
+        key(&mut app, KeyCode::Enter);
+        open(&mut app, "!b");
+        app.rooms.remove(0);
+        app.active = 0;
+        commands(&mut receiver);
+        app.on_matrix(update(1, 1, BigUploadState::Failed("no".into())));
+        assert!(
+            toast(&app).contains("film.mp4 was not sent"),
+            "{}",
+            toast(&app)
+        );
         assert_eq!(cancels(&commands(&mut receiver)), [1]);
         assert!(!app.big_uploads.running());
     }

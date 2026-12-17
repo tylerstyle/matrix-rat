@@ -8169,7 +8169,18 @@ mod tests {
         timelines
             .handle(MatrixCmd::BigUpload(BigUploadCmd::Cancel { upload: 3 }))
             .await;
+        // Refused, then put away by the user (the app cancels it).
+        taking.store(2, Ordering::SeqCst);
+        timelines.handle(start(5, "five.pdf")).await;
+        until(&mut events, 5, |state| {
+            matches!(state, BigUploadState::Failed(_))
+        })
+        .await;
+        timelines
+            .handle(MatrixCmd::BigUpload(BigUploadCmd::Cancel { upload: 5 }))
+            .await;
         // On its way when the session ends.
+        taking.store(1, Ordering::SeqCst);
         timelines.handle(start(4, "four.pdf")).await;
         until(&mut events, 4, |state| {
             matches!(state, BigUploadState::Uploading { .. })
