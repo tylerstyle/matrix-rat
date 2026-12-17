@@ -476,7 +476,7 @@ fn put_caches_back(_: &OnDisk, paths: &Paths, aside: CachesAside, tried: bool) {
 /// The longest the work on a store's folder waits for the store to be closed
 /// ([`until_closed`]): a session's end for its own stores, a login for those of the
 /// session before, a restore for what its first try opened.
-const CLOSE_MOST: Duration = Duration::from_secs(5);
+pub(super) const CLOSE_MOST: Duration = Duration::from_secs(5);
 
 /// How often [`until_closed`] looks again.
 const CLOSE_LOOK: Duration = Duration::from_millis(10);

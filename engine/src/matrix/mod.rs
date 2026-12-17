@@ -2349,8 +2349,14 @@ async fn supervise_spawned_worker(
             // The unwind dropped the session's client without closing it, and its stores'
             // files close on the blocking threads a moment later. The restart opens them
             // again (or sets them aside), so it waits for that, as every other end of a
-            // session does before its stores are touched again (`session::close`).
-            if !session::until_closed(&store_dir).await {
+            // session does before its stores are touched again (`session::close`). The
+            // wait checks its deadline only between looks, and a look at a folder on a
+            // mount that does not answer never returns: the crash is told regardless.
+            let wait = session::CLOSE_MOST + Duration::from_secs(1);
+            if !rt::timeout(wait, session::until_closed(&store_dir))
+                .await
+                .unwrap_or(false)
+            {
                 tracing::warn!("the stores of a session that crashed were still open");
             }
             let _ = events.send(MatrixEvent::WorkerCrashed);
@@ -10216,6 +10222,12 @@ mod tests {
         std::fs::create_dir_all(&store_dir).unwrap();
         // A file of the stores the unwind left open (the blocking threads close it later).
         let open = std::fs::File::create(store_dir.join("matrix-sdk-state.sqlite3")).unwrap();
+        if session::store_open_below(store_dir.clone()).await.is_none() {
+            eprintln!("skipped: without /proc what is open cannot be told");
+            drop(open);
+            let _ = std::fs::remove_dir_all(&store_dir);
+            return;
+        }
         let (unwound_tx, unwound_rx) = tokio::sync::oneshot::channel();
         let (events_tx, mut events_rx) = crate::matrix::matrix_event_channel();
         let worker_events = events_tx.clone();
