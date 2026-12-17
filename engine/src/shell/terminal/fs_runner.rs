@@ -228,6 +228,7 @@ fn runner_mounts(state: &Mutex<RunnerState>) -> Vec<MountEntry> {
 }
 
 /// Bounded detached-thread dispatcher for [`FsQuery`].
+#[derive(Clone)]
 pub(crate) struct FsRunner {
     state: Arc<Mutex<RunnerState>>,
     reply_tx: UnboundedSender<FsReply>,
@@ -430,6 +431,7 @@ impl FsRunner {
 
         let state = Arc::clone(&self.state);
         let reply_tx = self.reply_tx.clone();
+        let runner = self.clone();
         let decode_timeout = crate::app::AVATAR_PREPARE_TIMEOUT;
         let spawn = std::thread::Builder::new()
             .name("matrix-rat-fs".to_owned())
@@ -458,20 +460,38 @@ impl FsRunner {
 
                     let progress_state = Arc::clone(&state);
                     let progress_tx = reply_tx.clone();
+                    let progress_runner = runner.clone();
                     let opened_paths: Vec<PathBuf> = cur_paths
                         .iter()
                         .map(|path| normalize_lexical(path))
                         .collect();
                     let on_avatar_decoding = move || {
-                        {
+                        let waiting = {
                             let mut guard = lock_or_recover(&progress_state);
-                            if let Some(active) = guard.lanes.get_mut(&token) {
-                                active.started_at = Instant::now();
-                                active.timeout = decode_timeout;
-                                active.reading = Some(opened_paths.clone());
+                            match guard.lanes.get_mut(&token) {
+                                Some(active) => {
+                                    active.started_at = Instant::now();
+                                    active.timeout = decode_timeout;
+                                    active.reading = Some(opened_paths.clone());
+                                    // A query queued here before the file opened waits no
+                                    // longer: the lane reads now, for as long as the file
+                                    // takes, which may outlast that query's own bound.
+                                    active.queued.take().map(|queued| (active.kind, queued))
+                                }
+                                None => None,
                             }
-                        }
+                        };
                         let _ = progress_tx.send(FsReply::avatar_decoding(cur_id));
+                        // Another file gets a lane of its own; this one is still being
+                        // read (`FsReply::still_reading`).
+                        if let Some((kind, queued)) = waiting {
+                            progress_runner.submit_job(
+                                queued.id,
+                                kind,
+                                queued.target_paths,
+                                queued.job,
+                            );
+                        }
                     };
 
                     let touch_state = Arc::clone(&state);
@@ -1894,45 +1914,34 @@ mod tests {
     }
 
     /// A query queued behind a lane before the lane's file opened, for that same file, is
-    /// not read again on a thread of its own once the lane outlives its bound reading it.
+    /// not read again on a thread of its own: once the file opens it is told that the
+    /// file is still being read, and nothing is left to relaunch when the lane outlives
+    /// its bound reading it.
     #[tokio::test]
     async fn a_query_queued_for_the_file_a_lane_then_reads_on_is_not_relaunched() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let runner = FsRunner::with_cap_and_timeout(tx, MAX_IN_FLIGHT, Duration::from_secs(60));
         lock_or_recover(&runner.state).mounts_override = Some(Vec::new());
         let picture = PathBuf::from("/mnt/slow-share/photos/me.jpg");
-        let started = Arc::new(Barrier::new(2));
-        let go = Arc::new(Barrier::new(2));
-        let release = Arc::new(Barrier::new(2));
-        {
-            let (started, go, release) =
-                (Arc::clone(&started), Arc::clone(&go), Arc::clone(&release));
-            runner.submit_custom_paths_with_open(
-                1,
-                FsKindKey::AvatarPrepare,
-                vec![picture.clone()],
-                move |on_open| {
-                    started.wait();
-                    go.wait();
-                    on_open();
-                    release.wait();
-                    FsReply::failed(1)
-                },
-            );
-        }
-        let started_wait = Arc::clone(&started);
-        tokio::task::spawn_blocking(move || started_wait.wait())
+        let (started, go, release) = a_lane_that_opens_when_told(&runner, 1, picture.clone());
+        tokio::task::spawn_blocking(move || started.wait())
             .await
             .unwrap();
         // Queued behind the lane, whose file has not opened yet.
         runner.submit_custom_paths(2, FsKindKey::AvatarPrepare, vec![picture.clone()], || {
             FsReply::failed(2)
         });
-        let go_wait = Arc::clone(&go);
-        tokio::task::spawn_blocking(move || go_wait.wait())
+        tokio::task::spawn_blocking(move || go.wait())
             .await
             .unwrap();
         assert_eq!(rx.recv().await.unwrap().id, 1, "its progress note");
+        let told = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("the queued query waits behind the read")
+            .unwrap();
+        assert_eq!(told.id, 2);
+        assert!(told.is_still_reading());
+        assert_eq!(runner.spawned_threads(), 1);
 
         let later = Instant::now() + crate::app::AVATAR_PREPARE_TIMEOUT + Duration::from_secs(1);
         let (refused, relaunch) = lock_or_recover(&runner.state).promote_timed_out_lanes(later);
@@ -1940,13 +1949,80 @@ mod tests {
             relaunch.is_empty(),
             "the queued query is read a second time"
         );
-        assert_eq!(refused.len(), 1);
-        assert_eq!(refused[0].id, 2);
-        assert!(refused[0].is_still_reading());
+        assert!(refused.is_empty(), "the queued query is answered twice");
 
         tokio::task::spawn_blocking(move || release.wait())
             .await
             .unwrap();
         let _ = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await;
+    }
+
+    /// A query for another file, queued behind a lane before the lane's file opened, gets
+    /// a lane of its own once it opens: the lane reads for as long as its file takes,
+    /// which may outlast the query's own bound.
+    #[tokio::test]
+    async fn a_query_queued_behind_a_lane_before_its_file_opened_gets_a_lane_when_it_opens() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let runner = FsRunner::with_cap_and_timeout(tx, MAX_IN_FLIGHT, Duration::from_secs(60));
+        lock_or_recover(&runner.state).mounts_override = Some(Vec::new());
+        let (started, go, release) =
+            a_lane_that_opens_when_told(&runner, 1, PathBuf::from("/mnt/slow-share/photos/me.jpg"));
+        tokio::task::spawn_blocking(move || started.wait())
+            .await
+            .unwrap();
+        // Another picture of the same folder, queued behind the lane before it opened.
+        runner.submit_custom_paths(
+            2,
+            FsKindKey::AvatarPrepare,
+            vec![PathBuf::from("/mnt/slow-share/photos/other.jpg")],
+            || FsReply::failed(2),
+        );
+        assert_eq!(runner.spawned_threads(), 1, "it waits behind the lane");
+        tokio::task::spawn_blocking(move || go.wait())
+            .await
+            .unwrap();
+        assert_eq!(rx.recv().await.unwrap().id, 1, "its progress note");
+        let reply = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("the query still waits behind the lane that reads")
+            .unwrap();
+        assert_eq!(reply.id, 2);
+        assert!(!reply.is_still_reading());
+        assert_eq!(runner.spawned_threads(), 2);
+
+        tokio::task::spawn_blocking(move || release.wait())
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await;
+    }
+
+    /// Starts an avatar query for `picture` that waits at its start until the test has
+    /// seen it start (the first barrier), opens its file when told (the second), and
+    /// reads until let go (the third).
+    fn a_lane_that_opens_when_told(
+        runner: &FsRunner,
+        id: u64,
+        picture: PathBuf,
+    ) -> (Arc<Barrier>, Arc<Barrier>, Arc<Barrier>) {
+        let started = Arc::new(Barrier::new(2));
+        let go = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        {
+            let (started, go, release) =
+                (Arc::clone(&started), Arc::clone(&go), Arc::clone(&release));
+            runner.submit_custom_paths_with_open(
+                id,
+                FsKindKey::AvatarPrepare,
+                vec![picture],
+                move |on_open| {
+                    started.wait();
+                    go.wait();
+                    on_open();
+                    release.wait();
+                    FsReply::failed(id)
+                },
+            );
+        }
+        (started, go, release)
     }
 }
