@@ -586,6 +586,20 @@ fn needs_browser_avatar_reencode(bytes: &[u8], mime: &str, original: (u32, u32))
         || (mime == "image/png" && super::is_animated_png(bytes))
 }
 
+/// Why a browser [`OsRequest::DownscaleAvatar`] job did not produce PNG bytes (`R3-2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AvatarScaleError {
+    /// Queue full, transient borrow/Blob contention, or job timeout: keep the avatar
+    /// retryable with exponential backoff instead of permanently failing it for the session.
+    RetryLater,
+    /// Permanent decode or canvas encode failure on the bytes themselves.
+    Failed,
+}
+
+/// Retry pause for an inline picture whose download hit [`crate::matrix::BUSY_DOWNLOAD`]
+/// (`R3-1`).
+const BUSY_PICTURE_RETRY_DELAY: Duration = Duration::from_secs(10);
+
 enum SmallState {
     Loading {
         since: Instant,
@@ -593,6 +607,12 @@ enum SmallState {
     /// The list shows the coloured tile instead (a custom emoji its name), without a
     /// word. May be fetched again from `retry_at` on (custom emoji only).
     Failed {
+        retry_at: Instant,
+    },
+    /// Browser avatar whose downscale job hit queue overflow or job timeout (`R3-2`):
+    /// shows the coloured tile until `retry_at`, then automatically requests again with
+    /// exponential backoff (`retry_wait`).
+    RetryLater {
         retry_at: Instant,
     },
     Ready {
@@ -694,6 +714,9 @@ pub struct ImageStore {
     pending_decodes: HashMap<u64, PendingBrowserDecode>,
     /// Browser bitmap IDs to `.close()` and drop via `OsRequest::ReleaseImages`.
     released_bitmaps: Vec<u64>,
+    /// Per-picture retry deadlines for inline pictures that hit
+    /// [`crate::matrix::BUSY_DOWNLOAD`] (`R3-1`).
+    busy_picture_retries: HashMap<String, Instant>,
     /// Queued browser bitmap `DecodeImage` / `SampleBitmapRgba` requests.
     bitmap_requests: Vec<OsRequest>,
 }
@@ -768,6 +791,7 @@ impl ImageStore {
             next_bitmap_id: 1,
             pending_decodes: HashMap::new(),
             released_bitmaps: Vec::new(),
+            busy_picture_retries: HashMap::new(),
             bitmap_requests: Vec::new(),
         }
     }
@@ -1030,8 +1054,8 @@ impl ImageStore {
     pub fn tick(&mut self) -> bool {
         self.spinner = (self.spinner + 1) % SPINNER.len();
         let mut retry_due = false;
+        let now = Instant::now();
         if !self.avatar_retries.is_empty() || !self.picture_retries.is_empty() {
-            let now = Instant::now();
             for retry in self
                 .avatar_retries
                 .values_mut()
@@ -1045,6 +1069,12 @@ impl ImageStore {
                     retry_due = true;
                 }
             }
+        }
+        if self.avatars.values().any(
+            |small| matches!(small.state, SmallState::RetryLater { retry_at } if retry_at <= now),
+        ) || self.busy_picture_retries.values().any(|&at| at <= now)
+        {
+            retry_due = true;
         }
         self.animating || retry_due
     }
@@ -1066,7 +1096,18 @@ impl ImageStore {
         if let Some(entry) = self.entries.get_mut(&info.key) {
             entry.used = frame;
             match entry.state {
-                State::Ready { .. } | State::Failed(_) => return,
+                State::Ready { .. } => return,
+                State::Failed(_) => {
+                    if self
+                        .busy_picture_retries
+                        .get(&info.key)
+                        .is_some_and(|&at| Instant::now() >= at)
+                    {
+                        self.busy_picture_retries.remove(&info.key);
+                    } else {
+                        return;
+                    }
+                }
                 State::Loading { since }
                     if since.elapsed() < REQUEST_TIMEOUT && skip_reason.is_none() =>
                 {
@@ -1163,6 +1204,7 @@ impl ImageStore {
                 .min_by_key(|(_, entry)| entry.used)
                 .map(|(key, _)| key.clone());
             let Some(key) = oldest else { return };
+            self.busy_picture_retries.remove(&key);
             match self.entries.remove(&key).map(|entry| entry.state) {
                 Some(State::Ready {
                     encoded, bitmap_id, ..
@@ -1223,6 +1265,7 @@ impl ImageStore {
         self.picture_placements.clear();
         self.picture_guards.clear();
         self.picture_retries.clear();
+        self.busy_picture_retries.clear();
         self.emotes.clear();
         self.emote_requests.clear();
         self.emotes_painted_over.clear();
@@ -1290,9 +1333,18 @@ impl ImageStore {
         let wanted = match self.avatars.get(url).map(|avatar| &avatar.state) {
             None => true,
             Some(SmallState::Loading { since }) => since.elapsed() >= REQUEST_TIMEOUT,
-            _ => false,
+            Some(SmallState::RetryLater { retry_at }) => Instant::now() >= *retry_at,
+            Some(
+                SmallState::Failed { .. }
+                | SmallState::Ready { .. }
+                | SmallState::BrowserReady { .. },
+            ) => false,
         };
         if wanted {
+            let failures = self
+                .avatars
+                .get(url)
+                .map_or(0, |existing| existing.failures);
             self.avatars.insert(
                 url.to_owned(),
                 Small {
@@ -1300,7 +1352,7 @@ impl ImageStore {
                         since: Instant::now(),
                     },
                     used: self.frame,
-                    failures: 0,
+                    failures,
                 },
             );
             self.avatar_requests.push(url.to_owned());
@@ -1321,6 +1373,7 @@ impl ImageStore {
             SmallState::Ready { pixels, .. } => Some(Arc::clone(pixels)),
             SmallState::Loading { .. }
             | SmallState::Failed { .. }
+            | SmallState::RetryLater { .. }
             | SmallState::BrowserReady { .. } => None,
         }
     }
@@ -1603,6 +1656,15 @@ impl ImageStore {
     /// `OsRequest::DownscaleAvatar` job (`images N1`).
     pub fn has_pending_avatar_rescale(&self, id: u64) -> bool {
         self.pending_avatar_rescales.contains_key(&id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expire_avatar_retry_for_test(&mut self, url: &str) {
+        if let Some(avatar) = self.avatars.get_mut(url)
+            && let SmallState::RetryLater { retry_at } = &mut avatar.state
+        {
+            *retry_at = Instant::now() - Duration::from_millis(1);
+        }
     }
 
     fn record_retry_failure_at<T>(
@@ -1938,7 +2000,7 @@ impl ImageStore {
     pub fn on_browser_avatar_scaled(
         &mut self,
         id: u64,
-        result: Result<(Vec<u8>, &'static str), String>,
+        result: Result<(Vec<u8>, &'static str), AvatarScaleError>,
     ) -> bool {
         let Some(url) = self.pending_avatar_rescales.remove(&id) else {
             return false;
@@ -1959,7 +2021,14 @@ impl ImageStore {
                 self.evict_avatars();
                 true
             }
-            Ok(_) | Err(_) => {
+            Err(AvatarScaleError::RetryLater) => {
+                avatar.failures = avatar.failures.saturating_add(1);
+                avatar.state = SmallState::RetryLater {
+                    retry_at: Instant::now() + browser_avatar_retry_wait(avatar.failures),
+                };
+                true
+            }
+            Ok(_) | Err(AvatarScaleError::Failed) => {
                 avatar.fail();
                 true
             }
@@ -2006,7 +2075,7 @@ impl ImageStore {
                     self.pending_avatar_rescales
                         .retain(|_, pending_url| pending_url != &url);
                 }
-                Some(SmallState::Failed { .. }) | None => {}
+                Some(SmallState::Failed { .. } | SmallState::RetryLater { .. }) | None => {}
             }
         }
     }
@@ -2221,6 +2290,7 @@ impl ImageStore {
         self.layout_rev += 1;
         match result {
             Ok(decoded) => {
+                self.busy_picture_retries.remove(key);
                 self.learn(key, decoded.original);
                 self.insert(
                     key,
@@ -2233,7 +2303,15 @@ impl ImageStore {
                     },
                 );
             }
-            Err(reason) => self.insert(key, State::Failed(reason)),
+            Err(reason) => {
+                if reason == crate::matrix::BUSY_DOWNLOAD {
+                    self.busy_picture_retries
+                        .insert(key.to_owned(), Instant::now() + BUSY_PICTURE_RETRY_DELAY);
+                } else {
+                    self.busy_picture_retries.remove(key);
+                }
+                self.insert(key, State::Failed(reason));
+            }
         }
     }
 
@@ -5424,5 +5502,159 @@ mod tests {
             !store.has_pending_avatar_rescale(second_id),
             "evicting a Loading avatar must clear its pending rescale id"
         );
+    }
+
+    /// Discriminates `R3-2`: an avatar downscale job refused by queue overflow or timeout
+    /// (`AvatarScaleError::RetryLater`) stays retryable with exponential backoff instead of
+    /// becoming permanently `Failed` for the session, while a permanent decode failure
+    /// (`AvatarScaleError::Failed`) still stays `Failed`.
+    #[test]
+    fn avatar_downscale_overflow_and_timeout_stay_retryable_while_decode_error_fails() {
+        let mut store = ImageStore::new(Graphics::halfblocks());
+        store.set_platform(Platform::Browser);
+
+        let url = "mxc://example.org/overflow-avatar";
+        store.begin_frame();
+        let _ = store.place_avatar(url, Rect::new(2, 1, 2, 1), 0, 1, AvatarKind::Room, false);
+        assert_eq!(store.take_avatar_requests(), vec![url.to_owned()]);
+
+        store.on_avatar_bytes(url, vec![0xAA; 128], "image/gif", (96, 96));
+        let [OsRequest::DownscaleAvatar { id: id1, .. }] = store.take_os_requests()[..] else {
+            panic!("expected DownscaleAvatar");
+        };
+        assert!(store.on_browser_avatar_scaled(id1, Err(AvatarScaleError::RetryLater)));
+        assert!(!store.has_pending_avatar_rescale(id1));
+
+        // Immediately after overflow, backoff suppresses re-requesting.
+        store.begin_frame();
+        let _ = store.place_avatar(url, Rect::new(2, 1, 2, 1), 0, 1, AvatarKind::Room, false);
+        assert!(store.take_avatar_requests().is_empty());
+
+        // Expire the retry deadline: `tick()` requests a redraw and the next placement
+        // re-requests the avatar while keeping `failures` so a second overflow backs off longer.
+        let first_wait = match store.avatars.get(url).unwrap().state {
+            SmallState::RetryLater { retry_at } => {
+                retry_at.saturating_duration_since(Instant::now())
+            }
+            _ => panic!("expected SmallState::RetryLater"),
+        };
+        store.avatars.get_mut(url).unwrap().state = SmallState::RetryLater {
+            retry_at: Instant::now() - Duration::from_millis(1),
+        };
+        assert!(
+            store.tick(),
+            "elapsed avatar RetryLater must request redraw"
+        );
+        store.begin_frame();
+        let _ = store.place_avatar(url, Rect::new(2, 1, 2, 1), 0, 1, AvatarKind::Room, false);
+        assert_eq!(
+            store.take_avatar_requests(),
+            vec![url.to_owned()],
+            "overflow/timeout avatar must be requested again after backoff"
+        );
+
+        // Second overflow backs off longer (`failures` preserved, ~2 s vs ~1 s).
+        store.on_avatar_bytes(url, vec![0xBB; 128], "image/gif", (96, 96));
+        let [OsRequest::DownscaleAvatar { id: id2, .. }] = store.take_os_requests()[..] else {
+            panic!("expected second DownscaleAvatar");
+        };
+        assert!(store.on_browser_avatar_scaled(id2, Err(AvatarScaleError::RetryLater)));
+        let second_wait = match store.avatars.get(url).unwrap().state {
+            SmallState::RetryLater { retry_at } => {
+                retry_at.saturating_duration_since(Instant::now())
+            }
+            _ => panic!("expected second SmallState::RetryLater"),
+        };
+        assert!(
+            second_wait > first_wait,
+            "consecutive RetryLater must double backoff ({first_wait:?} -> {second_wait:?})"
+        );
+
+        // Permanent decode failure (`AvatarScaleError::Failed`) still stays permanently Failed.
+        let bad_url = "mxc://example.org/corrupt-avatar";
+        store.begin_frame();
+        let _ = store.place_avatar(
+            bad_url,
+            Rect::new(2, 3, 2, 1),
+            0,
+            1,
+            AvatarKind::Room,
+            false,
+        );
+        let _ = store.take_avatar_requests();
+        store.on_avatar_bytes(bad_url, vec![0xCC; 128], "image/gif", (96, 96));
+        let [OsRequest::DownscaleAvatar { id: bad_id, .. }] = store.take_os_requests()[..] else {
+            panic!("expected DownscaleAvatar for corrupt avatar");
+        };
+        assert!(store.on_browser_avatar_scaled(bad_id, Err(AvatarScaleError::Failed)));
+        assert!(matches!(
+            store.avatars[bad_url].state,
+            SmallState::Failed { .. }
+        ));
+        store.avatars.get_mut(bad_url).unwrap().state = SmallState::Failed {
+            retry_at: Instant::now() - Duration::from_secs(60),
+        };
+        store.begin_frame();
+        let _ = store.place_avatar(
+            bad_url,
+            Rect::new(2, 3, 2, 1),
+            0,
+            1,
+            AvatarKind::Room,
+            false,
+        );
+        assert!(store.take_avatar_requests().is_empty());
+    }
+
+    /// Discriminates `R3-1` store retry: a picture rejected with `BUSY_DOWNLOAD` is retried
+    /// automatically after its cooldown, while ordinary failures are not auto-retried.
+    #[test]
+    fn busy_picture_download_retries_after_cooldown_while_normal_failure_stays_failed() {
+        let mut store = ImageStore::new(Graphics::halfblocks());
+        let info = ImageInfo {
+            key: "mxc://example.org/busy-pic".to_owned(),
+            name: "photo.png".to_owned(),
+            caption: None,
+            size: Some(4096),
+            dimensions: Some((100, 100)),
+            mime: Some("image/png".to_owned()),
+            sticker: false,
+            source: ImageSource::Matrix(Box::new(crate::model::MediaRef {
+                full: matrix_sdk::ruma::events::room::MediaSource::Plain(
+                    "mxc://example.org/busy-pic".into(),
+                ),
+                thumbnail: None,
+            })),
+        };
+        store.begin_frame();
+        store.request(&info);
+        assert_eq!(store.take_requests().len(), 1);
+
+        store.on_loaded(
+            &info.key,
+            false,
+            Err(crate::matrix::BUSY_DOWNLOAD.to_owned()),
+        );
+        assert_eq!(store.failure(&info.key), Some(crate::matrix::BUSY_DOWNLOAD));
+        // Before cooldown expires: not re-requested yet.
+        store.begin_frame();
+        store.request(&info);
+        assert!(store.take_requests().is_empty());
+
+        // Expire busy cooldown: `tick()` wakes and `request()` re-requests.
+        store
+            .busy_picture_retries
+            .insert(info.key.clone(), Instant::now() - Duration::from_millis(1));
+        assert!(store.tick());
+        store.begin_frame();
+        store.request(&info);
+        assert_eq!(store.take_requests().len(), 1);
+
+        // Permanent failure clears busy retry and does not auto-retry.
+        store.on_loaded(&info.key, false, Err("could not be loaded".to_owned()));
+        assert!(!store.busy_picture_retries.contains_key(&info.key));
+        store.begin_frame();
+        store.request(&info);
+        assert!(store.take_requests().is_empty());
     }
 }

@@ -252,6 +252,8 @@ pub enum FetchError {
     Failed,
     /// Download hit the worker timeout.
     TimedOut,
+    /// Shared browser download budget stayed busy past the wait bound (`R3-1`).
+    Busy,
 }
 
 /// What the browser's `<video>` overlay reports back to the engine.

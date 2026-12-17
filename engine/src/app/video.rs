@@ -478,6 +478,15 @@ impl App {
                 };
                 self.os_requests.push(OsRequest::ReleaseVideo);
             }
+            Err(FetchError::Busy) => {
+                current.stage = Stage::Failed {
+                    reason:
+                        "Another large download is still running. Try again shortly or use Download original."
+                            .to_owned(),
+                    can_download: true,
+                };
+                self.os_requests.push(OsRequest::ReleaseVideo);
+            }
             Err(FetchError::Failed) => {
                 current.stage = Stage::Failed {
                     reason:
@@ -948,6 +957,21 @@ mod tests {
                 && !msg.contains("100 MB"),
             "{msg}"
         );
+        assert_eq!(desk_app.take_os_requests(), vec![OsRequest::ReleaseVideo]);
+
+        // Busy budget wait bound reports a retryable message (`R3-1`).
+        desk_app.click_image(2);
+        desk_app.take_os_requests();
+        video_cmds(&mut desk_cmds);
+        desk_app.on_matrix(MatrixEvent::VideoFetched {
+            id: 5,
+            result: Err(FetchError::Busy),
+        });
+        let ov = desk_app.video_overlay().unwrap();
+        assert_eq!(ov.phase, Phase::Failed);
+        assert!(ov.can_download);
+        let msg = ov.message.unwrap();
+        assert!(msg.contains("Another large download"), "{msg}");
         assert_eq!(desk_app.take_os_requests(), vec![OsRequest::ReleaseVideo]);
     }
 

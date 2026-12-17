@@ -9364,6 +9364,34 @@ if (sessionUrl && part("avatars")) {
       await sleep(100);
     }
     await avPage.screenshot("14-avatars-profile-modal.png");
+    // R3-9 / U-N2 wasm wiring: dropping two image files on an open avatar picker refuses
+    // multi-file picks BEFORE calling `File.prototype.arrayBuffer` (`reads === 0`).
+    await avPage.eval(`(() => {
+      window.__avMultiDropReads = 0;
+      window.__avOrigArrayBuffer = File.prototype.arrayBuffer;
+      File.prototype.arrayBuffer = function () {
+        window.__avMultiDropReads++;
+        return window.__avOrigArrayBuffer.apply(this, arguments);
+      };
+      const dt = new DataTransfer();
+      dt.items.add(new File([new Uint8Array(64 * 1024)], 'av1.png', { type: 'image/png' }));
+      dt.items.add(new File([new Uint8Array(64 * 1024)], 'av2.png', { type: 'image/png' }));
+      document.getElementById('term').dispatchEvent(
+        new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }),
+      );
+      return true;
+    })()`);
+    const multiDropRefused = await avPage.waitText("Choose a single image file.", 8000);
+    const multiDropReads = await avPage.eval(`(() => {
+      if (window.__avOrigArrayBuffer) {
+        File.prototype.arrayBuffer = window.__avOrigArrayBuffer;
+        delete window.__avOrigArrayBuffer;
+      }
+      return window.__avMultiDropReads;
+    })()`);
+    ok("avatars: dropping two files on avatar picker refuses without calling File.prototype.arrayBuffer (U-N2/R3-9)",
+      multiDropRefused && multiDropReads === 0,
+      `refused=${multiDropRefused}, reads=${multiDropReads}`);
     await avPage.key("Escape", "Escape", 27);
     await avPage.waitGone("Your profile");
     const afterProfile = await waitAvatarCount((n) => n >= 3);
@@ -9924,9 +9952,11 @@ if (sessionUrl && part("avatars")) {
     // Oversized (600x600 > 512) un-thumbnailed avatar fallbacks exercise the full
     // OsRequest::DownscaleAvatar -> AvatarDownscaleQueue (concurrency = 1) ->
     // downscale_avatar_blob -> static 96x96 PNG <img> pipeline end-to-end in Chromium
-    // (H1/M3/L5/N1). Three distinct 600x600 rooms match the same "Big Av" sidebar filter
-    // simultaneously while `window.createImageBitmap` is instrumented with a 60 ms hold so
-    // any concurrent downscales (as on f3a0c4d) deterministically report maxConcurrent > 1.
+    // (H1/M3/L5/N1/R3-2). Three distinct 600x600 rooms match the same "Big Av" sidebar filter
+    // simultaneously while `window.createImageBitmap` is instrumented with a 60 ms hold
+    // (timing-based concurrency check: concurrent downscales on f3a0c4d overlap and report
+    // maxConcurrent > 1) and the first 96x96 canvas `toBlob` returns `null` once to exercise
+    // `AvatarScaleError::RetryLater` backoff recovery (`R3-2`, `R3-9`).
     const bigAvDefs = [
       { name: "Big Av1", px: [48, 200, 96, 255] },
       { name: "Big Av2", px: [48, 200, 196, 255] },
@@ -9957,7 +9987,16 @@ if (sessionUrl && part("avatars")) {
           return origFetch(input, init);
         };
         window.__avOrigCreateBitmap = window.createImageBitmap.bind(window);
-        window.__avBitmapStats = { active: 0, maxConcurrent: 0, calls: 0 };
+        window.__avOrigToBlob = HTMLCanvasElement.prototype.toBlob;
+        window.__avBitmapStats = { active: 0, maxConcurrent: 0, calls: 0, transientFails: 0 };
+        HTMLCanvasElement.prototype.toBlob = function (cb, ...rest) {
+          if (this.width <= 96 && this.height <= 96 && window.__avBitmapStats.transientFails === 0) {
+            window.__avBitmapStats.transientFails++;
+            setTimeout(() => cb(null), 0);
+            return;
+          }
+          return window.__avOrigToBlob.call(this, cb, ...rest);
+        };
         window.createImageBitmap = function (...args) {
           const st = window.__avBitmapStats;
           st.calls++;
@@ -9996,7 +10035,7 @@ if (sessionUrl && part("avatars")) {
           20000,
         );
         if (foundScaled) {
-          for (let i = 0; i < 100 && !scaledAvOk; i++) {
+          for (let i = 0; i < 120 && !scaledAvOk; i++) {
             await sleep(150);
             const probe = await avPage.eval(`(() => {
               const imgs = [...document.querySelectorAll('#avatars .mr-avatar-room img.mr-avatar-img')];
@@ -10018,7 +10057,7 @@ if (sessionUrl && part("avatars")) {
             scaledAvInfo = JSON.stringify({ matches96: matches96.length, stats, probe });
             if (matches96.length >= 3) {
               scaledAvOk = true;
-              scaledAvConcOk = !!stats && stats.calls >= 3 && stats.maxConcurrent === 1;
+              scaledAvConcOk = !!stats && stats.calls >= 4 && stats.maxConcurrent === 1 && stats.transientFails === 1;
             }
           }
           await avPage.key("Enter", "Enter", 13);
@@ -10029,10 +10068,14 @@ if (sessionUrl && part("avatars")) {
           window.createImageBitmap = window.__avOrigCreateBitmap;
           delete window.__avOrigCreateBitmap;
         }
+        if (window.__avOrigToBlob) {
+          HTMLCanvasElement.prototype.toBlob = window.__avOrigToBlob;
+          delete window.__avOrigToBlob;
+        }
         return true;
       })()`).catch(() => {});
     }
-    ok("avatars: three concurrent 600x600 un-thumbnailed avatars serialize through DownscaleAvatar (maxConcurrent=1) to 96x96 PNG imgs",
+    ok("avatars: three concurrent 600x600 un-thumbnailed avatars serialize through DownscaleAvatar (maxConcurrent=1) and recover from RetryLater to 96x96 PNG imgs",
       scaledAvOk && scaledAvConcOk, scaledAvInfo);
 
     // Logout: reload returns to the login screen with ZERO avatar elements left AND every

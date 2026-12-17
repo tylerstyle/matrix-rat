@@ -1974,7 +1974,7 @@ impl App {
     pub fn on_browser_avatar_scaled(
         &mut self,
         id: u64,
-        result: Result<(Vec<u8>, &'static str), String>,
+        result: Result<(Vec<u8>, &'static str), crate::images::AvatarScaleError>,
     ) {
         if self.images.on_browser_avatar_scaled(id, result) {
             self.dirty = true;

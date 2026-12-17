@@ -4768,4 +4768,72 @@ mod tests {
         assert_eq!(app.timeline.selected, Some(1));
         assert_eq!(viewer_toast(&app), VIEWER_DELETED);
     }
+
+    /// Discriminates `R3-2` at the `App` level: delivering an overflow/timeout
+    /// `AvatarScaleError::RetryLater` via `App::on_browser_avatar_scaled` keeps the room
+    /// avatar retryable so drawing after the backoff elapses emits a fresh
+    /// `MatrixCmd::FetchAvatar` (instead of staying Failed for the session).
+    #[test]
+    fn avatar_downscale_overflow_retries_at_app_level_after_backoff() {
+        let mut app = App::demo();
+        let (handle, mut commands) = MatrixHandle::for_test();
+        app.matrix = Some(handle);
+        app.sync = Some(SyncStatus::Synced);
+        app.images = ImageStore::new(Graphics::halfblocks());
+        app.set_platform(crate::platform::Platform::Browser);
+        let url = "mxc://example.org/bridged-gif";
+        let mut room = Room::new("!a:example.org", "Bridged", RoomKind::Room);
+        room.avatar = Some(url.to_owned());
+        app.rooms = vec![room];
+        app.active = 0;
+        let mut terminal = Terminal::new(TestBackend::new(80, 30)).unwrap();
+
+        // 1. Initial draw requests the room's avatar.
+        frame(&mut app, &mut terminal);
+        let avatar_fetches = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<MatrixCmd>| {
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .filter_map(|cmd| match cmd {
+                    MatrixCmd::FetchAvatar { url } => Some(url),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(avatar_fetches(&mut commands), vec![url.to_owned()]);
+
+        // 2. Worker delivers an animated GIF avatar -> App emits `OsRequest::DownscaleAvatar`.
+        app.on_matrix(MatrixEvent::AvatarBytes {
+            url: url.to_owned(),
+            bytes: vec![0x47, 0x49, 0x46, 0x38, 0x39, 0x61],
+            mime: "image/gif",
+            original: (96, 96),
+        });
+        let scale_id = app
+            .take_os_requests()
+            .into_iter()
+            .find_map(|req| match req {
+                crate::app::OsRequest::DownscaleAvatar { id, .. } => Some(id),
+                _ => None,
+            })
+            .expect("animated GIF avatar must request browser downscale");
+
+        // 3. Browser shell reports queue overflow / job timeout (`RetryLater`).
+        app.on_browser_avatar_scaled(scale_id, Err(crate::images::AvatarScaleError::RetryLater));
+        assert!(!app.has_pending_avatar_rescale(scale_id));
+
+        // Still in cooldown -> redraw does not re-fetch immediately.
+        frame(&mut app, &mut terminal);
+        assert!(avatar_fetches(&mut commands).is_empty());
+
+        // 4. Once backoff elapses, tick marks dirty and the next draw re-fetches the avatar!
+        app.images.expire_avatar_retry_for_test(url);
+        app.dirty = false;
+        app.on_tick();
+        assert!(app.dirty, "elapsed avatar retry deadline must wake redraw");
+        frame(&mut app, &mut terminal);
+        assert_eq!(
+            avatar_fetches(&mut commands),
+            vec![url.to_owned()],
+            "R3-2: overflow/timeout avatar must be fetched again after backoff"
+        );
+    }
 }

@@ -720,6 +720,9 @@ async fn forward_media_reupload(
             ),
             None => "Could not forward media: too large.".to_owned(),
         },
+        super::media::Refused::Busy => {
+            "Could not forward media: waiting for another download to finish.".to_owned()
+        }
         super::media::Refused::Failed => {
             "Could not forward media: downloading failed or took too long.".to_owned()
         }
@@ -731,7 +734,7 @@ async fn forward_media_reupload(
                 client,
                 &thumb_source,
                 None,
-                Some(1024 * 1024),
+                max_bytes.map(|_| 1024 * 1024),
                 FORWARD_TIMEOUT,
                 budget,
             )
@@ -825,7 +828,6 @@ mod tests {
     async fn forward_media_reupload_enforces_browser_budget_honest_errors_and_keeps_native_unbounded()
      {
         use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
 
         use matrix_sdk::attachment::{AttachmentInfo, BaseFileInfo};
         use matrix_sdk::authentication::matrix::MatrixSession;
@@ -837,14 +839,16 @@ mod tests {
         let small_body = Arc::new(b"hello-forward".to_vec());
         let two_mib = Arc::new(vec![0x3Cu8; 2 * 1024 * 1024]);
         let over_big = Arc::new(vec![0x7Au8; (crate::files::BIG_FILE as usize) + 2048]);
-        let uploaded_len = Arc::new(AtomicUsize::new(0));
+        let big_thumb = Arc::new(vec![0x5Au8; 1_300_000]);
+        let uploaded_lens = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let s_small = Arc::clone(&small_body);
         let s_two = Arc::clone(&two_mib);
         let s_over = Arc::clone(&over_big);
-        let s_up = Arc::clone(&uploaded_len);
+        let s_thumb = Arc::clone(&big_thumb);
+        let s_up = Arc::clone(&uploaded_lens);
         tokio::spawn(async move {
             loop {
                 let Ok((mut sock, _)) = listener.accept().await else {
@@ -853,6 +857,7 @@ mod tests {
                 let small = Arc::clone(&s_small);
                 let two = Arc::clone(&s_two);
                 let over = Arc::clone(&s_over);
+                let thumb = Arc::clone(&s_thumb);
                 let up = Arc::clone(&s_up);
                 tokio::spawn(async move {
                     let mut req = Vec::new();
@@ -923,8 +928,8 @@ mod tests {
                         let _ = sock
                             .write_all(&write_json(json!({ "m.upload.size": 500_000_000u64 })))
                             .await;
-                    } else if path_only.contains("/upload") {
-                        up.store(body_read, Ordering::Relaxed);
+                    } else if path_only.contains("/media/") && path_only.contains("/upload") {
+                        up.lock().unwrap().push(body_read);
                         let _ = sock
                             .write_all(&write_json(
                                 json!({ "content_uri": "mxc://localhost/uploaded" }),
@@ -949,6 +954,9 @@ mod tests {
                     } else if path_only.ends_with("/overbig") {
                         let _ = sock.write_all(&write_bytes(&over)).await;
                         let _ = sock.write_all(&over).await;
+                    } else if path_only.ends_with("/bigthumb") {
+                        let _ = sock.write_all(&write_bytes(&thumb)).await;
+                        let _ = sock.write_all(&thumb).await;
                     } else if path_only.contains("/state/m.room.encryption")
                         || path_only.contains("/media/")
                     {
@@ -1017,7 +1025,7 @@ mod tests {
         );
         drop(exclusive);
         task.await.unwrap().expect("queued forward must succeed");
-        assert_eq!(uploaded_len.load(Ordering::Relaxed), small_body.len());
+        assert_eq!(*uploaded_lens.lock().unwrap(), vec![small_body.len()]);
 
         // 2. N3: Browser under-declared forward reports honest message (not "up to 20 MB").
         let liar_err = super::forward_media_reupload(
@@ -1047,18 +1055,40 @@ mod tests {
             "unexpected browser-cap forward error: {cap_err}"
         );
 
-        // 4. N2: Native mode (budget = None) keeps forwards unbounded, ignoring declared > 100 MB
-        //    and forwarding the full > 20 MB body.
-        uploaded_len.store(0, Ordering::Relaxed);
-        super::forward_media_reupload(
-            &client,
-            &to_room,
-            make_media("overbig", Some(150_000_000)),
-            None,
-        )
-        .await
-        .expect("native forward must stay unbounded");
-        assert_eq!(uploaded_len.load(Ordering::Relaxed), over_big.len());
+        // 4. N2 + R3-11: Native mode (budget = None) keeps forwards and their thumbnails
+        //    unbounded, ignoring declared > 100 MB and forwarding both the > 20 MB body
+        //    and a 1.3 MB sender thumbnail.
+        uploaded_lens.lock().unwrap().clear();
+        let mut native_media = make_media("overbig", Some(150_000_000));
+        native_media.thumbnail_source =
+            Some(super::MediaSource::Plain("mxc://localhost/bigthumb".into()));
+        native_media.thumbnail_size = Some((
+            UInt::from(320u32),
+            UInt::from(240u32),
+            "image/jpeg".to_owned(),
+        ));
+        super::forward_media_reupload(&client, &to_room, native_media, None)
+            .await
+            .expect("native forward must stay unbounded");
+        let mut got = uploaded_lens.lock().unwrap().clone();
+        got.sort_unstable();
+        assert_eq!(got, vec![big_thumb.len(), over_big.len()]);
+
+        // Browser mode keeps the 1 MiB thumbnail cap (drops the 1.3 MB thumbnail cleanly
+        // while still forwarding the main attachment).
+        uploaded_lens.lock().unwrap().clear();
+        let mut browser_thumb = make_media("small", Some(13));
+        browser_thumb.thumbnail_source =
+            Some(super::MediaSource::Plain("mxc://localhost/bigthumb".into()));
+        browser_thumb.thumbnail_size = Some((
+            UInt::from(320u32),
+            UInt::from(240u32),
+            "image/jpeg".to_owned(),
+        ));
+        super::forward_media_reupload(&client, &to_room, browser_thumb, Some(&budget))
+            .await
+            .expect("browser forward with oversized thumbnail drops thumbnail and succeeds");
+        assert_eq!(*uploaded_lens.lock().unwrap(), vec![small_body.len()]);
     }
 
     /// A pinned event looked up again after it changed (it was deleted, say) has one

@@ -162,26 +162,27 @@ fn remux_inner(input: &[u8], max_output: usize, salvage: bool) -> Result<Remuxed
                     return Err(RemuxError::Malformed);
                 }
                 saw_segment = true;
-                let (seg_end, seg_salvage) = match size {
+                let (seg_end, declared_seg_end, seg_salvage) = match size {
                     Some(len) => {
                         let len = usize::try_from(len).map_err(|_| RemuxError::Malformed)?;
                         let end = payload_start
                             .checked_add(len)
                             .ok_or(RemuxError::Malformed)?;
                         if end <= input.len() {
-                            (end, false)
+                            (end, Some(end), false)
                         } else if salvage {
-                            (input.len(), true)
+                            (input.len(), Some(end), true)
                         } else {
                             return Err(RemuxError::Malformed);
                         }
                     }
-                    None => (input.len(), salvage),
+                    None => (input.len(), None, salvage),
                 };
                 pos = parse_segment(
                     input,
                     payload_start,
                     seg_end,
+                    declared_seg_end,
                     seg_salvage,
                     &mut opus_track,
                     &mut packets,
@@ -271,10 +272,31 @@ fn is_segment_boundary(id: u32) -> bool {
     )
 }
 
+fn known_end_scoped(
+    start: usize,
+    size: Option<u64>,
+    limit: usize,
+    declared_limit: Option<usize>,
+) -> Result<usize, ReadErr> {
+    let len = size
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or(ReadErr::Malformed)?;
+    let end = start.checked_add(len).ok_or(ReadErr::Malformed)?;
+    if declared_limit.is_some_and(|declared| end > declared) {
+        return Err(ReadErr::Malformed);
+    }
+    if end > limit {
+        return Err(ReadErr::Truncated);
+    }
+    Ok(end)
+}
+
+#[expect(clippy::too_many_arguments)]
 fn parse_segment<'a>(
     input: &'a [u8],
     mut pos: usize,
     seg_end: usize,
+    declared_seg_end: Option<usize>,
     salvage: bool,
     opus_track: &mut Option<OpusTrack<'a>>,
     packets: &mut Vec<(&'a [u8], u64)>,
@@ -286,6 +308,9 @@ fn parse_segment<'a>(
             Err(ReadErr::Truncated) if salvage && !packets.is_empty() => return Ok(seg_end),
             Err(ReadErr::Truncated | ReadErr::Malformed) => return Err(RemuxError::Malformed),
         };
+        if declared_seg_end.is_some_and(|declared| start > declared) {
+            return Err(RemuxError::Malformed);
+        }
         match id {
             ID_EBML | ID_SEGMENT => {
                 // Unknown-size segment followed by a new top-level EBML/Segment.
@@ -304,20 +329,27 @@ fn parse_segment<'a>(
             }
             ID_CLUSTER => {
                 let track_num = opus_track.as_ref().ok_or(RemuxError::NotOpus)?.number;
-                let (end, unknown, cluster_salvage) = match size {
-                    Some(_) => match known_end_checked(start, size, seg_end) {
-                        Ok(end) => (end, false, false),
-                        Err(ReadErr::Truncated) if salvage => (seg_end, false, true),
-                        Err(ReadErr::Truncated | ReadErr::Malformed) => {
-                            return Err(RemuxError::Malformed);
+                let (end, declared_cluster_end, unknown, cluster_salvage) = match size {
+                    Some(len) => {
+                        match known_end_scoped(start, Some(len), seg_end, declared_seg_end) {
+                            Ok(end) => (end, Some(end), false, false),
+                            Err(ReadErr::Truncated) if salvage => {
+                                let declared =
+                                    usize::try_from(len).ok().and_then(|l| start.checked_add(l));
+                                (seg_end, declared, false, true)
+                            }
+                            Err(ReadErr::Truncated | ReadErr::Malformed) => {
+                                return Err(RemuxError::Malformed);
+                            }
                         }
-                    },
-                    None => (seg_end, true, salvage),
+                    }
+                    None => (seg_end, declared_seg_end, true, salvage),
                 };
                 pos = parse_cluster(
                     input,
                     start,
                     end,
+                    declared_cluster_end,
                     unknown,
                     cluster_salvage,
                     track_num,
@@ -326,12 +358,12 @@ fn parse_segment<'a>(
                 )?;
             }
             ID_SEEK_HEAD | ID_INFO | ID_CUES | ID_TAGS | ID_CHAPTERS | ID_ATTACHMENTS | ID_VOID
-            | ID_CRC32 => match known_end_checked(start, size, seg_end) {
+            | ID_CRC32 => match known_end_scoped(start, size, seg_end, declared_seg_end) {
                 Ok(end) => pos = end,
                 Err(ReadErr::Truncated) if salvage && !packets.is_empty() => return Ok(seg_end),
                 Err(ReadErr::Truncated | ReadErr::Malformed) => return Err(RemuxError::Malformed),
             },
-            _ => match known_end_checked(start, size, seg_end) {
+            _ => match known_end_scoped(start, size, seg_end, declared_seg_end) {
                 Ok(end) => pos = end,
                 Err(ReadErr::Truncated) if salvage && !packets.is_empty() => return Ok(seg_end),
                 Err(ReadErr::Truncated | ReadErr::Malformed) => return Err(RemuxError::Malformed),
@@ -431,6 +463,7 @@ fn parse_cluster<'a>(
     input: &'a [u8],
     mut pos: usize,
     limit: usize,
+    declared_limit: Option<usize>,
     unknown_size: bool,
     salvage_tail: bool,
     track_num: u64,
@@ -443,10 +476,13 @@ fn parse_cluster<'a>(
             Err(ReadErr::Truncated) if salvage_tail => return Ok(limit),
             Err(ReadErr::Truncated | ReadErr::Malformed) => return Err(RemuxError::Malformed),
         };
+        if declared_limit.is_some_and(|declared| start > declared) {
+            return Err(RemuxError::Malformed);
+        }
         if unknown_size && is_segment_boundary(id) {
             return Ok(pos);
         }
-        let end = match known_end_checked(start, size, limit) {
+        let end = match known_end_scoped(start, size, limit, declared_limit) {
             Ok(end) => end,
             Err(ReadErr::Truncated) if salvage_tail => return Ok(limit),
             Err(ReadErr::Truncated | ReadErr::Malformed) => return Err(RemuxError::Malformed),
@@ -1364,6 +1400,7 @@ pub struct WebmOpusStream {
     total_in: usize,
     buf: Vec<u8>,
     peak_buf: usize,
+    max_element: usize,
     state: StreamState,
     saw_ebml: bool,
     saw_segment: bool,
@@ -1398,6 +1435,7 @@ impl WebmOpusStream {
             total_in: 0,
             buf: Vec::new(),
             peak_buf: 0,
+            max_element: 0,
             state: StreamState::TopLevel,
             saw_ebml: false,
             saw_segment: false,
@@ -1431,6 +1469,12 @@ impl WebmOpusStream {
     /// Peak rolling WebM scratch buffer size reached so far (for diagnostics, fuzzing, and tests).
     pub fn peak_buf_bytes(&self) -> usize {
         self.peak_buf
+    }
+
+    /// Largest single atomic element (`EBML`, `TrackEntry`, `SimpleBlock`, or `BlockGroup`)
+    /// buffered by the stream so far (for non-tautological streaming memory assertions).
+    pub fn max_element_bytes(&self) -> usize {
+        self.max_element
     }
 
     /// Finishes the stream, writing the Ogg EOS page and returning the remuxed recording.
@@ -1553,6 +1597,7 @@ impl WebmOpusStream {
                             if end > self.buf.len() {
                                 return Ok(());
                             }
+                            self.max_element = self.max_element.max(end - *pos);
                             check_ebml_header(span(&self.buf, payload_start, end)?)?;
                             self.saw_ebml = true;
                             *pos = end;
@@ -1722,6 +1767,7 @@ impl WebmOpusStream {
                             if end > self.buf.len() {
                                 return Ok(());
                             }
+                            self.max_element = self.max_element.max(end - *pos);
                             self.tracks_count += 1;
                             if self.tracks_count > MAX_TRACKS {
                                 return Err(RemuxError::Malformed);
@@ -1828,6 +1874,7 @@ impl WebmOpusStream {
                             if end > self.buf.len() {
                                 return Ok(());
                             }
+                            self.max_element = self.max_element.max(end - *pos);
                             let track_num = self.track_num.ok_or(RemuxError::NotOpus)?;
                             let ogg = self.ogg.as_mut().ok_or(RemuxError::NotOpus)?;
                             let mut matched = false;
@@ -1855,6 +1902,7 @@ impl WebmOpusStream {
                             if end > self.buf.len() {
                                 return Ok(());
                             }
+                            self.max_element = self.max_element.max(end - *pos);
                             let track_num = self.track_num.ok_or(RemuxError::NotOpus)?;
                             let ogg = self.ogg.as_mut().ok_or(RemuxError::NotOpus)?;
                             let mut gpos = payload_start;

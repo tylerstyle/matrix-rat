@@ -375,7 +375,7 @@ pub(crate) enum Work {
     /// (`OsRequest::DownscaleAvatar`).
     BrowserAvatarScaled {
         id: u64,
-        result: Result<(Vec<u8>, &'static str), String>,
+        result: Result<(Vec<u8>, &'static str), matrix_rat_engine::engine::AvatarScaleError>,
     },
     /// An active avatar `<img>` fired its `load` event: reset any retry backoff (`M2`).
     AvatarImageLoaded(u64),
@@ -2478,38 +2478,46 @@ impl Shell {
                     mime,
                     original,
                 } => {
-                    // Convert wasm bytes into a JS Blob immediately and drop `bytes` so
-                    // waiting jobs hold zero wasm linear memory (`images N1`).
+                    // Check queue capacity BEFORE allocating a JS Blob so refused overflow
+                    // jobs drop wasm bytes without creating Blob garbage (`images D`), and
+                    // answer overflow/contention with `AvatarScaleError::RetryLater` so the
+                    // avatar retries with backoff instead of staying Failed for the session
+                    // (`R3-2`).
                     let byte_len = bytes.len();
-                    let blob = bitmaps::make_blob(&bytes, mime);
-                    drop(bytes);
-                    let rejected = match blob {
-                        Ok(blob) => {
-                            let is_pending = |job_id: u64| {
-                                self.app
-                                    .try_borrow()
-                                    .is_ok_and(|app| app.has_pending_avatar_rescale(job_id))
-                            };
-                            if let Ok(mut queue) = self.avatar_downscale_queue.try_borrow_mut() {
-                                queue.prune(is_pending);
-                                queue
-                                    .enqueue(bitmaps::AvatarDownscaleJob {
-                                        id,
-                                        payload: blob,
-                                        byte_len,
-                                        original,
-                                    })
-                                    .err()
-                            } else {
-                                Some(id)
-                            }
-                        }
-                        Err(_) => Some(id),
+                    let is_pending = |job_id: u64| {
+                        self.app
+                            .try_borrow()
+                            .is_ok_and(|app| app.has_pending_avatar_rescale(job_id))
                     };
+                    let rejected =
+                        if let Ok(mut queue) = self.avatar_downscale_queue.try_borrow_mut() {
+                            queue.prune(is_pending);
+                            if !queue.can_admit(byte_len) {
+                                drop(bytes);
+                                Some(id)
+                            } else {
+                                let blob = bitmaps::make_blob(&bytes, mime);
+                                drop(bytes);
+                                match blob {
+                                    Ok(blob) => queue
+                                        .enqueue(bitmaps::AvatarDownscaleJob {
+                                            id,
+                                            payload: blob,
+                                            byte_len,
+                                            original,
+                                        })
+                                        .err(),
+                                    Err(_) => Some(id),
+                                }
+                            }
+                        } else {
+                            drop(bytes);
+                            Some(id)
+                        };
                     if let Some(rejected_id) = rejected {
                         self.run(Work::BrowserAvatarScaled {
                             id: rejected_id,
-                            result: Err("could not be loaded".to_owned()),
+                            result: Err(matrix_rat_engine::engine::AvatarScaleError::RetryLater),
                         });
                     }
                     self.pump_avatar_downscale_queue();
@@ -2881,7 +2889,7 @@ impl Shell {
             .await
             {
                 Ok(res) => res,
-                Err(_) => Err("took too long to load".to_owned()),
+                Err(_) => Err(matrix_rat_engine::engine::AvatarScaleError::RetryLater),
             };
             let Some(shell) = weak.upgrade() else {
                 return;

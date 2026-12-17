@@ -438,6 +438,17 @@ impl App {
             .map(|upload| upload.id)
     }
 
+    /// Id of the last deferred in-memory `SendFiles` run waiting on `upload_id`, so a
+    /// subsequent Send's `Picked` file waits for that deferred run before starting (`R3-3`).
+    pub(super) fn last_deferred_send_after(&self, upload_id: u64) -> Option<u64> {
+        self.big_uploads
+            .deferred
+            .iter()
+            .rev()
+            .find(|item| item.after_upload == upload_id)
+            .map(|item| item.send_id)
+    }
+
     /// Registers a deferred in-memory `SendFiles` run that waits behind `after_upload`
     /// with visible, cancellable `"◌ waiting"` stand-ins (`H3-2`, `uploads N1`, `N3`).
     #[expect(
@@ -504,16 +515,26 @@ impl App {
     }
 
     /// Starts the next queued big upload when no other big upload is active on the worker
-    /// (concurrency = 1, FIFO in pick order; `H3-1`).
+    /// (concurrency = 1, FIFO in pick order per scope; `H3-1`, `R3-3`).
     pub(super) fn pump_big_uploads(&mut self) {
         if self.big_uploads.list.iter().any(BigUpload::active) {
             return;
         }
+        // Strictly FIFO per scope (`R3-3`): do not start a later `Queued` upload in a scope
+        // while an earlier `Queued` upload of that same scope is still waiting on a
+        // preceding in-memory `SendFiles` run (`wait_for_send.is_some()`).
         let Some(at) = self
             .big_uploads
             .list
             .iter()
-            .position(|u| u.phase == Phase::Queued && u.wait_for_send.is_none())
+            .enumerate()
+            .position(|(idx, u)| {
+                u.phase == Phase::Queued
+                    && u.wait_for_send.is_none()
+                    && !self.big_uploads.list[..idx]
+                        .iter()
+                        .any(|earlier| earlier.scope == u.scope && earlier.phase == Phase::Queued)
+            })
         else {
             return;
         };
@@ -535,6 +556,27 @@ impl App {
         if unblocked {
             self.pump_big_uploads();
             self.show_big_uploads();
+        }
+    }
+
+    /// When a queued or failed upload at `removed_at` is removed, re-points any deferred
+    /// in-memory followers to an earlier still-running upload in the same scope (if one
+    /// exists), flushing them immediately only when no earlier running upload remains
+    /// (`R3-4`).
+    fn repoint_or_flush_deferred_after(&mut self, removed_at: usize, upload: &BigUpload) {
+        if let Some(prev_id) = self.big_uploads.list[..removed_at]
+            .iter()
+            .rev()
+            .find(|earlier| earlier.scope == upload.scope && earlier.running())
+            .map(|earlier| earlier.id)
+        {
+            for item in &mut self.big_uploads.deferred {
+                if item.after_upload == upload.id {
+                    item.after_upload = prev_id;
+                }
+            }
+        } else {
+            self.flush_deferred_after(upload.id);
         }
     }
 
@@ -716,7 +758,7 @@ impl App {
                 "{}: upload cancelled, nothing was sent",
                 upload.name
             ));
-            self.flush_deferred_after(upload.id);
+            self.repoint_or_flush_deferred_after(at, &upload);
             self.pump_big_uploads();
         } else if self.big_uploads.list[at].active() {
             let upload = &mut self.big_uploads.list[at];
@@ -725,7 +767,7 @@ impl App {
             self.send_matrix(MatrixCmd::BigUpload(BigUploadCmd::Cancel { upload: id }));
         } else {
             let upload = self.big_uploads.list.remove(at);
-            self.flush_deferred_after(upload.id);
+            self.repoint_or_flush_deferred_after(at, &upload);
             self.pump_big_uploads();
         }
         self.show_big_uploads();
@@ -2018,5 +2060,171 @@ mod tests {
             [(2, 1, "!a".to_owned(), None, false, None)],
             "FilesNotSent on deferred send must unblock subsequent Picked upload"
         );
+    }
+
+    /// Discriminates `R3-3`: Send 1 = `[V1 (Picked), p2 (in-memory), V3 (Picked)]`, then
+    /// while V1 uploads, Send 2 = `[V4 (Picked)]`. When V1 finishes, p2 dispatches and
+    /// V4 MUST wait for V3 (strictly FIFO per scope) rather than overtaking V3.
+    #[test]
+    fn later_send_picked_upload_does_not_overtake_earlier_send_blocked_picked_upload() {
+        let (mut app, mut receiver) = connected();
+        app.on_files(vec![big("v1.mp4"), small("p2.png"), big("v3.mp4")]);
+        key(&mut app, KeyCode::Enter);
+        let first_starts = starts(&commands(&mut receiver));
+        assert_eq!(first_starts.len(), 1);
+        let v1_id = first_starts[0].0;
+
+        // While V1 uploads, send V4 in the same room.
+        app.on_files(vec![big("v4.mp4")]);
+        key(&mut app, KeyCode::Enter);
+        assert!(starts(&commands(&mut receiver)).is_empty());
+
+        // V1 completes -> p2 dispatches; V3 is waiting on p2, so V4 MUST NOT start yet!
+        app.on_matrix(update(v1_id, 1, BigUploadState::Sent));
+        let after_v1 = commands(&mut receiver);
+        let p2_send = after_v1
+            .iter()
+            .find_map(|c| match c {
+                MatrixCmd::SendFiles { send, .. } => Some(*send),
+                _ => None,
+            })
+            .expect("p2 must dispatch after V1");
+        assert!(
+            starts(&after_v1).is_empty(),
+            "R3-3: V4 must not start while earlier V3 in the same scope waits on p2"
+        );
+
+        // p2 finishes -> V3 starts BEFORE V4!
+        app.on_matrix(MatrixEvent::FilesSent(p2_send));
+        let after_p2 = starts(&commands(&mut receiver));
+        assert_eq!(after_p2.len(), 1);
+        let v3_id = after_p2[0].0;
+        assert_eq!(v3_id, 2, "R3-3: V3 (id=2) must start before V4 (id=3)");
+
+        // V3 finishes -> now V4 starts!
+        app.on_matrix(update(v3_id, 1, BigUploadState::Sent));
+        let after_v3 = starts(&commands(&mut receiver));
+        assert_eq!(after_v3.len(), 1);
+        assert_eq!(after_v3[0].0, 3, "V4 (id=3) starts after V3 finishes");
+    }
+
+    /// Discriminates `R3-4`: while V0 is uploading, Send 2 queues `[V1 (Picked), p2 (in-memory)]`.
+    /// Pressing `Del` on queued V1 must re-point p2 onto V0 (NO `SendFiles` emitted yet!) and
+    /// dispatch p2 only once V0 finishes `Sent`.
+    #[test]
+    fn cancelling_queued_upload_repoints_deferred_followers_to_earlier_running_upload() {
+        let (mut app, mut receiver) = connected();
+        app.on_files(vec![big("v0.mp4")]);
+        key(&mut app, KeyCode::Enter);
+        let v0_id = starts(&commands(&mut receiver))[0].0;
+
+        // Send 2: V1 (queued behind V0) + p2 (deferred after V1).
+        app.on_files(vec![big("v1.mp4"), small("p2.png")]);
+        key(&mut app, KeyCode::Enter);
+        assert!(commands(&mut receiver).is_empty());
+
+        // Select V1's queued stand-in and press Del.
+        let v1_row = app.rooms[0]
+            .messages
+            .iter()
+            .position(|m| {
+                m.local
+                    == Some(crate::model::LocalUpload {
+                        id: 2,
+                        encrypting: false,
+                        waiting: false,
+                    })
+            })
+            .expect("queued V1 stand-in must be visible");
+        app.timeline.selected = Some(v1_row);
+        app.perform(Action::Delete);
+
+        // R3-4: p2 MUST NOT flush ahead of still-active V0!
+        let cmds_after_del = commands(&mut receiver);
+        assert!(
+            !cmds_after_del
+                .iter()
+                .any(|c| matches!(c, MatrixCmd::SendFiles { .. })),
+            "R3-4: cancelling queued V1 must not dispatch p2 ahead of active V0"
+        );
+        assert!(
+            waiting_stand_in(&app, 1).is_some(),
+            "p2 must remain visible as waiting behind V0"
+        );
+
+        // Once V0 finishes Sent, p2 finally dispatches!
+        app.on_matrix(update(v0_id, 1, BigUploadState::Sent));
+        let cmds_after_v0 = commands(&mut receiver);
+        assert!(
+            cmds_after_v0
+                .iter()
+                .any(|c| matches!(c, MatrixCmd::SendFiles { .. })),
+            "p2 must dispatch once earlier running V0 finishes"
+        );
+    }
+
+    /// Discriminates `R3-9` (`attach.rs:347`): `attach_files` includes deferred in-memory
+    /// upload bytes (`pending_browser_bytes()`) in the 32 MiB browser cap, refusing a new
+    /// 18 MiB attachment while an 18 MiB deferred file is waiting behind a running big upload.
+    #[test]
+    fn browser_attach_files_counts_deferred_in_memory_bytes_against_pending_cap() {
+        let (mut app, mut receiver) = connected();
+        app.set_platform(crate::platform::Platform::Browser);
+
+        // Send `[big1 (Picked), small1 (18 MiB in-memory)]` -> `small1` sits in deferred.
+        let eighteen_mib: std::sync::Arc<[u8]> = vec![0x42u8; 18 * 1024 * 1024].into();
+        app.on_files(vec![
+            big("big1.mp4"),
+            Picked::Read(Source::Bytes {
+                name: "deferred18.bin".to_owned(),
+                mime: String::new(),
+                data: std::sync::Arc::clone(&eighteen_mib),
+                video: None,
+                small: None,
+            }),
+        ]);
+        key(&mut app, KeyCode::Enter);
+        let big1_id = starts(&commands(&mut receiver))[0].0;
+        assert_eq!(app.pending_browser_bytes(), 18 * 1024 * 1024);
+
+        // Composer has 0 pending bytes, yet attaching another 18 MiB exceeds 32 MiB because
+        // `attach_files` accounts for `pending_browser_bytes()` (which includes deferred).
+        app.on_files(vec![Picked::Read(Source::Bytes {
+            name: "second18.bin".to_owned(),
+            mime: String::new(),
+            data: std::sync::Arc::clone(&eighteen_mib),
+            video: None,
+            small: None,
+        })]);
+        assert_eq!(
+            app.pending_browser_bytes(),
+            18 * 1024 * 1024,
+            "second 18 MiB file must be refused while 18 MiB is deferred (18+18 > 32 MiB)"
+        );
+        assert!(
+            toast(&app).contains("Too many files waiting in memory"),
+            "expected memory-limit toast, got {:?}",
+            toast(&app)
+        );
+
+        // Once big1 finishes and the deferred send settles, the 18 MiB file attaches cleanly.
+        app.on_matrix(update(big1_id, 1, BigUploadState::Sent));
+        let send_id = commands(&mut receiver)
+            .iter()
+            .find_map(|c| match c {
+                MatrixCmd::SendFiles { send, .. } => Some(*send),
+                _ => None,
+            })
+            .expect("deferred18 dispatched");
+        app.on_matrix(MatrixEvent::FilesSent(send_id));
+        assert_eq!(app.pending_browser_bytes(), 0);
+        app.on_files(vec![Picked::Read(Source::Bytes {
+            name: "second18.bin".to_owned(),
+            mime: String::new(),
+            data: eighteen_mib,
+            video: None,
+            small: None,
+        })]);
+        assert_eq!(app.pending_browser_bytes(), 18 * 1024 * 1024);
     }
 }

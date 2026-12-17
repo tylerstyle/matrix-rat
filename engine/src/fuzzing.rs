@@ -524,25 +524,33 @@ fn decoded(bytes: &[u8], max: (u32, u32)) {
 
 /// F14: differential check between the streaming WebM/Opus remuxer (`WebmOpusStream`)
 /// and the whole-slice remuxer (`remux_bounded` / `remux_salvage_bounded`) across
-/// fuzzer-chosen input bytes and split points.
+/// fuzzer-chosen input bytes and split points (including 1-byte, 1–255 B, 64 KiB sliced,
+/// and whole-payload one-chunk modes; `R3-10`).
 ///
 /// Asserts:
 /// - zero panics on hostile bytes in either strict or salvage mode;
-/// - `WebmOpusStream::peak_buf_bytes() <= max_input`;
-/// - whenever both stream and slice remuxers return `Ok`, their Ogg bytes, duration,
-///   channels, pre-skip, and packet count match byte-for-byte.
+/// - bounded `max_input < payload.len()` rejects with `RemuxError::TooLarge` and keeps
+///   `peak_buf_bytes() <= max_input`;
+/// - on every strict-mode `Ok` parse, `peak_buf_bytes() <= max_chunk + max_element_bytes.max(16)`
+///   (non-tautological streaming memory bound: skipped/consumed elements are never retained);
+/// - in strict mode, `remux_bounded` succeeding implies `WebmOpusStream::finish(false)`
+///   succeeds with byte-identical Ogg, duration, channels, pre-skip, and packet count
+///   (the converse `Err/Ok` is allowed because `WebmOpusStream` skips redundant `Tracks`
+///   entries once the Opus track is found);
+/// - in salvage mode, `remux_salvage_bounded` succeeding implies `WebmOpusStream::finish(true)`
+///   succeeds with byte-identical Ogg, duration, channels, pre-skip, and packet count.
 pub fn webm_opus(data: &[u8]) {
     use crate::audio::webm_opus::{
-        DEFAULT_MAX_OUTPUT, WebmOpusStream, remux_bounded, remux_salvage_bounded,
+        DEFAULT_MAX_OUTPUT, RemuxError, WebmOpusStream, remux_bounded, remux_salvage_bounded,
     };
 
     let (splits, payload): (Vec<usize>, &[u8]) = if data.len() < 2 {
         (vec![1], data)
     } else {
-        match data[0] % 3 {
+        match data[0] % 5 {
             0 => (vec![1], &data[1..]),
             1 => (vec![usize::from(data[1]).max(1)], &data[2..]),
-            _ => {
+            2 => {
                 let count = usize::from(data[1] & 7) + 1;
                 let end = (2 + count).min(data.len());
                 let sizes: Vec<usize> = data[2..end]
@@ -552,13 +560,58 @@ pub fn webm_opus(data: &[u8]) {
                 let sizes = if sizes.is_empty() { vec![1] } else { sizes };
                 (sizes, &data[end..])
             }
+            // One-chunk browser delivery (whole payload at once, I-N4).
+            3 => {
+                let body = &data[1..];
+                (vec![body.len().max(1)], body)
+            }
+            // 64 KiB browser slice delivery (`push_chunk_sliced`, I-N4).
+            _ => (vec![64 * 1024], &data[1..]),
         }
     };
 
     let max_input = payload.len().clamp(1, DEFAULT_MAX_OUTPUT);
     let max_output = DEFAULT_MAX_OUTPUT;
+    let max_chunk = splits.iter().copied().max().unwrap_or(1).min(payload.len());
 
-    let run_stream = |salvage: bool| {
+    // Non-tautological `max_input` cap check when payload has room to be split below its
+    // length: pushing past `small_cap` must fail with `TooLarge` and never buffer more than
+    // `small_cap` bytes.
+    if payload.len() > 16 {
+        let small_cap = (payload.len() / 2).max(1);
+        let mut capped = WebmOpusStream::new(small_cap, max_output, small_cap);
+        let mut pos = 0usize;
+        let mut step_idx = 0usize;
+        let mut saw_too_large = false;
+        while pos < payload.len() {
+            let take = splits[step_idx % splits.len()];
+            let end = pos.saturating_add(take).min(payload.len());
+            match capped.push(&payload[pos..end]) {
+                Ok(()) => {}
+                Err(RemuxError::TooLarge) => {
+                    saw_too_large = true;
+                    break;
+                }
+                Err(_) => break,
+            }
+            pos = end;
+            step_idx += 1;
+        }
+        assert!(
+            capped.peak_buf_bytes() <= small_cap,
+            "capped stream peak_buf {} exceeded small_cap {small_cap}",
+            capped.peak_buf_bytes()
+        );
+        if pos >= payload.len() {
+            assert!(
+                saw_too_large,
+                "capped stream accepted {} bytes past small_cap {small_cap}",
+                payload.len()
+            );
+        }
+    }
+
+    let run_stream = |salvage: bool| -> (Result<_, RemuxError>, usize, usize) {
         let mut stream = WebmOpusStream::new(max_input, max_output, payload.len());
         let mut pos = 0usize;
         let mut step_idx = 0usize;
@@ -566,48 +619,60 @@ pub fn webm_opus(data: &[u8]) {
             let take = splits[step_idx % splits.len()];
             let end = pos.saturating_add(take).min(payload.len());
             if let Err(err) = stream.push(&payload[pos..end]) {
-                assert!(
-                    stream.peak_buf_bytes() <= max_input,
-                    "stream peak_buf {} exceeded max_input {max_input}",
-                    stream.peak_buf_bytes()
+                return (
+                    Err(err),
+                    stream.peak_buf_bytes(),
+                    stream.max_element_bytes(),
                 );
-                return Err(err);
             }
-            assert!(
-                stream.peak_buf_bytes() <= max_input,
-                "stream peak_buf {} exceeded max_input {max_input}",
-                stream.peak_buf_bytes()
-            );
             pos = end;
             step_idx += 1;
         }
-        stream.finish(salvage)
+        let peak = stream.peak_buf_bytes();
+        let max_elem = stream.max_element_bytes();
+        (stream.finish(salvage), peak, max_elem)
     };
 
     let strict_slice = remux_bounded(payload, max_output);
-    let strict_stream = run_stream(false);
-    if let (Ok(expected), Ok(got)) = (&strict_slice, &strict_stream) {
-        assert_eq!(
-            got.ogg, expected.ogg,
-            "strict streaming Ogg differed from slice remux"
-        );
-        assert_eq!(got.duration, expected.duration);
-        assert_eq!(got.channels, expected.channels);
-        assert_eq!(got.pre_skip, expected.pre_skip);
-        assert_eq!(got.packets, expected.packets);
+    let (strict_stream, strict_peak, strict_max_elem) = run_stream(false);
+    match (&strict_slice, &strict_stream) {
+        (Ok(expected), Ok(got)) => {
+            assert_eq!(
+                got.ogg, expected.ogg,
+                "strict streaming Ogg differed from slice remux"
+            );
+            assert_eq!(got.duration, expected.duration);
+            assert_eq!(got.channels, expected.channels);
+            assert_eq!(got.pre_skip, expected.pre_skip);
+            assert_eq!(got.packets, expected.packets);
+            assert!(
+                strict_peak <= max_chunk.saturating_add(strict_max_elem.max(16)),
+                "strict stream peak_buf {strict_peak} exceeded max_chunk ({max_chunk}) + max_elem ({strict_max_elem})"
+            );
+        }
+        (Ok(_), Err(err)) => {
+            panic!("strict stream rejected valid input that remux_bounded accepted: {err:?}");
+        }
+        (Err(_), Ok(_)) | (Err(_), Err(_)) => {}
     }
 
     let salvage_slice = remux_salvage_bounded(payload, max_output);
-    let salvage_stream = run_stream(true);
-    if let (Ok(expected), Ok(got)) = (&salvage_slice, &salvage_stream) {
-        assert_eq!(
-            got.ogg, expected.ogg,
-            "salvage streaming Ogg differed from slice salvage remux"
-        );
-        assert_eq!(got.duration, expected.duration);
-        assert_eq!(got.channels, expected.channels);
-        assert_eq!(got.pre_skip, expected.pre_skip);
-        assert_eq!(got.packets, expected.packets);
+    let (salvage_stream, _, _) = run_stream(true);
+    match (&salvage_slice, &salvage_stream) {
+        (Ok(expected), Ok(got)) => {
+            assert_eq!(
+                got.ogg, expected.ogg,
+                "salvage streaming Ogg differed from slice salvage remux"
+            );
+            assert_eq!(got.duration, expected.duration);
+            assert_eq!(got.channels, expected.channels);
+            assert_eq!(got.pre_skip, expected.pre_skip);
+            assert_eq!(got.packets, expected.packets);
+        }
+        (Ok(_), Err(err)) => {
+            panic!("salvage stream rejected input that remux_salvage_bounded accepted: {err:?}");
+        }
+        (Err(_), Ok(_)) | (Err(_), Err(_)) => {}
     }
 }
 

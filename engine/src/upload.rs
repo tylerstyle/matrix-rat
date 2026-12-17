@@ -914,11 +914,15 @@ pub fn probe_small_version_box(bytes: &[u8], full_file_len: u64) -> SmallVersion
             Ok(_) | Err(_) => {}
         }
         // Formats whose header/orientation chunks can legitimately lie past a 256 KiB
-        // prefix (JPEG APPn metadata, VP8X extended WebP trailing EXIF/XMP, GIF extensions),
-        // or genuinely short prefixes (< 64 bytes).
+        // prefix (PNG with >256 KiB of iTXt/ICC/C2PA before IDAT, JPEG APPn metadata,
+        // VP8X extended WebP trailing EXIF/XMP, GIF extensions), or genuinely short
+        // prefixes (< 64 bytes) (`uploads N5`, `R3-12`).
         if matches!(
             format,
-            image::ImageFormat::Jpeg | image::ImageFormat::WebP | image::ImageFormat::Gif
+            image::ImageFormat::Png
+                | image::ImageFormat::Jpeg
+                | image::ImageFormat::WebP
+                | image::ImageFormat::Gif
         ) || bytes.len() < 64
         {
             return SmallVersionProbe::HeaderIncomplete;
@@ -2370,6 +2374,50 @@ pub(crate) mod tests {
         assert!(matches!(
             probe_small_version_box(&large_jpg, large_jpg.len() as u64),
             SmallVersionProbe::NeedsResize(_)
+        ));
+
+        // R3-12: PNG with > 256 KiB of ancillary chunks (iTXt/ICC/C2PA) before IDAT returns
+        // HeaderIncomplete on the 256 KiB prefix and NeedsResize on the full file.
+        let mut big_png = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            1000,
+            800,
+            image::Rgba([10, 20, 30, 255]),
+        ))
+        .write_to(&mut Cursor::new(&mut big_png), image::ImageFormat::Png)
+        .unwrap();
+        let idat_pos = big_png.windows(4).position(|w| w == b"IDAT").unwrap() - 4;
+        let pad_payload = vec![b'a'; 270_000];
+        let mut padded_png = Vec::with_capacity(big_png.len() + pad_payload.len() + 12);
+        padded_png.extend_from_slice(&big_png[..idat_pos]);
+        padded_png.extend_from_slice(&(pad_payload.len() as u32).to_be_bytes());
+        padded_png.extend_from_slice(b"tEXt");
+        padded_png.extend_from_slice(&pad_payload);
+        // Compute valid CRC-32 over chunk type + payload so `png` accepts the full file.
+        let mut crc: u32 = 0xffff_ffff;
+        for &b in b"tEXt".iter().chain(pad_payload.iter()) {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        padded_png.extend_from_slice(&(!crc).to_be_bytes());
+        padded_png.extend_from_slice(&big_png[idat_pos..]);
+        assert_eq!(
+            probe_small_version_box(&padded_png[..256 * 1024], padded_png.len() as u64),
+            SmallVersionProbe::HeaderIncomplete
+        );
+        assert!(matches!(
+            probe_small_version_box(&padded_png, padded_png.len() as u64),
+            SmallVersionProbe::NeedsResize(SmallVersionBox {
+                width: 750,
+                height: 600,
+                ..
+            })
         ));
 
         // Already-small image returns FitsBox (no retry).

@@ -711,10 +711,12 @@ impl App {
             let mut next_caption = caption;
             let mut next_reply = reply_to;
             let mut first_group = true;
-            let mut last_send: Option<u64> = None;
-            // Chain onto any earlier queued/running `Picked` upload in the same scope so a
-            // later Send does not overtake spilled files from an earlier Send (`uploads N4`).
+            // Chain onto any earlier queued/running `Picked` upload (and any deferred
+            // in-memory run already waiting after it) in the same scope so a later Send
+            // does not overtake earlier spilled or deferred files (`uploads N4`, `R3-3`).
             let mut last_upload: Option<u64> = self.last_pending_big_upload_in(&scope);
+            let mut last_send: Option<u64> =
+                last_upload.and_then(|id| self.last_deferred_send_after(id));
             let mut idx = 0usize;
             while idx < files.len() {
                 if matches!(files[idx].source, Source::Picked(_)) {

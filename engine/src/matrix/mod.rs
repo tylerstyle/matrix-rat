@@ -23,6 +23,7 @@ mod keywords;
 mod left;
 mod manage;
 mod media;
+pub(crate) use media::BUSY_DOWNLOAD;
 // The browser's media store; built natively for its tests.
 #[cfg(any(target_family = "wasm", test))]
 mod media_store;

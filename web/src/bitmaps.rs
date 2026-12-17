@@ -197,13 +197,18 @@ impl<P> AvatarDownscaleQueue<P> {
         }
     }
 
+    /// Whether a job of `byte_len` fits inside the pending count and byte caps (`images D`:
+    /// lets the shell check capacity *before* allocating a JS `Blob` on overflow).
+    pub(crate) fn can_admit(&self, byte_len: usize) -> bool {
+        self.pending.len() < self.max_pending_jobs
+            && self.pending_bytes.saturating_add(byte_len) <= self.max_pending_bytes
+    }
+
     /// Enqueues `job` if within the pending count and byte caps; otherwise returns
-    /// `Err(job.id)` so the caller answers the store with an error and triggers backoff
-    /// instead of growing unboundedly (`images N1`).
+    /// `Err(job.id)` so the caller answers the store with `AvatarScaleError::RetryLater`
+    /// and backs off instead of growing unboundedly (`images N1`, `R3-2`).
     pub(crate) fn enqueue(&mut self, job: AvatarDownscaleJob<P>) -> Result<(), u64> {
-        if self.pending.len() >= self.max_pending_jobs
-            || self.pending_bytes.saturating_add(job.byte_len) > self.max_pending_bytes
-        {
+        if !self.can_admit(job.byte_len) {
             return Err(job.id);
         }
         self.pending_bytes = self.pending_bytes.saturating_add(job.byte_len);
@@ -316,14 +321,16 @@ impl Future for FallbackAcquire {
     }
 }
 
-/// Acquires `gate`, starts `make_work()`, and races it against `deadline`. On timeout,
-/// drops `make_work()`'s future and releases `FallbackGuard` immediately so the next
-/// queued fallback decode proceeds (`L1`). On `Ok`, returns the guard alongside the value
-/// so the caller keeps the gate held until canvas rescaling closes the full-size bitmap.
+/// Acquires `gate`, starts `make_deadline()` *after* acquiring (`R3-5`), checks it before
+/// invoking `make_work()` so an expired waiter never starts an unresized full-size decode,
+/// and races `make_work()` against that deadline. On timeout, drops `make_work()`'s future
+/// and releases `FallbackGuard` immediately so the next queued fallback decode proceeds
+/// (`L1`). On `Ok`, returns the guard alongside the value so the caller keeps the gate
+/// held until canvas rescaling closes the full-size bitmap.
 #[cfg(any(target_family = "wasm", test))]
 pub(crate) async fn run_guarded_fallback_with<T, E, D, W>(
     gate: &Rc<FallbackGate>,
-    deadline: D,
+    make_deadline: impl FnOnce() -> D,
     make_work: impl FnOnce() -> W,
     mut on_timeout: impl FnMut() -> E,
 ) -> Result<(FallbackGuard, T), E>
@@ -332,7 +339,12 @@ where
     W: Future<Output = Result<T, E>>,
 {
     let guard = FallbackAcquire(Rc::clone(gate)).await;
-    let mut deadline = std::pin::pin!(deadline);
+    let mut deadline = std::pin::pin!(make_deadline());
+    let expired =
+        std::future::poll_fn(|cx| Poll::Ready(deadline.as_mut().poll(cx).is_ready())).await;
+    if expired {
+        return Err(on_timeout());
+    }
     let mut work = std::pin::pin!(make_work());
     let value = std::future::poll_fn(|cx| {
         if let Poll::Ready(res) = work.as_mut().poll(cx) {
@@ -781,10 +793,9 @@ mod dom_impl {
             return Err("too large to display in this browser".to_owned());
         }
         let gate = FALLBACK_GATE.with(Rc::clone);
-        let deadline = sleep_until(Instant::now() + FALLBACK_DECODE_TIMEOUT);
         let (guard, bitmap) = run_guarded_fallback_with(
             &gate,
-            deadline,
+            || sleep_until(Instant::now() + FALLBACK_DECODE_TIMEOUT),
             || async {
                 let promise = window
                     .create_image_bitmap_with_blob(blob)
@@ -825,10 +836,18 @@ mod dom_impl {
     pub(crate) async fn downscale_avatar_blob(
         blob: Blob,
         original: (u32, u32),
-    ) -> Result<(Vec<u8>, &'static str), String> {
+    ) -> Result<(Vec<u8>, &'static str), matrix_rat_engine::engine::AvatarScaleError> {
+        use matrix_rat_engine::engine::AvatarScaleError;
         const AVATAR_SIDE: u32 = 96;
-        let bitmap =
-            decode_blob_bitmap(&blob, original, (AVATAR_SIDE * 2, AVATAR_SIDE * 2)).await?;
+        let bitmap = decode_blob_bitmap(&blob, original, (AVATAR_SIDE * 2, AVATAR_SIDE * 2))
+            .await
+            .map_err(|msg| {
+                if msg == "took too long to load" {
+                    AvatarScaleError::RetryLater
+                } else {
+                    AvatarScaleError::Failed
+                }
+            })?;
         drop(blob);
         let mut scratch = Scratch {
             source: bitmap,
@@ -836,7 +855,7 @@ mod dom_impl {
         };
         let (bw, bh) = (scratch.source.width(), scratch.source.height());
         if bw == 0 || bh == 0 {
-            return Err("the file is damaged".to_owned());
+            return Err(AvatarScaleError::Failed);
         }
         let side = bw.min(bh);
         let sx = (bw - side) / 2;
@@ -845,7 +864,7 @@ mod dom_impl {
         let canvas = dom::document()
             .and_then(|doc| doc.create_element("canvas").ok())
             .and_then(|el| el.dyn_into::<HtmlCanvasElement>().ok())
-            .ok_or_else(|| "could not be loaded".to_owned())?;
+            .ok_or(AvatarScaleError::RetryLater)?;
         scratch.canvas = Some(canvas.clone());
         canvas.set_width(out);
         canvas.set_height(out);
@@ -871,13 +890,13 @@ mod dom_impl {
             .ok()
         })();
         if drew.is_none() {
-            return Err("could not be loaded".to_owned());
+            return Err(AvatarScaleError::RetryLater);
         }
         let deadline =
             matrix_rat_engine::engine::Instant::now() + std::time::Duration::from_secs(10);
         let encoded = crate::video_poster_dom::canvas_to_bytes(&canvas, "image/png", 0.9, deadline)
             .await
-            .ok_or_else(|| "could not be loaded".to_owned())?;
+            .ok_or(AvatarScaleError::RetryLater)?;
         drop(scratch);
         Ok((encoded, "image/png"))
     }
@@ -1212,21 +1231,31 @@ mod tests {
 
         let mut first = std::pin::pin!(run_guarded_fallback_with(
             &gate,
-            deadline,
+            || deadline,
             move || async move { rx.await.map_err(|()| "failed") },
             || "took too long to load",
         ));
+        let second_deadline_started = Rc::new(Cell::new(false));
+        let sd_ref = Rc::clone(&second_deadline_started);
         let mut second = std::pin::pin!(run_guarded_fallback_with(
             &gate,
-            std::future::pending::<()>(),
+            move || {
+                sd_ref.set(true);
+                std::future::pending::<()>()
+            },
             || async { Ok::<_, &str>("second-ok") },
             || "took too long to load",
         ));
 
-        // 1. First acquires gate and hangs; second stays queued behind it.
+        // 1. First acquires gate and hangs; second stays queued behind it WITHOUT starting
+        //    its deadline yet (`R3-5`).
         assert!(first.as_mut().poll(&mut cx).is_pending());
         assert!(gate.busy.get());
         assert!(second.as_mut().poll(&mut cx).is_pending());
+        assert!(
+            !second_deadline_started.get(),
+            "R3-5: fallback deadline must not start before FallbackAcquire succeeds"
+        );
 
         // 2. Deadline fires -> first returns Err("took too long to load") and releases gate!
         deadline_fired.set(true);
@@ -1236,10 +1265,11 @@ mod tests {
         ));
         assert!(!gate.busy.get(), "L1: timed-out fallback must release gate");
 
-        // 3. Second acquires gate immediately and succeeds.
+        // 3. Second acquires gate immediately, starts its deadline, and succeeds.
         match second.as_mut().poll(&mut cx) {
             Poll::Ready(Ok((guard2, val))) => {
                 assert_eq!(val, "second-ok");
+                assert!(second_deadline_started.get());
                 drop(guard2);
             }
             other => panic!(
@@ -1249,7 +1279,29 @@ mod tests {
         }
         assert!(!gate.busy.get());
 
-        // 4. Late-resolving bitmap from the timed-out call is closed immediately (L1 nit).
+        // 4. R3-5: an already-expired deadline before work begins NEVER invokes `make_work`.
+        let work_started = Rc::new(Cell::new(false));
+        let ws_ref = Rc::clone(&work_started);
+        let mut expired = std::pin::pin!(run_guarded_fallback_with(
+            &gate,
+            || std::future::ready(()),
+            move || {
+                ws_ref.set(true);
+                async { Ok::<_, &str>("must-not-run") }
+            },
+            || "took too long to load",
+        ));
+        assert!(matches!(
+            expired.as_mut().poll(&mut cx),
+            Poll::Ready(Err("took too long to load"))
+        ));
+        assert!(
+            !work_started.get(),
+            "R3-5: expired deadline must never invoke make_work"
+        );
+        assert!(!gate.busy.get());
+
+        // 5. Late-resolving bitmap from the timed-out call is closed immediately (L1 nit).
         assert!(!closed_flag.get());
         tx.deliver(Ok(FakeBitmap(Rc::clone(&closed_flag))));
         assert!(

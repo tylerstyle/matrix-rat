@@ -467,7 +467,7 @@ impl From<PathBuf> for Source {
 /// [`crate::engine::App::on_files`] takes it.
 pub enum Picked {
     /// Taken: in the browser a [`Source::Bytes`], or a [`Source::Picked`] for a file
-    /// larger than [`BIG_FILE`].
+    /// larger than [`BIG_FILE`] or spilled past the batch in-memory budget.
     Read(Source),
     /// Not taken, being larger than the browser sends (`App::send_limit`). `App` says
     /// why; the shell need not read it for that. A size of 0: it could not be read.

@@ -41,8 +41,8 @@ pub(crate) use detect::{in_multiplexer, placeholders_broken};
 #[cfg(target_family = "wasm")]
 pub use store::SlicedProtocol;
 pub use store::{
-    AvatarKind, AvatarPlacement, BROWSER_ENCODE_PER_FRAME, Encoded, ImageStore, PictureKind,
-    PicturePlacement, ViewerContent,
+    AvatarKind, AvatarPlacement, AvatarScaleError, BROWSER_ENCODE_PER_FRAME, Encoded, ImageStore,
+    PictureKind, PicturePlacement, ViewerContent,
 };
 pub(crate) use store::{BrowserAvatarGuard, SavedAvatarCell};
 #[cfg(not(target_family = "wasm"))]
@@ -190,14 +190,12 @@ pub fn check_browser_avatar_header(bytes: &[u8]) -> Result<BrowserImageHeader, S
 
 /// Returns `true` if an ISO-BMFF (HEIF/AVIF) container advertises an image-sequence brand
 /// (`avis` or `msf1`) in its `ftyp` box or carries a top-level `moov` box whose video
-/// track dimensions bypass `meta/iprp/ipco/ispe` size checks (`images N3`).
+/// track dimensions bypass `meta/iprp/ipco/ispe` size checks (`images N3`, `R3-6`).
 fn is_heif_sequence(bytes: &[u8]) -> bool {
-    const MAX_BOXES: usize = 64;
+    // Strictly advances `pos` by at least 8 bytes each iteration, so the walk is naturally
+    // bounded by `bytes.len() / 8` with no fail-open box cap that padding boxes can bypass.
     let mut pos = 0usize;
-    for _ in 0..MAX_BOXES {
-        let Some(hdr) = bytes.get(pos..pos.saturating_add(8)) else {
-            break;
-        };
+    while let Some(hdr) = bytes.get(pos..pos.saturating_add(8)) {
         let Some((size_bytes, kind_slice)) = hdr.split_first_chunk::<4>() else {
             break;
         };
@@ -2197,11 +2195,20 @@ mod tests {
         assert_eq!(avif_avatar.dimensions, (96, 96));
         assert!(check_browser_bitmap_header(&static_avif).is_ok());
 
+        // Crafted R3-6 bypass: `ftyp mif1` (compatible `avif`, `mif1`) + `meta` (64×64) +
+        // 62 `free` padding boxes + trailing `moov` must STILL be refused.
+        let mut padded_moov = isobmff_image(b"mif1", &[b"avif", b"mif1"], 64, 64, false);
+        for _ in 0..62 {
+            padded_moov.extend_from_slice(&isobmff_box(b"free", &[]));
+        }
+        padded_moov.extend_from_slice(&isobmff_box(b"moov", &[0; 4]));
+
         for bad_seq in [
             isobmff_image(b"avis", &[b"avif", b"msf1"], 64, 64, false),
             isobmff_image(b"avif", &[b"mif1", b"avis"], 64, 64, false),
             isobmff_image(b"avif", &[b"mif1", b"msf1"], 64, 64, false),
             isobmff_image(b"avif", &[b"mif1"], 64, 64, true),
+            padded_moov,
         ] {
             assert_eq!(
                 check_browser_avatar_header(&bad_seq).err().as_deref(),
