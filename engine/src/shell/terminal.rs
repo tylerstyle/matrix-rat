@@ -1193,16 +1193,17 @@ impl PendingDraftsIo {
         }
     }
 
-    /// At quit, before the drafts are written: a load still on its way gets a moment
-    /// (else the file counts as locked, so the quit write never replaces unread drafts);
-    /// a file the quit would write over unread is read now, its drafts kept below this
-    /// run's; what was started gets up to 500 ms to end.
+    /// At quit, before the drafts are written: a load still on its way gets a moment;
+    /// a file the quit would write over unread (that load's too, when it is late) is
+    /// read now, bounded, its drafts kept below this run's, and one that cannot be read
+    /// counts as locked, so the quit write never replaces unread drafts; what was
+    /// started gets up to 500 ms to end.
     async fn finish_at_quit(mut self, app: &mut App) {
-        if self.in_flight {
-            match rt::timeout(Duration::from_millis(250), self.loaded.recv()).await {
-                Ok(Some(loaded)) => self.on_loaded(app, loaded),
-                _ => app.mark_pending_drafts_file_locked(),
-            }
+        if self.in_flight
+            && let Ok(Some(loaded)) =
+                rt::timeout(Duration::from_millis(250), self.loaded.recv()).await
+        {
+            self.on_loaded(app, loaded);
         }
         if let Some(owner) = app.pending_drafts_to_read_before_quit() {
             match load_pending_drafts_bounded(&self.path, owner.clone()).await {
@@ -3603,6 +3604,91 @@ mod tests {
 
         let loaded = crate::app::load_pending_drafts_for_user(&file, "@alice:x");
         let crate::app::PendingDraftsLoad::Ready(mut drafts) = loaded else {
+            panic!("the file must still be Alice's and readable");
+        };
+        drafts.sort_by(|a, b| a.room_id.cmp(&b.room_id));
+        let texts: Vec<(&str, &str)> = drafts
+            .iter()
+            .map(|d| (d.room_id.as_str(), d.text.as_str()))
+            .collect();
+        assert_eq!(texts, vec![("!a:x", "text for A"), ("!b:x", "text for B")]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A load of `pending-drafts.json` that has not come back when the quit is due (a
+    /// slow disk) does not keep this run's drafts from the file: the quit reads it again,
+    /// bounded, and writes it back with this run's edit.
+    #[tokio::test]
+    async fn a_quit_while_the_drafts_file_is_still_loading_reads_it_again() {
+        use super::{App, Config};
+        use crate::matrix::{MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
+
+        let dir = std::env::temp_dir().join(format!(
+            "matrix-rat-pending-drafts-slow-load-quit-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("pending-drafts.json");
+        let room = |id: &str, name: &str| RoomSummary {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            category: RoomCategory::Room,
+            notifications: 0,
+            preview: None,
+            server_notifications: 0,
+            mention: false,
+            mentions: 0,
+            unread: false,
+            marked_unread: false,
+            avatar: None,
+            alias: None,
+            direct: false,
+            muted: false,
+            encrypted: true,
+            call_participants: 0,
+            lineage: Default::default(),
+        };
+        let app = |rooms: Vec<RoomSummary>| {
+            let (handle, _commands) = MatrixHandle::for_test();
+            let mut app = App::new_in_scheme(
+                &Config::default(),
+                Box::new(crate::storage::MemStorage::default()),
+                Box::new(crate::probes::TestProbes::default()),
+                Some(handle),
+                crate::theme::ColorScheme::Dark,
+            );
+            app.on_matrix(MatrixEvent::LoggedIn {
+                user_id: "@alice:x".to_owned(),
+            });
+            app.on_matrix(MatrixEvent::Rooms(rooms));
+            app
+        };
+
+        // Run 1 quits while down with a draft for B.
+        let mut run1 = app(vec![room("!b:x", "Room B")]);
+        run1.on_worker_crashed(false);
+        run1.composer.set_text("text for B");
+        super::persist_pending_drafts_on_quit(&mut run1, &file).await;
+        assert!(file.exists());
+
+        // Run 2 starts its load, which does not come back; it crashes, A is edited, and
+        // the quit comes.
+        let mut run2 = app(vec![room("!a:x", "Room A"), room("!b:x", "Room B")]);
+        let mut io = super::PendingDraftsIo::new(file.clone());
+        assert_eq!(
+            run2.take_pending_drafts_load_user().as_deref(),
+            Some("@alice:x")
+        );
+        io.in_flight = true;
+        run2.on_worker_crashed(false);
+        run2.composer.set_text("text for A");
+        io.finish_at_quit(&mut run2).await;
+        super::persist_pending_drafts_on_quit(&mut run2, &file).await;
+
+        let crate::app::PendingDraftsLoad::Ready(mut drafts) =
+            crate::app::load_pending_drafts_for_user(&file, "@alice:x")
+        else {
             panic!("the file must still be Alice's and readable");
         };
         drafts.sort_by(|a, b| a.room_id.cmp(&b.room_id));
