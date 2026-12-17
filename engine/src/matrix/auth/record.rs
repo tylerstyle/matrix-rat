@@ -920,6 +920,7 @@ pub(crate) enum DeleteOutcome {
     Deleted,
     Blocked,
     Unsupported,
+    ProbeTimedOut,
     Failed,
     TimedOut,
 }
@@ -947,8 +948,12 @@ pub(crate) fn event_cache_reset_outcome(
             "Couldn't reset the message cache while another tab uses it.",
         ),
         DeleteOutcome::Unsupported => (
-            "message cache reset skipped: browser cannot check other tabs",
-            "Couldn't verify that no other tab uses the message cache; close other matrix-rat tabs and try again.",
+            "message cache reset skipped: Web Locks unavailable",
+            "Message cache reset cannot be done in this browser; close other matrix-rat tabs or clear site data instead.",
+        ),
+        DeleteOutcome::ProbeTimedOut => (
+            "message cache reset skipped: could not check other tabs",
+            "Could not check whether another tab uses the message cache; close other matrix-rat tabs and try again.",
         ),
         DeleteOutcome::TimedOut => (
             "message cache reset timed out",
@@ -2311,8 +2316,19 @@ mod tests {
             let (log_unsup, note_unsup) =
                 event_cache_reset_outcome(reason, DeleteOutcome::Unsupported);
             assert!(log_unsup.contains("skipped"), "{log_unsup}");
-            assert!(note_unsup.contains("close other"), "{note_unsup}");
+            assert!(
+                note_unsup.contains("cannot be done in this browser"),
+                "{note_unsup}"
+            );
+            assert!(!note_unsup.contains("try again"), "{note_unsup}");
             assert!(!note_unsup.contains("was reset"), "{note_unsup}");
+
+            let (log_probe, note_probe) =
+                event_cache_reset_outcome(reason, DeleteOutcome::ProbeTimedOut);
+            assert!(log_probe.contains("could not check"), "{log_probe}");
+            assert!(!log_probe.contains("cannot check"), "{log_probe}");
+            assert!(note_probe.starts_with("Could not check"), "{note_probe}");
+            assert!(!note_probe.contains("was reset"), "{note_probe}");
 
             for outcome in [DeleteOutcome::TimedOut, DeleteOutcome::Failed] {
                 let (log, note) = event_cache_reset_outcome(reason, outcome);

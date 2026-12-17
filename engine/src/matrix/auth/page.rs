@@ -213,8 +213,10 @@ pub(crate) enum ExclusiveIdb {
     Held(ExclusiveIdbGuard),
     /// Another matrix-rat tab (open, stopped, frozen, or crashed) still holds IndexedDB.
     Busy,
-    /// `navigator.locks` is unavailable or refused; caller falls back to bounded delete.
+    /// `navigator.locks` is absent or refused on this origin.
     Unsupported,
+    /// Probing `navigator.locks` did not answer in time.
+    TimedOut,
 }
 
 async fn try_exclusive_idb_once() -> ExclusiveIdb {
@@ -277,31 +279,35 @@ async fn try_exclusive_idb_once() -> ExclusiveIdb {
     {
         let _ = catch.call1(&ends, &failed);
     }
-    let status = crate::rt::timeout(Duration::from_secs(1), JsFuture::from(answer))
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .and_then(|v| v.as_string());
+    let status = match crate::rt::timeout(Duration::from_secs(1), JsFuture::from(answer)).await {
+        Ok(Ok(value)) => value.as_string(),
+        Ok(Err(_)) => return ExclusiveIdb::Unsupported,
+        Err(_) => return ExclusiveIdb::TimedOut,
+    };
     match status.as_deref() {
         Some("held") => {
             guard.disarmed = true;
             ExclusiveIdb::Held(ExclusiveIdbGuard(guard.release.take()))
         }
         Some("busy") => ExclusiveIdb::Busy,
-        _ => ExclusiveIdb::Unsupported,
+        Some("unsupported") => ExclusiveIdb::Unsupported,
+        _ => ExclusiveIdb::TimedOut,
     }
 }
 
 /// Probes exclusive [`IDB_LOCK`] with short retries so a same-tab reload cleanly waits
 /// for its unloading predecessor to release IndexedDB while another live/stopped tab is
-/// detected within ~600 ms without queueing a blocking `deleteDatabase` (`M2`).
+/// detected within ~600 ms without queueing a blocking `deleteDatabase`.
 pub(crate) async fn try_exclusive_idb_lock() -> ExclusiveIdb {
     for attempt in 0..5 {
         match try_exclusive_idb_once().await {
             ExclusiveIdb::Busy if attempt < 4 => {
                 crate::rt::sleep(Duration::from_millis(150)).await;
             }
-            outcome @ (ExclusiveIdb::Held(_) | ExclusiveIdb::Busy | ExclusiveIdb::Unsupported) => {
+            outcome @ (ExclusiveIdb::Held(_)
+            | ExclusiveIdb::Busy
+            | ExclusiveIdb::Unsupported
+            | ExclusiveIdb::TimedOut) => {
                 return outcome;
             }
         }

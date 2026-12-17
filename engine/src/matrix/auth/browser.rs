@@ -967,6 +967,7 @@ async fn restore_record(
             match page::try_exclusive_idb_lock().await {
                 page::ExclusiveIdb::Busy => record::DeleteOutcome::Blocked,
                 page::ExclusiveIdb::Unsupported => record::DeleteOutcome::Unsupported,
+                page::ExclusiveIdb::TimedOut => record::DeleteOutcome::ProbeTimedOut,
                 page::ExclusiveIdb::Held(guard) => {
                     let mut final_outcome = record::DeleteOutcome::Deleted;
                     for db in &dbs {

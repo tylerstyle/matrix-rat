@@ -158,7 +158,20 @@ impl FreezeTracker {
         generation: u64,
         acquired: bool,
         page_stolen: bool,
+        page_stopped: bool,
     ) -> ReacquireDecision {
+        // A page that has already stopped (quit, crashed, or errored) must release
+        // `mr.worker` immediately instead of holding it until the tab closes, without
+        // overwriting its stopped/crash overlay with a takeover message.
+        if page_stopped {
+            self.generation = self.generation.wrapping_add(1);
+            self.state = FreezeState::TakenOver;
+            return if acquired {
+                ReacquireDecision::ReleaseStale
+            } else {
+                ReacquireDecision::Ignore
+            };
+        }
         if page_stolen || self.state == FreezeState::TakenOver {
             self.state = FreezeState::TakenOver;
             return if acquired {
@@ -450,12 +463,6 @@ pub fn peer_unacked_steal_should_retry(
     has_fresh_peer_owner(own_id, stored_owner, now_ms)
 }
 
-/// Whether `mr.tab_owner` already names a *different* tab with a fresh heartbeat at
-/// `now_ms`, so this owner must stop (fence and abandon) instead of overwriting it.
-pub fn peer_heartbeat_taken_over(own_id: &str, stored_owner: Option<&str>, now_ms: f64) -> bool {
-    has_fresh_peer_owner(own_id, stored_owner, now_ms)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -478,7 +485,7 @@ mod tests {
 
         // Re-acquiring `mr.worker` succeeds -> resume sync.
         assert_eq!(
-            tracker.on_worker_reacquired(generation, true, false),
+            tracker.on_worker_reacquired(generation, true, false, false),
             ReacquireDecision::KeepAndResumeSync
         );
         assert_eq!(tracker.state(), FreezeState::Running);
@@ -507,7 +514,7 @@ mod tests {
         };
         assert_eq!(tracker.on_freeze(), FreezeAction::AbortPendingResume);
         assert_eq!(
-            tracker.on_worker_reacquired(generation, true, false),
+            tracker.on_worker_reacquired(generation, true, false, false),
             ReacquireDecision::ReleaseStale
         );
         assert_eq!(tracker.state(), FreezeState::Frozen);
@@ -515,7 +522,7 @@ mod tests {
         // Stale generation settling without a lock while Frozen must be ignored (never
         // disarm the write fence or resume sync without holding `mr.worker`).
         assert_eq!(
-            tracker.on_worker_reacquired(generation, false, false),
+            tracker.on_worker_reacquired(generation, false, false, false),
             ReacquireDecision::Ignore
         );
         assert_eq!(tracker.state(), FreezeState::Frozen);
@@ -526,18 +533,18 @@ mod tests {
             panic!("expected ReacquireWorker");
         };
         assert_eq!(
-            tracker.on_worker_reacquired(generation, false, false),
+            tracker.on_worker_reacquired(generation, false, false, false),
             ReacquireDecision::Ignore
         );
         assert_eq!(
-            tracker.on_worker_reacquired(generation, true, false),
+            tracker.on_worker_reacquired(generation, true, false, false),
             ReacquireDecision::ReleaseStale
         );
         assert_eq!(tracker.state(), FreezeState::Resuming { generation: gen2 });
 
         // Case 2: Another tab holds `mr.worker` on resume -> stop cleanly.
         assert_eq!(
-            tracker.on_worker_reacquired(gen2, false, false),
+            tracker.on_worker_reacquired(gen2, false, false, false),
             ReacquireDecision::StopTakenOver
         );
         assert_eq!(tracker.state(), FreezeState::TakenOver);
@@ -553,15 +560,15 @@ mod tests {
             panic!("expected ReacquireWorker");
         };
         assert_eq!(
-            t_run.on_worker_reacquired(g_cur, true, false),
+            t_run.on_worker_reacquired(g_cur, true, false, false),
             ReacquireDecision::KeepAndResumeSync
         );
         assert_eq!(
-            t_run.on_worker_reacquired(g_old, false, false),
+            t_run.on_worker_reacquired(g_old, false, false, false),
             ReacquireDecision::Ignore
         );
         assert_eq!(
-            t_run.on_worker_reacquired(g_old, true, false),
+            t_run.on_worker_reacquired(g_old, true, false, false),
             ReacquireDecision::ReleaseStale
         );
         assert_eq!(t_run.state(), FreezeState::Running);
@@ -575,9 +582,38 @@ mod tests {
         assert!(t3.on_page_stolen());
         assert!(!t3.on_page_stolen());
         assert_eq!(
-            t3.on_worker_reacquired(gen3, true, true),
+            t3.on_worker_reacquired(gen3, true, true, false),
             ReacquireDecision::ReleaseAndStopTakenOver
         );
+    }
+
+    #[test]
+    fn stopped_page_winning_worker_lock_on_resume_releases_it_immediately() {
+        let mut tracker = FreezeTracker::new();
+        assert_eq!(tracker.on_freeze(), FreezeAction::PauseAndReleaseWorker);
+        let ResumeAction::ReacquireWorker { generation } = tracker.on_resume(false) else {
+            panic!("expected ReacquireWorker");
+        };
+        // Shell stopped while `take(WORKER)` was in flight and `mr.worker` was won back:
+        // must release `mr.worker` immediately without resuming sync or overwriting the
+        // stopped/crash overlay.
+        assert_eq!(
+            tracker.on_worker_reacquired(generation, true, false, true),
+            ReacquireDecision::ReleaseStale
+        );
+        assert_eq!(tracker.state(), FreezeState::TakenOver);
+
+        // If `mr.worker` was not acquired while already stopped, simply ignore.
+        let mut tracker2 = FreezeTracker::new();
+        assert_eq!(tracker2.on_freeze(), FreezeAction::PauseAndReleaseWorker);
+        let ResumeAction::ReacquireWorker { generation: gen2 } = tracker2.on_resume(false) else {
+            panic!("expected ReacquireWorker");
+        };
+        assert_eq!(
+            tracker2.on_worker_reacquired(gen2, false, false, true),
+            ReacquireDecision::Ignore
+        );
+        assert_eq!(tracker2.state(), FreezeState::TakenOver);
     }
 
     #[test]
@@ -707,12 +743,15 @@ mod tests {
         assert_eq!(parse_peer_owner(&format!("{tab_a}:notanumber")), None);
         assert!(!has_fresh_peer_owner(&tab_b, Some("corrupt"), 100_000.0));
 
-        // Before refreshing its own heartbeat, an owner checks `mr.tab_owner`: a fresh
-        // heartbeat naming another tab forces it to stop instead of overwriting.
-        let hb_b = format_peer_owner(&tab_b, 200_000.0);
-        assert!(peer_heartbeat_taken_over(&tab_a, Some(&hb_b), 204_000.0));
-        assert!(!peer_heartbeat_taken_over(&tab_b, Some(&hb_b), 204_000.0));
-        assert!(!peer_heartbeat_taken_over(&tab_a, Some(&hb_b), 210_001.0));
-        assert!(!peer_heartbeat_taken_over(&tab_a, None, 204_000.0));
+        // Before refreshing its own heartbeat, an owner strictly checks `mr.tab_owner`:
+        // any entry naming another tab (fresh OR stale) refuses the write so a waking
+        // ex-owner never overwrites a successor's entry.
+        let hb_b_fresh = format_peer_owner(&tab_b, 200_000.0);
+        let hb_b_stale = format_peer_owner(&tab_b, 1_000.0);
+        assert!(peer_owner_stolen(&tab_a, Some(&hb_b_fresh)));
+        assert!(peer_owner_stolen(&tab_a, Some(&hb_b_stale)));
+        assert!(!peer_owner_stolen(&tab_b, Some(&hb_b_fresh)));
+        assert!(!peer_owner_stolen(&tab_b, Some(&hb_b_stale)));
+        assert!(!peer_owner_stolen(&tab_a, None));
     }
 }

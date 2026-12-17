@@ -15270,6 +15270,9 @@ if (part("worker")) {
     const nextBuilt = workerOf(next);
     const firstVisit = await Page.open("worker-first-visit", demoUrl);
     await firstVisit.cmd("ServiceWorker.enable");
+    const dedupFirst = await Page.open("worker-dedup-first", demoUrl);
+    await dedupFirst.cmd("ServiceWorker.enable");
+    let dedupCtrl = null;
     let firstVisitReg = null;
     try {
       await firstVisit.waitText("Rooms");
@@ -15279,6 +15282,17 @@ if (part("worker")) {
       }
       const firstUncontrolled = await firstVisit.eval("navigator.serviceWorker.controller === null");
       const firstSpuriousOffer = (await firstVisit.text()).includes("Update available");
+
+      await dedupFirst.waitText("Rooms");
+      let dedupReg = null;
+      for (let i = 0; i < 150 && dedupReg?.active !== "activated"; i++) {
+        await sleep(100);
+        dedupReg = await dedupFirst.eval(REGISTRATION);
+      }
+      // Open a controlled sibling in dedupFirst's browser context BEFORE the swap so Build 2
+      // stays in `registration.waiting` (instead of auto-activating) when dedupFirst updates.
+      dedupCtrl = await Page.open("worker-dedup-ctrl", demoUrl, 1280, 800, "dark", dedupFirst.browserContextId);
+      await dedupCtrl.waitText("Rooms");
 
       const second = await Page.open("worker, second tab", demoUrl, 1280, 800, "dark", page.context);
       const drawn = [await second.waitText("Rooms")];
@@ -15494,8 +15508,70 @@ if (part("worker")) {
           firstAfter.version === barText(nextBuilt) && firstAfterDrawn &&
           firstControlledAfter && !firstAfterStatus.hasOffer,
         `${firstOffer.bar.version} -> ${firstAfter.version} (uncontrolled=${firstUncontrolled}/${stillUncontrolled}, controlledAfter=${firstControlledAfter})`);
+
+      // Uncontrolled page with a pinned waiting worker: clicking Reload twice against the
+      // same waiting worker must attach at most ONE `statechange` listener before reloading.
+      await dedupFirst.eval(`navigator.serviceWorker.getRegistration().then((r) => r?.update()).catch(() => {})`);
+      const dedupOffer1 = await offered(dedupFirst);
+      const dedupHasWaiting = await dedupFirst.eval(`navigator.serviceWorker.getRegistration().then((r) => !!r?.waiting && navigator.serviceWorker.controller === null)`);
+      // Spy AFTER Build 2 is already waiting so only `activate()` listeners are counted;
+      // fail the first `postMessage("activate")` so Reload is offered again for a second click.
+      await dedupFirst.eval(`(() => {
+        const st = { statechangeAdds: 0, postCalls: 0 };
+        const save = () => sessionStorage.setItem("mr.test_sw_dedup", JSON.stringify(st));
+        save();
+        const origAdd = ServiceWorker.prototype.addEventListener;
+        ServiceWorker.prototype.addEventListener = function(type, fn, opts) {
+          if (type === "statechange") {
+            st.statechangeAdds += 1;
+            save();
+          }
+          return origAdd.call(this, type, fn, opts);
+        };
+        const origPost = ServiceWorker.prototype.postMessage;
+        ServiceWorker.prototype.postMessage = function(msg) {
+          if (msg === "activate") {
+            st.postCalls += 1;
+            save();
+            if (st.postCalls === 1) throw new Error("simulated first activate failure");
+          }
+          return origPost.apply(this, arguments);
+        };
+      })()`);
+      if (dedupOffer1.reload) {
+        await dedupFirst.click(dedupOffer1.reload.cx, dedupOffer1.reload.cy);
+      }
+      // Wait for first attempt to fail and return the status-line Reload button.
+      let dedupOffer2 = null;
+      for (let i = 0; i < 60; i++) {
+        await sleep(100);
+        const raw = await dedupFirst.eval(`sessionStorage.getItem("mr.test_sw_dedup")`);
+        const parsed = raw ? JSON.parse(raw) : null;
+        const cur = await statusOffer(dedupFirst);
+        if (parsed?.postCalls >= 1 && cur.hasOffer && cur.reload) {
+          dedupOffer2 = cur;
+          break;
+        }
+      }
+      if (dedupOffer2?.reload) {
+        await dedupFirst.click(dedupOffer2.reload.cx, dedupOffer2.reload.cy);
+      }
+      const dedupAfter = await updated(dedupFirst);
+      const dedupAfterDrawn = await dedupFirst.waitText("Rooms");
+      const dedupStats = await dedupFirst.eval(`(() => {
+        const raw = sessionStorage.getItem("mr.test_sw_dedup");
+        sessionStorage.removeItem("mr.test_sw_dedup");
+        return raw ? JSON.parse(raw) : null;
+      })()`);
+      ok("repeated Reload clicks on an uncontrolled page attach at most one statechange listener to the waiting worker",
+        dedupHasWaiting && !!dedupOffer2?.reload &&
+          dedupStats?.postCalls >= 2 && dedupStats?.statechangeAdds === 1 &&
+          dedupAfter.version === barText(nextBuilt) && dedupAfterDrawn,
+        `hasWaiting=${dedupHasWaiting}, stats=${JSON.stringify(dedupStats)}, after=${dedupAfter.version}`);
     }
     } finally {
+      if (dedupCtrl) await dedupCtrl.close().catch(() => {});
+      await dedupFirst.close().catch(() => {});
       await firstVisit.close().catch(() => {});
     }
   } else {
@@ -17232,7 +17308,7 @@ if (part("browser-crash-safety")) {
             sessionStorage.setItem("mr.reset_event_cache", "1");
           })()`,
         });
-        const unsupLogsBefore = consoleLines.filter((l) => l.includes("browser cannot check other tabs")).length;
+        const unsupLogsBefore = consoleLines.filter((l) => l.includes("message cache reset skipped: Web Locks unavailable")).length;
         const unsupStart = Date.now();
         await noLocksResetTab.navigate(sessionUrl);
         const unsupStarted = await noLocksResetTab.waitFor((t) => isSyncedScreen(t), "no-locks reset normal start", 30000);
@@ -17240,19 +17316,85 @@ if (part("browser-crash-safety")) {
         const unsupScreen = await noLocksResetTab.text();
         await afterLogin(noLocksResetTab, "bob");
         const unsupDeleteCalls = await noLocksResetTab.eval("window.__h4NoLocksDeleteCalls || 0");
-        const unsupLogsAfter = consoleLines.filter((l) => l.includes("browser cannot check other tabs")).length;
-        ok("browser-crash-safety: cache reset without Web Locks skips deleteDatabase while stopped tab stays open and starts cleanly",
+        const unsupLogsAfter = consoleLines.filter((l) => l.includes("message cache reset skipped: Web Locks unavailable")).length;
+        ok("browser-crash-safety: cache reset without Web Locks skips deleteDatabase, says it cannot be done in this browser, and starts cleanly",
           unsupStarted && unsupElapsed < 25000 && unsupDeleteCalls === 0 &&
           unsupLogsAfter > unsupLogsBefore &&
-          unsupScreen.includes("close other matrix-rat tabs") &&
+          unsupScreen.includes("cannot be done in this browser") &&
+          !unsupScreen.includes("try again") &&
           !unsupScreen.includes("Message cache was reset"),
           `elapsed=${unsupElapsed}ms, deleteCalls=${unsupDeleteCalls}, skippedLog=${unsupLogsAfter - unsupLogsBefore}`);
       } finally {
         await noLocksResetTab.close().catch(() => {});
       }
 
-      // Close stopped Tab A (`live`) and open a fresh sole tab (`blockedTab`) for 3a/3b/3c/3d.
+      // Close stopped Tab A (`live`) so no matrix-rat tab holds `mr.idb`.
       await live.close().catch(() => {});
+
+      // Late exclusive `mr.idb` lock grant after the 1 s probe timeout: the probe must log
+      // "could not check other tabs", skip deleteDatabase, start cleanly, and when the delayed
+      // grant arrives later, the callback must return `undefined` (immediate release, not a
+      // forever-pending Promise).
+      const lateGrantTab = await Page.open("h4-late-idb-grant", null, 1280, 800, "dark", live.browserContextId);
+      try {
+        await lateGrantTab.cmd("Page.addScriptToEvaluateOnNewDocument", {
+          source: `(() => {
+            sessionStorage.setItem("mr.reset_event_cache", "1");
+            window.__h4LateDeleteCalls = 0;
+            window.__h4LateGrant = { called: false, retIsUndefined: false, isPromise: false };
+            const origDel = IDBFactory.prototype.deleteDatabase;
+            IDBFactory.prototype.deleteDatabase = function(name) {
+              if (typeof name === "string" && name.endsWith("::event_cache")) {
+                window.__h4LateDeleteCalls += 1;
+              }
+              return origDel.call(this, name);
+            };
+            const origReq = LockManager.prototype.request;
+            LockManager.prototype.request = function(name, opts, cb) {
+              const callback = typeof opts === "function" ? opts : cb;
+              const options = typeof opts === "object" && opts ? opts : {};
+              if (name === "mr.idb" && options.mode === "exclusive" && typeof callback === "function") {
+                return new Promise((resolve) => {
+                  setTimeout(() => {
+                    const ret = callback({ name: "mr.idb", mode: "exclusive" });
+                    window.__h4LateGrant = {
+                      called: true,
+                      retIsUndefined: ret === undefined,
+                      isPromise: ret instanceof Promise,
+                    };
+                    resolve(ret);
+                  }, 1300);
+                });
+              }
+              return origReq.apply(this, arguments);
+            };
+          })()`,
+        });
+        const probeLogsBefore = consoleLines.filter((l) => l.includes("message cache reset skipped: could not check other tabs")).length;
+        await lateGrantTab.navigate(sessionUrl);
+        const lateStarted = await lateGrantTab.waitFor((t) => isSyncedScreen(t), "late idb grant normal start", 30000);
+        const lateScreen = await lateGrantTab.text();
+        await afterLogin(lateGrantTab, "bob");
+        let lateGrant = null;
+        for (let i = 0; i < 40; i++) {
+          lateGrant = await lateGrantTab.eval("window.__h4LateGrant");
+          if (lateGrant?.called) break;
+          await sleep(100);
+        }
+        const lateDeleteCalls = await lateGrantTab.eval("window.__h4LateDeleteCalls || 0");
+        const probeLogsAfter = consoleLines.filter((l) => l.includes("message cache reset skipped: could not check other tabs")).length;
+        ok("browser-crash-safety: timed-out mr.idb probe logs could not check, skips delete, and releases a late exclusive grant immediately",
+          lateStarted && lateDeleteCalls === 0 &&
+          probeLogsAfter > probeLogsBefore &&
+          lateScreen.includes("Could not check whether another tab uses the message cache") &&
+          !lateScreen.includes("Message cache was reset") &&
+          lateGrant?.called === true && lateGrant?.retIsUndefined === true && lateGrant?.isPromise === false,
+          `deleteCalls=${lateDeleteCalls}, probeLogs=${probeLogsAfter - probeLogsBefore}, lateGrant=${JSON.stringify(lateGrant)}`);
+      } finally {
+        await lateGrantTab.close().catch(() => {});
+      }
+
+      // Open a fresh sole tab (`blockedTab`) for 3a/3b/3c/3d.
       blockedTab = await Page.open("h4-cache-sole", sessionUrl, 1280, 800, "dark", live.browserContextId);
       await blockedTab.waitFor((t) => isSyncedScreen(t), "sole tab synced for cache reset", 60000);
       await afterLogin(blockedTab, "bob");
@@ -17546,6 +17688,68 @@ if (part("browser-crash-safety")) {
           syncs: `${m1Res.syncsAtFree}->${syncsAfterTrap}`,
           overlayShown: m1Res.overlayShown,
         }));
+
+      // 3e. Blocked deleteDatabase under an exclusive `mr.idb` lock (an external or older-build
+      //     same-origin connection holds `{store}::event_cache` without holding `mr.idb`):
+      //     deleteDatabase fires `blocked`, store open hits the 5 s bound cleanly without hanging,
+      //     and startup surfaces "Could not open the local stores just now".
+      if (bgSpacer) { await bgSpacer.close().catch(() => {}); bgSpacer = null; }
+      if (tabB) { await tabB.close().catch(() => {}); tabB = null; }
+      if (blockedTab) { await blockedTab.close().catch(() => {}); blockedTab = null; }
+      const idbHolder = await Page.open(
+        "h4-raw-idb-holder",
+        new URL("manifest.webmanifest", sessionUrl).href,
+        1280,
+        800,
+        "dark",
+        live.browserContextId,
+      );
+      const boundedTab = await Page.open("h4-blocked-delete-bound", null, 1280, 800, "dark", live.browserContextId);
+      try {
+        const heldRawIdb = await idbHolder.eval(`new Promise((resolve) => {
+          const req = indexedDB.open(${JSON.stringify(eventCacheDb)});
+          req.onsuccess = () => { window.__heldEventCacheDb = req.result; resolve(true); };
+          req.onerror = () => resolve(false);
+        })`);
+        await boundedTab.cmd("Page.addScriptToEvaluateOnNewDocument", {
+          source: `(() => {
+            sessionStorage.setItem("mr.reset_event_cache", "1");
+            window.__h4BlockedDel = { called: false, blocked: false };
+            const origDel = IDBFactory.prototype.deleteDatabase;
+            IDBFactory.prototype.deleteDatabase = function(name) {
+              const req = origDel.call(this, name);
+              if (typeof name === "string" && name.endsWith("::event_cache")) {
+                window.__h4BlockedDel.called = true;
+                req.addEventListener("blocked", () => { window.__h4BlockedDel.blocked = true; });
+              }
+              return req;
+            };
+          })()`,
+        });
+        const boundLogsBefore = consoleLines.filter((l) => l.includes("the local stores did not open in time after a blocked reset")).length;
+        const boundStart = Date.now();
+        await boundedTab.navigate(sessionUrl);
+        const sawBoundedNotice = await boundedTab.waitFor(
+          (t) => t.includes("Could not open the local stores just now"),
+          "5 s bounded store open notice after blocked deleteDatabase",
+          20000,
+        );
+        const boundElapsed = Date.now() - boundStart;
+        const boundScreen = await boundedTab.text();
+        const blockedDel = await boundedTab.eval("window.__h4BlockedDel || {}");
+        const boundLogsAfter = consoleLines.filter((l) => l.includes("the local stores did not open in time after a blocked reset")).length;
+        ok("browser-crash-safety: blocked deleteDatabase under exclusive lock hits the 5 s store-open bound cleanly without hanging",
+          heldRawIdb && blockedDel.called === true && blockedDel.blocked === true &&
+          sawBoundedNotice && boundElapsed < 20000 &&
+          boundLogsAfter > boundLogsBefore &&
+          boundScreen.includes("Could not open the local stores just now") &&
+          !boundScreen.includes("Message cache was reset"),
+          `heldRaw=${heldRawIdb}, del=${JSON.stringify(blockedDel)}, elapsed=${boundElapsed}ms, logs=${boundLogsAfter - boundLogsBefore}`);
+      } finally {
+        await boundedTab.close().catch(() => {});
+        await idbHolder.eval("try { window.__heldEventCacheDb?.close(); } catch (_) {}").catch(() => {});
+        await idbHolder.close().catch(() => {});
+      }
     } finally {
       if (bgSpacer) await bgSpacer.close().catch(() => {});
       if (tabB) await tabB.close().catch(() => {});
@@ -17606,23 +17810,23 @@ if (part("browser-crash-safety")) {
         keysAfterExit.owner === null && keysAfterExit.bus === null,
         `fallbackLogs=${fallbackLogsAfter - fallbackLogsBefore}, barNote=${tabAState.barNote}, owner=${tabAState.owner}, keysAfterExit=${JSON.stringify(keysAfterExit)}`);
 
-      // Fallback heartbeat ownership check: if another tab's fresh heartbeat appears in
-      // mr.tab_owner (e.g. while this tab was suspended without freeze/resume), the next
-      // heartbeat tick must stop this tab instead of overwriting mr.tab_owner.
+      // Fallback heartbeat ownership check: if another tab's entry appears in mr.tab_owner
+      // (even a STALE one from a successor tab that was itself suspended), the next heartbeat
+      // tick must stop this tab instead of overwriting mr.tab_owner.
       await noLockB.navigate(sessionUrl);
       const tabBReopened = await noLockB.waitText("Log in to Matrix", 30000);
       const rivalOwner = await noLockB.eval(`(() => {
-        const val = "deadbeef01234567:" + Math.floor(Date.now());
+        const val = "deadbeef01234567:" + Math.floor(Date.now() - 60000);
         localStorage.setItem("mr.tab_owner", val);
         return val;
       })()`);
       const tabBStoppedOnRival = await noLockB.waitOverlay(
         (o) => o.shown && o.text.includes("moved to another tab"),
-        "fallback owner stops when rival heartbeat appears",
+        "fallback owner stops when stale rival heartbeat appears",
         10000,
       );
       const ownerAfterTick = await noLockB.eval("localStorage.getItem('mr.tab_owner')");
-      ok("browser-crash-safety: fallback heartbeat stops tab instead of overwriting another fresh owner",
+      ok("browser-crash-safety: fallback heartbeat stops tab instead of overwriting even a stale rival owner",
         tabBReopened && !!tabBStoppedOnRival?.shown && ownerAfterTick === rivalOwner,
         `stopped=${!!tabBStoppedOnRival?.shown}, ownerPreserved=${ownerAfterTick === rivalOwner}`);
     } finally {

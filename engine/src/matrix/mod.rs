@@ -2456,10 +2456,15 @@ impl Worker {
                 end_session(&self.paths, active).await;
                 // Keep the session on disk: this may be a temporary problem.
                 // Try again shortly, unless told to stop first.
+                if is_browser_panic_abandoned_any() {
+                    return false;
+                }
                 let retry = rt::sleep(Duration::from_secs(5));
                 tokio::pin!(retry);
                 loop {
                     tokio::select! {
+                        biased;
+                        () = wait_panic_abandon() => return false,
                         _ = &mut retry => break,
                         command = self.commands.recv() => match command {
                             Some(MatrixCmd::Shutdown | MatrixCmd::Abandon) | None => return false,
@@ -3438,11 +3443,19 @@ impl Worker {
                     }
                     // While fenced or paused during a freeze, buffer commands (bounded) so a
                     // plain resume delivers them in order while `Abandon` drops them untouched.
+                    // Once the cap is reached, keep the first 32 commands in order and refuse
+                    // the excess command instead of dropping an earlier one silently.
                     Some(command) if self.is_fenced() || sync_paused => {
                         if paused_commands.len() >= MAX_PAUSED_COMMANDS {
-                            let _ = paused_commands.pop_front();
+                            drop(command);
+                            tracing::warn!("paused worker command buffer full: refusing command");
+                            self.emit(MatrixEvent::ActionFailed(
+                                "The Matrix side is paused; try again once this tab resumes."
+                                    .to_owned(),
+                            ));
+                        } else {
+                            paused_commands.push_back(command);
                         }
-                        paused_commands.push_back(command);
                     }
                     Some(MatrixCmd::Recover { key }) => {
                         // Can take a while (downloads keys); must not block the loop.
@@ -6317,6 +6330,14 @@ mod tests {
 
     impl MockMatrixServer {
         async fn start(different_reauth_device: bool) -> Self {
+            Self::start_inner(different_reauth_device, false).await
+        }
+
+        async fn start_with_room(different_reauth_device: bool) -> Self {
+            Self::start_inner(different_reauth_device, true).await
+        }
+
+        async fn start_inner(different_reauth_device: bool, include_room: bool) -> Self {
             use std::sync::Arc;
             use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -6405,6 +6426,11 @@ mod tests {
                                 (
                                     "401 Unauthorized",
                                     r#"{"errcode":"M_UNKNOWN_TOKEN","error":"soft expired","soft_logout":true}"#.to_owned(),
+                                )
+                            } else if include_room {
+                                (
+                                    "200 OK",
+                                    r#"{"pos":"1","lists":{"all_rooms":{"count":1}},"rooms":{"!room:localhost":{"name":"Test Room","initial":true,"required_state":[{"type":"m.room.create","state_key":"","sender":"@alice:localhost","event_id":"$c1","origin_server_ts":1,"content":{"creator":"@alice:localhost"}},{"type":"m.room.member","state_key":"@alice:localhost","sender":"@alice:localhost","event_id":"$m1","origin_server_ts":2,"content":{"membership":"join"}}],"timeline":[]}}}"#.to_owned(),
                                 )
                             } else {
                                 ("200 OK", r#"{"pos":"1","lists":{},"rooms":{}}"#.to_owned())
@@ -7352,7 +7378,7 @@ mod tests {
     async fn worker_pause_and_abandon_never_writes_session_or_marks_logout() {
         use std::sync::atomic::Ordering;
 
-        let server = MockMatrixServer::start(false).await;
+        let server = MockMatrixServer::start_with_room(false).await;
         let root = std::env::temp_dir().join(format!("matrix-rat-abandon-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let paths = Paths {
@@ -7376,16 +7402,46 @@ mod tests {
             password: String::from("pw").into(),
         });
         tokio::time::timeout(Duration::from_secs(15), async {
-            loop {
+            let mut synced = false;
+            let mut saw_room = false;
+            while !(synced && saw_room) {
                 match events.recv().await.expect("worker stopped") {
                     MatrixEvent::LoginFailed(e) | MatrixEvent::Error(e) => panic!("{e}"),
-                    MatrixEvent::Sync(SyncStatus::Synced) => return,
+                    MatrixEvent::Sync(SyncStatus::Synced) => synced = true,
+                    MatrixEvent::Rooms(rooms)
+                        if rooms.iter().any(|r| r.id == "!room:localhost") =>
+                    {
+                        saw_room = true;
+                    }
                     _ => {}
                 }
             }
         })
         .await
-        .expect("initial sync");
+        .expect("initial sync with room");
+
+        // Save a baseline draft before freezing and fence behind a synchronous command reply
+        // so we know the baseline draft is persisted in the encrypted state store.
+        handle.send(MatrixCmd::SaveDraft {
+            room_id: "!room:localhost".to_owned(),
+            text: "kept before freeze".to_owned(),
+        });
+        handle.send(MatrixCmd::Paginate {
+            room_id: "!none:localhost".to_owned(),
+            generation: 1,
+        });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if matches!(
+                    events.recv().await.expect("worker stopped"),
+                    MatrixEvent::Paginated { generation: 1, .. }
+                ) {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("baseline SaveDraft flushed");
 
         // Arm write fence synchronously and pause sync (simulating `freeze`).
         handle.arm_write_fence();
@@ -7421,6 +7477,26 @@ mod tests {
             actual_bytes, expected_bytes,
             "fenced + abandoned worker must never touch session file"
         );
+
+        // Reopen the store locally and verify the buffered SaveDraft never ran after Abandon
+        // (the pre-freeze baseline draft is still intact).
+        let restored = session::restore(&paths, &WorkerOptions::agent(SecretStoreMode::File)).await;
+        let client = match restored {
+            session::RestoreOutcome::Restored(active)
+            | session::RestoreOutcome::Running {
+                session: active, ..
+            } => active.client,
+            _ => panic!("expected restored session to inspect draft store"),
+        };
+        let room = client
+            .get_room(matrix_sdk::ruma::room_id!("!room:localhost"))
+            .expect("room present in state store");
+        let stored_draft = drafts::load(&room, None).await.expect("load stored draft");
+        assert_eq!(
+            stored_draft, "kept before freeze",
+            "buffered SaveDraft must never execute after Abandon"
+        );
+        drop(client);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -7506,6 +7582,118 @@ mod tests {
         .await
         .expect("buffered command must be delivered after ResumeSync");
         assert!(delivered);
+
+        handle.send(MatrixCmd::Shutdown);
+        handle.stopped().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A burst past the 32-command freeze buffer refuses the 33rd command with an explicit
+    /// failure notice instead of silently dropping the oldest buffered command, and delivers
+    /// the first 32 commands in FIFO order once resumed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn worker_refuses_overflow_command_while_frozen_and_preserves_first_32_in_order() {
+        let server = MockMatrixServer::start(false).await;
+        let root = std::env::temp_dir().join(format!("matrix-rat-bufcap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            log_dir: root.join("log"),
+            runtime_dir: root.join("run"),
+            profile: "bufcaptest".into(),
+        };
+        paths.create_dirs().unwrap();
+
+        let (handle, mut events) =
+            spawn_with(paths.clone(), WorkerOptions::agent(SecretStoreMode::File));
+        assert!(matches!(
+            events.recv().await.unwrap(),
+            MatrixEvent::NeedLogin { .. }
+        ));
+        handle.send(MatrixCmd::LoginPassword {
+            homeserver: server.base_url.clone(),
+            username: "alice".into(),
+            password: String::from("pw").into(),
+        });
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                match events.recv().await.expect("worker stopped") {
+                    MatrixEvent::LoginFailed(e) | MatrixEvent::Error(e) => panic!("{e}"),
+                    MatrixEvent::Sync(SyncStatus::Synced) => return,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("initial sync");
+
+        while events.try_recv().is_ok() {}
+
+        handle.arm_write_fence();
+        handle.send(MatrixCmd::PauseSync);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+
+        // Send 33 commands while frozen: first 32 buffer; 33rd must be refused immediately.
+        for generation in 1..=33u64 {
+            handle.send(MatrixCmd::Paginate {
+                room_id: "!none:localhost".to_owned(),
+                generation,
+            });
+        }
+        let refusal = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match events.recv().await.expect("worker stopped") {
+                    MatrixEvent::ActionFailed(msg) => return msg,
+                    MatrixEvent::Paginated { generation, .. } => {
+                        panic!("command {generation} ran while worker was paused");
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("33rd command must receive a refusal event while paused");
+        assert!(
+            refusal.contains("paused"),
+            "unexpected refusal wording: {refusal}"
+        );
+
+        // Resume: the first 32 commands must execute in exact FIFO order (1..=32), never 33.
+        handle.disarm_write_fence();
+        handle.send(MatrixCmd::ResumeSync);
+        let delivered = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut order = Vec::with_capacity(32);
+            while order.len() < 32 {
+                match events.recv().await.expect("worker stopped") {
+                    MatrixEvent::Paginated { generation, .. } => order.push(generation),
+                    MatrixEvent::ActionFailed(err) => {
+                        panic!("unexpected extra ActionFailed after resume: {err}");
+                    }
+                    _ => {}
+                }
+            }
+            order
+        })
+        .await
+        .expect("all 32 buffered commands must arrive after resume");
+        let expected: Vec<u64> = (1..=32).collect();
+        assert_eq!(delivered, expected);
+
+        // Confirm command 33 does not sneak through afterwards.
+        let extra_33 = tokio::time::timeout(Duration::from_millis(250), async {
+            loop {
+                if matches!(
+                    events.recv().await,
+                    Some(MatrixEvent::Paginated { generation: 33, .. })
+                ) {
+                    return true;
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert!(!extra_33, "refused 33rd command must never execute");
 
         handle.send(MatrixCmd::Shutdown);
         handle.stopped().await;

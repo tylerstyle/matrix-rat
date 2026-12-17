@@ -628,6 +628,7 @@ pub(crate) fn on_resume(shell: &Rc<Shell>) {
                                 generation,
                                 worker.is_some(),
                                 stolen_now,
+                                shell.stopped(),
                             );
                             here.freeze.set(tracker);
                             decision
@@ -635,8 +636,10 @@ pub(crate) fn on_resume(shell: &Rc<Shell>) {
                         match decision {
                             ReacquireDecision::KeepAndResumeSync => {
                                 if let Some(worker) = worker {
-                                    *here.worker.borrow_mut() = Some(worker);
-                                    if !shell.stopped() && here.worker.borrow().is_some() {
+                                    if shell.stopped() {
+                                        worker.release();
+                                    } else {
+                                        *here.worker.borrow_mut() = Some(worker);
                                         shell.disarm_write_fence();
                                         dom::log_kind(
                                             "page resumed: re-acquired worker lock and resumed sync",
@@ -1000,19 +1003,18 @@ impl PeerSession {
             )
     }
 
-    /// Writes this tab's heartbeat into `mr.tab_owner` ONLY if no other tab currently
-    /// holds a fresh heartbeat there. Returns `false` when another live owner is present
-    /// (caller must stop and abandon instead of overwriting).
+    /// Writes this tab's heartbeat into `mr.tab_owner` ONLY while `mr.tab_owner` does not
+    /// name another tab (even a stale entry). Returns `false` when another tab has taken
+    /// ownership (caller must stop and abandon instead of overwriting).
     fn write_heartbeat(&self) -> bool {
         if self.lost.get() {
             return false;
         }
-        let now = js_sys::Date::now();
         let stored = dom::local_get(PEER_STORAGE_OWNER);
-        if tab_lock::peer_heartbeat_taken_over(&self.tab_id, stored.as_deref(), now) {
+        if tab_lock::peer_owner_stolen(&self.tab_id, stored.as_deref()) {
             return false;
         }
-        let value = tab_lock::format_peer_owner(&self.tab_id, now);
+        let value = tab_lock::format_peer_owner(&self.tab_id, js_sys::Date::now());
         let _ = dom::local_set(PEER_STORAGE_OWNER, &value);
         true
     }
