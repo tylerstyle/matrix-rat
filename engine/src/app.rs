@@ -131,16 +131,25 @@ enum KeyFrom {
 
 /// An unacknowledged text send kept briefly so a mid-send worker crash restores the
 /// message into the composer just like `attach.handed` does for files.
-struct PendingTextSend {
+/// One unacknowledged text send kept briefly so a mid-send worker crash or explicit
+/// failure outcome can return the raw typed message to its exact room/thread draft.
+pub(super) struct PendingTextSend {
     send_id: u64,
-    scope: attach::Scope,
-    raw: String,
-    body: String,
-    at: Instant,
+    pub(super) scope: attach::Scope,
+    pub(super) raw: String,
+    pub(super) at: Instant,
 }
 
-/// How long an unacknowledged text send stays eligible for crash restoration.
-const PENDING_TEXT_SEND_TTL: Duration = Duration::from_secs(15);
+/// How long an unacknowledged text send stays eligible for crash or failure restoration
+/// (long enough for a slow reply-event fetch or homeserver retry).
+pub(super) const PENDING_TEXT_SEND_TTL: Duration = Duration::from_secs(300);
+
+/// Summary of unsent work rescued during [`App::clear_in_flight_for_restart`].
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RestartRescue {
+    pub(crate) returned_files: bool,
+    pub(crate) restored_text: bool,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComposeMode {
@@ -3446,7 +3455,7 @@ impl App {
     }
 
     /// True when a live Matrix worker is attached, running, and not in the 5 s session
-    /// error retry backoff (`H1`, `M2`).
+    /// error retry backoff.
     pub(crate) fn worker_live(&self) -> bool {
         !self.is_demo()
             && self.matrix.is_some()
@@ -3455,7 +3464,7 @@ impl App {
     }
 
     /// Truthful message for modal/action refusals when no live worker can take a request:
-    /// demo text in `--demo`, reconnection text in live mode (`H1`, `M2`).
+    /// demo text in `--demo`, reconnection text in live mode.
     pub(super) fn offline_or_demo_reason(&self) -> &'static str {
         if self.is_demo() {
             rooms::NO_ACCOUNT
@@ -3485,26 +3494,52 @@ impl App {
     pub fn on_worker_crashed(&mut self, auto_restarting: bool) {
         self.matrix = None;
         self.session_restarting = false;
+        if !auto_restarting {
+            // Clear any earlier stale transient toast before rescuing in-flight work so
+            // the persistent red `✕ connection stopped  [ Restart ]` pill shows right
+            // away when nothing needed rescuing, while any file/message rescue notice
+            // produced below still reaches the user.
+            self.toast = None;
+            self.toast_truncated = false;
+            self.toast_room = None;
+        }
         self.stash_sent_drafts_for_restart();
-        let restored_text = self.clear_in_flight_for_restart();
+        let rescue = self.clear_in_flight_for_restart();
         self.worker_restarted = true;
         self.worker_restart_requested = false;
         if auto_restarting {
             self.worker_state = WorkerState::Restarting;
             self.sync = Some(SyncStatus::Connecting);
-            self.show_toast(if restored_text {
-                "Connection stopped unexpectedly; restarting (unsent message kept)"
-            } else {
-                "Connection stopped unexpectedly; restarting…"
-            });
+            let msg = match (rescue.returned_files, rescue.restored_text) {
+                (true, true) => {
+                    "Connection stopped unexpectedly; restarting (attached files and unsent message kept)"
+                }
+                (true, false) => {
+                    "Connection stopped unexpectedly; restarting (attached files returned)"
+                }
+                (false, true) => {
+                    "Connection stopped unexpectedly; restarting (unsent message kept)"
+                }
+                (false, false) => "Connection stopped unexpectedly; restarting…",
+            };
+            self.show_toast(msg);
         } else {
             self.worker_state = WorkerState::Stopped;
             self.sync = Some(SyncStatus::Stopped);
-            // Clear any earlier transient toast so the persistent red
-            // `✕ connection stopped  [ Restart ]` pill shows immediately even at 80×24.
-            self.toast = None;
-            self.toast_truncated = false;
-            self.toast_room = None;
+            match (rescue.returned_files, rescue.restored_text) {
+                (true, true) => {
+                    self.show_toast("Connection stopped; attached files and unsent message kept");
+                }
+                (true, false) => {
+                    self.show_toast(
+                        "Connection stopped; attached files were returned to the composer",
+                    );
+                }
+                (false, true) => {
+                    self.show_toast("Connection stopped; your unsent message was kept");
+                }
+                (false, false) => {}
+            }
         }
         self.dirty = true;
     }
@@ -3526,7 +3561,7 @@ impl App {
 
     /// Attaches a newly spawned background Matrix worker after a crash or manual restart.
     /// Keeps `worker_state = WorkerState::Restarting` until `MatrixEvent::LoggedIn` arrives
-    /// so commands are held/refused cleanly during worker startup and never duplicated (`B`).
+    /// so commands are held/refused cleanly during worker startup and never duplicated.
     /// Does not disturb demo mode (`--demo` never calls this).
     pub fn attach_worker(&mut self, handle: MatrixHandle) {
         self.is_demo = false;
@@ -3555,10 +3590,22 @@ impl App {
         std::mem::take(&mut self.worker_restart_requested)
     }
 
-    /// Returns the newly logged-in account ID once so the terminal shell can load and
-    /// flush `pending-drafts.json` only after `LoggedIn`.
+    /// Returns the newly logged-in account ID once while the worker is live so the
+    /// terminal shell can load and flush `pending-drafts.json` only after `LoggedIn`.
+    /// Leaves the request queued if the worker crashed or entered restart backoff before
+    /// the load started.
     #[cfg(not(target_family = "wasm"))]
     pub fn take_pending_drafts_load_user(&mut self) -> Option<String> {
+        if !self.worker_live() {
+            return None;
+        }
+        let wanted = self.pending_drafts_load_user.as_deref()?;
+        if self.user_id.as_deref() != Some(wanted)
+            || self.offline_drafts.is_file_applied_for(wanted)
+        {
+            self.pending_drafts_load_user = None;
+            return None;
+        }
         self.pending_drafts_load_user.take()
     }
 
@@ -3576,8 +3623,8 @@ impl App {
 
     /// Clears all in-flight worker request guards and modal busy flags while preserving
     /// user-visible UI state (`composer`, `drafts`, `rooms`, `active`, `threads`, open
-    /// modals). Returns `true` if any unacknowledged text send was restored.
-    pub(crate) fn clear_in_flight_for_restart(&mut self) -> bool {
+    /// modals). Returns which unsent work (files and/or text) was rescued.
+    pub(crate) fn clear_in_flight_for_restart(&mut self) -> RestartRescue {
         self.saving.clear();
         self.confirm_large = None;
         self.timeline.loading_older = false;
@@ -3589,9 +3636,7 @@ impl App {
         self.pending_jump = None;
         self.pending_date_jump = None;
         self.complete.clear_pending_member_fetch();
-        if self.return_handed_files_on_restart() {
-            self.show_toast("Connection restarted; attached files were returned to the composer");
-        }
+        let returned_files = self.return_handed_files_on_restart();
         let restored_text = self.restore_pending_text_sends_on_restart();
         if self.big_uploads.fail_running_on_restart() {
             self.timeline_rev += 1;
@@ -3705,8 +3750,11 @@ impl App {
                         );
                     }
                 }
-                Modal::Login(_)
-                | Modal::Emoji(_)
+                Modal::Login(form) => {
+                    form.busy = None;
+                    form.browser_url = None;
+                }
+                Modal::Emoji(_)
                 | Modal::Settings(_)
                 | Modal::Verify(_)
                 | Modal::Search(_)
@@ -3727,7 +3775,10 @@ impl App {
                 | Modal::Toast(_) => {}
             }
         }
-        restored_text
+        RestartRescue {
+            returned_files,
+            restored_text,
+        }
     }
 
     /// Re-opens the active room/thread with a fresh generation, flushes any unsent draft,
@@ -3865,6 +3916,7 @@ impl App {
         // The worker stops them with the session.
         self.big_uploads.clear();
         self.drafts.clear();
+        self.offline_drafts.clear_owner_if_empty();
         self.unread = Default::default();
         self.complete.reset_session();
         self.manage = Default::default();
@@ -4395,17 +4447,10 @@ impl App {
             let (send_id, pending_send_record) = if !is_edit {
                 let send_id = self.next_text_send_id;
                 self.next_text_send_id = self.next_text_send_id.wrapping_add(1).max(1);
-                let body = match &outgoing {
-                    Outgoing::Text { plain, .. }
-                    | Outgoing::Emote { plain, .. }
-                    | Outgoing::Notice { plain, .. } => plain.clone(),
-                    Outgoing::Rejected(_) => String::new(),
-                };
                 let record = self.attach_scope().map(|scope| PendingTextSend {
                     send_id,
                     scope,
                     raw: self.composer.text().to_owned(),
-                    body,
                     at: Instant::now(),
                 });
                 (send_id, record)
@@ -6051,6 +6096,8 @@ impl App {
     }
 
     fn submit_login(&mut self, browser: bool) {
+        let connected = self.worker_live();
+        let offline_reason = self.offline_or_demo_reason();
         let Some(Modal::Login(form)) = &mut self.modal else {
             return;
         };
@@ -6061,6 +6108,10 @@ impl App {
             return;
         }
         if !browser && !form.allows_password() {
+            return;
+        }
+        if !connected {
+            form.error = Some(offline_reason.to_owned());
             return;
         }
         form.error = None;
@@ -6103,10 +6154,19 @@ impl App {
     /// login again goes, here only: its token no longer works, so the server cannot be
     /// told.
     fn logout_from_login(&mut self) {
+        let connected = self.worker_live();
+        let offline_reason = self.offline_or_demo_reason();
         let Some(Modal::Login(form)) = &mut self.modal else {
             return;
         };
-        if form.busy.is_some() || !form.ask_logout() {
+        if form.busy.is_some() {
+            return;
+        }
+        if !connected {
+            form.error = Some(offline_reason.to_owned());
+            return;
+        }
+        if !form.ask_logout() {
             return;
         }
         form.logout_offered = false;
@@ -6120,10 +6180,16 @@ impl App {
     /// "Try again" after a start that could not open the saved session: the worker
     /// restores it again (and says again what is in the way, if something still is).
     fn retry_restore(&mut self) {
+        let connected = self.worker_live();
+        let offline_reason = self.offline_or_demo_reason();
         let Some(Modal::Login(form)) = &mut self.modal else {
             return;
         };
         if form.busy.is_some() || !form.can_try_again() {
+            return;
+        }
+        if !connected {
+            form.error = Some(offline_reason.to_owned());
             return;
         }
         form.error = None;
@@ -6540,6 +6606,7 @@ impl App {
         match event {
             MatrixEvent::NeedLogin { reason } => {
                 self.composer.set_selection(None);
+                self.stash_for_session_reset(false);
                 self.reset_session();
                 self.remove_notes_file();
                 // The session ended for good: a login again is a new device.
@@ -6551,6 +6618,7 @@ impl App {
                 // Not the session's end: what it keeps here (the notes on disk, push)
                 // stays for when it opens again.
                 self.composer.set_selection(None);
+                self.stash_for_session_reset(true);
                 self.reset_session();
                 let form = LoginForm::blocked(hold, reason).browser_login(self.browser_login);
                 self.open_modal(Modal::Login(form));
@@ -6561,6 +6629,7 @@ impl App {
                 // The same login goes on after it (the form keeps the account): a
                 // recovery key on screen is shown again then, as it cannot be later.
                 let shown_key = self.take_shown_recovery_key();
+                self.stash_for_session_reset(true);
                 self.reset_session();
                 self.devices.pending_key = shown_key;
                 let form = LoginForm::reauth(target, reason).browser_login(self.browser_login);
@@ -6626,10 +6695,23 @@ impl App {
             MatrixEvent::SessionRestarting => {
                 self.session_restarting = true;
                 self.stash_sent_drafts_for_restart();
-                let restored_text = self.clear_in_flight_for_restart();
+                let rescue = self.clear_in_flight_for_restart();
                 self.sync = Some(SyncStatus::Connecting);
-                if restored_text {
-                    self.show_toast("Connection restarting; your unsent message was kept");
+                match (rescue.returned_files, rescue.restored_text) {
+                    (true, true) => {
+                        self.show_toast(
+                            "Connection restarting; attached files and unsent message were kept",
+                        );
+                    }
+                    (true, false) => {
+                        self.show_toast(
+                            "Connection restarting; attached files were returned to the composer",
+                        );
+                    }
+                    (false, true) => {
+                        self.show_toast("Connection restarting; your unsent message was kept");
+                    }
+                    (false, false) => {}
                 }
                 self.dirty = true;
             }
@@ -6643,10 +6725,26 @@ impl App {
                 self.worker_restarted = false;
                 self.session_restarting = false;
                 self.worker_state = WorkerState::Running;
-                if restarted && !already_cleared && self.clear_in_flight_for_restart() {
-                    self.show_toast(
-                        "Connection restarted; your unsent message was returned to the composer",
-                    );
+                if restarted && !already_cleared {
+                    let rescue = self.clear_in_flight_for_restart();
+                    match (rescue.returned_files, rescue.restored_text) {
+                        (true, true) => {
+                            self.show_toast(
+                                "Connection restarted; attached files and unsent message were kept",
+                            );
+                        }
+                        (true, false) => {
+                            self.show_toast(
+                                "Connection restarted; attached files were returned to the composer",
+                            );
+                        }
+                        (false, true) => {
+                            self.show_toast(
+                                "Connection restarted; your unsent message was returned to the composer",
+                            );
+                        }
+                        (false, false) => {}
+                    }
                 }
                 if matches!(self.modal, Some(Modal::Login(_))) {
                     self.modal = None;
@@ -6663,7 +6761,7 @@ impl App {
                 }
                 self.explicit_logout = false;
                 #[cfg(not(target_family = "wasm"))]
-                if !self.is_demo() {
+                if !self.is_demo() && !self.offline_drafts.is_file_applied_for(&user_id) {
                     self.pending_drafts_load_user = Some(user_id.clone());
                 }
                 self.user_id = Some(user_id);
@@ -6745,7 +6843,6 @@ impl App {
                     let messages = self.place_unread_line(messages, detached.is_some());
                     let messages = self.thread_snapshot(messages, reached_start);
                     let messages = self.with_big_uploads(messages, detached.is_some());
-                    self.acknowledge_pending_text_send(&messages);
                     let same_timeline = self.timeline.generation == Some(generation);
                     self.apply_timeline(messages, same_timeline);
                     self.timeline.generation = Some(generation);
@@ -6873,16 +6970,6 @@ impl App {
                 }
             }
             MatrixEvent::ActionFailed(error) => {
-                if error.starts_with("Could not send")
-                    && let Some(scope) = self.attach_scope()
-                    && let Some(idx) = self
-                        .pending_text_sends
-                        .iter()
-                        .rposition(|entry| entry.scope == scope)
-                {
-                    let entry = self.pending_text_sends.remove(idx);
-                    self.restore_text_send_into_scope(entry.scope, entry.raw);
-                }
                 self.show_toast(error);
             }
             MatrixEvent::Error(error) => {
@@ -8900,28 +8987,6 @@ impl App {
         }
     }
 
-    /// Clears a recently sent text message from `pending_text_sends` if its own body
-    /// appears in the open timeline (fallback for headless tests without a live worker;
-    /// live sessions also receive exact per-`send_id` `MatrixEvent::TextSendOutcome`).
-    fn acknowledge_pending_text_send(&mut self, messages: &[Message]) {
-        let Some(scope) = self.attach_scope() else {
-            return;
-        };
-        if self.pending_text_sends.is_empty() {
-            return;
-        }
-        self.pending_text_sends.retain(|pending| {
-            if pending.scope != scope || pending.body.is_empty() {
-                return true;
-            }
-            !messages
-                .iter()
-                .rev()
-                .take(32)
-                .any(|msg| msg.own && msg.body == pending.body)
-        });
-    }
-
     fn restore_text_send_into_scope(&mut self, scope: attach::Scope, raw: String) -> bool {
         if raw.trim().is_empty() || !self.rooms.iter().any(|r| r.id == scope.0) {
             return false;
@@ -8933,18 +8998,23 @@ impl App {
             } else {
                 self.merge_saved_draft(&scope, &raw, false);
             }
+            self.note_draft();
+            let merged = self.draft_text(&scope);
+            self.persist_restored_draft(scope, merged);
             true
-        } else if let Some(thread_key) = scope.1 {
+        } else if let Some(thread_key) = scope.1.clone() {
             let slot = self
                 .threads
                 .drafts
-                .entry((scope.0, thread_key))
+                .entry((scope.0.clone(), thread_key))
                 .or_default();
             if slot.trim().is_empty() {
                 *slot = raw;
             } else {
                 *slot = format!("{raw}\n\n{slot}");
             }
+            let merged = slot.clone();
+            self.persist_restored_draft(scope, merged);
             true
         } else if let Some(room) = self.rooms.iter_mut().find(|r| r.id == scope.0) {
             if room.draft.trim().is_empty() {
@@ -8952,6 +9022,8 @@ impl App {
             } else {
                 room.draft = format!("{raw}\n\n{}", room.draft);
             }
+            let merged = room.draft.clone();
+            self.persist_restored_draft(scope, merged);
             true
         } else {
             false
@@ -10952,7 +11024,10 @@ mod tests {
 
     #[test]
     fn login_flow() {
-        let (mut app, mut terminal) = drawn();
+        let (handle, _commands) = MatrixHandle::for_test();
+        let mut app = App::new(&Config::default(), PathBuf::new(), Some(handle));
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
         app.rooms.clear();
         app.on_matrix(MatrixEvent::NeedLogin { reason: None });
         redraw(&mut app, &mut terminal);

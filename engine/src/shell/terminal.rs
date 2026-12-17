@@ -1011,9 +1011,60 @@ impl WorkerLoopState {
 /// a hung data directory never stalls startup, login, or quit.
 const PENDING_DRAFTS_IO_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Removes an applied `pending-drafts.json`, falling back to setting it aside if unlink
+/// fails so the same file cannot be re-merged on a subsequent run.
+fn remove_or_set_aside_pending_drafts_sync(path: &std::path::Path) {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            tracing::warn!(
+                why = %crate::logsafe::kind(&err),
+                "could not remove applied pending offline drafts file; setting aside"
+            );
+            let _ = crate::storage::set_aside_path(path, "flushed");
+        }
+    }
+}
+
+/// Applies the result of a bounded `load_pending_drafts_for_user` read to `app`.
+/// Returns `true` when the drafts were handed to a live worker for `user_id` and the
+/// on-disk file should now be removed (or set aside on unlink failure).
+fn apply_loaded_pending_drafts(
+    app: &mut App,
+    user_id: &str,
+    loaded: Result<crate::app::PendingDraftsLoad, ()>,
+) -> bool {
+    match loaded {
+        Ok(crate::app::PendingDraftsLoad::Ready(drafts)) => {
+            app.clear_pending_drafts_file_locked();
+            app.restore_and_flush_pending_drafts(user_id, drafts)
+        }
+        Ok(crate::app::PendingDraftsLoad::Locked) => {
+            app.mark_pending_drafts_file_locked();
+            false
+        }
+        Ok(
+            crate::app::PendingDraftsLoad::Missing
+            | crate::app::PendingDraftsLoad::OtherOwner
+            | crate::app::PendingDraftsLoad::DamagedSetAside,
+        ) => {
+            app.clear_pending_drafts_file_locked();
+            false
+        }
+        Err(()) => {
+            tracing::warn!("timed out or failed reading pending offline drafts");
+            // Prevent a later quit write from overwriting an unreadable/unread file.
+            app.mark_pending_drafts_file_locked();
+            false
+        }
+    }
+}
+
 /// Loads `pending-drafts.json` for a newly `LoggedIn` account, merges and flushes any
 /// matching drafts to the live worker, and removes the file ONLY after flushing succeeds.
 /// Profiles held before `LoggedIn` (including `Blocked { Newer }`) are never touched.
+#[cfg(test)]
 async fn reconcile_pending_drafts_on_login(app: &mut App, path: &std::path::Path) {
     let Some(user_id) = app.take_pending_drafts_load_user() else {
         return;
@@ -1026,31 +1077,19 @@ async fn reconcile_pending_drafts_on_login(app: &mut App, path: &std::path::Path
             crate::app::load_pending_drafts_for_user(&read_path, &owner)
         }),
     )
-    .await;
-    match loaded {
-        Ok(Ok(crate::app::PendingDraftsLoad::Ready(drafts))) => {
-            if app.restore_and_flush_pending_drafts(&user_id, drafts) {
-                let remove_path = path.to_path_buf();
-                let _ = rt::timeout(
-                    PENDING_DRAFTS_IO_TIMEOUT,
-                    tokio::task::spawn_blocking(move || {
-                        let _ = std::fs::remove_file(&remove_path);
-                    }),
-                )
-                .await;
-            }
-        }
-        Ok(Ok(crate::app::PendingDraftsLoad::Locked)) => {
-            app.mark_pending_drafts_file_locked();
-        }
-        Ok(Ok(
-            crate::app::PendingDraftsLoad::Missing
-            | crate::app::PendingDraftsLoad::OtherOwner
-            | crate::app::PendingDraftsLoad::DamagedSetAside,
-        )) => {}
-        Ok(Err(_)) | Err(_) => {
-            tracing::warn!("timed out or failed reading pending offline drafts");
-        }
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .ok_or(());
+    if apply_loaded_pending_drafts(app, &user_id, loaded) {
+        let remove_path = path.to_path_buf();
+        let _ = rt::timeout(
+            PENDING_DRAFTS_IO_TIMEOUT,
+            tokio::task::spawn_blocking(move || {
+                remove_or_set_aside_pending_drafts_sync(&remove_path);
+            }),
+        )
+        .await;
     }
 }
 
@@ -1247,6 +1286,9 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
         drop(tokio::task::spawn_blocking(move || {
             crate::files::remove_leftovers(&downloads);
         }));
+        // Sweep cut-off `pending-drafts.json.<pid>-<n>.new` write halves without
+        // touching `pending-drafts.json` itself (safe for profiles held as newer).
+        crate::storage::remove_written_halves(&paths.pending_drafts_file());
     }
     app.set_audio_dir(paths.audio_dir());
     // The demo keeps no notes in a file, as it writes no settings. Offline drafts from a
@@ -1300,6 +1342,14 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     // starve Tokio's blocking pool (SQLite / `$EDITOR` / image decoding) or runtime shutdown.
     let (fs_news, mut fs_back) = tokio::sync::mpsc::unbounded_channel();
     let fs_runner = fs_runner::FsRunner::new(fs_news);
+    // Asynchronous load/remove tasks for `pending-drafts.json` so a hung data folder
+    // never stalls terminal input or drawing after `LoggedIn`.
+    let (drafts_load_tx, mut drafts_load_rx) = tokio::sync::mpsc::unbounded_channel::<(
+        String,
+        Result<crate::app::PendingDraftsLoad, ()>,
+    )>();
+    let mut drafts_load_in_flight = false;
+    let mut drafts_io_tasks = rt::JoinSet::new();
     // Worker handle, event receiver, `$EDITOR`-held events, and bounded restart budget.
     let mut worker = WorkerLoopState {
         alive: matrix_events.is_some(),
@@ -1322,11 +1372,34 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     let outcome = catching_panic(async {
         while !app.should_quit() {
             if !demo && app.take_pending_drafts_remove_request() {
-                remove_pending_drafts_bounded(&paths.pending_drafts_file()).await;
+                let sweep = paths.pending_drafts_file();
+                drafts_io_tasks.spawn(async move {
+                    remove_pending_drafts_bounded(&sweep).await;
+                });
             }
-            if !demo {
-                reconcile_pending_drafts_on_login(&mut app, &paths.pending_drafts_file()).await;
+            if !demo
+                && !drafts_load_in_flight
+                && let Some(user_id) = app.take_pending_drafts_load_user()
+            {
+                drafts_load_in_flight = true;
+                let read_path = paths.pending_drafts_file();
+                let back = drafts_load_tx.clone();
+                drafts_io_tasks.spawn(async move {
+                    let owner = user_id.clone();
+                    let loaded = rt::timeout(
+                        PENDING_DRAFTS_IO_TIMEOUT,
+                        tokio::task::spawn_blocking(move || {
+                            crate::app::load_pending_drafts_for_user(&read_path, &owner)
+                        }),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .ok_or(());
+                    let _ = back.send((user_id, loaded));
+                });
             }
+            reap_shell_join_set("shell::pending_drafts", &mut drafts_io_tasks);
             if !demo && app.take_worker_restart_request() && !worker.alive {
                 worker.budget.reset();
                 let _ = worker.try_respawn(paths, config.secret_store, &mut app, Instant::now());
@@ -1647,6 +1720,21 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                 Some(update) = record_back.recv() => app.on_recording(update),
                 Some((request, wav)) = wav_back.recv() => app.on_wav_file(request, wav),
                 Some(reply) = fs_back.recv() => app.on_fs_reply(reply),
+                Some((user_id, loaded)) = drafts_load_rx.recv() => {
+                    drafts_load_in_flight = false;
+                    if apply_loaded_pending_drafts(&mut app, &user_id, loaded) {
+                        let remove_path = paths.pending_drafts_file();
+                        drafts_io_tasks.spawn(async move {
+                            let _ = rt::timeout(
+                                PENDING_DRAFTS_IO_TIMEOUT,
+                                tokio::task::spawn_blocking(move || {
+                                    remove_or_set_aside_pending_drafts_sync(&remove_path);
+                                }),
+                            )
+                            .await;
+                        });
+                    }
+                }
                 _ = theme_watch.changed() => app.reload_theme(),
                 scheme = scheme_watch.changed() => app.on_color_scheme(scheme),
                 Some(done) = encoded_images.recv() => app.on_image_encoded(done),
@@ -1701,6 +1789,31 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     drop(conversions);
     // A summary command that still runs is killed as its task is dropped.
     drop(summaries);
+    // If an async `pending-drafts.json` load is still in flight at quit, wait briefly
+    // for it; if it still hasn't finished (e.g. hung data dir), lock the file so the
+    // quit write never overwrites unread drafts.
+    if !demo && drafts_load_in_flight {
+        match rt::timeout(Duration::from_millis(250), drafts_load_rx.recv()).await {
+            Ok(Some((user_id, loaded))) => {
+                if apply_loaded_pending_drafts(&mut app, &user_id, loaded) {
+                    let remove_path = paths.pending_drafts_file();
+                    let _ = rt::timeout(
+                        PENDING_DRAFTS_IO_TIMEOUT,
+                        tokio::task::spawn_blocking(move || {
+                            remove_or_set_aside_pending_drafts_sync(&remove_path);
+                        }),
+                    )
+                    .await;
+                }
+            }
+            _ => app.mark_pending_drafts_file_locked(),
+        }
+    }
+    let _ = rt::timeout(Duration::from_millis(500), async {
+        while drafts_io_tasks.join_next().await.is_some() {}
+    })
+    .await;
+    drop(drafts_io_tasks);
     // Let the worker finish handing any queued files to the send queue and stop
     // syncing cleanly, while `app` stays alive so temporary voice and picture files
     // stay on disk until the worker has read them. Also wait (bounded) for any dying
@@ -1717,6 +1830,11 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     crate::transcode::remove_leftovers(&paths.video_dir());
     crate::clipboard::remove_leftovers(&paths.compose_dir());
     crate::editor::remove_leftovers(&paths.compose_dir());
+    if !demo {
+        // Sweep cut-off `pending-drafts.json.<pid>-<n>.new` write halves without
+        // touching `pending-drafts.json` itself (safe for profiles held as newer).
+        crate::storage::remove_written_halves(&paths.pending_drafts_file());
+    }
     outcome
 }
 
@@ -3542,6 +3660,80 @@ mod tests {
             "quit wait on stuck dying Client must remain bounded"
         );
         drop(stuck_client);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_drafts_timeout_locks_file_and_startup_sweeps_written_halves() {
+        use super::{App, Config};
+        use crate::matrix::{MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
+
+        let dir = std::env::temp_dir().join(format!(
+            "matrix-rat-drafts-timeout-halves-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("pending-drafts.json");
+        let half = dir.join("pending-drafts.json.99999-0.new");
+        std::fs::write(&file, b"existing-unread").unwrap();
+        std::fs::write(&half, b"half-written-secret").unwrap();
+
+        // Startup sweep removes cut-off `.new` halves while leaving `pending-drafts.json` alone.
+        crate::storage::remove_written_halves(&file);
+        assert!(
+            !half.exists(),
+            "cut-off write half must be swept at startup"
+        );
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            b"existing-unread",
+            "startup sweep must leave pending-drafts.json untouched"
+        );
+
+        // Timed-out load marks the file locked so quit will NOT overwrite unread drafts.
+        let (h, _c) = MatrixHandle::for_test();
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(h),
+            crate::theme::ColorScheme::Dark,
+        );
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        app.on_matrix(MatrixEvent::Rooms(vec![RoomSummary {
+            id: "!a:x".to_owned(),
+            name: "Room A".to_owned(),
+            category: RoomCategory::Room,
+            notifications: 0,
+            preview: None,
+            server_notifications: 0,
+            mention: false,
+            mentions: 0,
+            unread: false,
+            marked_unread: false,
+            avatar: None,
+            alias: None,
+            direct: false,
+            muted: false,
+            encrypted: true,
+            call_participants: 0,
+            lineage: Default::default(),
+        }]));
+        assert!(!super::apply_loaded_pending_drafts(
+            &mut app,
+            "@alice:x",
+            Err(())
+        ));
+        app.on_worker_crashed(false);
+        app.composer.set_text("new offline text");
+        assert!(
+            app.take_unsaved_drafts_for_quit().is_none(),
+            "timed-out read must lock file so quit never overwrites unread drafts"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

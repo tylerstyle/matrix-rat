@@ -1166,6 +1166,7 @@ mod tests {
             Some(handle),
             crate::theme::ColorScheme::Dark,
         );
+        app.screen = ratatui::layout::Rect::new(0, 0, 100, 30);
         app.on_matrix(MatrixEvent::LoggedIn {
             user_id: "@alice:x".to_owned(),
         });
@@ -1356,6 +1357,7 @@ mod tests {
             Some(handle),
             crate::theme::ColorScheme::Dark,
         );
+        app.screen = ratatui::layout::Rect::new(0, 0, 100, 30);
         app.on_matrix(MatrixEvent::LoggedIn {
             user_id: "@alice:x".to_owned(),
         });
@@ -1596,14 +1598,14 @@ mod tests {
         }
     }
 
-    /// An unacknowledged text send in flight when the worker crashes is
-    /// restored into the composer; once echoed in the timeline it is cleared and never
-    /// spuriously reappears on a later crash.
+    /// An unacknowledged text send in flight when the worker crashes is restored into the
+    /// composer; only an exact `TextSendOutcome` clears it (an unrelated own message with
+    /// the same body in `Timeline` does NOT prematurely clear a new pending send).
     #[test]
-    fn mid_send_worker_crash_restores_unacknowledged_text_only_until_echoed() {
+    fn mid_send_worker_crash_restores_unacknowledged_text_only_until_outcome() {
         use crate::action::Action;
         use crate::config::Config;
-        use crate::matrix::{MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
+        use crate::matrix::{MatrixCmd, MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
         use crate::model::{ItemRef, Message, SendState};
 
         let (handle, _cmds) = MatrixHandle::for_test();
@@ -1614,6 +1616,7 @@ mod tests {
             Some(handle),
             crate::theme::ColorScheme::Dark,
         );
+        app.screen = ratatui::layout::Rect::new(0, 0, 100, 30);
         app.on_matrix(MatrixEvent::LoggedIn {
             user_id: "@alice:x".to_owned(),
         });
@@ -1637,7 +1640,7 @@ mod tests {
             lineage: Default::default(),
         }]));
 
-        // 1. Send message -> worker crashes before any timeline echo -> text returns to composer.
+        // 1. Send message -> worker crashes before outcome -> text returns to composer.
         app.composer.set_text("message sent right before panic");
         app.perform(Action::Send);
         assert!(app.composer.is_empty());
@@ -1648,38 +1651,61 @@ mod tests {
             "unacknowledged text send must return to composer on worker crash"
         );
 
-        // 2. Reconnect, send again, receive timeline echo -> crash later does NOT re-add it.
-        let (handle2, _cmds2) = MatrixHandle::for_test();
+        // 2. An older own message with identical body in Timeline must NOT clear a new send.
+        let (handle2, mut cmds2) = MatrixHandle::for_test();
         app.attach_worker(handle2);
         app.on_matrix(MatrixEvent::LoggedIn {
             user_id: "@alice:x".to_owned(),
         });
-        app.composer.set_text("echoed message");
+        app.composer.set_text("ok");
         app.perform(Action::Send);
+        let mut send_id = 0;
+        while let Ok(cmd) = cmds2.try_recv() {
+            if let MatrixCmd::Send { send_id: id, .. } = cmd {
+                send_id = id;
+            }
+        }
+        assert_ne!(send_id, 0);
         assert!(app.composer.is_empty());
         let timeline_gen = app.generation;
         app.on_matrix(MatrixEvent::Timeline {
             room_id: "!a:x".to_owned(),
             generation: timeline_gen,
             messages: vec![Message {
-                id: "$m1".to_owned(),
-                item: Some(ItemRef::Event("$m1".to_owned())),
+                id: "$older".to_owned(),
+                item: Some(ItemRef::Event("$older".to_owned())),
                 sender: "Alice".to_owned(),
                 own: true,
                 state: SendState::Sent,
-                body: "echoed message".to_owned(),
+                body: "ok".to_owned(),
                 ..Message::default()
             }],
             reached_start: true,
             detached: None,
         });
+        // An unrelated sticker ActionFailed must NOT falsely restore pending text either.
+        app.on_matrix(MatrixEvent::ActionFailed(
+            "Could not send sticker: rejected".to_owned(),
+        ));
+        assert!(
+            app.composer.is_empty(),
+            "unrelated ActionFailed must not restore in-flight text send"
+        );
+        // Once the exact TextSendOutcome arrives, a later crash does NOT re-add it.
+        app.on_matrix(MatrixEvent::TextSendOutcome {
+            send_id,
+            error: None,
+        });
         app.on_worker_crashed(true);
         assert!(
             app.composer.is_empty(),
-            "echoed message must NOT spuriously return to composer on a later crash"
+            "acknowledged message must NOT spuriously return to composer on a later crash"
         );
     }
 
+    /// Verifies in-memory `OfflineDrafts` survives `NeedReauth` and quit before login
+    /// (the real terminal shell defers reading `pending-drafts.json` until `LoggedIn`,
+    /// which is covered by the shell lifecycle test in `shell::terminal`).
     #[test]
     fn restored_offline_drafts_survive_need_reauth_and_quit_before_logged_in() {
         use crate::config::Config;
@@ -1987,6 +2013,7 @@ mod tests {
             Some(handle),
             crate::theme::ColorScheme::Dark,
         );
+        app.screen = ratatui::layout::Rect::new(0, 0, 100, 30);
         app.on_matrix(MatrixEvent::LoggedIn {
             user_id: "@alice:x".to_owned(),
         });
@@ -2315,6 +2342,639 @@ mod tests {
                 && app.composer.text().contains("second rapid msg"),
             "both rapid unacknowledged sends must be restored: {:?}",
             app.composer.text()
+        );
+    }
+
+    /// Restoring a text send into a non-open room persists it: to `pending-drafts.json`
+    /// on quit if the worker crashed, or via `SaveDraft` immediately if the worker is live.
+    #[test]
+    fn restored_background_text_send_persists_on_crash_quit_and_live_error() {
+        use crate::action::Action;
+        use crate::config::Config;
+        use crate::matrix::{MatrixCmd, MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
+
+        let make_rooms = || {
+            vec![
+                RoomSummary {
+                    id: "!a:x".to_owned(),
+                    name: "Room A".to_owned(),
+                    category: RoomCategory::Room,
+                    notifications: 0,
+                    preview: None,
+                    server_notifications: 0,
+                    mention: false,
+                    mentions: 0,
+                    unread: false,
+                    marked_unread: false,
+                    avatar: None,
+                    alias: None,
+                    direct: false,
+                    muted: false,
+                    encrypted: true,
+                    call_participants: 0,
+                    lineage: Default::default(),
+                },
+                RoomSummary {
+                    id: "!b:x".to_owned(),
+                    name: "Room B".to_owned(),
+                    category: RoomCategory::Room,
+                    notifications: 0,
+                    preview: None,
+                    server_notifications: 0,
+                    mention: false,
+                    mentions: 0,
+                    unread: false,
+                    marked_unread: false,
+                    avatar: None,
+                    alias: None,
+                    direct: false,
+                    muted: false,
+                    encrypted: true,
+                    call_participants: 0,
+                    lineage: Default::default(),
+                },
+            ]
+        };
+
+        // 1. Send in A, switch to B, crash, quit -> quit payload holds A's text (not "").
+        let (h1, _c1) = MatrixHandle::for_test();
+        let mut app1 = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(h1),
+            crate::theme::ColorScheme::Dark,
+        );
+        app1.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        app1.on_matrix(MatrixEvent::Rooms(make_rooms()));
+        app1.composer.set_text("important message in A");
+        app1.perform(Action::Send);
+        app1.show_room(1);
+        app1.on_worker_crashed(false);
+        assert!(
+            app1.toast
+                .as_ref()
+                .is_some_and(|(t, _)| t.contains("unsent message was kept")),
+            "stopped crash must still tell the user when unsent text was kept: {:?}",
+            app1.toast
+        );
+        let payload = app1
+            .take_unsaved_drafts_for_quit()
+            .expect("restored background draft must be written on quit");
+        assert!(
+            payload
+                .drafts
+                .iter()
+                .any(|d| d.room_id == "!a:x" && d.text == "important message in A"),
+            "quit drafts must contain A's restored text, got {:?}",
+            payload.drafts
+        );
+
+        // 2. Send in A, switch to B, error outcome while live -> SaveDraft(A, text) sent.
+        let (h2, mut c2) = MatrixHandle::for_test();
+        let mut app2 = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(h2),
+            crate::theme::ColorScheme::Dark,
+        );
+        app2.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        app2.on_matrix(MatrixEvent::Rooms(make_rooms()));
+        while c2.try_recv().is_ok() {}
+        app2.composer.set_text("live failed text in A");
+        app2.perform(Action::Send);
+        let mut send_id = 0;
+        while let Ok(cmd) = c2.try_recv() {
+            if let MatrixCmd::Send { send_id: id, .. } = cmd {
+                send_id = id;
+            }
+        }
+        app2.show_room(1);
+        while c2.try_recv().is_ok() {}
+        app2.on_matrix(MatrixEvent::TextSendOutcome {
+            send_id,
+            error: Some("Could not send: forbidden".to_owned()),
+        });
+        let mut saved = Vec::new();
+        while let Ok(cmd) = c2.try_recv() {
+            if let MatrixCmd::SaveDraft { room_id, text } = cmd {
+                saved.push((room_id, text));
+            }
+        }
+        assert!(
+            saved
+                .iter()
+                .any(|(r, t)| r == "!a:x" && t == "live failed text in A"),
+            "live error restore into background room must emit SaveDraft: {saved:?}"
+        );
+    }
+
+    /// After account A's offline drafts flush, switching accounts via `NeedLogin` ->
+    /// `LoggedIn` as account B lets B record and persist its own offline drafts on crash.
+    #[test]
+    fn offline_drafts_owner_resets_across_account_switch() {
+        use crate::config::Config;
+        use crate::matrix::{MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
+
+        let make_room = |id: &str| {
+            vec![RoomSummary {
+                id: id.to_owned(),
+                name: "Room".to_owned(),
+                category: RoomCategory::Room,
+                notifications: 0,
+                preview: None,
+                server_notifications: 0,
+                mention: false,
+                mentions: 0,
+                unread: false,
+                marked_unread: false,
+                avatar: None,
+                alias: None,
+                direct: false,
+                muted: false,
+                encrypted: true,
+                call_participants: 0,
+                lineage: Default::default(),
+            }]
+        };
+
+        let (h1, _c1) = MatrixHandle::for_test();
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(h1),
+            crate::theme::ColorScheme::Dark,
+        );
+        // Account A crashes, edits offline, reconnects and flushes.
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        app.on_matrix(MatrixEvent::Rooms(make_room("!a:x")));
+        app.on_worker_crashed(true);
+        app.composer.set_text("alice draft");
+        app.save_draft();
+        let (h2, _c2) = MatrixHandle::for_test();
+        app.attach_worker(h2);
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        // Session ends for good -> user logs in as Bob.
+        app.composer.take();
+        app.save_draft();
+        app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@bob:x".to_owned(),
+        });
+        app.on_matrix(MatrixEvent::Rooms(make_room("!b:x")));
+        app.on_worker_crashed(false);
+        app.composer.set_text("bob offline draft");
+        let payload = app
+            .take_unsaved_drafts_for_quit()
+            .expect("Bob's offline draft must be persisted after account switch");
+        assert_eq!(payload.owner, "@bob:x");
+        assert_eq!(payload.drafts.len(), 1);
+        assert_eq!(payload.drafts[0].room_id, "!b:x");
+        assert_eq!(payload.drafts[0].text, "bob offline draft");
+    }
+
+    /// A `pending-drafts.json` load arriving when the worker is not live (e.g. `LoggedIn`
+    /// and `WorkerCrashed` in the same batch) merges nothing; after an offline edit and
+    /// respawn `LoggedIn`, only the newer text is kept and the file is never applied twice.
+    #[test]
+    fn pending_drafts_file_never_merges_while_down_or_twice_in_one_run() {
+        use crate::config::Config;
+        use crate::matrix::{MatrixCmd, MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
+
+        let make_room = || {
+            vec![RoomSummary {
+                id: "!b:x".to_owned(),
+                name: "Room B".to_owned(),
+                category: RoomCategory::Room,
+                notifications: 0,
+                preview: None,
+                server_notifications: 0,
+                mention: false,
+                mentions: 0,
+                unread: false,
+                marked_unread: false,
+                avatar: None,
+                alias: None,
+                direct: false,
+                muted: false,
+                encrypted: true,
+                call_participants: 0,
+                lineage: Default::default(),
+            }]
+        };
+        let on_disk = vec![crate::app::drafts::PendingDraft {
+            room_id: "!b:x".to_owned(),
+            thread: None,
+            text: "old disk draft".to_owned(),
+        }];
+
+        let (h1, _c1) = MatrixHandle::for_test();
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(h1),
+            crate::theme::ColorScheme::Dark,
+        );
+        // LoggedIn and WorkerCrashed arrive in one drained batch.
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        app.on_matrix(MatrixEvent::Rooms(make_room()));
+        app.on_worker_crashed(true);
+        // Taking load user while worker is down returns None, and even a direct call to
+        // restore_and_flush_pending_drafts must refuse without merging.
+        assert!(app.take_pending_drafts_load_user().is_none());
+        assert!(!app.restore_and_flush_pending_drafts("@alice:x", on_disk.clone()));
+
+        // User edits room B during the outage.
+        app.composer.set_text("newer offline edit");
+        app.save_draft();
+
+        // Respawn + LoggedIn flushes the newer edit once, then applies the disk file
+        // without overwriting newer offline edits, and never applies the file a second time.
+        let (h2, mut c2) = MatrixHandle::for_test();
+        app.attach_worker(h2);
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        assert!(app.restore_and_flush_pending_drafts("@alice:x", on_disk.clone()));
+        assert_eq!(app.composer.text(), "newer offline edit");
+        let mut saves = Vec::new();
+        while let Ok(cmd) = c2.try_recv() {
+            if let MatrixCmd::SaveDraft { room_id, text } = cmd {
+                saves.push((room_id, text));
+            }
+        }
+        assert_eq!(
+            saves,
+            vec![("!b:x".to_owned(), "newer offline edit".to_owned())],
+            "only the newer draft must be sent; stale disk draft must not overwrite it"
+        );
+        // A second LoggedIn (e.g. if unlink failed) must not schedule or merge the file again.
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        assert!(app.take_pending_drafts_load_user().is_none());
+        assert!(!app.restore_and_flush_pending_drafts("@alice:x", on_disk));
+        assert_eq!(app.composer.text(), "newer offline edit");
+    }
+
+    /// Older session `SaveDraft`s (> 10 s before crash) are kept in memory for reconnect
+    /// re-sync only and are NEVER written in plain text to `pending-drafts.json` on quit,
+    /// whereas recent saves and offline edits ARE written.
+    #[test]
+    fn old_session_drafts_stay_out_of_plaintext_quit_file_but_recent_and_offline_persist() {
+        use std::time::Duration;
+
+        use crate::config::Config;
+        use crate::matrix::{MatrixCmd, MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
+
+        let room = |id: &str| RoomSummary {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            category: RoomCategory::Room,
+            notifications: 0,
+            preview: None,
+            server_notifications: 0,
+            mention: false,
+            mentions: 0,
+            unread: false,
+            marked_unread: false,
+            avatar: None,
+            alias: None,
+            direct: false,
+            muted: false,
+            encrypted: true,
+            call_participants: 0,
+            lineage: Default::default(),
+        };
+
+        // 1. Quit while down: old draft excluded, recent + offline edit included.
+        let (h1, _c1) = MatrixHandle::for_test();
+        let mut app1 = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(h1),
+            crate::theme::ColorScheme::Dark,
+        );
+        app1.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        app1.on_matrix(MatrixEvent::Rooms(vec![
+            room("!old:x"),
+            room("!recent:x"),
+            room("!offline:x"),
+        ]));
+        app1.composer.set_text("old saved draft");
+        app1.save_draft();
+        app1.age_sent_draft_for_test("!old:x", Duration::from_secs(60));
+        app1.show_room(1);
+        app1.composer.set_text("just saved draft");
+        app1.save_draft();
+        app1.on_worker_crashed(false);
+        app1.show_room(2);
+        app1.composer.set_text("edited offline");
+        let payload = app1
+            .take_unsaved_drafts_for_quit()
+            .expect("recent and offline drafts must persist");
+        let ids: Vec<&str> = payload.drafts.iter().map(|d| d.room_id.as_str()).collect();
+        assert!(
+            !ids.contains(&"!old:x"),
+            "old session draft must NOT land in plaintext quit file: {ids:?}"
+        );
+        assert!(ids.contains(&"!recent:x"));
+        assert!(ids.contains(&"!offline:x"));
+
+        // 2. Reconnect without quit: old draft is still re-sent in memory.
+        let (h2, _c2) = MatrixHandle::for_test();
+        let mut app2 = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(h2),
+            crate::theme::ColorScheme::Dark,
+        );
+        app2.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        app2.on_matrix(MatrixEvent::Rooms(vec![room("!old:x")]));
+        app2.composer.set_text("old saved draft");
+        app2.save_draft();
+        app2.age_sent_draft_for_test("!old:x", Duration::from_secs(60));
+        app2.on_worker_crashed(true);
+        let (h3, mut c3) = MatrixHandle::for_test();
+        app2.attach_worker(h3);
+        app2.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        let mut resent = Vec::new();
+        while let Ok(cmd) = c3.try_recv() {
+            if let MatrixCmd::SaveDraft { room_id, text } = cmd {
+                resent.push((room_id, text));
+            }
+        }
+        assert!(
+            resent
+                .iter()
+                .any(|(r, t)| r == "!old:x" && t == "old saved draft"),
+            "reconnect must still re-send old draft from memory: {resent:?}"
+        );
+    }
+
+    /// `NeedReauth` stashes unsaved open composer text (typed before the 3 s idle save)
+    /// into `offline_drafts` so quitting before reauth still persists it.
+    #[test]
+    fn need_reauth_stashes_unsaved_open_composer_draft_before_reset() {
+        use crate::config::Config;
+        use crate::matrix::{
+            MatrixEvent, MatrixHandle, ReauthKind, ReauthTarget, RoomCategory, RoomSummary,
+        };
+
+        let (handle, _cmds) = MatrixHandle::for_test();
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(handle),
+            crate::theme::ColorScheme::Dark,
+        );
+        app.screen = ratatui::layout::Rect::new(0, 0, 100, 30);
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        app.on_matrix(MatrixEvent::Rooms(vec![RoomSummary {
+            id: "!a:x".to_owned(),
+            name: "Room A".to_owned(),
+            category: RoomCategory::Room,
+            notifications: 0,
+            preview: None,
+            server_notifications: 0,
+            mention: false,
+            mentions: 0,
+            unread: false,
+            marked_unread: false,
+            avatar: None,
+            alias: None,
+            direct: false,
+            muted: false,
+            encrypted: true,
+            call_participants: 0,
+            lineage: Default::default(),
+        }]));
+        // Type text without waiting for IDLE or calling save_draft().
+        app.composer.set_text("typed two seconds before reauth");
+        app.on_matrix(MatrixEvent::NeedReauth {
+            target: ReauthTarget {
+                homeserver: "https://example.org".into(),
+                user_id: "@alice:x".into(),
+                device_id: "DEV1".into(),
+                kind: ReauthKind::Password,
+                client_id: None,
+            },
+            reason: "expired".into(),
+        });
+        assert!(app.composer.is_empty());
+        let payload = app
+            .take_unsaved_drafts_for_quit()
+            .expect("unsaved composer text before NeedReauth must survive reset");
+        assert_eq!(payload.owner, "@alice:x");
+        assert_eq!(payload.drafts.len(), 1);
+        assert_eq!(payload.drafts[0].text, "typed two seconds before reauth");
+    }
+
+    /// While the worker is down, the Login modal refuses submit/logout/retry without
+    /// consuming the password, and `clear_in_flight_for_restart` clears busy + browser_url.
+    #[test]
+    fn login_form_refuses_while_worker_down_and_clears_busy_on_restart() {
+        use crate::action::Action;
+        use crate::config::Config;
+        use crate::matrix::{MatrixEvent, MatrixHandle, ReauthKind, ReauthTarget};
+        use crate::modal::{LoginForm, Modal};
+
+        let (handle, _cmds) = MatrixHandle::for_test();
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(handle),
+            crate::theme::ColorScheme::Dark,
+        );
+        app.screen = ratatui::layout::Rect::new(0, 0, 100, 30);
+        app.on_matrix(MatrixEvent::NeedReauth {
+            target: ReauthTarget {
+                homeserver: "https://example.org".into(),
+                user_id: "@alice:x".into(),
+                device_id: "DEV1".into(),
+                kind: ReauthKind::Password,
+                client_id: None,
+            },
+            reason: "expired".into(),
+        });
+        if let Some(Modal::Login(form)) = &mut app.modal {
+            form.busy = Some("Waiting for your browser…".to_owned());
+            form.browser_url = Some("https://auth.example.org/login".to_owned());
+            form.password.insert("keep-this-pw");
+        }
+        // Crash clears busy + browser_url on Modal::Login.
+        app.on_worker_crashed(false);
+        if let Some(Modal::Login(form)) = &app.modal {
+            assert!(form.busy.is_none(), "crash must clear Login form busy");
+            assert!(
+                form.browser_url.is_none(),
+                "crash must clear Login form browser_url"
+            );
+        } else {
+            panic!("expected Login modal");
+        }
+        // Submit password while worker is down -> refused, password kept, error shown.
+        app.perform(Action::LoginSubmit);
+        if let Some(Modal::Login(form)) = &app.modal {
+            assert!(form.busy.is_none());
+            assert_eq!(form.password.as_str(), "keep-this-pw");
+            assert!(
+                form.error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("Not connected")),
+                "expected offline error, got {:?}",
+                form.error
+            );
+        } else {
+            panic!("expected Login modal");
+        }
+        // Logout from Login while worker is down -> refused without clearing account data.
+        app.perform(Action::LoginLogout);
+        assert!(!app.explicit_logout);
+        if let Some(Modal::Login(form)) = &app.modal {
+            assert!(form.busy.is_none());
+            assert!(
+                form.error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("Not connected"))
+            );
+        } else {
+            panic!("expected Login modal");
+        }
+        // RetryRestore on Blocked login form while down -> refused.
+        app.open_modal(Modal::Login(LoginForm::blocked(
+            crate::matrix::Hold::Keyring,
+            "busy".into(),
+        )));
+        app.perform(Action::LoginRetry);
+        if let Some(Modal::Login(form)) = &app.modal {
+            assert!(form.busy.is_none());
+            assert!(
+                form.error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("Not connected"))
+            );
+        } else {
+            panic!("expected Login modal");
+        }
+    }
+
+    /// While disconnected with older history still unloaded, viewer `←` and find-bar
+    /// `Enter` dig show the offline reason instead of claiming there are no older items.
+    #[test]
+    fn viewer_and_search_dig_show_offline_reason_when_worker_down() {
+        use crate::action::{Action, Pane};
+        use crate::config::Config;
+        use crate::images::testing::remote_image;
+        use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
+        use crate::matrix::{MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
+        use crate::modal::Modal;
+        use crate::model::{ItemRef, Message};
+
+        let key = |code: KeyCode| InputEvent::Key(KeyEvent::new(code, KeyModifiers::NONE));
+
+        let (handle, _cmds) = MatrixHandle::for_test();
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(handle),
+            crate::theme::ColorScheme::Dark,
+        );
+        app.screen = ratatui::layout::Rect::new(0, 0, 100, 30);
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        app.on_matrix(MatrixEvent::Rooms(vec![RoomSummary {
+            id: "!a:x".to_owned(),
+            name: "Room A".to_owned(),
+            category: RoomCategory::Room,
+            notifications: 0,
+            preview: None,
+            server_notifications: 0,
+            mention: false,
+            mentions: 0,
+            unread: false,
+            marked_unread: false,
+            avatar: None,
+            alias: None,
+            direct: false,
+            muted: false,
+            encrypted: true,
+            call_participants: 0,
+            lineage: Default::default(),
+        }]));
+        let generation = app.generation;
+        app.on_matrix(MatrixEvent::Timeline {
+            room_id: "!a:x".to_owned(),
+            generation,
+            messages: vec![Message {
+                id: "$img".to_owned(),
+                item: Some(ItemRef::Event("$img".to_owned())),
+                sender: "Alice".to_owned(),
+                body: "cat.png".to_owned(),
+                image: Some(remote_image("mxc://x/pic", Some((100, 100)))),
+                ..Message::default()
+            }],
+            reached_start: false,
+            detached: None,
+        });
+        app.on_worker_crashed(false);
+
+        // 1. Find-bar Enter dig while disconnected -> offline reason (not "no older matches").
+        app.perform(Action::Search);
+        if let Some(Modal::Search(bar)) = &mut app.modal {
+            bar.query.insert("needle");
+        }
+        app.on_event(key(KeyCode::Enter));
+        if let Some(Modal::Search(bar)) = &app.modal {
+            assert!(
+                bar.note.is_some_and(|n| n.contains("Not connected")),
+                "find-bar dig while down must show offline reason, got {:?}",
+                bar.note
+            );
+        } else {
+            panic!("expected Search modal");
+        }
+        app.modal = None;
+
+        // 2. Viewer older-picture step while disconnected -> offline reason.
+        app.perform(Action::Focus(Pane::Timeline));
+        app.timeline.selected = Some(0);
+        app.on_event(key(KeyCode::Char('o')));
+        assert!(app.images.viewer_open(), "picture viewer should open");
+        app.on_event(key(KeyCode::Left));
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|(t, _)| t.contains("Not connected")),
+            "viewer dig while down must show offline reason, got {:?}",
+            app.toast
         );
     }
 }

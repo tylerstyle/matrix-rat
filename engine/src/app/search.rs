@@ -259,10 +259,13 @@ impl App {
 
     /// Asks for older history to look in, or says why not.
     fn search_dig(&mut self, rounds: u8) {
-        let can_load = self.worker_live()
-            && !self.timeline.reached_start
-            && self.room().is_some_and(|room| !room.is_pending());
-        let note = if !can_load {
+        let has_older =
+            !self.timeline.reached_start && self.room().is_some_and(|room| !room.is_pending());
+        let offline = !self.is_demo() && !self.worker_live() && has_older;
+        let can_load = self.worker_live() && has_older;
+        let note = if offline {
+            Some(self.offline_or_demo_reason())
+        } else if !can_load {
             Some("no older matches")
         } else if rounds == 0 {
             Some("nothing found further back · Enter keeps looking")

@@ -516,7 +516,7 @@ pub(crate) fn write_whole(path: &Path, bytes: &[u8], readers: Readers) -> io::Re
 #[cfg(not(target_family = "wasm"))]
 /// Removes what [`write_whole`] left of `file` when it was cut short
 /// (`<name>.<pid>-<n>.new`). Best effort.
-fn remove_written_halves(file: &Path) {
+pub(crate) fn remove_written_halves(file: &Path) {
     let (Some(dir), Some(name)) = (file.parent(), file.file_name().and_then(|n| n.to_str())) else {
         return;
     };

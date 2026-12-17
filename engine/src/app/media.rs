@@ -905,6 +905,10 @@ impl App {
     fn viewer_dig(&mut self, rounds: u8, dir: DigDir, from_load: bool) {
         let can_load = self.viewer_can_paginate_older();
         if !can_load {
+            let offline = !self.is_demo()
+                && !self.worker_live()
+                && !self.timeline.reached_start
+                && self.room().is_some_and(|room| !room.is_pending());
             let has_newer = dir == DigDir::NewerFromRoot && self.has_newer_loaded_picture();
             if let Some(tv) = self.timeline_viewer.as_mut() {
                 tv.digging = 0;
@@ -912,9 +916,18 @@ impl App {
                 tv.dig_tail = from_load;
             }
             match dir {
-                DigDir::Older => self.show_toast(VIEWER_NO_OLDER),
+                DigDir::Older => {
+                    let msg = if offline {
+                        self.offline_or_demo_reason()
+                    } else {
+                        VIEWER_NO_OLDER
+                    };
+                    self.show_toast(msg);
+                }
                 DigDir::NewerFromRoot if !has_newer => {
-                    let msg = if self.timeline.detached && !self.timeline.reached_end {
+                    let msg = if offline {
+                        self.offline_or_demo_reason()
+                    } else if self.timeline.detached && !self.timeline.reached_end {
                         VIEWER_NO_NEWER_LOADED
                     } else {
                         VIEWER_NO_NEWER

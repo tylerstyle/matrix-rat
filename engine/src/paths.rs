@@ -156,8 +156,7 @@ impl Paths {
     }
 
     /// Private (`0600`) fallback file storing unsent drafts if the user quits while the
-    /// background Matrix worker is down. Loaded and removed on
-    /// the next start.
+    /// background Matrix worker is down. Loaded after login and removed once flushed.
     pub fn pending_drafts_file(&self) -> PathBuf {
         self.data_dir.join("pending-drafts.json")
     }
