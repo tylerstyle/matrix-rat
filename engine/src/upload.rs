@@ -412,14 +412,15 @@ pub fn prepare_source(source: &Source, limit: Option<u64>) -> Result<Prepared, S
     }
 }
 
-/// [`prepare_source`] with open/chunk-read/decode progress callbacks for disk paths.
+/// [`prepare_source`] with open/chunk-read/decode progress callbacks for disk paths, each
+/// answering whether to go on.
 #[cfg(not(target_family = "wasm"))]
 pub fn prepare_source_with_progress(
     source: &Source,
     limit: Option<u64>,
-    on_opened: impl FnMut(),
-    on_progress: impl FnMut(usize),
-    on_decoding: impl FnMut(),
+    on_opened: impl FnMut() -> bool,
+    on_progress: impl FnMut(usize) -> bool,
+    on_decoding: impl FnMut() -> bool,
 ) -> Result<Prepared, String> {
     match source {
         Source::Path(path) => {
@@ -429,15 +430,16 @@ pub fn prepare_source_with_progress(
     }
 }
 
-/// [`prepare_source_as`] with open/chunk-read/decode progress callbacks for disk paths.
+/// [`prepare_source_as`] with open/chunk-read/decode progress callbacks for disk paths,
+/// each answering whether to go on.
 #[cfg(not(target_family = "wasm"))]
 pub fn prepare_source_as_with_progress(
     source: &Source,
     name: String,
     limit: Option<u64>,
-    on_opened: impl FnMut(),
-    on_progress: impl FnMut(usize),
-    on_decoding: impl FnMut(),
+    on_opened: impl FnMut() -> bool,
+    on_progress: impl FnMut(usize) -> bool,
+    on_decoding: impl FnMut() -> bool,
 ) -> Result<Prepared, String> {
     match source {
         Source::Path(path) => {

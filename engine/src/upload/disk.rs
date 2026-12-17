@@ -369,13 +369,15 @@ pub fn prepare(path: &Path, limit: Option<u64>) -> Result<Prepared, String> {
 }
 
 /// [`prepare`] reporting open/metadata completion, chunk read progress, and decoding
-/// phase transitions so the worker runner can separate open hangs from slow reads.
+/// phase transitions so the worker runner can separate open hangs from slow reads. Each
+/// report answers whether to go on; on `false` the read stops (see
+/// [`prepare_as_with_progress`]).
 pub fn prepare_with_progress(
     path: &Path,
     limit: Option<u64>,
-    on_opened: impl FnMut(),
-    on_progress: impl FnMut(usize),
-    on_decoding: impl FnMut(),
+    on_opened: impl FnMut() -> bool,
+    on_progress: impl FnMut(usize) -> bool,
+    on_decoding: impl FnMut() -> bool,
 ) -> Result<Prepared, String> {
     prepare_as_with_progress(
         path,
@@ -390,23 +392,28 @@ pub fn prepare_with_progress(
 /// [`prepare`] for a file that is called `name` whatever its path says: what cannot
 /// be sent is then reported under that name.
 pub fn prepare_as(path: &Path, name: String, limit: Option<u64>) -> Result<Prepared, String> {
-    prepare_as_with_progress(path, name, limit, || {}, |_| {}, || {})
+    prepare_as_with_progress(path, name, limit, || true, |_| true, || true)
 }
 
 /// Chunked [`prepare_as`] reporting `on_opened` after `open` + `metadata` succeed,
-/// `on_progress(n)` after each chunk read, and `on_decoding` right before decoding.
+/// `on_progress(n)` after each chunk read, and `on_decoding` right before decoding. Each
+/// answers whether the read is still wanted: on `false` (whoever waited for it gave up)
+/// it stops there, so a read given up on frees its thread at its next chunk instead of
+/// reading on to the end of the file.
 pub fn prepare_as_with_progress(
     path: &Path,
     name: String,
     limit: Option<u64>,
-    mut on_opened: impl FnMut(),
-    mut on_progress: impl FnMut(usize),
-    mut on_decoding: impl FnMut(),
+    mut on_opened: impl FnMut() -> bool,
+    mut on_progress: impl FnMut(usize) -> bool,
+    mut on_decoding: impl FnMut() -> bool,
 ) -> Result<Prepared, String> {
     let file = open(path).map_err(|err| unreadable(&name, &err))?;
     // Asked of the open file, so it is the very thing that gets read.
     let meta = file.metadata().map_err(|err| unreadable(&name, &err))?;
-    on_opened();
+    if !on_opened() {
+        return Err(stopped(&name));
+    }
     if meta.is_dir() {
         return Err(format!("{name} is a folder; only files can be sent"));
     }
@@ -421,13 +428,15 @@ pub fn prepare_as_with_progress(
     let cap = usize::try_from(meta.len().min(most)).unwrap_or(0);
     let mut bytes = Vec::with_capacity(cap);
     let mut reader = file.take(most.saturating_add(1));
-    let mut chunk = [0u8; 64 * 1024];
+    let mut chunk = vec![0u8; crate::user_fs::READ_CHUNK_BYTES];
     loop {
         match reader.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
                 bytes.extend_from_slice(&chunk[..n]);
-                on_progress(n);
+                if !on_progress(n) {
+                    return Err(stopped(&name));
+                }
             }
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(err) => return Err(unreadable(&name, &err)),
@@ -436,8 +445,15 @@ pub fn prepare_as_with_progress(
     if let Some(reason) = too_large(&name, bytes.len() as u64, limit) {
         return Err(reason);
     }
-    on_decoding();
+    if !on_decoding() {
+        return Err(stopped(&name));
+    }
     Ok(prepared(name, bytes, None, None, Small::Decode))
+}
+
+/// Why a read stopped half-way: whoever waited for it gave up (and told the user why).
+fn stopped(name: &str) -> String {
+    format!("Stopped reading {name}")
 }
 
 #[cfg(test)]
@@ -812,5 +828,87 @@ mod tests {
             multi,
             vec![PathBuf::from("/mnt/nas/a.jpg"), PathBuf::from("/tmp/b.jpg"),]
         );
+    }
+
+    /// The reader a worker read runs reports the file open, each chunk and the decode in
+    /// that order, and stops where a report says the read is no longer wanted.
+    #[test]
+    fn the_reader_reports_open_chunks_and_decode_in_order_and_stops_when_told() {
+        #[derive(Debug, PartialEq)]
+        enum Seen {
+            Opened,
+            Bytes(usize),
+            Decoding,
+        }
+        let scratch = Scratch::new("reader");
+        let chunk = crate::user_fs::READ_CHUNK_BYTES;
+        let path = scratch.file("clip.bin", &vec![7u8; 2 * chunk + 100]);
+
+        let seen = std::cell::RefCell::new(Vec::new());
+        let prepared = prepare_as_with_progress(
+            &path,
+            "clip.bin".to_owned(),
+            None,
+            || {
+                seen.borrow_mut().push(Seen::Opened);
+                true
+            },
+            |n| {
+                seen.borrow_mut().push(Seen::Bytes(n));
+                true
+            },
+            || {
+                seen.borrow_mut().push(Seen::Decoding);
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(prepared.bytes.len(), 2 * chunk + 100);
+        assert_eq!(
+            seen.take(),
+            vec![
+                Seen::Opened,
+                Seen::Bytes(chunk),
+                Seen::Bytes(chunk),
+                Seen::Bytes(100),
+                Seen::Decoding
+            ]
+        );
+
+        // Told to stop after the first chunk: nothing more is read or decoded.
+        let stopped = prepare_as_with_progress(
+            &path,
+            "clip.bin".to_owned(),
+            None,
+            || {
+                seen.borrow_mut().push(Seen::Opened);
+                true
+            },
+            |n| {
+                seen.borrow_mut().push(Seen::Bytes(n));
+                false
+            },
+            || {
+                seen.borrow_mut().push(Seen::Decoding);
+                true
+            },
+        );
+        assert!(stopped.is_err());
+        assert_eq!(seen.take(), vec![Seen::Opened, Seen::Bytes(chunk)]);
+
+        // Told to stop once open: nothing is read.
+        let stopped = prepare_as_with_progress(
+            &path,
+            "clip.bin".to_owned(),
+            None,
+            || false,
+            |n| {
+                seen.borrow_mut().push(Seen::Bytes(n));
+                true
+            },
+            || true,
+        );
+        assert!(stopped.is_err());
+        assert!(seen.take().is_empty());
     }
 }

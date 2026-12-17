@@ -19,13 +19,16 @@
 //!    worker's user-path reads (`matrix/upload.rs` and `matrix/people.rs`), separating a
 //!    short open/metadata hang timeout (the only phase that marks a mount hung) from a
 //!    progress-based chunk-read idle bound and decode bound so slow-but-moving reads of
-//!    large files on healthy network mounts succeed.
+//!    large files on healthy network mounts succeed. A read the waiter gave up on is
+//!    told to stop ([`ReadProgress`] returns `false`), so it frees its slot at its next
+//!    chunk instead of reading on to the end of the file.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 #[cfg(unix)]
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -40,7 +43,14 @@ pub(crate) const MAX_WORKER_USER_FS: usize = 4;
 /// Maximum symlink hops followed by [`resolve_symlinks_bounded`].
 const MAX_SYMLINK_HOPS: usize = 16;
 
-/// Progress threshold (4 KiB) that resets the chunk-read idle timer while reading a file.
+/// Size of one chunk a worker read asks for (`upload::prepare_as_with_progress`). One
+/// `read()` of a file on a network mount returns once the whole chunk has arrived (or the
+/// file ends), so the idle bound below is in effect "one 64 KiB chunk every 30 s".
+pub(crate) const READ_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Progress (4 KiB) that resets the chunk-read idle timer. Reads ask for
+/// [`READ_CHUNK_BYTES`] at a time, so in practice every chunk that arrives resets it, and
+/// a read that returns less than this (the file's end) is followed by its end at once.
 pub(crate) const MIN_READ_PROGRESS_BYTES: usize = 4 * 1024;
 
 /// Parsed entry from Linux `/proc/self/mountinfo`.
@@ -67,7 +77,8 @@ pub(crate) struct ReadBounds {
 
 impl ReadBounds {
     /// Bounds for uploading a user file from disk (`matrix/upload.rs`): 5 s open/stat
-    /// hang check, 30 s idle timeout per 4 KiB read, 30 min total ceiling, 30 s decode.
+    /// hang check; then one 64 KiB chunk every 30 s at least (about 2.2 KB/s), and the
+    /// whole file within 30 min (about 55 KB/s for a 100 MB file); 30 s to decode.
     pub(crate) const fn for_upload() -> Self {
         Self {
             open_timeout: Duration::from_secs(5),
@@ -79,8 +90,8 @@ impl ReadBounds {
     }
 
     /// Bounds for reading and decoding an avatar image from disk (`matrix/people.rs`):
-    /// 5 s open/stat hang check, 30 s idle timeout per 4 KiB read, 10 min total ceiling,
-    /// 15 s image decode bound.
+    /// 5 s open/stat hang check; then one 64 KiB chunk every 30 s at least, and the whole
+    /// file within 10 min; 15 s to decode the picture.
     pub(crate) const fn for_avatar() -> Self {
         Self {
             open_timeout: Duration::from_secs(5),
@@ -100,18 +111,21 @@ enum ProgressEvent {
 }
 
 /// Progress handle passed to worker file-read closures running on detached OS threads.
+/// Each report answers whether the read is still wanted: `false` once the waiter gave up
+/// on it (it timed out, or a restart dropped it), and the reader then stops.
 #[derive(Clone)]
 pub(crate) struct ReadProgress {
     tx: UnboundedSender<ProgressEvent>,
     state: Arc<Mutex<WorkerFsState>>,
     token: u64,
+    cancel: Arc<AtomicBool>,
 }
 
 impl ReadProgress {
     /// Marks that `open` + `metadata` succeeded on the mount (mount is answering; future
     /// read/decode stalls will report [`UserPathError::SlowRead`] without marking the
-    /// mount hung).
-    pub(crate) fn opened(&self) {
+    /// mount hung). Whether to read on.
+    pub(crate) fn opened(&self) -> bool {
         {
             let mut guard = lock_or_recover(&self.state);
             if let Some(entry) = guard.active.get_mut(&self.token) {
@@ -119,18 +133,27 @@ impl ReadProgress {
             }
         }
         let _ = self.tx.send(ProgressEvent::Opened);
+        !self.cancelled()
     }
 
-    /// Records `count` bytes read from the open file.
-    pub(crate) fn bytes(&self, count: usize) {
+    /// Records `count` bytes read from the open file. Whether to read on.
+    pub(crate) fn bytes(&self, count: usize) -> bool {
         if count > 0 {
             let _ = self.tx.send(ProgressEvent::Bytes(count));
         }
+        !self.cancelled()
     }
 
     /// Marks that reading finished and post-read decoding (thumbnail/avatar) has begun.
-    pub(crate) fn decoding(&self) {
+    /// Whether to decode.
+    pub(crate) fn decoding(&self) -> bool {
         let _ = self.tx.send(ProgressEvent::Decoding);
+        !self.cancelled()
+    }
+
+    /// Whether the waiter gave up on this read.
+    pub(crate) fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Acquire)
     }
 }
 
@@ -141,8 +164,11 @@ pub(crate) enum UserPathError {
     Hung,
     /// Open/metadata timed out (its mount/folder is now marked hung until the thread exits).
     TimedOut,
-    /// Bytes arrived after open, then reading or decoding stalled past its progress bound.
+    /// Bytes arrived after open, then reading stalled past its progress bound (or the
+    /// same file's earlier read, given up on, is still stuck).
     SlowRead,
+    /// The file was read, and decoding it ran past its bound.
+    SlowDecode,
     /// All detached worker user-path slots are currently busy with other slow reads.
     Busy,
     /// The detached thread panicked or could not be spawned.
@@ -156,6 +182,7 @@ impl UserPathError {
                 "The disk with that file did not answer (a network mount?)."
             }
             Self::SlowRead => "Reading that file is too slow.",
+            Self::SlowDecode => "That picture took too long to decode.",
             Self::Busy => "Too many slow file reads are waiting; try again shortly.",
             Self::Failed => "Could not read that file.",
         }
@@ -418,9 +445,14 @@ pub(crate) fn resolve_mount_keys(paths: &[PathBuf], mounts: &[MountEntry]) -> Ve
 
 struct WorkerActiveEntry {
     key: PathBuf,
+    /// The path asked for, as typed (lexically normalised): a retry of the same file is
+    /// refused while an earlier read of it that was given up on is still stuck.
+    path: PathBuf,
     open_deadline: Instant,
     opened: bool,
     hung: bool,
+    /// Set once the waiter gave up on this read; the reader stops at its next step.
+    cancel: Arc<AtomicBool>,
 }
 
 impl WorkerActiveEntry {
@@ -461,6 +493,7 @@ impl WorkerFsRunner {
         let now = Instant::now();
         let open_deadline = now + bounds.open_timeout;
         let total_deadline = now + bounds.max_total;
+        let cancel = Arc::new(AtomicBool::new(false));
         let token = {
             let mut guard = lock_or_recover(&self.state);
             let key = resolve_mount_key(&path, &guard.mounts);
@@ -470,6 +503,14 @@ impl WorkerFsRunner {
                 .any(|entry| entry.is_hung(now) && entry.key == key)
             {
                 return Err(UserPathError::Hung);
+            }
+            let lexical = normalize_lexical(&path);
+            if guard
+                .active
+                .values()
+                .any(|entry| entry.path == lexical && entry.cancel.load(Ordering::Acquire))
+            {
+                return Err(UserPathError::SlowRead);
             }
             if guard.in_flight >= self.max_in_flight {
                 return Err(UserPathError::Busy);
@@ -485,9 +526,11 @@ impl WorkerFsRunner {
                 token,
                 WorkerActiveEntry {
                     key,
+                    path: lexical,
                     open_deadline,
                     opened: false,
                     hung: false,
+                    cancel: Arc::clone(&cancel),
                 },
             );
             token
@@ -505,13 +548,14 @@ impl WorkerFsRunner {
             }
         }
 
-        // If the async waiter is aborted (session restart/respawn) while the OS thread is
-        // still stuck before `opened`, flag the entry hung immediately so retries on the
-        // same dead mount do not claim additional slots (and clear automatically if the
-        // thread exits on a healthy disk).
+        // If the async waiter is dropped (session restart/respawn) before it has an
+        // answer, the read is told to stop; and if its OS thread is still stuck before
+        // `opened`, the entry is flagged hung at once so retries on the same dead mount do
+        // not claim additional slots (it clears when the thread exits).
         struct WaiterGuard {
             state: Arc<Mutex<WorkerFsState>>,
             token: u64,
+            cancel: Arc<AtomicBool>,
             done: bool,
         }
         impl Drop for WaiterGuard {
@@ -519,6 +563,7 @@ impl WorkerFsRunner {
                 if self.done {
                     return;
                 }
+                self.cancel.store(true, Ordering::Release);
                 let mut guard = lock_or_recover(&self.state);
                 if let Some(entry) = guard.active.get_mut(&self.token)
                     && !entry.opened
@@ -536,6 +581,7 @@ impl WorkerFsRunner {
             tx: progress_tx,
             state: Arc::clone(&state),
             token,
+            cancel: Arc::clone(&cancel),
         };
         let spawn = std::thread::Builder::new()
             .name("matrix-rat-user-fs".to_owned())
@@ -585,6 +631,7 @@ impl WorkerFsRunner {
         let mut waiter = WaiterGuard {
             state: Arc::clone(&self.state),
             token,
+            cancel: Arc::clone(&cancel),
             done: false,
         };
 
@@ -660,20 +707,34 @@ impl WorkerFsRunner {
                     }
                 }
                 () = crate::rt::sleep_until(deadline) => {
+                    if matches!(phase, Phase::Opening { .. }) {
+                        let mut guard = lock_or_recover(&self.state);
+                        let opened = guard.active.get(&token).is_some_and(|entry| entry.opened);
+                        if opened {
+                            // `opened()` ran just before the deadline and its event is
+                            // still on its way: the mount answered, so the read goes on
+                            // under its progress bound instead of marking the mount hung.
+                            drop(guard);
+                            phase = Phase::Reading {
+                                idle_deadline: (Instant::now() + bounds.idle_timeout)
+                                    .min(total_deadline),
+                                bytes_since_reset: 0,
+                            };
+                            continue;
+                        }
+                        if let Some(entry) = guard.active.get_mut(&token) {
+                            entry.hung = true;
+                        }
+                    }
                     waiter.done = true;
-                    return match phase {
-                        Phase::Opening { .. } => {
-                            let mut guard = lock_or_recover(&self.state);
-                            if let Some(entry) = guard.active.get_mut(&token) {
-                                entry.hung = true;
-                            }
-                            Err(UserPathError::TimedOut)
-                        }
-                        Phase::Reading { .. } | Phase::Decoding { .. } => {
-                            // Mount answered open+metadata; do NOT mark the mount hung.
-                            Err(UserPathError::SlowRead)
-                        }
-                    };
+                    // Given up on: the reader stops at its next step and frees its slot.
+                    cancel.store(true, Ordering::Release);
+                    return Err(match phase {
+                        Phase::Opening { .. } => UserPathError::TimedOut,
+                        // The mount answered open+metadata; it is not marked hung.
+                        Phase::Reading { .. } => UserPathError::SlowRead,
+                        Phase::Decoding { .. } => UserPathError::SlowDecode,
+                    });
                 }
             }
         }
@@ -839,24 +900,26 @@ mod tests {
     async fn progress_read_succeeds_past_open_and_idle_bounds_while_stalled_read_does_not_mark_mount_hung()
      {
         let runner = Arc::new(WorkerFsRunner::new(MAX_WORKER_USER_FS));
+        // Steps of a third of the idle bound: an oversleep of a loaded test machine
+        // (up to 200 ms) does not make a moving read look stalled.
         let bounds = ReadBounds {
-            open_timeout: Duration::from_millis(40),
-            idle_timeout: Duration::from_millis(60),
+            open_timeout: Duration::from_millis(200),
+            idle_timeout: Duration::from_millis(300),
             min_progress_bytes: 4096,
-            max_total: Duration::from_secs(5),
-            decode_timeout: Duration::from_millis(120),
+            max_total: Duration::from_secs(10),
+            decode_timeout: Duration::from_millis(600),
         };
 
-        // 1. Slow-but-moving read that exceeds BOTH open_timeout (40 ms) AND a single
-        //    idle_timeout (60 ms) by advancing >= 4 KiB per chunk succeeds cleanly!
+        // 1. Slow-but-moving read that exceeds BOTH open_timeout (200 ms) AND a single
+        //    idle_timeout (300 ms) by advancing >= 4 KiB per chunk succeeds cleanly!
         let ok = runner
             .run_with_progress(
                 PathBuf::from("/mnt/slow-share/video.mp4"),
                 bounds,
                 |progress| {
                     progress.opened();
-                    for _ in 0..4 {
-                        std::thread::sleep(Duration::from_millis(30));
+                    for _ in 0..5 {
+                        std::thread::sleep(Duration::from_millis(100));
                         progress.bytes(4096);
                     }
                     progress.decoding();
@@ -906,6 +969,88 @@ mod tests {
         tokio::task::spawn_blocking(move || r_wait.wait())
             .await
             .unwrap();
+        wait_until_idle(&runner).await;
+    }
+
+    async fn wait_until_idle(runner: &WorkerFsRunner) {
+        for _ in 0..200 {
+            if lock_or_recover(&runner.state).in_flight == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(lock_or_recover(&runner.state).in_flight, 0);
+    }
+
+    fn quick_bounds() -> ReadBounds {
+        ReadBounds {
+            open_timeout: Duration::from_millis(30),
+            idle_timeout: Duration::from_millis(80),
+            min_progress_bytes: 4096,
+            max_total: Duration::from_secs(5),
+            decode_timeout: Duration::from_millis(80),
+        }
+    }
+
+    /// A read the waiter gave up on ("too slow") is told to stop: it ends at its next
+    /// chunk and frees its slot, instead of reading on to the end of the file. While it
+    /// is still stuck, a retry of the same file is refused rather than given a second
+    /// slot.
+    #[tokio::test]
+    async fn a_read_given_up_on_stops_at_its_next_chunk_and_frees_its_slot() {
+        let runner = Arc::new(WorkerFsRunner::new(MAX_WORKER_USER_FS));
+        let bounds = quick_bounds();
+        let stalled = Arc::new(Barrier::new(2));
+        let in_read = Arc::clone(&stalled);
+        let chunks_after = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&chunks_after);
+        let err = runner
+            .run_with_progress(
+                PathBuf::from("/mnt/slow-cancel/big.mp4"),
+                bounds,
+                move |progress| {
+                    progress.opened();
+                    progress.bytes(4096);
+                    // One read that takes longer than the idle bound.
+                    in_read.wait();
+                    // A reader as `upload::prepare_as_with_progress` is: it stops once a
+                    // chunk's report says the read is no longer wanted; else up to 400
+                    // more chunks of 5 ms (2 s).
+                    for _ in 0..400 {
+                        std::thread::sleep(Duration::from_millis(5));
+                        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if !progress.bytes(4096) {
+                            break;
+                        }
+                    }
+                    0usize
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, UserPathError::SlowRead);
+
+        // The same file again, while that read is still stuck: refused, no new thread.
+        let again = runner
+            .run_with_progress(
+                PathBuf::from("/mnt/slow-cancel/big.mp4"),
+                bounds,
+                |progress| {
+                    progress.opened();
+                    1usize
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(again, UserPathError::SlowRead);
+        assert_eq!(lock_or_recover(&runner.state).spawned_threads, 1);
+
+        // Its read returns: the reader stops at once and its slot is free well within
+        // the 2 s it would take to read on.
+        let let_go = Arc::clone(&stalled);
+        tokio::task::spawn_blocking(move || let_go.wait())
+            .await
+            .unwrap();
         for _ in 0..50 {
             if lock_or_recover(&runner.state).in_flight == 0 {
                 break;
@@ -913,6 +1058,130 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(lock_or_recover(&runner.state).in_flight, 0);
+        assert_eq!(chunks_after.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A read whose waiter is dropped after the file opened (a session restart) is told
+    /// to stop as well.
+    #[tokio::test]
+    async fn a_read_whose_waiter_is_dropped_after_open_is_told_to_stop() {
+        let runner = Arc::new(WorkerFsRunner::new(MAX_WORKER_USER_FS));
+        let bounds = ReadBounds {
+            idle_timeout: Duration::from_secs(10),
+            ..quick_bounds()
+        };
+        let reading = Arc::new(Barrier::new(2));
+        let in_read = Arc::clone(&reading);
+        let (told_tx, told_rx) = std::sync::mpsc::channel();
+        let for_task = Arc::clone(&runner);
+        let task = tokio::spawn(async move {
+            for_task
+                .run_with_progress(
+                    PathBuf::from("/mnt/restart-cancel/clip.mp4"),
+                    bounds,
+                    move |progress| {
+                        progress.opened();
+                        in_read.wait();
+                        // Wait (bounded) for the stop, as a reader between chunks would.
+                        for _ in 0..200 {
+                            if progress.cancelled() {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        let _ = told_tx.send(progress.cancelled());
+                        0usize
+                    },
+                )
+                .await
+        });
+        let at_read = Arc::clone(&reading);
+        tokio::task::spawn_blocking(move || at_read.wait())
+            .await
+            .unwrap();
+        task.abort();
+        let _ = task.await;
+        let told =
+            tokio::task::spawn_blocking(move || told_rx.recv_timeout(Duration::from_secs(3)))
+                .await
+                .unwrap()
+                .expect("the reader ends");
+        assert!(told, "the reader is told to stop once its waiter is gone");
+        wait_until_idle(&runner).await;
+    }
+
+    /// `opened()` that lands just before the open deadline, its event still on its way
+    /// when the timer fires, never marks the mount hung: the read goes on under its
+    /// progress bound.
+    #[tokio::test]
+    async fn an_open_that_succeeds_as_the_open_bound_runs_out_never_marks_the_mount_hung() {
+        let runner = Arc::new(WorkerFsRunner::new(MAX_WORKER_USER_FS));
+        let bounds = quick_bounds();
+        let release = Arc::new(Barrier::new(2));
+        let r = Arc::clone(&release);
+        let err = runner
+            .run_with_progress(
+                PathBuf::from("/mnt/race-share/a.bin"),
+                bounds,
+                move |progress| {
+                    // The window between `opened()` setting the flag and its event being
+                    // sent, held open: the flag is set, no event comes.
+                    if let Some(entry) = lock_or_recover(&progress.state)
+                        .active
+                        .get_mut(&progress.token)
+                    {
+                        entry.opened = true;
+                    }
+                    r.wait();
+                    0usize
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, UserPathError::SlowRead);
+        // Another file on that mount still runs.
+        let ok = runner
+            .run_with_progress(PathBuf::from("/mnt/race-share/b.bin"), bounds, |progress| {
+                progress.opened();
+                5usize
+            })
+            .await
+            .expect("the mount answered: it is not hung");
+        assert_eq!(ok, 5);
+        let r_wait = Arc::clone(&release);
+        tokio::task::spawn_blocking(move || r_wait.wait())
+            .await
+            .unwrap();
+        wait_until_idle(&runner).await;
+    }
+
+    /// A decode that runs over its bound is told as such, not as a slow read.
+    #[tokio::test]
+    async fn a_decode_past_its_bound_is_told_as_too_long_to_decode() {
+        let runner = Arc::new(WorkerFsRunner::new(MAX_WORKER_USER_FS));
+        let release = Arc::new(Barrier::new(2));
+        let r = Arc::clone(&release);
+        let err = runner
+            .run_with_progress(
+                PathBuf::from("/mnt/decode-share/huge.png"),
+                quick_bounds(),
+                move |progress| {
+                    progress.opened();
+                    progress.bytes(4096);
+                    progress.decoding();
+                    r.wait();
+                    0usize
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, UserPathError::SlowDecode);
+        assert_eq!(err.user_message(), "That picture took too long to decode.");
+        let r_wait = Arc::clone(&release);
+        tokio::task::spawn_blocking(move || r_wait.wait())
+            .await
+            .unwrap();
+        wait_until_idle(&runner).await;
     }
 
     #[tokio::test]
