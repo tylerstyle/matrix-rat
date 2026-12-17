@@ -830,6 +830,14 @@ There is no command that lists or removes profiles; a profile is its two folders
   seconds to save and end (then kills it), and ends after it, as with an editor that
   ended by itself. If you kill matrix-rat outright (`kill -9`), the temporary folder stays
   behind and is removed at the next start (one in the system's temporary folder is not).
+- **Drafts kept while disconnected**: unsent message drafts are normally kept inside the
+  profile's encrypted store. If the background connection stops and you quit before it
+  reconnects, unsent drafts edited while disconnected are written to `pending-drafts.json`
+  in the profile's data folder, readable by you only (mode 0600), **as plain text outside
+  the encrypted store**, until that account reconnects and hands them back to the
+  encrypted store. A damaged file is put aside next to it (`pending-drafts.json.damaged`);
+  a file written by a newer matrix-rat or belonging to another account is left untouched,
+  and logging out removes it along with anything set aside or half-written.
 - **Pasting a picture** (`Alt-I`, or "Paste picture from clipboard" in the command
   palette): a terminal pastes only text, so matrix-rat asks the desktop's clipboard tool
   for the picture: `wl-paste` from **wl-clipboard** on Wayland, else `xclip` on X11

@@ -1070,6 +1070,7 @@ pub async fn clear_with<K: KeyringBackend>(
         let _ = std::fs::remove_dir_all(files.store_dir());
         let _ = std::fs::remove_file(format_file(&files));
         let _ = std::fs::remove_dir_all(files.search_dir());
+        crate::storage::remove_with_siblings(&files.pending_drafts_file());
         // What the stores that stay name is theirs; one whose session file cannot be
         // read may name any entry.
         let staying: Vec<Option<Saved>> = set_aside_paths(disk, &files)
@@ -3886,6 +3887,29 @@ mod tests {
         let cache = crate::matrix::cache::of(&client).expect("an event cache");
         assert!(cache.back_pagination_queue().is_some());
         assert!(close_stores(client, &paths.store_dir()).await);
+        let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn logout_removes_pending_drafts_and_half_written_temp_files() {
+        let paths = temp_paths("logout-clears-pending-drafts");
+        paths.create_dirs().unwrap();
+        let drafts = paths.pending_drafts_file();
+        let damaged = paths.data_dir.join("pending-drafts.json.damaged");
+        let half = paths.data_dir.join("pending-drafts.json.4242-0.new");
+        std::fs::write(&drafts, b"{}").unwrap();
+        std::fs::write(&damaged, b"bad").unwrap();
+        std::fs::write(&half, b"partial").unwrap();
+
+        let keyring = TestKeyring::default();
+        clear_with(&paths, None, &keyring).await;
+
+        assert!(!drafts.exists(), "logout must remove pending-drafts.json");
+        assert!(!damaged.exists(), "logout must remove set-aside drafts");
+        assert!(
+            !half.exists(),
+            "logout must remove half-written temp drafts"
+        );
         let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
     }
 }

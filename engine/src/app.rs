@@ -59,7 +59,7 @@ mod voice;
 pub use attach::AttachState;
 pub(crate) use attach::Scope;
 #[cfg(not(target_family = "wasm"))]
-pub use drafts::{read_and_remove_pending_drafts, write_pending_drafts};
+pub use drafts::{PendingDraftsLoad, load_pending_drafts_for_user, write_pending_drafts};
 #[cfg(not(target_family = "wasm"))]
 pub use fs_query::{FsKindKey, FsQuery, FsReply};
 pub(crate) use media::ViewerNav;
@@ -926,6 +926,20 @@ pub struct App {
     pub(crate) big_uploads: big_upload::BigUploads,
     /// What of the unsent text is in the store, to have it back after a restart.
     drafts: drafts::Drafts,
+    /// Offline drafts held outside `Drafts` so session resets (`NeedReauth`, `NeedLogin`,
+    /// `Blocked`) never drop unsent text; only explicit user logout clears them.
+    offline_drafts: drafts::OfflineDrafts,
+    /// True only after an explicit user logout (cleared on the next `LoggedIn`); unlike
+    /// `logged_out`, this stays false across `NeedReauth`/`NeedLogin`/`Blocked`.
+    explicit_logout: bool,
+    /// Account ID waiting for the terminal shell to load and flush `pending-drafts.json`
+    /// once `LoggedIn` arrives (so the file is never touched before `LoggedIn`).
+    #[cfg(not(target_family = "wasm"))]
+    pending_drafts_load_user: Option<String>,
+    /// Set on explicit logout so the terminal shell removes `pending-drafts.json` and any
+    /// set-aside or half-written siblings immediately.
+    #[cfg(not(target_family = "wasm"))]
+    pending_drafts_remove_requested: bool,
     /// The "new" line of the open room, and rooms marked as unread by hand.
     unread: unread::Unread,
     /// Composer completions and tracked mentions/room links.
@@ -1068,6 +1082,8 @@ impl std::fmt::Debug for App {
             .field("spaces", &self.spaces.len())
             .field("space", &self.space_at)
             .field("logged_out", &self.logged_out)
+            .field("explicit_logout", &self.explicit_logout)
+            .field("offline_drafts", &self.offline_drafts)
             .field("saving", &self.saving.len())
             .field("saved", &self.saved.len())
             .field("color_scheme", &self.color_scheme)
@@ -1432,6 +1448,12 @@ impl App {
             attach: Default::default(),
             big_uploads: Default::default(),
             drafts: Default::default(),
+            offline_drafts: Default::default(),
+            explicit_logout: false,
+            #[cfg(not(target_family = "wasm"))]
+            pending_drafts_load_user: None,
+            #[cfg(not(target_family = "wasm"))]
+            pending_drafts_remove_requested: false,
             unread: Default::default(),
             complete: Default::default(),
             manage: Default::default(),
@@ -3169,6 +3191,13 @@ impl App {
             tracing::warn!(why = %crate::logsafe::kind_any(&err), "could not remove recent emoji");
         }
         self.recent_emoji = Default::default();
+        self.offline_drafts.clear();
+        self.explicit_logout = true;
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.pending_drafts_load_user = None;
+            self.pending_drafts_remove_requested = true;
+        }
         self.remove_all_notes();
         self.pending_pastes.clear();
         // This device's subscription goes with the account (the worker removes its
@@ -3437,16 +3466,19 @@ impl App {
     }
 
     pub(crate) fn worker_can_restart(&self) -> bool {
-        self.worker_state != WorkerState::Running && !self.platform.is_browser()
+        self.worker_state == WorkerState::Stopped
+            && self.matrix.is_none()
+            && !self.platform.is_browser()
     }
 
     /// Called by the terminal shell when the background Matrix worker dies unexpectedly
     /// (`MatrixEvent::WorkerCrashed` or unexpected event-channel EOF). Drops the dead
     /// handle, clears every in-flight guard/spinner, preserves drafts/composer/rooms/active
-    /// room, and surfaces either restarting or persistent fail-visible stopped state (`A4-1`).
+    /// room, and surfaces either restarting or persistent fail-visible stopped state.
     pub fn on_worker_crashed(&mut self, auto_restarting: bool) {
         self.matrix = None;
         self.session_restarting = false;
+        self.stash_sent_drafts_for_restart();
         self.clear_in_flight_for_restart();
         self.worker_restarted = true;
         self.worker_restart_requested = false;
@@ -3457,16 +3489,21 @@ impl App {
         } else {
             self.worker_state = WorkerState::Stopped;
             self.sync = Some(SyncStatus::Stopped);
-            self.show_toast("Connection stopped unexpectedly");
+            // Clear any earlier transient toast so the persistent red
+            // `✕ connection stopped  [ Restart ]` pill shows immediately even at 80×24.
+            self.toast = None;
+            self.toast_truncated = false;
+            self.toast_room = None;
         }
         self.dirty = true;
     }
 
     /// Transitions the live app directly to `Stopped` with an explicit manual-restart
-    /// notice (used when the previous `Client` did not drop within the respawn fence, `H2`).
+    /// notice (used when the previous `Client` did not drop within the respawn fence).
     pub fn on_worker_stopped_with(&mut self, toast: &str) {
         self.matrix = None;
         self.session_restarting = false;
+        self.stash_sent_drafts_for_restart();
         self.clear_in_flight_for_restart();
         self.worker_restarted = true;
         self.worker_restart_requested = false;
@@ -3505,6 +3542,20 @@ impl App {
     /// Returns `true` once when the user clicked `[ Restart ]` or ran `Restart connection`.
     pub fn take_worker_restart_request(&mut self) -> bool {
         std::mem::take(&mut self.worker_restart_requested)
+    }
+
+    /// Returns the newly logged-in account ID once so the terminal shell can load and
+    /// flush `pending-drafts.json` only after `LoggedIn`.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn take_pending_drafts_load_user(&mut self) -> Option<String> {
+        self.pending_drafts_load_user.take()
+    }
+
+    /// Returns `true` once after explicit logout so the terminal shell removes
+    /// `pending-drafts.json` and any set-aside or half-written siblings.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn take_pending_drafts_remove_request(&mut self) -> bool {
+        std::mem::take(&mut self.pending_drafts_remove_requested)
     }
 
     /// Current live `search_history` toggle, used when respawning a crashed worker.
@@ -3777,6 +3828,16 @@ impl App {
         self.shown_notices.clear();
         self.row_cache = None;
         self.session_restarting = false;
+        if self.matrix.is_some() {
+            // A respawned worker that landed on login/reauth/blocked is running and
+            // awaiting user input, not still restarting.
+            self.worker_state = WorkerState::Running;
+            self.worker_restarted = false;
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.pending_drafts_load_user = None;
+        }
         self.fs_queries.clear_all();
         self.saving.clear();
         self.saved.clear();
@@ -6540,6 +6601,7 @@ impl App {
             ),
             MatrixEvent::SessionRestarting => {
                 self.session_restarting = true;
+                self.stash_sent_drafts_for_restart();
                 self.clear_in_flight_for_restart();
                 self.sync = Some(SyncStatus::Connecting);
                 self.dirty = true;
@@ -6549,7 +6611,7 @@ impl App {
                 let restarted = !first_login || self.worker_restarted || self.session_restarting;
                 // Only clear in-flight work here if neither `on_worker_crashed` nor
                 // `SessionRestarting` already ran it (prevents duplicating handed files
-                // or falsely failing running work, `Pass A finding B`).
+                // or falsely failing running work).
                 let already_cleared = self.worker_restarted || self.session_restarting;
                 self.worker_restarted = false;
                 self.session_restarting = false;
@@ -6569,6 +6631,11 @@ impl App {
                         self.recent_emoji = crate::emoji::RecentEmoji::for_owner(&user_id);
                     }
                     self.load_notes(&user_id);
+                }
+                self.explicit_logout = false;
+                #[cfg(not(target_family = "wasm"))]
+                if !self.is_demo() {
+                    self.pending_drafts_load_user = Some(user_id.clone());
                 }
                 self.user_id = Some(user_id);
                 self.send_matrix(MatrixCmd::Previews(self.room_previews));

@@ -307,12 +307,12 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     let rows = rows_of(&columns);
     let keybar_visible = app.key_bar_visible();
     // Tight: the overlay may cover the status line too, for one more row of keys, unless
-    // a Reload offer (an update's, or the sync's) needs the status line visible and
-    // clickable.
+    // a Reload offer (an update's, or the sync's) or a stopped-worker Restart pill needs
+    // the status line visible and clickable.
     let keep_status = matches!(
         app.banner(),
         crate::app::UpdateBanner::Offer | crate::app::UpdateBanner::SyncReload
-    );
+    ) || app.worker_stopped();
     let most = if rows > room && !keep_status {
         area.height
     } else {

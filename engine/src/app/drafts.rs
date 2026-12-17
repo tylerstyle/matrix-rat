@@ -6,7 +6,7 @@
 //! Only the text of a new message is kept. An edit is not a draft (the draft put aside
 //! for it is), and a reply is stored as plain text: what it answered is not restored.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(not(target_family = "wasm"))]
 use std::path::Path;
 use std::time::Duration;
@@ -22,15 +22,20 @@ use crate::model::ItemRef;
 use crate::model::RoomKind;
 use crate::time::Instant;
 
-/// Maximum bytes read from `pending-drafts.json` at startup (`A4-1`, hostile disk bound).
+/// Current on-disk schema version for `pending-drafts.json`.
+const PENDING_DRAFTS_VERSION: u32 = 1;
+/// Maximum bytes read from `pending-drafts.json` (bounded read, hostile disk defense).
 #[cfg(not(target_family = "wasm"))]
 const PENDING_DRAFTS_MAX_BYTES: usize = 1024 * 1024;
 /// Maximum number of conversations restored from `pending-drafts.json`.
 #[cfg(not(target_family = "wasm"))]
 const PENDING_DRAFTS_MAX_ENTRIES: usize = 256;
+/// Label appended when setting aside an unreadable or malformed `pending-drafts.json`.
+#[cfg(not(target_family = "wasm"))]
+const PENDING_DRAFTS_DAMAGED_LABEL: &str = "damaged";
 
 /// One unsaved conversation draft persisted locally if the user quits while the worker
-/// is down (`Pass A finding A`).
+/// is down.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingDraft {
     pub room_id: String,
@@ -45,6 +50,128 @@ impl std::fmt::Debug for PendingDraft {
             .field("in_thread", &self.thread.is_some())
             .field("bytes", &self.text.len())
             .finish()
+    }
+}
+
+/// Account-scoped payload written to `pending-drafts.json` when quitting with offline
+/// drafts that could not yet be handed to a live Matrix worker.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingDraftsFile {
+    pub version: u32,
+    pub owner: String,
+    pub drafts: Vec<PendingDraft>,
+}
+
+/// Hand-written: never print user IDs, room IDs, thread IDs, or draft text in `Debug`.
+impl std::fmt::Debug for PendingDraftsFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingDraftsFile")
+            .field("version", &self.version)
+            .field("has_owner", &!self.owner.is_empty())
+            .field("drafts", &self.drafts.len())
+            .finish()
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[derive(Deserialize)]
+struct PendingDraftsVersion {
+    version: u32,
+}
+
+/// Result of inspecting `pending-drafts.json` once a session reaches `LoggedIn`.
+/// Never deletes the file on load: callers remove it only after flushing the drafts to
+/// the live worker of the matching account.
+#[cfg(not(target_family = "wasm"))]
+#[derive(Debug, PartialEq, Eq)]
+pub enum PendingDraftsLoad {
+    /// No pending-drafts file existed on disk.
+    Missing,
+    /// The file belongs to a different account; left untouched on disk.
+    OtherOwner,
+    /// Written by a newer matrix-rat version, not a regular file (e.g. symlink/FIFO),
+    /// or damaged and could not be moved aside; left untouched on disk and not overwritten.
+    Locked,
+    /// Unreadable, oversized, or malformed; moved aside to `pending-drafts.json.damaged`.
+    DamagedSetAside,
+    /// Parsed drafts belonging to the logged-in account, ready to merge and flush.
+    Ready(Vec<PendingDraft>),
+}
+
+/// Offline drafts held on `App` outside `Drafts` so session resets (`NeedReauth`,
+/// `NeedLogin`, `Blocked`) never discard unsent drafts. Only an explicit user logout
+/// clears them; only a `LoggedIn` for the matching account flushes them into the store.
+#[derive(Default)]
+pub struct OfflineDrafts {
+    /// Account that owns these drafts (`@user:server`), captured from `App::user_id`.
+    owner: Option<String>,
+    /// Drafts edited while offline, carried across a crash/restart, or loaded from
+    /// `pending-drafts.json` and not yet handed to a live `LoggedIn` worker.
+    dirty: HashMap<Scope, String>,
+    /// Drafts waiting to be applied into `rooms`, `threads.drafts`, or the open composer
+    /// once `MatrixEvent::Rooms` arrives.
+    pending_restore: HashMap<Scope, String>,
+    /// True when the on-disk file belongs to a newer version or could not be set aside;
+    /// quitting will not overwrite it.
+    file_locked: bool,
+}
+
+/// Hand-written: never print account IDs, room IDs, thread IDs, or draft text.
+impl std::fmt::Debug for OfflineDrafts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OfflineDrafts")
+            .field("has_owner", &self.owner.is_some())
+            .field("dirty", &self.dirty.len())
+            .field("pending_restore", &self.pending_restore.len())
+            .field("file_locked", &self.file_locked)
+            .finish()
+    }
+}
+
+impl OfflineDrafts {
+    pub(super) fn clear(&mut self) {
+        self.owner = None;
+        self.dirty.clear();
+        self.pending_restore.clear();
+        self.file_locked = false;
+    }
+
+    pub(super) fn mark_file_locked(&mut self) {
+        self.file_locked = true;
+    }
+
+    fn set_owner_if_matching(&mut self, owner: Option<&str>) -> bool {
+        let Some(owner) = owner.filter(|s| !s.is_empty()) else {
+            return true;
+        };
+        match &self.owner {
+            Some(existing) if existing != owner => false,
+            Some(_) => true,
+            None => {
+                self.owner = Some(owner.to_owned());
+                true
+            }
+        }
+    }
+
+    fn record(&mut self, owner: Option<&str>, scope: Scope, text: String) {
+        if self.set_owner_if_matching(owner) {
+            self.dirty.insert(scope, text);
+        }
+    }
+
+    fn record_if_absent(&mut self, owner: Option<&str>, scope: Scope, text: String) {
+        if self.set_owner_if_matching(owner) {
+            self.dirty.entry(scope).or_insert(text);
+        }
+    }
+
+    fn matches_user(&self, user_id: Option<&str>) -> bool {
+        match (&self.owner, user_id) {
+            (Some(owner), Some(user)) => owner == user,
+            (Some(_), None) => false,
+            (None, _) => true,
+        }
     }
 }
 
@@ -136,12 +263,10 @@ pub struct Drafts {
     /// Messages not sent that were discarded lately (their text put back), until the
     /// timeline shows them gone: another Del on one puts nothing back again.
     discarded: VecDeque<ItemRef>,
-    /// Drafts edited while the worker was down (not yet written to the SDK store).
-    /// Flushed to the worker on reconnect (`resume_after_restart` / `LoggedIn`), or
-    /// written to `pending-drafts.json` if the user quits before reconnecting (`A`).
-    dirty_offline: HashMap<Scope, String>,
-    /// Drafts loaded from `pending-drafts.json` at startup, applied once `Rooms` arrive.
-    pending_restore: HashMap<Scope, String>,
+    /// Scopes for which this session sent `MatrixCmd::SaveDraft` (as opposed to drafts
+    /// merely reported from the store). Moved into offline-dirty storage on crash or
+    /// session restart backoff so a dropped `SaveDraft` is re-sent once logged in again.
+    sent_by_us: HashSet<Scope>,
 }
 
 /// Hand-written: drafts are what was typed, kept under the ids of rooms and threads.
@@ -161,8 +286,7 @@ impl std::fmt::Debug for Drafts {
             .field("refusals", &self.refusals.len())
             .field("told_unsaved", &self.told_unsaved.is_some())
             .field("discarded", &self.discarded.len())
-            .field("dirty_offline", &self.dirty_offline.len())
-            .field("pending_restore", &self.pending_restore.len())
+            .field("sent_by_us", &self.sent_by_us.len())
             .finish()
     }
 }
@@ -624,19 +748,23 @@ impl App {
         }
         if !self.is_demo() && !self.worker_live() {
             // Track every room/thread draft modified while the worker is down so
-            // reconnect flushes all of them and quitting writes them to disk (`A`). One
-            // the store refused stays marked so.
-            self.drafts.dirty_offline.insert(scope, text);
+            // reconnect flushes all of them and quitting writes them to disk. One the
+            // store refused stays marked so.
+            let owner = self.user_id.as_deref();
+            self.offline_drafts.record(owner, scope, text);
             self.drafts.touched = true;
             return;
         }
         self.drafts.unsaved.remove(&scope);
-        self.drafts.dirty_offline.remove(&scope);
+        if self.offline_drafts.matches_user(self.user_id.as_deref()) {
+            self.offline_drafts.dirty.remove(&scope);
+        }
         // Addressed to the open thread by `send_matrix`, like the scope says.
         self.send_matrix(MatrixCmd::SaveDraft {
             room_id: scope.0.clone(),
             text: text.clone(),
         });
+        self.drafts.sent_by_us.insert(scope.clone());
         self.drafts.stored.insert(scope, text);
     }
 
@@ -660,6 +788,8 @@ impl App {
             matrix.send(command);
         }
         self.drafts.unsaved.remove(&scope);
+        // Written again after a crash, should the worker have dropped it.
+        self.drafts.sent_by_us.insert(scope.clone());
         self.drafts.stored.insert(scope, text);
     }
 
@@ -841,14 +971,39 @@ impl App {
         self.typing_from = None;
     }
 
-    /// Flushes every draft modified while offline (or loaded from `pending-drafts.json`)
-    /// to the live worker's store (`A`).
-    pub(super) fn flush_offline_drafts(&mut self) {
-        if !self.worker_live() || self.drafts.dirty_offline.is_empty() {
+    /// Moves drafts we sent via `SaveDraft` in this session back into offline-dirty
+    /// storage when the worker crashes or enters session error backoff, so a dropped
+    /// `SaveDraft` is re-sent once the session reaches `LoggedIn`.
+    pub(super) fn stash_sent_drafts_for_restart(&mut self) {
+        if self.is_demo() || self.explicit_logout {
             return;
         }
-        let dirty: Vec<(Scope, String)> = self.drafts.dirty_offline.drain().collect();
+        let owner = self.user_id.as_deref();
+        for scope in std::mem::take(&mut self.drafts.sent_by_us) {
+            if let Some(text) = self.drafts.stored.remove(&scope) {
+                self.offline_drafts.record_if_absent(owner, scope, text);
+            }
+        }
+    }
+
+    /// Flushes every offline draft belonging to the logged-in account to the live
+    /// worker's store. Leaves drafts belonging to a different account untouched.
+    pub(super) fn flush_offline_drafts(&mut self) {
+        if !self.worker_live()
+            || self.offline_drafts.dirty.is_empty()
+            || !self.offline_drafts.matches_user(self.user_id.as_deref())
+        {
+            return;
+        }
+        let rooms_empty = self.rooms.is_empty();
+        let dirty: Vec<(Scope, String)> = self.offline_drafts.dirty.drain().collect();
         for (scope, text) in dirty {
+            if rooms_empty {
+                self.offline_drafts
+                    .pending_restore
+                    .entry(scope.clone())
+                    .or_insert_with(|| text.clone());
+            }
             let cmd = MatrixCmd::SaveDraft {
                 room_id: scope.0.clone(),
                 text: text.clone(),
@@ -863,15 +1018,19 @@ impl App {
             if let Some(matrix) = &self.matrix {
                 matrix.send(wrapped);
             }
+            self.drafts.sent_by_us.insert(scope.clone());
             self.drafts.stored.insert(scope, text);
         }
     }
 
-    /// Loads drafts saved to disk when a previous run quit while the worker was down (`A`).
-    /// Queues them both for store flush on `LoggedIn` and for composer/room restoration
-    /// once `Rooms` arrives.
-    pub fn restore_pending_drafts(&mut self, drafts: Vec<PendingDraft>) {
-        if self.is_demo() {
+    /// Queues offline drafts belonging to `owner` for store flush on `LoggedIn` and for
+    /// composer/room restoration once `Rooms` arrives. Never overwrites newer text
+    /// already edited in memory for the same scope.
+    pub fn restore_pending_drafts(&mut self, owner: &str, drafts: Vec<PendingDraft>) {
+        if self.is_demo() || owner.is_empty() {
+            return;
+        }
+        if !self.offline_drafts.set_owner_if_matching(Some(owner)) {
             return;
         }
         for draft in drafts {
@@ -879,21 +1038,53 @@ impl App {
                 continue;
             }
             let scope = (draft.room_id, draft.thread);
-            self.drafts
-                .dirty_offline
-                .insert(scope.clone(), draft.text.clone());
-            self.drafts.pending_restore.insert(scope, draft.text);
+            self.offline_drafts
+                .dirty
+                .entry(scope.clone())
+                .or_insert_with(|| draft.text.clone());
+            self.offline_drafts
+                .pending_restore
+                .entry(scope)
+                .or_insert(draft.text);
         }
     }
 
-    /// Applies any startup-restored drafts into `self.rooms`, `self.threads.drafts`, and
-    /// the open composer once `MatrixEvent::Rooms` arrives (`A`).
+    /// Merges drafts loaded from `pending-drafts.json` for `user_id` and flushes them to
+    /// the live `LoggedIn` worker. Returns `true` only once the drafts have been handed
+    /// to a live worker for `user_id` (so the caller may safely remove the file from disk).
+    pub fn restore_and_flush_pending_drafts(
+        &mut self,
+        user_id: &str,
+        drafts: Vec<PendingDraft>,
+    ) -> bool {
+        if self.is_demo() || user_id.is_empty() {
+            return false;
+        }
+        self.restore_pending_drafts(user_id, drafts);
+        if !self.worker_live() || self.user_id.as_deref() != Some(user_id) {
+            return false;
+        }
+        self.flush_offline_drafts();
+        self.apply_pending_restored_drafts();
+        self.offline_drafts.dirty.is_empty()
+    }
+
+    /// Marks the on-disk `pending-drafts.json` as locked (e.g. written by a newer version
+    /// or unable to be moved aside) so quitting will not overwrite it.
+    pub fn mark_pending_drafts_file_locked(&mut self) {
+        self.offline_drafts.mark_file_locked();
+    }
+
+    /// Applies any restored offline drafts into `self.rooms`, `self.threads.drafts`, and
+    /// the open composer once `MatrixEvent::Rooms` arrives for the owning account.
     pub(super) fn apply_pending_restored_drafts(&mut self) {
-        if self.drafts.pending_restore.is_empty() {
+        if self.offline_drafts.pending_restore.is_empty()
+            || !self.offline_drafts.matches_user(self.user_id.as_deref())
+        {
             return;
         }
         let open_scope = self.attach_scope();
-        let pending: Vec<(Scope, String)> = self.drafts.pending_restore.drain().collect();
+        let pending: Vec<(Scope, String)> = self.offline_drafts.pending_restore.drain().collect();
         let mut remaining = HashMap::new();
         for (scope, text) in pending {
             if !self.rooms.iter().any(|room| room.id == scope.0) {
@@ -924,35 +1115,46 @@ impl App {
                 room.draft = text;
             }
         }
-        self.drafts.pending_restore = remaining;
+        self.offline_drafts.pending_restore = remaining;
     }
 
-    /// Collects every unsent draft that could not be handed to the Matrix worker when
-    /// quitting while `!worker_live()` (`A`), including both the open composer and any
-    /// other rooms/threads edited during the outage. Returns empty in demo mode, when
-    /// logged out, or when the worker is live (where `shut_down_worker` saves normally).
-    pub fn take_unsaved_drafts_for_quit(&mut self) -> Vec<PendingDraft> {
-        if self.is_demo() || self.logged_out || self.worker_live() {
-            return Vec::new();
+    /// Collects every unsent offline draft that has not yet been handed to a live
+    /// `LoggedIn` worker (including drafts held across a login/reauth reset or edited
+    /// while the worker was down). Returns `None` in demo mode, after an explicit logout,
+    /// when the on-disk file is locked (newer version), or when nothing needs persisting.
+    pub fn take_unsaved_drafts_for_quit(&mut self) -> Option<PendingDraftsFile> {
+        if self.is_demo() || self.explicit_logout || self.offline_drafts.file_locked {
+            return None;
         }
-        // Snapshot the currently open conversation's composer text too.
-        self.save_draft();
-        let mut combined = std::mem::take(&mut self.drafts.pending_restore);
-        for (scope, text) in std::mem::take(&mut self.drafts.dirty_offline) {
-            combined.insert(scope, text);
-        }
-        // Also capture any non-empty open draft that hasn't been touched since before the
-        // crash if it was never confirmed stored.
-        if let Some(scope) = self.draft_scope() {
-            let text = self.draft_text(&scope);
-            if !text.is_empty()
-                && !combined.contains_key(&scope)
-                && self.drafts.stored.get(&scope).map(String::as_str) != Some(text.as_str())
-            {
-                combined.insert(scope, text);
+        if !self.worker_live() {
+            // Snapshot the currently open conversation's composer text while disconnected.
+            self.save_draft();
+            // Also capture any non-empty open draft that hasn't been touched since before
+            // the crash if it was never confirmed stored.
+            if let Some(scope) = self.draft_scope() {
+                let text = self.draft_text(&scope);
+                if !text.is_empty()
+                    && !self.offline_drafts.dirty.contains_key(&scope)
+                    && self.drafts.stored.get(&scope).map(String::as_str) != Some(text.as_str())
+                {
+                    let owner = self.user_id.as_deref();
+                    self.offline_drafts.record(owner, scope, text);
+                }
             }
         }
-        let mut out: Vec<PendingDraft> = combined
+        if self.offline_drafts.dirty.is_empty() {
+            return None;
+        }
+        let owner = self
+            .offline_drafts
+            .owner
+            .take()
+            .or_else(|| self.user_id.clone())?;
+        if owner.is_empty() {
+            return None;
+        }
+        self.offline_drafts.pending_restore.clear();
+        let mut drafts: Vec<PendingDraft> = std::mem::take(&mut self.offline_drafts.dirty)
             .into_iter()
             .map(|((room_id, thread), text)| PendingDraft {
                 room_id,
@@ -960,12 +1162,19 @@ impl App {
                 text,
             })
             .collect();
-        out.sort_by(|a, b| {
+        drafts.sort_by(|a, b| {
             a.room_id
                 .cmp(&b.room_id)
                 .then_with(|| a.thread.cmp(&b.thread))
         });
-        out
+        if drafts.is_empty() {
+            return None;
+        }
+        Some(PendingDraftsFile {
+            version: PENDING_DRAFTS_VERSION,
+            owner,
+            drafts,
+        })
     }
 
     /// Every tick: saves the draft once nothing was typed for `wait`.
@@ -1138,17 +1347,20 @@ impl App {
         threads.sort();
         threads.dedup();
         self.drafts.stored.retain(|(room, _), _| room != room_id);
+        self.drafts.sent_by_us.retain(|(room, _)| room != room_id);
         self.drafts.aside.retain(|(room, _), _| room != room_id);
         // Nothing is written there any more: not again after a refusal, nor once a
         // send from there is queued (`waiting_draft` knows the room no more).
         self.drafts.unsaved.retain(|(room, _), _| room != room_id);
         self.drafts.refusals.retain(|(room, _), _| room != room_id);
-        self.drafts
-            .dirty_offline
-            .retain(|(room, _), _| room != room_id);
-        self.drafts
-            .pending_restore
-            .retain(|(room, _), _| room != room_id);
+        if self.offline_drafts.matches_user(self.user_id.as_deref()) {
+            self.offline_drafts
+                .dirty
+                .retain(|(room, _), _| room != room_id);
+            self.offline_drafts
+                .pending_restore
+                .retain(|(room, _), _| room != room_id);
+        }
         if matches!(&self.drafts.carried, Some((room, _)) if room == room_id) {
             self.drafts.carried = None;
         }
@@ -1173,19 +1385,14 @@ impl App {
     }
 }
 
-/// Atomically writes `drafts` to `path` with owner-only (`0600`) permissions (`A`).
-/// Removes `path` when `drafts` is empty. Never logs file paths or draft contents.
+/// Atomically writes `file` to `path` with owner-only (`0600`) permissions via
+/// [`crate::storage::write_whole`]. Never logs file paths, account IDs, or draft contents.
 #[cfg(not(target_family = "wasm"))]
-pub fn write_pending_drafts(path: &Path, drafts: &[PendingDraft]) {
-    use std::io::Write;
-    #[cfg(unix)]
-    use std::os::unix::fs::OpenOptionsExt;
-
-    if drafts.is_empty() {
-        let _ = std::fs::remove_file(path);
+pub fn write_pending_drafts(path: &Path, file: &PendingDraftsFile) {
+    if file.drafts.is_empty() || file.owner.is_empty() {
         return;
     }
-    let Ok(bytes) = serde_json::to_vec(drafts) else {
+    let Ok(bytes) = serde_json::to_vec(file) else {
         tracing::warn!("could not serialize pending offline drafts");
         return;
     };
@@ -1198,57 +1405,93 @@ pub fn write_pending_drafts(path: &Path, drafts: &[PendingDraft]) {
         );
         return;
     }
-    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    opts.mode(0o600);
-    let write_res = opts.open(&tmp).and_then(|mut file| {
-        file.write_all(&bytes)?;
-        file.sync_all()
-    });
-    if let Err(err) = write_res {
-        let _ = std::fs::remove_file(&tmp);
+    if let Err(err) = crate::storage::write_whole(path, &bytes, crate::storage::Readers::Owner) {
         tracing::warn!(
             why = %crate::logsafe::kind(&err),
             "could not write pending offline drafts"
         );
-        return;
-    }
-    if let Err(err) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        tracing::warn!(
-            why = %crate::logsafe::kind(&err),
-            "could not commit pending offline drafts"
-        );
     }
 }
 
-/// Reads and deletes any pending offline drafts written by a previous run that quit
-/// while the worker was down (`A`). Bounded in size and count; never logs contents.
+/// Inspects and parses `pending-drafts.json` for `user_id` without following symlinks,
+/// reading at most `PENDING_DRAFTS_MAX_BYTES + 1` bytes, and without deleting the file.
+/// Damaged or oversized files are set aside as `pending-drafts.json.damaged` (never
+/// deleted unread); newer versions and other accounts' files are left untouched.
 #[cfg(not(target_family = "wasm"))]
-pub fn read_and_remove_pending_drafts(path: &Path) -> Vec<PendingDraft> {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => {
-            let _ = std::fs::remove_file(path);
-            bytes
+pub fn load_pending_drafts_for_user(path: &Path, user_id: &str) -> PendingDraftsLoad {
+    use std::io::Read;
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let set_aside = || match crate::storage::set_aside_path(path, PENDING_DRAFTS_DAMAGED_LABEL) {
+        Ok(()) => {
+            tracing::warn!("pending offline drafts file could not be read: set aside");
+            PendingDraftsLoad::DamagedSetAside
         }
-        Err(_) => return Vec::new(),
+        Err(err) => {
+            tracing::warn!(
+                why = %crate::logsafe::kind(&err),
+                "could not set aside damaged pending offline drafts file"
+            );
+            PendingDraftsLoad::Locked
+        }
     };
-    if bytes.len() > PENDING_DRAFTS_MAX_BYTES {
-        tracing::warn!("pending offline drafts file exceeded size bound; ignored");
-        return Vec::new();
-    }
-    match serde_json::from_slice::<Vec<PendingDraft>>(&bytes) {
-        Ok(mut drafts) => {
-            drafts.truncate(PENDING_DRAFTS_MAX_ENTRIES);
-            drafts
+
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return PendingDraftsLoad::Missing;
         }
-        Err(_) => {
-            tracing::warn!("could not parse pending offline drafts file");
-            Vec::new()
-        }
+        Err(_) => return set_aside(),
+    };
+    if !meta.file_type().is_file() {
+        // Never follow symlinks or open FIFOs/directories.
+        return PendingDraftsLoad::Locked;
     }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
+    let opened = match opts.open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return PendingDraftsLoad::Missing;
+        }
+        #[cfg(unix)]
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            return PendingDraftsLoad::Locked;
+        }
+        Err(_) => return set_aside(),
+    };
+    if !opened.metadata().is_ok_and(|m| m.file_type().is_file()) {
+        return PendingDraftsLoad::Locked;
+    }
+    let mut bytes = Vec::new();
+    let read_res = opened
+        .take(PENDING_DRAFTS_MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes);
+    if read_res.is_err() || bytes.len() > PENDING_DRAFTS_MAX_BYTES {
+        return set_aside();
+    }
+    match serde_json::from_slice::<PendingDraftsVersion>(&bytes) {
+        Ok(found) if found.version > PENDING_DRAFTS_VERSION => {
+            return PendingDraftsLoad::Locked;
+        }
+        Ok(found) if found.version == PENDING_DRAFTS_VERSION => {}
+        Ok(_) | Err(_) => return set_aside(),
+    }
+    let Ok(mut file) = serde_json::from_slice::<PendingDraftsFile>(&bytes) else {
+        return set_aside();
+    };
+    if file.owner.is_empty() {
+        return set_aside();
+    }
+    if file.owner != user_id {
+        return PendingDraftsLoad::OtherOwner;
+    }
+    file.drafts.retain(|d| !d.room_id.is_empty());
+    file.drafts.truncate(PENDING_DRAFTS_MAX_ENTRIES);
+    PendingDraftsLoad::Ready(file.drafts)
 }
 
 #[cfg(test)]

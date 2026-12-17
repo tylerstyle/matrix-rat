@@ -1185,12 +1185,15 @@ mod tests {
         app.composer.set_text("second draft in room B");
 
         // Quit while worker is down -> collect & persist privately (0600).
-        let unsaved = app.take_unsaved_drafts_for_quit();
-        assert_eq!(unsaved.len(), 2, "must capture both rooms' offline drafts");
+        let unsaved = app
+            .take_unsaved_drafts_for_quit()
+            .expect("must capture both rooms' offline drafts");
+        assert_eq!(unsaved.owner, "@alice:x");
+        assert_eq!(unsaved.drafts.len(), 2);
         let dbg = format!("{unsaved:?}");
         assert!(
-            !dbg.contains("secret paragraph") && !dbg.contains("!a:x"),
-            "PendingDraft Debug must never leak text or room IDs: {dbg}"
+            !dbg.contains("secret paragraph") && !dbg.contains("!a:x") && !dbg.contains("@alice:x"),
+            "PendingDraftsFile Debug must never leak owner, text, or room IDs: {dbg}"
         );
         crate::app::write_pending_drafts(&file, &unsaved);
         assert!(file.exists());
@@ -1201,9 +1204,12 @@ mod tests {
             assert_eq!(mode, 0o600, "pending-drafts.json must be owner-only 0600");
         }
 
-        // Next start reads & removes the file, restores drafts, and flushes to the store.
-        let loaded = crate::app::read_and_remove_pending_drafts(&file);
-        assert!(!file.exists(), "file must be removed once loaded");
+        // Next start parses without deleting until flushed to the live LoggedIn worker.
+        let loaded = match crate::app::load_pending_drafts_for_user(&file, "@alice:x") {
+            crate::app::PendingDraftsLoad::Ready(drafts) => drafts,
+            other => panic!("expected Ready drafts, got {other:?}"),
+        };
+        assert!(file.exists(), "loading must parse before deleting the file");
         assert_eq!(loaded.len(), 2);
 
         let (handle2, mut cmds2) = MatrixHandle::for_test();
@@ -1214,10 +1220,10 @@ mod tests {
             Some(handle2),
             crate::theme::ColorScheme::Dark,
         );
-        app2.restore_pending_drafts(loaded);
         app2.on_matrix(MatrixEvent::LoggedIn {
             user_id: "@alice:x".to_owned(),
         });
+        assert!(app2.restore_and_flush_pending_drafts("@alice:x", loaded));
         app2.on_matrix(MatrixEvent::Rooms(make_rooms()));
 
         let mut saved_cmds = Vec::new();
@@ -1671,6 +1677,271 @@ mod tests {
         assert!(
             app.composer.is_empty(),
             "echoed message must NOT spuriously return to composer on a later crash"
+        );
+    }
+
+    #[test]
+    fn restored_offline_drafts_survive_need_reauth_and_quit_before_logged_in() {
+        use crate::config::Config;
+        use crate::matrix::{
+            MatrixEvent, MatrixHandle, ReauthKind, ReauthTarget, RoomCategory, RoomSummary,
+        };
+
+        let make_drafts = || {
+            vec![
+                crate::app::drafts::PendingDraft {
+                    room_id: "!a:x".to_owned(),
+                    thread: None,
+                    text: "draft one".to_owned(),
+                },
+                crate::app::drafts::PendingDraft {
+                    room_id: "!b:x".to_owned(),
+                    thread: None,
+                    text: "draft two".to_owned(),
+                },
+            ]
+        };
+
+        // 1. Restore drafts -> NeedReauth -> quit -> both drafts are still returned for quit write.
+        let (h1, _c1) = MatrixHandle::for_test();
+        let mut app1 = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(h1),
+            crate::theme::ColorScheme::Dark,
+        );
+        app1.restore_pending_drafts("@alice:x", make_drafts());
+        app1.on_matrix(MatrixEvent::NeedReauth {
+            target: ReauthTarget {
+                homeserver: "https://example.org".into(),
+                user_id: "@alice:x".into(),
+                device_id: "DEV1".into(),
+                kind: ReauthKind::Password,
+                client_id: None,
+            },
+            reason: "session expired".into(),
+        });
+        let persisted = app1
+            .take_unsaved_drafts_for_quit()
+            .expect("NeedReauth reset must keep offline drafts");
+        assert_eq!(persisted.owner, "@alice:x");
+        assert_eq!(persisted.drafts.len(), 2);
+
+        // 2. Restore drafts -> quit before LoggedIn -> both drafts are returned for quit write.
+        let (h2, _c2) = MatrixHandle::for_test();
+        let mut app2 = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(h2),
+            crate::theme::ColorScheme::Dark,
+        );
+        app2.restore_pending_drafts("@alice:x", make_drafts());
+        let early = app2
+            .take_unsaved_drafts_for_quit()
+            .expect("quit before LoggedIn must preserve pending drafts");
+        assert_eq!(early.owner, "@alice:x");
+        assert_eq!(early.drafts.len(), 2);
+
+        // 3. Within one run: crash -> type offline -> respawn hits NeedReauth -> quit keeps drafts.
+        let (h3, _c3) = MatrixHandle::for_test();
+        let mut app3 = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(h3),
+            crate::theme::ColorScheme::Dark,
+        );
+        app3.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        app3.on_matrix(MatrixEvent::Rooms(vec![RoomSummary {
+            id: "!a:x".to_owned(),
+            name: "Room A".to_owned(),
+            category: RoomCategory::Room,
+            notifications: 0,
+            preview: None,
+            server_notifications: 0,
+            mention: false,
+            mentions: 0,
+            unread: false,
+            marked_unread: false,
+            avatar: None,
+            alias: None,
+            direct: false,
+            muted: false,
+            encrypted: true,
+            call_participants: 0,
+            lineage: Default::default(),
+        }]));
+        app3.on_worker_crashed(true);
+        app3.composer.set_text("typed during outage");
+        app3.save_draft();
+        let (h4, _c4) = MatrixHandle::for_test();
+        app3.attach_worker(h4);
+        app3.on_matrix(MatrixEvent::NeedReauth {
+            target: ReauthTarget {
+                homeserver: "https://example.org".into(),
+                user_id: "@alice:x".into(),
+                device_id: "DEV1".into(),
+                kind: ReauthKind::Password,
+                client_id: None,
+            },
+            reason: "session expired".into(),
+        });
+        assert!(
+            !app3.worker_restarting(),
+            "respawn landing on NeedReauth must clear restarting status"
+        );
+        let in_run = app3
+            .take_unsaved_drafts_for_quit()
+            .expect("in-run NeedReauth after crash must keep offline draft");
+        assert_eq!(in_run.owner, "@alice:x");
+        assert_eq!(in_run.drafts.len(), 1);
+        assert_eq!(in_run.drafts[0].text, "typed during outage");
+    }
+
+    #[test]
+    fn damaged_oversized_newer_and_symlink_pending_drafts_are_handled_safely() {
+        let dir = std::env::temp_dir().join(format!(
+            "matrix-rat-pending-drafts-safety-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("pending-drafts.json");
+
+        // 1. Corrupt JSON is set aside as pending-drafts.json.damaged (never deleted unread).
+        std::fs::write(&file, b"{corrupt json").unwrap();
+        assert_eq!(
+            crate::app::load_pending_drafts_for_user(&file, "@alice:x"),
+            crate::app::PendingDraftsLoad::DamagedSetAside
+        );
+        assert!(!file.exists());
+        assert_eq!(
+            std::fs::read(dir.join("pending-drafts.json.damaged")).unwrap(),
+            b"{corrupt json"
+        );
+
+        // 2. Oversized file (> 1 MiB) is rejected via bounded read and set aside.
+        let oversized = vec![b'x'; 1024 * 1024 + 64];
+        std::fs::write(&file, &oversized).unwrap();
+        assert_eq!(
+            crate::app::load_pending_drafts_for_user(&file, "@alice:x"),
+            crate::app::PendingDraftsLoad::DamagedSetAside
+        );
+        assert!(!file.exists());
+        assert!(dir.join("pending-drafts.json.damaged.1").exists());
+
+        // 3. Newer schema version is left untouched and locked.
+        let newer = br#"{"version":99,"owner":"@alice:x","drafts":[]}"#;
+        std::fs::write(&file, newer).unwrap();
+        assert_eq!(
+            crate::app::load_pending_drafts_for_user(&file, "@alice:x"),
+            crate::app::PendingDraftsLoad::Locked
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), newer);
+        let _ = std::fs::remove_file(&file);
+
+        // 4. Symlink is refused without reading or removing the target.
+        #[cfg(unix)]
+        {
+            let target = dir.join("elsewhere.txt");
+            std::fs::write(&target, b"do not touch").unwrap();
+            std::os::unix::fs::symlink(&target, &file).unwrap();
+            assert_eq!(
+                crate::app::load_pending_drafts_for_user(&file, "@alice:x"),
+                crate::app::PendingDraftsLoad::Locked
+            );
+            assert_eq!(std::fs::read(&target).unwrap(), b"do not touch");
+            let _ = std::fs::remove_file(&file);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sent_draft_is_resent_after_session_restarting_and_crash() {
+        use crate::config::Config;
+        use crate::matrix::{MatrixCmd, MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
+
+        let make_rooms = || {
+            vec![
+                RoomSummary {
+                    id: "!a:x".to_owned(),
+                    name: "Room A".to_owned(),
+                    category: RoomCategory::Room,
+                    notifications: 0,
+                    preview: None,
+                    server_notifications: 0,
+                    mention: false,
+                    mentions: 0,
+                    unread: false,
+                    marked_unread: false,
+                    avatar: None,
+                    alias: None,
+                    direct: false,
+                    muted: false,
+                    encrypted: true,
+                    call_participants: 0,
+                    lineage: Default::default(),
+                },
+                RoomSummary {
+                    id: "!b:x".to_owned(),
+                    name: "Room B".to_owned(),
+                    category: RoomCategory::Room,
+                    notifications: 0,
+                    preview: None,
+                    server_notifications: 0,
+                    mention: false,
+                    mentions: 0,
+                    unread: false,
+                    marked_unread: false,
+                    avatar: None,
+                    alias: None,
+                    direct: false,
+                    muted: false,
+                    encrypted: true,
+                    call_participants: 0,
+                    lineage: Default::default(),
+                },
+            ]
+        };
+
+        let (handle, mut cmds) = MatrixHandle::for_test();
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(handle),
+            crate::theme::ColorScheme::Dark,
+        );
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        app.on_matrix(MatrixEvent::Rooms(make_rooms()));
+
+        // Type in Room A and switch to Room B -> queues SaveDraft for Room A.
+        app.composer.set_text("queued draft for room A");
+        app.show_room(1);
+        while cmds.try_recv().is_ok() {}
+
+        // Session enters error backoff (where SaveDraft could have been dropped), then recovers.
+        app.on_matrix(MatrixEvent::SessionRestarting);
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+
+        let mut resent = Vec::new();
+        while let Ok(cmd) = cmds.try_recv() {
+            if let MatrixCmd::SaveDraft { room_id, text } = cmd {
+                resent.push((room_id, text));
+            }
+        }
+        assert!(
+            resent.contains(&("!a:x".to_owned(), "queued draft for room A".to_owned())),
+            "SaveDraft queued before SessionRestarting must be re-sent on LoggedIn: {resent:?}"
         );
     }
 }
