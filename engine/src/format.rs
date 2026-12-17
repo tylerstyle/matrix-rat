@@ -819,6 +819,51 @@ mod tests {
         assert!(html.starts_with("<p>one</p>"), "{html}");
     }
 
+    /// What is sent is shown as it was typed: Markdown makes a blank line between two
+    /// paragraphs into two `<p>`, and the timeline shows the blank line again.
+    #[test]
+    fn a_blank_line_typed_between_paragraphs_survives_being_sent_and_shown() {
+        let sent_and_shown = |typed: &str| {
+            let Outgoing::Text {
+                plain,
+                html: Some(html),
+                ..
+            } = parse(typed)
+            else {
+                panic!("emphasis should be formatted");
+            };
+            assert_eq!(plain, typed);
+            let shown: Vec<String> = crate::rich::from_html(&html)
+                .lines
+                .iter()
+                .map(|line| line.segments.iter().map(|s| s.text.as_str()).collect())
+                .collect();
+            (html, shown)
+        };
+        let (html, shown) = sent_and_shown("a\n\nb *x*");
+        assert_eq!(shown, ["a", "", "b x"], "{html}");
+        // The message that showed it: two paragraphs, the first with a line break.
+        let (html, shown) = sent_and_shown(
+            "Verstehe.\nDas verstehe ich wirklich.\n\nHeute fühlte sich *anders* an.\n\nDANKE!!!!!",
+        );
+        assert_eq!(
+            html,
+            "<p>Verstehe.<br />\nDas verstehe ich wirklich.</p>\n\
+             <p>Heute fühlte sich <em>anders</em> an.</p>\n<p>DANKE!!!!!</p>"
+        );
+        assert_eq!(
+            shown,
+            [
+                "Verstehe.",
+                "Das verstehe ich wirklich.",
+                "",
+                "Heute fühlte sich anders an.",
+                "",
+                "DANKE!!!!!"
+            ]
+        );
+    }
+
     #[test]
     fn spoilers_may_have_spaces_inside_the_bars() {
         let spoiled = Some("the end: <span data-mx-spoiler>he dies</span>".to_owned());
