@@ -2652,8 +2652,8 @@ mod tests {
 
     /// After a pause the app says which uploads are still under way: only those stay
     /// noted (a forget the paused worker dropped leaves no note behind), and the note is
-    /// written even where nothing changed (a write the fence held back is made up). A
-    /// file noted again keeps its place.
+    /// written even where that changes nothing (a write the fence held back is made up).
+    /// A file noted again keeps its place.
     #[tokio::test]
     async fn after_a_pause_only_the_uploads_the_app_still_has_stay_noted() {
         let client = Client::builder()
@@ -2682,6 +2682,19 @@ mod tests {
             .note_waiting("!room:localhost", vec![waiting(3, "three.png")])
             .await;
         fence.store(false, Ordering::SeqCst);
+        let in_store = || async {
+            read_note(&client, UNDER_WAY)
+                .await
+                .0
+                .into_iter()
+                .map(|noted| noted.name)
+                .collect::<Vec<String>>()
+        };
+        assert_eq!(in_store().await, ["one.png", "two.png"]);
+        // All of them are still under way: nothing changes, and the note is written all
+        // the same, 3's with it.
+        uploads.keep(&[1, 2, 3]).await;
+        assert_eq!(in_store().await, ["one.png", "two.png", "three.png"]);
         // Told again on resume: 1 keeps its place.
         uploads
             .note_waiting("!room:localhost", vec![waiting(1, "one.png")])
