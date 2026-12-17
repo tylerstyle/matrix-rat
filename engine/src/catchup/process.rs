@@ -7,11 +7,12 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 
 use super::{Command, Done, Failure, NoCommand, OUTPUT_MAX, Outcome, Request, TIME_LIMIT, clean};
+use crate::audio::{Group, Holds, PROGRAMS, READ_GRACE, read_bounded};
 
 /// The command for a `summary_command` setting: a command line split into words as a
 /// shell would (no shell runs it). Its program is looked up on `path` (the `PATH`
@@ -54,8 +55,14 @@ pub fn choose_here(setting: &str) -> Result<Command, NoCommand> {
 }
 
 /// Runs the command of `request` on its text and tells `done` how it ended. Run it as
-/// a task of its own.
+/// a task of its own. The command stops with the app (Ctrl-Z, `audio::hold_programs`),
+/// and that while does not count against its time.
 pub async fn run(request: Request, done: UnboundedSender<Done>) {
+    run_with(request, done, &PROGRAMS).await;
+}
+
+/// [`run`], with the command held by `holds` (a test's own).
+async fn run_with(request: Request, done: UnboundedSender<Done>, holds: &'static Holds) {
     let Request {
         id,
         command,
@@ -63,7 +70,7 @@ pub async fn run(request: Request, done: UnboundedSender<Done>) {
         mut stop,
     } = request;
     let outcome = match Running::start(&command) {
-        Ok(mut running) => running.talk(input.as_bytes(), &mut stop).await,
+        Ok(mut running) => running.talk(input.as_bytes(), &mut stop, holds).await,
         Err(err) => {
             tracing::debug!(why = %crate::logsafe::kind(&err), "could not start the summary command");
             Outcome::Failed(Failure::Start)
@@ -73,13 +80,10 @@ pub async fn run(request: Request, done: UnboundedSender<Done>) {
     let _ = done.send(Done { id, outcome });
 }
 
-/// A started command.
+/// A started command: a process group of its own ([`Group`]), killed with all it
+/// started when this is dropped.
 struct Running {
-    child: tokio::process::Child,
-    /// Its process group, numbered as itself.
-    group: libc::pid_t,
-    /// It was waited for: its number may be another's from now on.
-    reaped: bool,
+    group: Group,
 }
 
 impl Running {
@@ -88,61 +92,37 @@ impl Running {
     /// reach it, and it is killed with all it starts), and set to be killed by the
     /// kernel when the thread that started it ends (see `audio::play`).
     fn start(command: &Command) -> io::Result<Self> {
-        use std::os::unix::process::CommandExt;
         let mut start = std::process::Command::new(&command.program);
         start
             .args(&command.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .process_group(0);
-        let parent = std::process::id() as libc::pid_t;
-        // SAFETY: this runs in the new process between fork and exec, where only
-        // async-signal-safe calls may be made: these are three system calls, and the
-        // error built from the last one does not allocate.
-        unsafe {
-            start.pre_exec(move || {
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) == -1 {
-                    return Err(io::Error::last_os_error());
-                }
-                // The app may have ended before that was in place.
-                if libc::getppid() != parent {
-                    libc::_exit(1);
-                }
-                Ok(())
-            });
-        }
-        let child = tokio::process::Command::from(start)
-            .kill_on_drop(true)
-            .spawn()?;
-        let group = child
-            .id()
-            .map(|id| id as libc::pid_t)
-            .ok_or_else(|| io::Error::other("the command has no process number"))?;
+            .stderr(Stdio::null());
         Ok(Self {
-            child,
-            group,
-            reaped: false,
+            group: Group::spawn(start)?,
         })
     }
 
-    /// Kills the command and all it started.
-    fn kill(&self) {
-        // SAFETY: a plain system call. While the group's leader is not waited for,
-        // its number is not given to another process; once it is, the group's number
-        // stays taken while anything is in it, and is nobody's when it is empty.
-        if !self.reaped {
-            unsafe { libc::kill(-self.group, libc::SIGKILL) };
-        }
-    }
-
     /// Gives the command its text, takes what it says, and waits for its end; all of
-    /// it within [`TIME_LIMIT`], and only until `stop` says so. Whatever happens, the
-    /// command and what it started are gone and waited for afterwards.
-    async fn talk(&mut self, input: &[u8], stop: &mut oneshot::Receiver<()>) -> Outcome {
-        let stdin = self.child.stdin.take();
-        let stdout = self.child.stdout.take();
-        let child = &mut self.child;
+    /// it within [`TIME_LIMIT`] (a while it was held with the app not counted, see
+    /// `holds`), and only until `stop` says so. The end of the command
+    /// counts, not the end of its output: something it started and left behind can
+    /// hold the output open for as long as it likes, and the summary is there all the
+    /// same. Whatever happens, the command and what it started are gone and waited for
+    /// afterwards.
+    async fn talk(
+        &mut self,
+        input: &[u8],
+        stop: &mut oneshot::Receiver<()>,
+        holds: &'static Holds,
+    ) -> Outcome {
+        self.group.hold_with(holds);
+        let stdin = self.group.take_stdin();
+        let Some(mut stdout) = self.group.take_stdout() else {
+            self.group.put_down().await;
+            return Outcome::Failed(Failure::Start);
+        };
+        let group = &mut self.group;
         let work = async {
             let write = async {
                 if let Some(mut stdin) = stdin {
@@ -151,61 +131,57 @@ impl Running {
                     let _ = stdin.shutdown().await;
                 }
             };
-            let read = async {
-                let mut said = Vec::new();
-                if let Some(stdout) = stdout {
-                    let _ = stdout
-                        .take(OUTPUT_MAX as u64 + 1)
-                        .read_to_end(&mut said)
-                        .await;
+            let mut said = Vec::new();
+            let mut status = None;
+            let too_much = {
+                let read = read_bounded(&mut stdout, &mut said, OUTPUT_MAX);
+                // What it says decides: once that has ended (or is too much) the rest
+                // of the text is not waited for. A command that echoes more than is
+                // taken would otherwise stand still on its full pipe, and we on ours.
+                tokio::pin!(write, read);
+                let mut written = false;
+                loop {
+                    tokio::select! {
+                        () = &mut write, if !written => written = true,
+                        more = &mut read => break more,
+                        // Waited for, what it left behind in its group is killed, so
+                        // the output ends; what is still in the pipe is read. Something
+                        // that left the group and holds the output is not waited for
+                        // beyond this.
+                        ended = group.wait() => {
+                            status = Some(ended);
+                            break tokio::time::timeout(READ_GRACE, &mut read)
+                                .await
+                                .unwrap_or(false);
+                        }
+                    }
                 }
-                said
             };
-            // What it says decides: once that has ended (or is too much) the rest of
-            // the text is not waited for. A command that echoes more than is taken
-            // would otherwise stand still on its full pipe, and we on ours.
-            tokio::pin!(write, read);
-            let mut written = false;
-            let said = loop {
-                tokio::select! {
-                    () = &mut write, if !written => written = true,
-                    said = &mut read => break said,
-                }
-            };
-            if said.len() > OUTPUT_MAX {
-                return (Outcome::Failed(Failure::TooMuch), false);
+            if too_much {
+                return Outcome::Failed(Failure::TooMuch);
             }
-            match child.wait().await {
-                Ok(status) if status.success() => (
-                    clean(&said).map_or(Outcome::Failed(Failure::Empty), Outcome::Summary),
-                    true,
-                ),
-                _ => (Outcome::Failed(Failure::Exit), true),
+            let status = match status {
+                Some(status) => status,
+                None => group.wait().await,
+            };
+            match status {
+                Ok(status) if status.success() => {
+                    clean(&said).map_or(Outcome::Failed(Failure::Empty), Outcome::Summary)
+                }
+                _ => Outcome::Failed(Failure::Exit),
             }
         };
-        let (outcome, reaped) = tokio::select! {
-            ended = tokio::time::timeout(TIME_LIMIT, work) => {
-                ended.unwrap_or((Outcome::Failed(Failure::TimedOut), false))
-            }
+        let outcome = tokio::select! {
+            outcome = work => outcome,
+            // A while the app was stopped (and the command with it) does not count.
+            () = holds.limit(TIME_LIMIT) => Outcome::Failed(Failure::TimedOut),
             // Told to stop, or the app's end of it is gone.
-            _ = stop => (Outcome::Stopped, false),
+            _ = stop => Outcome::Stopped,
         };
-        if !reaped {
-            self.kill();
-            let _ = self.child.wait().await;
-        }
-        self.reaped = true;
-        // Whatever it started and left behind in its group, if anything.
-        // SAFETY: a plain system call.
-        unsafe { libc::kill(-self.group, libc::SIGKILL) };
+        // Killed if it still runs, with whatever it started and left behind in its
+        // group, and waited for.
+        self.group.put_down().await;
         outcome
-    }
-}
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        // Dropped before its end (the task was): nothing of it stays.
-        self.kill();
     }
 }
 
@@ -383,6 +359,63 @@ mod tests {
             .expect("it is stopped");
         assert_eq!(outcome, Outcome::Failed(Failure::TooMuch));
         let pid = number(&dir.0.join("pid")).await;
+        assert!(reaped(pid));
+    }
+
+    /// A6-12: the command ends, but something it started keeps its output open. Its
+    /// summary counts, at once; before, it was read to the end of the output, which
+    /// came only with the time limit (three minutes), and the summary was thrown away.
+    #[tokio::test]
+    async fn a_command_that_leaves_something_holding_its_output_still_brings_its_summary() {
+        let dir = Dir::new("left-open");
+        let child = dir.0.join("child");
+        let body = format!(
+            "cat > /dev/null\nsleep 600 &\necho $! > '{}'\necho 'the summary'",
+            child.display()
+        );
+        let started = crate::time::Instant::now();
+        let outcome = tokio::time::timeout(WAIT, outcome_of(fake(&dir, &body), "text\n"))
+            .await
+            .expect("not held up by what it left behind");
+        assert_eq!(outcome, Outcome::Summary("the summary".to_owned()));
+        assert!(started.elapsed() < WAIT);
+        let left = number(&child).await;
+        assert!(stops_running(left).await, "what it left behind is gone");
+        let pid = number(&dir.0.join("pid")).await;
+        assert!(reaped(pid), "the command was waited for");
+    }
+
+    /// A6-11: Ctrl-Z stops the app, and the summary command with it (in a process
+    /// group of its own the terminal's stop does not reach it). Before, it went on
+    /// working while the app was stopped.
+    #[tokio::test]
+    async fn the_command_stops_with_the_app() {
+        static OWN: Holds = Holds::new();
+        let dir = Dir::new("hold");
+        let (_stop, stopped) = oneshot::channel();
+        let (done, mut answers) = unbounded_channel();
+        let request = Request {
+            id: 8,
+            command: fake(&dir, "cat > /dev/null\nsleep 1\necho caught up"),
+            input: "text\n".to_owned(),
+            stop: stopped,
+        };
+        let task = tokio::spawn(run_with(request, done, &OWN));
+        let pid = number(&dir.0.join("pid")).await;
+        OWN.hold(true);
+        assert!(
+            crate::audio::becomes(pid, |state| state == Some('T')).await,
+            "the command stopped"
+        );
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(answers.try_recv().is_err(), "nothing ended meanwhile");
+        OWN.hold(false);
+        let answer = tokio::time::timeout(WAIT, answers.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(answer.outcome, Outcome::Summary("caught up".to_owned()));
+        task.await.unwrap();
         assert!(reaped(pid));
     }
 

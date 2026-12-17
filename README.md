@@ -719,29 +719,40 @@ There is no command that lists or removes profiles; a profile is its two folders
   and `emacsclient -t` work; with neither set you get a hint and no guess is made), and
   when the editor ends the file's text is put into the composer, not sent. The editor
   must stay until you are done (`code` needs `--wait`; one that returns at once gives
-  back what you had). The file is named `….md`, readable by you only, kept in
-  `$XDG_RUNTIME_DIR/matrix-rat/` (else under your state folder, and in the system's
+  back what you had). The file is named `….md`, readable by you only, kept in a folder
+  of its own (with what the editor puts beside it, such as a swap file) in the profile's
+  private folder in `$XDG_RUNTIME_DIR/matrix-rat/` (else under your state folder, and in
+  the system's
   temporary folder if neither can be used), and removed
   afterwards, also when the editor fails; if the editor fails, or leaves something that
   is not text, the composer stays as it was. Saving an empty file empties the composer.
   Names you completed with `@` become plain text (they are sent as such unless completed
   again); a reply or an edit stays one. Messages that arrive meanwhile wait and appear
   when the editor closes; matrix-rat keeps syncing in the background. It works the same
-  over SSH and in tmux and in the demo. If you kill matrix-rat while the editor is open,
-  the temporary file stays behind (in that private folder).
+  over SSH and in tmux and in the demo. A file grown past 1 MiB is not taken: the draft
+  stays as it was, and the file is kept whole, readable by you only, as `edit-….md` in
+  the profile's `kept-edits` folder (`~/.local/share/matrix-rat/<profile>/kept-edits/`,
+  which matrix-rat never empties: delete what you no longer need), and you are told
+  where. Should it not be possible to move it there, it stays where the editor had it,
+  in a folder renamed `kept-…` that matrix-rat does not remove either (but the system
+  may: copy it from there), and you are told that instead. If matrix-rat is told to end while the editor is open (the terminal
+  window is closed, you log out, a plain `kill`), it tells the editor the same, gives it 3
+  seconds to save and end (then kills it), and ends after it, as with an editor that
+  ended by itself. If you kill matrix-rat outright (`kill -9`), the temporary folder stays
+  behind and is removed at the next start (one in the system's temporary folder is not).
 - **Pasting a picture** (`Alt-I`, or "Paste picture from clipboard" in the command
   palette): a terminal pastes only text, so matrix-rat asks the desktop's clipboard tool
   for the picture: `wl-paste` from **wl-clipboard** on Wayland, else `xclip` on X11
   (install the one for your desktop; over SSH there is none to ask unless the X display
   is forwarded). PNG is taken if the clipboard offers it, else JPEG, WebP or GIF. The
-  picture is checked, put into a file readable by you only in
-  `$XDG_RUNTIME_DIR/matrix-rat/` (else under your state folder), named after the time in UTC
-  (`pasted-20261115-143012.png`, the name the room sees), and attached like a dropped
-  file: `Enter` sends it, its `✕` (or `Backspace` in an empty message) takes it off. The
-  file is removed once it is sent or taken off, and when matrix-rat ends (if it is
-  killed, the file stays behind in that private folder). The same size limit as for
-  other files applies, and a clipboard that does not answer within five seconds is given
-  up on.
+  picture is checked, put into a file readable by you only in the profile's private
+  folder in `$XDG_RUNTIME_DIR/matrix-rat/` (else under your state folder), named after the
+  time in UTC (`pasted-20261115-143012.png`, the name the room sees), and attached like a
+  dropped file: `Enter` sends it, its `✕` (or `Backspace` in an empty message) takes it
+  off. The file is removed once it is sent or taken off, and when matrix-rat ends (if it
+  is killed, the next start removes it). The same size limit as for other files applies,
+  and a clipboard that does not answer within five seconds is given up on (quitting does
+  not wait for it); what the clipboard tool starts ends with it.
 - **Code, the fine print** (how to use it: see [Code](#code) above): what `C` copies is
   the block's text as the sender wrote it, with its indentation and tabs and without the
   one newline that ends the block; control characters and text-direction marks are
@@ -797,7 +808,8 @@ There is no command that lists or removes profiles; a profile is its two folders
   room with fewer messages gives all it has, which the result says too; it looks no
   further back than the room's newest 600 events. Anything else
   after `/catchup` is refused. `c` copies the summary, `Esc` closes it and stops the
-  program if it still runs (it is given 3 minutes). matrix-rat has no service of its
+  program if it still runs (it is given 3 minutes; it stops with matrix-rat on
+  `Ctrl-Z`, and that while does not count). matrix-rat has no service of its
   own for this and starts nothing until you set a command and ask for a summary.
   **With a command that sends its input to an online service, the text of the room
   leaves your machine, also that of an encrypted room**: decide for yourself whom you
@@ -863,8 +875,8 @@ There is no command that lists or removes profiles; a profile is its two folders
   `Ctrl-P`. The same again while the program runs stops it (so does `Esc` on that
   message), on a finished text hides it, and once more shows it again without running
   anything. One program runs per message and two at once. A program gets 15 minutes to
-  transcribe and 2 minutes to translate, and what it writes is cut after 8000
-  characters. Until a program is set up there is no button, and the entry in `Ctrl-P`
+  transcribe and 2 minutes to translate (it stops with matrix-rat on `Ctrl-Z`, and that
+  while does not count), and what it writes is cut after 8000 characters. Until a program is set up there is no button, and the entry in `Ctrl-P`
   is greyed and says what is missing; the doctor (see below) says it too.
   - **Transcribing (`W`)** happens on your machine. Install whisper.cpp (its program
     is `whisper-cli`; in nixpkgs the package is `whisper-cpp`), fetch a model (the
@@ -925,7 +937,9 @@ There is no command that lists or removes profiles; a profile is its two folders
   recording then waits in the chat it was begun in. `Esc` (with no popup open, while
   still recording), logging out and quitting throw it away. At 5 minutes it stops by
   itself and is kept. One plays nothing while recording: a sound that plays (including a
-  waiting voice message) is stopped first. The sound passes from the recorder program
+  waiting voice message) is stopped first. A recorder that stops giving sound for 5
+  seconds (a microphone unplugged) ends the recording, and it is kept; so does one that
+  gives too little to fill it in time. The sound passes from the recorder program
   through matrix-rat to the encoder in memory, and is written once at the end to a file
   readable by you only, in the same temporary folder as played sounds; that file is
   removed when the voice message is sent or taken off. The room gets an Ogg/Opus file

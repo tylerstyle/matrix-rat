@@ -99,6 +99,21 @@ impl Paths {
         self.runtime_dir.join(format!("{}-audio", self.profile))
     }
 
+    /// What a message being written has outside the app: a picture pasted from the
+    /// clipboard until it is sent (its file's name is what the room sees), the file the
+    /// external editor has. Per profile and private, so that one instance's sweep at
+    /// start and exit never takes another one's.
+    pub fn compose_dir(&self) -> PathBuf {
+        self.runtime_dir.join(format!("{}-compose", self.profile))
+    }
+
+    /// What the external editor left that was too long to take (past 1 MiB): kept for
+    /// the user with the profile's data, never removed by the app. Not in the runtime
+    /// folder, which goes at logout.
+    pub fn kept_edits_dir(&self) -> PathBuf {
+        self.data_dir.join("kept-edits")
+    }
+
     /// The videos converted to be sent, until they went: on disk with the profile's
     /// data (a phone's video can be large, and the runtime folder may live in memory).
     pub fn video_dir(&self) -> PathBuf {

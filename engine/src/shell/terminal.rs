@@ -479,13 +479,38 @@ pub fn restore() {
 /// Hands a link or a file to the desktop's program for it. Best effort; the login
 /// form also shows the address to open by hand.
 fn open_in_browser(url: &str) {
+    let _ = open_with("xdg-open", url);
+}
+
+/// Starts `program` with `target` and waits for its end in the background: a program
+/// that ended and was never waited for stays in the process table for as long as the
+/// app runs, one for each link opened. It runs in a process group of its own, so that
+/// the terminal's hang-up and keys do not reach what it opens (a browser it starts, for
+/// one); and it is not killed with the app, as what it opened is the user's. Returns
+/// its number, if it started.
+fn open_with(program: &str, target: &str) -> Option<u32> {
+    use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
-    let _ = Command::new("xdg-open")
-        .arg(url)
+    let mut command = Command::new(program);
+    command
+        .arg(target)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn();
+        .process_group(0);
+    let mut child = match tokio::process::Command::from(command).spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            // The kind only: not the program, nor what was to be opened.
+            tracing::debug!(why = %crate::logsafe::kind(&err), "could not open a link or a file");
+            return None;
+        }
+    };
+    let id = child.id();
+    crate::rt::spawn(async move {
+        let _ = child.wait().await;
+    });
+    id
 }
 
 /// Does what the app asked of the desktop. `notice_icons`: the icon files of desktop
@@ -837,6 +862,10 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     // converted videos created by this run.
     crate::audio::remove_leftovers(&paths.audio_dir());
     crate::transcode::remove_leftovers(&paths.video_dir());
+    // So do pictures pasted from the clipboard that a killed run left unsent, and the
+    // files of an editor open when it was killed.
+    crate::clipboard::remove_leftovers(&paths.compose_dir());
+    crate::editor::remove_leftovers(&paths.compose_dir());
     app.set_audio_dir(paths.audio_dir());
     // The demo keeps no notes in a file, as it writes no settings.
     if !demo {
@@ -912,9 +941,13 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                 // never resumed; they are sent again when drawn.
                 flush_images(&mut app, true);
                 // A video being converted is not given up: its ffmpeg (a process group
-                // of its own, too) stops with us and goes on when we are back.
+                // of its own, too) stops with us and goes on when we are back. So do
+                // the programs run for a message (transcribing, translating) and the
+                // summary command, whose time waits meanwhile.
                 crate::transcode::hold(true);
+                crate::audio::hold_programs(true);
                 let suspended = suspend(&mut terminal);
+                crate::audio::hold_programs(false);
                 crate::transcode::hold(false);
                 suspended?;
                 // The shell's title was put back meanwhile.
@@ -936,34 +969,62 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                 rt::sleep(Duration::from_millis(50)).await;
                 absorb_reader_wake();
                 release();
-                let dir = paths.runtime_dir.clone();
+                // The file goes into a folder of its own in the profile's private folder
+                // (swept at start and at the end), with what the editor puts beside it.
+                let dir = paths.compose_dir();
+                // What is too long to take is kept with the profile's data, not there.
+                let keep_in = paths.kept_edits_dir();
+                let editor = crate::editor::Editor::default();
+                let runner = editor.clone();
                 // A blocking child: the worker, a task of its own, goes on syncing; what it
                 // says meanwhile is held, each snapshot once, and handled when we are back.
-                let editor = tokio::task::spawn_blocking(move || {
-                    crate::editor::edit(&request, &dir, crate::editor::run_command)
+                let task = tokio::task::spawn_blocking(move || {
+                    crate::editor::edit_keeping(&request, &dir, &keep_in, |argv, file| {
+                        runner.run(argv, file)
+                    })
                 });
-                let outcome = external_editor::hold_events_while(
-                    editor,
+                // Told to end meanwhile (a logout, the terminal window closed), the app
+                // tells the editor and ends after it.
+                let asked = async {
+                    tokio::select! {
+                        _ = sigterm.recv() => libc::SIGTERM,
+                        _ = sighup.recv() => libc::SIGHUP,
+                    }
+                };
+                let (outcome, asked_to_end) = external_editor::hold_events_while(
+                    external_editor::end_on_signal(
+                        task,
+                        &editor,
+                        asked,
+                        external_editor::EDITOR_GRACE,
+                    ),
                     matrix_events.as_mut(),
                     &mut held_events,
                 )
-                .await
-                .unwrap_or(crate::editor::Outcome::Failed(
-                    crate::editor::Failure::Launch,
+                .await;
+                let (outcome, kept) = outcome.unwrap_or((
+                    crate::editor::Outcome::Failed(crate::editor::Failure::Launch),
+                    None,
                 ));
-                absorb_reader_wake();
-                let resumed = resume(&mut terminal);
-                // The screen was cleared: pictures are sent again when drawn. The title
-                // from before was put back for the editor: ours is written again too.
-                app.images.forget_encoded();
-                app.window_title_lost();
-                app.finish_editor(outcome);
-                resumed?;
+                let ends = external_editor::back_from_editor(
+                    &mut app,
+                    (outcome, kept.as_ref()),
+                    asked_to_end,
+                    || {
+                        absorb_reader_wake();
+                        resume(&mut terminal)
+                    },
+                )?;
+                if ends {
+                    continue;
+                }
             }
             if let Some(request) = app.take_paste_request() {
                 // Off the UI thread: the tool may take its time (up to its limit), and the
                 // picture is decoded to check it. Messages and keys are handled meanwhile.
-                let dir = paths.runtime_dir.clone();
+                // The picture goes into the profile's private folder, swept at start and
+                // at the end.
+                let dir = paths.compose_dir();
                 let back = pasted.clone();
                 rt::spawn(async move {
                     let id = request.id;
@@ -1107,6 +1168,9 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
         Ok::<(), anyhow::Error>(())
     }
     .await;
+    // A clipboard tool (or ffmpeg asked what it can do) that still runs, on a blocking
+    // thread the runtime would wait for at its end, is killed now.
+    crate::clipboard::stop_tools();
     flush_images(&mut app, true);
     // What plays stops with the app, and its file goes; a player that does not end in
     // time is killed as its task is dropped.
@@ -1156,6 +1220,8 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     drop(app);
     crate::audio::remove_leftovers(&paths.audio_dir());
     crate::transcode::remove_leftovers(&paths.video_dir());
+    crate::clipboard::remove_leftovers(&paths.compose_dir());
+    crate::editor::remove_leftovers(&paths.compose_dir());
     outcome
 }
 
@@ -1179,6 +1245,23 @@ mod tests {
         EnableMouseButtons, FrameWriter, KITTY_DELETE_ALL, POP_TITLE, PUSH_TITLE, base64,
         restore_modes_to,
     };
+
+    /// A6-8: what opened a link is waited for once it ends, in a process group of its
+    /// own. Before, it was started and forgotten: each link opened left a zombie behind
+    /// for as long as the app ran (`becomes` below then waits in vain), and it shared
+    /// the app's group.
+    #[tokio::test]
+    async fn what_opened_a_link_is_waited_for_and_has_a_group_of_its_own() {
+        let pid = super::open_with("sleep", "1").expect("it started");
+        let pid = libc::pid_t::try_from(pid).unwrap();
+        // SAFETY: a plain system call; the program runs for a second.
+        assert_eq!(unsafe { libc::getpgid(pid) }, pid);
+        assert!(
+            crate::audio::becomes(pid, |state| state.is_none()).await,
+            "it was waited for"
+        );
+        assert_eq!(super::open_with("/nonexistent/opener", "x"), None);
+    }
 
     /// A terminal that cannot say where its cursor is, as while the event stream's reader
     /// thread waits: asking returns an error instead of the two-second wait.

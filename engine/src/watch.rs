@@ -145,10 +145,6 @@ pub fn ignore_reload_signal() {
 /// program, and SIGUSR1 would end it. A running instance keeps its pid file locked, so
 /// only files that are locked right now are trusted, and the process is checked to be
 /// this program before it is signalled.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "run from the command line before any interface exists; kill ends at once"
-)]
 pub fn signal_running_instances(paths: &Paths) -> usize {
     let Ok(entries) = std::fs::read_dir(&paths.runtime_dir) else {
         return 0;
@@ -179,17 +175,25 @@ pub fn signal_running_instances(paths: &Paths) -> usize {
         if !is_this_program(pid) {
             continue;
         }
-        let sent = std::process::Command::new("kill")
-            .args(["-USR1", &pid.to_string()])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success());
-        if sent {
+        if send_reload(pid) {
             told += 1;
         }
     }
     told
+}
+
+/// Sends the reload signal to process `pid` (above 1: never "all of them" or init), by
+/// the system call itself. Not by the `kill` program: a minimal `PATH` (a service's, a
+/// Nix wrapper's) may not have it, and then nothing was reloaded, without a word.
+fn send_reload(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if pid <= 1 {
+        return false;
+    }
+    // SAFETY: a plain system call, to one process above init.
+    unsafe { libc::kill(pid, libc::SIGUSR1) == 0 }
 }
 
 /// The binary's name, which Linux puts in `/proc/<pid>/comm` (truncated at 15 bytes;
@@ -409,6 +413,95 @@ mod tests {
         assert!(paths.pid_file().exists());
         drop(lock);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// `--reload-theme` reaches a running instance whatever its `PATH`: it ran the
+    /// `kill` program, which a bare one (a service's, a Nix wrapper's) may not have, and
+    /// then nothing was reloaded, without a word. The instance here is a shell under
+    /// this program's name that ends with 7 on the signal; `--reload-theme` runs in a
+    /// copy of this test program whose `PATH` holds nothing at all
+    /// (`reload_theme_in_a_bare_environment`).
+    #[test]
+    fn the_reload_signal_needs_no_program_on_path() {
+        use std::io::Write;
+        let root = std::env::temp_dir().join(format!("matrix-rat-reload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (run, empty) = (root.join("run"), root.join("empty"));
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::create_dir_all(&empty).unwrap();
+        // A shell under this program's name, as `/proc/<pid>/comm` tells it.
+        let named = root.join(BINARY_NAME);
+        std::os::unix::fs::symlink("/bin/sh", &named).unwrap();
+        let ready = root.join("ready");
+        let mut instance = std::process::Command::new(&named)
+            .args([
+                "-c",
+                "trap 'exit 7' USR1; : > \"$1\"; while :; do sleep 0.05; done",
+                "sh",
+            ])
+            .arg(&ready)
+            .spawn()
+            .unwrap();
+        let started = crate::time::Instant::now();
+        while !ready.exists() && started.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Its pid file, locked as a running instance keeps it.
+        let mut pid = std::fs::File::create(run.join("t.pid")).unwrap();
+        pid.try_lock().unwrap();
+        writeln!(pid, "{}", instance.id()).unwrap();
+
+        let reloaded = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "watch::tests::reload_theme_in_a_bare_environment",
+                "--ignored",
+                "--test-threads=1",
+                "--quiet",
+            ])
+            .env_clear()
+            .env("PATH", &empty)
+            .env("MATRIX_RAT_TEST_RELOAD_ROOT", &root)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        let ended = loop {
+            match instance.try_wait().unwrap() {
+                Some(status) => break status.code(),
+                None if started.elapsed() < Duration::from_secs(20) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                None => {
+                    let _ = instance.kill();
+                    let _ = instance.wait();
+                    break None;
+                }
+            }
+        };
+        drop(pid);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(reloaded.success(), "the instance was told");
+        assert_eq!(ended, Some(7), "the instance had the signal");
+    }
+
+    /// The other half of `the_reload_signal_needs_no_program_on_path`; does nothing when
+    /// run on its own.
+    #[test]
+    #[ignore = "run by the_reload_signal_needs_no_program_on_path, in a bare environment"]
+    fn reload_theme_in_a_bare_environment() {
+        let Some(root) = std::env::var_os("MATRIX_RAT_TEST_RELOAD_ROOT") else {
+            return;
+        };
+        let root = std::path::PathBuf::from(root);
+        let paths = Paths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            log_dir: root.join("log"),
+            runtime_dir: root.join("run"),
+            profile: "t".into(),
+        };
+        assert_eq!(signal_running_instances(&paths), 1);
     }
 
     #[test]

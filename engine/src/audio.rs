@@ -40,7 +40,11 @@ use std::time::Duration;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 #[cfg(not(target_family = "wasm"))]
-pub(crate) use child::Group;
+pub use child::hold_programs;
+#[cfg(all(test, not(target_family = "wasm")))]
+pub(crate) use child::tests::becomes;
+#[cfg(not(target_family = "wasm"))]
+pub(crate) use child::{Group, Holds, PROGRAMS, READ_GRACE, read_bounded};
 #[cfg(test)]
 pub use find::choose;
 #[cfg(not(target_family = "wasm"))]

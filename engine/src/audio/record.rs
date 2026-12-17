@@ -89,6 +89,10 @@ pub fn limit_status(elapsed: Duration, longest: Duration, warn_before: Duration)
     LimitStatus::Ok
 }
 
+/// How long a capture that gave sound may give none before it counts as stopped: a
+/// microphone gives samples all the time, silence included.
+const STALL: Duration = Duration::from_secs(5);
+
 /// The bounds of a recording.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
@@ -100,6 +104,11 @@ pub struct Limits {
     pub shortest: Duration,
     /// The most bytes of Ogg/Opus kept.
     pub bytes: usize,
+    /// Once sound came, a capture that gives none for this long has stopped (a
+    /// microphone unplugged, a sound server that put it to sleep): the recording ends
+    /// and what came is kept. So it does too after the start, the longest length and
+    /// this together, however little sound came meanwhile.
+    pub stall: Duration,
 }
 
 impl Limits {
@@ -110,6 +119,7 @@ impl Limits {
             longest: BROWSER_LONGEST,
             shortest: Duration::from_millis(500),
             bytes: BROWSER_MAX_BYTES,
+            stall: STALL,
         }
     }
 }
@@ -121,6 +131,7 @@ impl Default for Limits {
             longest: Duration::from_secs(5 * 60),
             shortest: Duration::from_millis(500),
             bytes: 8 << 20,
+            stall: STALL,
         }
     }
 }

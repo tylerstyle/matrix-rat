@@ -149,6 +149,12 @@ async fn record(
     let mut packed = vec![0u8; 16 * 1024];
     let no_sound = tokio::time::sleep(limits.start);
     tokio::pin!(no_sound);
+    // Once sound came, more must keep coming: put off with each piece of it.
+    let stalled = tokio::time::sleep(limits.start + limits.stall);
+    tokio::pin!(stalled);
+    // And however little comes, a recording does not run much longer than it can be.
+    let too_long = tokio::time::sleep(limits.start + limits.longest + limits.stall);
+    tokio::pin!(too_long);
     let mut report = tokio::time::interval(REPORT_STEP);
     report.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
@@ -161,6 +167,9 @@ async fn record(
             read = sound.read(&mut heard) => match read {
                 Ok(0) | Err(_) => break Leave::CaptureEnded,
                 Ok(count) => {
+                    stalled
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + limits.stall);
                     let silent_so_far = meter.samples == 0;
                     meter.take(&heard[..count], &mut waiting);
                     if silent_so_far && meter.samples > 0 {
@@ -191,6 +200,10 @@ async fn record(
                 }
             },
             () = &mut no_sound, if meter.samples == 0 => break Leave::NoSound,
+            // The capture has stopped without ending, or trickles: what came is kept,
+            // as when it ends by itself.
+            () = &mut stalled, if meter.samples > 0 => break Leave::CaptureEnded,
+            () = &mut too_long, if meter.samples > 0 => break Leave::CaptureEnded,
             _ = report.tick() => {
                 if meter.samples > 0 {
                     send(RecordEvent::Level {
@@ -629,6 +642,56 @@ mod tests {
         let recording = done(last);
         assert_eq!(recording.duration, Duration::from_secs(2));
         assert_eq!(recording.size, (HEAD.len() + 2 * SECOND) as u64);
+    }
+
+    /// A6-16: a capture that gave sound and then gives none, without ending (an
+    /// unplugged microphone), ends the recording, which keeps what came. Before, the
+    /// recording waited for it until stopped by hand.
+    #[tokio::test]
+    async fn a_capture_that_stops_giving_sound_ends_the_recording_and_it_is_kept() {
+        let dir = Dir::new("record-stalled");
+        let limits = Limits {
+            stall: Duration::from_millis(500),
+            ..Limits::default()
+        };
+        let session = start(
+            &dir,
+            capture(&dir, 1, "exec sleep 60"),
+            encoder(&dir),
+            limits,
+        );
+        let (first, second) = both(&dir).await;
+        // Before, it ended only when the capture did, a minute later.
+        let (last, _folder) = tokio::time::timeout(Duration::from_secs(20), session.end())
+            .await
+            .expect("it ended by itself");
+        let recording = done(last);
+        assert_eq!(recording.duration, Duration::from_secs(1));
+        assert!(!recording.full);
+        assert!(reaped(first) && reaped(second));
+    }
+
+    /// A6-16: a capture that gives a sample now and then never fills the recording;
+    /// it ends a little after the longest length all the same.
+    #[tokio::test]
+    async fn a_capture_that_trickles_ends_the_recording_in_time() {
+        let dir = Dir::new("record-trickle");
+        let limits = Limits {
+            longest: Duration::from_millis(500),
+            stall: Duration::from_millis(500),
+            shortest: Duration::ZERO,
+            ..Limits::default()
+        };
+        let body = "while :; do printf 'y\\n'; sleep 0.1; done";
+        let session = start(&dir, tool(&dir, "capture", body), encoder(&dir), limits);
+        let (first, second) = both(&dir).await;
+        // Before, it never ended.
+        let (last, _folder) = tokio::time::timeout(Duration::from_secs(20), session.end())
+            .await
+            .expect("it ended by itself");
+        let recording = done(last);
+        assert!(recording.duration < Duration::from_millis(500));
+        assert!(reaped(first) && reaped(second));
     }
 
     #[tokio::test]
