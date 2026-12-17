@@ -46,6 +46,23 @@ const FORWARD_TIMEOUT: Duration = Duration::from_secs(60);
 /// only the whole, as for a save through the browser's downloads. A minute in all cut a
 /// large file on a slow line (100 MB in a minute takes 13 Mbit/s).
 const FORWARD_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// What the steps of a forward across the encryption boundary may take.
+#[derive(Clone, Copy, Debug)]
+struct ForwardLimits {
+    /// The file's download, in all.
+    download: Duration,
+    /// The thumbnail's download, and the upload, each in all.
+    rest: Duration,
+    /// Each download, without progress.
+    idle: Duration,
+}
+
+const FORWARD_LIMITS: ForwardLimits = ForwardLimits {
+    download: FORWARD_DOWNLOAD_TIMEOUT,
+    rest: FORWARD_TIMEOUT,
+    idle: super::media::IDLE,
+};
 /// What stands for an event that could not be loaded.
 const UNAVAILABLE: &str = "[message unavailable]";
 /// What stands for an event that has no text to show.
@@ -686,6 +703,17 @@ async fn forward_media_reupload(
     media: MediaForward,
     budget: Option<&super::media::ByteBudget>,
 ) -> Result<(), String> {
+    forward_media_reupload_within(client, to_room, media, budget, FORWARD_LIMITS).await
+}
+
+/// [`forward_media_reupload`] within `limits` (the tests' are short).
+async fn forward_media_reupload_within(
+    client: &Client,
+    to_room: &Room,
+    media: MediaForward,
+    budget: Option<&super::media::ByteBudget>,
+    limits: ForwardLimits,
+) -> Result<(), String> {
     let max_bytes = (cfg!(target_family = "wasm") || budget.is_some())
         .then_some(super::media::BROWSER_FORWARD_MAX_BYTES);
     let declared_size = forward_declared_size(&media.info);
@@ -694,7 +722,8 @@ async fn forward_media_reupload(
         &media.source,
         declared_size,
         max_bytes,
-        FORWARD_DOWNLOAD_TIMEOUT,
+        limits.download,
+        limits.idle,
         budget,
     )
     .await
@@ -741,7 +770,8 @@ async fn forward_media_reupload(
                 &thumb_source,
                 None,
                 max_bytes.map(|_| 1024 * 1024),
-                FORWARD_TIMEOUT,
+                limits.rest,
+                limits.idle,
                 budget,
             )
             .await
@@ -784,7 +814,7 @@ async fn forward_media_reupload(
         .thumbnail(thumbnail)
         .caption(caption);
     rt::timeout(
-        FORWARD_TIMEOUT,
+        limits.rest,
         to_room.send_attachment(&media.filename, &content_type, data, config),
     )
     .await
@@ -823,16 +853,189 @@ mod tests {
     use std::path::PathBuf;
     use std::time::Duration;
 
-    /// A file to forward is downloaded as long as data comes, within half an hour in all:
-    /// a stalled one ends when idle (every download's rule, see `media::Progress`). A
-    /// minute in all, as the upload has, cut a large file on a slow line.
-    #[test]
-    fn a_file_to_forward_is_downloaded_as_long_as_data_comes() {
+    /// A file forwarded between an encrypted and an unencrypted room is downloaded as long
+    /// as data comes, longer than the upload may take (it had a minute in all, as the
+    /// upload has, which cut a large file on a slow line), and one that stalls ends when
+    /// idle, not at its bound in all. The limits are short here: a second idle, a second
+    /// for the upload, twenty for the download.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_to_forward_is_downloaded_as_long_as_data_comes_and_ends_when_it_stalls() {
+        use matrix_sdk::attachment::{AttachmentInfo, BaseFileInfo};
+        use matrix_sdk::authentication::matrix::MatrixSession;
+        use matrix_sdk::ruma::{UInt, room_id};
+        use matrix_sdk::{AuthSession, SessionMeta, SessionTokens};
+        use serde_json::json;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const PIECE: usize = 8 * 1024;
+        const PIECES: usize = 10;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut chunk = [0u8; 8192];
+                    let head_end = loop {
+                        match sock.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                req.extend_from_slice(&chunk[..n]);
+                                if let Some(at) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    break at + 4;
+                                }
+                            }
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&req[..head_end]).into_owned();
+                    let content_len: usize = head
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    let mut body_read = req.len() - head_end;
+                    while body_read < content_len {
+                        match sock.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => body_read += n,
+                        }
+                    }
+                    let path = head.split(' ').nth(1).unwrap_or("");
+                    let path = path.split('?').next().unwrap_or("");
+                    let json = |val: serde_json::Value| {
+                        let s = val.to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{s}",
+                            s.len()
+                        )
+                    };
+                    let file_head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        PIECE * PIECES
+                    );
+                    if path.ends_with("/sync") {
+                        let sync = json!({
+                            "next_batch": "b1",
+                            "rooms": { "join": { "!dst:localhost": {
+                                "state": { "events": [] },
+                                "timeline": { "events": [] }
+                            } } }
+                        });
+                        let _ = sock.write_all(json(sync).as_bytes()).await;
+                    } else if path.ends_with("/versions") {
+                        let _ = sock
+                            .write_all(json(json!({ "versions": ["v1.11"] })).as_bytes())
+                            .await;
+                    } else if path.ends_with("/config") {
+                        let config = json!({ "m.upload.size": 500_000_000u64 });
+                        let _ = sock.write_all(json(config).as_bytes()).await;
+                    } else if path.ends_with("/drips") {
+                        // Steadily, two and a half seconds in all: longer than the upload's
+                        // second, and far more than the idle rule asks for.
+                        let _ = sock.write_all(file_head.as_bytes()).await;
+                        for _ in 0..PIECES {
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                            if sock.write_all(&[b'd'; PIECE]).await.is_err() {
+                                return;
+                            }
+                        }
+                    } else if path.ends_with("/stalls") {
+                        // A piece, then nothing, the connection held open.
+                        let _ = sock.write_all(file_head.as_bytes()).await;
+                        let _ = sock.write_all(&[b's'; PIECE]).await;
+                        let _ = sock.flush().await;
+                        std::future::pending::<()>().await;
+                    } else if path.contains("/media/") && path.contains("/upload") {
+                        let _ = sock
+                            .write_all(
+                                json(json!({ "content_uri": "mxc://localhost/uploaded" }))
+                                    .as_bytes(),
+                            )
+                            .await;
+                    } else if path.contains("/send/") {
+                        let _ = sock
+                            .write_all(json(json!({ "event_id": "$fwd:localhost" })).as_bytes())
+                            .await;
+                    } else if path.contains("/state/m.room.encryption") || path.contains("/media/")
+                    {
+                        let body = r#"{"errcode":"M_NOT_FOUND","error":"not found"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else {
+                        let _ = sock.write_all(json(json!({})).as_bytes()).await;
+                    }
+                    let _ = sock.flush().await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let client = Client::builder()
+            .homeserver_url(format!("http://{addr}"))
+            .build()
+            .await
+            .unwrap();
+        client
+            .restore_session(AuthSession::Matrix(MatrixSession {
+                meta: SessionMeta {
+                    user_id: "@alice:localhost".try_into().unwrap(),
+                    device_id: "TEST".into(),
+                },
+                tokens: SessionTokens {
+                    access_token: "tok".into(),
+                    refresh_token: None,
+                },
+            }))
+            .await
+            .unwrap();
+        client.sync_once(SyncSettings::default()).await.unwrap();
+        let to_room = client.get_room(room_id!("!dst:localhost")).unwrap();
+        let media = |id: &str| super::MediaForward {
+            source: super::MediaSource::Plain(format!("mxc://localhost/{id}").try_into().unwrap()),
+            filename: "clip.bin".to_owned(),
+            body: "clip.bin".to_owned(),
+            formatted: None,
+            mimetype: Some("application/octet-stream".to_owned()),
+            info: AttachmentInfo::File(BaseFileInfo {
+                size: UInt::try_from(PIECE * PIECES).ok(),
+            }),
+            thumbnail_source: None,
+            thumbnail_size: None,
+        };
+        let limits = super::ForwardLimits {
+            download: Duration::from_secs(20),
+            rest: Duration::from_secs(1),
+            idle: Duration::from_secs(1),
+        };
+
+        let slow =
+            super::forward_media_reupload_within(&client, &to_room, media("drips"), None, limits)
+                .await;
+        assert_eq!(slow, Ok(()), "a download that goes on is not cut");
+
+        let started = std::time::Instant::now();
+        let stalled =
+            super::forward_media_reupload_within(&client, &to_room, media("stalls"), None, limits)
+                .await;
         assert_eq!(
-            super::FORWARD_DOWNLOAD_TIMEOUT,
-            Duration::from_secs(30 * 60)
+            stalled,
+            Err("Could not forward media: downloading failed or took too long.".to_owned())
         );
-        assert!(super::FORWARD_DOWNLOAD_TIMEOUT > super::FORWARD_TIMEOUT);
+        let took = started.elapsed();
+        assert!(
+            took < Duration::from_secs(8),
+            "a stalled download ends when idle, not at its bound in all: {took:?}"
+        );
     }
 
     /// Discriminates `L-1`, `downloads N2`, and `downloads N3` end-to-end on

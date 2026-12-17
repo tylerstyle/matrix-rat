@@ -59,7 +59,7 @@ const VIDEO_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const TRANSFER_CEILING: Duration = SAVE_CEILING;
 /// How long a download may go without progress before it is given up: a stalled
 /// connection ends here, a slow one goes on (see [`Progress`]).
-const IDLE: Duration = Duration::from_secs(30);
+pub(super) const IDLE: Duration = Duration::from_secs(30);
 /// What counts as progress: this much since the last time it was counted. A server that
 /// sends a byte now and then, or empty pieces, holds a download no longer than one that
 /// sends nothing; any real connection, however slow, brings this much in [`IDLE`].
@@ -1251,13 +1251,15 @@ async fn load_video_bytes_capped(
 /// When `max_bytes` is `Some(cap)` (browser), enforces `cap` and acquires the shared
 /// `ByteBudget`. When `None` (native terminal), keeps native forwards unbounded (never
 /// rejecting on declared size alone) while still counting real received bytes and
-/// decrypting in place (`downloads N2`).
+/// decrypting in place (`downloads N2`). Takes `timeout` in all, and is given up after
+/// `idle` without progress (every download's rule is [`IDLE`]).
 pub(super) async fn download_for_forward(
     client: &Client,
     source: &MediaSource,
     declared_size: Option<u64>,
     max_bytes: Option<u64>,
     timeout: Duration,
+    idle: Duration,
     budget: Option<&ByteBudget>,
 ) -> Result<Vec<u8>, Refused> {
     let (reserve, effective_limit, hard_cap, size_hint) = match max_bytes {
@@ -1286,7 +1288,15 @@ pub(super) async fn download_for_forward(
     } else {
         None
     };
-    let work = get_with_cache_hint(client, source, None, effective_limit, size_hint, false);
+    let work = get_within(
+        client,
+        source,
+        None,
+        effective_limit,
+        size_hint,
+        false,
+        idle,
+    );
     match rt::timeout(timeout, work).await {
         Ok(Ok(bytes)) => Ok(bytes),
         Ok(Err(refused)) => Err(classify_refused(
@@ -1659,8 +1669,9 @@ impl Refused {
 /// `Content-Length` is refused before the body is read, and a body that turns out
 /// longer is dropped as soon as it passes the limit. `Ok(None)`: the server does not
 /// know this address (an older server without authenticated media). Given up after
-/// [`IDLE`] without a byte; what it may take in all is the caller's budget.
-#[cfg(not(target_family = "wasm"))]
+/// [`IDLE`] without a byte; what it may take in all is the caller's budget. (The app
+/// reaches it through [`get_within`], which says how long a download may stall.)
+#[cfg(test)]
 async fn bounded_get(
     client: &Client,
     url: Url,
@@ -1837,14 +1848,16 @@ async fn read_body(
 /// Streams `url` via `window.fetch` with an `AbortController` and `ReadableStream` reader
 /// so responses without `Content-Length` stop immediately at `limit`, no full-file JS
 /// buffer or `bytes.to_vec()` duplicate is allocated, and dropping/aborting the task
-/// (`CancelVideo`, timeout) aborts the underlying HTTP transfer right away.
+/// (`CancelVideo`, timeout) aborts the underlying HTTP transfer right away. Given up
+/// after `idle` without progress.
 #[cfg(target_family = "wasm")]
-async fn bounded_get(
+async fn bounded_get_idle(
     client: &Client,
     url: Url,
     authenticated: bool,
     limit: u64,
     size_hint: Option<u64>,
+    idle: Duration,
 ) -> Result<Option<Vec<u8>>, Refused> {
     use js_sys::{Function, Promise, Reflect, Uint8Array};
     use wasm_bindgen::{JsCast, JsValue};
@@ -1899,7 +1912,7 @@ async fn bounded_get(
         let request = web_sys::Request::new_with_str_and_init(url.as_str(), &init)
             .map_err(|_| Refused::Failed)?;
         // The guard aborts the request if it stalls here.
-        let raw = rt::timeout(IDLE, JsFuture::from(window.fetch_with_request(&request)))
+        let raw = rt::timeout(idle, JsFuture::from(window.fetch_with_request(&request)))
             .await
             .map_err(|_| stalled())?
             .map_err(|_| {
@@ -1911,7 +1924,7 @@ async fn bounded_get(
         if response.status() == 401
             && authenticated
             && !refreshed
-            && rt::timeout(IDLE, client.refresh_access_token())
+            && rt::timeout(idle, client.refresh_access_token())
                 .await
                 .is_ok_and(|refreshed| refreshed.is_ok())
         {
@@ -1969,7 +1982,7 @@ async fn bounded_get(
             .ok()
             .and_then(|v| v.dyn_into::<Function>().ok())
     {
-        let mut progress = Progress::new(IDLE);
+        let mut progress = Progress::new(idle);
         loop {
             let promise: Promise = read_fn
                 .call0(&reader)
@@ -2142,6 +2155,19 @@ async fn get_with_cache_hint(
     size_hint: Option<u64>,
     cache: bool,
 ) -> Result<Vec<u8>, Refused> {
+    get_within(client, source, thumbnail, limit, size_hint, cache, IDLE).await
+}
+
+/// [`get_with_cache_hint`], given up after `idle` without progress.
+async fn get_within(
+    client: &Client,
+    source: &MediaSource,
+    thumbnail: Option<Thumb>,
+    limit: u64,
+    size_hint: Option<u64>,
+    cache: bool,
+    idle: Duration,
+) -> Result<Vec<u8>, Refused> {
     let uri = match source {
         MediaSource::Plain(uri) => uri,
         MediaSource::Encrypted(file) => &file.url,
@@ -2180,11 +2206,11 @@ async fn get_with_cache_hint(
     }
 
     let url = media_url(client, uri, thumbnail, true)?;
-    let bytes = match bounded_get(client, url, true, limit, size_hint).await? {
+    let bytes = match bounded_get_idle(client, url, true, limit, size_hint, idle).await? {
         Some(bytes) => bytes,
         None => {
             let url = media_url(client, uri, thumbnail, false)?;
-            bounded_get(client, url, false, limit, size_hint)
+            bounded_get_idle(client, url, false, limit, size_hint, idle)
                 .await?
                 .ok_or(Refused::Failed)?
         }
@@ -3713,6 +3739,7 @@ mod tests {
                 Some(png_len),
                 Some(files::BIG_FILE),
                 Duration::from_secs(5),
+                IDLE,
                 fwd_budget.as_ref(),
             )
             .await
@@ -3843,6 +3870,7 @@ mod tests {
                 Some(15_000),
                 Some(files::BIG_FILE),
                 Duration::from_secs(5),
+                IDLE,
                 media.budget_handle().as_ref(),
             ),
         )
@@ -3931,6 +3959,7 @@ mod tests {
                 Some(files::BIG_FILE + 1),
                 Some(files::BIG_FILE),
                 Duration::from_secs(5),
+                IDLE,
                 media.budget_handle().as_ref(),
             )
             .await,
@@ -3964,6 +3993,7 @@ mod tests {
             Some(ByteBudget::MIB),
             Some(files::BIG_FILE),
             Duration::from_secs(5),
+            IDLE,
             media.budget_handle().as_ref(),
         )
         .await
@@ -3997,6 +4027,7 @@ mod tests {
             Some(15_000),
             Some(files::BIG_FILE),
             Duration::from_secs(5),
+            IDLE,
             media.budget_handle().as_ref(),
         )
         .await
@@ -4463,6 +4494,7 @@ mod tests {
             Some(150_000_000),
             None,
             Duration::from_secs(10),
+            IDLE,
             None,
         )
         .await
@@ -4478,6 +4510,7 @@ mod tests {
                 None,
                 Some(files::BIG_FILE),
                 Duration::from_secs(10),
+                IDLE,
                 Some(&budget),
             )
             .await,
