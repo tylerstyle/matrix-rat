@@ -79,6 +79,27 @@ use crate::text::sanitize_line;
 /// (docs/WEB-PHASE-2.md §4).
 pub const LARGE_FILE: u64 = 100 * 1000 * 1000;
 
+/// The most a file saved into a folder may have: it goes to the disk piece by piece, so
+/// its size costs no memory; the cap keeps a server from filling the disk.
+pub const SAVE_MAX: u64 = 4 * 1000 * 1000 * 1000;
+
+/// Why a file is not saved into a folder that takes at most `limit` bytes: its size, if
+/// it is known (the sender's word, or the server's), is over it.
+pub fn too_large_to_save(name: &str, size: Option<u64>, limit: u64) -> String {
+    use crate::images::{human_size_down, human_size_up};
+    match size {
+        Some(size) => format!(
+            "{name} is too large: {}, more than {} is not saved",
+            human_size_up(size),
+            human_size_down(limit)
+        ),
+        None => format!(
+            "{name} is too large: more than {} is not saved",
+            human_size_down(limit)
+        ),
+    }
+}
+
 /// Maximum in-memory download (and video playback) size on desktop browsers: 250 MB
 /// (decimal). Phones stay at [`LARGE_FILE`] (100 MB).
 pub const DESKTOP_DOWNLOAD_LIMIT: u64 = 250 * 1000 * 1000;
