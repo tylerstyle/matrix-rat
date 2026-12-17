@@ -48,6 +48,18 @@ use crate::user_fs::{
     resolve_mount_keys, resolve_symlinks_keyed,
 };
 
+/// Why a job stopped where it stood: a link it walked leads where a thread already hangs.
+struct HungTarget;
+
+/// Ends the job that walks a link into a mount or folder already marked as not answering,
+/// before it touches anything there. The readers that call the touch hook know nothing of
+/// the runner, and would go on into the target with their own call; an unwind ends them
+/// where they stand, and `resume_unwind` does it without the panic hook (no crash note).
+/// The runner catches it and answers [`FsReply::hung`].
+fn refuse_hung_target() -> ! {
+    std::panic::resume_unwind(Box::new(HungTarget))
+}
+
 /// Maximum number of detached OS threads allowed to run user-path filesystem queries
 /// concurrently across all query kinds and hung mounts.
 pub(crate) const MAX_IN_FLIGHT: usize = 4;
@@ -476,6 +488,13 @@ impl FsRunner {
                             let mut guard = lock_or_recover(&touch_state);
                             if let Some((link, target)) = hop {
                                 guard.aliases.record(link, target);
+                                // A link not walked before may lead where a thread
+                                // already hangs: the walk would hang there too, and
+                                // hold one more slot for good.
+                                if guard.is_key_hung(std::slice::from_ref(&key)) {
+                                    drop(guard);
+                                    refuse_hung_target();
+                                }
                             }
                             if let Some(active) = guard.lanes.get_mut(&token) {
                                 active.current_key = Some(key);
@@ -500,6 +519,7 @@ impl FsRunner {
                         cur_job(&on_avatar_decoding, &on_touch_path)
                     }) {
                         Ok(reply) => reply,
+                        Err(stop) if stop.is::<HungTarget>() => FsReply::hung(cur_id),
                         Err(_) => {
                             tracing::warn!(kind = ?kind, "filesystem query thread panicked");
                             FsReply::failed(cur_id)
@@ -1416,6 +1436,74 @@ mod tests {
             .unwrap();
         assert_eq!(through.id, 3);
         assert!(through.is_hung(), "the link's target is marked hung");
+
+        let resume_wait = Arc::clone(&resume);
+        tokio::task::spawn_blocking(move || resume_wait.wait())
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await;
+    }
+
+    /// Once a link's target is marked as not answering, a walk through another link that
+    /// leads there stops at that link: it answers at once that the folder does not
+    /// answer, and holds no slot, instead of hanging there too.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_walk_through_another_link_to_a_target_that_does_not_answer_stops_at_the_link() {
+        use crate::user_fs::tests::LinkedShare;
+
+        let share = LinkedShare::new("fs-runner-second-link");
+        let second_link = share.home.join("films");
+        std::os::unix::fs::symlink(&share.nas, &second_link).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let runner = FsRunner::with_cap_and_timeout(tx, MAX_IN_FLIGHT, Duration::from_millis(25));
+        let at_hop = Arc::new(Barrier::new(2));
+        let resume = Arc::new(Barrier::new(2));
+        {
+            let mut state = lock_or_recover(&runner.state);
+            state.mounts_override = Some(share.mounts());
+            state.pause_after_hop = Some((Arc::clone(&at_hop), Arc::clone(&resume)));
+        }
+        // A walk through the first link hangs in its target, and outlives its bound.
+        let through_first = share.link.join("deep/movie.mp4");
+        let touched = through_first.clone();
+        runner.submit_custom_paths_with_touch(
+            1,
+            FsKindKey::UploadComplete,
+            vec![through_first],
+            move |on_touch| {
+                on_touch(&touched);
+                FsReply::failed(1)
+            },
+        );
+        let hop_wait = Arc::clone(&at_hop);
+        tokio::task::spawn_blocking(move || hop_wait.wait())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let _ = lock_or_recover(&runner.state).promote_timed_out_lanes(Instant::now());
+
+        // Through the second link, which no walk has met yet.
+        let through_second = second_link.join("other.mkv");
+        let touched = through_second.clone();
+        runner.submit_custom_paths_with_touch(
+            2,
+            FsKindKey::ImportStat,
+            vec![through_second],
+            move |on_touch| {
+                on_touch(&touched);
+                FsReply::failed(2)
+            },
+        );
+        let reply = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply.id, 2);
+        assert!(
+            reply.is_hung(),
+            "the walk went on into the target that does not answer"
+        );
 
         let resume_wait = Arc::clone(&resume);
         tokio::task::spawn_blocking(move || resume_wait.wait())
