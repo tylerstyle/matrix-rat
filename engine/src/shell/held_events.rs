@@ -176,28 +176,70 @@ impl HeldEvents {
         )
     }
 
+    /// Queues `event`, coalescing snapshots per session segment.
     pub fn push(&mut self, event: MatrixEvent) {
+        drop(self.push_returning_replaced(event));
+    }
+
+    /// Queues `event`, returning any replaced or moot earlier snapshot events so callers
+    /// holding a mutex (such as [`crate::matrix::MatrixEventTx`]) can free large payloads
+    /// after releasing the lock (`Pass B N4`).
+    pub fn push_returning_replaced(&mut self, event: MatrixEvent) -> Vec<MatrixEvent> {
         if Self::is_session_boundary(&event) {
             self.events.push_back(event);
             self.session_start = self.events.len();
-            return;
+            return Vec::new();
         }
-        if resets_a_timeline(&event) {
+        if let MatrixEvent::TimelineReset {
+            room_id,
+            generation,
+        } = &event
+        {
+            // A reset makes any earlier `Timeline` or `TimelineReset` of the same key
+            // within this session segment moot; drop them while still appending the new
+            // reset at the back so it stays ordered after intervening events (such as
+            // `Paginated`). At most one reset and one timeline per key stay queued (`N4`).
+            let target = Snapshot::Timeline(room_id.as_str(), *generation);
+            let mut dropped = Vec::new();
+            let mut i = self.session_start;
+            while i < self.events.len() {
+                if self.events.get(i).and_then(snapshot_of).as_ref() == Some(&target) {
+                    if let Some(old) = self.events.remove(i) {
+                        dropped.push(old);
+                    }
+                } else {
+                    i += 1;
+                }
+            }
             self.events.push_back(event);
-            return;
+            return dropped;
         }
-        // The last held one of the same: after a reset there can be two of a timeline,
-        // and only the one after it may be replaced.
+        // The last held one of the same: after a reset, a timeline replaces only one
+        // after the reset (never the reset itself).
         let earlier = snapshot_of(&event)
             .and_then(|what| {
                 self.events
                     .range(self.session_start..)
                     .rposition(|held| snapshot_of(held).as_ref() == Some(&what))
             })
-            .filter(|&at| !resets_a_timeline(&self.events[self.session_start + at]));
+            .filter(|&at| {
+                self.events
+                    .get(self.session_start + at)
+                    .is_some_and(|held| !resets_a_timeline(held))
+            });
         match earlier {
-            Some(at) => self.events[self.session_start + at] = event,
-            None => self.events.push_back(event),
+            Some(at) => {
+                if let Some(slot) = self.events.get_mut(self.session_start + at) {
+                    vec![std::mem::replace(slot, event)]
+                } else {
+                    self.events.push_back(event);
+                    Vec::new()
+                }
+            }
+            None => {
+                self.events.push_back(event);
+                Vec::new()
+            }
         }
     }
 
@@ -224,9 +266,16 @@ impl HeldEvents {
     }
 
     /// Drops every queued event (used when the receiving end closes).
+    #[allow(dead_code)]
     pub fn clear(&mut self) {
-        self.events.clear();
+        drop(self.clear_returning());
+    }
+
+    /// Empties the queue and returns all drained events so callers holding a lock can
+    /// free large payloads after releasing the lock (`Pass B N4`).
+    pub fn clear_returning(&mut self) -> Vec<MatrixEvent> {
         self.session_start = 0;
+        self.events.drain(..).collect()
     }
 }
 

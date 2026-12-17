@@ -3958,26 +3958,13 @@ impl Worker {
                         // Can take a while (downloads keys); must not block the loop.
                         let recovery = client.encryption().recovery();
                         let events = self.events.clone();
-                        let events_fail = events.clone();
                         while session_tasks.try_join_next().is_some() {}
-                        session_tasks.spawn(async move {
-                            crate::reply_guard::run_or_reply_on_panic(
-                                "session::recover",
-                                async move {
-                                    let result = recovery
-                                        .recover(key.trim())
-                                        .await
-                                        .map_err(|err| err.to_string());
-                                    let _ = events.send(MatrixEvent::RecoverResult(result));
-                                },
-                                move || {
-                                    let _ = events_fail.send(MatrixEvent::RecoverResult(Err(
-                                        "Recovery failed unexpectedly.".to_owned(),
-                                    )));
-                                },
-                            )
-                            .await;
-                        });
+                        session_tasks.spawn(run_guarded_recover(events, async move {
+                            recovery
+                                .recover(key.trim())
+                                .await
+                                .map_err(|err| err.to_string())
+                        }));
                     }
                     Some(MatrixCmd::Logout) => {
                         // While the session can still say so: this device's pusher goes
@@ -4099,23 +4086,10 @@ impl Worker {
                     }) => {
                         let client = client.clone();
                         let events = self.events.clone();
-                        let events_fail = events.clone();
                         while session_tasks.try_join_next().is_some() {}
-                        session_tasks.spawn(async move {
-                            crate::reply_guard::run_or_reply_on_panic(
-                                "session::report_content",
-                                async move {
-                                    safety::report_content(client, events, room_id, event_id, reason)
-                                        .await;
-                                },
-                                move || {
-                                    let _ = events_fail.send(MatrixEvent::ReportResult(Err(
-                                        "Reporting the message failed unexpectedly.".to_owned(),
-                                    )));
-                                },
-                            )
-                            .await;
-                        });
+                        session_tasks.spawn(run_guarded_report_content(events.clone(), async move {
+                            safety::report_content(client, events, room_id, event_id, reason).await;
+                        }));
                     }
                     Some(MatrixCmd::SearchUsers { generation, query }) => {
                         user_searcher.start(generation, query);
@@ -4244,6 +4218,40 @@ impl Worker {
         }
         Ok(end)
     }
+}
+
+/// Panic-guarded wrapper for `MatrixCmd::Recover` (`A4-6`, `Pass 2 L5`).
+async fn run_guarded_recover(
+    events: crate::matrix::MatrixEventTx,
+    work: impl std::future::Future<Output = Result<(), String>>,
+) {
+    let events_fail = events.clone();
+    crate::reply_guard::run_or_reply_on_panic(
+        "session::recover",
+        async move {
+            let result = work.await;
+            let _ = events.send(MatrixEvent::RecoverResult(result));
+        },
+        move || {
+            let _ = events_fail.send(MatrixEvent::RecoverResult(Err(
+                "Recovery failed unexpectedly.".to_owned(),
+            )));
+        },
+    )
+    .await;
+}
+
+/// Panic-guarded wrapper for `MatrixCmd::ReportContent` (`A4-6`, `Pass 2 L5`).
+async fn run_guarded_report_content(
+    events: crate::matrix::MatrixEventTx,
+    work: impl std::future::Future<Output = ()>,
+) {
+    crate::reply_guard::run_or_reply_on_panic("session::report_content", work, move || {
+        let _ = events.send(MatrixEvent::ReportResult(Err(
+            "Reporting the message failed unexpectedly.".to_owned(),
+        )));
+    })
+    .await;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -10361,5 +10369,29 @@ mod tests {
                 "LoggedIn must not be emitted when session setup fails: {ev:?}"
             );
         }
+    }
+
+    /// Pass 2 L5: panics inside `MatrixCmd::Recover` and `MatrixCmd::ReportContent` emit
+    /// `RecoverResult(Err)` and `ReportResult(Err)` instead of wedging UI modals.
+    #[tokio::test]
+    async fn panicking_recover_and_report_content_emit_error_fallbacks() {
+        let (tx, mut rx) = crate::matrix::matrix_event_channel();
+        super::run_guarded_recover(tx.clone(), async {
+            panic!("synthetic recover panic");
+        })
+        .await;
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(MatrixEvent::RecoverResult(Err(_)))
+        ));
+
+        super::run_guarded_report_content(tx, async {
+            panic!("synthetic report_content panic");
+        })
+        .await;
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(MatrixEvent::ReportResult(Err(_)))
+        ));
     }
 }

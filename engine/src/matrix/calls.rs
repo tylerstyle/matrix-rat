@@ -405,40 +405,24 @@ impl Calls {
             return;
         };
         let events = self.events.clone();
-        let events_fail = events.clone();
-        let room_fail = room_id.clone();
-        let event_fail = event_id.clone();
-        self.tasks.spawn(async move {
-            crate::reply_guard::run_or_reply_on_panic(
-                "calls::decline_call",
-                async move {
-                    let result = match rt::timeout(CALL_CMD_TIMEOUT, async {
-                        let content = room.make_decline_call_event(&eid).await.map_err(|_| ())?;
-                        room.send(content).await.map_err(|_| ())?;
-                        Ok::<(), ()>(())
-                    })
-                    .await
-                    {
-                        Ok(Ok(())) => Ok(()),
-                        Ok(Err(())) => Err("could not decline call".to_owned()),
-                        Err(_) => Err("timed out declining call".to_owned()),
-                    };
-                    let _ = events.send(MatrixEvent::CallDeclineResult {
-                        room_id,
-                        event_id,
-                        result,
-                    });
-                },
-                move || {
-                    let _ = events_fail.send(MatrixEvent::CallDeclineResult {
-                        room_id: room_fail,
-                        event_id: event_fail,
-                        result: Err("could not decline call".to_owned()),
-                    });
-                },
-            )
-            .await;
-        });
+        self.tasks.spawn(run_guarded_decline_call(
+            room_id,
+            event_id,
+            events,
+            async move {
+                match rt::timeout(CALL_CMD_TIMEOUT, async {
+                    let content = room.make_decline_call_event(&eid).await.map_err(|_| ())?;
+                    room.send(content).await.map_err(|_| ())?;
+                    Ok::<(), ()>(())
+                })
+                .await
+                {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(())) => Err("could not decline call".to_owned()),
+                    Err(_) => Err("timed out declining call".to_owned()),
+                }
+            },
+        ));
     }
 
     pub(super) fn open_call_link(&mut self, room_id: String) {
@@ -462,30 +446,15 @@ impl Calls {
             return;
         };
         let events = self.events.clone();
-        let events_fail = events.clone();
-        let room_fail = room_id.clone();
-        self.tasks.spawn(async move {
-            crate::reply_guard::run_or_reply_on_panic(
-                "calls::open_call_link",
-                async move {
-                    let result =
-                        match rt::timeout(CALL_CMD_TIMEOUT, room.matrix_to_permalink()).await {
-                            Ok(Ok(uri)) => checked_matrix_to_url(&uri.to_string())
-                                .ok_or_else(|| "invalid matrix.to permalink".to_owned()),
-                            Ok(Err(_)) => Err("could not build call link".to_owned()),
-                            Err(_) => Err("timed out building call link".to_owned()),
-                        };
-                    let _ = events.send(MatrixEvent::CallLink { room_id, result });
-                },
-                move || {
-                    let _ = events_fail.send(MatrixEvent::CallLink {
-                        room_id: room_fail,
-                        result: Err("could not build call link".to_owned()),
-                    });
-                },
-            )
-            .await;
-        });
+        self.tasks
+            .spawn(run_guarded_call_link(room_id, events, async move {
+                match rt::timeout(CALL_CMD_TIMEOUT, room.matrix_to_permalink()).await {
+                    Ok(Ok(uri)) => checked_matrix_to_url(&uri.to_string())
+                        .ok_or_else(|| "invalid matrix.to permalink".to_owned()),
+                    Ok(Err(_)) => Err("could not build call link".to_owned()),
+                    Err(_) => Err("timed out building call link".to_owned()),
+                }
+            }));
     }
 
     pub(super) fn stop(&mut self) {
@@ -508,6 +477,61 @@ pub(super) fn is_rtc_notification(event: &AnySyncTimelineEvent) -> bool {
         event,
         AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RtcNotification(_))
     )
+}
+
+/// Panic-guarded wrapper for `Calls::decline_call` (`Pass 2 L1`).
+async fn run_guarded_decline_call(
+    room_id: String,
+    event_id: String,
+    events: crate::matrix::MatrixEventTx,
+    work: impl std::future::Future<Output = Result<(), String>>,
+) {
+    let events_fail = events.clone();
+    let room_fail = room_id.clone();
+    let event_fail = event_id.clone();
+    crate::reply_guard::run_or_reply_on_panic(
+        "calls::decline_call",
+        async move {
+            let result = work.await;
+            let _ = events.send(MatrixEvent::CallDeclineResult {
+                room_id,
+                event_id,
+                result,
+            });
+        },
+        move || {
+            let _ = events_fail.send(MatrixEvent::CallDeclineResult {
+                room_id: room_fail,
+                event_id: event_fail,
+                result: Err("could not decline call".to_owned()),
+            });
+        },
+    )
+    .await;
+}
+
+/// Panic-guarded wrapper for `Calls::open_call_link` (`Pass 2 L1`).
+async fn run_guarded_call_link(
+    room_id: String,
+    events: crate::matrix::MatrixEventTx,
+    work: impl std::future::Future<Output = Result<String, String>>,
+) {
+    let events_fail = events.clone();
+    let room_fail = room_id.clone();
+    crate::reply_guard::run_or_reply_on_panic(
+        "calls::open_call_link",
+        async move {
+            let result = work.await;
+            let _ = events.send(MatrixEvent::CallLink { room_id, result });
+        },
+        move || {
+            let _ = events_fail.send(MatrixEvent::CallLink {
+                room_id: room_fail,
+                result: Err("could not build call link".to_owned()),
+            });
+        },
+    )
+    .await;
 }
 
 #[cfg(test)]
@@ -991,5 +1015,36 @@ mod tests {
         if let Err(panic) = outcome {
             std::panic::resume_unwind(panic);
         }
+    }
+
+    /// Pass 2 L1 / Pass B N10: panics inside call decline and call link tasks emit error
+    /// replies so call controls never stay stuck.
+    #[tokio::test]
+    async fn panicking_call_tasks_emit_error_fallbacks() {
+        let (tx, mut rx) = crate::matrix::matrix_event_channel();
+        super::run_guarded_decline_call("!r:x".to_owned(), "$ev".to_owned(), tx.clone(), async {
+            panic!("synthetic decline_call panic");
+        })
+        .await;
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(MatrixEvent::CallDeclineResult {
+                ref room_id,
+                ref event_id,
+                result: Err(_),
+            }) if room_id == "!r:x" && event_id == "$ev"
+        ));
+
+        super::run_guarded_call_link("!r:x".to_owned(), tx, async {
+            panic!("synthetic open_call_link panic");
+        })
+        .await;
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(MatrixEvent::CallLink {
+                ref room_id,
+                result: Err(_),
+            }) if room_id == "!r:x"
+        ));
     }
 }

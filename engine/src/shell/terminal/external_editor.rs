@@ -573,11 +573,7 @@ mod tests {
         assert_eq!(
             drain(&mut held),
             [
-                "Timeline(!a, generation 1, 100 messages, start: true, detached: false)",
                 "Paginated(generation 1, start: true)",
-                "TimelineReset(!a, generation 1)",
-                "Timeline(!a, generation 1, 6 messages, start: false, detached: false)",
-                "TimelineReset(!a, generation 1)",
                 "TimelineReset(!a, generation 1)",
                 "Timeline(!a, generation 1, 0 messages, start: false, detached: false)",
                 "Timeline(!b, generation 2, 4 messages, start: false, detached: false)",
@@ -603,7 +599,6 @@ mod tests {
         assert_eq!(
             drain(&mut held),
             [
-                "Timeline(!a, generation 1, 20 messages, start: false, detached: false)",
                 "Timeline(!b, generation 2, 5 messages, start: false, detached: false)",
                 "TimelineReset(!a, generation 1)",
                 "Timeline(!a, generation 1, 22 messages, start: false, detached: false)",

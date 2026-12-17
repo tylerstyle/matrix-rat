@@ -150,9 +150,13 @@ impl Searcher {
         let events = self.events.clone();
         let ignored = self.ignored.clone();
         let left = self.left.clone();
-        self.task = Some(rt::spawn(async move {
-            run_search(client, events, ignored, &left, generation, query).await;
-        }));
+        self.task = Some(rt::spawn(run_guarded_search(
+            generation,
+            events.clone(),
+            async move {
+                run_search(client, events, ignored, &left, generation, query).await;
+            },
+        )));
     }
 
     pub(super) fn cancel(&mut self) {
@@ -160,6 +164,24 @@ impl Searcher {
             task.abort();
         }
     }
+}
+
+/// Panic-guarded wrapper for global message search so a panic finishes the loading state
+/// with an explicit error note instead of spinning forever (`Pass B N3`).
+async fn run_guarded_search(
+    generation: u64,
+    events: crate::matrix::MatrixEventTx,
+    work: impl std::future::Future<Output = ()>,
+) {
+    crate::reply_guard::run_or_reply_on_panic("search::global", work, move || {
+        let _ = events.send(MatrixEvent::SearchResults {
+            generation,
+            hits: Vec::new(),
+            done: true,
+            note: Some("Search stopped unexpectedly.".to_owned()),
+        });
+    })
+    .await;
 }
 
 impl Drop for Searcher {
@@ -1815,5 +1837,25 @@ mod tests {
         while events3.recv().await.is_some() {}
         syncing_a.abort();
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Pass B N3: a panic inside global message search delivers a terminal `SearchResults`
+    /// (`done: true` with an error note) instead of leaving the popup spinning.
+    #[tokio::test]
+    async fn panicking_global_search_emits_done_results_with_error_note() {
+        let (tx, mut rx) = crate::matrix::matrix_event_channel();
+        super::run_guarded_search(7, tx, async {
+            panic!("synthetic global search panic");
+        })
+        .await;
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(MatrixEvent::SearchResults {
+                generation: 7,
+                ref hits,
+                done: true,
+                note: Some(_),
+            }) if hits.is_empty()
+        ));
     }
 }

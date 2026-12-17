@@ -294,32 +294,36 @@ impl UserSearcher {
         let client = self.client.clone();
         let events = self.events.clone();
         let ignored = self.ignored.clone();
-        self.task = Some(rt::spawn(async move {
-            let results = match client.search_users(&trimmed, USER_SEARCH_LIMIT).await {
-                Ok(response) => response
-                    .results
-                    .into_iter()
-                    .filter(|user| !is_ignored_in(&ignored, &user.user_id))
-                    .map(|user| UserMatch {
-                        user_id: user.user_id.to_string(),
-                        display_name: user
-                            .display_name
-                            .map(|name| sanitize_line(&name))
-                            .filter(|name| !is_blank(name)),
-                        avatar: user.avatar_url.as_deref().and_then(safe_mxc),
-                    })
-                    .collect(),
-                Err(err) => {
-                    // User directory may be disabled on the homeserver; degrade silently.
-                    tracing::debug!(why = %crate::logsafe::kind(&err), generation, "user directory search failed");
-                    Vec::new()
-                }
-            };
-            let _ = events.send(MatrixEvent::UserSearchResults {
-                generation,
-                results,
-            });
-        }));
+        self.task = Some(rt::spawn(run_guarded_user_search(
+            generation,
+            events.clone(),
+            async move {
+                let results = match client.search_users(&trimmed, USER_SEARCH_LIMIT).await {
+                    Ok(response) => response
+                        .results
+                        .into_iter()
+                        .filter(|user| !is_ignored_in(&ignored, &user.user_id))
+                        .map(|user| UserMatch {
+                            user_id: user.user_id.to_string(),
+                            display_name: user
+                                .display_name
+                                .map(|name| sanitize_line(&name))
+                                .filter(|name| !is_blank(name)),
+                            avatar: user.avatar_url.as_deref().and_then(safe_mxc),
+                        })
+                        .collect(),
+                    Err(err) => {
+                        // User directory may be disabled on the homeserver; degrade silently.
+                        tracing::debug!(why = %crate::logsafe::kind(&err), generation, "user directory search failed");
+                        Vec::new()
+                    }
+                };
+                let _ = events.send(MatrixEvent::UserSearchResults {
+                    generation,
+                    results,
+                });
+            },
+        )));
     }
 
     pub(super) fn cancel(&mut self) {
@@ -331,6 +335,22 @@ impl UserSearcher {
     pub(super) fn stop(&mut self) {
         self.cancel();
     }
+}
+
+/// Panic-guarded wrapper for user directory search so a panic finishes the loading state
+/// with empty results instead of spinning forever (`Pass B N3`).
+async fn run_guarded_user_search(
+    generation: u64,
+    events: crate::matrix::MatrixEventTx,
+    work: impl std::future::Future<Output = ()>,
+) {
+    crate::reply_guard::run_or_reply_on_panic("safety::user_search", work, move || {
+        let _ = events.send(MatrixEvent::UserSearchResults {
+            generation,
+            results: Vec::new(),
+        });
+    })
+    .await;
 }
 
 impl Drop for UserSearcher {
@@ -924,5 +944,23 @@ mod tests {
             h1_guard.send(MatrixCmd::Shutdown);
             std::panic::resume_unwind(err.into_panic());
         }
+    }
+
+    /// Pass B N3: a panic inside user directory search emits an empty `UserSearchResults`
+    /// reply so the UI search spinner clears instead of hanging.
+    #[tokio::test]
+    async fn panicking_user_search_emits_empty_results_fallback() {
+        let (tx, mut rx) = crate::matrix::matrix_event_channel();
+        super::run_guarded_user_search(9, tx, async {
+            panic!("synthetic user search panic");
+        })
+        .await;
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(MatrixEvent::UserSearchResults {
+                generation: 9,
+                ref results,
+            }) if results.is_empty()
+        ));
     }
 }

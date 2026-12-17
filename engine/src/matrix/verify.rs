@@ -836,28 +836,10 @@ impl Verifier {
             VerifyCmd::SetUp { password } => {
                 let client = self.client.clone();
                 let events = self.events.clone();
-                let events_fail = events.clone();
                 let refresh = self.refresh.clone();
-                let refresh_fail = refresh.clone();
-                self.spawn(async move {
-                    crate::reply_guard::run_or_reply_on_panic(
-                        "verify::set_up",
-                        async move {
-                            let outcome = set_up_cross_signing(&client, password).await;
-                            let _ = events.send(MatrixEvent::CrossSigningSetUp(outcome));
-                            refresh.notify_one();
-                        },
-                        move || {
-                            let _ = events_fail.send(MatrixEvent::CrossSigningSetUp(
-                                SetUpOutcome::Failed(
-                                    "Setting up verification failed unexpectedly.".to_owned(),
-                                ),
-                            ));
-                            refresh_fail.notify_one();
-                        },
-                    )
-                    .await;
-                });
+                self.spawn(run_guarded_set_up(events, refresh, async move {
+                    set_up_cross_signing(&client, password).await
+                }));
             }
         }
     }
@@ -976,6 +958,31 @@ impl Verifier {
         }
         self.tasks.shutdown().await;
     }
+}
+
+/// Panic-guarded wrapper for `VerifyCmd::SetUp` (`A4-6`, `Pass 2 L5`).
+async fn run_guarded_set_up(
+    events: crate::matrix::MatrixEventTx,
+    refresh: Arc<Notify>,
+    work: impl std::future::Future<Output = SetUpOutcome>,
+) {
+    let events_fail = events.clone();
+    let refresh_fail = refresh.clone();
+    crate::reply_guard::run_or_reply_on_panic(
+        "verify::set_up",
+        async move {
+            let outcome = work.await;
+            let _ = events.send(MatrixEvent::CrossSigningSetUp(outcome));
+            refresh.notify_one();
+        },
+        move || {
+            let _ = events_fail.send(MatrixEvent::CrossSigningSetUp(SetUpOutcome::Failed(
+                "Setting up verification failed unexpectedly.".to_owned(),
+            )));
+            refresh_fail.notify_one();
+        },
+    )
+    .await;
 }
 
 /// Spawns a verification flow guarded by both `ReplyOnDrop` (clears `finished` even on
@@ -3516,5 +3523,29 @@ pub(super) mod tests {
             "panicking verification flow must release Verifier::busy()"
         );
         verifier.stop().await;
+    }
+
+    /// Pass 2 L5: a panic inside `VerifyCmd::SetUp` emits `CrossSigningSetUp(Failed)` and
+    /// nudges `refresh` so `verify.setting_up` never wedges.
+    #[tokio::test]
+    async fn panicking_verify_set_up_emits_failed_and_notifies_refresh() {
+        let (tx, mut rx) = crate::matrix::matrix_event_channel();
+        let refresh = Arc::new(Notify::new());
+        let notified = refresh.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        super::run_guarded_set_up(tx, Arc::clone(&refresh), async {
+            panic!("synthetic verify set_up panic");
+        })
+        .await;
+
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(MatrixEvent::CrossSigningSetUp(SetUpOutcome::Failed(_)))
+        ));
+        tokio::time::timeout(Duration::from_millis(100), notified)
+            .await
+            .expect("refresh must be notified on verify::set_up panic");
     }
 }

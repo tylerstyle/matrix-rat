@@ -679,46 +679,47 @@ impl EmoteManager {
         let state = self.state.clone();
         let poke = self.poke.clone();
         let manage_refresh = self.manage_refresh.clone();
-        self.tasks.spawn(async move {
-            let result = match RoomId::parse(&room_id) {
-                Ok(rid) => {
-                    match rt::timeout(
-                        GLOBAL_TOGGLE_TIMEOUT,
-                        client
-                            .account()
-                            .set_image_pack_enabled_globally(&rid, &state_key, enabled),
-                    )
-                    .await
-                    {
-                        Ok(Ok(())) => Ok(()),
-                        Ok(Err(err)) => {
-                            tracing::warn!(
-                                why = %crate::logsafe::kind(&err),
-                                "could not update image pack setting"
-                            );
-                            Err("Could not update image pack setting".to_owned())
-                        }
-                        Err(_) => {
-                            tracing::warn!("timed out updating image pack setting");
-                            Err("Could not update image pack setting".to_owned())
+        self.tasks.spawn(run_guarded_image_pack_toggle(
+            room_id,
+            state_key,
+            enabled,
+            events,
+            move |room_id, state_key| async move {
+                let result = match RoomId::parse(&room_id) {
+                    Ok(rid) => {
+                        match rt::timeout(
+                            GLOBAL_TOGGLE_TIMEOUT,
+                            client
+                                .account()
+                                .set_image_pack_enabled_globally(&rid, &state_key, enabled),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => Ok(()),
+                            Ok(Err(err)) => {
+                                tracing::warn!(
+                                    why = %crate::logsafe::kind(&err),
+                                    "could not update image pack setting"
+                                );
+                                Err("Could not update image pack setting".to_owned())
+                            }
+                            Err(_) => {
+                                tracing::warn!("timed out updating image pack setting");
+                                Err("Could not update image pack setting".to_owned())
+                            }
                         }
                     }
+                    Err(_) => Err("Could not update image pack setting".to_owned()),
+                };
+                if result.is_ok() {
+                    if lock(&state).requested {
+                        poke.notify_one();
+                    }
+                    super::manage::bump_refresh(&manage_refresh, &room_id);
                 }
-                Err(_) => Err("Could not update image pack setting".to_owned()),
-            };
-            if result.is_ok() {
-                if lock(&state).requested {
-                    poke.notify_one();
-                }
-                super::manage::bump_refresh(&manage_refresh, &room_id);
-            }
-            let _ = events.send(MatrixEvent::ImagePackGlobalResult {
-                room_id,
-                state_key,
-                enabled,
-                result,
-            });
-        });
+                result
+            },
+        ));
     }
 
     /// Drops what changed from the cache when pack events arrive, and loads again if the
@@ -815,6 +816,43 @@ impl Drop for EmoteManager {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// Panic-guarded wrapper for `EmoteManager::set_enabled_globally` (`Pass B N3`).
+async fn run_guarded_image_pack_toggle<F, Fut>(
+    room_id: String,
+    state_key: String,
+    enabled: bool,
+    events: crate::matrix::MatrixEventTx,
+    work: F,
+) where
+    F: FnOnce(String, String) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    let events_fail = events.clone();
+    let room_fail = room_id.clone();
+    let key_fail = state_key.clone();
+    crate::reply_guard::run_or_reply_on_panic(
+        "emotes::set_enabled_globally",
+        async move {
+            let result = work(room_id.clone(), state_key.clone()).await;
+            let _ = events.send(MatrixEvent::ImagePackGlobalResult {
+                room_id,
+                state_key,
+                enabled,
+                result,
+            });
+        },
+        move || {
+            let _ = events_fail.send(MatrixEvent::ImagePackGlobalResult {
+                room_id: room_fail,
+                state_key: key_fail,
+                enabled,
+                result: Err("Could not update image pack setting".to_owned()),
+            });
+        },
+    )
+    .await;
 }
 
 /// The content of global account data of type `event_type`: from the store, or else
@@ -2265,5 +2303,31 @@ mod tests {
         if let Err(payload) = outcome {
             std::panic::resume_unwind(payload);
         }
+    }
+
+    /// Pass B N3: a panic while toggling a room's image pack globally emits an `Err`
+    /// `ImagePackGlobalResult` so Room Info never stays stuck in busy state.
+    #[tokio::test]
+    async fn panicking_image_pack_toggle_emits_error_fallback() {
+        let (tx, mut rx) = crate::matrix::matrix_event_channel();
+        super::run_guarded_image_pack_toggle(
+            "!r:x".to_owned(),
+            "pack".to_owned(),
+            true,
+            tx,
+            |_, _| async {
+                panic!("synthetic image pack toggle panic");
+            },
+        )
+        .await;
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(MatrixEvent::ImagePackGlobalResult {
+                ref room_id,
+                ref state_key,
+                enabled: true,
+                result: Err(_),
+            }) if room_id == "!r:x" && state_key == "pack"
+        ));
     }
 }

@@ -1,11 +1,14 @@
-//! Coalescing worker-to-UI event channel (`S-9` / `A4-10` / Guards M1).
+//! Coalescing worker-to-UI event channel (`S-9` / `A4-10` / Guards M1 / Pass B N4).
 //!
 //! Latest-value snapshots (`Timeline`, `Rooms`, `Spaces`, `Typing`, `DetachedNew`,
-//! `PinnedEvents`, `OwnProfile`) overwrite their single slot in [`HeldEvents`] (respecting
-//! session and `TimelineReset` barriers), keeping queued memory `O(1)` even if the UI
-//! thread stalls on a frozen SSH terminal. Replies and one-shot events (`Paginated*`,
-//! `FileSaved`, `Archived`, `TimelineReset`, `Notice`, `LoggedOut`, `WorkerCrashed`, etc.)
-//! stay lossless in FIFO order, and sending never blocks or deadlocks the worker.
+//! `PinnedEvents`, `OwnProfile`) overwrite their single slot per snapshot key in
+//! [`HeldEvents`] (respecting session boundaries and keeping at most one
+//! `TimelineReset` + one `Timeline` per `(room_id, generation)`), keeping queued
+//! snapshot memory `O(1)` per snapshot key even if the UI thread stalls on a frozen SSH
+//! terminal. Replies and one-shot events (`Paginated*`, `FileSaved`, `Archived`,
+//! `Notice`, `LoggedOut`, `WorkerCrashed`, etc.) stay lossless in FIFO order, replaced
+//! payloads are freed outside the mutex lock, and sending never blocks or deadlocks the
+//! worker.
 
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
@@ -93,14 +96,15 @@ impl MatrixEventTx {
     /// Queues `event` without blocking, coalescing latest-value snapshots in place.
     /// Returns `Err(Box::new(SendError(event)))` if [`MatrixEventRx`] has been dropped.
     pub fn send(&self, event: MatrixEvent) -> Result<(), Box<SendError<MatrixEvent>>> {
-        let waker = {
+        let (waker, dropped) = {
             let mut inner = lock_or_recover(&self.shared.inner);
             if inner.closed {
                 return Err(Box::new(SendError(event)));
             }
-            inner.held.push(event);
-            inner.waker.take()
+            let dropped = inner.held.push_returning_replaced(event);
+            (inner.waker.take(), dropped)
         };
+        drop(dropped);
         if let Some(waker) = waker {
             waker.wake();
         }
@@ -115,10 +119,13 @@ impl MatrixEventTx {
 
 impl Drop for MatrixEventRx {
     fn drop(&mut self) {
-        let mut inner = lock_or_recover(&self.shared.inner);
-        inner.closed = true;
-        inner.waker = None;
-        inner.held.clear();
+        let dropped = {
+            let mut inner = lock_or_recover(&self.shared.inner);
+            inner.closed = true;
+            inner.waker = None;
+            inner.held.clear_returning()
+        };
+        drop(dropped);
     }
 }
 
@@ -159,11 +166,6 @@ impl MatrixEventRx {
         } else {
             Err(TryRecvError::Empty)
         }
-    }
-
-    /// Closes the channel to new sends (any events already queued can still be drained).
-    pub fn close(&mut self) {
-        lock_or_recover(&self.shared.inner).closed = true;
     }
 
     /// Returns `true` when no events are currently queued.
@@ -307,23 +309,34 @@ mod tests {
     }
 
     /// Sender drop wakes awaiting `recv()` with `None`, receiver drop closes sends, and
-    /// `TimelineReset` / session boundaries stay barriers inside the channel.
+    /// repeated `TimelineReset` + `Timeline` bursts keep at most one reset and one
+    /// timeline per key while preserving ordering after intervening one-shots (`Pass B N4`).
     #[tokio::test]
     async fn channel_close_wakeups_and_barriers_work() {
         let (tx, mut rx) = matrix_event_channel();
         tx.send(timeline_event(1)).unwrap();
-        tx.send(MatrixEvent::TimelineReset {
-            room_id: "!r:example.org".to_owned(),
+        tx.send(MatrixEvent::Paginated {
             generation: 1,
+            reached_start: true,
         })
         .unwrap();
-        tx.send(timeline_event(2)).unwrap();
-        tx.send(timeline_event(3)).unwrap();
+        for i in 0..50usize {
+            tx.send(MatrixEvent::TimelineReset {
+                room_id: "!r:example.org".to_owned(),
+                generation: 1,
+            })
+            .unwrap();
+            tx.send(timeline_event(10 + i)).unwrap();
+        }
+        // Intervening Paginated + at most one TimelineReset + latest Timeline (59): 3 total!
         assert_eq!(rx.queued_len(), 3);
 
         assert!(matches!(
             rx.recv().await,
-            Some(MatrixEvent::Timeline { messages, .. }) if messages[0].body == "msg 1"
+            Some(MatrixEvent::Paginated {
+                generation: 1,
+                reached_start: true,
+            })
         ));
         assert!(matches!(
             rx.recv().await,
@@ -331,7 +344,7 @@ mod tests {
         ));
         assert!(matches!(
             rx.recv().await,
-            Some(MatrixEvent::Timeline { messages, .. }) if messages[0].body == "msg 3"
+            Some(MatrixEvent::Timeline { messages, .. }) if messages[0].body == "msg 59"
         ));
 
         // Dropping the last sender wakes a blocked `recv().await` with `None`.

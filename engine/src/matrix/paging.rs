@@ -43,9 +43,9 @@ impl Paging {
     /// Loads the page with `load` and delivers the answer through `deliver` (used by
     /// `rooms.rs` to route `Paginated*` through the open room's forwarder so held
     /// `Timeline` snapshots always flush first — `Pass 2 M2`).
-    pub(super) fn spawn_with(
-        load: impl Future<Output = MatrixEvent> + SendOutsideWasm + 'static,
-        deliver: impl FnOnce(MatrixEvent) + SendOutsideWasm + 'static,
+    pub(super) fn spawn_with<T>(
+        load: impl Future<Output = T> + SendOutsideWasm + 'static,
+        deliver: impl FnOnce(T) + SendOutsideWasm + 'static,
     ) -> Self {
         let answered = Arc::new(AtomicBool::new(false));
         let done = answered.clone();
