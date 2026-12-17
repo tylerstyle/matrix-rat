@@ -4434,13 +4434,12 @@ enum ErrorRetryAction {
 /// Idempotent/background commands that `LoggedIn` re-issues anyway
 /// are skipped quietly without spamming toasts.
 fn refuse_command_during_restart(command: MatrixCmd, events: &crate::matrix::MatrixEventTx) {
-    const MSG: &str = "Not connected; connection is restarting";
     match command {
         MatrixCmd::InThread { command, .. } => refuse_command_during_restart(*command, events),
         MatrixCmd::SendFiles { send, .. } => {
             let _ = events.send(MatrixEvent::FilesNotSent {
                 send,
-                reason: "Connection is restarting".to_owned(),
+                reason: RESTARTING.to_owned(),
             });
         }
         MatrixCmd::BigUpload(BigUploadCmd::Start {
@@ -4449,7 +4448,7 @@ fn refuse_command_during_restart(command: MatrixCmd, events: &crate::matrix::Mat
             let _ = events.send(MatrixEvent::BigUpload(BigUploadUpdate {
                 upload,
                 attempt,
-                state: BigUploadState::Failed("Connection is restarting".to_owned()),
+                state: BigUploadState::Failed(RESTARTING.to_owned()),
             }));
         }
         MatrixCmd::BigUpload(BigUploadCmd::Cancel { upload }) => {
@@ -4474,19 +4473,19 @@ fn refuse_command_during_restart(command: MatrixCmd, events: &crate::matrix::Mat
             let _ = events.send(MatrixEvent::FileSaved {
                 key: file.key,
                 open,
-                result: Err("Connection is restarting".to_owned()),
+                result: Err(RESTARTING.to_owned()),
             });
         }
         MatrixCmd::Recover { .. } => {
             let _ = events.send(MatrixEvent::RecoverResult(Err(
-                "Connection is restarting".to_owned()
+                RESTARTING.to_owned()
             )));
         }
         MatrixCmd::RetryDecryption { room_id, event_id } => {
             let _ = events.send(MatrixEvent::DecryptionRetried {
                 room_id,
                 event_id,
-                result: Err("Connection is restarting".to_owned()),
+                result: Err(RESTARTING.to_owned()),
             });
         }
         MatrixCmd::EventByTimestamp {
@@ -4501,19 +4500,19 @@ fn refuse_command_during_restart(command: MatrixCmd, events: &crate::matrix::Mat
         MatrixCmd::FetchSource { request, .. } => {
             let _ = events.send(MatrixEvent::Source {
                 request,
-                result: Err("Connection is restarting".to_owned()),
+                result: Err(RESTARTING.to_owned()),
             });
         }
         MatrixCmd::FetchEditHistory { request, .. } => {
             let _ = events.send(MatrixEvent::EditHistory {
                 request,
-                result: Err("Connection is restarting".to_owned()),
+                result: Err(RESTARTING.to_owned()),
             });
         }
         MatrixCmd::FetchUserProfile { request, .. } => {
             let _ = events.send(MatrixEvent::UserProfile {
                 request,
-                result: Err("Connection is restarting".to_owned()),
+                result: Err(RESTARTING.to_owned()),
             });
         }
         MatrixCmd::ListThreads {
@@ -4538,7 +4537,7 @@ fn refuse_command_during_restart(command: MatrixCmd, events: &crate::matrix::Mat
         MatrixCmd::OpenEvent { generation, .. } => {
             let _ = events.send(MatrixEvent::JumpFailed {
                 generation,
-                reason: "Connection is restarting".to_owned(),
+                reason: RESTARTING.to_owned(),
             });
         }
         MatrixCmd::SearchMessages { generation, .. } => {
@@ -4546,7 +4545,7 @@ fn refuse_command_during_restart(command: MatrixCmd, events: &crate::matrix::Mat
                 generation,
                 hits: Vec::new(),
                 done: true,
-                note: Some("Connection is restarting".to_owned()),
+                note: Some(RESTARTING.to_owned()),
             });
         }
         MatrixCmd::SearchUsers { generation, .. } => {
@@ -4559,7 +4558,7 @@ fn refuse_command_during_restart(command: MatrixCmd, events: &crate::matrix::Mat
         | MatrixCmd::DirectoryNextPage { generation } => {
             let _ = events.send(MatrixEvent::DirectoryError {
                 generation,
-                message: "Connection is restarting".to_owned(),
+                message: RESTARTING.to_owned(),
             });
         }
         MatrixCmd::MeasureStores { generation } => {
@@ -4581,77 +4580,77 @@ fn refuse_command_during_restart(command: MatrixCmd, events: &crate::matrix::Mat
                 room_id,
                 state_key,
                 enabled,
-                result: Err("Connection is restarting".to_owned()),
+                result: Err(RESTARTING.to_owned()),
             });
         }
         MatrixCmd::SetOwnDisplayName { .. } => {
             let _ = events.send(MatrixEvent::OwnProfileResult {
                 what: OwnProfileAction::DisplayName,
-                result: Err("Connection is restarting".to_owned()),
+                result: Err(RESTARTING.to_owned()),
             });
         }
         MatrixCmd::SetOwnAvatar { .. } => {
             let _ = events.send(MatrixEvent::OwnProfileResult {
                 what: OwnProfileAction::Avatar,
-                result: Err("Connection is restarting".to_owned()),
+                result: Err(RESTARTING.to_owned()),
             });
         }
         MatrixCmd::RemoveOwnAvatar => {
             let _ = events.send(MatrixEvent::OwnProfileResult {
                 what: OwnProfileAction::RemoveAvatar,
-                result: Err("Connection is restarting".to_owned()),
+                result: Err(RESTARTING.to_owned()),
             });
         }
         MatrixCmd::ReportContent { .. } => {
             let _ = events.send(MatrixEvent::ReportResult(Err(
-                "Connection is restarting".to_owned()
+                RESTARTING.to_owned()
             )));
         }
         MatrixCmd::IgnoreUser { user_id } => {
             let _ = events.send(MatrixEvent::IgnoreResult {
                 user_id,
                 ignored: true,
-                result: Err("Connection is restarting".to_owned()),
+                result: Err(RESTARTING.to_owned()),
             });
         }
         MatrixCmd::UnignoreUser { user_id } => {
             let _ = events.send(MatrixEvent::IgnoreResult {
                 user_id,
                 ignored: false,
-                result: Err("Connection is restarting".to_owned()),
+                result: Err(RESTARTING.to_owned()),
             });
         }
         MatrixCmd::Forward { to_room_id, .. } => {
             let _ = events.send(MatrixEvent::ForwardResult {
                 to_room_id,
                 to_room_name: String::new(),
-                result: Err("Connection is restarting".to_owned()),
+                result: Err(RESTARTING.to_owned()),
             });
         }
         MatrixCmd::DeclineCall { room_id, event_id } => {
             let _ = events.send(MatrixEvent::CallDeclineResult {
                 room_id,
                 event_id,
-                result: Err("Connection is restarting".to_owned()),
+                result: Err(RESTARTING.to_owned()),
             });
         }
         MatrixCmd::OpenCallLink { room_id } => {
             let _ = events.send(MatrixEvent::CallLink {
                 room_id,
-                result: Err("Connection is restarting".to_owned()),
+                result: Err(RESTARTING.to_owned()),
             });
         }
         MatrixCmd::FetchPinned { room_id } => {
             let _ = events.send(MatrixEvent::PinnedList {
                 room_id,
                 items: Vec::new(),
-                error: Some("Connection is restarting".to_owned()),
+                error: Some(RESTARTING.to_owned()),
             });
         }
         MatrixCmd::FetchAudio { id, .. } => {
             let _ = events.send(MatrixEvent::AudioFetched {
                 id,
-                result: Err("Connection is restarting".to_owned()),
+                result: Err(RESTARTING.to_owned()),
             });
         }
         MatrixCmd::FetchVideo { id, .. } => {
@@ -4663,7 +4662,7 @@ fn refuse_command_during_restart(command: MatrixCmd, events: &crate::matrix::Mat
         MatrixCmd::FetchSpeech { id, .. } => {
             let _ = events.send(MatrixEvent::SpeechFetched {
                 id,
-                result: Err("Connection is restarting".to_owned()),
+                result: Err(RESTARTING.to_owned()),
             });
         }
         #[cfg(not(target_family = "wasm"))]
@@ -4692,20 +4691,20 @@ fn refuse_command_during_restart(command: MatrixCmd, events: &crate::matrix::Mat
         MatrixCmd::Send { send, .. } => {
             let _ = events.send(MatrixEvent::TextNotSent {
                 send,
-                reason: NOT_CONNECTED.to_owned(),
+                reason: RESTARTING.to_owned(),
             });
         }
         MatrixCmd::Collect(cmd) => match cmd {
             CollectCmd::Archive { request, .. } => {
                 let _ = events.send(MatrixEvent::Collect(CollectEvent::Archived {
                     request,
-                    result: Err(MSG.to_owned()),
+                    result: Err(RESTARTING.to_owned()),
                 }));
             }
             CollectCmd::Unread { request, .. } | CollectCmd::Last { request, .. } => {
                 let _ = events.send(MatrixEvent::Collect(CollectEvent::Unread {
                     request,
-                    result: Err(MSG.to_owned()),
+                    result: Err(RESTARTING.to_owned()),
                 }));
             }
             CollectCmd::Gallery { request, from, .. } => {
@@ -4743,7 +4742,7 @@ fn refuse_command_during_restart(command: MatrixCmd, events: &crate::matrix::Mat
         | MatrixCmd::Identity(_)
         | MatrixCmd::Push(_)
         | MatrixCmd::Saved(_) => {
-            let _ = events.send(MatrixEvent::ActionFailed(MSG.to_owned()));
+            let _ = events.send(MatrixEvent::ActionFailed(RESTARTING.to_owned()));
         }
         // Idempotent / background / lifecycle commands re-issued automatically on `LoggedIn`
         // (or already handled by callers).
@@ -5370,6 +5369,9 @@ fn refuse_send(events: &crate::matrix::MatrixEventTx, command: &MatrixCmd, reaso
 
 /// Why a message or files are answered as not sent when there is no session.
 const NOT_CONNECTED: &str = "Could not send: not connected";
+/// Why any command is refused while a session that failed starts again: one wording for
+/// all, whatever the toast it ends in.
+const RESTARTING: &str = "Connection is restarting";
 /// Why a message or files are answered as not sent when they come while this tab is
 /// paused (frozen) and too much waits already.
 const PAUSED_FULL: &str = "Could not send: this tab is paused";
@@ -8975,7 +8977,7 @@ mod tests {
         ));
         match answers.try_recv() {
             Ok(MatrixEvent::TextNotSent { send, reason }) => {
-                assert_eq!((send, reason.as_str()), (5, NOT_CONNECTED));
+                assert_eq!((send, reason.as_str()), (5, RESTARTING));
             }
             other => panic!("{other:?}"),
         }
@@ -9012,6 +9014,57 @@ mod tests {
             refuse_command_during_restart(MatrixCmd::BigUpload(command), &events);
         }
         assert!(answers.try_recv().is_err());
+    }
+
+    /// Whatever is refused while a session starts again gives the same reason, so the
+    /// toasts read alike.
+    #[test]
+    fn commands_refused_while_a_session_restarts_give_one_reason() {
+        let (events, mut answers) = crate::matrix::matrix_event_channel();
+        refuse_command_during_restart(
+            MatrixCmd::Send {
+                send: 1,
+                room_id: "!room:localhost".into(),
+                message: crate::format::parse("hello"),
+                reply_to: None,
+            },
+            &events,
+        );
+        refuse_command_during_restart(
+            MatrixCmd::SendFiles {
+                send: 2,
+                room_id: "!room:localhost".into(),
+                files: vec![std::path::PathBuf::from("/nowhere/notes.txt").into()],
+                caption: None,
+                reply_to: None,
+                noted: Vec::new(),
+            },
+            &events,
+        );
+        refuse_command_during_restart(
+            MatrixCmd::Collect(CollectCmd::Archive {
+                request: 3,
+                room_id: "!room:localhost".into(),
+                span: crate::collect::Span::Days(7),
+                to: crate::files::SaveTo::Dir("/nowhere".into()),
+                room_name: "Plans".into(),
+                file_name: "Plans.md".into(),
+            }),
+            &events,
+        );
+        let mut reasons = Vec::new();
+        while let Ok(answer) = answers.try_recv() {
+            reasons.push(match answer {
+                MatrixEvent::TextNotSent { reason, .. }
+                | MatrixEvent::FilesNotSent { reason, .. } => reason,
+                MatrixEvent::Collect(CollectEvent::Archived {
+                    result: Err(reason),
+                    ..
+                }) => reason,
+                other => panic!("{other:?}"),
+            });
+        }
+        assert_eq!(reasons, [RESTARTING; 3]);
     }
 
     /// A message or files handed over while there is no session (here: before the login,
