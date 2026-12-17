@@ -601,6 +601,16 @@ impl Timelines {
     /// commands left running, and the unread marks still to be sent. Nothing of the
     /// session goes on after it: a logout clears its stores right after.
     pub async fn stop(&mut self) {
+        self.abort_tasks();
+        // Files being sent go no further, and are answered as not sent.
+        self.uploads.stop().await;
+        // A big file being sent goes no further: its page keeps it, for another try.
+        self.big_uploads.stop().await;
+    }
+
+    /// What of [`Self::stop`] needs no wait: the timelines closed, and every task they
+    /// started stopped (a task held by its handle alone would run on).
+    fn abort_tasks(&mut self) {
         self.close();
         for (_, mut build) in self.pending_builds.drain() {
             if let Some(task) = build.standalone_task.take() {
@@ -617,16 +627,15 @@ impl Timelines {
         self.actions.abort_all();
         self.lookups.abort_all();
         self.unread_flags.stop();
-        // Files being sent go no further, and are answered as not sent.
-        self.uploads.stop().await;
-        // A big file being sent goes no further: its page keeps it, for another try.
-        self.big_uploads.stop().await;
     }
 }
 
+/// A worker that unwinds (a panic) drops its timelines without the wait of `stop`: their
+/// tasks stop all the same. The uploads' tasks stop as their sets are dropped, and a file
+/// being sent is answered as not sent then.
 impl Drop for Timelines {
     fn drop(&mut self) {
-        self.stop();
+        self.abort_tasks();
     }
 }
 
@@ -7172,6 +7181,53 @@ mod tests {
             left.clone(),
         );
         (timelines, received)
+    }
+
+    /// A worker that panics drops its timelines without stopping them first: the tasks
+    /// they hold by a handle alone (the threads popup's list, an edit's history) end all
+    /// the same, and do not run on against the session that is gone.
+    #[tokio::test]
+    async fn timelines_dropped_without_a_stop_end_the_tasks_they_started() {
+        struct Ends(Arc<AtomicBool>);
+        impl Drop for Ends {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let waits_for_ever = |ended: &Arc<AtomicBool>| {
+            let ends = Ends(Arc::clone(ended));
+            crate::rt::spawn(async move {
+                let _ends = ends;
+                std::future::pending::<()>().await;
+            })
+        };
+        // Nothing is asked of the server.
+        let client = matrix_sdk::Client::builder()
+            .homeserver_url("http://127.0.0.1:1")
+            .build()
+            .await
+            .unwrap();
+        let (mut timelines, _events) =
+            timelines_of(client, &crate::matrix::left::LeftRooms::default());
+        let lister = Arc::new(AtomicBool::new(false));
+        let history = Arc::new(AtomicBool::new(false));
+        timelines.thread_lister = Some(waits_for_ever(&lister));
+        timelines.edit_history = Some(waits_for_ever(&history));
+
+        drop(timelines);
+
+        let ended = tokio::time::timeout(Duration::from_secs(5), async {
+            while !(lister.load(Ordering::SeqCst) && history.load(Ordering::SeqCst)) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(
+            ended.is_ok(),
+            "a task of the dropped timelines runs on: list {}, history {}",
+            lister.load(Ordering::SeqCst),
+            history.load(Ordering::SeqCst)
+        );
     }
 
     /// The futures of handling a command stay small, and with them the stack it takes.
