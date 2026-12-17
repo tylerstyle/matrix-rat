@@ -16772,7 +16772,12 @@ if (part("browser-crash-safety")) {
 
       // Tab 2: re-acquire mr.page on holder (was stolen by Tab 1), tap "Use here" -> wait
       // past 12 s bound -> release mr.worker -> click Retry -> starts cleanly!
-      await holder.eval(`navigator.locks.request("mr.page", () => new Promise(() => {})).catch(() => {})`);
+      await holder.eval(`new Promise((ready) => {
+        navigator.locks.request("mr.page", () => {
+          ready(true);
+          return new Promise(() => {});
+        }).catch(() => {});
+      })`);
       takerRetry = await Page.open("h4-wait-retry", pageUrl, 1280, 800, "dark", holder.browserContextId);
       const useHere2 = await takerRetry.waitOverlay((o) => o.shown && o.button === "Use here", "Use here (retry)", 15000);
       if (useHere2?.button === "Use here") await takerRetry.clickOverlayButton();
