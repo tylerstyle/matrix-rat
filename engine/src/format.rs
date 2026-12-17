@@ -912,9 +912,26 @@ mod tests {
         assert_eq!(shown("1. a\n2. b").0, ["1. a", "2. b"]);
     }
 
+    /// Two quotes in a row are one quote unless a blank line was typed between them: they
+    /// are shown parted, the blank line outside the quotes.
+    #[test]
+    fn two_quotes_typed_with_a_blank_line_between_them_are_parted() {
+        let (lines, html) = shown("> a\n\n> b");
+        assert_eq!(
+            html,
+            "<blockquote>\n<p>a</p>\n</blockquote>\n<blockquote>\n<p>b</p>\n</blockquote>"
+        );
+        assert_eq!(lines, ["┃ a", "", "┃ b"]);
+        assert_eq!(shown("> - a\n\n> b").0, ["┃ • a", "", "┃ b"]);
+        assert_eq!(shown("> > a\n>\n> > b").0, ["┃ ┃ a", "┃ ", "┃ ┃ b"]);
+        // Without the blank line it is one quote, and its lines are as they were.
+        assert_eq!(shown("> a\n> b").0, ["┃ a", "┃ b"]);
+    }
+
     /// Where Markdown makes the same HTML with or without a blank line, none is added:
-    /// a list, a quote, a heading or code may follow a paragraph straight away, and
-    /// anything may follow a heading or a code block.
+    /// a list, a quote, a heading or code may follow a paragraph straight away, anything
+    /// may follow a heading or a code block, and a quote or a list that ends with one of
+    /// those (or with nothing) ends at the next line anyway.
     #[test]
     fn where_a_typed_blank_line_cannot_be_told_none_is_added() {
         for (tight, loose, expected) in [
@@ -925,6 +942,13 @@ mod tests {
             ("# T\nb", "# T\n\nb", &["T", "b"]),
             ("# T\n- b", "# T\n\n- b", &["T", "• b"]),
             ("```\nx\n```\nb", "```\nx\n```\n\nb", &["x", "b"]),
+            (
+                "> ```\n> x\n> ```\nafter",
+                "> ```\n> x\n> ```\n\nafter",
+                &["┃ x", "after"],
+            ),
+            ("- # T\nafter", "- # T\n\nafter", &["• T", "after"]),
+            ("a\n>\nb", "a\n>\n\nb", &["a", "b"]),
         ] {
             let (lines, html) = shown(tight);
             assert_eq!(shown(loose).1, html, "{tight:?}");
