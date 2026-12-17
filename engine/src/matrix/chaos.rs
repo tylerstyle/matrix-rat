@@ -121,9 +121,9 @@ pub(super) struct Request {
 struct State {
     rules: Vec<Rule>,
     seen: Vec<Request>,
-    /// Connections refused while the homeserver was "down" (never in `seen`: they
-    /// brought no request).
-    refused: usize,
+    /// When each request refused while the homeserver was "down" came, and its path
+    /// (empty: none came). Never in `seen`: they got no further.
+    refused: Vec<(tokio::time::Instant, String)>,
     /// The longest a sync request may wait for news (`short_polls`).
     poll_cap: Option<Duration>,
 }
@@ -197,7 +197,20 @@ impl Proxy {
 
     /// The connections refused so far while the homeserver was down.
     pub(super) fn refused(&self) -> usize {
-        self.state.lock().unwrap().refused
+        self.state.lock().unwrap().refused.len()
+    }
+
+    /// When those of them whose path has `path` in it came, in order.
+    pub(super) fn refused_on(&self, path: &str) -> Vec<tokio::time::Instant> {
+        let state = self.state.lock().unwrap();
+        let mut at: Vec<_> = state
+            .refused
+            .iter()
+            .filter(|(_, seen)| seen.contains(path))
+            .map(|(at, _)| *at)
+            .collect();
+        at.sort();
+        at
     }
 
     /// The requests so far whose path has `path` in it.
@@ -231,7 +244,14 @@ async fn serve(
     mut downs: watch::Receiver<Option<tokio::time::Instant>>,
 ) {
     if is_down(&downs) {
-        state.lock().unwrap().refused += 1;
+        // What it was, to be counted; then the reset all the same.
+        let came = tokio::time::Instant::now();
+        let request = tokio::time::timeout(Duration::from_secs(1), read_request(&mut client))
+            .await
+            .ok()
+            .flatten();
+        let path = request.map(|request| request.path).unwrap_or_default();
+        state.lock().unwrap().refused.push((came, path));
         reset(client);
         return;
     }
@@ -807,7 +827,8 @@ mod tests {
         open(&mut session, room.room_id().as_str(), 1).await;
 
         let before = proxy.seen(SYNC).len();
-        proxy.down_for(Duration::from_secs(10));
+        // Long enough for the session loop's pauses of 1, 2 and 4 s between the starts.
+        proxy.down_for(Duration::from_secs(15));
         let mut offline = 0;
         let mut tries = None;
         let mut arrived = false;
@@ -837,14 +858,31 @@ mod tests {
         .await
         .expect("synced again, with what came meanwhile");
         assert_eq!(offline, 1, "offline once");
-        // The sync's tries while it was down are refused connections: they bring no
-        // request to count. Those after it was back are requests.
+        // The sync's tries while it was down were refused: they count too. Each start of
+        // the sync is two sliding syncs of up to three tries each (the SDK's
+        // `retry_limit(3)`, half a second and a second apart), some 30 in the 15 s with the
+        // pauses and some 60 without them; a hot loop makes hundreds.
         let refused = proxy.refused();
-        let tries = tries.unwrap_or_default() + refused;
-        assert!(refused >= 1, "the sync tried while it was down");
+        let sync_refused = proxy.refused_on(SYNC);
+        let tries = tries.unwrap_or_default() + sync_refused.len();
+        assert!(!sync_refused.is_empty(), "the sync tried while it was down");
         assert!(
-            tries <= 30,
-            "no hot loop while it is down: {tries} tries of the sync, {refused} refused"
+            tries <= 50,
+            "no hot loop while it is down: {tries} tries of the sync, {} of them refused \
+             ({refused} requests refused in all)",
+            sync_refused.len()
+        );
+        // The session loop's own pauses between the starts (1 s, then 2 s, then 4 s) are
+        // longer than the SDK's between its tries (at most a second).
+        let longest = sync_refused
+            .windows(2)
+            .map(|pair| pair[1] - pair[0])
+            .max()
+            .unwrap_or_default();
+        assert!(
+            longest >= Duration::from_millis(1800),
+            "the sync pauses between its starts while it is down: the longest pause was \
+             {longest:?}"
         );
         session.end().await;
     }
