@@ -528,6 +528,49 @@ mod tests {
     use crate::model::{ImageSource, ItemRef, SendState};
     use crate::paths::Paths;
 
+    /// The note of a file that waited its turn, whose forget was cut short as it reached
+    /// the send queue (the session ended while the browser's store read before writing;
+    /// here, as the fence holds it back), is written whole when the send is stopped: the
+    /// file is not told as not sent at the next start. Before, the forget the stop said
+    /// again found nothing left to change, and wrote nothing.
+    #[tokio::test]
+    async fn a_waiting_files_note_whose_write_a_stop_cut_short_is_written_whole() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use super::super::big_upload::{BigUploads, WaitingFile, take_interrupted};
+
+        let client = Client::builder()
+            .homeserver_url("http://127.0.0.1:1")
+            .build()
+            .await
+            .unwrap();
+        let (events, _answers) = tokio::sync::mpsc::unbounded_channel();
+        let mut big = BigUploads::new(client.clone(), events.clone());
+        let fence = Arc::new(AtomicBool::new(false));
+        big.set_write_fence(Arc::clone(&fence));
+        let waiting = WaitingFile {
+            upload: 101,
+            name: "one.txt".into(),
+            size: 3,
+        };
+        big.note_waiting("!room:localhost", vec![waiting]).await;
+        let noted = big.sent_notes(vec![101]);
+        // Its file is in the send queue; the forget is gone from memory, not the store.
+        fence.store(true, Ordering::SeqCst);
+        big.forget_waiting(&[101]).await;
+        fence.store(false, Ordering::SeqCst);
+        let mut uploads = Uploads::new(client.clone(), events);
+        uploads.noted.push(noted);
+        uploads.stop().await;
+        let told: Vec<String> = take_interrupted(&client, &AtomicBool::default())
+            .await
+            .0
+            .into_iter()
+            .map(|cut| cut.name)
+            .collect();
+        assert_eq!(told, Vec::<String>::new());
+    }
+
     /// `len` bytes that begin as an Ogg file does. Not a real sound: nothing plays it.
     fn ogg(len: usize) -> Vec<u8> {
         b"OggS"

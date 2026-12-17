@@ -269,7 +269,8 @@ impl BigUploads {
                     // that failed stays noted: its page may still go before it is tried
                     // again or put away. Told first: the task may be stopped while the
                     // note is written (the session's end then forgets the note of one
-                    // whose message is in the send queue, `Self::stop`).
+                    // whose message is in the send queue, `Self::stop`, and writes again
+                    // what a write cut short left out, `Notes::unwritten`).
                     let done = !matches!(state, BigUploadState::Failed(_));
                     tell(state);
                     if done {
@@ -603,6 +604,12 @@ struct Notes {
     /// The numbers of those only counted (the oldest go past [`MAX_UNNOTED`]): one that
     /// ends is counted no more.
     unnoted: VecDeque<u64>,
+    /// The store may not hold the notes as they are here: the last write was held back
+    /// by the fence, failed, or was cut short (its task stopped at the end of a session,
+    /// as the browser's store reads before it writes). The next change is written even
+    /// where it changes nothing here: a forget the end of a session says again then
+    /// reaches the store.
+    unwritten: bool,
 }
 
 impl Notes {
@@ -662,7 +669,7 @@ impl UnderWay {
             }
             notes.all.push(noted);
         }
-        self.write(&notes).await;
+        self.write(&mut notes).await;
     }
 
     /// The upload numbered `upload` is no longer under way.
@@ -676,8 +683,8 @@ impl UnderWay {
         let before = (notes.all.len(), notes.unnoted.len());
         notes.all.retain(|other| !uploads.contains(&other.upload));
         notes.unnoted.retain(|other| !uploads.contains(other));
-        if (notes.all.len(), notes.unnoted.len()) != before {
-            self.write(&notes).await;
+        if (notes.all.len(), notes.unnoted.len()) != before || notes.unwritten {
+            self.write(&mut notes).await;
         }
     }
 
@@ -687,10 +694,12 @@ impl UnderWay {
         let mut notes = self.noted.lock().await;
         notes.all.retain(|other| uploads.contains(&other.upload));
         notes.unnoted.retain(|other| uploads.contains(other));
-        self.write(&notes).await;
+        self.write(&mut notes).await;
     }
 
-    async fn write(&self, notes: &Notes) {
+    async fn write(&self, notes: &mut Notes) {
+        // Until the store says it has them: a write stopped half-way leaves this set.
+        notes.unwritten = true;
         // The page is frozen, or another has the session: the store is not this one's
         // to write. The notes stay as they are here, for the next write.
         if fenced(&self.fence) {
@@ -705,8 +714,11 @@ impl UnderWay {
                 .await
                 .map(drop)
         };
-        if let Err(err) = written {
-            tracing::warn!(why = %logsafe::kind(&err), "could not note the big uploads under way");
+        match written {
+            Ok(()) => notes.unwritten = false,
+            Err(err) => {
+                tracing::warn!(why = %logsafe::kind(&err), "could not note the big uploads under way");
+            }
         }
     }
 }
@@ -728,8 +740,8 @@ pub(super) struct SentNotes {
 
 impl SentNotes {
     /// The file at `place` in the send went to the send queue, or was refused: its note
-    /// goes. Taken off the list only once that is written, so that a send stopped
-    /// meanwhile forgets it again.
+    /// goes. Taken off the list only once that is done, so that a send stopped meanwhile
+    /// forgets it again; a write it cut short is then made whole (`Notes::unwritten`).
     pub(super) async fn forget(&self, place: usize) {
         let noted = lock_or_recover(&self.left).get(place).copied().flatten();
         let Some(upload) = noted else {
@@ -741,16 +753,14 @@ impl SentNotes {
         }
     }
 
-    /// The send is answered, or stopped: the notes left go.
+    /// The send is answered, or stopped: the notes left go. With none left, a write cut
+    /// short is still made whole (`Notes::unwritten`).
     pub(super) async fn forget_all(&self) {
         let left: Vec<u64> = lock_or_recover(&self.left)
             .iter()
             .flatten()
             .copied()
             .collect();
-        if left.is_empty() {
-            return;
-        }
         self.under_way.forget_all(&left).await;
         for noted in lock_or_recover(&self.left).iter_mut() {
             if noted.is_some_and(|upload| left.contains(&upload)) {
@@ -2284,6 +2294,66 @@ mod tests {
             .map(|cut| cut.name)
             .collect();
         assert_eq!(told, ["2.mp4"]);
+    }
+
+    /// A note whose write was cut short (its task stopped at the end of a session while
+    /// the browser's store read before writing; here, as the fence holds it back) is
+    /// written whole when the end of the session forgets the upload again: one whose
+    /// message is in the send queue is not told as cut off at the next start. Before,
+    /// that forget found nothing left to change, and wrote nothing.
+    #[tokio::test]
+    async fn a_note_whose_write_the_end_of_a_session_cut_short_is_written_whole() {
+        let client = Client::builder()
+            .homeserver_url("http://127.0.0.1:1")
+            .build()
+            .await
+            .unwrap();
+        let (events, _answers) = tokio::sync::mpsc::unbounded_channel();
+        let mut uploads = BigUploads::new(client.clone(), events);
+        let fence = Arc::new(AtomicBool::new(false));
+        uploads.set_write_fence(Arc::clone(&fence));
+        uploads
+            .under_way
+            .note(Noted {
+                upload: 1,
+                room_id: "!room:localhost".into(),
+                name: "1.mp4".into(),
+                size: 1,
+                waiting: false,
+            })
+            .await;
+        // The task's forget, gone from memory but not from the store.
+        fence.store(true, Ordering::SeqCst);
+        uploads.under_way.forget(1).await;
+        fence.store(false, Ordering::SeqCst);
+        let in_store: Vec<String> = read_note(&client, UNDER_WAY)
+            .await
+            .0
+            .into_iter()
+            .map(|noted| noted.name)
+            .collect();
+        assert_eq!(in_store, ["1.mp4"]);
+        // Its message is in the send queue.
+        let control = Arc::new(Control::default());
+        assert!(control.begin_queueing());
+        assert_eq!(control.end(Ok(())), Some(BigUploadState::Sent));
+        let task = uploads.tasks.spawn(std::future::pending::<()>());
+        uploads.running.insert(
+            1,
+            Running {
+                attempt: 1,
+                task,
+                control,
+            },
+        );
+        uploads.stop().await;
+        let told: Vec<String> = take_interrupted(&client, &AtomicBool::default())
+            .await
+            .0
+            .into_iter()
+            .map(|cut| cut.name)
+            .collect();
+        assert_eq!(told, Vec::<String>::new());
     }
 
     /// At the end of the session, an upload whose message is being handed to the send
