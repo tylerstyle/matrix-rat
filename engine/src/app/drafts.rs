@@ -1805,6 +1805,35 @@ pub fn write_pending_drafts(path: &Path, file: &PendingDraftsFile) {
     }
 }
 
+/// Empties `pending-drafts.json` where it is, for `owner`: the file stays, holding no
+/// draft, so a next run applies nothing again. For a file that was applied but could be
+/// neither removed nor set aside (a folder that takes no new names); never follows a
+/// link, and writes nothing but a regular file.
+#[cfg(not(target_family = "wasm"))]
+pub fn empty_pending_drafts_in_place(path: &Path, owner: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let bytes = serde_json::to_vec(&PendingDraftsFile {
+        version: PENDING_DRAFTS_VERSION,
+        owner: owner.to_owned(),
+        drafts: Vec::new(),
+    })
+    .map_err(std::io::Error::other)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
+    let mut file = opts.open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    file.set_len(0)?;
+    file.write_all(&bytes)?;
+    file.sync_all()
+}
+
 /// Inspects and parses `pending-drafts.json` for `user_id` without following symlinks,
 /// reading at most `PENDING_DRAFTS_MAX_BYTES + 1` bytes, and without deleting the file.
 /// Damaged or oversized files are set aside as `pending-drafts.json.damaged` (never

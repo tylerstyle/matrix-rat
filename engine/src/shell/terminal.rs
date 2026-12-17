@@ -1011,9 +1011,10 @@ impl WorkerLoopState {
 /// a hung data directory never stalls startup, login, or quit.
 const PENDING_DRAFTS_IO_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Removes an applied `pending-drafts.json`, falling back to setting it aside if unlink
-/// fails so the same file cannot be re-merged on a subsequent run.
-fn remove_or_set_aside_pending_drafts_sync(path: &std::path::Path) {
+/// Removes an applied `pending-drafts.json` of `owner`, falling back to setting it aside
+/// if unlink fails, and to emptying it where it is if that fails too, so the same file
+/// cannot be re-merged on a subsequent run.
+fn remove_or_set_aside_pending_drafts_sync(path: &std::path::Path, owner: &str) {
     match std::fs::remove_file(path) {
         Ok(()) => {}
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -1022,7 +1023,18 @@ fn remove_or_set_aside_pending_drafts_sync(path: &std::path::Path) {
                 why = %crate::logsafe::kind(&err),
                 "could not remove applied pending offline drafts file; setting aside"
             );
-            let _ = crate::storage::set_aside_path(path, "flushed");
+            if let Err(err) = crate::storage::set_aside_path(path, "flushed") {
+                tracing::warn!(
+                    why = %crate::logsafe::kind(&err),
+                    "could not set aside applied pending offline drafts file; emptying it"
+                );
+                if let Err(err) = crate::app::empty_pending_drafts_in_place(path, owner) {
+                    tracing::warn!(
+                        why = %crate::logsafe::kind(&err),
+                        "could not empty applied pending offline drafts file"
+                    );
+                }
+            }
         }
     }
 }
@@ -1147,7 +1159,7 @@ impl PendingDraftsIo {
                 let _ = rt::timeout(
                     PENDING_DRAFTS_IO_TIMEOUT,
                     tokio::task::spawn_blocking(move || {
-                        remove_or_set_aside_pending_drafts_sync(&remove_path);
+                        remove_or_set_aside_pending_drafts_sync(&remove_path, &user_id);
                     }),
                 )
                 .await;
@@ -3866,6 +3878,48 @@ mod tests {
             crate::app::load_pending_drafts_for_user(&file, "@alice:x"),
             crate::app::PendingDraftsLoad::Ready(drafts) if drafts.len() == 1
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An applied drafts file in a folder that takes no new names (so it can be neither
+    /// removed nor set aside) is emptied where it is: the next run applies nothing again.
+    #[test]
+    fn an_applied_drafts_file_that_cannot_be_removed_or_set_aside_is_emptied_in_place() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "matrix-rat-pending-drafts-read-only-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("pending-drafts.json");
+        std::fs::write(
+            &file,
+            br#"{"version":1,"owner":"@alice:x","drafts":[{"room_id":"!a:x","thread":null,"text":"already in the store"}]}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            crate::app::load_pending_drafts_for_user(&file, "@alice:x"),
+            crate::app::PendingDraftsLoad::Ready(drafts) if drafts.len() == 1
+        ));
+        let mode = |mode: u32| {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(0o500);
+        // A user the folder's mode does not stop (root) can remove the file: nothing to
+        // test then.
+        if std::fs::write(dir.join("probe"), b"").is_ok() {
+            mode(0o700);
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        super::remove_or_set_aside_pending_drafts_sync(&file, "@alice:x");
+        mode(0o700);
+        match crate::app::load_pending_drafts_for_user(&file, "@alice:x") {
+            crate::app::PendingDraftsLoad::Ready(drafts) => assert!(drafts.is_empty()),
+            _ => panic!("the file must stay Alice's, holding no draft"),
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

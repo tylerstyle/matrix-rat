@@ -59,7 +59,10 @@ mod voice;
 pub use attach::AttachState;
 pub(crate) use attach::Scope;
 #[cfg(not(target_family = "wasm"))]
-pub use drafts::{PendingDraftsLoad, load_pending_drafts_for_user, write_pending_drafts};
+pub use drafts::{
+    PendingDraftsLoad, empty_pending_drafts_in_place, load_pending_drafts_for_user,
+    write_pending_drafts,
+};
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use fs_query::AVATAR_PREPARE_TIMEOUT;
 #[cfg(not(target_family = "wasm"))]
