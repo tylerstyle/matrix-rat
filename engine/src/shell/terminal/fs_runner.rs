@@ -658,6 +658,39 @@ mod tests {
         assert_eq!(runner.spawned_threads(), MAX_IN_FLIGHT);
     }
 
+    /// Queries run on threads of their own, never on Tokio's blocking pool: one starts and
+    /// answers from a thread with no Tokio runtime at all, which `spawn_blocking` (or any
+    /// runtime handle) could not do. Queries that hang can then never use up the pool the
+    /// rest of the app's blocking work runs on.
+    #[test]
+    fn a_query_runs_on_a_thread_of_its_own_without_any_tokio_runtime() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let runner = FsRunner::with_cap(tx, MAX_IN_FLIGHT);
+        let started = Arc::new(Barrier::new(2));
+        let in_query = Arc::clone(&started);
+        let submitted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            runner.submit_custom(7, FsKindKey::ExportStat, move || {
+                in_query.wait();
+                FsReply::failed(7)
+            });
+        }));
+        assert!(
+            submitted.is_ok(),
+            "a query must start without a Tokio runtime"
+        );
+        started.wait();
+        let mut answered = None;
+        for _ in 0..200 {
+            if let Ok(reply) = rx.try_recv() {
+                answered = Some(reply.id);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(answered, Some(7));
+        assert_eq!(runner.spawned_threads(), 1);
+    }
+
     /// A panicking query inside `FsRunner` delivers `FsReply::failed(id)` and frees its slot.
     #[tokio::test]
     async fn panicking_fs_query_sends_failed_reply_and_releases_slot() {
