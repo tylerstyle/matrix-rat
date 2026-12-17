@@ -2552,9 +2552,9 @@ impl Worker {
                             Some(MatrixCmd::SearchHistory { enabled }) => {
                                 self.options.search_history = enabled;
                             }
-                            // A message gets its text back; anything else waits for
-                            // nothing.
-                            Some(command) => refuse_text(&self.events, &command),
+                            // A message or files are answered as not sent; anything
+                            // else waits for nothing.
+                            Some(command) => refuse_send(&self.events, &command),
                         },
                     }
                 }
@@ -2628,10 +2628,13 @@ impl Worker {
                     }
                     continue;
                 }
-                // A message: there is no session to send it in, and its text goes back
-                // to its conversation.
-                command @ (MatrixCmd::Send { .. } | MatrixCmd::InThread { .. }) => {
-                    refuse_text(events, &command);
+                // A message or files: there is no session to send them in, and they
+                // go back to their conversation.
+                command @ (MatrixCmd::Send { .. }
+                | MatrixCmd::SendFiles { .. }
+                | MatrixCmd::BigUpload(BigUploadCmd::Start { .. })
+                | MatrixCmd::InThread { .. }) => {
+                    refuse_send(events, &command);
                     continue;
                 }
                 // Anything else was meant for a session that has ended.
@@ -2682,8 +2685,7 @@ impl Worker {
                 | MatrixCmd::FetchAvatar { .. }
                 | MatrixCmd::FetchEmotePicture { .. }
                 | MatrixCmd::OpenThread { .. }
-                | MatrixCmd::SendFiles { .. }
-                | MatrixCmd::BigUpload(_)
+                | MatrixCmd::BigUpload(BigUploadCmd::Cancel { .. })
                 | MatrixCmd::FetchMembers { .. }
                 | MatrixCmd::Manage(_)
                 | MatrixCmd::SearchMessages { .. }
@@ -2810,7 +2812,9 @@ impl Worker {
                         Some(MatrixCmd::SearchHistory { enabled }) => {
                             options.search_history = enabled;
                         }
-                        Some(_) => {}
+                        // Nothing is sent while a login is under way: a message or
+                        // files go back to their conversation.
+                        Some(command) => refuse_send(events, &command),
                     },
                 }
             };
@@ -3978,22 +3982,42 @@ impl Drop for Owed {
 /// What a message or files stopped half-way are answered with.
 const STOPPED: &str = "The connection stopped before it was sent";
 
-/// A message handed over while there is no session to send it in (before a login, or
-/// while a failed session waits to start again) is answered at once, so that its text
-/// goes back to its conversation (see [`MatrixEvent::TextNotSent`]). Other commands
-/// are left alone.
-fn refuse_text(events: &UnboundedSender<MatrixEvent>, command: &MatrixCmd) {
+/// A message or files handed over while there is no session to send them in (before a
+/// login, while one is under way, or while a failed session waits to start again) are
+/// answered at once, so that they go back to their conversation (see
+/// [`MatrixEvent::TextNotSent`], [`MatrixEvent::FilesNotSent`]; a big upload fails, to
+/// be tried again). Other commands are left alone.
+fn refuse_send(events: &UnboundedSender<MatrixEvent>, command: &MatrixCmd) {
+    const NOT_CONNECTED: &str = "Could not send: not connected";
     let inner = if let MatrixCmd::InThread { command, .. } = command {
         command.as_ref()
     } else {
         command
     };
-    if let MatrixCmd::Send { send, .. } = inner {
-        let _ = events.send(MatrixEvent::TextNotSent {
+    // Only what sends is answered; the rest waits for nothing.
+    let answer = if let MatrixCmd::Send { send, .. } = inner {
+        MatrixEvent::TextNotSent {
             send: *send,
-            reason: "Could not send: not connected".to_owned(),
-        });
-    }
+            reason: NOT_CONNECTED.to_owned(),
+        }
+    } else if let MatrixCmd::SendFiles { send, .. } = inner {
+        MatrixEvent::FilesNotSent {
+            send: *send,
+            reason: NOT_CONNECTED.to_owned(),
+        }
+    } else if let MatrixCmd::BigUpload(BigUploadCmd::Start {
+        upload, attempt, ..
+    }) = inner
+    {
+        MatrixEvent::BigUpload(BigUploadUpdate {
+            upload: *upload,
+            attempt: *attempt,
+            state: BigUploadState::Failed(NOT_CONNECTED.to_owned()),
+        })
+    } else {
+        return;
+    };
+    let _ = events.send(answer);
 }
 
 /// The sync is through again after it failed: what waited for the connection goes
@@ -7179,11 +7203,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// A message handed over while there is no session (here: before the login) is
-    /// answered at once as not sent, so that its text goes back to its conversation.
-    /// Before, it was dropped without a word, and its text was gone.
+    /// A message or files handed over while there is no session (here: before the login,
+    /// and while one is under way) are answered at once as not sent, so that they go
+    /// back to their conversation; a big upload fails, to be tried again. Before, they
+    /// were dropped without a word: the text was gone, and the app waited for an answer
+    /// for good (a reload held, the files kept on disk).
     #[tokio::test(flavor = "multi_thread")]
     async fn a_message_with_no_session_to_go_in_is_answered_as_not_sent() {
+        use crate::files::PickedFile;
+
         let root =
             std::env::temp_dir().join(format!("matrix-rat-nosession-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -7207,27 +7235,92 @@ mod tests {
             message: crate::format::parse("hello"),
             reply_to: None,
         };
-        handle.send(send(5));
-        handle.send(MatrixCmd::InThread {
+        let files = |send: u64| MatrixCmd::SendFiles {
+            send,
+            room_id: "!room:localhost".into(),
+            files: vec![std::path::PathBuf::from("/nowhere/notes.txt").into()],
+            caption: None,
+            reply_to: None,
+        };
+        let in_thread = |command: MatrixCmd| MatrixCmd::InThread {
             root: "$root:localhost".into(),
-            command: Box::new(send(6)),
-        });
-        let mut answered = Vec::new();
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while answered.len() < 2 {
-                match events.recv().await.expect("worker stopped") {
-                    MatrixEvent::TextNotSent { send, reason } => {
-                        assert_eq!(reason, "Could not send: not connected");
-                        answered.push(send);
+            command: Box::new(command),
+        };
+        // What came back, in order: texts and files by number, big uploads by theirs.
+        async fn answers(events: &mut UnboundedReceiver<MatrixEvent>, count: usize) -> Vec<String> {
+            let mut answered = Vec::new();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while answered.len() < count {
+                    match events.recv().await.expect("worker stopped") {
+                        MatrixEvent::TextNotSent { send, reason }
+                        | MatrixEvent::FilesNotSent { send, reason } => {
+                            assert_eq!(reason, "Could not send: not connected");
+                            answered.push(format!("not sent {send}"));
+                        }
+                        MatrixEvent::BigUpload(update) => {
+                            assert_eq!(
+                                update.state,
+                                BigUploadState::Failed("Could not send: not connected".into())
+                            );
+                            answered.push(format!("upload {} failed", update.upload));
+                        }
+                        MatrixEvent::TextQueued(send) => panic!("{send} was queued"),
+                        MatrixEvent::FilesSent(send) => panic!("{send} was sent"),
+                        _ => {}
                     }
-                    MatrixEvent::TextQueued(send) => panic!("{send} was queued"),
-                    _ => {}
                 }
+            })
+            .await
+            .expect("all are answered");
+            answered
+        }
+
+        // Before a login.
+        handle.send(send(5));
+        handle.send(in_thread(send(6)));
+        handle.send(files(7));
+        handle.send(in_thread(files(8)));
+        handle.send(MatrixCmd::BigUpload(BigUploadCmd::Start {
+            upload: 1,
+            attempt: 2,
+            room_id: "!room:localhost".into(),
+            file: PickedFile::from_bytes("film.mp4", "video/mp4", vec![7; 10]),
+            caption: None,
+            reply_to: None,
+        }));
+        assert_eq!(
+            answers(&mut events, 5).await,
+            [
+                "not sent 5",
+                "not sent 6",
+                "not sent 7",
+                "not sent 8",
+                "upload 1 failed"
+            ]
+        );
+
+        // While a login is under way (to a server that never answers).
+        let server = spaces::fake::Server::answering(
+            serde_json::json!({}),
+            Box::new(|_| Some(spaces::fake::Reply::Never)),
+        )
+        .await;
+        handle.send(MatrixCmd::LoginPassword {
+            homeserver: server.url.clone(),
+            username: "alice".to_owned(),
+            password: "alicepass".to_owned().into(),
+        });
+        // Until the server has been asked, the login may not be under way yet.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while server.requests().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .expect("both messages are answered");
-        assert_eq!(answered, [5, 6]);
+        .expect("the login asks the server");
+        handle.send(send(9));
+        handle.send(files(10));
+        assert_eq!(answers(&mut events, 2).await, ["not sent 9", "not sent 10"]);
         handle.send(MatrixCmd::Shutdown);
         while events.recv().await.is_some() {}
         let _ = std::fs::remove_dir_all(&root);
