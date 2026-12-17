@@ -271,6 +271,18 @@ pub fn is_session_ended(event: &MatrixEvent) -> bool {
     )
 }
 
+/// Whether the session's end at `event` also forgets what was being written (the copy
+/// the stopped page offers with "Copy unsent draft"). Not when the worker crashed or
+/// must start again: the page stops right after, and what was being written is then all
+/// the user can take from it.
+pub fn session_end_clears_unsent_draft(event: &MatrixEvent) -> bool {
+    is_session_ended(event)
+        && !matches!(
+            event,
+            MatrixEvent::WorkerCrashed | MatrixEvent::WorkerNeedsRestart
+        )
+}
+
 /// Applies up to [`MATRIX_BATCH_MAX`] coalesced events from `held` within `budget_ms`
 /// (always at least one when non-empty), keeping session boundaries isolated as single-event
 /// batches. `apply` returns `true` to stop the batch early (e.g. `app.should_quit()`).
@@ -373,6 +385,26 @@ pub fn syntax_should_retry_on_reconnect(state: SyntaxFetchState) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A page stopped by a worker that crashed or must start again still offers what was
+    /// being written; a session that ended otherwise (a logout, a login needed) forgets
+    /// it with the session.
+    #[test]
+    fn a_page_stopped_by_its_worker_keeps_the_unsent_draft() {
+        for stops in [MatrixEvent::WorkerCrashed, MatrixEvent::WorkerNeedsRestart] {
+            assert!(is_session_ended(&stops));
+            assert!(!session_end_clears_unsent_draft(&stops), "{stops:?}");
+        }
+        for ends in [
+            MatrixEvent::LoggedOut,
+            MatrixEvent::NeedLogin { reason: None },
+        ] {
+            assert!(session_end_clears_unsent_draft(&ends), "{ends:?}");
+        }
+        assert!(!session_end_clears_unsent_draft(
+            &MatrixEvent::ActionFailed(String::new())
+        ));
+    }
 
     #[test]
     fn the_one_page_notes_are_plain_words() {

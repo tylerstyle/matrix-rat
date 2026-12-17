@@ -1776,11 +1776,14 @@ impl Shell {
         self.settle();
     }
 
-    /// Tears down session-owned DOM and media resources when a session ends.
-    fn on_session_ended(self: &Rc<Self>) {
+    /// Tears down session-owned DOM and media resources when a session ends at `event`.
+    fn on_session_ended(self: &Rc<Self>, event: &MatrixEvent) {
         // What was being written belonged to the session too: a page that stops before
-        // the next look at the composer (`settle`) offers none of it.
-        crate::unsent::mirror("");
+        // the next look at the composer (`settle`) offers none of it. Unless the worker
+        // stopped the page (`page::session_end_clears_unsent_draft`).
+        if page::session_end_clears_unsent_draft(event) {
+            crate::unsent::mirror("");
+        }
         // Sound, video, and any active recording belonged to the session.
         self.stop_audio(false);
         self.close_video(false);
@@ -1847,8 +1850,8 @@ impl Shell {
             }
             return !self.stopped();
         }
-        if held.peek().is_some_and(page::is_session_ended) {
-            self.on_session_ended();
+        if let Some(event) = held.peek().filter(|event| page::is_session_ended(event)) {
+            self.on_session_ended(event);
         }
         let mut logged_in = false;
         let mut reconnected = false;
@@ -1933,9 +1936,10 @@ impl Shell {
     fn apply_work(self: &Rc<Self>, work: Work, gesture: GestureFocus) {
         let is_tick = matches!(work, Work::Tick);
         let logged_in = matches!(work, Work::Matrix(MatrixEvent::LoggedIn { .. }));
-        let session_ended = matches!(&work, Work::Matrix(event) if page::is_session_ended(event));
-        if session_ended {
-            self.on_session_ended();
+        if let Work::Matrix(event) = &work
+            && page::is_session_ended(event)
+        {
+            self.on_session_ended(event);
         }
         if matches!(&work, Work::Input(event) if field::cancels_composition(event)) {
             self.cancel_composition_state();
