@@ -660,6 +660,21 @@ enum ListKind {
     Numbered(u32),
 }
 
+/// What was just closed outside tables and code, with nothing but white space read since:
+/// whether a `<p>` now is one the sender parted from what came before with a blank line.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Ended {
+    #[default]
+    Nothing,
+    /// A paragraph, a list or a quote. Markdown goes on with a paragraph, a list item or
+    /// a quote on the next line unless the sender typed a blank line, so a paragraph after
+    /// one of them was parted by one.
+    Block,
+    /// An item of a loose list (it ended with one of those), and then perhaps the next
+    /// item's `<li>`: that item's first paragraph is parted from it.
+    Item,
+}
+
 fn parse_cell_align(attributes: &str) -> CellAlign {
     let parse_kw = |val: &str| match val.trim().to_ascii_lowercase().as_str() {
         "center" => Some(CellAlign::Center),
@@ -931,14 +946,14 @@ struct Builder {
     table: Option<TableBuilder>,
     /// Total table rows kept so far across all tables in this message.
     table_rows_total: usize,
-    /// A paragraph has just ended (`</p>`) outside tables and code, and nothing but white
-    /// space came since: a `<p>` now is the next paragraph at the same level.
-    paragraph_ended: bool,
+    /// What was just closed, for a `<p>` that comes next.
+    ended: Ended,
     /// How many lines there were when the open paragraph began, to tell whether it
     /// showed anything.
     paragraph_from: Option<usize>,
-    /// A paragraph followed another: its first line gets a blank line above it. Any other
-    /// block before that line (a list, a quote, code, a table) cancels it.
+    /// A paragraph was parted from what came before: its first line gets a blank line
+    /// above it. Any other block before that line (a list, a quote, code, a table)
+    /// cancels it.
     gap: bool,
 }
 
@@ -985,10 +1000,10 @@ impl Builder {
         if self.open {
             return;
         }
-        // Between two paragraphs the sender left a blank line, so one is shown there: only
-        // one, however many empty paragraphs or line breaks came between, and none at the
-        // top. It goes in only once the paragraph has something to show, so none is left
-        // at the bottom either. It keeps the quote bars; a list marker waits for the text.
+        // Where the sender left a blank line before a paragraph, one is shown: only one,
+        // however many empty paragraphs or line breaks came between, and none at the top.
+        // It goes in only once the paragraph has something to show, so none is left at the
+        // bottom either. It keeps the quote bars; a list marker waits for the text.
         if std::mem::take(&mut self.gap)
             && self.rich.lines.last().is_some_and(|l| !shows_nothing(l))
         {
@@ -1149,10 +1164,10 @@ impl Builder {
     }
 
     fn push_text(&mut self, text: &str) {
-        // Text between two paragraphs makes them no longer next to each other; the white
+        // Text between two blocks makes them no longer next to each other; the white
         // space between tags does not.
         if !text.trim().is_empty() {
-            self.paragraph_ended = false;
+            self.ended = Ended::Nothing;
         }
         let mut format = self.format();
         if let Some(tb) = &mut self.table {
@@ -1223,8 +1238,8 @@ impl Builder {
     }
 
     fn open_tag(&mut self, name: &str, attributes: &str) {
-        // Only a `<p>` right after a `</p>` is a paragraph next to the one before.
-        let paragraph_ended = std::mem::take(&mut self.paragraph_ended);
+        // Only what comes right after a closing tag is next to what it closed.
+        let ended = std::mem::take(&mut self.ended);
         // A block element that cannot appear outside a table cell closes an unclosed
         // `<table>` once rows have started, so following content is preserved.
         if matches!(
@@ -1437,7 +1452,7 @@ impl Builder {
                 } else {
                     self.block_break();
                     if name == "p" {
-                        self.gap = paragraph_ended;
+                        self.gap = ended != Ended::Nothing;
                         self.paragraph_from = Some(self.rich.lines.len());
                     }
                 }
@@ -1493,6 +1508,10 @@ impl Builder {
                         }
                         _ => "• ".to_owned(),
                     });
+                    // The next item of a loose list: its paragraph will say so.
+                    if ended == Ended::Item {
+                        self.ended = Ended::Item;
+                    }
                 }
             }
             "pre" => {
@@ -1574,7 +1593,7 @@ impl Builder {
     }
 
     fn close_tag(&mut self, name: &str) {
-        self.paragraph_ended = false;
+        let ended = std::mem::take(&mut self.ended);
         if name == "mx-reply" {
             self.skip = self.skip.saturating_sub(1);
             return;
@@ -1707,16 +1726,32 @@ impl Builder {
                     .paragraph_from
                     .take()
                     .is_some_and(|from| self.rich.lines.len() > from);
-                self.paragraph_ended = !self.pre && (shown || waiting);
+                if !self.pre && (shown || waiting) {
+                    self.ended = Ended::Block;
+                }
             }
-            "div" | "tr" | "li" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => self.block_break(),
+            "li" => {
+                self.block_break();
+                // An item that ended with a paragraph, a list or a quote: if the next one
+                // starts with a paragraph the list is loose, and its items are parted.
+                if !self.pre && ended == Ended::Block {
+                    self.ended = Ended::Item;
+                }
+            }
+            "div" | "tr" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => self.block_break(),
             "blockquote" => {
                 self.block_break();
+                if !self.pre && self.quotes > 0 {
+                    self.ended = Ended::Block;
+                }
                 self.quotes = self.quotes.saturating_sub(1);
             }
             "ul" | "ol" => {
                 self.block_break();
-                self.lists.pop();
+                let closed = self.lists.pop().is_some();
+                if closed && !self.pre {
+                    self.ended = Ended::Block;
+                }
                 self.marker = None;
             }
             "pre" => {
@@ -1770,7 +1805,7 @@ pub fn from_html(html: &str) -> Rich {
         skip: 0,
         table: None,
         table_rows_total: 0,
-        paragraph_ended: false,
+        ended: Ended::Nothing,
         paragraph_from: None,
         gap: false,
     };
@@ -2603,11 +2638,13 @@ mod tests {
         );
     }
 
+    /// The blank line between two quoted paragraphs keeps the quote's bars; the one after
+    /// a quote is at the level outside it.
     #[test]
     fn quoted_paragraphs_keep_the_quote_bar_on_the_blank_line_between_them() {
         let html = "<blockquote>\n<p>a</p>\n<p>b</p>\n</blockquote>\n<p>after</p>";
-        assert_eq!(texts(&from_html(html)), ["┃ a", "┃ ", "┃ b", "after"]);
-        assert_eq!(rows(html, 10), ["┃ a", "┃ ", "┃ b", "after"]);
+        assert_eq!(texts(&from_html(html)), ["┃ a", "┃ ", "┃ b", "", "after"]);
+        assert_eq!(rows(html, 10), ["┃ a", "┃ ", "┃ b", "", "after"]);
         assert_eq!(
             texts(&from_html(
                 "<blockquote><blockquote><p>a</p><p>b</p></blockquote></blockquote>"
@@ -2616,35 +2653,122 @@ mod tests {
         );
     }
 
-    /// A loose list (`- a`, a blank line, `  b`, `- c`) has paragraphs in its items:
-    /// those of one item are parted, the items are not.
+    /// Markdown goes on with a list item or a quote on the next line (`- a` then `after`
+    /// is one item), so a paragraph after a list or a quote is where a blank line was typed.
     #[test]
-    fn paragraphs_of_one_list_item_are_parted_but_its_items_are_not() {
+    fn a_paragraph_after_a_list_or_a_quote_is_parted_from_it() {
+        assert_eq!(
+            texts(&from_html("<ul>\n<li>a</li>\n</ul>\n<p>after</p>")),
+            ["• a", "", "after"]
+        );
+        assert_eq!(
+            texts(&from_html("<ol><li>a</li><li>b</li></ol><p>after</p>")),
+            ["1. a", "2. b", "", "after"]
+        );
+        assert_eq!(
+            texts(&from_html(
+                "<blockquote>\n<p>q</p>\n</blockquote>\n<p>after</p>"
+            )),
+            ["┃ q", "", "after"]
+        );
+        // Only the quote that closed: the blank line is at the level around it.
+        assert_eq!(
+            texts(&from_html(
+                "<blockquote><blockquote><p>q</p></blockquote><p>after</p></blockquote>"
+            )),
+            ["┃ ┃ q", "┃ ", "┃ after"]
+        );
+        assert_eq!(
+            texts(&from_html(
+                "<blockquote><blockquote><p>q</p></blockquote></blockquote><p>after</p>"
+            )),
+            ["┃ ┃ q", "", "after"]
+        );
+        // A list inside an item, then more of that item.
+        assert_eq!(
+            texts(&from_html(
+                "<ul><li><p>a</p><ul><li>b</li></ul><p>c</p></li></ul>"
+            )),
+            ["• a", "  • b", "", "  c"]
+        );
+        // A closing tag with nothing open is not a list or a quote that ended.
+        assert_eq!(
+            texts(&from_html("<p>a</p>x</ul></blockquote><p>b</p>")),
+            ["a", "x", "b"]
+        );
+    }
+
+    /// A loose list (`- a`, a blank line, `- b`) has its items' text in paragraphs: its
+    /// items are parted, and so are the paragraphs of one item. A tight list is as it was.
+    #[test]
+    fn the_items_and_paragraphs_of_a_loose_list_are_parted() {
+        assert_eq!(
+            texts(&from_html(
+                "<ul>\n<li>\n<p>a</p>\n</li>\n<li>\n<p>b</p>\n</li>\n</ul>"
+            )),
+            ["• a", "", "• b"]
+        );
         assert_eq!(
             texts(&from_html(
                 "<ul>\n<li>\n<p>a</p>\n<p>b</p>\n</li>\n<li>\n<p>c</p>\n</li>\n</ul>"
             )),
-            ["• a", "", "  b", "• c"]
+            ["• a", "", "  b", "", "• c"]
         );
         assert_eq!(
             texts(&from_html(
                 "<ol start=\"2\"><li><p>a</p><p>b</p></li><li><p>c</p></li></ol>"
             )),
-            ["2. a", "", "  b", "3. c"]
+            ["2. a", "", "  b", "", "3. c"]
+        );
+        // The blank line takes the nesting indent, never the marker.
+        assert_eq!(
+            texts(&from_html(
+                "<ul><li>x<ul><li><p>a</p></li><li><p>b</p></li></ul></li></ul>"
+            )),
+            ["• x", "  • a", "  ", "  • b"]
+        );
+        // Tight lists, nested too, are as they were.
+        assert_eq!(
+            texts(&from_html(
+                "<ul><li>a</li><li>b<ul><li>c</li></ul></li><li>d</li></ul>"
+            )),
+            ["• a", "• b", "  • c", "• d"]
         );
     }
 
-    /// Markdown lets a list, a heading, a quote or code follow a paragraph without a blank
-    /// line, so none is shown there; and text between two paragraphs makes them not next
-    /// to each other.
     #[test]
-    fn only_a_paragraph_right_after_a_paragraph_gets_a_blank_line() {
+    fn a_loose_list_in_a_quote_keeps_the_bars_on_its_blank_lines() {
+        assert_eq!(
+            texts(&from_html(
+                "<blockquote><ul><li><p>a</p></li><li><p>b</p></li></ul></blockquote>"
+            )),
+            ["┃ • a", "┃ ", "┃ • b"]
+        );
+        // `> - a`, `>`, `>   - b`, `>`, `>   - c`
+        assert_eq!(
+            texts(&from_html(
+                "<blockquote>\n<ul>\n<li>\n<p>a</p>\n<ul>\n<li>\n<p>b</p>\n</li>\n<li>\n\
+                 <p>c</p>\n</li>\n</ul>\n</li>\n</ul>\n</blockquote>"
+            )),
+            ["┃ • a", "┃   • b", "┃   ", "┃   • c"]
+        );
+    }
+
+    /// Where the same HTML comes with or without a typed blank line, none is shown: a
+    /// list, a quote, a heading or code can follow a paragraph straight away, anything can
+    /// follow a heading or code; and text between two paragraphs makes them not next to
+    /// each other.
+    #[test]
+    fn after_a_heading_or_code_and_before_a_list_quote_heading_or_code_no_blank_line() {
         assert_eq!(
             texts(&from_html(
                 "<p>a</p>\n<ul>\n<li>x</li>\n</ul>\n<p>b</p>\n<p>c</p>\n<h2>T</h2>\n<p>d</p>\n\
-                 <blockquote>q</blockquote>\n<p>e</p>\n<pre><code>f\n</code></pre>\n<p>g</p>"
+                 <blockquote>q</blockquote>\n<p>e</p>\n<pre><code>f\n</code></pre>\n<p>g</p>\n\
+                 <h3>U</h3>\n<ul><li>h</li></ul>"
             )),
-            ["a", "• x", "b", "", "c", "T", "d", "┃ q", "e", "f", "g"]
+            [
+                "a", "• x", "", "b", "", "c", "T", "d", "┃ q", "", "e", "f", "g", "U", "• h"
+            ]
         );
         let table = from_html("<p>a</p><table><tr><td>x</td></tr></table><p>b</p>");
         assert_eq!(table.lines.len(), 3);
