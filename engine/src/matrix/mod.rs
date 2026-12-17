@@ -4459,8 +4459,11 @@ fn refuse_command_during_restart(command: MatrixCmd, events: &crate::matrix::Mat
                 state: BigUploadState::Cancelled { sent: false },
             }));
         }
-        // What the app notes of big uploads and the files waiting behind them is said
-        // again in full once a session is back (`App::renote_big_uploads`).
+        // What the app notes of big uploads and the files waiting behind them is let go:
+        // a restart comes only before a login, and only the browser has big uploads.
+        // The page says its notes again in full when it resumes
+        // (`App::renote_big_uploads`), and a start begins with none; until then a
+        // refused Cancel or SendFiles leaves the worker's notes as they were.
         MatrixCmd::BigUpload(
             BigUploadCmd::Waiting { .. }
             | BigUploadCmd::Forget { .. }
@@ -8987,10 +8990,11 @@ mod tests {
         ));
     }
 
-    /// What the app notes of big uploads is said again in full once a session is back
-    /// (`App::renote_big_uploads`): while one restarts, it is let go without a word.
+    /// What the app notes of big uploads is let go without a word while a session
+    /// restarts: the page says it again in full when it resumes
+    /// (`App::renote_big_uploads`), and a start begins with no notes.
     #[test]
-    fn notes_of_big_uploads_while_a_session_restarts_are_let_go_without_a_word() {
+    fn notes_of_big_uploads_while_a_session_restarts_are_left_to_the_next_resume_or_start() {
         let (events, mut answers) = crate::matrix::matrix_event_channel();
         for command in [
             BigUploadCmd::Waiting {
