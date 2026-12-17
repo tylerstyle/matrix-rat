@@ -647,6 +647,7 @@ fn palette_action_targets_message(
         | Action::LoginSubmit
         | Action::LoginBrowser
         | Action::LoginLogout
+        | Action::LoginRetry
         | Action::RecoverySubmit
         | Action::CloseModal
         | Action::OpenSettings
