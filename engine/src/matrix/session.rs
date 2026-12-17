@@ -371,7 +371,7 @@ struct CachesAside {
 
 /// Moves the store's cache databases (and their journals) into a free damaged-cache
 /// folder. None, with nothing changed, if there are none, every name is taken, or one
-/// could not be moved.
+/// could not be moved (a journal that is gone by its turn is left out).
 fn move_caches_aside(disk: &OnDisk, paths: &Paths) -> Option<CachesAside> {
     let store = paths.store_dir();
     let mut names: Vec<String> = std::fs::read_dir(&store)
@@ -385,6 +385,13 @@ fn move_caches_aside(disk: &OnDisk, paths: &Paths) -> Option<CachesAside> {
     // journal (as of its last checkpoint), never a journal without its database (it
     // would be played into a new one).
     names.sort_by_key(|name| std::cmp::Reverse(name.len()));
+    move_named_aside(disk, paths, names)
+}
+
+/// Moves the cache files `names` (journals first) into a free damaged-cache folder; see
+/// [`move_caches_aside`].
+fn move_named_aside(disk: &OnDisk, paths: &Paths, names: Vec<String>) -> Option<CachesAside> {
+    let store = paths.store_dir();
     if names.is_empty() {
         return None;
     }
@@ -403,11 +410,20 @@ fn move_caches_aside(disk: &OnDisk, paths: &Paths) -> Option<CachesAside> {
         moved: Vec::new(),
     };
     for name in names {
-        if std::fs::rename(store.join(&name), aside.dir.join(&name)).is_err() {
-            put_caches_back(disk, paths, aside, false);
-            return None;
+        match std::fs::rename(store.join(&name), aside.dir.join(&name)) {
+            Ok(()) => aside.moved.push(name),
+            // A journal that its connection deleted as it closed, after the list was
+            // made: written into its database, nothing of it is left to move. Where
+            // what is open cannot be told ([`open_in`], off Linux), the move does not
+            // wait for that.
+            Err(err)
+                if err.kind() == std::io::ErrorKind::NotFound
+                    && !CACHE_DBS.contains(&name.as_str()) => {}
+            Err(_) => {
+                put_caches_back(disk, paths, aside, false);
+                return None;
+            }
         }
-        aside.moved.push(name);
     }
     Some(aside)
 }
@@ -3709,6 +3725,43 @@ mod tests {
             return no_proc();
         };
         assert!(!open, "a file of the store stayed open");
+        let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
+    }
+
+    /// A journal that its connection deleted as it closed, after the caches were listed,
+    /// is no reason to keep them in place; a database that is gone still is.
+    #[test]
+    fn a_journal_gone_by_its_turn_does_not_keep_the_caches_in_place() {
+        let paths = temp_paths("journal-gone");
+        let store = paths.store_dir();
+        std::fs::create_dir_all(&store).unwrap();
+        for db in CACHE_DBS {
+            std::fs::write(store.join(db), db).unwrap();
+        }
+        let listed =
+            |names: &[&str]| -> Vec<String> { names.iter().map(|name| name.to_string()).collect() };
+        let media_journal = format!("{}-wal", CACHE_DBS[1]);
+        let aside = move_named_aside(
+            &DISK,
+            &paths,
+            listed(&[&media_journal, CACHE_DBS[0], CACHE_DBS[1]]),
+        )
+        .expect("the caches were kept in place");
+        assert_eq!(aside.moved, listed(&CACHE_DBS));
+        for db in CACHE_DBS {
+            assert_eq!(std::fs::read(aside.dir.join(db)).unwrap(), db.as_bytes());
+            assert!(!store.join(db).exists());
+        }
+
+        // Moved back, then a database is listed that is gone: the other stays in place.
+        put_caches_back(&DISK, &paths, aside, false);
+        std::fs::remove_file(store.join(CACHE_DBS[1])).unwrap();
+        assert!(move_named_aside(&DISK, &paths, listed(&CACHE_DBS)).is_none());
+        assert_eq!(
+            std::fs::read(store.join(CACHE_DBS[0])).unwrap(),
+            CACHE_DBS[0].as_bytes()
+        );
+        assert!(!damaged_cache_dir(&paths, 1).exists());
         let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
     }
 
