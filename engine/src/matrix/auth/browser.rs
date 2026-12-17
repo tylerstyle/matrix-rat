@@ -10,6 +10,7 @@
 //! code or state either.
 
 use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
@@ -105,6 +106,54 @@ const WAIT: Duration = Duration::from_secs(30);
 /// Total time budget for best-effort logout of the phase 1 test build's device at first
 /// start: short so an unreachable old homeserver never stalls startup.
 const LEFTOVER_LOGOUT_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// Process-wide write fence for single-tab browser sessions (`H1` / `M1`): once armed
+/// (on Page Lifecycle `freeze`, takeover after freeze, or a fatal JS trap before releasing
+/// `mr.worker`), this page never writes to `mr.session` or `mr.passphrase` again until
+/// explicitly disarmed after cleanly re-acquiring `mr.worker` on `resume`.
+static BROWSER_WRITE_FENCED: AtomicBool = AtomicBool::new(false);
+
+/// Arms or disarms the browser session write fence (`H1` / `M1`).
+pub fn set_browser_write_fenced(fenced: bool) {
+    BROWSER_WRITE_FENCED.store(fenced, Ordering::SeqCst);
+}
+
+/// Whether this page is currently fenced from writing `mr.session` or `mr.passphrase`.
+pub fn is_browser_write_fenced() -> bool {
+    BROWSER_WRITE_FENCED.load(Ordering::SeqCst)
+}
+
+/// Permanent process-wide panic-abandon latch for the browser runtime: once tripped by
+/// the panic hook, every running worker wakes immediately, stops sync and the send queue,
+/// skips store and network writes, exits as abandoned, and notifies JS to release locks.
+static BROWSER_PANIC_ABANDON: AtomicBool = AtomicBool::new(false);
+static BROWSER_PANIC_NOTIFY: std::sync::LazyLock<tokio::sync::Notify> =
+    std::sync::LazyLock::new(tokio::sync::Notify::new);
+
+/// Arms the permanent browser panic fence and wakes any running worker to abandon.
+pub fn abandon_browser_on_panic() {
+    BROWSER_WRITE_FENCED.store(true, Ordering::SeqCst);
+    BROWSER_PANIC_ABANDON.store(true, Ordering::SeqCst);
+    BROWSER_PANIC_NOTIFY.notify_waiters();
+}
+
+/// Whether the browser panic hook has permanently abandoned this page's worker.
+pub fn is_browser_panic_abandoned() -> bool {
+    BROWSER_PANIC_ABANDON.load(Ordering::SeqCst)
+}
+
+pub(crate) use page::notify_crash_worker_stopped;
+
+/// Resolves once [`abandon_browser_on_panic`] has been called (immediately if already set).
+pub(crate) async fn wait_browser_panic_abandon() {
+    loop {
+        let notified = BROWSER_PANIC_NOTIFY.notified();
+        if BROWSER_PANIC_ABANDON.load(Ordering::SeqCst) {
+            return;
+        }
+        notified.await;
+    }
+}
 
 thread_local! {
     /// The account service's answer (the page's query), from the shell, for the next
@@ -392,6 +441,7 @@ async fn store_client(
     passphrase: &str,
     back_pagination: bool,
 ) -> Result<Client, StoresNotOpen> {
+    page::hold_idb_shared_lock().await;
     let stores = IndexeddbStores::open(store, Some(passphrase))
         .await
         .map_err(|err| {
@@ -832,6 +882,10 @@ async fn restore_here(options: &WorkerOptions) -> RestoreOutcome {
         databases
     };
 
+    let reset_event_cache = session_storage
+        .as_ref()
+        .and_then(|session| record::take_event_cache_reset(session, crate::crash::now_utc_secs()));
+
     match record::read(&local) {
         Saved::None => note.map_or(RestoreOutcome::NoSession, RestoreOutcome::Note),
         Saved::OtherVersion => {
@@ -842,7 +896,9 @@ async fn restore_here(options: &WorkerOptions) -> RestoreOutcome {
             page::log_kind("the saved session could not be read: kept");
             blocked(Hold::Unusable, note, DAMAGED)
         }
-        Saved::Record(saved) => restore_record(&local, saved, note, databases, options).await,
+        Saved::Record(saved) => {
+            restore_record(&local, saved, note, databases, reset_event_cache, options).await
+        }
     }
 }
 
@@ -862,6 +918,7 @@ async fn restore_record(
     saved: Record,
     note: Option<String>,
     databases: Option<Vec<String>>,
+    reset_event_cache: Option<record::EventCacheReset>,
     options: &WorkerOptions,
 ) -> RestoreOutcome {
     // The server ended it: the login screen, as with no session; the record keeps its
@@ -894,6 +951,46 @@ async fn restore_record(
             return blocked(Hold::Unreadable, note, STORES_NOT_CHECKED);
         }
     }
+    let mut note = note;
+    let mut pending_delete_may_block_open = false;
+    // Before `store_client` opens IndexedDB: delete ONLY `{store}::event_cache` on rapid
+    // crash-loop recovery or user-requested cache reset, preserving crypto keys, state
+    // store, `mr.session`, and `mr.passphrase`. Issue `deleteDatabase` only while holding
+    // the exclusive `mr.idb` lock so startup never queues behind another tab's open
+    // connection; when another tab holds it or Web Locks are unavailable, skip the delete
+    // and report the real outcome.
+    if let Some(reason) = reset_event_cache {
+        let dbs = record::event_cache_reset_databases(&saved.store);
+        let outcome = if dbs.is_empty() {
+            record::DeleteOutcome::Failed
+        } else {
+            match page::try_exclusive_idb_lock().await {
+                page::ExclusiveIdb::Busy => record::DeleteOutcome::Blocked,
+                page::ExclusiveIdb::Unsupported => record::DeleteOutcome::Unsupported,
+                page::ExclusiveIdb::TimedOut => record::DeleteOutcome::ProbeTimedOut,
+                page::ExclusiveIdb::Held(guard) => {
+                    let mut final_outcome = record::DeleteOutcome::Deleted;
+                    for db in &dbs {
+                        final_outcome = page::delete_database(db).await;
+                        if final_outcome != record::DeleteOutcome::Deleted {
+                            break;
+                        }
+                    }
+                    drop(guard);
+                    if matches!(
+                        final_outcome,
+                        record::DeleteOutcome::Blocked | record::DeleteOutcome::TimedOut
+                    ) {
+                        pending_delete_may_block_open = true;
+                    }
+                    final_outcome
+                }
+            }
+        };
+        let (log_kind, notice) = record::event_cache_reset_outcome(reason, outcome);
+        page::log_kind(log_kind);
+        note = Some(join(note, notice));
+    }
     let target = saved.target();
     if saved.needs_reauth() {
         page::log_kind("the saved session asks to log in again");
@@ -908,16 +1005,26 @@ async fn restore_record(
     let Some(session) = saved.auth_session() else {
         return blocked(Hold::Unusable, note, DAMAGED);
     };
-    let client = match store_client(
+    let open = store_client(
         &saved.homeserver,
         &saved.store,
         &passphrase,
         options.back_pagination,
-    )
-    .await
-    {
-        Ok(client) => client,
-        Err(not) => return blocked(not.hold(), note, not.text()),
+    );
+    let client = if pending_delete_may_block_open {
+        match crate::rt::timeout(page::DATABASE_WAIT, open).await {
+            Ok(Ok(client)) => client,
+            Ok(Err(not)) => return blocked(not.hold(), note, not.text()),
+            Err(_) => {
+                page::log_kind("the local stores did not open in time after a blocked reset");
+                return blocked(Hold::Unreadable, note, NO_STORES);
+            }
+        }
+    } else {
+        match open.await {
+            Ok(client) => client,
+            Err(not) => return blocked(not.hold(), note, not.text()),
+        }
     };
     if client.restore_session(session).await.is_err() {
         page::log_kind("the saved session could not be restored");
@@ -969,7 +1076,7 @@ async fn clean_leftovers(
     leftovers::remove_keys(local, session_kv);
     for name in &found.databases {
         // A browser that does not answer one is not asked about the rest now.
-        if !page::delete_database(name).await {
+        if page::delete_database(name).await == record::DeleteOutcome::TimedOut {
             break;
         }
     }
@@ -1077,7 +1184,7 @@ async fn delete_databases(unused: &[String]) -> (bool, bool) {
     for name in unused {
         // A browser that does not answer one is not asked about the rest now: they go
         // at a later start.
-        if !page::delete_database(name).await {
+        if page::delete_database(name).await == record::DeleteOutcome::TimedOut {
             return (deleted, false);
         }
         deleted = true;
@@ -1308,6 +1415,9 @@ async fn whoami(
 /// Writes the soft-logout mark into the record: a reload still asks to log in again,
 /// keeping the device and the stores.
 pub async fn mark_soft_logout(_paths: &Paths, active: &ActiveSession) -> Result<()> {
+    if is_browser_write_fenced() {
+        return Ok(());
+    }
     let local = local()?;
     match record::read(&local) {
         Saved::Record(mut saved)
@@ -1331,6 +1441,9 @@ pub async fn save_tokens(
     _in_keyring: bool,
     _keyring_profile: Option<&str>,
 ) -> Result<()> {
+    if is_browser_write_fenced() {
+        return Ok(());
+    }
     let local = local()?;
     let (Some(meta), Some(tokens)) = (client.session_meta(), client.session_tokens()) else {
         return Ok(());
@@ -1353,6 +1466,9 @@ pub async fn save_tokens(
 /// until a login sets them aside or a logout deletes them; a login by the browser left
 /// under way goes.
 pub async fn forget(_paths: &Paths, _target: Option<&ReauthTarget>) {
+    if is_browser_write_fenced() {
+        return;
+    }
     let local = PageStorage::local();
     if let Some(local) = local.as_ref() {
         record::keep_ended(local);
@@ -1364,6 +1480,9 @@ pub async fn forget(_paths: &Paths, _target: Option<&ReauthTarget>) {
 /// page closed meanwhile keeps nothing of the session (its stores go at the next start).
 /// Nothing is set aside: it is being logged out.
 pub async fn drop_before_logout(_paths: &Paths, target: &ReauthTarget) {
+    if is_browser_write_fenced() {
+        return;
+    }
     let local = PageStorage::local();
     if let Some(local) = local.as_ref() {
         record::drop_for_logout(local, &target.user_id);
@@ -1385,6 +1504,9 @@ fn forget_under_way(local: Option<&PageStorage>) {
 /// keeps its databases open until the page goes, so the app reloads the page
 /// (`OsRequest::Reload`) and its start deletes them.
 pub async fn clear(_paths: &Paths, target: Option<&ReauthTarget>) {
+    if is_browser_write_fenced() {
+        return;
+    }
     let local = PageStorage::local();
     if let Some(local) = local.as_ref() {
         // Whose session this is: its sessions set aside go with it, those of other

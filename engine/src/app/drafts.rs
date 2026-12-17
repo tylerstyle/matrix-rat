@@ -400,6 +400,15 @@ impl App {
         self.matrix = None;
     }
 
+    /// Stops the worker immediately after losing session ownership (takeover after
+    /// freeze or fatal JS trap, `H1` / `M1`): arms the write fence and sends
+    /// [`MatrixCmd::Abandon`] WITHOUT saving drafts, uploads, or tokens.
+    pub fn abandon_worker(&mut self) {
+        if let Some(matrix) = self.matrix.take() {
+            matrix.abandon();
+        }
+    }
+
     /// The worker reports the draft the store holds for a room or thread that was
     /// opened for the first time. It never replaces something the user typed, and it
     /// is never dropped unseen: if nothing was written in that conversation since it
@@ -1431,5 +1440,32 @@ mod tests {
         assert_eq!(app.composer.text(), "/goto ");
         app.perform(Action::Back);
         assert_eq!(app.composer.text(), "remember milk\n\n//literal");
+    }
+
+    #[test]
+    fn abandon_worker_arms_fence_and_sends_abandon_without_saving_draft() {
+        let (mut app, mut commands) = connected();
+        type_text(&mut app, "unsent draft text");
+        let handle = app.matrix.clone().expect("matrix handle");
+        assert!(!handle.is_write_fenced());
+
+        app.abandon_worker();
+        assert!(app.matrix.is_none());
+        assert!(handle.is_write_fenced());
+
+        let mut sent = Vec::new();
+        while let Ok(cmd) = commands.try_recv() {
+            sent.push(cmd);
+        }
+        assert!(
+            !sent
+                .iter()
+                .any(|c| matches!(c, MatrixCmd::SaveDraft { .. })),
+            "abandon_worker must NOT queue SaveDraft: {sent:?}"
+        );
+        assert!(
+            matches!(sent.last(), Some(MatrixCmd::Abandon)),
+            "abandon_worker must send MatrixCmd::Abandon: {sent:?}"
+        );
     }
 }

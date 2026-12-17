@@ -29,7 +29,7 @@ use matrix_rat_engine::engine::{
     Platform, PlayerEvent, PlayerUpdate, PushSubscribeFailure, PushSubscription, ReadyNotices,
     RecordUpdate, SecretStoreMode, Storage, StorageEstimate, SyncStatus, TextKind, UpdateBanner,
     VideoEvent, VideoUpdate, WorkerOptions, Zeroizing, browser_login_offered, draw,
-    install_syntaxes, interval, sleep_until, spawn_with, yield_turn,
+    install_syntaxes, interval, set_browser_write_fenced, sleep_until, spawn_with, yield_turn,
 };
 use ratzilla::CellSized;
 use ratzilla::DomBackend;
@@ -393,6 +393,10 @@ pub(crate) enum Work {
     CancelRecording,
     /// Wake or restart the Matrix worker's sync after returning from background / offline.
     NudgeSync,
+    /// Pause the Matrix worker's sync and send queue before the browser freezes the tab.
+    PauseSync,
+    /// Resume the Matrix worker's sync and send queue after unfreezing and re-acquiring lock.
+    ResumeSync,
     /// The lazy-fetched `syntaxes-*.packdump` was installed into `highlight`.
     SyntaxesLoaded,
 }
@@ -518,6 +522,8 @@ pub(crate) struct Shell {
     decode_queue: RefCell<bitmaps::DecodeQueue>,
     /// `matchMedia("(resolution: <dpr>dppx)")` watcher for DPR-only changes.
     dpr_watch: listen::DprWatch,
+    /// Page Lifecycle `"freeze"` / `"resume"` listeners with `Drop` cleanup (`A1-8`, `A1-9`).
+    lifecycle_watch: listen::LifecycleWatch,
     /// The visual viewport and the pin last written for it (`--vv-*`), shared with its
     /// listeners; `None` in a browser without a visual viewport.
     viewport_watch: Option<Rc<listen::ViewportWatch>>,
@@ -526,8 +532,8 @@ pub(crate) struct Shell {
     /// Rate-limiter for sync nudges on return from background (`<= once per 2 s`).
     sync_nudge: Cell<page::SyncNudgeGate>,
     /// The `<audio>` element voice and audio messages play in; `None` where the browser
-    /// has none (then the app offers none).
-    audio: Option<audio_dom::AudioOut>,
+    /// has none (then the app offers none) or once the shell stops and drops it.
+    audio: RefCell<Option<Rc<audio_dom::AudioOut>>>,
     /// The static `#video-overlay` / `#video-player` element videos play in; `None` if
     /// missing from `index.html`.
     video: Option<video_dom::VideoOut>,
@@ -745,10 +751,11 @@ impl Shell {
             bitmaps: RefCell::new(bitmaps::BitmapStore::default()),
             decode_queue: RefCell::new(bitmaps::DecodeQueue::default()),
             dpr_watch: listen::DprWatch::default(),
+            lifecycle_watch: listen::LifecycleWatch::default(),
             viewport_watch,
             badge: Cell::new(page::BadgeSync::default()),
             sync_nudge: Cell::new(page::SyncNudgeGate::default()),
-            audio,
+            audio: RefCell::new(audio.map(Rc::new)),
             video,
             video_interactive: Cell::new(false),
             voice: voice_dom::VoiceRecorder::default(),
@@ -770,6 +777,10 @@ impl Shell {
         }));
         if let Err(kind) = listen::install(&shell) {
             // The listeners installed already hold it, and do nothing more.
+            shell.closed.set(true);
+            return Err(failed(kind, shell.worker.as_ref()));
+        }
+        if let Err(kind) = shell.lifecycle_watch.install(&shell) {
             shell.closed.set(true);
             return Err(failed(kind, shell.worker.as_ref()));
         }
@@ -909,14 +920,12 @@ impl Shell {
         &self.files
     }
 
-    pub(crate) fn audio(&self) -> Option<&audio_dom::AudioOut> {
-        self.audio.as_ref()
+    pub(crate) fn audio(&self) -> Option<Rc<audio_dom::AudioOut>> {
+        self.audio.try_borrow().ok().and_then(|slot| slot.clone())
     }
 
     pub(crate) fn audio_active(&self) -> bool {
-        self.audio
-            .as_ref()
-            .is_some_and(audio_dom::AudioOut::has_media_session)
+        self.audio().is_some_and(|out| out.has_media_session())
     }
 
     pub(crate) fn video(&self) -> Option<&video_dom::VideoOut> {
@@ -1886,6 +1895,8 @@ impl Shell {
                 | Work::AvatarImageFailed(_)
                 | Work::FlushDraft
                 | Work::NudgeSync
+                | Work::PauseSync
+                | Work::ResumeSync
                 | Work::SyntaxesLoaded
                 | Work::Audio(_)
                 | Work::Video(_)
@@ -1977,6 +1988,8 @@ impl Shell {
                 }
                 Work::FlushDraft => app.flush_draft(),
                 Work::NudgeSync => app.nudge_sync(),
+                Work::PauseSync => app.pause_sync(),
+                Work::ResumeSync => app.resume_sync(),
                 Work::SyntaxesLoaded => app.on_syntaxes_loaded(),
                 Work::Audio(update) => app.on_audio(update),
                 Work::Video(update) => app.on_video(update),
@@ -2562,10 +2575,43 @@ impl Shell {
         self.stop("Closed. Reload to start again.");
     }
 
-    /// Another page of matrix-rat took over (`lock`): this one runs nothing more, and
-    /// says so (`text`), with Reload. Its worker is told to stop ([`Self::worker_stopped`]).
+    /// Arms the browser session write fence synchronously (`H1` / `M1`) so `token_saver`,
+    /// `SaveDraft`, `UnknownToken`, and session storage helpers cannot write while this
+    /// page has given up `mr.worker`.
+    pub(crate) fn arm_write_fence(&self) {
+        set_browser_write_fenced(true);
+        if let Some(worker) = &self.worker {
+            worker.arm_write_fence();
+        }
+    }
+
+    /// Disarms the browser session write fence once `mr.worker` has been cleanly re-acquired
+    /// on `resume`.
+    pub(crate) fn disarm_write_fence(&self) {
+        set_browser_write_fenced(false);
+        if let Some(worker) = &self.worker {
+            worker.disarm_write_fence();
+        }
+    }
+
+    /// Another page of matrix-rat took over while this page still held `mr.worker`
+    /// (`lock`): flushes draft & tokens cleanly, stops worker, and shows `text`.
     pub(crate) fn lose(&self, text: &str) {
-        self.stop(text);
+        self.stop_inner(text, false, true);
+    }
+
+    /// Session ownership was already lost (e.g. taken over while frozen, `H1`): arms the
+    /// write fence, abandons the worker WITHOUT saving drafts, uploads, or tokens, and
+    /// shows `text` with Reload.
+    pub(crate) fn abandon(&self, text: &str) {
+        self.stop_inner(text, true, true);
+    }
+
+    /// Invoked by the pure-JS trap guard before releasing Web Locks (`M1`): arms the
+    /// write fence and abandons the worker WITHOUT touching the crash overlay (which JS
+    /// owns for the trap note).
+    pub(crate) fn abandon_for_trap(&self) {
+        self.stop_inner("", true, false);
     }
 
     pub(crate) fn on_update_prompt(&self, banner: UpdateBanner) {
@@ -2680,15 +2726,24 @@ impl Shell {
     }
 
     fn stop(&self, text: &str) {
+        self.stop_inner(text, false, true);
+    }
+
+    fn stop_inner(&self, text: &str, abandon: bool, show_overlay: bool) {
+        if abandon {
+            self.arm_write_fence();
+        }
         if self.closed.replace(true) {
             return;
         }
+        dom::unregister_crash_stop();
         self.cancel_glide();
         self.clear_badge();
         service_worker::set_listener(None);
         dom::show_bar(true);
         dom::sync_grid_cursor(&mut self.cursor_el.borrow_mut(), None);
         self.dpr_watch.clear();
+        self.lifecycle_watch.clear();
         if let Ok(mut notify_dom) = self.notify_dom.try_borrow_mut() {
             notify_dom.clear();
         }
@@ -2717,22 +2772,37 @@ impl Shell {
         if let Ok(mut bitmaps) = self.bitmaps.try_borrow_mut() {
             bitmaps.clear();
         }
-        // Sound, video, and any active recording stop with the app; mic tracks and Blobs go.
+        // Sound, video, and any active recording stop with the app; mic tracks, Blobs,
+        // and the off-DOM `AudioOut` (which unregisters itself from crash teardown on
+        // drop) are released cleanly.
         self.voice.cancel();
-        if let Some(out) = self.audio() {
+        if let Ok(mut slot) = self.audio.try_borrow_mut()
+            && let Some(out) = slot.take()
+        {
             let _ = out.close(false);
+            drop(out);
         }
         self.close_video(true);
         self.field.clear_on_stop();
         if let Ok(mut app) = self.app.try_borrow_mut() {
             app.set_key_bar_latch(ModifierLatch::default());
-            app.shut_down_worker();
+            if abandon {
+                app.abandon_worker();
+            } else {
+                app.shut_down_worker();
+            }
         }
         // Also if the app was busy: the worker ends all the same.
         if let Some(worker) = &self.worker {
-            worker.shut_down();
+            if abandon {
+                worker.abandon();
+            } else {
+                worker.shut_down();
+            }
         }
-        dom::show_stopped(text);
+        if show_overlay {
+            dom::show_stopped(text);
+        }
         // Nothing is sent any more: the update prompt does not wait for it.
         service_worker::on_stopped();
     }

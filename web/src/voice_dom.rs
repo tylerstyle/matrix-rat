@@ -62,6 +62,7 @@ pub(crate) fn is_supported() -> bool {
 
 /// Stops every track on `stream` immediately so no browser microphone indicator lingers.
 fn stop_stream_tracks(stream: &MediaStream) {
+    dom::unregister_crash_media_stream(stream);
     let tracks = stream.get_tracks();
     for i in 0..tracks.length() {
         if let Ok(track) = tracks.get(i).dyn_into::<MediaStreamTrack>() {
@@ -246,6 +247,7 @@ impl VoiceRecorder {
                         }
                         return;
                     };
+                    dom::register_crash_media_stream(&stream);
                     shell.voice().begin_with_stream(&shell, id, gen_tag, stream);
                 }
             }

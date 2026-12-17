@@ -20,11 +20,13 @@ use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
     Event, EventTarget, RegistrationOptions, ServiceWorker, ServiceWorkerContainer,
-    ServiceWorkerRegistration, ServiceWorkerUpdateViaCache,
+    ServiceWorkerRegistration, ServiceWorkerState, ServiceWorkerUpdateViaCache,
 };
 
 use crate::dom;
-use crate::update::{CHECK_EVERY, Prompt, Step, Update, check_due};
+use crate::update::{
+    CHECK_EVERY, Prompt, Step, Update, check_due, is_waiting_update, should_reload_uncontrolled,
+};
 
 /// The worker's file, next to the page (the page's base is its directory).
 const SCRIPT: &str = "sw.js";
@@ -43,9 +45,16 @@ thread_local! {
     /// Initial `navigator.serviceWorker.controller` captured at `register()` so `activate()`
     /// can detect a controller switch even if `controllerchange` fired before/without notice.
     static INITIAL_CONTROLLER: RefCell<Option<ServiceWorker>> = const { RefCell::new(None) };
+    /// Initial active worker seen for this page's registration (recorded at registration or
+    /// when the very first service worker activates on a cold first visit), so an
+    /// uncontrolled page can detect when a *newer* build has auto-activated without waiting.
+    static INITIAL_ACTIVE: RefCell<Option<ServiceWorker>> = const { RefCell::new(None) };
     /// The installing worker whose `statechange` is followed, so that `watch` and an
     /// `updatefound` that both see it attach one listener.
     static FOLLOWED: RefCell<Option<ServiceWorker>> = const { RefCell::new(None) };
+    /// Waiting worker already being watched for activation on an uncontrolled page so
+    /// repeated Reload clicks attach at most one `statechange` listener per worker.
+    static ACTIVATING_WATCHED: RefCell<Option<ServiceWorker>> = const { RefCell::new(None) };
     /// Running shell listener notified whenever [`SHOWN`] changes.
     static BANNER_LISTENER: RefCell<Option<BannerListener>> = const { RefCell::new(None) };
 }
@@ -102,27 +111,33 @@ pub(crate) fn register() {
         dom::log_kind("no service worker here: the app is not kept for offline use");
         return;
     };
-    // A page loaded through the worker. Only such a page is offered an update: a page
-    // that came from the network (the first visit, a forced reload) gets the newest
-    // build at its next load anyway, and no worker would take it over.
+    // Track whether this page started controlled (`controller.is_some()`). Even on an
+    // uncontrolled first visit / fresh PWA install (`A1-10`), we still wire the update
+    // listeners and watch `registration`: the initial SW activates straight to `active`
+    // (never `waiting`) and `Update::for_page(false)` ignores any initial activation,
+    // while any *subsequent* newer build installing into `registration.waiting` surfaces
+    // the update banner cleanly.
     let initial_controller = container.controller();
     let controlled = initial_controller.is_some();
+    UPDATE.with(|update| {
+        if let Ok(mut update) = update.try_borrow_mut() {
+            update.set_controlled(controlled);
+        }
+    });
     INITIAL_CONTROLLER.with(|slot| {
         if let Ok(mut slot) = slot.try_borrow_mut() {
             *slot = initial_controller;
         }
     });
-    if controlled {
-        let installed =
-            on(&container, "controllerchange", |_| act(Update::taken_over)).and_then(|()| {
-                match dom::element("bar-reload") {
-                    Some(button) => on(&button, "click", |_| act(Update::choose)),
-                    None => Err(()),
-                }
-            });
-        if installed.is_err() {
-            dom::log_kind("the update prompt could not be set up");
-        }
+    let installed =
+        on(&container, "controllerchange", |_| act(Update::taken_over)).and_then(|()| {
+            match dom::element("bar-reload") {
+                Some(button) => on(&button, "click", |_| act(Update::choose)),
+                None => Err(()),
+            }
+        });
+    if installed.is_err() {
+        dom::log_kind("the update prompt could not be set up");
     }
     let options = RegistrationOptions::new();
     options.set_scope("./");
@@ -144,9 +159,19 @@ pub(crate) fn register() {
                 *kept = Some(registration.clone());
             }
         });
-        if controlled {
-            watch(&registration);
+        if !controlled {
+            let baseline = registration.active().or_else(|| registration.waiting());
+            if let Some(worker) = baseline {
+                INITIAL_ACTIVE.with(|slot| {
+                    if let Ok(mut slot) = slot.try_borrow_mut()
+                        && slot.is_none()
+                    {
+                        *slot = Some(worker);
+                    }
+                });
+            }
         }
+        watch(&registration);
         check_now_and_then(registration).await;
     });
 }
@@ -175,6 +200,21 @@ pub(crate) fn on_stopped() {
     }
     if REGISTER_ALLOWED.load(Ordering::Relaxed) {
         register();
+    }
+}
+
+/// Like [`on_stopped`], for the Wasm panic hook: flips `#bar` synchronously without
+/// spawning `register()` into a Wasm module that is about to abort (`A7-9`).
+pub(crate) fn on_panicked() {
+    let prompt = UPDATE.with(|update| {
+        let mut update = update.try_borrow_mut().ok()?;
+        update.stopped();
+        Some(update.prompt())
+    });
+    if let Some(prompt) = prompt
+        && SHOWN.replace(prompt) != prompt
+    {
+        show(prompt);
     }
 }
 
@@ -338,10 +378,39 @@ fn follow(registration: &ServiceWorkerRegistration) {
     });
 }
 
-/// A new build waits: the status line (and `#bar` while stopped) offers it.
+/// Records the initial active worker the first time one appears on this registration,
+/// and returns `true` once a *different* newer worker has become `registration.active()`.
+fn active_worker_changed(registration: &ServiceWorkerRegistration) -> bool {
+    let Some(active) = registration.active() else {
+        return false;
+    };
+    INITIAL_ACTIVE.with(|slot| {
+        let Ok(mut slot) = slot.try_borrow_mut() else {
+            return false;
+        };
+        match slot.as_ref() {
+            Some(initial) => !js_sys::Object::is(initial.as_ref(), active.as_ref()),
+            None => {
+                *slot = Some(active);
+                false
+            }
+        }
+    })
+}
+
+/// A new build waits beside an already-active worker, or (on an uncontrolled page whose
+/// newer build auto-activated because no clients are controlled) `registration.active()`
+/// has switched to a newer worker: surface the update prompt in the status line / `#bar`.
 fn look(registration: &ServiceWorkerRegistration) {
-    if registration.waiting().is_some() {
+    let uncontrolled = container().and_then(|c| c.controller()).is_none();
+    let active_changed = active_worker_changed(registration);
+    if is_waiting_update(
+        registration.active().is_some(),
+        registration.waiting().is_some(),
+    ) {
         act(Update::waiting);
+    } else if uncontrolled && active_changed {
+        act(Update::uncontrolled_active_update);
     }
 }
 
@@ -448,7 +517,7 @@ fn activate() {
             initial.try_borrow().ok().is_some_and(|initial| {
                 initial
                     .as_ref()
-                    .is_none_or(|init| !js_sys::Object::is(init.as_ref(), cur.as_ref()))
+                    .is_some_and(|init| !js_sys::Object::is(init.as_ref(), cur.as_ref()))
             })
         })
     });
@@ -463,8 +532,57 @@ fn activate() {
             .and_then(|registration| registration.clone())
     });
     let waiting = reg.as_ref().and_then(ServiceWorkerRegistration::waiting);
-    let told =
-        waiting.is_some_and(|worker| worker.post_message(&JsValue::from_str("activate")).is_ok());
+    let uncontrolled = current_controller.is_none();
+    let active_changed = reg.as_ref().is_some_and(active_worker_changed);
+    // On an uncontrolled page (first visit / fresh PWA install), a newer build with no
+    // controlled clients auto-activates via Try Activate (leaving `waiting()` empty while
+    // `registration.active()` is already the newer worker). Reload directly instead of
+    // failing on missing `waiting()`.
+    if should_reload_uncontrolled(!uncontrolled, waiting.is_some(), active_changed) {
+        act(Update::taken_over);
+        return;
+    }
+    // When a waiting worker IS present on an uncontrolled page (another controlled tab is
+    // holding it back), `skipWaiting()` without `clients.claim()` activates it without
+    // firing `controllerchange`, so attach at most ONE `statechange` listener per waiting
+    // worker to reload once it reaches `Activated`.
+    let told = waiting.as_ref().is_some_and(|worker| {
+        if uncontrolled {
+            if worker.state() == ServiceWorkerState::Activated {
+                act(Update::taken_over);
+                return true;
+            }
+            let already_watched = ACTIVATING_WATCHED.with(|slot| {
+                slot.try_borrow().is_ok_and(|slot| {
+                    slot.as_ref()
+                        .is_some_and(|before| js_sys::Object::is(before.as_ref(), worker.as_ref()))
+                })
+            });
+            if !already_watched {
+                let watched = worker.clone();
+                if on(worker, "statechange", move |_| {
+                    let state = watched.state();
+                    if state == ServiceWorkerState::Activated {
+                        act(Update::taken_over);
+                    } else if state == ServiceWorkerState::Redundant {
+                        act(|update| {
+                            update.activation_failed();
+                            Step::Wait
+                        });
+                    }
+                })
+                .is_ok()
+                {
+                    ACTIVATING_WATCHED.with(|slot| {
+                        if let Ok(mut slot) = slot.try_borrow_mut() {
+                            *slot = Some(worker.clone());
+                        }
+                    });
+                }
+            }
+        }
+        worker.post_message(&JsValue::from_str("activate")).is_ok()
+    });
     if !told {
         dom::log_kind("the new build could not be told to take over");
         act(|update| {

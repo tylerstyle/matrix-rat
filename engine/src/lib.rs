@@ -158,10 +158,12 @@ pub mod engine {
     pub use crate::config::Config;
     pub mod crash {
         pub use crate::crash::{
-            BROWSER_HINT, BROWSER_UNSAVED_HINT, BuildInfo, CrashNote, CrashPart,
-            MAX_NOTE_READ_BYTES, MAX_NOTE_WRITE_BYTES, MAX_WHERE_LEN, NOTE_HEADER, RAW_PANIC_ENV,
-            STORAGE_KEY, TERMINAL_HINT, catch_unwind_future, catch_unwind_sync, format_note,
-            format_note_with_where, now_utc_secs, place,
+            BROWSER_HINT, BROWSER_UNSAVED_HINT, BuildInfo, CRASH_LOOP_KEY, CRASH_LOOP_MAX_ENTRIES,
+            CRASH_LOOP_STALE_SECS, CRASH_LOOP_THRESHOLD, CRASH_LOOP_WINDOW_SECS, CrashNote,
+            CrashPart, MAX_NOTE_READ_BYTES, MAX_NOTE_WRITE_BYTES, MAX_WHERE_LEN, NOTE_HEADER,
+            RAW_PANIC_ENV, RESET_EVENT_CACHE_KEY, STORAGE_KEY, TERMINAL_HINT, catch_unwind_future,
+            catch_unwind_sync, format_note, format_note_with_where, is_rapid_crash_loop,
+            is_recent_crash_loop_entry, now_utc_secs, place, record_crash_loop,
         };
         #[cfg(not(target_family = "wasm"))]
         pub use crate::crash::{
@@ -205,9 +207,13 @@ pub mod engine {
         MAX_VIDEO_THUMBNAIL_BYTES, SmallVersionBox, THUMBNAIL as UPLOAD_THUMBNAIL,
         small_version_box,
     };
-    // The browser's session: the account service's answer, at the page's start.
+    // The browser's session: the account service's answer, at the page's start, and the
+    // single-tab browser write/panic fences.
     #[cfg(target_family = "wasm")]
-    pub use crate::matrix::{browser_login_offered, hand_over_oauth_answer, is_oauth_answer};
+    pub use crate::matrix::{
+        abandon_browser_on_panic, browser_login_offered, hand_over_oauth_answer, has_active_worker,
+        is_oauth_answer, set_browser_write_fenced,
+    };
     pub use crate::notify::{
         DueReminder, NotificationFailure, NotificationPermission, NotifyIcon, NotifyMode,
         reminder_title_and_text, title_and_text,

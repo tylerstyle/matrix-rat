@@ -19,11 +19,20 @@ pub const WAITING: &str = "Waiting for matrix-rat in the other tab or window to 
 /// Shown after a few seconds of waiting when the other page may have been frozen in the
 /// background (e.g. an installed app on Android).
 pub const WAITING_LONG: &str = "matrix-rat is still open in another tab or in the installed \
-     app, which may be asleep in the background. Switch to it once, or close it, and this \
-     page goes on.";
+     app, which may be asleep in the background. Switch to it once, or close it.";
+/// Shown when waiting for the other tab's worker hits the bounded timeout (`A1-8`).
+pub const WAITING_TIMED_OUT: &str = "The other tab or window did not release the session in \
+     time. Close it or switch to it, then try again.";
+pub const RETRY: &str = "Retry";
+pub const CANCEL: &str = "Cancel";
+/// Shown when the user cancels a timed-out takeover (`L2`): plain stopped state with Reload.
+pub const TAKEOVER_CANCELLED: &str = "Takeover cancelled; this page stopped. Reload to try again.";
 /// Said by the page that was taken over from, which runs nothing more.
 pub const TAKEN_OVER: &str = "matrix-rat was opened in another tab or window; this page \
-     stopped.";
+     stopped. Reload to use it here.";
+/// Said by a frozen tab when it resumes after another tab took over the session (`H1`).
+pub const MOVED_TO_ANOTHER_TAB: &str =
+    "This session moved to another tab; this page stopped. Reload to use it here.";
 pub const NOT_TAKEN_OVER: &str = "The session could not be taken over from the other tab \
      or window.";
 /// The browser has Web Locks, but a request failed: the page cannot tell that it is the
@@ -116,6 +125,31 @@ pub fn format_crash_note(
 /// worker-shutdown panic can happen, Browser N1).
 pub fn claim_first_panic(flag: &std::sync::atomic::AtomicBool) -> bool {
     !flag.swap(true, std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Decides whether the Rust panic hook should record a new crash note and log line
+/// (symmetric first-note-wins across Rust and JS, Browser N4): returns `false` if either
+/// an earlier JS trap already marked `#overlay[data-crash-recorded="1"]` OR a Rust panic
+/// already claimed `flag`. Safe teardown and Web Lock release always run before this check.
+pub fn should_record_rust_panic(
+    flag: &std::sync::atomic::AtomicBool,
+    already_recorded_in_dom: bool,
+) -> bool {
+    if already_recorded_in_dom {
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        return false;
+    }
+    claim_first_panic(flag)
+}
+
+/// Whether `#overlay-reset-cache` should be offered for a runtime crash (`L5`): only for
+/// non-demo runs that actually have a saved session and writable `sessionStorage`.
+pub const fn can_offer_cache_reset(
+    demo: bool,
+    has_saved_session: bool,
+    session_storage_writable: bool,
+) -> bool {
+    !demo && has_saved_session && session_storage_writable
 }
 
 /// Validates a raw `mr.crash_note` string read from `localStorage` at startup.
@@ -346,7 +380,12 @@ mod tests {
             TAKING_OVER,
             WAITING,
             WAITING_LONG,
+            WAITING_TIMED_OUT,
+            RETRY,
+            CANCEL,
+            TAKEOVER_CANCELLED,
             TAKEN_OVER,
+            MOVED_TO_ANOTHER_TAB,
             NOT_TAKEN_OVER,
             NO_LOCK,
             ONE_TAB,
@@ -712,5 +751,62 @@ mod tests {
         assert!(claim_first_panic(&panicked));
         // Any second panic in the same page run is ignored (first panic wins).
         assert!(!claim_first_panic(&panicked));
+    }
+
+    #[test]
+    fn should_record_rust_panic_preserves_prior_js_trap_note_symmetrically() {
+        use std::sync::atomic::AtomicBool;
+        // JS trap recorded first -> Rust panic must NOT overwrite note or claim recording.
+        let panicked_after_js = AtomicBool::new(false);
+        assert!(!should_record_rust_panic(&panicked_after_js, true));
+        // Even if the DOM attribute is later cleared, the latch stays closed for this run.
+        assert!(!should_record_rust_panic(&panicked_after_js, false));
+
+        // Fresh run with no prior JS trap -> first Rust panic records, second does not.
+        let fresh = AtomicBool::new(false);
+        assert!(should_record_rust_panic(&fresh, false));
+        assert!(!should_record_rust_panic(&fresh, false));
+    }
+
+    #[test]
+    fn crash_loop_tracker_triggers_only_on_two_crashes_within_60_seconds() {
+        // First crash at t = 1000 does not trigger.
+        let first = crash::record_crash_loop(None, 1000);
+        assert_eq!(first, "1000");
+        assert!(!crash::is_rapid_crash_loop(Some(&first), 1005));
+
+        // Second crash 61 s later prunes the first crash -> still does not trigger.
+        let late = crash::record_crash_loop(Some(&first), 1061);
+        assert_eq!(late, "1061");
+        assert!(!crash::is_rapid_crash_loop(Some(&late), 1065));
+
+        // Second crash within 60 s (exactly 60 s or 25 s) -> triggers rapid crash-loop reset.
+        let rapid_edge = crash::record_crash_loop(Some(&first), 1060);
+        assert_eq!(rapid_edge, "1000,1060");
+        assert!(crash::is_rapid_crash_loop(Some(&rapid_edge), 1070));
+
+        let rapid = crash::record_crash_loop(Some(&late), 1086);
+        assert_eq!(rapid, "1061,1086");
+        assert!(crash::is_rapid_crash_loop(Some(&rapid), 1100));
+
+        // Stale loop older than 5 minutes does not trigger on a much later session.
+        assert!(!crash::is_rapid_crash_loop(Some(&rapid), 1500));
+
+        // Corrupt or oversized inputs are safely rejected.
+        assert!(!crash::is_rapid_crash_loop(Some("not,numbers"), 1100));
+        assert!(!crash::is_rapid_crash_loop(
+            Some("1000,@alice:evil.org"),
+            1100
+        ));
+        assert!(!crash::is_rapid_crash_loop(Some(&"1,".repeat(100)), 1100));
+    }
+
+    #[test]
+    fn can_offer_cache_reset_requires_non_demo_saved_session_and_writable_session_storage() {
+        assert!(can_offer_cache_reset(false, true, true));
+        assert!(!can_offer_cache_reset(true, true, true));
+        assert!(!can_offer_cache_reset(false, false, true));
+        assert!(!can_offer_cache_reset(false, true, false));
+        assert!(!can_offer_cache_reset(true, false, false));
     }
 }

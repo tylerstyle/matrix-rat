@@ -27,6 +27,25 @@ pub fn check_due(last_ms: Option<f64>, now_ms: f64) -> bool {
     last_ms.is_none_or(|last| now_ms - last >= needed)
 }
 
+/// Whether a service worker registration currently holds a *newer* waiting build rather
+/// than the very first install briefly passing through `waiting` before activating: per
+/// the W3C Service Worker Install algorithm, `registration.waiting` is populated before
+/// `registration.active` on initial install, so `has_active` must be `true` before
+/// surfacing an update banner.
+pub const fn is_waiting_update(has_active: bool, has_waiting: bool) -> bool {
+    has_active && has_waiting
+}
+
+/// Whether choosing `Reload` with no waiting worker should reload directly because the
+/// page is uncontrolled and a newer worker is already active on the registration.
+pub const fn should_reload_uncontrolled(
+    controlled: bool,
+    has_waiting: bool,
+    active_changed: bool,
+) -> bool {
+    !controlled && !has_waiting && active_changed
+}
+
 /// What the bar says about an update.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Prompt {
@@ -71,8 +90,14 @@ pub enum Step {
 }
 
 /// What is known about an update, for this page.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Update {
+    /// Whether this page was already controlled by a service worker when loaded
+    /// (`navigator.serviceWorker.controller.is_some()`). Uncontrolled pages (first visit /
+    /// newly installed PWA) ignore an unsolicited `taken_over` from the initial worker
+    /// activation, while still surfacing and activating any *subsequent* waiting build
+    /// (`A1-10`).
+    controlled: bool,
     /// A new build's worker waits, while this page runs the old one.
     waiting: bool,
     /// Reload was chosen in the bar.
@@ -91,13 +116,54 @@ pub struct Update {
     held_reload: bool,
 }
 
+impl Default for Update {
+    fn default() -> Self {
+        Self::for_page(true)
+    }
+}
+
 impl Update {
+    /// Creates an update state machine for a page that was either already controlled by a
+    /// service worker at load (`controlled = true`) or loaded uncontrolled from the
+    /// network (`controlled = false`, first visit / fresh PWA install, `A1-10`).
+    pub const fn for_page(controlled: bool) -> Self {
+        Self {
+            controlled,
+            waiting: false,
+            chosen: false,
+            told: false,
+            taken_over: false,
+            sending: false,
+            reloading: false,
+            held_reload: false,
+        }
+    }
+
+    /// Marks whether this page had an initial service-worker controller at load (`A1-10`).
+    pub fn set_controlled(&mut self, controlled: bool) {
+        self.controlled = controlled;
+    }
     /// A new build's worker waits (installed, while this page has the old one). Told
     /// again when another, newer one waits in its place.
     pub fn waiting(&mut self) -> Step {
         self.waiting = true;
         self.told = false;
         self.held_reload = false;
+        self.next()
+    }
+
+    /// On an uncontrolled page (first visit / newly installed PWA), a newer build has
+    /// already activated on the registration (Try Activate promotes it automatically when
+    /// no clients are controlled). Offers `Reload` without auto-reloading, or completes
+    /// the reload if the user already chose `Reload` (still respecting active sends).
+    pub fn uncontrolled_active_update(&mut self) -> Step {
+        if self.controlled {
+            return Step::Wait;
+        }
+        self.waiting = true;
+        if self.chosen {
+            self.taken_over = true;
+        }
         self.next()
     }
 
@@ -136,8 +202,15 @@ impl Update {
         self.told = false;
     }
 
-    /// A new worker controls this page now.
+    /// A new worker controls this page now (or, on an initially uncontrolled page, the
+    /// subsequent waiting build finished activating after the user chose Reload).
     pub fn taken_over(&mut self) -> Step {
+        // On a first visit / fresh PWA install (uncontrolled at load), ignore any initial
+        // worker activation/claim that happens when no subsequent build was waiting or
+        // chosen (`A1-10`): only a real update triggers a reload.
+        if !self.controlled && !self.waiting && !self.chosen {
+            return Step::Wait;
+        }
         self.taken_over = true;
         self.next()
     }
@@ -386,5 +459,68 @@ mod tests {
         assert_eq!(update.taken_over(), Step::Reload);
         update.activation_failed();
         assert_eq!(update.prompt(), Prompt::Updating);
+    }
+
+    #[test]
+    fn uncontrolled_first_load_ignores_initial_activation_but_surfaces_later_updates() {
+        // Cold first visit: initial install briefly has `waiting` before `active` exists -> NOT an update.
+        assert!(!is_waiting_update(false, false));
+        assert!(!is_waiting_update(false, true));
+        assert!(!is_waiting_update(true, false));
+        // Subsequent build installing beside an existing active worker -> real update!
+        assert!(is_waiting_update(true, true));
+
+        let mut update = Update::for_page(false);
+        assert_eq!(update.prompt(), Prompt::Nothing);
+
+        // First-visit SW activation or claim without a subsequent waiting build must NOT
+        // reload the page or show an update banner (`A1-10`).
+        assert_eq!(update.taken_over(), Step::Wait);
+        assert_eq!(update.prompt(), Prompt::Nothing);
+
+        // Hours later, a newer build installs into `registration.waiting` -> banner shows!
+        assert_eq!(update.waiting(), Step::Wait);
+        assert_eq!(update.prompt(), Prompt::Offer);
+        assert_eq!(update.prompt().text(), "Update available, reload?");
+        assert_eq!(update.prompt().button(), Some("Reload"));
+
+        // While sending, choosing Reload waits until sending finishes, then activates and
+        // reloads once the newer worker activates.
+        assert_eq!(update.sending(true), Step::Wait);
+        assert_eq!(update.choose(), Step::Wait);
+        assert_eq!(update.prompt(), Prompt::AfterSending);
+        assert_eq!(update.sending(false), Step::Activate);
+        assert_eq!(update.prompt(), Prompt::Updating);
+        assert_eq!(update.taken_over(), Step::Reload);
+        assert_eq!(update.taken_over(), Step::Wait);
+
+        // Lone uncontrolled page whose newer build auto-activated via Try Activate (no
+        // waiting worker remains): offers Reload without auto-reloading, and choosing
+        // Reload reloads directly instead of looping on activation failure.
+        assert!(!should_reload_uncontrolled(true, false, true));
+        assert!(!should_reload_uncontrolled(false, true, true));
+        assert!(!should_reload_uncontrolled(false, false, false));
+        assert!(should_reload_uncontrolled(false, false, true));
+
+        let mut auto = Update::for_page(false);
+        assert_eq!(auto.uncontrolled_active_update(), Step::Wait);
+        assert_eq!(auto.prompt(), Prompt::Offer);
+        // Repeated active notifications stay idempotent without auto-reloading.
+        assert_eq!(auto.uncontrolled_active_update(), Step::Wait);
+        assert_eq!(auto.prompt(), Prompt::Offer);
+        // User chooses Reload -> Activate -> caller sees `should_reload_uncontrolled` and
+        // calls `taken_over()` -> Reload.
+        assert_eq!(auto.choose(), Step::Activate);
+        assert_eq!(auto.taken_over(), Step::Reload);
+        assert_eq!(auto.taken_over(), Step::Wait);
+
+        // Same auto-activated case while sending: waits until sending finishes, then reloads.
+        let mut auto_sending = Update::for_page(false);
+        assert_eq!(auto_sending.uncontrolled_active_update(), Step::Wait);
+        assert_eq!(auto_sending.sending(true), Step::Wait);
+        assert_eq!(auto_sending.choose(), Step::Wait);
+        assert_eq!(auto_sending.prompt(), Prompt::AfterSending);
+        assert_eq!(auto_sending.sending(false), Step::Activate);
+        assert_eq!(auto_sending.taken_over(), Step::Reload);
     }
 }

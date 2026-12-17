@@ -899,6 +899,111 @@ pub(crate) fn unused_databases(names: &[String], keep: &[String]) -> Vec<String>
         .collect()
 }
 
+/// Exact IndexedDB suffix created by `matrix-sdk-indexeddb 0.20.0`'s
+/// `IndexeddbEventCacheStoreBuilder::with_prefix(store)` (`DEFAULT_DATABASE_NAME = "event_cache"`).
+pub(crate) const EVENT_CACHE_SUFFIX: &str = "::event_cache";
+
+/// Returns ONLY the event-cache IndexedDB database name (`{store}::event_cache`) for a
+/// valid `mr-<24hex>` store prefix — NEVER crypto, state, media, or session keys (`A1-7`).
+pub(crate) fn event_cache_database(store: &str) -> Option<String> {
+    is_store_prefix(store).then(|| format!("{store}{EVENT_CACHE_SUFFIX}"))
+}
+
+/// Exact delete set for a message-cache reset: at most one database (`{store}::event_cache`).
+pub(crate) fn event_cache_reset_databases(store: &str) -> Vec<String> {
+    event_cache_database(store).into_iter().collect()
+}
+
+/// Outcome of a time-bounded IndexedDB database delete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeleteOutcome {
+    Deleted,
+    Blocked,
+    Unsupported,
+    ProbeTimedOut,
+    Failed,
+    TimedOut,
+}
+
+/// Maps a startup event-cache reset reason and its real delete outcome to `(console_kind,
+/// user_notice)`: never reports `"reset"` when the delete was skipped, blocked, timed out,
+/// or failed.
+pub(crate) fn event_cache_reset_outcome(
+    reason: EventCacheReset,
+    outcome: DeleteOutcome,
+) -> (&'static str, &'static str) {
+    match outcome {
+        DeleteOutcome::Deleted => match reason {
+            EventCacheReset::CrashLoop => (
+                "message cache reset after repeated crash",
+                "Message cache was reset after repeated crashes; login and encryption keys were kept.",
+            ),
+            EventCacheReset::Requested => (
+                "message cache reset as requested",
+                "Message cache was reset; login and encryption keys were kept.",
+            ),
+        },
+        DeleteOutcome::Blocked => (
+            "message cache reset skipped: another tab holds the cache open",
+            "Couldn't reset the message cache while another tab uses it.",
+        ),
+        DeleteOutcome::Unsupported => (
+            "message cache reset skipped: Web Locks unavailable",
+            "Message cache reset cannot be done in this browser; close other matrix-rat tabs or clear site data instead.",
+        ),
+        DeleteOutcome::ProbeTimedOut => (
+            "message cache reset skipped: could not check other tabs",
+            "Could not check whether another tab uses the message cache; close other matrix-rat tabs and try again.",
+        ),
+        DeleteOutcome::TimedOut => (
+            "message cache reset timed out",
+            "Couldn't reset the message cache in time.",
+        ),
+        DeleteOutcome::Failed => (
+            "message cache reset failed",
+            "Couldn't reset the message cache.",
+        ),
+    }
+}
+
+/// Why startup is resetting `{store}::event_cache` before opening IndexedDB (`A1-7`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EventCacheReset {
+    /// User clicked "Reload & reset message cache" (`mr.reset_event_cache = "1"`).
+    Requested,
+    /// Two or more crashes occurred within 60 seconds (`mr.crash_loop`).
+    CrashLoop,
+}
+
+/// Inspects `sessionStorage` (`mr.reset_event_cache` and `mr.crash_loop`) once on startup.
+/// Consumes and clears both keys when a reset triggers so the reset never loops; keeps a
+/// single recent crash timestamp intact so a second crash within 60 s triggers on reload,
+/// and sweeps stale or corrupt values cleanly (`A1-7`).
+pub(crate) fn take_event_cache_reset(
+    session: &dyn Kv,
+    now_secs: Option<u64>,
+) -> Option<EventCacheReset> {
+    let requested = session.get(crate::crash::RESET_EVENT_CACHE_KEY);
+    if requested.as_deref() == Some("1") {
+        session.remove(crate::crash::RESET_EVENT_CACHE_KEY);
+        session.remove(crate::crash::CRASH_LOOP_KEY);
+        return Some(EventCacheReset::Requested);
+    }
+    if requested.is_some() {
+        session.remove(crate::crash::RESET_EVENT_CACHE_KEY);
+    }
+    let loop_raw = session.get(crate::crash::CRASH_LOOP_KEY);
+    let now = now_secs?;
+    if crate::crash::is_rapid_crash_loop(loop_raw.as_deref(), now) {
+        session.remove(crate::crash::CRASH_LOOP_KEY);
+        return Some(EventCacheReset::CrashLoop);
+    }
+    if loop_raw.is_some() && !crate::crash::is_recent_crash_loop_entry(loop_raw.as_deref(), now) {
+        session.remove(crate::crash::CRASH_LOOP_KEY);
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::kv::MemoryKv;
@@ -2101,5 +2206,137 @@ mod tests {
         forget_logged_out(&kv, &[STORE.to_owned()]);
         assert!(logged_out_stores(&kv).is_empty());
         assert_eq!(kv.peek(LOGGED_OUT), None);
+    }
+
+    #[test]
+    fn event_cache_reset_targets_only_event_cache_db_and_preserves_crypto_state_and_session() {
+        let local = MemoryKv::default();
+        write_new(&local, &oauth_record(), "keep-this-passphrase").unwrap();
+
+        let targets = event_cache_reset_databases(STORE);
+        assert_eq!(targets, vec![format!("{STORE}::event_cache")]);
+        // Never touch crypto, crypto-meta, state, media, backup, or localStorage session/passphrase.
+        for protected in [
+            STORE.to_owned(),
+            format!("{STORE}::matrix-sdk-crypto"),
+            format!("{STORE}::matrix-sdk-crypto-meta"),
+            format!("{STORE}::matrix-sdk-state"),
+            format!("{STORE}::media"),
+            format!("{STORE}::event-cache"),
+            RECORD.to_owned(),
+            PASSPHRASE.to_owned(),
+        ] {
+            assert!(
+                !targets.contains(&protected),
+                "must never delete {protected}"
+            );
+        }
+        // Invalid store prefixes produce an empty delete set.
+        assert!(event_cache_reset_databases("mrw-0011223344aa").is_empty());
+        assert!(event_cache_reset_databases("").is_empty());
+
+        // Single crash within 60 s does NOT trigger reset and keeps timestamp for crash #2.
+        let session = MemoryKv::default();
+        let after_one = crate::crash::record_crash_loop(None, 1000);
+        session
+            .set(crate::crash::CRASH_LOOP_KEY, &after_one)
+            .unwrap();
+        assert_eq!(take_event_cache_reset(&session, Some(1005)), None);
+        assert_eq!(
+            session.get(crate::crash::CRASH_LOOP_KEY).as_deref(),
+            Some("1000")
+        );
+
+        // Second crash AFTER > 60 s (at 1061) prunes first crash and does NOT trigger reset.
+        let after_late = crate::crash::record_crash_loop(
+            session.get(crate::crash::CRASH_LOOP_KEY).as_deref(),
+            1061,
+        );
+        session
+            .set(crate::crash::CRASH_LOOP_KEY, &after_late)
+            .unwrap();
+        assert_eq!(take_event_cache_reset(&session, Some(1065)), None);
+
+        // Second crash WITHIN 60 s (1061 -> 1100) triggers CrashLoop reset once and clears key.
+        let after_two = crate::crash::record_crash_loop(
+            session.get(crate::crash::CRASH_LOOP_KEY).as_deref(),
+            1100,
+        );
+        session
+            .set(crate::crash::CRASH_LOOP_KEY, &after_two)
+            .unwrap();
+        assert_eq!(
+            take_event_cache_reset(&session, Some(1110)),
+            Some(EventCacheReset::CrashLoop)
+        );
+        assert_eq!(session.get(crate::crash::CRASH_LOOP_KEY), None);
+        assert_eq!(take_event_cache_reset(&session, Some(1111)), None);
+
+        // Explicit button request (`mr.reset_event_cache = "1"`) triggers Requested once and clears both keys.
+        session.set(crate::crash::CRASH_LOOP_KEY, "1200").unwrap();
+        session
+            .set(crate::crash::RESET_EVENT_CACHE_KEY, "1")
+            .unwrap();
+        assert_eq!(
+            take_event_cache_reset(&session, Some(1205)),
+            Some(EventCacheReset::Requested)
+        );
+        assert_eq!(session.get(crate::crash::RESET_EVENT_CACHE_KEY), None);
+        assert_eq!(session.get(crate::crash::CRASH_LOOP_KEY), None);
+
+        // localStorage session and passphrase remain completely untouched.
+        assert!(matches!(read(&local), Saved::Record(_)));
+        assert_eq!(
+            local.get(PASSPHRASE).as_deref(),
+            Some("keep-this-passphrase")
+        );
+    }
+
+    #[test]
+    fn event_cache_reset_outcome_reports_real_result_and_never_claims_reset_on_failure() {
+        let (log_req, note_req) =
+            event_cache_reset_outcome(EventCacheReset::Requested, DeleteOutcome::Deleted);
+        assert_eq!(log_req, "message cache reset as requested");
+        assert!(note_req.contains("Message cache was reset"));
+
+        let (log_loop, note_loop) =
+            event_cache_reset_outcome(EventCacheReset::CrashLoop, DeleteOutcome::Deleted);
+        assert_eq!(log_loop, "message cache reset after repeated crash");
+        assert!(note_loop.contains("after repeated crashes"));
+
+        for reason in [EventCacheReset::Requested, EventCacheReset::CrashLoop] {
+            let (log_blk, note_blk) = event_cache_reset_outcome(reason, DeleteOutcome::Blocked);
+            assert!(log_blk.contains("skipped"), "{log_blk}");
+            assert_eq!(
+                note_blk,
+                "Couldn't reset the message cache while another tab uses it."
+            );
+            assert!(!note_blk.contains("was reset"), "{note_blk}");
+
+            let (log_unsup, note_unsup) =
+                event_cache_reset_outcome(reason, DeleteOutcome::Unsupported);
+            assert!(log_unsup.contains("skipped"), "{log_unsup}");
+            assert!(
+                note_unsup.contains("cannot be done in this browser"),
+                "{note_unsup}"
+            );
+            assert!(!note_unsup.contains("try again"), "{note_unsup}");
+            assert!(!note_unsup.contains("was reset"), "{note_unsup}");
+
+            let (log_probe, note_probe) =
+                event_cache_reset_outcome(reason, DeleteOutcome::ProbeTimedOut);
+            assert!(log_probe.contains("could not check"), "{log_probe}");
+            assert!(!log_probe.contains("cannot check"), "{log_probe}");
+            assert!(note_probe.starts_with("Could not check"), "{note_probe}");
+            assert!(!note_probe.contains("was reset"), "{note_probe}");
+
+            for outcome in [DeleteOutcome::TimedOut, DeleteOutcome::Failed] {
+                let (log, note) = event_cache_reset_outcome(reason, outcome);
+                assert!(!log.contains("after repeated crash"), "{log}");
+                assert!(!log.contains("as requested"), "{log}");
+                assert!(!note.contains("was reset"), "{note}");
+                assert!(note.starts_with("Couldn't reset"), "{note}");
+            }
+        }
     }
 }

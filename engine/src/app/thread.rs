@@ -573,6 +573,9 @@ impl App {
                 | MatrixCmd::Logout
                 | MatrixCmd::Previews(_)
                 | MatrixCmd::NudgeSync
+                | MatrixCmd::PauseSync
+                | MatrixCmd::ResumeSync
+                | MatrixCmd::Abandon
                 | MatrixCmd::Shutdown
                 | MatrixCmd::FetchImage { .. }
                 | MatrixCmd::Verification(_)

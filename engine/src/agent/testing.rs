@@ -391,7 +391,7 @@ async fn play(
         let mut state = state.lock().unwrap();
         let command = match command {
             MatrixCmd::Agent(command) => command,
-            MatrixCmd::Shutdown => continue,
+            MatrixCmd::Shutdown | MatrixCmd::Abandon => continue,
             other => {
                 state.odd.push(other.describe());
                 continue;

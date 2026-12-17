@@ -5,7 +5,7 @@
 //! scheme (docs/WEB-PHASE-2.md §2).
 
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::time::Duration;
 
 use matrix_rat_engine::engine::{
@@ -24,6 +24,7 @@ use crate::dom;
 use crate::field::{BeforeInputAction, FieldKeyAction, FieldSelection, GestureFocus};
 use crate::files_dom;
 use crate::keys::{self, KeyDown, ReloadButtonKey};
+use crate::lock;
 use crate::notify_dom;
 use crate::pictures::DprWatchState;
 use crate::pointer::{self, PinchStart, PinchZoom, TouchEffect, TouchGesture, WheelScroll};
@@ -164,6 +165,78 @@ impl DprWatch {
                 listener.closure.as_ref().unchecked_ref(),
             );
         }
+    }
+}
+
+struct LifecycleListeners {
+    document: EventTarget,
+    on_freeze: Closure<dyn FnMut(Event)>,
+    on_resume: Closure<dyn FnMut(Event)>,
+}
+
+/// Page Lifecycle `"freeze"` / `"resume"` listeners on `document` with guaranteed cleanup
+/// in [`Self::clear`] and [`Drop`] (`A1-8`, `A1-9`).
+#[derive(Default)]
+pub(crate) struct LifecycleWatch {
+    active: RefCell<Option<LifecycleListeners>>,
+}
+
+impl LifecycleWatch {
+    pub(crate) fn install(&self, shell: &Rc<Shell>) -> Result<(), &'static str> {
+        self.clear();
+        let document: EventTarget = dom::document().ok_or("no document")?.into();
+        let on_freeze = {
+            let weak: Weak<Shell> = Rc::downgrade(shell);
+            Closure::<dyn FnMut(Event)>::new(move |_| {
+                if let Some(shell) = weak.upgrade() {
+                    lock::on_freeze(&shell);
+                }
+            })
+        };
+        let on_resume = {
+            let weak: Weak<Shell> = Rc::downgrade(shell);
+            Closure::<dyn FnMut(Event)>::new(move |_| {
+                if let Some(shell) = weak.upgrade() {
+                    lock::on_resume(&shell);
+                }
+            })
+        };
+        document
+            .add_event_listener_with_callback("freeze", on_freeze.as_ref().unchecked_ref())
+            .map_err(|_| "a listener could not be added")?;
+        if document
+            .add_event_listener_with_callback("resume", on_resume.as_ref().unchecked_ref())
+            .is_err()
+        {
+            let _ = document
+                .remove_event_listener_with_callback("freeze", on_freeze.as_ref().unchecked_ref());
+            return Err("a listener could not be added");
+        }
+        *self.active.borrow_mut() = Some(LifecycleListeners {
+            document,
+            on_freeze,
+            on_resume,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn clear(&self) {
+        if let Some(listeners) = self.active.borrow_mut().take() {
+            let _ = listeners.document.remove_event_listener_with_callback(
+                "freeze",
+                listeners.on_freeze.as_ref().unchecked_ref(),
+            );
+            let _ = listeners.document.remove_event_listener_with_callback(
+                "resume",
+                listeners.on_resume.as_ref().unchecked_ref(),
+            );
+        }
+    }
+}
+
+impl Drop for LifecycleWatch {
+    fn drop(&mut self) {
+        self.clear();
     }
 }
 
@@ -815,6 +888,7 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
                 shell.run(Work::FlushDraft);
                 shell.field().wipe_secret();
             }
+            lock::on_pagehide();
         }
     })?;
 

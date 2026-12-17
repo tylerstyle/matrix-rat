@@ -3,7 +3,7 @@
 //! the page with `textContent` only (docs/WEB-PHASE-2.md §8: script on the page is the
 //! whole account).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -15,8 +15,8 @@ use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
-    AddEventListenerOptions, Document, Element, Event, HtmlElement, PageTransitionEvent,
-    VisualViewport, Window,
+    Document, Element, Event, FocusOptions, HtmlElement, HtmlInputElement, HtmlMediaElement,
+    MediaStream, PageTransitionEvent, VisualViewport, Window,
 };
 
 use crate::page;
@@ -97,7 +97,7 @@ fn hide_overlay_crash_note() {
         note.set_text_content(Some(""));
         let _ = note.set_attribute("hidden", "");
     }
-    for id in ["overlay-hint", "overlay-actions"] {
+    for id in ["overlay-hint", "overlay-actions", "overlay-reset-cache"] {
         if let Some(el) = element(id) {
             let _ = el.set_attribute("hidden", "");
         }
@@ -105,15 +105,38 @@ fn hide_overlay_crash_note() {
     set_text("overlay-copy", "Copy note");
 }
 
+type OverlayButtonSlot = RefCell<Option<(Element, Closure<dyn FnMut(JsValue)>)>>;
+
+thread_local! {
+    static OVERLAY_BUTTON_HANDLER: OverlayButtonSlot = const { RefCell::new(None) };
+    static OVERLAY_SECONDARY_HANDLER: OverlayButtonSlot = const { RefCell::new(None) };
+}
+
+fn clear_overlay_button_handlers() {
+    for slot in [&OVERLAY_BUTTON_HANDLER, &OVERLAY_SECONDARY_HANDLER] {
+        slot.with(|cell| {
+            if let Ok(mut cell) = cell.try_borrow_mut()
+                && let Some((el, handler)) = cell.take()
+            {
+                let _ = el
+                    .remove_event_listener_with_callback("click", handler.as_ref().unchecked_ref());
+            }
+        });
+    }
+}
+
 /// Shows the overlay over the whole page: `text`, and a link under it. A link, not a
 /// button with a listener: it works whatever state the module is in (after a panic the
 /// module runs no more).
 pub(crate) fn show_overlay(text: &str, link: Option<(&str, &str)>) {
+    clear_overlay_button_handlers();
     show_bar(true);
     set_text("overlay-text", text);
     hide_overlay_crash_note();
-    if let Some(button) = element("overlay-button") {
-        let _ = button.set_attribute("hidden", "");
+    for id in ["overlay-button", "overlay-secondary"] {
+        if let Some(button) = element(id) {
+            let _ = button.set_attribute("hidden", "");
+        }
     }
     if let Some(anchor) = element("overlay-link") {
         match link {
@@ -137,12 +160,154 @@ pub(crate) fn show_stopped(text: &str) {
     show_overlay(text, Some(("Reload", &address())));
 }
 
+/// Focuses `el` with `{ preventScroll: true }` (falling back to plain `focus()`) so tall
+/// landscape phone overlays do not scroll "matrix-rat stopped." off the top (`#21`).
+fn focus_no_scroll(el: &HtmlElement) {
+    let opts = FocusOptions::new();
+    opts.set_prevent_scroll(true);
+    if el.focus_with_options(&opts).is_err() {
+        let _ = el.focus();
+    }
+}
+
+fn call_crash_overlay(method: &str, arg: Option<&JsValue>) -> Option<JsValue> {
+    let window = window()?;
+    let api = Reflect::get(&window, &JsValue::from_str("__mrCrashOverlay")).ok()?;
+    if api.is_undefined() || api.is_null() {
+        return None;
+    }
+    let func = Reflect::get(&api, &JsValue::from_str(method))
+        .ok()?
+        .dyn_into::<Function>()
+        .ok()?;
+    match arg {
+        Some(arg) => func.call1(&api, arg).ok(),
+        None => func.call0(&api).ok(),
+    }
+}
+
+/// Whether a crash note was already recorded for this page run (either by a prior JS trap
+/// or by Rust's panic hook), checked symmetrically before recording a new note (Browser N4).
+pub(crate) fn is_crash_recorded() -> bool {
+    if element("overlay")
+        .and_then(|el| el.get_attribute("data-crash-recorded"))
+        .as_deref()
+        == Some("1")
+    {
+        return true;
+    }
+    call_crash_overlay("isCrashRecorded", None)
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+/// Defers releasing registered Web Locks in pure JS until the running worker signals that
+/// it has stopped (or `timeout_ms` elapses). Returns `true` when the JS crash helper
+/// accepted the deferral; returns `false` when running unwrapped so the caller can release
+/// locks synchronously.
+pub(crate) fn js_defer_crash_lock_release(timeout_ms: u32) -> bool {
+    call_crash_overlay(
+        "deferLockRelease",
+        Some(&JsValue::from_f64(f64::from(timeout_ms))),
+    )
+    .and_then(|v| v.as_bool())
+    .unwrap_or(false)
+}
+
+/// Invokes the pure-JS crash teardown helper (releasing registered Web Locks, wiping
+/// `#field-secret`, hiding `#field`, blurring `activeElement`, pausing media, stopping
+/// active mic tracks, suppressing `beforeunload`, and refreshing any waiting SW in `#bar`)
+/// plus a direct DOM fallback when running unwrapped in dev mode (`A7-8`, `A7-9`).
+pub(crate) fn js_crash_teardown() {
+    let _ = call_crash_overlay("teardown", None);
+    // Direct DOM fallback in case the page runs unwrapped (e.g. `trunk serve` without post_build).
+    if let Some(secret) =
+        element("field-secret").and_then(|el| el.dyn_into::<HtmlInputElement>().ok())
+    {
+        secret.set_value("");
+    }
+    if let Some(active) = document()
+        .and_then(|doc| doc.active_element())
+        .and_then(|el| el.dyn_into::<HtmlElement>().ok())
+    {
+        let inside_overlay =
+            element("overlay").is_some_and(|overlay| overlay.contains(Some(active.as_ref())));
+        if !inside_overlay {
+            let _ = active.blur();
+        }
+    }
+    if let Some(field) = element("field") {
+        let _ = field.set_attribute("hidden", "");
+        let classes = field.class_list();
+        let _ = classes.remove_2("mr-field-overlay", "mr-field-focused");
+    }
+    if let Some(vp) = element("video-player").and_then(|el| el.dyn_into::<HtmlMediaElement>().ok())
+    {
+        let _ = vp.pause();
+    }
+    if let Some(vo) = element("video-overlay") {
+        let _ = vo.set_attribute("hidden", "");
+    }
+}
+
+/// Registers a Web Lock's JS `resolve` callback in the pure-JS teardown registry so a
+/// Wasm OOM/trap releases locks without calling into dead Wasm (`A7-8`).
+pub(crate) fn register_crash_lock(release: &Function) {
+    let _ = call_crash_overlay("registerLock", Some(release.as_ref()));
+}
+
+/// Removes a Web Lock's JS `resolve` callback once released normally.
+pub(crate) fn unregister_crash_lock(release: &Function) {
+    let _ = call_crash_overlay("unregisterLock", Some(release.as_ref()));
+}
+
+/// Registers a JS-callable Rust stop callback invoked BEFORE pure-JS trap teardown
+/// releases Web Locks (`M1`), so a JS-only error/rejection fences and stops the live
+/// worker before another tab can take `mr.worker`.
+pub(crate) fn register_crash_stop(handler: &Function) {
+    let _ = call_crash_overlay("registerStop", Some(handler.as_ref()));
+}
+
+/// Clears the JS-callable Rust stop callback (e.g. on normal stop or inside Rust's panic
+/// hook so teardown never re-enters a panicking Wasm instance).
+pub(crate) fn unregister_crash_stop() {
+    let _ = call_crash_overlay("unregisterStop", None);
+}
+
+/// Registers an active microphone `MediaStream` in the pure-JS teardown registry (`A7-9`).
+pub(crate) fn register_crash_media_stream(stream: &MediaStream) {
+    let _ = call_crash_overlay("registerMediaStream", Some(stream.as_ref()));
+}
+
+/// Removes a microphone `MediaStream` from the pure-JS teardown registry once stopped.
+pub(crate) fn unregister_crash_media_stream(stream: &MediaStream) {
+    let _ = call_crash_overlay("unregisterMediaStream", Some(stream.as_ref()));
+}
+
+/// Registers an off-DOM media element (such as `AudioOut`'s `new Audio()`) so pure-JS
+/// crash teardown pauses it even after Wasm aborts (`A7-9`).
+pub(crate) fn register_crash_media_element(el: &HtmlMediaElement) {
+    let _ = call_crash_overlay("registerMediaElement", Some(el.as_ref()));
+}
+
+/// Removes an off-DOM media element from the pure-JS teardown registry on drop (Nit 4).
+pub(crate) fn unregister_crash_media_element(el: &HtmlMediaElement) {
+    let _ = call_crash_overlay("unregisterMediaElement", Some(el.as_ref()));
+}
+
 /// Like [`show_stopped`], also revealing the sanitized local crash note (`#overlay-note`,
 /// `#overlay-hint`, `#overlay-actions`). `#overlay-copy` and `#overlay-clear` are wired in
 /// pure JS by the external loader (`tools/post_build.py`), so they continue working even
 /// after Wasm aborts. `saved` reflects whether `localStorage.setItem` succeeded: when
 /// `false` (quota / private mode), `#overlay-hint` tells the user to copy the note now.
-pub(crate) fn show_stopped_with_note(text: &str, note_text: &str, saved: bool) {
+/// `offer_reset_cache` gates `#overlay-reset-cache` (`L5`: only for session crashes with
+/// writable `sessionStorage`).
+pub(crate) fn show_stopped_with_note(
+    text: &str,
+    note_text: &str,
+    saved: bool,
+    offer_reset_cache: bool,
+) {
     show_stopped(text);
     if note_text.is_empty() {
         return;
@@ -167,48 +332,101 @@ pub(crate) fn show_stopped_with_note(text: &str, note_text: &str, saved: bool) {
             let _ = el.remove_attribute("hidden");
         }
     }
+    if let Some(reset_btn) = element("overlay-reset-cache") {
+        let _ = if offer_reset_cache {
+            reset_btn.remove_attribute("hidden")
+        } else {
+            reset_btn.set_attribute("hidden", "")
+        };
+    }
     set_text("overlay-copy", "Copy note");
     if let Some(copy_btn) =
         element("overlay-copy").and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok())
     {
-        let _ = copy_btn.focus();
+        focus_no_scroll(&copy_btn);
     }
+}
+
+fn attach_overlay_button(
+    id: &str,
+    slot: &'static std::thread::LocalKey<OverlayButtonSlot>,
+    label: &str,
+    chosen: impl FnOnce() + 'static,
+) -> Option<Element> {
+    let button = element(id)?;
+    button.set_text_content(Some(label));
+    let mut chosen = Some(chosen);
+    let handler = Closure::<dyn FnMut(JsValue)>::new(move |_: JsValue| {
+        clear_overlay_button_handlers();
+        for btn_id in ["overlay-button", "overlay-secondary"] {
+            if let Some(btn) = element(btn_id) {
+                let _ = btn.set_attribute("hidden", "");
+            }
+        }
+        if let Some(cb) = chosen.take() {
+            cb();
+        }
+    });
+    if button
+        .add_event_listener_with_callback("click", handler.as_ref().unchecked_ref())
+        .is_err()
+    {
+        log_kind("the overlay's button could not be made");
+        return None;
+    }
+    let _ = button.remove_attribute("hidden");
+    slot.with(|cell| {
+        if let Ok(mut cell) = cell.try_borrow_mut() {
+            *cell = Some((button.clone(), handler));
+        }
+    });
+    Some(button)
 }
 
 /// The overlay's words and a button (`label`) that does `chosen`, once.
 pub(crate) fn show_choice(text: &str, label: &str, chosen: impl FnOnce() + 'static) {
     show_overlay(text, None);
-    let Some(button) = element("overlay-button") else {
-        return;
-    };
-    button.set_text_content(Some(label));
-    let once = AddEventListenerOptions::new();
-    once.set_once(true);
-    let pressed = button.clone();
-    let handler = Closure::once_into_js(move |_: JsValue| {
-        // Pressed once: it goes, so that it is not taken twice.
-        let _ = pressed.set_attribute("hidden", "");
-        chosen();
-    });
-    if button
-        .add_event_listener_with_callback_and_add_event_listener_options(
-            "click",
-            handler.unchecked_ref(),
-            &once,
-        )
-        .is_err()
+    if let Some(button) =
+        attach_overlay_button("overlay-button", &OVERLAY_BUTTON_HANDLER, label, chosen)
+        && let Some(button) = button.dyn_ref::<HtmlElement>()
     {
-        log_kind("the overlay's button could not be made");
-        return;
+        focus_no_scroll(button);
     }
-    let _ = button.remove_attribute("hidden");
-    if let Some(button) = button.dyn_ref::<HtmlElement>() {
-        let _ = button.focus();
+}
+
+/// Shows two mutually exclusive choice buttons on `#overlay` (e.g. `"Retry"` and `"Cancel"`
+/// after a bounded takeover timeout, `A1-8` / `L2`): clicking either hides both buttons,
+/// removes both listeners, and runs its action without reloading into a loop.
+pub(crate) fn show_two_choices(
+    text: &str,
+    primary_label: &str,
+    secondary_label: &str,
+    on_primary: impl FnOnce() + 'static,
+    on_secondary: impl FnOnce() + 'static,
+) {
+    show_overlay(text, None);
+    let primary = attach_overlay_button(
+        "overlay-button",
+        &OVERLAY_BUTTON_HANDLER,
+        primary_label,
+        on_primary,
+    );
+    let _ = attach_overlay_button(
+        "overlay-secondary",
+        &OVERLAY_SECONDARY_HANDLER,
+        secondary_label,
+        on_secondary,
+    );
+    if let Some(button) = primary
+        && let Some(button) = button.dyn_ref::<HtmlElement>()
+    {
+        focus_no_scroll(button);
     }
 }
 
 /// The overlay goes (the app runs under it).
 pub(crate) fn hide_overlay() {
+    clear_overlay_button_handlers();
     hide_overlay_crash_note();
     if let Some(overlay) = element("overlay") {
         let _ = overlay.set_attribute("hidden", "");
@@ -346,6 +564,39 @@ pub(crate) fn local_remove(key: &str) -> bool {
         .and_then(|w| w.local_storage().ok())
         .flatten()
         .is_some_and(|storage| storage.remove_item(key).is_ok())
+}
+
+/// Reads a single key from `sessionStorage`, returning `None` when storage is missing,
+/// refused, or the key is unset.
+pub(crate) fn session_get(key: &str) -> Option<String> {
+    window()?
+        .session_storage()
+        .ok()??
+        .get_item(key)
+        .ok()
+        .flatten()
+}
+
+/// Writes a single key to `sessionStorage`, returning `true` iff `set_item` succeeded.
+/// Never throws or panics on quota, security, or private-mode refusals (panic-hook safe).
+pub(crate) fn session_set(key: &str, value: &str) -> bool {
+    window()
+        .and_then(|w| w.session_storage().ok())
+        .flatten()
+        .is_some_and(|storage| storage.set_item(key, value).is_ok())
+}
+
+/// Tests whether `sessionStorage` is currently writable via a tiny probe write/remove (`L5`).
+pub(crate) fn session_storage_writable() -> bool {
+    const PROBE: &str = "mr._probe";
+    let Some(storage) = window().and_then(|w| w.session_storage().ok()).flatten() else {
+        return false;
+    };
+    if storage.set_item(PROBE, "1").is_err() {
+        return false;
+    }
+    let _ = storage.remove_item(PROBE);
+    true
 }
 
 /// The media query of a coarse primary pointer (phone / tablet touch screen).

@@ -82,14 +82,32 @@ static PANICKED: AtomicBool = AtomicBool::new(false);
 /// already.
 fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
-        // First panic wins (Finding #3): a re-entrant or secondary panic cannot overwrite
-        // the original crash note, overlay, or console location line.
-        if !page::claim_first_panic(&PANICKED) {
+        // Always arm the permanent panic fence so any still-running worker task wakes,
+        // stops sync and the send queue, and exits as abandoned before Web Locks are
+        // released, and run safe DOM/media/secret teardown before any first-note-wins
+        // early return.
+        STOPPED.store(true, Ordering::SeqCst);
+        matrix_rat_engine::engine::abandon_browser_on_panic();
+        dom::unregister_crash_stop();
+        if matrix_rat_engine::engine::has_active_worker() {
+            // Defer Web Lock release until the worker finishes abandoning (notifying
+            // JS via `notifyWorkerStopped`), bounded by a pure-JS 3 s timer if the
+            // panic happened inside the worker task itself.
+            if !dom::js_defer_crash_lock_release(3000) {
+                lock::let_go_of_all();
+            }
+        } else {
+            // No worker is running: another page (or this one, reloaded) may run now.
+            lock::let_go_of_all();
+        }
+        dom::js_crash_teardown();
+        // Symmetric first-note-wins (Finding #3, Browser N1 & N4): neither a secondary
+        // Rust panic nor a panic after an earlier JS trap may overwrite `mr.crash_note`,
+        // `#overlay-note`, or emit a duplicate panic console line.
+        let already_recorded = dom::is_crash_recorded();
+        if !page::should_record_rust_panic(&PANICKED, already_recorded) {
             return;
         }
-        STOPPED.store(true, Ordering::SeqCst);
-        // Another page (or this one, reloaded) may run the session now.
-        lock::let_go_of_all();
         let file = info.location().map(std::panic::Location::file);
         let line = info.location().map(std::panic::Location::line);
         match (file, line) {
@@ -100,18 +118,30 @@ fn install_panic_hook() {
             )),
             _ => dom::log_kind("stopped by a panic"),
         }
-        let note = page::format_crash_note(
-            dom::meta("build").as_deref(),
-            file,
-            line,
-            crash::now_utc_secs(),
-        );
+        let now = crash::now_utc_secs();
+        let demo = page::wants_demo(&dom::search());
+        // Record this crash timestamp in `sessionStorage` (`mr.crash_loop`) for non-demo
+        // runs so a second crash within 60 s triggers a safe event-cache-only reset on
+        // next load (`A1-7`, `L5`).
+        if !demo && let Some(now_secs) = now {
+            let updated = crash::record_crash_loop(
+                dom::session_get(crash::CRASH_LOOP_KEY).as_deref(),
+                now_secs,
+            );
+            let _ = dom::session_set(crash::CRASH_LOOP_KEY, &updated);
+        }
+        let note = page::format_crash_note(dom::meta("build").as_deref(), file, line, now);
         // Quota/private-mode safe: returns `false` on `localStorage` error so the overlay
         // tells the user the note was not saved and to copy it now (Finding #18).
         let saved = dom::local_set(crash::STORAGE_KEY, &note);
-        dom::show_stopped_with_note("matrix-rat stopped.", &note, saved);
-        // The bar does not wait for sending to end; a waiting build is still offered.
-        service_worker::on_stopped();
+        let offer_reset = page::can_offer_cache_reset(
+            demo,
+            dom::local_get("mr.session").is_some(),
+            dom::session_storage_writable(),
+        );
+        dom::show_stopped_with_note("matrix-rat stopped.", &note, saved, offer_reset);
+        // Flip `#bar` synchronously without spawning a future into dead Wasm (`A7-9`).
+        service_worker::on_panicked();
     }));
 }
 
@@ -133,4 +163,23 @@ pub fn test_crash_hook_panic() {
 #[wasm_bindgen]
 pub fn test_crash_hook_mark_stopped() {
     STOPPED.store(true, Ordering::SeqCst);
+}
+
+/// Opt-in headless smoke hook (`--features test-crash-hook`, forbidden in release builds
+/// by `tools/check_dist.py`) that executes a real non-panic WebAssembly `unreachable` trap
+/// from a `requestAnimationFrame` callback. Bypasses Rust's panic hook completely, proving
+/// the pure-JS `window` `"error"` guard catches a genuine Wasm trap, writes a sanitized
+/// `wasm-oom-or-trap` crash note, and releases Web Locks cleanly (`L4`).
+#[cfg(feature = "test-crash-hook")]
+#[wasm_bindgen]
+pub fn test_crash_hook_unreachable_async() {
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen::closure::Closure;
+
+    if let Some(window) = dom::window() {
+        let cb = Closure::<dyn FnMut()>::once_into_js(|| -> () {
+            core::arch::wasm32::unreachable();
+        });
+        let _ = window.request_animation_frame(cb.unchecked_ref());
+    }
 }

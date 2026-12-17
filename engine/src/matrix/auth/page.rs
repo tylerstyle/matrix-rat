@@ -1,17 +1,48 @@
 //! The page, as the browser's session needs it: random bytes, the page's own address,
 //! the IndexedDB databases, and a line on the console.
 
-use js_sys::{Array, Function, Promise, Reflect};
+use std::cell::Cell;
+use std::time::Duration;
+
+use js_sys::{Array, Function, Object, Promise, Reflect};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use zeroize::Zeroizing;
 
+use super::record::DeleteOutcome;
 use crate::time::Instant;
 
 /// How long the browser is given to delete a database, or to say whether one is there:
-/// a start never hangs on a wedged IndexedDB.
-const DATABASE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// a start never hangs on a wedged IndexedDB (`M2`).
+pub(crate) const DATABASE_WAIT: Duration = Duration::from_secs(5);
+
+/// Shared Web Lock held for the lifetime of any tab that opened IndexedDB stores
+/// (released automatically by the browser only when the tab closes or navigates away,
+/// matching when the browser closes its IndexedDB connections). Probed exclusively with
+/// `ifAvailable: true` before deleting `{store}::event_cache` so a reset never queues a
+/// permanently blocking `deleteDatabase` behind another open/stopped/crashed tab (`M2`).
+const IDB_LOCK: &str = "mr.idb";
+
+thread_local! {
+    static IDB_SHARED_HELD: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Tells the pure-JS crash overlay helper that the active worker has finished abandoning
+/// after a browser panic, so deferred Web Locks can be released immediately.
+pub(crate) fn notify_crash_worker_stopped() {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let Ok(api) = Reflect::get(&window, &JsValue::from_str("__mrCrashOverlay")) else {
+        return;
+    };
+    if let Ok(func) = Reflect::get(&api, &JsValue::from_str("notifyWorkerStopped"))
+        && let Some(func) = func.dyn_ref::<Function>()
+    {
+        let _ = func.call0(&api);
+    }
+}
 
 /// A line on the browser's console, as the shell's: a fixed kind of event only (the
 /// engine's log rule), never a name, an id, an address, a token or an error's text.
@@ -97,38 +128,227 @@ fn page_handler(run: impl FnOnce() + 'static) -> JsValue {
     Closure::once_into_js(run)
 }
 
-/// Deletes a database and waits until the browser has done so, refused, or found it
-/// open elsewhere (`blocked`: then it goes once that page has closed it), for at most
-/// [`DATABASE_WAIT`]: a deletion that hangs is left to the browser, and the start goes
-/// on. Whether the browser answered in time (false: it is not answering now).
-pub(crate) async fn delete_database(name: &str) -> bool {
+fn locks_manager() -> Option<(JsValue, Function)> {
+    let navigator = web_sys::window()?.navigator();
+    let locks = Reflect::get(&navigator, &JsValue::from_str("locks")).ok()?;
+    if locks.is_undefined() || locks.is_null() {
+        return None;
+    }
+    let request = Reflect::get(&locks, &JsValue::from_str("request"))
+        .ok()?
+        .dyn_into::<Function>()
+        .ok()?;
+    Some((locks, request))
+}
+
+fn resolvable() -> Option<(Promise, Function)> {
+    let mut resolve = None;
+    let promise = Promise::new(&mut |done, _| resolve = Some(done));
+    Some((promise, resolve?))
+}
+
+/// Acquires a page-lifetime shared [`IDB_LOCK`] Web Lock before opening IndexedDB stores
+/// (idempotent). Never released while the page stays open, so another tab probing
+/// exclusive [`IDB_LOCK`] with `ifAvailable: true` detects open connections without
+/// queueing a blocking `deleteDatabase` (`M2`).
+pub(crate) async fn hold_idb_shared_lock() {
+    if IDB_SHARED_HELD.with(Cell::get) {
+        return;
+    }
+    let Some((locks, request)) = locks_manager() else {
+        return;
+    };
+    let Some((granted, tell)) = resolvable() else {
+        return;
+    };
+    let callback = Closure::once_into_js(move |lock: JsValue| -> JsValue {
+        let _ = tell.call0(&JsValue::NULL);
+        if lock.is_null() || lock.is_undefined() {
+            JsValue::UNDEFINED
+        } else {
+            // Intentionally never resolved: released only by the browser when this tab
+            // closes or reloads (the exact moment IndexedDB connections close).
+            Promise::new(&mut |_, _| {}).into()
+        }
+    });
+    let options = Object::new();
+    let _ = Reflect::set(
+        &options,
+        &JsValue::from_str("mode"),
+        &JsValue::from_str("shared"),
+    );
+    let Ok(ends) = request.call3(&locks, &JsValue::from_str(IDB_LOCK), &options, &callback) else {
+        return;
+    };
+    let ends = Promise::resolve(&ends);
+    let noop = Closure::once_into_js(|_: JsValue| {});
+    if let Some(catch) = Reflect::get(&ends, &JsValue::from_str("catch"))
+        .ok()
+        .and_then(|c| c.dyn_into::<Function>().ok())
+    {
+        let _ = catch.call1(&ends, &noop);
+    }
+    if crate::rt::timeout(Duration::from_secs(2), JsFuture::from(granted))
+        .await
+        .is_ok()
+    {
+        IDB_SHARED_HELD.with(|held| held.set(true));
+    }
+}
+
+/// RAII release guard for an exclusive [`IDB_LOCK`] acquired around an event-cache delete.
+pub(crate) struct ExclusiveIdbGuard(Option<Function>);
+
+impl Drop for ExclusiveIdbGuard {
+    fn drop(&mut self) {
+        if let Some(release) = self.0.take() {
+            let _ = release.call0(&JsValue::NULL);
+        }
+    }
+}
+
+/// Result of probing exclusive [`IDB_LOCK`] before deleting `{store}::event_cache`.
+pub(crate) enum ExclusiveIdb {
+    /// No other matrix-rat tab holds IndexedDB open; safe to run `deleteDatabase`.
+    Held(ExclusiveIdbGuard),
+    /// Another matrix-rat tab (open, stopped, frozen, or crashed) still holds IndexedDB.
+    Busy,
+    /// `navigator.locks` is absent or refused on this origin.
+    Unsupported,
+    /// Probing `navigator.locks` did not answer in time.
+    TimedOut,
+}
+
+async fn try_exclusive_idb_once() -> ExclusiveIdb {
+    let Some((locks, request)) = locks_manager() else {
+        return ExclusiveIdb::Unsupported;
+    };
+    let (Some((answer, tell)), Some((hold, release))) = (resolvable(), resolvable()) else {
+        return ExclusiveIdb::Unsupported;
+    };
+    // Shared flag set when this probe times out or is cancelled before returning `Held`,
+    // so a late lock grant releases immediately instead of holding `mr.idb` for life.
+    let abandoned = std::rc::Rc::new(Cell::new(false));
+    struct AbandonGuard {
+        abandoned: std::rc::Rc<Cell<bool>>,
+        release: Option<Function>,
+        disarmed: bool,
+    }
+    impl Drop for AbandonGuard {
+        fn drop(&mut self) {
+            if !self.disarmed {
+                self.abandoned.set(true);
+                if let Some(release) = self.release.take() {
+                    let _ = release.call0(&JsValue::NULL);
+                }
+            }
+        }
+    }
+    let mut guard = AbandonGuard {
+        abandoned: abandoned.clone(),
+        release: Some(release),
+        disarmed: false,
+    };
+    let told = tell.clone();
+    let callback = Closure::once_into_js(move |lock: JsValue| -> JsValue {
+        let ok = !lock.is_null() && !lock.is_undefined();
+        if ok && abandoned.get() {
+            return JsValue::UNDEFINED;
+        }
+        let state = if ok { "held" } else { "busy" };
+        let _ = told.call1(&JsValue::NULL, &JsValue::from_str(state));
+        if ok { hold.into() } else { JsValue::UNDEFINED }
+    });
+    let options = Object::new();
+    let _ = Reflect::set(
+        &options,
+        &JsValue::from_str("mode"),
+        &JsValue::from_str("exclusive"),
+    );
+    let _ = Reflect::set(&options, &JsValue::from_str("ifAvailable"), &JsValue::TRUE);
+    let Ok(ends) = request.call3(&locks, &JsValue::from_str(IDB_LOCK), &options, &callback) else {
+        return ExclusiveIdb::Unsupported;
+    };
+    let ends = Promise::resolve(&ends);
+    let failed = Closure::once_into_js(move |_: JsValue| {
+        let _ = tell.call1(&JsValue::NULL, &JsValue::from_str("unsupported"));
+    });
+    if let Some(catch) = Reflect::get(&ends, &JsValue::from_str("catch"))
+        .ok()
+        .and_then(|c| c.dyn_into::<Function>().ok())
+    {
+        let _ = catch.call1(&ends, &failed);
+    }
+    let status = match crate::rt::timeout(Duration::from_secs(1), JsFuture::from(answer)).await {
+        Ok(Ok(value)) => value.as_string(),
+        Ok(Err(_)) => return ExclusiveIdb::Unsupported,
+        Err(_) => return ExclusiveIdb::TimedOut,
+    };
+    match status.as_deref() {
+        Some("held") => {
+            guard.disarmed = true;
+            ExclusiveIdb::Held(ExclusiveIdbGuard(guard.release.take()))
+        }
+        Some("busy") => ExclusiveIdb::Busy,
+        Some("unsupported") => ExclusiveIdb::Unsupported,
+        _ => ExclusiveIdb::TimedOut,
+    }
+}
+
+/// Probes exclusive [`IDB_LOCK`] with short retries so a same-tab reload cleanly waits
+/// for its unloading predecessor to release IndexedDB while another live/stopped tab is
+/// detected within ~600 ms without queueing a blocking `deleteDatabase`.
+pub(crate) async fn try_exclusive_idb_lock() -> ExclusiveIdb {
+    for attempt in 0..5 {
+        match try_exclusive_idb_once().await {
+            ExclusiveIdb::Busy if attempt < 4 => {
+                crate::rt::sleep(Duration::from_millis(150)).await;
+            }
+            outcome @ (ExclusiveIdb::Held(_)
+            | ExclusiveIdb::Busy
+            | ExclusiveIdb::Unsupported
+            | ExclusiveIdb::TimedOut) => {
+                return outcome;
+            }
+        }
+    }
+    ExclusiveIdb::Busy
+}
+
+/// Deletes an IndexedDB database within [`DATABASE_WAIT`], reporting the real outcome
+/// (`Deleted`, `Blocked`, `Failed`, or `TimedOut`) so startup never hangs indefinitely
+/// or misreports a failed/blocked delete as succeeded (`M2`).
+pub(crate) async fn delete_database(name: &str) -> DeleteOutcome {
     let Some(factory) = web_sys::window().and_then(|window| window.indexed_db().ok().flatten())
     else {
-        return true;
+        return DeleteOutcome::Failed;
     };
     let Ok(request) = factory.delete_database(name) else {
-        return true;
+        return DeleteOutcome::Failed;
     };
-    let mut resolve = None;
-    let done = Promise::new(&mut |res, _reject| resolve = Some(res));
-    let Some(resolve) = resolve else {
-        return true;
+    let Some((done, resolve)) = resolvable() else {
+        return DeleteOutcome::Failed;
     };
-    let answer = |resolve: Function| {
+    let answer = |resolve: Function, kind: &'static str| {
         page_handler(move || {
-            let _ = resolve.call0(&JsValue::NULL);
+            let _ = resolve.call1(&JsValue::NULL, &JsValue::from_str(kind));
         })
     };
-    request.set_onsuccess(Some(answer(resolve.clone()).unchecked_ref()));
-    request.set_onerror(Some(answer(resolve.clone()).unchecked_ref()));
-    request.set_onblocked(Some(answer(resolve).unchecked_ref()));
-    let answered = crate::rt::timeout(DATABASE_WAIT, JsFuture::from(done))
-        .await
-        .is_ok();
-    if !answered {
-        log_kind("a database was not deleted in time: left to the browser");
+    request.set_onsuccess(Some(answer(resolve.clone(), "deleted").unchecked_ref()));
+    request.set_onerror(Some(answer(resolve.clone(), "failed").unchecked_ref()));
+    request.set_onblocked(Some(answer(resolve, "blocked").unchecked_ref()));
+    match crate::rt::timeout(DATABASE_WAIT, JsFuture::from(done)).await {
+        Ok(Ok(val)) => match val.as_string().as_deref() {
+            Some("deleted") => DeleteOutcome::Deleted,
+            Some("blocked") => DeleteOutcome::Blocked,
+            _ => DeleteOutcome::Failed,
+        },
+        Ok(Err(_)) => DeleteOutcome::Failed,
+        Err(_) => {
+            log_kind("a database was not deleted in time: left to the browser");
+            DeleteOutcome::TimedOut
+        }
     }
-    answered
 }
 
 /// How [`database_exists`]'s request ended.

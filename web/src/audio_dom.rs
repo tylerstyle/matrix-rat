@@ -69,6 +69,7 @@ impl AudioOut {
         let element = HtmlAudioElement::new().ok()?;
         element.set_preload("auto");
         set_preserves_pitch(&element, true);
+        dom::register_crash_media_element(element.as_ref());
         Some(Self {
             element,
             out: RefCell::new(Out::default()),
@@ -373,6 +374,12 @@ impl AudioOut {
             set_playback_state("none");
             clear_position();
         }
+    }
+}
+
+impl Drop for AudioOut {
+    fn drop(&mut self) {
+        dom::unregister_crash_media_element(self.element.as_ref());
     }
 }
 
