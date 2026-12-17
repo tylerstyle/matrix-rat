@@ -87,6 +87,8 @@ mod shell;
 #[cfg(target_family = "wasm")]
 mod start;
 #[cfg(target_family = "wasm")]
+mod unsent;
+#[cfg(target_family = "wasm")]
 mod video_dom;
 #[cfg(target_family = "wasm")]
 mod video_poster_dom;

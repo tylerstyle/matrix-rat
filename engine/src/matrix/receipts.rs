@@ -807,6 +807,7 @@ mod tests {
         });
         let text = format!("receipt test {}", std::process::id());
         handle.send(MatrixCmd::Send {
+            send: 0,
             room_id: room_id.clone(),
             message: crate::format::parse(&text),
             reply_to: None,

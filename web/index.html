@@ -84,7 +84,10 @@
     <!-- When the app cannot go on, or does not start: the reason, optional sanitized local
          crash note (Copy/Clear wired in pure JS by tools/post_build.py so they work even
          when wasm has aborted), and a link (to load the page again) or a button ("Use here",
-         when another page runs the session). Text only, put in with textContent. -->
+         when another page runs the session). Text only, put in with textContent. A stopped
+         page also offers to copy what was being written (#overlay-draft), which it shows
+         only where the browser refuses the copy, then for the user to copy by hand
+         (#overlay-draft-text). -->
     <div id="overlay" role="alert" hidden>
       <p id="overlay-text"></p>
       <pre id="overlay-note" hidden></pre>
@@ -93,6 +96,9 @@
         <button id="overlay-copy" type="button">Copy note</button>
         <button id="overlay-clear" type="button">Clear note</button>
       </div>
+      <button id="overlay-draft" type="button" hidden>Copy unsent draft</button>
+      <p id="overlay-draft-status" role="status" hidden></p>
+      <textarea id="overlay-draft-text" readonly hidden rows="4" aria-label="Unsent draft"></textarea>
       <p><a id="overlay-link" hidden></a></p>
       <p><button id="overlay-reset-cache" type="button" hidden>Reload &amp; reset message cache</button></p>
       <div id="overlay-choice"><button id="overlay-button" type="button" hidden></button><button id="overlay-secondary" type="button" hidden></button></div>

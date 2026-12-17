@@ -720,6 +720,11 @@ pub struct App {
     edit_stash: Option<String>,
     /// When we last told the room we are typing, if we did.
     typing_sent: Option<Instant>,
+    /// The composer as the input being handled found it ([`Self::composer_mark`]): a
+    /// typing notice goes out only for text that input changed, never for text put back
+    /// (a discarded message, the editor's) nor for the draft another conversation brings
+    /// along. `None` outside input, and once text was put back.
+    typing_from: Option<(u64, u64)>,
     pub(crate) typing_notices: bool,
     pub(crate) read_receipts: bool,
     /// No notifications for now, whatever the mode says.
@@ -1284,6 +1289,7 @@ impl App {
             window_focused: true,
             edit_stash: None,
             typing_sent: None,
+            typing_from: None,
             typing_notices: true,
             read_receipts: true,
             do_not_disturb: false,
@@ -1745,8 +1751,11 @@ impl App {
             return;
         }
         // The page that loads again would not have the recovery key that is shown, or
-        // waits to be, or is being made: it is not shown again.
-        if self.recovery_holds_leaving(crate::recovery::Leave::Reload) {
+        // waits to be, or is being made: it is not shown again. Nor the voice message
+        // recorded here.
+        if self.recovery_holds_leaving(crate::recovery::Leave::Reload)
+            || self.voice_holds_leaving(crate::recovery::Leave::Reload)
+        {
             return;
         }
         match self.banner() {
@@ -1780,7 +1789,7 @@ impl App {
     /// What the status line offers with its Reload pill, or says about an update: the
     /// service worker's news first; else, in the browser, a reload when the sync keeps
     /// failing with what the server sends (it ended such a loop on an iPhone). Not while
-    /// something is being sent: a reload would cut it off.
+    /// a reload would lose something ([`Self::reload_held`]: a send, a voice message).
     pub(crate) fn banner(&self) -> UpdateBanner {
         if self.update_banner != UpdateBanner::None {
             return self.update_banner;
@@ -1789,7 +1798,7 @@ impl App {
             .sync_trouble
             .as_ref()
             .is_some_and(|trouble| trouble.reload);
-        if self.platform.is_browser() && stuck && !self.sends_out() {
+        if self.platform.is_browser() && stuck && !self.reload_held() {
             UpdateBanner::SyncReload
         } else {
             UpdateBanner::None
@@ -1891,10 +1900,13 @@ impl App {
 
     /// The user asked to quit (a key, the palette, a command, a menu). Quitting would
     /// throw a recovery key away unseen: one on screen is saved first, and one being
-    /// made is left only when asked twice. (The shell ending the app, by a signal or a
-    /// closed window, is not held up: [`Self::quit`].)
+    /// made is left only when asked twice. So is a voice message recorded here and not
+    /// sent. (The shell ending the app, by a signal or a closed window, is not held up:
+    /// [`Self::quit`].)
     pub(super) fn quit_asked(&mut self) {
-        if !self.recovery_holds_leaving(crate::recovery::Leave::Quit) {
+        if !self.recovery_holds_leaving(crate::recovery::Leave::Quit)
+            && !self.voice_holds_leaving(crate::recovery::Leave::Quit)
+        {
             self.should_quit = true;
         }
     }
@@ -2290,6 +2302,11 @@ impl App {
     pub fn resume_sync(&mut self) {
         if !self.logged_out {
             self.send_matrix(MatrixCmd::ResumeSync);
+            // While paused, the worker holds only so many commands and drops what the app
+            // says of big uploads past them: it is said again in full, after the resume
+            // and after what the worker held, so that what the store notes is what the app
+            // has.
+            self.renote_big_uploads();
         }
     }
 
@@ -3356,7 +3373,7 @@ impl App {
         self.attach.clear();
         // The worker stops them with the session.
         self.big_uploads.clear();
-        self.drafts = Default::default();
+        self.drafts.clear();
         self.unread = Default::default();
         self.complete.reset_session();
         self.manage = Default::default();
@@ -3875,8 +3892,12 @@ impl App {
         };
 
         if self.matrix.is_some() {
+            // Numbered, so that the answer finds its text: until the send queue holds
+            // the message, the text stays the stored draft (`Self::draft_queued`).
+            let send = self.drafts.next_send();
             let command = match self.compose_mode {
                 ComposeMode::Normal => MatrixCmd::Send {
+                    send,
                     room_id,
                     message: outgoing,
                     reply_to: None,
@@ -3884,6 +3905,7 @@ impl App {
                 ComposeMode::Reply(i) => {
                     match self.messages().get(i).and_then(|m| m.item.clone()) {
                         Some(ItemRef::Event(event_id)) => MatrixCmd::Send {
+                            send,
                             room_id,
                             message: outgoing,
                             reply_to: Some(event_id),
@@ -3900,10 +3922,13 @@ impl App {
                     None => return self.show_toast("That message cannot be edited"),
                 },
             };
-            self.send_matrix(command);
-            // Whoever writes in a room has read it.
-            if let Some(open) = self.open_index() {
-                self.clear_marked_unread(open);
+            let mut handed = false;
+            if matches!(command, MatrixCmd::Send { .. })
+                && let Some(scope) = self.attach_scope()
+            {
+                let text = self.composer.text().to_owned();
+                self.hand_draft(drafts::Hand::Text(send), scope, text);
+                handed = true;
             }
             self.composer.take();
             self.clear_completion_marks();
@@ -3915,6 +3940,18 @@ impl App {
                 self.note_draft();
             } else {
                 self.forget_sent_draft();
+            }
+            // Stored before it goes, if it is not yet (typed within the pause before a
+            // draft is stored), as the caption of files is: until the send queue holds
+            // it, it is the draft, above what is left. Before the send, so that the store
+            // never has it after the send queue does.
+            if handed {
+                self.save_draft();
+            }
+            self.send_matrix(command);
+            // Whoever writes in a room has read it.
+            if let Some(open) = self.open_index() {
+                self.clear_marked_unread(open);
             }
             self.compose_mode = ComposeMode::Normal;
             if self.timeline.detached {
@@ -4007,10 +4044,16 @@ impl App {
                 .room()
                 .is_some_and(|room| !room.is_pending());
         let due = self.typing_sent.is_none_or(|sent| sent.elapsed() >= REPEAT);
+        // Typed by the input being handled, in the same conversation: others see
+        // "typing" only while the user types.
+        let typed = self.typing_from.is_some_and(|(place, text)| {
+            let (place_now, text_now) = self.composer_mark();
+            place == place_now && text != text_now
+        });
         let Some(room_id) = self.room_id() else {
             return;
         };
-        if typing && due {
+        if typing && typed && due {
             self.typing_sent = Some(Instant::now());
             self.send_matrix(MatrixCmd::Typing {
                 room_id,
@@ -4022,6 +4065,19 @@ impl App {
                 typing: false,
             });
         }
+    }
+
+    /// Where the composer writes (the conversation, and whether it edits a message) and
+    /// what it holds, each as a number: what changes the second but not the first between
+    /// two looks was typed (or put back, which says so: `typing_from`).
+    fn composer_mark(&self) -> (u64, u64) {
+        use std::hash::{Hash, Hasher};
+        let mut place = std::hash::DefaultHasher::new();
+        self.attach_scope().hash(&mut place);
+        matches!(self.compose_mode, ComposeMode::Edit(_)).hash(&mut place);
+        let mut text = std::hash::DefaultHasher::new();
+        self.composer.text().hash(&mut text);
+        (place.finish(), text.finish())
     }
 
     /// Opens the `n`th link of a message in the system browser.
@@ -4817,12 +4873,34 @@ impl App {
         if self.matrix.is_some() {
             // The timeline update that follows shows it as deleted.
             let item = self.messages().get(index).and_then(|m| m.item.clone());
+            // One not sent (it failed, or waits in the send queue) is taken out of the
+            // queue, and its text comes back as it would be typed again. Not a file's, a
+            // picture's, a sticker's or a poll's: what is shown for them (a name, a
+            // caption, the poll's question) is no message to write again.
+            let back = self
+                .messages()
+                .get(index)
+                .filter(|message| {
+                    message.own
+                        && message.state != SendState::Sent
+                        && message.file.is_none()
+                        && message.image.is_none()
+                        && message.poll.is_none()
+                        && !message.send_lost
+                })
+                .and_then(|message| written_again(message.kind, &message.body));
             if let (Some(item), Some(room_id)) = (item, self.room_id()) {
+                // Del again on it before the timeline shows it gone puts nothing back
+                // a second time.
+                let first = self.drafts.discard_once(&item);
                 self.send_matrix(MatrixCmd::Redact {
                     room_id,
                     item,
                     reason: None,
                 });
+                if let Some(text) = back.filter(|_| first) {
+                    self.put_discarded_back(&text);
+                }
             }
             return;
         }
@@ -6015,6 +6093,7 @@ impl App {
                 self.open_pending_room();
                 self.search_check_room();
                 self.maybe_open_startup_target();
+                self.tell_interrupted_uploads();
             }
             // News of a session that has ended must not ask the next one for its key.
             MatrixEvent::Recovery(_) if self.logged_out => {}
@@ -6233,7 +6312,17 @@ impl App {
             MatrixEvent::UploadLimit(bytes) => self.attach.limit = Some(bytes),
             MatrixEvent::FilesNotSent { send, reason } => self.on_files_not_sent(send, reason),
             MatrixEvent::FilesSent(send) => self.on_files_sent(send),
+            MatrixEvent::FilesPartlySent { send, from, reason } => {
+                self.on_files_partly_sent(send, from, &reason);
+            }
+            MatrixEvent::TextQueued(send) => self.draft_queued(drafts::Hand::Text(send)),
+            MatrixEvent::TextNotSent { send, reason } => {
+                self.draft_not_sent(drafts::Hand::Text(send), &reason);
+            }
             MatrixEvent::BigUpload(update) => self.on_big_upload(update),
+            MatrixEvent::BigUploadsInterrupted { uploads, more } => {
+                self.on_big_uploads_interrupted(uploads, more);
+            }
             MatrixEvent::RoomMembers {
                 room_id,
                 members,
@@ -6253,6 +6342,9 @@ impl App {
                 if !self.logged_out {
                     self.on_stored_draft(room_id, thread, text);
                 }
+            }
+            MatrixEvent::DraftNotSaved { room_id, thread } => {
+                self.on_draft_not_saved(room_id, thread);
             }
             // Answers to requests of a session that has ended.
             MatrixEvent::Manage(_) if self.logged_out => {}
@@ -6717,6 +6809,7 @@ impl App {
     // ----- input ---------------------------------------------------------------------
 
     pub fn on_event(&mut self, event: InputEvent) {
+        self.typing_from = Some(self.composer_mark());
         match event {
             InputEvent::Key(key) if key.kind != KeyEventKind::Release => {
                 self.on_key(key);
@@ -6803,6 +6896,7 @@ impl App {
         // command). Here, after the input is done with, not where a room is opened: what
         // opened it may still look rooms up by their place in the list.
         self.hide_left_replaced();
+        self.typing_from = None;
     }
 
     /// Mirrors a non-collapsed DOM text selection (or clears it) in the focused composer
@@ -8299,6 +8393,25 @@ fn desired_theme_for(
         (scheme == ColorScheme::Light && light.is_none() && base == DEFAULT_THEME)
             .then_some(DEFAULT_LIGHT_THEME);
     paired.or(default_light_partner).unwrap_or(base).to_owned()
+}
+
+/// A message of ours as it is typed to be sent again: an action as `/me`, a notice as
+/// `/notice`, and text that begins with `/` escaped (`//`), so that it is sent as text
+/// and not run as a command. Nothing for other kinds, or for no text.
+fn written_again(kind: MsgKind, body: &str) -> Option<String> {
+    if body.trim().is_empty() {
+        return None;
+    }
+    match kind {
+        MsgKind::Emote => Some(format!("/me {body}")),
+        MsgKind::Notice => Some(format!("/notice {body}")),
+        MsgKind::Text if body.trim_start().starts_with('/') => {
+            Some(format!("/{}", body.trim_start()))
+        }
+        MsgKind::Text => Some(body.to_owned()),
+        // Not written by anyone: nothing to write again.
+        MsgKind::System | MsgKind::Redacted | MsgKind::Undecryptable | MsgKind::ReadMarker => None,
+    }
 }
 
 #[cfg(test)]
@@ -11034,10 +11147,18 @@ mod tests {
         type_text(&mut app, "x");
         app.on_event(key(KeyCode::Enter));
         let seen = drain(&mut commands);
+        // Stored before it goes, and it stays the stored draft until the send queue
+        // holds the message.
         assert_eq!(
             seen[seen.len() - 3..],
-            ["Send(!b)", "SaveDraft(!b, 0 bytes)", "Typing(!b, false)"],
+            ["SaveDraft(!b, 1 bytes)", "Send(!b)", "Typing(!b, false)"],
             "{seen:?}"
+        );
+        assert_eq!(
+            seen.iter()
+                .filter(|seen| seen.starts_with("SaveDraft"))
+                .count(),
+            1
         );
 
         // A failed message offers retry on Enter and discard on Delete.
@@ -11051,14 +11172,93 @@ mod tests {
         find(&terminal, "try again");
         app.on_event(key(KeyCode::Enter));
         app.on_event(key(KeyCode::Delete));
-        assert_eq!(drain(&mut commands), ["Retry(!b)", "Redact(!b)"]);
+        // Discarded, its text comes back into the composer.
+        assert_eq!(drain(&mut commands)[..2], ["Retry(!b)", "Redact(!b)"]);
+        assert_eq!(app.composer.text(), "did not go");
         assert_eq!(app.compose_mode, ComposeMode::Normal);
+        app.composer.take();
+        app.on_event(key(KeyCode::Esc));
+        drain(&mut commands);
 
         // Switched off in the config: no notices at all.
         app.typing_notices = false;
-        app.on_event(key(KeyCode::Esc));
         type_text(&mut app, "quiet");
         assert!(drain(&mut commands).is_empty());
+    }
+
+    /// Others see "typing" only for what the user types: not when a discarded message
+    /// comes back, not for a waiting draft while the user scrolls, not for the draft
+    /// another room brings along. The next key typed is typing again.
+    #[test]
+    fn only_what_is_typed_tells_the_room_we_are_typing() {
+        let (mut app, mut terminal, mut commands) = connected();
+        let typing = |commands: &mut tokio::sync::mpsc::UnboundedReceiver<MatrixCmd>| {
+            drain(commands)
+                .into_iter()
+                .filter(|seen| seen.starts_with("Typing"))
+                .collect::<Vec<_>>()
+        };
+        let mut failed = remote("9", "me", "did not go");
+        failed.state = SendState::Failed;
+        failed.item = Some(ItemRef::Transaction("txn1".into()));
+        app.on_matrix(timeline(&app, vec![failed]));
+        drain(&mut commands);
+        app.on_event(key(KeyCode::Up));
+        redraw(&mut app, &mut terminal);
+        app.on_event(key(KeyCode::Delete));
+        assert_eq!(app.composer.text(), "did not go");
+        assert_eq!(typing(&mut commands), Vec::<String>::new());
+
+        // Long after, a scroll while the draft waits.
+        app.typing_sent = None;
+        app.on_event(InputEvent::Scroll {
+            column: 0,
+            row: 0,
+            lines: -1,
+        });
+        assert_eq!(typing(&mut commands), Vec::<String>::new());
+
+        // Typed on: typing.
+        app.perform(Action::Focus(Pane::Composer));
+        app.on_event(key(KeyCode::Char('!')));
+        assert_eq!(typing(&mut commands), ["Typing(!a, true)"]);
+
+        // The next room has a draft of its own: it comes along, and is no typing there.
+        app.rooms[1].draft = "waiting in beta".to_owned();
+        app.on_event(key_mod(KeyCode::Down, KeyModifiers::CONTROL));
+        assert_eq!(app.room_id().as_deref(), Some("!b"));
+        assert_eq!(app.composer.text(), "waiting in beta");
+        assert_eq!(typing(&mut commands), ["Typing(!a, false)"]);
+    }
+
+    /// Esc on a command written over a draft (kept aside meanwhile), or on an
+    /// `/upload` command, brings the draft back: put back, not typed, so no typing
+    /// notice. Before, the room was told we were typing.
+    #[test]
+    fn a_draft_back_from_a_command_given_up_is_no_typing() {
+        let (mut app, _terminal, mut commands) = connected();
+        let typing = |commands: &mut tokio::sync::mpsc::UnboundedReceiver<MatrixCmd>| {
+            drain(commands)
+                .into_iter()
+                .filter(|seen| seen.starts_with("Typing"))
+                .collect::<Vec<_>>()
+        };
+        app.perform(Action::Focus(Pane::Composer));
+        app.composer.set_text("real draft");
+        app.stash_draft_for_command("/topic ");
+        assert_eq!(app.composer.text(), "/topic ");
+        app.typing_sent = None;
+        drain(&mut commands);
+        app.on_event(key(KeyCode::Esc));
+        assert_eq!(app.composer.text(), "real draft");
+        assert_eq!(typing(&mut commands), Vec::<String>::new());
+
+        app.composer.set_text("/upload ");
+        app.attach
+            .stash_draft(("!a".to_owned(), None), "caption words".to_owned());
+        app.on_event(key(KeyCode::Esc));
+        assert_eq!(app.composer.text(), "caption words");
+        assert_eq!(typing(&mut commands), Vec::<String>::new());
     }
 
     /// A send of ours whose file was lost (a reload of the page in the browser): the
@@ -11096,6 +11296,124 @@ mod tests {
         );
         app.on_event(key(KeyCode::Delete));
         assert_eq!(drain(&mut commands), ["Redact(!a)"]);
+    }
+
+    /// Discard (Del) on a message of ours that was not sent takes it out of the
+    /// send queue and puts its text back into the composer, above what is there. Before,
+    /// one click lost it. A message that went out is deleted as before.
+    #[test]
+    fn a_discarded_message_that_was_not_sent_comes_back_into_the_composer() {
+        let (mut app, _terminal, mut commands) = connected();
+        let mut failed = remote("9", "me", "the words I wrote");
+        failed.state = SendState::Failed;
+        failed.item = Some(ItemRef::Transaction("txn1".into()));
+        let mut waiting = remote("10", "me", "waves");
+        waiting.kind = MsgKind::Emote;
+        waiting.state = SendState::Sending;
+        waiting.item = Some(ItemRef::Transaction("txn2".into()));
+        app.on_matrix(timeline(&app, vec![failed, waiting]));
+        type_text(&mut app, "since");
+        drain(&mut commands);
+        app.timeline.selected = Some(0);
+        app.perform(Action::Delete);
+        assert_eq!(
+            drain(&mut commands),
+            ["Redact(!a)", "SaveDraft(!a, 24 bytes)"]
+        );
+        assert_eq!(app.composer.text(), "the words I wrote\n\nsince");
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|(text, _)| text == "Discarded: the text is back in the composer")
+        );
+
+        app.composer.take();
+        app.timeline.selected = Some(1);
+        app.perform(Action::Delete);
+        assert_eq!(app.composer.text(), "/me waves");
+
+        // Sent: deleted, nothing comes back.
+        let (mut app, _terminal, mut commands) = connected();
+        app.on_matrix(timeline(&app, vec![remote("11", "me", "out there")]));
+        drain(&mut commands);
+        app.timeline.selected = Some(0);
+        app.perform(Action::Delete);
+        assert_eq!(drain(&mut commands), ["Redact(!a)"]);
+        assert_eq!(app.composer.text(), "");
+    }
+
+    /// Discarded, a message of ours that was not sent comes back as it would be typed
+    /// again: a notice as `/notice`, text that began with `/` escaped (else `//quit`,
+    /// sent as the text "/quit", would come back as the command). A picture, a sticker
+    /// or a poll puts nothing into the composer (what stands for them there is no
+    /// message), and Del again on the same one, before the timeline shows it gone, puts
+    /// nothing back a second time.
+    #[test]
+    fn a_discarded_message_comes_back_only_as_it_would_be_typed_again() {
+        let unsent = |id: &str, body: &str| {
+            let mut message = remote(id, "me", body);
+            message.state = SendState::Failed;
+            message.item = Some(ItemRef::Transaction(format!("txn{id}")));
+            message
+        };
+        let picture = |sticker: bool| crate::model::ImageInfo {
+            key: String::new(),
+            source: crate::model::ImageSource::Demo,
+            name: "photo.png".into(),
+            caption: None,
+            dimensions: None,
+            size: None,
+            mime: None,
+            sticker,
+        };
+        let mut notice = unsent("1", "Heads up");
+        notice.kind = MsgKind::Notice;
+        let slash = unsent("2", "/quit");
+        let mut image = unsent("3", "🖼  photo.png");
+        image.image = Some(picture(false));
+        let mut sticker = unsent("4", "[sticker] wave");
+        sticker.image = Some(picture(true));
+        let mut poll = unsent("5", "Lunch?\n1. Pizza\n2. Soup");
+        poll.poll = Some(crate::model::PollInfo::default());
+        let (mut app, _terminal, mut commands) = connected();
+        app.on_matrix(timeline(&app, vec![notice, slash, image, sticker, poll]));
+        drain(&mut commands);
+        let discard = |app: &mut App, index: usize| {
+            app.timeline.selected = Some(index);
+            app.perform(Action::Delete);
+            app.composer.take()
+        };
+
+        assert_eq!(discard(&mut app, 0), "/notice Heads up");
+        assert_eq!(discard(&mut app, 1), "//quit");
+        for index in 2..5 {
+            app.toast = None;
+            assert_eq!(discard(&mut app, index), "", "{index}");
+            assert!(app.toast.is_none(), "{index}");
+        }
+        assert_eq!(
+            drain(&mut commands)
+                .iter()
+                .filter(|command| command.starts_with("Redact"))
+                .count(),
+            5
+        );
+
+        // Del twice on one (its text, back, changed meanwhile): deleted again, its text
+        // back once. Not again above what it became.
+        let (mut app, _terminal, mut commands) = connected();
+        app.on_matrix(timeline(&app, vec![unsent("6", "the words I wrote")]));
+        drain(&mut commands);
+        app.timeline.selected = Some(0);
+        app.perform(Action::Delete);
+        assert_eq!(app.composer.text(), "the words I wrote");
+        app.composer.set_text("the words I wrote, and more");
+        app.perform(Action::Delete);
+        assert_eq!(app.composer.text(), "the words I wrote, and more");
+        assert_eq!(
+            drain(&mut commands),
+            ["Redact(!a)", "SaveDraft(!a, 17 bytes)", "Redact(!a)"]
+        );
     }
 
     /// A change of ours that could not be sent, on our own message or someone else's
@@ -14739,6 +15057,17 @@ mod tests {
         assert!(app.complete.active.is_some());
         shown.push(format!("{app:?} {:?}", app.text_focus()));
         app.on_event(key(KeyCode::Esc));
+        // A message on its way keeps its text until the worker has it queued.
+        if let Some(scope) = app.attach_scope() {
+            let send = app.drafts.next_send();
+            app.hand_draft(
+                drafts::Hand::Text(send),
+                scope,
+                "my private draft handed".into(),
+            );
+        }
+        assert!(app.texts_out());
+        shown.push(format!("{app:?}"));
 
         app.set_crash_note(Some(crate::crash::format_note(
             crate::platform::Platform::Terminal,

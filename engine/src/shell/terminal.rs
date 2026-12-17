@@ -38,7 +38,7 @@ use crossterm::terminal::{
     SetTitle, disable_raw_mode, enable_raw_mode,
 };
 use crossterm::{execute, queue};
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use ratatui::Terminal;
 use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::layout::Rect;
@@ -172,6 +172,12 @@ const DRAIN_BUDGET: Duration = Duration::from_millis(4);
 /// Short yield before drawing the next progressive image-encode batch (native
 /// `NATIVE_ENCODE_PER_FRAME` budget), keeping input responsive without waiting 250 ms.
 const PROGRESSIVE_DRAW_WAIT: Duration = Duration::from_millis(8);
+/// At quit, how long the worker's answer to a message sent a moment ago is waited for
+/// (it normally takes a few milliseconds: the message is written to the send queue).
+const TEXT_ANSWER_WAIT: Duration = Duration::from_secs(2);
+/// After a panic of the interface, how long the worker is given to store the draft
+/// before the app ends.
+const PANIC_SAVE_WAIT: Duration = Duration::from_secs(2);
 
 static RAW: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -913,6 +919,17 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     // files of an editor open when it was killed.
     crate::clipboard::remove_leftovers(&paths.compose_dir());
     crate::editor::remove_leftovers(&paths.compose_dir());
+    // And what a download or an archive being written left in the download folder: a
+    // hidden, decrypted `.part` of a run that was killed (`files::remove_leftovers`). In
+    // the background: that folder may be large, or on a slow network share, and the
+    // first frame need not wait for it. What this run writes meanwhile is never taken
+    // for a leftover (its process runs).
+    if !demo {
+        let downloads = app.download_dir();
+        drop(tokio::task::spawn_blocking(move || {
+            crate::files::remove_leftovers(&downloads);
+        }));
+    }
     app.set_audio_dir(paths.audio_dir());
     // The demo keeps no notes in a file, as it writes no settings.
     if !demo {
@@ -964,8 +981,9 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     // An error ends the loop, not the function: what runs after it (players stopped,
     // the worker shut down cleanly) runs for an error too, and the error is returned
     // then. Returned at once, it dropped the runtime under the worker, whose store
-    // write in flight was cancelled; matrix-sdk-sqlite panics over that.
-    let outcome = async {
+    // write in flight was cancelled; matrix-sdk-sqlite panics over that. A panic ends
+    // the app, but not before the draft is saved (see `save_draft_after_panic`).
+    let outcome = catching_panic(async {
         while !app.should_quit() {
             // What the app asked of the desktop, as soon as it asked.
             if let Some(cleared) = carry_out(
@@ -1212,11 +1230,18 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
             }
         }
         Ok::<(), anyhow::Error>(())
-    }
+    })
     .await;
     // A clipboard tool (or ffmpeg asked what it can do) that still runs, on a blocking
     // thread the runtime would wait for at its end, is killed now.
     crate::clipboard::stop_tools();
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(panic) => {
+            save_draft_after_panic(&mut app, matrix.as_ref(), PANIC_SAVE_WAIT).await;
+            std::panic::resume_unwind(panic);
+        }
+    };
     flush_images(&mut app, true);
     // What plays stops with the app, and its file goes; a player that does not end in
     // time is killed as its task is dropped.
@@ -1248,20 +1273,16 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
         } else {
             Duration::from_secs(3)
         };
+        wait_for_text_answers(&mut app, &mut held_events, &mut events, TEXT_ANSWER_WAIT).await;
         // The worker takes commands in order: the draft is written before it stops.
         app.shut_down_worker();
         // Close every command sender so the worker also sees the channel end.
         drop(matrix);
-        let drained = async {
-            while let Some(event) = events.recv().await {
-                // A logout that ends while the app closes still takes along what the
-                // account kept here.
-                if matches!(event, MatrixEvent::LoggedOut) {
-                    app.on_matrix(event);
-                }
-            }
-        };
-        let _ = rt::timeout(wait, drained).await;
+        let _ = rt::timeout(
+            wait,
+            drain_at_close(&mut app, &mut held_events, &mut events),
+        )
+        .await;
     }
     drop(app);
     crate::audio::remove_leftovers(&paths.audio_dir());
@@ -1269,6 +1290,63 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     crate::clipboard::remove_leftovers(&paths.compose_dir());
     crate::editor::remove_leftovers(&paths.compose_dir());
     outcome
+}
+
+/// Runs the interface's loop, catching a panic in it for [`save_draft_after_panic`].
+async fn catching_panic<T>(app_loop: impl Future<Output = T>) -> std::thread::Result<T> {
+    std::panic::AssertUnwindSafe(app_loop).catch_unwind().await
+}
+
+/// The interface's loop panicked: the hook has handed the terminal back and printed the
+/// panic. What was being written goes to the worker, which still runs, and the worker
+/// is given up to `wait` to store it before the app ends (a draft is otherwise saved
+/// only after a pause in typing).
+async fn save_draft_after_panic(
+    app: &mut App,
+    matrix: Option<&matrix::MatrixHandle>,
+    wait: Duration,
+) {
+    app.shut_down_worker();
+    if let Some(matrix) = matrix {
+        let _ = rt::timeout(wait, matrix.stopped()).await;
+    }
+}
+
+/// At quit: a message sent a moment ago is still the stored draft until the worker says
+/// the send queue holds it. Its answer is waited for, up to `wait`, so that the draft is
+/// removed if it went (it would come back at the next start), and written again with
+/// the text if it did not. What the worker said already and was held (while the
+/// external editor had the terminal, or past a batch's budget) comes first: the answer
+/// may be among it.
+async fn wait_for_text_answers(
+    app: &mut App,
+    held: &mut external_editor::HeldEvents,
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<MatrixEvent>,
+    wait: Duration,
+) {
+    let answered = async {
+        while app.texts_out() {
+            match external_editor::next_matrix_event(held, Some(&mut *events)).await {
+                Some(event) => app.on_matrix(event),
+                None => break,
+            }
+        }
+    };
+    let _ = rt::timeout(wait, answered).await;
+}
+
+/// Once the worker was told to stop: what it says until it has, held events first. A
+/// logout that ends while the app closes still takes along what the account kept here.
+async fn drain_at_close(
+    app: &mut App,
+    held: &mut external_editor::HeldEvents,
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<MatrixEvent>,
+) {
+    while let Some(event) = external_editor::next_matrix_event(held, Some(&mut *events)).await {
+        if matches!(event, MatrixEvent::LoggedOut) {
+            app.on_matrix(event);
+        }
+    }
 }
 
 async fn wait_deadline(deadline: Option<Instant>) {
@@ -1998,6 +2076,236 @@ mod tests {
         super::apply_input_queue(&mut pending, &mut app);
         assert!(pending.is_empty());
         assert_eq!(app.composer.text(), "draftab");
+    }
+
+    /// A panic in the interface's loop is caught long enough to send what was
+    /// being written to the worker, then the order to stop. Before, the panic ended the
+    /// app with only what the last pause in typing had saved.
+    #[tokio::test]
+    async fn a_panic_in_the_loop_still_saves_the_draft() {
+        use std::time::Duration;
+
+        use crate::action::{Action, Pane};
+        use crate::app::App;
+        use crate::config::Config;
+        use crate::matrix::{MatrixCmd, MatrixHandle};
+        use crate::model::{Room, RoomKind};
+        use crate::probes::TestProbes;
+        use crate::theme::ColorScheme;
+
+        let (handle, mut commands) = MatrixHandle::for_test();
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(TestProbes::default()),
+            Some(handle.clone()),
+            ColorScheme::Dark,
+        );
+        app.rooms = vec![Room::new("!a", "Alpha", RoomKind::Room)];
+        app.active = 0;
+        app.perform(Action::Focus(Pane::Composer));
+        app.composer.insert("typed a moment ago");
+        let caught = super::catching_panic(async {
+            if app.composer.text().starts_with("typed") {
+                panic!("the interface broke");
+            }
+        })
+        .await;
+        assert!(caught.is_err());
+        super::save_draft_after_panic(&mut app, Some(&handle), Duration::from_millis(20)).await;
+        let mut said = Vec::new();
+        while let Ok(command) = commands.try_recv() {
+            match command {
+                MatrixCmd::SaveDraft { text, .. } => said.push(text),
+                MatrixCmd::Shutdown => said.push("shutdown".to_owned()),
+                _ => {}
+            }
+        }
+        assert_eq!(said, ["typed a moment ago", "shutdown"]);
+    }
+
+    /// The same for files sent with a caption a moment before quitting: the caption is
+    /// the stored draft until the send queue holds them, and their answer is waited for.
+    /// Before, only a message's was: the caption of files sent just before quitting came
+    /// back at the next start, although it was sent.
+    #[tokio::test]
+    async fn quitting_waits_briefly_for_the_answer_to_files_just_sent() {
+        use std::time::Duration;
+
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+        use crate::action::{Action, Pane};
+        use crate::app::App;
+        use crate::config::Config;
+        use crate::files::{Picked, Source};
+        use crate::matrix::{MatrixCmd, MatrixEvent, MatrixHandle};
+        use crate::model::{Room, RoomKind};
+        use crate::probes::TestProbes;
+        use crate::theme::ColorScheme;
+
+        let (handle, mut commands) = MatrixHandle::for_test();
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(TestProbes::default()),
+            Some(handle),
+            ColorScheme::Dark,
+        );
+        app.rooms = vec![Room::new("!a", "Alpha", RoomKind::Room)];
+        app.active = 0;
+        app.perform(Action::Focus(Pane::Composer));
+        app.on_files(vec![Picked::Read(Source::Bytes {
+            name: "notes.txt".to_owned(),
+            mime: String::new(),
+            data: b"notes".as_slice().into(),
+            video: None,
+            small: None,
+        })]);
+        app.composer.insert("the notes");
+        super::apply_input_batch(
+            vec![Event::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+            ))],
+            &mut std::collections::VecDeque::new(),
+            &mut app,
+        );
+        let mut send = None;
+        let mut saved = Vec::new();
+        while let Ok(command) = commands.try_recv() {
+            match command {
+                MatrixCmd::SendFiles { send: number, .. } => send = Some(number),
+                MatrixCmd::SaveDraft { text, .. } => saved.push(text),
+                _ => {}
+            }
+        }
+        assert_eq!(saved, ["the notes"]);
+        assert!(app.texts_out());
+        let (worker, mut events) = tokio::sync::mpsc::unbounded_channel();
+        worker
+            .send(MatrixEvent::FilesSent(send.expect("the files")))
+            .unwrap();
+        let mut held = super::external_editor::HeldEvents::default();
+        super::wait_for_text_answers(&mut app, &mut held, &mut events, Duration::from_secs(5))
+            .await;
+        assert!(!app.texts_out());
+        let cleared: Vec<String> = std::iter::from_fn(|| commands.try_recv().ok())
+            .filter_map(|command| match command {
+                MatrixCmd::SaveDraft { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cleared, [String::new()]);
+    }
+
+    /// At quit: the answer to a message sent a moment ago is waited for, so that
+    /// the draft it emptied is removed once the send queue holds it (it would come back
+    /// at the next start); with no answer, quitting goes on after the wait, and the
+    /// draft stays stored.
+    #[tokio::test]
+    async fn quitting_waits_briefly_for_the_answer_to_a_message_just_sent() {
+        use std::collections::VecDeque;
+        use std::time::Duration;
+
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+        use crate::action::{Action, Pane};
+        use crate::app::App;
+        use crate::config::Config;
+        use crate::matrix::{MatrixCmd, MatrixEvent, MatrixHandle};
+        use crate::model::{Room, RoomKind};
+        use crate::probes::TestProbes;
+        use crate::theme::ColorScheme;
+
+        let (handle, mut commands) = MatrixHandle::for_test();
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(TestProbes::default()),
+            Some(handle),
+            ColorScheme::Dark,
+        );
+        app.rooms = vec![Room::new("!a", "Alpha", RoomKind::Room)];
+        app.active = 0;
+        app.perform(Action::Focus(Pane::Composer));
+        let mut pending = VecDeque::new();
+        let mut send_text = |app: &mut App, text: &str| {
+            app.composer.insert(text);
+            super::apply_input_batch(
+                vec![Event::Key(KeyEvent::new(
+                    KeyCode::Enter,
+                    KeyModifiers::NONE,
+                ))],
+                &mut pending,
+                app,
+            );
+        };
+        let drafts_saved = |commands: &mut tokio::sync::mpsc::UnboundedReceiver<MatrixCmd>| {
+            let mut sent = None;
+            let mut saved = Vec::new();
+            while let Ok(command) = commands.try_recv() {
+                match command {
+                    MatrixCmd::Send { send, .. } => sent = Some(send),
+                    MatrixCmd::SaveDraft { text, .. } => saved.push(text),
+                    _ => {}
+                }
+            }
+            (sent, saved)
+        };
+
+        // Stored before it goes (it was typed a moment ago).
+        send_text(&mut app, "hello");
+        let (sent, saved) = drafts_saved(&mut commands);
+        assert_eq!(saved, ["hello"]);
+        assert!(app.texts_out());
+        let (worker, mut events) = tokio::sync::mpsc::unbounded_channel();
+        worker
+            .send(MatrixEvent::TextQueued(sent.expect("the message")))
+            .unwrap();
+        let mut held = super::external_editor::HeldEvents::default();
+        super::wait_for_text_answers(&mut app, &mut held, &mut events, Duration::from_secs(5))
+            .await;
+        assert!(!app.texts_out());
+        assert_eq!(drafts_saved(&mut commands).1, [String::new()]);
+
+        // No answer: the wait ends, and nothing is cleared.
+        send_text(&mut app, "again");
+        let (again, _) = drafts_saved(&mut commands);
+        super::wait_for_text_answers(&mut app, &mut held, &mut events, Duration::from_millis(50))
+            .await;
+        assert!(app.texts_out());
+        assert!(drafts_saved(&mut commands).1.is_empty());
+
+        // The answer was held already (it came while the external editor had the
+        // terminal): taken from there at once. Before, it was waited for in vain.
+        held.push(MatrixEvent::TextQueued(again.expect("the message")));
+        super::wait_for_text_answers(&mut app, &mut held, &mut events, Duration::from_secs(1))
+            .await;
+        assert!(!app.texts_out());
+        // Taken from the held events, and the draft emptied.
+        assert!(held.is_empty());
+        assert_eq!(drafts_saved(&mut commands).1, [String::new()]);
+    }
+
+    /// A logout held when the app closes (it came while the external editor had the
+    /// terminal) is still carried out, after which what the worker says is read on.
+    /// Before, only the channel was read, and the held logout was lost.
+    #[tokio::test]
+    async fn a_held_logout_is_carried_out_at_close() {
+        use crate::app::App;
+        use crate::matrix::MatrixEvent;
+
+        let mut app = App::demo();
+        // A selection in the composer is one of the things a logout lets go of.
+        app.composer.insert("words");
+        app.composer.set_selection(Some((0, 5)));
+        let mut held = super::external_editor::HeldEvents::default();
+        held.push(MatrixEvent::LoggedOut);
+        let (worker, mut events) = tokio::sync::mpsc::unbounded_channel::<MatrixEvent>();
+        drop(worker);
+        super::drain_at_close(&mut app, &mut held, &mut events).await;
+        assert_eq!(app.composer.selection(), None);
+        assert!(held.is_empty());
     }
 
     #[test]

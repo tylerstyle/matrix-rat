@@ -18,6 +18,7 @@ use matrix_sdk_ui::timeline::{AttachmentConfig, AttachmentSource, Timeline};
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::MatrixEvent;
+use super::big_upload::SentNotes;
 use crate::files::Source;
 use crate::format::Outgoing;
 use crate::logsafe;
@@ -140,9 +141,18 @@ impl PartialEq<PathBuf> for OutgoingFile {
     }
 }
 
+/// A file made ready for the send queue: how it is named to the user, and what the SDK
+/// takes.
+type Ready = (String, AttachmentSource, mime::Mime, AttachmentConfig);
+
+/// What makes a file ready ([`ready`]); a test puts in one that waits.
+pub(super) type Prepare =
+    Arc<dyn Fn(OutgoingFile, Option<u64>) -> Result<Ready, String> + Send + Sync>;
+
 pub struct Uploads {
     client: Client,
     events: UnboundedSender<MatrixEvent>,
+    prepare: Prepare,
     /// The background loop that learns the server's size limit; stopped immediately on
     /// exit so an offline retry sleep never delays shutdown.
     limit_task: JoinSet<()>,
@@ -150,6 +160,9 @@ pub struct Uploads {
     /// for these to finish so voice notes sent right before quitting reach the store;
     /// dropping this aborts any that are still left.
     sends: JoinSet<()>,
+    /// The notes of files of sends under way that waited their turn behind a big upload:
+    /// what is left of them goes when a send is stopped.
+    noted: Vec<SentNotes>,
 }
 
 /// Waits up to `wait` for every task in `tasks` to finish, then aborts and drains any
@@ -192,9 +205,17 @@ impl Uploads {
         Self {
             client,
             events,
+            prepare: Arc::new(ready),
             limit_task,
             sends: JoinSet::new(),
+            noted: Vec::new(),
         }
+    }
+
+    /// Files are made ready by `prepare` from now on.
+    #[cfg(test)]
+    pub(super) fn prepare_with(&mut self, prepare: Prepare) {
+        self.prepare = prepare;
     }
 
     /// Waits up to `wait` for files already handed to `send` to reach the send queue,
@@ -204,10 +225,27 @@ impl Uploads {
         drain_set(&mut self.sends, wait).await;
     }
 
+    /// At the end of a session that is not let finish (a logout, a session the server
+    /// refused): nothing more is read, uploaded or queued. A send stopped this way
+    /// answers what it owes ([`MatrixEvent::FilesNotSent`] or
+    /// [`MatrixEvent::FilesPartlySent`]), and the notes left of its files that waited
+    /// their turn go: the app tells of those not sent.
+    pub async fn stop(&mut self) {
+        self.limit_task.abort_all();
+        self.sends.abort_all();
+        for noted in std::mem::take(&mut self.noted) {
+            noted.forget_all().await;
+        }
+    }
+
     /// Sends `files` in order. The caption and the reply belong to the first: if that
     /// one cannot be sent, none is ([`MatrixEvent::FilesNotSent`]). A later file that
     /// cannot be read is reported and the rest still goes, and then
-    /// [`MatrixEvent::FilesSent`] says that the files are not needed any more.
+    /// [`MatrixEvent::FilesSent`] says that the files are not needed any more. Stopped
+    /// after the first is in the send queue, the files not reached yet are answered as
+    /// not sent ([`MatrixEvent::FilesPartlySent`]). The note of a file that waited its
+    /// turn (`noted`, [`SentNotes`]) goes as the file reaches the send queue or is
+    /// refused, and those left go with the answer.
     pub fn send(
         &mut self,
         send: u64,
@@ -215,10 +253,26 @@ impl Uploads {
         files: Vec<OutgoingFile>,
         caption: Option<Outgoing>,
         reply_to: Option<OwnedEventId>,
+        noted: Option<SentNotes>,
     ) {
         while self.sends.try_join_next().is_some() {}
+        self.noted.retain(|noted| !noted.is_done());
+        if let Some(noted) = &noted {
+            self.noted.push(noted.clone());
+        }
         let client = self.client.clone();
         let events = self.events.clone();
+        let prepare = Arc::clone(&self.prepare);
+        let count = files.len();
+        // Stopped before the first file is in the send queue (the session ends): none
+        // was sent, and they and their caption go back to the composer.
+        let mut answer = super::Owed::new(
+            events.clone(),
+            MatrixEvent::FilesNotSent {
+                send,
+                reason: super::STOPPED.to_owned(),
+            },
+        );
         self.sends.spawn(async move {
             let limit = rt::timeout(LIMIT_WAIT, client.load_or_fetch_max_upload_size())
                 .await
@@ -230,10 +284,13 @@ impl Uploads {
             let mut reply_to = reply_to;
             for (n, file) in files.into_iter().enumerate() {
                 #[cfg(not(target_family = "wasm"))]
-                let ready = tokio::task::spawn_blocking(move || ready(file, limit)).await;
+                let ready = {
+                    let prepare = Arc::clone(&prepare);
+                    tokio::task::spawn_blocking(move || prepare(file, limit)).await
+                };
                 // The browser has the page's thread only: the work is done in place.
                 #[cfg(target_family = "wasm")]
-                let ready = Ok::<_, rt::JoinError>(ready(file, limit));
+                let ready = Ok::<_, rt::JoinError>(prepare(file, limit));
                 let outcome = match ready {
                     Ok(Ok((told, source, mime, mut config))) => {
                         // Only ever with the first file.
@@ -262,19 +319,38 @@ impl Uploads {
                 match outcome {
                     Ok(()) => {}
                     Err(reason) if n == 0 => {
-                        let _ = events.send(MatrixEvent::FilesNotSent { send, reason });
+                        answer.give(MatrixEvent::FilesNotSent { send, reason });
+                        if let Some(noted) = &noted {
+                            noted.forget_all().await;
+                        }
                         return;
                     }
                     Err(reason) => {
                         let _ = events.send(MatrixEvent::ActionFailed(reason));
                     }
                 }
+                // The first is in the send queue, with the caption: stopped from here
+                // on, the files after this one were not sent.
+                answer.owe(if n + 1 < count {
+                    MatrixEvent::FilesPartlySent {
+                        send,
+                        from: n + 1,
+                        reason: super::STOPPED.to_owned(),
+                    }
+                } else {
+                    MatrixEvent::FilesSent(send)
+                });
+                // In the send queue, or told of as not sent: no longer waiting. After the
+                // answer owed is right, as a stop may come while the note is written.
+                if let Some(noted) = &noted {
+                    noted.forget(n).await;
+                }
                 // What belonged to the first file goes with no other.
                 caption = None;
                 caption_mentions = None;
                 reply_to = None;
             }
-            let _ = events.send(MatrixEvent::FilesSent(send));
+            answer.give(MatrixEvent::FilesSent(send));
         });
     }
 }
@@ -305,10 +381,7 @@ pub(super) fn caption_content(
 /// A file read (or taken from memory) and ready for the SDK, under the name the user
 /// is told about it; or why it cannot be sent, as a sentence for the user. Reads the
 /// file, decodes a picture: not for the worker's loop.
-fn ready(
-    file: OutgoingFile,
-    limit: Option<u64>,
-) -> Result<(String, AttachmentSource, mime::Mime, AttachmentConfig), String> {
+pub(super) fn ready(file: OutgoingFile, limit: Option<u64>) -> Result<Ready, String> {
     let prepared = match file.voice {
         // The file of a recording has a name of this app's making.
         Some(_) => upload::prepare_source_as(&file.source, VOICE_TOLD.to_owned(), limit)?,
@@ -454,6 +527,49 @@ mod tests {
     use super::*;
     use crate::model::{ImageSource, ItemRef, SendState};
     use crate::paths::Paths;
+
+    /// The note of a file that waited its turn, whose forget was cut short as it reached
+    /// the send queue (the session ended while the browser's store read before writing;
+    /// here, as the fence holds it back), is written whole when the send is stopped: the
+    /// file is not told as not sent at the next start. Before, the forget the stop said
+    /// again found nothing left to change, and wrote nothing.
+    #[tokio::test]
+    async fn a_waiting_files_note_whose_write_a_stop_cut_short_is_written_whole() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use super::super::big_upload::{BigUploads, WaitingFile, take_interrupted};
+
+        let client = Client::builder()
+            .homeserver_url("http://127.0.0.1:1")
+            .build()
+            .await
+            .unwrap();
+        let (events, _answers) = tokio::sync::mpsc::unbounded_channel();
+        let mut big = BigUploads::new(client.clone(), events.clone());
+        let fence = Arc::new(AtomicBool::new(false));
+        big.set_write_fence(Arc::clone(&fence));
+        let waiting = WaitingFile {
+            upload: 101,
+            name: "one.txt".into(),
+            size: 3,
+        };
+        big.note_waiting("!room:localhost", vec![waiting]).await;
+        let noted = big.sent_notes(vec![101]);
+        // Its file is in the send queue; the forget is gone from memory, not the store.
+        fence.store(true, Ordering::SeqCst);
+        big.forget_waiting(&[101]).await;
+        fence.store(false, Ordering::SeqCst);
+        let mut uploads = Uploads::new(client.clone(), events);
+        uploads.noted.push(noted);
+        uploads.stop().await;
+        let told: Vec<String> = take_interrupted(&client, &AtomicBool::default())
+            .await
+            .0
+            .into_iter()
+            .map(|cut| cut.name)
+            .collect();
+        assert_eq!(told, Vec::<String>::new());
+    }
 
     /// `len` bytes that begin as an Ogg file does. Not a real sound: nothing plays it.
     fn ogg(len: usize) -> Vec<u8> {
@@ -1024,6 +1140,7 @@ mod tests {
                                 files: vec![root.join("gone.txt").into(), text_path.clone().into()],
                                 caption: Some(crate::format::parse("for the file that is gone")),
                                 reply_to: None,
+                                noted: Vec::new(),
                             });
                             let command = MatrixCmd::SendFiles {
                                 send: 0,
@@ -1031,6 +1148,7 @@ mod tests {
                                 files: vec![text_path.clone().into(), picture_path.clone().into()],
                                 caption: Some(crate::format::parse(&format!("**{caption}**"))),
                                 reply_to: None,
+                                noted: Vec::new(),
                             };
                             // Neither the paths nor the caption may reach a log.
                             let debug = format!("{command:?}");
@@ -1211,6 +1329,7 @@ mod tests {
                                 files,
                                 caption: Some(crate::format::parse(&caption)),
                                 reply_to: None,
+                                noted: Vec::new(),
                             };
                             // Neither the names, the content nor the caption may reach
                             // a log.
@@ -1356,6 +1475,7 @@ mod tests {
                                 }],
                                 caption: Some(crate::format::parse(&caption)),
                                 reply_to: None,
+                                noted: Vec::new(),
                             };
                             assert_eq!(format!("{command:?}"), "SendFiles(1 files, 1 voice)");
                             handle.send(command);

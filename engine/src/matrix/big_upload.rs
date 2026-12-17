@@ -10,8 +10,11 @@
 //!
 //! An upload lives while the page does: the file is the page's, and a reload loses it.
 //! Trying again reuses it while the page lives (the app sends [`BigUploadCmd::Start`]
-//! again). Cancelled before its message is in the send queue, nothing is sent; once it
-//! is there it goes, and the answer to the cancel says so ([`BigUploadState::Cancelled`]).
+//! again). So that a page closed or killed meanwhile does not lose it without a trace,
+//! the uploads under way are noted in the store of the login (encrypted, as the store
+//! is): the next start tells what did not finish ([`take_interrupted`]). Cancelled
+//! before its message is in the send queue, nothing is sent; once it is there it goes,
+//! and the answer to the cancel says so ([`BigUploadState::Cancelled`]).
 //!
 //! The slices, the encryption, the upload's answer and the message are here, on both
 //! targets (natively only tests make a big file, [`MemoryIo`]); reading the browser's
@@ -20,9 +23,10 @@
 #[cfg(target_family = "wasm")]
 mod browser;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use matrix_sdk::Client;
 use matrix_sdk::encryption::MediaEncryptionInfo;
@@ -40,11 +44,13 @@ use tokio::sync::mpsc::UnboundedSender;
 use super::MatrixEvent;
 use crate::files::PickedFile;
 use crate::format::Outgoing;
+use crate::locks::lock_or_recover;
 use crate::logsafe;
 use crate::movie::{self, Movie};
 use crate::rt::{self, JoinSet};
 #[cfg(any(target_family = "wasm", test))]
-use crate::text::{sanitize_line, truncate};
+use crate::text::sanitize_line;
+use crate::text::truncate;
 use crate::upload::{self, BigFile, Thumbnail};
 
 /// How much of a file is read, encrypted and gathered at a time: a few megabytes. AES
@@ -61,6 +67,11 @@ const SESSION_REFUSED: &str = "the server did not accept this session";
 /// The most of the server's answer to an upload that is read.
 #[cfg(any(target_family = "wasm", test))]
 const MAX_ANSWER: usize = 64 * 1024;
+/// How long the end of a session waits for an upload whose message is being handed to
+/// the send queue to learn whether it is in it: the store's write, a moment.
+const QUEUEING_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// How often that wait looks again.
+const QUEUEING_LOOK: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// What the app asks of a big upload.
 pub enum BigUploadCmd {
@@ -83,6 +94,35 @@ pub enum BigUploadCmd {
     /// sent. Answered with [`BigUploadState::Cancelled`], the last word on it, which
     /// says whether the message had gone to the queue already.
     Cancel { upload: u64 },
+    /// Files of `room_id` the app holds back for now, to go in their turn (pick order):
+    /// noted as under way, so that a page closed before they go has them told at the
+    /// next start, as uploads cut off. Not answered. One command for all the files held
+    /// back at once: a paused tab holds only a few commands.
+    Waiting {
+        room_id: String,
+        files: Vec<WaitingFile>,
+    },
+    /// The files noted as `Waiting` under these numbers are in the send queue (or their
+    /// upload started), or were put away: no longer noted. Not answered.
+    Forget { uploads: Vec<u64> },
+    /// The app told the user of the uploads a page cut off
+    /// ([`super::MatrixEvent::BigUploadsInterrupted`]): they are no longer kept for the
+    /// next start. Not answered.
+    Told,
+    /// After a pause, in which the worker may have dropped what it was told of big
+    /// uploads (it holds only so many commands then): only these numbers stay noted as
+    /// under way, besides uploads that run here. The note is written again in any case
+    /// (a write may have been held back by the write fence). Not answered.
+    Keep { uploads: Vec<u64> },
+}
+
+/// A file noted as waiting its turn (see [`BigUploadCmd::Waiting`]).
+pub struct WaitingFile {
+    /// The app's number for it: an upload's, or one of its own for a file waiting behind
+    /// an upload.
+    pub upload: u64,
+    pub name: String,
+    pub size: u64,
 }
 
 /// Hand-written: the room, the file's name, the caption and the message replied to are
@@ -105,6 +145,10 @@ impl std::fmt::Debug for BigUploadCmd {
                 reply_to.is_some()
             ),
             Self::Cancel { upload } => write!(f, "Cancel(upload {upload})"),
+            Self::Waiting { files, .. } => write!(f, "Waiting({} files)", files.len()),
+            Self::Forget { uploads } => write!(f, "Forget({} files)", uploads.len()),
+            Self::Told => f.write_str("Told"),
+            Self::Keep { uploads } => write!(f, "Keep({} files)", uploads.len()),
         }
     }
 }
@@ -156,6 +200,7 @@ impl std::fmt::Debug for BigUploadState {
 pub struct BigUploads {
     client: Client,
     events: UnboundedSender<MatrixEvent>,
+    under_way: UnderWay,
     tasks: JoinSet<()>,
     /// The uploads by their numbers: what stops each, and where it is. One whose message
     /// is in the send queue is kept after its task ended, for a cancel that crossed the
@@ -173,6 +218,7 @@ struct Running {
 impl BigUploads {
     pub fn new(client: Client, events: UnboundedSender<MatrixEvent>) -> Self {
         Self {
+            under_way: UnderWay::new(client.clone()),
             client,
             events,
             tasks: JoinSet::new(),
@@ -181,8 +227,11 @@ impl BigUploads {
     }
 
     /// Starts an upload into `timeline` (the room's, or the thread's the command was
-    /// for). Another attempt at the same one stops what may be left of the last.
-    pub fn start(&mut self, command: Started, timeline: Arc<Timeline>) {
+    /// for). Another attempt at the same one stops what may be left of the last. It is
+    /// noted as under way before this returns: a cancel, which the worker takes after
+    /// it, then always finds the note to remove (noted by the upload's task, the note
+    /// could come after the cancel, and stay).
+    pub async fn start(&mut self, command: Started, timeline: Arc<Timeline>) {
         while self.tasks.try_join_next().is_some() {}
         self.running.retain(|_, running| {
             !running.task.is_finished() || running.control.step() == Step::Queued
@@ -192,7 +241,17 @@ impl BigUploads {
         }
         let client = self.client.clone();
         let events = self.events.clone();
+        let under_way = self.under_way.clone();
         let (upload, attempt) = (command.upload, command.attempt);
+        under_way
+            .note(Noted {
+                upload,
+                room_id: timeline.room().room_id().to_string(),
+                name: noted_name(command.file.name()),
+                size: command.file.size(),
+                waiting: false,
+            })
+            .await;
         let control = Arc::new(Control::default());
         let task = self.tasks.spawn({
             let control = Arc::clone(&control);
@@ -206,7 +265,17 @@ impl BigUploads {
                 };
                 let outcome = send(&client, &timeline, command, &tell, &control).await;
                 if let Some(state) = control.end(outcome) {
+                    // Sent or cancelled: nothing is left to tell at the next start. One
+                    // that failed stays noted: its page may still go before it is tried
+                    // again or put away. Told first: the task may be stopped while the
+                    // note is written (the session's end then forgets the note of one
+                    // whose message is in the send queue, `Self::stop`, and writes again
+                    // what a write cut short left out, `Notes::unwritten`).
+                    let done = !matches!(state, BigUploadState::Failed(_));
                     tell(state);
+                    if done {
+                        under_way.forget(upload).await;
+                    }
                 }
             }
         });
@@ -233,11 +302,13 @@ impl BigUploads {
     /// Stops the upload numbered `upload` if its message is not in the send queue yet:
     /// what was gathered is dropped (the browser's upload with it), and nothing is
     /// sent. Answers whether its message went to the queue; for one whose message is
-    /// being handed to it right now, its task answers once that is done.
-    pub fn cancel(&mut self, upload: u64) {
+    /// being handed to it right now, its task answers once that is done. Either way the
+    /// user is done with it: it is no longer noted as under way.
+    pub async fn cancel(&mut self, upload: u64) {
         let Some(running) = self.running.get(&upload) else {
-            // Never started, or ended without a message and forgotten.
+            // Never started, or ended without a message (a failed one put away).
             self.cancelled(upload, 0, false);
+            self.under_way.forget(upload).await;
             return;
         };
         let Some(sent) = running.control.cancel() else {
@@ -249,6 +320,63 @@ impl BigUploads {
         let attempt = running.attempt;
         self.running.remove(&upload);
         self.cancelled(upload, attempt, sent);
+        self.under_way.forget(upload).await;
+    }
+
+    /// Files of `room_id` wait their turn (see [`BigUploadCmd::Waiting`]): noted as under
+    /// way, each under its own name only.
+    pub async fn note_waiting(&self, room_id: &str, files: Vec<WaitingFile>) {
+        let noted = files
+            .into_iter()
+            .map(|file| Noted {
+                upload: file.upload,
+                room_id: room_id.to_owned(),
+                name: noted_name(&file.name),
+                size: file.size,
+                waiting: true,
+            })
+            .collect();
+        self.under_way.note_all(noted).await;
+    }
+
+    /// The worker's write fence (`H1` / `M1`): while it is up (a frozen page, or one
+    /// another took the session from), nothing is written to the store. Set before any
+    /// upload starts: each takes it along.
+    pub(super) fn set_write_fence(&mut self, fence: Arc<AtomicBool>) {
+        self.under_way.fence = fence;
+    }
+
+    /// Files noted as waiting went on, or were put away (see [`BigUploadCmd::Forget`]).
+    pub async fn forget_waiting(&self, uploads: &[u64]) {
+        self.under_way.forget_all(uploads).await;
+    }
+
+    /// The notes of files that waited their turn and now go as a send of files, by the
+    /// place of each in the send (`MatrixCmd::SendFiles`'s `noted`).
+    pub(super) fn sent_notes(&self, noted: Vec<u64>) -> SentNotes {
+        SentNotes {
+            under_way: self.under_way.clone(),
+            left: Arc::new(std::sync::Mutex::new(noted.into_iter().map(Some).collect())),
+        }
+    }
+
+    /// After a pause, only `uploads` and those running here stay noted (see
+    /// [`BigUploadCmd::Keep`]).
+    pub async fn keep(&self, uploads: &[u64]) {
+        let mut kept = uploads.to_vec();
+        kept.extend(self.running.keys().copied());
+        self.under_way.keep(&kept).await;
+    }
+
+    /// The app told of the uploads a page cut off (see [`BigUploadCmd::Told`]): they are
+    /// no longer kept.
+    pub async fn told(&self) {
+        if fenced(&self.under_way.fence) {
+            return;
+        }
+        if let Err(err) = self.client.state_store().remove_custom_value(UNTOLD).await {
+            tracing::warn!(why = %logsafe::kind(&err), "could not clear the big uploads told of");
+        }
     }
 
     fn cancelled(&self, upload: u64, attempt: u32, sent: bool) {
@@ -259,11 +387,64 @@ impl BigUploads {
         }));
     }
 
-    /// At the end of the session: every upload stops, nothing more is sent.
-    pub fn stop(&mut self) {
+    /// At the end of the session: every upload stops, nothing more is sent. Those not
+    /// sent stay noted: the next start tells of them. One whose message is in the send
+    /// queue already goes out: its note goes, also where its task, stopped now, had not
+    /// removed it yet. One whose message is being handed to the send queue right now may
+    /// be in it already: it is given [`QUEUEING_WAIT`] to learn whether it is. What is
+    /// still being handed over then is stopped, and stays noted: if it reached the queue
+    /// all the same, it goes out at the next login and is told as not sent (the window
+    /// that remains, for a store that takes that long to write).
+    pub async fn stop(&mut self) {
+        let handing = async {
+            while self
+                .running
+                .values()
+                .any(|running| matches!(running.control.step(), Step::Queueing { .. }))
+            {
+                rt::sleep(QUEUEING_LOOK).await;
+            }
+        };
+        let _ = rt::timeout(QUEUEING_WAIT, handing).await;
+        let queued: Vec<u64> = self
+            .running
+            .iter()
+            .filter(|(_, running)| running.control.step() == Step::Queued)
+            .map(|(upload, _)| *upload)
+            .collect();
         self.running.clear();
         self.tasks.abort_all();
+        self.under_way.forget_all(&queued).await;
     }
+
+    /// The uploads noted as under way, by number and name, as they are right now.
+    #[cfg(test)]
+    pub(super) fn noted(&self) -> Vec<(u64, String)> {
+        self.under_way
+            .noted
+            .try_lock()
+            .map(|notes| {
+                notes
+                    .all
+                    .iter()
+                    .map(|noted| (noted.upload, noted.name.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+/// A file's name as it is noted, and told at the next start: what the browser says
+/// may carry a path or control characters, and is of any length (in columns, and in
+/// bytes: characters of no width take none).
+fn noted_name(name: &str) -> String {
+    let mut name = truncate(&upload::bytes_name(name), MAX_NOTED_NAME);
+    if name.len() > MAX_NOTED_NAME_BYTES {
+        let cut = name.floor_char_boundary(MAX_NOTED_NAME_BYTES - '…'.len_utf8());
+        name.truncate(cut);
+        name.push('…');
+    }
+    name
 }
 
 /// Where an upload is, for a cancel: until its message is handed to the send queue it
@@ -350,6 +531,372 @@ impl Control {
         *step = Step::Ended;
         Some(state)
     }
+}
+
+// ----- what is under way, in the store ------------------------------------------------
+
+/// Where the uploads under way are noted in the store of the login.
+const UNDER_WAY: &[u8] = b"matrix-rat.big-uploads-under-way";
+/// Where those a page cut off are kept from the start that found them until the app
+/// has told of them ([`BigUploadCmd::Told`]): a page closed in between has them told at
+/// the next start.
+const UNTOLD: &[u8] = b"matrix-rat.big-uploads-untold";
+/// The most uploads noted: a page sends one at a time, others (and files picked after
+/// them) waiting their turn. Well within [`MAX_NOTE_BYTES`], with the longest names.
+/// Past it, the oldest waiting one makes room; an upload that started never does.
+/// Those left out are counted.
+const MAX_NOTED: usize = 32;
+/// The most uploads counted past those noted.
+const MAX_UNNOTED: usize = 1024;
+/// The most of a file's name that is noted, in columns,
+const MAX_NOTED_NAME: usize = 200;
+/// and in bytes: characters that take no room would make a name of a few columns long.
+const MAX_NOTED_NAME_BYTES: usize = 4 * MAX_NOTED_NAME;
+/// The most of the note that is read back: far more than [`MAX_NOTED`] notes take. Of
+/// a longer one (written by something else), what fits is read.
+const MAX_NOTE_BYTES: usize = 64 * 1024;
+
+/// An upload under way, as noted in the store.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct Noted {
+    upload: u64,
+    room_id: String,
+    name: String,
+    size: u64,
+    /// A file waiting its turn, never started ([`BigUploadCmd::Waiting`]). A note
+    /// without it is of an upload that started.
+    #[serde(default)]
+    waiting: bool,
+}
+
+/// A big upload that a closed or killed page cut off: the room it was going to, and the
+/// file's name and size.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Interrupted {
+    pub room_id: String,
+    pub name: String,
+    pub size: u64,
+    /// It was waiting its turn and never started: a file, not an upload cut off.
+    pub waiting: bool,
+}
+
+/// Hand-written: the room and the name are the user's.
+impl std::fmt::Debug for Interrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Interrupted({} bytes)", self.size)
+    }
+}
+
+/// The uploads under way in this session. Each change writes them whole, one change at
+/// a time (the lock is held across the write), so the store has them as they are.
+#[derive(Clone)]
+struct UnderWay {
+    client: Client,
+    noted: Arc<tokio::sync::Mutex<Notes>>,
+    /// The worker's write fence ([`BigUploads::set_write_fence`]).
+    fence: Arc<AtomicBool>,
+}
+
+/// The uploads under way: those noted, and those past [`MAX_NOTED`], only counted.
+#[derive(Default)]
+struct Notes {
+    all: Vec<Noted>,
+    /// The numbers of those only counted (the oldest go past [`MAX_UNNOTED`]): one that
+    /// ends is counted no more.
+    unnoted: VecDeque<u64>,
+    /// The store may not hold the notes as they are here: the last write was held back
+    /// by the fence, failed, or was cut short (its task stopped at the end of a session,
+    /// as the browser's store reads before it writes). The next change is written even
+    /// where it changes nothing here: a forget the end of a session says again then
+    /// reaches the store.
+    unwritten: bool,
+}
+
+impl Notes {
+    /// `upload` is under way, but not noted: it is counted.
+    fn left_out(&mut self, upload: u64) {
+        if self.unnoted.len() >= MAX_UNNOTED {
+            self.unnoted.pop_front();
+        }
+        self.unnoted.push_back(upload);
+    }
+}
+
+impl UnderWay {
+    fn new(client: Client) -> Self {
+        Self {
+            client,
+            noted: Arc::default(),
+            fence: Arc::default(),
+        }
+    }
+
+    /// `noted` is under way (again, for another attempt).
+    async fn note(&self, noted: Noted) {
+        self.note_all(vec![noted]).await;
+    }
+
+    /// Each of `noted` is under way, in one write. Past [`MAX_NOTED`], the oldest file
+    /// waiting its turn makes room: an upload that started (or failed, to be tried
+    /// again) is the one most worth naming, and is never dropped for another. With
+    /// nothing waiting to drop, the new one is not noted. The one left out is counted
+    /// either way: the next start tells how many were not sent, not only those named.
+    async fn note_all(&self, noted: Vec<Noted>) {
+        let mut notes = self.noted.lock().await;
+        for noted in noted {
+            notes.unnoted.retain(|other| *other != noted.upload);
+            // Noted again (another attempt, or told again after a pause): in its place.
+            if let Some(at) = notes
+                .all
+                .iter()
+                .position(|other| other.upload == noted.upload)
+            {
+                notes.all[at] = noted;
+                continue;
+            }
+            if notes.all.len() >= MAX_NOTED {
+                match notes.all.iter().position(|other| other.waiting) {
+                    Some(oldest) => {
+                        let out = notes.all.remove(oldest);
+                        notes.left_out(out.upload);
+                    }
+                    None => {
+                        tracing::warn!("too many uploads under way: one is only counted");
+                        notes.left_out(noted.upload);
+                        continue;
+                    }
+                }
+            }
+            notes.all.push(noted);
+        }
+        self.write(&mut notes).await;
+    }
+
+    /// The upload numbered `upload` is no longer under way.
+    async fn forget(&self, upload: u64) {
+        self.forget_all(&[upload]).await;
+    }
+
+    /// The uploads numbered `uploads` are no longer under way, in one write.
+    async fn forget_all(&self, uploads: &[u64]) {
+        let mut notes = self.noted.lock().await;
+        let before = (notes.all.len(), notes.unnoted.len());
+        notes.all.retain(|other| !uploads.contains(&other.upload));
+        notes.unnoted.retain(|other| !uploads.contains(other));
+        if (notes.all.len(), notes.unnoted.len()) != before || notes.unwritten {
+            self.write(&mut notes).await;
+        }
+    }
+
+    /// Only the uploads numbered `uploads` are under way; the note is written whether
+    /// or not that changed it.
+    async fn keep(&self, uploads: &[u64]) {
+        let mut notes = self.noted.lock().await;
+        notes.all.retain(|other| uploads.contains(&other.upload));
+        notes.unnoted.retain(|other| uploads.contains(other));
+        self.write(&mut notes).await;
+    }
+
+    async fn write(&self, notes: &mut Notes) {
+        // Until the store says it has them: a write stopped half-way leaves this set.
+        notes.unwritten = true;
+        // The page is frozen, or another has the session: the store is not this one's
+        // to write. The notes stay as they are here, for the next write.
+        if fenced(&self.fence) {
+            return;
+        }
+        let store = self.client.state_store();
+        let written = if notes.all.is_empty() && notes.unnoted.is_empty() {
+            store.remove_custom_value(UNDER_WAY).await.map(drop)
+        } else {
+            store
+                .set_custom_value(UNDER_WAY, encode(&notes.all, notes.unnoted.len()))
+                .await
+                .map(drop)
+        };
+        match written {
+            Ok(()) => notes.unwritten = false,
+            Err(err) => {
+                tracing::warn!(why = %logsafe::kind(&err), "could not note the big uploads under way");
+            }
+        }
+    }
+}
+
+/// The notes of files that waited their turn behind a big upload
+/// ([`BigUploadCmd::Waiting`]), once they go on as a send of files
+/// (`MatrixCmd::SendFiles`): each is forgotten as its file reaches the send queue or is
+/// refused, and those left once the send is answered (`upload::Uploads`), also where the
+/// session ends first. The app is told of the send then; what it would say back reaches
+/// a worker that has left the session. Before, it was the app's to say, and a session
+/// that ended first kept the notes: files that went were told as not sent at the next
+/// start.
+#[derive(Clone)]
+pub(super) struct SentNotes {
+    under_way: UnderWay,
+    /// The numbers not forgotten yet, by the place of their file in the send.
+    left: Arc<std::sync::Mutex<Vec<Option<u64>>>>,
+}
+
+impl SentNotes {
+    /// The file at `place` in the send went to the send queue, or was refused: its note
+    /// goes. Taken off the list only once that is done, so that a send stopped meanwhile
+    /// forgets it again; a write it cut short is then made whole (`Notes::unwritten`).
+    pub(super) async fn forget(&self, place: usize) {
+        let noted = lock_or_recover(&self.left).get(place).copied().flatten();
+        let Some(upload) = noted else {
+            return;
+        };
+        self.under_way.forget(upload).await;
+        if let Some(left) = lock_or_recover(&self.left).get_mut(place) {
+            *left = None;
+        }
+    }
+
+    /// The send is answered, or stopped: the notes left go. With none left, a write cut
+    /// short is still made whole (`Notes::unwritten`).
+    pub(super) async fn forget_all(&self) {
+        let left: Vec<u64> = lock_or_recover(&self.left)
+            .iter()
+            .flatten()
+            .copied()
+            .collect();
+        self.under_way.forget_all(&left).await;
+        for noted in lock_or_recover(&self.left).iter_mut() {
+            if noted.is_some_and(|upload| left.contains(&upload)) {
+                *noted = None;
+            }
+        }
+    }
+
+    /// No note is left to forget.
+    pub(super) fn is_done(&self) -> bool {
+        lock_or_recover(&self.left).iter().all(Option::is_none)
+    }
+}
+
+/// The big uploads that were under way when this login's last page stopped (closed,
+/// killed, or the session ended), and how many more were (past those noted), with those
+/// an earlier start found and the app did not tell of yet. No longer noted as under
+/// way: kept until the app has told of them ([`BigUploadCmd::Told`]). At the start of a
+/// session, before any upload of its own begins.
+pub async fn take_interrupted(client: &Client, fence: &AtomicBool) -> (Vec<Interrupted>, usize) {
+    // Taken, they are moved: never by a page whose store is not its own to write.
+    if fenced(fence) {
+        return (Vec::new(), 0);
+    }
+    let (mut all, mut more) = read_note(client, UNTOLD).await;
+    let (cut, cut_more) = read_note(client, UNDER_WAY).await;
+    if !cut.is_empty() || cut_more > 0 {
+        more = more.saturating_add(cut_more);
+        for noted in cut {
+            // Kept as untold already, by a start whose page closed before the note under
+            // way was removed: told once.
+            if all.contains(&noted) {
+                continue;
+            }
+            if all.len() < MAX_NOTED {
+                all.push(noted);
+            } else {
+                more = more.saturating_add(1);
+            }
+        }
+        more = more.min(MAX_UNNOTED);
+        let store = client.state_store();
+        let kept = store.set_custom_value(UNTOLD, encode(&all, more)).await;
+        if let Err(err) = &kept {
+            tracing::warn!(why = %logsafe::kind(err), "could not keep the big uploads cut off");
+        }
+        // Kept until told: no longer noted as under way. Not kept, the note under way
+        // stays, for the next start to find (told once more then, rather than never).
+        if kept.is_ok()
+            && let Err(err) = store.remove_custom_value(UNDER_WAY).await
+        {
+            tracing::warn!(why = %logsafe::kind(&err), "could not clear the big uploads under way");
+        }
+    }
+    let interrupted = all
+        .into_iter()
+        .map(|noted| Interrupted {
+            room_id: noted.room_id,
+            name: noted_name(&noted.name),
+            size: noted.size,
+            waiting: noted.waiting,
+        })
+        .collect();
+    (interrupted, more)
+}
+
+/// The note under `key` in the store, as far as it is read: nothing if there is none,
+/// or it cannot be read.
+async fn read_note(client: &Client, key: &[u8]) -> (Vec<Noted>, usize) {
+    match client.state_store().get_custom_value(key).await {
+        Ok(Some(bytes)) => decode(&bytes),
+        Ok(None) => (Vec::new(), 0),
+        Err(err) => {
+            tracing::warn!(why = %logsafe::kind(&err), "could not read the big uploads noted");
+            (Vec::new(), 0)
+        }
+    }
+}
+
+/// Whether the worker's write fence is up, in the worker or for the whole page.
+fn fenced(fence: &AtomicBool) -> bool {
+    fence.load(Ordering::SeqCst) || super::is_browser_write_fenced_any()
+}
+
+/// How many uploads under way were not noted, as the note in the store says.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct More {
+    more: usize,
+}
+
+/// The note as it is stored: how many were left out (if any), then a line for each
+/// upload (JSON, which holds no line break of its own), so that what fits of a note too
+/// long to read whole can be read.
+fn encode(all: &[Noted], more: usize) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    if more > 0
+        && let Ok(line) = serde_json::to_vec(&More { more })
+    {
+        bytes.extend(line);
+        bytes.push(b'\n');
+    }
+    for noted in all {
+        // Of plain fields, into memory: it does not fail.
+        if let Ok(line) = serde_json::to_vec(noted) {
+            bytes.extend(line);
+            bytes.push(b'\n');
+        }
+    }
+    bytes
+}
+
+/// What a note in the store holds, as far as it is read: whole lines of its first
+/// [`MAX_NOTE_BYTES`], up to [`MAX_NOTED`] uploads, and how many more there were (said
+/// so, past [`MAX_NOTED`], or past the bytes read: a line each). A line that is no note
+/// is passed over. Before, a note past the bytes read gave nothing at all.
+fn decode(bytes: &[u8]) -> (Vec<Noted>, usize) {
+    let (read, rest) = bytes.split_at(bytes.len().min(MAX_NOTE_BYTES));
+    let mut lines: Vec<&[u8]> = read.split(|byte| *byte == b'\n').collect();
+    if !rest.is_empty() {
+        // Cut within its last line: that one is counted with the rest.
+        lines.pop();
+    }
+    let mut all = Vec::new();
+    let mut more = rest.iter().filter(|byte| **byte == b'\n').count();
+    for line in lines {
+        if let Ok(noted) = serde_json::from_slice::<Noted>(line) {
+            if all.len() < MAX_NOTED {
+                all.push(noted);
+            } else {
+                more = more.saturating_add(1);
+            }
+        } else if let Ok(More { more: left_out }) = serde_json::from_slice(line) {
+            more = more.saturating_add(left_out);
+        }
+    }
+    (all, more.min(MAX_UNNOTED))
 }
 
 /// A [`BigUploadCmd::Start`], taken apart.
@@ -1660,7 +2207,7 @@ mod tests {
         let queued = add(&mut uploads, 2, Step::Queued);
         add(&mut uploads, 3, Step::Queueing { cancel: false });
 
-        uploads.cancel(1);
+        uploads.cancel(1).await;
         assert_eq!(
             answer(),
             Some((1, BigUploadState::Cancelled { sent: false }))
@@ -1674,7 +2221,7 @@ mod tests {
         );
         assert!(!uploads.running.contains_key(&1));
 
-        uploads.cancel(2);
+        uploads.cancel(2).await;
         assert_eq!(
             answer(),
             Some((2, BigUploadState::Cancelled { sent: true }))
@@ -1684,19 +2231,187 @@ mod tests {
         }
         assert!(!queued.load(std::sync::atomic::Ordering::SeqCst));
 
-        uploads.cancel(9);
+        uploads.cancel(9).await;
         assert_eq!(
             answer(),
             Some((9, BigUploadState::Cancelled { sent: false }))
         );
 
-        uploads.cancel(3);
+        uploads.cancel(3).await;
         assert_eq!(answer(), None, "its task answers");
         assert_eq!(
             uploads.running[&3].control.step(),
             Step::Queueing { cancel: true }
         );
-        uploads.stop();
+        uploads.stop().await;
+    }
+
+    /// At the end of the session, an upload whose message is in the send queue already
+    /// is no longer noted as under way, also where its task had not removed the note yet
+    /// (it is stopped there): the send queue sends it, and the next start must not tell
+    /// it as not sent. One still uploading stays noted. Before, a task stopped between
+    /// the two left the note, and the file was told as not sent (attached again, it went
+    /// twice).
+    #[tokio::test]
+    async fn an_upload_in_the_send_queue_is_not_told_as_cut_off_after_the_session_ends() {
+        let client = Client::builder()
+            .homeserver_url("http://127.0.0.1:1")
+            .build()
+            .await
+            .unwrap();
+        let (events, _answers) = tokio::sync::mpsc::unbounded_channel();
+        let mut uploads = BigUploads::new(client.clone(), events);
+        for (upload, step) in [(1, Step::Queued), (2, Step::Uploading)] {
+            let task = uploads.tasks.spawn(std::future::pending::<()>());
+            let control = Arc::new(Control::default());
+            if let Ok(mut now) = control.0.lock() {
+                *now = step;
+            }
+            uploads.running.insert(
+                upload,
+                Running {
+                    attempt: 1,
+                    task,
+                    control,
+                },
+            );
+            uploads
+                .under_way
+                .note(Noted {
+                    upload,
+                    room_id: "!room:localhost".into(),
+                    name: format!("{upload}.mp4"),
+                    size: 1,
+                    waiting: false,
+                })
+                .await;
+        }
+        uploads.stop().await;
+        let told: Vec<String> = take_interrupted(&client, &AtomicBool::default())
+            .await
+            .0
+            .into_iter()
+            .map(|cut| cut.name)
+            .collect();
+        assert_eq!(told, ["2.mp4"]);
+    }
+
+    /// A note whose write was cut short (its task stopped at the end of a session while
+    /// the browser's store read before writing; here, as the fence holds it back) is
+    /// written whole when the end of the session forgets the upload again: one whose
+    /// message is in the send queue is not told as cut off at the next start. Before,
+    /// that forget found nothing left to change, and wrote nothing.
+    #[tokio::test]
+    async fn a_note_whose_write_the_end_of_a_session_cut_short_is_written_whole() {
+        let client = Client::builder()
+            .homeserver_url("http://127.0.0.1:1")
+            .build()
+            .await
+            .unwrap();
+        let (events, _answers) = tokio::sync::mpsc::unbounded_channel();
+        let mut uploads = BigUploads::new(client.clone(), events);
+        let fence = Arc::new(AtomicBool::new(false));
+        uploads.set_write_fence(Arc::clone(&fence));
+        uploads
+            .under_way
+            .note(Noted {
+                upload: 1,
+                room_id: "!room:localhost".into(),
+                name: "1.mp4".into(),
+                size: 1,
+                waiting: false,
+            })
+            .await;
+        // The task's forget, gone from memory but not from the store.
+        fence.store(true, Ordering::SeqCst);
+        uploads.under_way.forget(1).await;
+        fence.store(false, Ordering::SeqCst);
+        let in_store: Vec<String> = read_note(&client, UNDER_WAY)
+            .await
+            .0
+            .into_iter()
+            .map(|noted| noted.name)
+            .collect();
+        assert_eq!(in_store, ["1.mp4"]);
+        // Its message is in the send queue.
+        let control = Arc::new(Control::default());
+        assert!(control.begin_queueing());
+        assert_eq!(control.end(Ok(())), Some(BigUploadState::Sent));
+        let task = uploads.tasks.spawn(std::future::pending::<()>());
+        uploads.running.insert(
+            1,
+            Running {
+                attempt: 1,
+                task,
+                control,
+            },
+        );
+        uploads.stop().await;
+        let told: Vec<String> = take_interrupted(&client, &AtomicBool::default())
+            .await
+            .0
+            .into_iter()
+            .map(|cut| cut.name)
+            .collect();
+        assert_eq!(told, Vec::<String>::new());
+    }
+
+    /// At the end of the session, an upload whose message is being handed to the send
+    /// queue is given a moment to learn whether it is in it: one that is no longer
+    /// noted as under way. One that takes longer than the wait is stopped and stays
+    /// noted, and the end of the session waits no longer than that. Before, one being
+    /// handed over was stopped at once and stayed noted: told as not sent at the next
+    /// start, though the send queue sent it (attached again, it went twice).
+    #[tokio::test(start_paused = true)]
+    async fn an_upload_being_handed_to_the_send_queue_is_waited_for_at_the_end_of_the_session() {
+        let client = Client::builder()
+            .homeserver_url("http://127.0.0.1:1")
+            .build()
+            .await
+            .unwrap();
+        let (events, _answers) = tokio::sync::mpsc::unbounded_channel();
+        let mut uploads = BigUploads::new(client.clone(), events);
+        let mut controls = Vec::new();
+        for upload in [1, 2] {
+            let task = uploads.tasks.spawn(std::future::pending::<()>());
+            let control = Arc::new(Control::default());
+            assert!(control.begin_queueing());
+            controls.push(Arc::clone(&control));
+            uploads.running.insert(
+                upload,
+                Running {
+                    attempt: 1,
+                    task,
+                    control,
+                },
+            );
+            uploads
+                .under_way
+                .note(Noted {
+                    upload,
+                    room_id: "!room:localhost".into(),
+                    name: format!("{upload}.mp4"),
+                    size: 1,
+                    waiting: false,
+                })
+                .await;
+        }
+        // The first is in the send queue a moment later; the second never learns.
+        let first = Arc::clone(&controls[0]);
+        let _queued = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            assert_eq!(first.end(Ok(())), Some(BigUploadState::Sent));
+        });
+        let begun = tokio::time::Instant::now();
+        uploads.stop().await;
+        assert!(begun.elapsed() < QUEUEING_WAIT + std::time::Duration::from_millis(100));
+        let told: Vec<String> = take_interrupted(&client, &AtomicBool::default())
+            .await
+            .0
+            .into_iter()
+            .map(|cut| cut.name)
+            .collect();
+        assert_eq!(told, ["2.mp4"]);
     }
 
     /// The message says what the SDK's would: the name as its body, or with a caption
@@ -1830,6 +2545,383 @@ mod tests {
             format!("{:?}", BigUploadState::Uploading { sent: 5, total: 10 }),
             "Uploading(5/10)"
         );
+        let cut = Interrupted {
+            room_id: "!secret-room:example.org".into(),
+            name: "secret-holiday.mov".into(),
+            size: 3,
+            waiting: false,
+        };
+        assert_eq!(format!("{cut:?}"), "Interrupted(3 bytes)");
+    }
+
+    /// What is told of an upload cut off names its file as it is shown anywhere: its
+    /// own name only, without control characters, of a bounded length, "file" if it has
+    /// none. Before, the name was told as the browser gave it, path and all.
+    #[tokio::test]
+    async fn a_cut_off_upload_is_told_under_a_clean_name() {
+        let client = Client::builder()
+            .homeserver_url("http://127.0.0.1:1")
+            .build()
+            .await
+            .unwrap();
+        let noted = |upload: u64, name: String| Noted {
+            upload,
+            room_id: "!room:localhost".into(),
+            name,
+            size: 5,
+            waiting: false,
+        };
+        // As an earlier version noted them.
+        let all = [
+            noted(1, "../../dir/clip\u{7}.pdf".into()),
+            noted(2, " .. ".into()),
+            noted(3, "x".repeat(500)),
+        ];
+        client
+            .state_store()
+            .set_custom_value(UNDER_WAY, encode(&all, 0))
+            .await
+            .unwrap();
+        let told: Vec<String> = take_interrupted(&client, &AtomicBool::default())
+            .await
+            .0
+            .into_iter()
+            .map(|cut| cut.name)
+            .collect();
+        assert_eq!(told[..2], ["clip.pdf", "file"]);
+        assert_eq!(crate::text::width(&told[2]), MAX_NOTED_NAME);
+        assert!(told[2].ends_with('…'), "{}", told[2]);
+    }
+
+    /// A name of few columns but many bytes (characters that take no room) is noted
+    /// within a bound in bytes too; and of a note too long to be read whole, what fits
+    /// is read. Before, such a name was noted whole (tens of kilobytes for one file),
+    /// and a note past the bytes read was told as nothing at all.
+    #[tokio::test]
+    async fn a_note_too_long_is_read_as_far_as_it_fits_and_names_are_bounded_in_bytes() {
+        let wide = format!("a{}.mp4", "\u{200b}".repeat(10_000));
+        let name = noted_name(&wide);
+        assert!(name.len() <= MAX_NOTED_NAME_BYTES, "{}", name.len());
+        assert!(name.starts_with('a') && name.ends_with('…'));
+
+        let client = Client::builder()
+            .homeserver_url("http://127.0.0.1:1")
+            .build()
+            .await
+            .unwrap();
+        // Forty notes of 3000 bytes each, as something else could have written them.
+        let all: Vec<Noted> = (0..40)
+            .map(|upload| Noted {
+                upload,
+                room_id: "!room:localhost".into(),
+                name: format!("{upload}-{}", "x".repeat(3000)),
+                size: 1,
+                waiting: false,
+            })
+            .collect();
+        let bytes = encode(&all, 0);
+        assert!(bytes.len() > MAX_NOTE_BYTES);
+        client
+            .state_store()
+            .set_custom_value(UNDER_WAY, bytes)
+            .await
+            .unwrap();
+        let (told, more) = take_interrupted(&client, &AtomicBool::default()).await;
+        assert!((20..=21).contains(&told.len()), "{}", told.len());
+        // Those past what was read are counted.
+        assert_eq!(told.len() + more, 40);
+        assert!(told[0].name.starts_with("0-x"), "{}", told[0].name);
+        assert!(
+            told.iter()
+                .all(|cut| crate::text::width(&cut.name) == MAX_NOTED_NAME)
+        );
+    }
+
+    /// A file waiting its turn behind an upload is noted as under way, so that a page
+    /// closed before it goes has it told at the next start, by its clean name; one that
+    /// went on, or was put away, is forgotten. Before, only the upload that ran was
+    /// noted: those waiting behind it were lost without a word.
+    #[tokio::test]
+    async fn a_file_waiting_its_turn_is_told_at_the_next_start() {
+        let client = Client::builder()
+            .homeserver_url("http://127.0.0.1:1")
+            .build()
+            .await
+            .unwrap();
+        let (events, _answers) = tokio::sync::mpsc::unbounded_channel();
+        let uploads = BigUploads::new(client.clone(), events);
+        let waiting = |upload: u64, name: &str, size: u64| WaitingFile {
+            upload,
+            name: name.to_owned(),
+            size,
+        };
+        uploads
+            .note_waiting(
+                "!room:localhost",
+                vec![
+                    waiting(2, "../next\u{7}.mp4", 9),
+                    waiting((1 << 62) + 1, "photo.png", 3),
+                ],
+            )
+            .await;
+        uploads
+            .note_waiting("!room:localhost", vec![waiting(3, "gone.mp4", 4)])
+            .await;
+        uploads.forget_waiting(&[3]).await;
+        assert_eq!(
+            uploads.noted(),
+            [
+                (2, "next.mp4".to_owned()),
+                ((1 << 62) + 1, "photo.png".to_owned())
+            ]
+        );
+        let told: Vec<(String, u64, bool)> = take_interrupted(&client, &AtomicBool::default())
+            .await
+            .0
+            .into_iter()
+            .map(|cut| (cut.name, cut.size, cut.waiting))
+            .collect();
+        assert_eq!(
+            told,
+            [
+                ("next.mp4".to_owned(), 9, true),
+                ("photo.png".to_owned(), 3, true)
+            ]
+        );
+
+        // A note that does not say whether it waited was of an upload that started.
+        uploads.told().await;
+        client
+            .state_store()
+            .set_custom_value(
+                UNDER_WAY,
+                br#"{"upload":1,"room_id":"!room:localhost","name":"film.mp4","size":5}"#.to_vec(),
+            )
+            .await
+            .unwrap();
+        let (told, _) = take_interrupted(&client, &AtomicBool::default()).await;
+        assert_eq!(
+            (told[0].name.as_str(), told[0].waiting),
+            ("film.mp4", false)
+        );
+    }
+
+    /// Past the most notes kept, the oldest file waiting its turn makes room, never an
+    /// upload that started: that one is the most worth naming after a closed page. With
+    /// only started ones noted, a new note is not taken. Each one left out is counted,
+    /// and the next start has the count (one that ends meanwhile is counted no more).
+    /// Before, the oldest note of all went, which was the upload under way, and the
+    /// next start told fewer files than were lost, as if that were all.
+    #[tokio::test]
+    async fn waiting_notes_make_room_first_and_those_left_out_are_counted() {
+        let client = Client::builder()
+            .homeserver_url("http://127.0.0.1:1")
+            .build()
+            .await
+            .unwrap();
+        let note = |upload: u64, waiting: bool| Noted {
+            upload,
+            room_id: "!room:localhost".into(),
+            name: format!("{upload}.mp4"),
+            size: 1,
+            waiting,
+        };
+        let under_way = UnderWay::new(client.clone());
+        let numbers = |under_way: &UnderWay| -> Vec<u64> {
+            under_way
+                .noted
+                .try_lock()
+                .map(|notes| notes.all.iter().map(|noted| noted.upload).collect())
+                .unwrap_or_default()
+        };
+        // The upload under way first, two files waiting, then more uploads up to the most.
+        under_way.note(note(1, false)).await;
+        under_way.note_all(vec![note(2, true), note(3, true)]).await;
+        for upload in 4..=MAX_NOTED as u64 {
+            under_way.note(note(upload, false)).await;
+        }
+        assert_eq!(numbers(&under_way).len(), MAX_NOTED);
+        under_way.note(note(100, false)).await;
+        under_way.note(note(101, true)).await;
+        let noted = numbers(&under_way);
+        assert_eq!(noted.len(), MAX_NOTED);
+        assert_eq!(noted[0], 1, "the upload under way stays");
+        assert!(!noted.contains(&2) && !noted.contains(&3), "{noted:?}");
+        assert!(noted.contains(&100) && noted.contains(&101), "{noted:?}");
+
+        // Only started ones: nothing makes room, the new one is not noted.
+        under_way.forget(101).await;
+        under_way.note(note(102, false)).await;
+        under_way.note(note(103, true)).await;
+        under_way.note(note(104, false)).await;
+        let noted = numbers(&under_way);
+        assert_eq!(noted.len(), MAX_NOTED);
+        assert_eq!(noted[0], 1);
+        assert!(noted.contains(&102), "{noted:?}");
+        assert!(!noted.contains(&103) && !noted.contains(&104), "{noted:?}");
+
+        // Left out: 2, 3, 103 and 104. One of them is put away, and is counted no more.
+        under_way.forget(3).await;
+        let (told, more) = take_interrupted(&client, &AtomicBool::default()).await;
+        assert_eq!(told.len(), MAX_NOTED);
+        assert_eq!(told[0].name, "1.mp4");
+        assert_eq!(more, 3);
+    }
+
+    /// While the worker's write fence is up (a frozen page, or one another took the
+    /// session from), the note of uploads under way is not written, nor taken from the
+    /// store at a start; once it is down, the next write has them all. Before, the note
+    /// was written whatever the fence said, over that of the page that had the session.
+    #[tokio::test]
+    async fn the_note_of_uploads_is_not_written_while_the_write_fence_is_up() {
+        let client = Client::builder()
+            .homeserver_url("http://127.0.0.1:1")
+            .build()
+            .await
+            .unwrap();
+        let (events, _answers) = tokio::sync::mpsc::unbounded_channel();
+        let mut uploads = BigUploads::new(client.clone(), events);
+        let fence = Arc::new(AtomicBool::new(true));
+        uploads.set_write_fence(Arc::clone(&fence));
+        let waiting = |upload: u64, name: &str| WaitingFile {
+            upload,
+            name: name.to_owned(),
+            size: 1,
+        };
+        uploads
+            .note_waiting("!room:localhost", vec![waiting(1, "one.png")])
+            .await;
+        let store = client.state_store();
+        assert_eq!(store.get_custom_value(UNDER_WAY).await.unwrap(), None);
+
+        fence.store(false, Ordering::SeqCst);
+        uploads
+            .note_waiting("!room:localhost", vec![waiting(2, "two.png")])
+            .await;
+        // Taken at a start while the fence is up: nothing, and the note stays.
+        assert!(
+            take_interrupted(&client, &AtomicBool::new(true))
+                .await
+                .0
+                .is_empty()
+        );
+        let names: Vec<String> = take_interrupted(&client, &AtomicBool::default())
+            .await
+            .0
+            .into_iter()
+            .map(|cut| cut.name)
+            .collect();
+        assert_eq!(names, ["one.png", "two.png"]);
+    }
+
+    /// Uploads a page cut off are kept until the app has told of them: a page closed
+    /// before that has them told at the next start, with those cut off since; once
+    /// told, they are not told again. Before, they were removed from the store as the
+    /// session started, and a page closed before its rooms were listed (when they are
+    /// told) lost them without a word.
+    #[tokio::test]
+    async fn uploads_cut_off_are_kept_until_they_are_told() {
+        let client = Client::builder()
+            .homeserver_url("http://127.0.0.1:1")
+            .build()
+            .await
+            .unwrap();
+        let (events, _answers) = tokio::sync::mpsc::unbounded_channel();
+        let uploads = BigUploads::new(client.clone(), events);
+        let note = |upload: u64, name: &str| Noted {
+            upload,
+            room_id: "!room:localhost".into(),
+            name: name.to_owned(),
+            size: 1,
+            waiting: false,
+        };
+        let store = client.state_store();
+        let names = || async {
+            take_interrupted(&client, &AtomicBool::default())
+                .await
+                .0
+                .into_iter()
+                .map(|cut| cut.name)
+                .collect::<Vec<String>>()
+        };
+        store
+            .set_custom_value(UNDER_WAY, encode(&[note(1, "one.mp4")], 0))
+            .await
+            .unwrap();
+        assert_eq!(names().await, ["one.mp4"]);
+        // The page closed before they were told: told at the next start.
+        assert_eq!(names().await, ["one.mp4"]);
+        // Another cut off since (numbers start again with each page).
+        store
+            .set_custom_value(UNDER_WAY, encode(&[note(1, "two.mp4")], 0))
+            .await
+            .unwrap();
+        assert_eq!(names().await, ["one.mp4", "two.mp4"]);
+        uploads.told().await;
+        assert!(names().await.is_empty());
+    }
+
+    /// After a pause the app says which uploads are still under way: only those stay
+    /// noted (a forget the paused worker dropped leaves no note behind), and the note is
+    /// written even where that changes nothing (a write the fence held back is made up).
+    /// A file noted again keeps its place.
+    #[tokio::test]
+    async fn after_a_pause_only_the_uploads_the_app_still_has_stay_noted() {
+        let client = Client::builder()
+            .homeserver_url("http://127.0.0.1:1")
+            .build()
+            .await
+            .unwrap();
+        let (events, _answers) = tokio::sync::mpsc::unbounded_channel();
+        let mut uploads = BigUploads::new(client.clone(), events);
+        let fence = Arc::new(AtomicBool::new(false));
+        uploads.set_write_fence(Arc::clone(&fence));
+        let waiting = |upload: u64, name: &str| WaitingFile {
+            upload,
+            name: name.to_owned(),
+            size: 1,
+        };
+        uploads
+            .note_waiting(
+                "!room:localhost",
+                vec![waiting(1, "one.png"), waiting(2, "two.png")],
+            )
+            .await;
+        // Frozen: the forget of 2 never comes, nor is 3's note written.
+        fence.store(true, Ordering::SeqCst);
+        uploads
+            .note_waiting("!room:localhost", vec![waiting(3, "three.png")])
+            .await;
+        fence.store(false, Ordering::SeqCst);
+        let in_store = || async {
+            read_note(&client, UNDER_WAY)
+                .await
+                .0
+                .into_iter()
+                .map(|noted| noted.name)
+                .collect::<Vec<String>>()
+        };
+        assert_eq!(in_store().await, ["one.png", "two.png"]);
+        // All of them are still under way: nothing changes, and the note is written all
+        // the same, 3's with it.
+        uploads.keep(&[1, 2, 3]).await;
+        assert_eq!(in_store().await, ["one.png", "two.png", "three.png"]);
+        // Told again on resume: 1 keeps its place.
+        uploads
+            .note_waiting("!room:localhost", vec![waiting(1, "one.png")])
+            .await;
+        uploads.keep(&[1, 3]).await;
+        assert_eq!(
+            uploads.noted(),
+            [(1, "one.png".to_owned()), (3, "three.png".to_owned())]
+        );
+        let names: Vec<String> = take_interrupted(&client, &AtomicBool::default())
+            .await
+            .0
+            .into_iter()
+            .map(|cut| cut.name)
+            .collect();
+        assert_eq!(names, ["one.png", "three.png"]);
     }
 
     /// A big file sent through the worker into an encrypted room arrives as the SDK's

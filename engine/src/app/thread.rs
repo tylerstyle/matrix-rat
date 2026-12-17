@@ -509,6 +509,82 @@ impl App {
         }
     }
 
+    /// The draft of a conversation that is not the one being written in, as it is to be
+    /// stored: its unsent text, or the caption an `/upload` command waiting there will
+    /// take. `None` once its room is gone.
+    pub(super) fn waiting_draft(&self, scope: &super::attach::Scope) -> Option<String> {
+        let (room_id, thread) = scope;
+        let index = self.rooms.iter().position(|room| room.id == *room_id)?;
+        let text = match thread {
+            Some(root) => self
+                .threads
+                .drafts
+                .get(&(room_id.clone(), root.clone()))
+                .map(String::as_str)
+                .unwrap_or_default(),
+            // The open room's draft is put aside while one of its threads is shown.
+            None => match &self.threads.open {
+                Some(view) if Some(index) == self.open_index() => view.room_draft.as_str(),
+                _ => self.rooms[index].draft.as_str(),
+            },
+        };
+        let text = match crate::upload::command_argument(text) {
+            Some(_) => self.attach.stashed(scope),
+            None => text,
+        };
+        // With what is kept aside there for a slash command being written.
+        Some(self.with_aside(scope, text))
+    }
+
+    /// The text of a message that was never sent goes back to a conversation that is
+    /// not the one being written in: above the unsent text waiting there (it was written
+    /// first), or as the caption an `/upload` command waiting there will take. Returns
+    /// what the conversation's draft is now, for the store.
+    pub(super) fn put_back_waiting(
+        &mut self,
+        room_id: String,
+        thread: Option<String>,
+        text: &str,
+    ) -> String {
+        let above = |below: &str| {
+            if below.trim().is_empty() {
+                text.to_owned()
+            } else {
+                format!("{text}\n\n{below}")
+            }
+        };
+        let waiting = match &thread {
+            Some(root) => self
+                .threads
+                .drafts
+                .entry((room_id.clone(), root.clone()))
+                .or_default(),
+            None => {
+                let Some(index) = self.rooms.iter().position(|room| room.id == room_id) else {
+                    return text.to_owned();
+                };
+                // The open room's draft is put aside while one of its threads is shown.
+                let open = self.open_index();
+                self.room_draft_mut(index, open)
+            }
+        };
+        if crate::upload::command_argument(waiting).is_some() {
+            let scope = (room_id, thread);
+            self.attach
+                .merge_stashed_draft(scope.clone(), text.to_owned());
+            return self.attach.stashed(&scope).to_owned();
+        }
+        // A command is being written there: the text waits aside, as in the open one.
+        if super::drafts::starts_with_slash(waiting) {
+            let command = waiting.clone();
+            let scope = (room_id, thread);
+            self.put_aside_above(&scope, text);
+            return self.with_aside(&scope, &command);
+        }
+        *waiting = above(waiting);
+        waiting.clone()
+    }
+
     /// Drops the unsent text kept for the threads of a room that is gone, and says
     /// which threads those were.
     pub(super) fn forget_thread_drafts(&mut self, room_id: &str) -> Vec<String> {

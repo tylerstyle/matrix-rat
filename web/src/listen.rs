@@ -910,12 +910,20 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
     })?;
 
     // Leaving the page while a send is on its way loses it, and so it does a recovery
-    // key that is shown or being made: the browser asks first.
+    // key that is shown or being made, a voice message recorded here and not sent, and
+    // an archive being made: the browser asks first.
     on(&window, "beforeunload", {
         let shell = shell.clone();
         move |event| {
+            // The draft goes to the store now, not only at `pagehide`: on a reload or
+            // a navigation the page runs on while the next one loads, time for the store's
+            // write; at `pagehide` the page is about to go, and a write begun then may not
+            // be finished.
+            if !shell.stopped() {
+                shell.run(Work::FlushDraft);
+            }
             if !shell.stopped()
-                && (shell.sends_out() || shell.recovery_at_stake())
+                && shell.reload_held()
                 && let Some(event) = event.dyn_ref::<BeforeUnloadEvent>()
             {
                 event.prevent_default();

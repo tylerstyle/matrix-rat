@@ -755,8 +755,40 @@ body {
 }
 #overlay-note[hidden],
 #overlay-hint[hidden],
-#overlay-actions[hidden] {
+#overlay-actions[hidden],
+#overlay-draft-status[hidden],
+#overlay-draft-text[hidden] {
   display: none;
+}
+/* Not in a paragraph of its own: hidden, it takes no room at all. */
+#overlay-draft {
+  margin: 1em 0;
+}
+/* Why the copy failed, like the hint under a crash note. */
+#overlay-draft-status {
+  margin: 0 0 8px;
+  max-width: min(56ch, 100%);
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--mr-muted);
+}
+/* What was being written, shown only where the browser refused to copy it: for the user
+   to select and copy by hand. 16px, as every field: iOS Safari zooms into a smaller one
+   when it gets the focus. */
+#overlay-draft-text {
+  width: min(56ch, 100%);
+  box-sizing: border-box;
+  margin: 0 0 8px;
+  padding: 8px 10px;
+  font: inherit;
+  font-size: var(--mr-field-font-size, 16px);
+  color: var(--mr-fg);
+  background: var(--mr-surface);
+  border: 1px solid var(--mr-outline);
+  border-radius: 4px;
+  resize: vertical;
+  -webkit-user-select: text;
+  user-select: text;
 }
 #overlay-note {
   margin: 12px 0 8px;
@@ -803,7 +835,8 @@ body {
   #overlay-clear,
   #overlay-reset-cache,
   #overlay-button,
-  #overlay-secondary {
+  #overlay-secondary,
+  #overlay-draft {
     min-height: 44px;
     padding: 0 16px;
   }

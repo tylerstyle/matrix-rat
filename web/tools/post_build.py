@@ -340,6 +340,11 @@ CRASH_NOTE_UNSAVED_HINT = (
     "Not saved locally in this browser — copy it now if you want to keep it. "
     "Nothing is sent automatically."
 )
+# "Copy unsent draft": the button's words (as in index.html and web/src/unsent.rs),
+# what it says once copied, and what it says when the browser refuses the copy.
+DRAFT_COPY_LABEL = "Copy unsent draft"
+DRAFT_COPY_DONE = "Copied"
+DRAFT_COPY_FAILED = "Couldn't copy; select the text and copy it by hand"
 CRASH_NOTE_VALID_PARTS = (
     "ui",
     "worker",
@@ -376,6 +381,10 @@ CRASH_STOPPED_MESSAGES = (
 #   Matrix IDs may ever reach `#overlay`, `#overlay-text`, `mr.crash_note`, or the console.
 #   `recordTrap(kind)` takes ONLY a closed kind from `CRASH_NOTE_TRAP_KINDS`, builds the
 #   note via `trapNote(kind)`, and uses a fixed static message from `CRASH_STOPPED_MESSAGES`.
+#   The one draft exception: "Copy unsent draft" (`#overlay-draft`) copies the text the
+#   module left on the button (`__mrDraft`, a property, never an attribute or stored);
+#   only when the browser refuses that copy, after the user's click, is it shown in
+#   `#overlay-draft-text` for the user to copy by hand.
 # - First crash note of a run wins symmetrically (`runNoteLocked` + `#overlay[data-crash-recorded="1"]`),
 #   while safe `teardown()` ALWAYS runs BEFORE that early return on every trap or panic.
 CRASH_OVERLAY_SCAFFOLD_JS = f"""const CRASH_NOTE_KEY = {json.dumps(CRASH_NOTE_STORAGE_KEY)};
@@ -389,6 +398,9 @@ const CRASH_NOTE_UNSAVED_HINT = {json.dumps(CRASH_NOTE_UNSAVED_HINT)};
 const LOADER_STOPPED_MSG = {json.dumps(LOADER_STOPPED_MSG)};
 const LOADER_OLD_BROWSER_MSG = {json.dumps(LOADER_OLD_BROWSER_MSG)};
 const LOADER_GENERIC_ERROR_MSG = {json.dumps(LOADER_GENERIC_ERROR_MSG)};
+const DRAFT_COPY_LABEL = {json.dumps(DRAFT_COPY_LABEL)};
+const DRAFT_COPY_DONE = {json.dumps(DRAFT_COPY_DONE)};
+const DRAFT_COPY_FAILED = {json.dumps(DRAFT_COPY_FAILED)};
 const CRASH_VALID_PARTS = new Set({json.dumps(list(CRASH_NOTE_VALID_PARTS))});
 const CRASH_TRAP_KINDS = new Set({json.dumps(list(CRASH_NOTE_TRAP_KINDS))});
 const CRASH_LOOP_KINDS = new Set(["wasm-oom-or-trap", "stack-overflow"]);
@@ -1050,6 +1062,59 @@ const crashOverlay = (() => {{
     }});
     window.addEventListener("unhandledrejection", (ev) => {{
       recordTrap(classifyTrap(ev && ev.reason, "unhandled-rejection"));
+    }});
+  }}
+  // "Copy unsent draft": here, not in the module, which may run no more.
+  const draftBtn = byId("overlay-draft");
+  if (draftBtn) {{
+    draftBtn.addEventListener("click", () => {{
+      const value = typeof draftBtn.__mrDraft === "string" ? draftBtn.__mrDraft : "";
+      if (!value) return;
+      const onFail = () => {{
+        draftBtn.textContent = DRAFT_COPY_LABEL;
+        const status = byId("overlay-draft-status");
+        const field = byId("overlay-draft-text");
+        if (status) {{
+          status.textContent = DRAFT_COPY_FAILED;
+          status.hidden = false;
+        }}
+        if (field) {{
+          field.value = value;
+          field.hidden = false;
+          try {{
+            field.focus();
+            field.select();
+            // iOS Safari selects nothing of a read-only field on select() alone.
+            field.setSelectionRange(0, field.value.length);
+          }} catch (_) {{}}
+        }}
+      }};
+      try {{
+        const cb = navigator.clipboard;
+        if (!cb || typeof cb.writeText !== "function") {{
+          onFail();
+          return;
+        }}
+        Promise.resolve(cb.writeText(value)).then(
+          () => {{
+            draftBtn.textContent = DRAFT_COPY_DONE;
+            // Copied after a refusal: the failure and the text shown for it go.
+            const status = byId("overlay-draft-status");
+            const field = byId("overlay-draft-text");
+            if (status) {{
+              status.textContent = "";
+              status.hidden = true;
+            }}
+            if (field) {{
+              field.value = "";
+              field.hidden = true;
+            }}
+          }},
+          onFail,
+        );
+      }} catch (_) {{
+        onFail();
+      }}
     }});
   }}
   // Closed public surface (Browser N3 / Nit 1): never expose raw `saveNote`, `showNote`,

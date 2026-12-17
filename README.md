@@ -317,7 +317,32 @@ before the colon of someone in the open room, as long as only one person fits; p
 from the `@` completions always does.
 
 Unsent text stays with its room or thread and is still there after a restart (it is kept
-in the encrypted session store). A reply comes back as its text, without what it answered.
+in the encrypted session store, a second after you stop typing; if the store refuses it,
+you are told, and it is kept and tried again). A crash of the terminal app stores what
+you were writing before it ends; a browser page that stops (a crash, or another tab taking
+over) offers **Copy unsent draft**, which puts what you were writing on the clipboard
+without showing it (and says **Copied**; where the browser refuses, it shows the text,
+selected, for you to copy by hand). A reply comes back as its text, without what it
+answered.
+A message you send stays stored that way until it is in the send queue, which keeps it
+across a restart too (also while you are offline: it goes out once you are back); one that
+could not get there (no session to send it in, as while signing in again; too much
+waiting already while a browser tab is paused; or the message it answers could not be
+fetched) comes back into the composer, above anything written
+since, with the reason. The caption of a big file the browser uploads stays stored the same way until
+the file's message is in the send queue (a page closed meanwhile loses the file, not the
+text: the next start that lists your rooms says which upload did not finish, where, and
+how many did, so you can attach them again), and comes back if you cancel or discard the upload; so does the caption of files
+sent while a big upload is on its way, which wait behind it (it comes back if you take
+them off; a page closed meanwhile has the next start tell of them too). Files sent with
+no session
+to send them in come back the same way; several files sent at once whose sending stops
+part-way (the session ended: you were signed out, or it expired) go as far as they got, and
+you are told how many were not sent, to attach them again. Messages still waiting in the
+send queue from an earlier run go out once the app has caught up, without opening their
+room. Others see that you are typing only while you type: not for text that comes back
+into the composer (a discarded message, the editor's, a draft), nor while you scroll or
+click with a draft waiting.
 To ignore or report someone, use the message menu (`m` or right-click) or Room info (`F4`, `Alt-I`);
 you can manage ignored users under **Settings → Ignored users** (`F2`). Where your room
 permissions allow, the message menu and Room info also let you pin or delete other members'
@@ -423,7 +448,8 @@ The palette (`Ctrl-P`) offers the same while a room warns.
   shown once, in groups of four: **Copy** (`c`), **Save as .txt** (`s`: a file only you
   can read, in the download folder unless you name another place, never over an
   existing file) and **I've saved it**, the only way to close it; until then neither
-  quitting nor the browser's Reload throws it away. While the key is being made, the
+  quitting nor the browser's Reload throws it away (an update started in another tab
+  waits for it too). While the key is being made, the
   first Quit (or Reload) waits and says so, and a second one within a few seconds
   leaves anyway, without the key. If matrix-rat ends some other way before
   **I've saved it** (killed, or a phone that drops the page), its next start says so
@@ -581,7 +607,7 @@ Setting `preset = "vim"` keeps the default keys and adds:
 | `read_receipts`, `read_markers`, `typing_notices` | what others see of you, and what you see of them |
 | `search_history` | `true` (default): once a session, shortly after the start, three months of every room's messages are fetched in the background, so that `Ctrl-G` finds them; it costs data and disk (see Good to know). `false` (or "Search history" in the settings): search finds what was loaded while you used matrix-rat |
 | `notifications` | on or off in the menu; in the file also `"desktop"` or `"terminal"` instead of `"auto"` |
-| `download_dir` | where `s` saves attachments |
+| `download_dir` | where `s` saves attachments. A file appears there under its name only once it is complete; the hidden `.matrix-rat-….part` file it is written into first is removed at the next start if matrix-rat was killed meanwhile |
 | `audio_player` | what plays voice and audio messages in the app (`x`): `"auto"` (default) takes the first of `mpv`, `ffplay`, `pw-play`, `paplay` and `aplay` found on `PATH`; or a command line of your own, such as `"mpv --volume=70"`, to which the file is added at the end (split into words like `$EDITOR`, no shell). It must play the file and end when the sound does. Also **Audio player** in the settings, which says what was found. See Good to know |
 | `audio_speed` | voice and audio playback speed: `"1x"` (default), `"1.25x"`, `"1.5x"` or `"2x"`. Also `X`, clicking the speed on the audio bar, or **Playback speed** in the settings |
 | `audio_recorder` | what records voice messages: `"auto"` (default) takes the first of `parec`, `parecord`, `pw-record`, `ffmpeg` and `arecord` that is on `PATH` and whose sound server is there (PulseAudio's socket, which PipeWire usually answers on too, PipeWire's own, or an ALSA device that records), and offers recording only where a microphone is plausible (ALSA lists a device that records, or `PULSE_SERVER` names a server; with a server named there, only it is recorded from). **Over SSH** `"auto"` offers nothing, as with playing: the microphone would be the far machine's. Or a capture command of your own, to pick a device or to record over SSH all the same, such as `"parec --device=<your microphone> --raw --format=s16le --rate=48000 --channels=1"` or, with PipeWire 1.4 or newer (older ones cannot write to their output), `"pw-record --target=<your microphone> --raw --format=s16 --rate=48000 --channels=1 -"` (split into words like `$EDITOR`, no shell). It must write raw sound (signed 16-bit little-endian, mono, 48 kHz) to its standard output and end on `SIGTERM`. The sound is encoded to Opus by `opusenc` (the package `opus-tools`), else `ffmpeg`; `opusenc` writes its own name and version into the file, as encoders do, which the room can see, and nothing else of your machine is in it. Nothing is run to find all this out. Also **Voice recorder** in the settings, which says what was found |
@@ -743,7 +769,9 @@ There is no command that lists or removes profiles; a profile is its two folders
   one, or a `✕` on the chip of your reaction. It can be on someone else's message too:
   your reaction, or your deletion as a moderator. Until it is dealt with, what you send
   after it in that room waits (`◌ waiting`). On such a message `Enter` tries again and
-  `Del` throws away what did not go out: a discarded edit brings back the text before it,
+  `Del` throws away what did not go out: a discarded message comes back into the composer
+  as you would type it again (an action with `/me`, a notice with `/notice`; nothing of a
+  file, picture, sticker or poll), a discarded edit brings back the text before it,
   a discarded deletion keeps the message (`Del` once more deletes it), a discarded
   reaction is gone. The status line and the menu say which (`Del discard edit`,
   `keep message`, `remove reaction`). What failed because the connection was lost goes
@@ -783,8 +811,11 @@ There is no command that lists or removes profiles; a profile is its two folders
   private folder in `$XDG_RUNTIME_DIR/matrix-rat/` (else under your state folder, and in
   the system's
   temporary folder if neither can be used), and removed
-  afterwards, also when the editor fails; if the editor fails, or leaves something that
-  is not text, the composer stays as it was. Saving an empty file empties the composer.
+  afterwards, also when the editor fails; if it leaves something that is not text, the
+  composer stays as it was. An editor that fails (closing its window makes vim end with
+  an error) after saving text of its own gives that text back into the composer, and says
+  so; one that failed without saving anything new leaves the composer as it was. Saving an
+  empty file empties the composer.
   Names you completed with `@` become plain text (they are sent as such unless completed
   again); a reply or an edit stays one. Messages that arrive meanwhile wait and appear
   when the editor closes; matrix-rat keeps syncing in the background. It works the same
@@ -997,7 +1028,11 @@ There is no command that lists or removes profiles; a profile is its two folders
   while it still records sends nothing. It ends and is kept when you open another room or
   thread, open `$EDITOR`, close the chat, switch to another window or press `Ctrl-Z`; the
   recording then waits in the chat it was begun in. `Esc` (with no popup open, while
-  still recording), logging out and quitting throw it away. At 5 minutes it stops by
+  still recording) and logging out throw it away. Quitting would too, so the first Quit
+  (`Ctrl-Q`) only says so, and a second one within a few seconds leaves anyway. In the
+  browser the update's **Reload** asks the same way, an update started in another tab
+  waits until the voice message is sent or taken off, and closing the tab asks first.
+  At 5 minutes it stops by
   itself and is kept. One plays nothing while recording: a sound that plays (including a
   waiting voice message) is stopped first. A recorder that stops giving sound for 5
   seconds (a microphone unplugged) ends the recording, and it is kept; so does one that

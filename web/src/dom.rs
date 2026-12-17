@@ -133,6 +133,7 @@ pub(crate) fn show_overlay(text: &str, link: Option<(&str, &str)>) {
     show_bar(true);
     set_text("overlay-text", text);
     hide_overlay_crash_note();
+    crate::unsent::hide();
     for id in ["overlay-button", "overlay-secondary"] {
         if let Some(button) = element(id) {
             let _ = button.set_attribute("hidden", "");
@@ -158,6 +159,8 @@ pub(crate) fn show_overlay(text: &str, link: Option<(&str, &str)>) {
 /// The overlay's words and a link that loads the page again.
 pub(crate) fn show_stopped(text: &str) {
     show_overlay(text, Some(("Reload", &address())));
+    // What was being written, if the store may not have it: only behind a button.
+    crate::unsent::offer();
 }
 
 /// Focuses `el` with `{ preventScroll: true }` (falling back to plain `focus()`) so tall
@@ -428,6 +431,7 @@ pub(crate) fn show_two_choices(
 pub(crate) fn hide_overlay() {
     clear_overlay_button_handlers();
     hide_overlay_crash_note();
+    crate::unsent::hide();
     if let Some(overlay) = element("overlay") {
         let _ = overlay.set_attribute("hidden", "");
     }

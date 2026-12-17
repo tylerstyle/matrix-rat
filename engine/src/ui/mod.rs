@@ -6022,7 +6022,7 @@ mod tests {
                 .lines()
                 .last()
                 .unwrap()
-                .contains("Updating when sending is done…"),
+                .contains("Updating when it is safe…"),
             "{after_desk}"
         );
         app.set_key_bar(true);
@@ -6032,7 +6032,7 @@ mod tests {
                 .lines()
                 .last()
                 .unwrap()
-                .contains("Updating when sending is done…"),
+                .contains("Updating when it is safe…"),
             "{after_phone}"
         );
         let after_tiny = render(&mut app, 24, 23);
@@ -6041,7 +6041,7 @@ mod tests {
                 .lines()
                 .last()
                 .unwrap()
-                .contains("Updating after send…"),
+                .contains("Updating soon…"),
             "{after_tiny}"
         );
 

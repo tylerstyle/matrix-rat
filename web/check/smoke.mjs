@@ -7417,6 +7417,15 @@ if (sessionUrl && part("session")) {
     }
   }
 
+  // Something is being written in the first page when it stops; the stopped page
+  // offers to copy it, never showing it.
+  const unsentDraft = "unsent-draft-smoke-c36";
+  secret(unsentDraft);
+  await page.key("3", "Digit3", 51, 1); // Alt-3 focus composer
+  await sleep(100);
+  await page.type(unsentDraft);
+  const unsentTyped = await page.waitText(unsentDraft, 5000);
+
   // One page runs the session: a second page of the origin (the same browser) says so
   // and offers "Use here"; taking over stops the first page, which says so.
   const second = await Page.open("second", sessionUrl, 1280, 800, "dark", page.context);
@@ -7437,6 +7446,45 @@ if (sessionUrl && part("session")) {
   ok("the first page stopped and says so, with Reload and #bar visible",
     !!stopped?.shown && stopped.text.includes("this page stopped") && stopped.linkText === "Reload" &&
     stopped.button === null && stoppedBarShown, stopped?.text ?? "no overlay");
+  const draftOffer = await page.eval(`(() => { const b = document.getElementById('overlay-draft');
+    const r = b.getBoundingClientRect(); const draft = ${JSON.stringify(unsentDraft)};
+    const stored = Object.values(localStorage).concat(Object.values(sessionStorage))
+      .some((value) => String(value).includes(draft));
+    return { shown: !b.hidden, label: b.textContent, at: [r.left + r.width / 2, r.top + r.height / 2],
+      onOverlay: document.getElementById('overlay').textContent.includes(draft), stored }; })()`);
+  await send("Browser.grantPermissions", {
+    permissions: ["clipboardReadWrite", "clipboardSanitizedWrite"],
+    origin: new URL(sessionUrl).origin,
+    browserContextId: page.browserContextId,
+  });
+  await page.eval("navigator.clipboard.writeText('').then(() => true, () => false)");
+  if (draftOffer.shown) await page.click(draftOffer.at[0], draftOffer.at[1]);
+  await sleep(200);
+  const draftCopied = await page.eval("navigator.clipboard.readText().catch(() => '')");
+  const draftLabel = await page.eval("document.getElementById('overlay-draft').textContent");
+  ok("the stopped page offers Copy unsent draft, which copies what was being written without showing or storing it, and says Copied",
+    unsentTyped && draftOffer.shown && draftOffer.label === "Copy unsent draft" && !draftOffer.onOverlay &&
+      !draftOffer.stored && draftCopied === unsentDraft && draftLabel === "Copied",
+    `typed=${unsentTyped}, shown=${draftOffer.shown}, label=${draftOffer.label}, onOverlay=${draftOffer.onOverlay}, ` +
+      `stored=${draftOffer.stored}, copied=${draftCopied === unsentDraft}, after=${draftLabel}`);
+  // Where the browser refuses the copy: it says so, and shows the text selected, for a copy
+  // by hand.
+  await page.eval("navigator.clipboard.writeText = () => Promise.reject(new DOMException('refused', 'NotAllowedError')); true");
+  if (draftOffer.shown) await page.click(draftOffer.at[0], draftOffer.at[1]);
+  await sleep(200);
+  const draftByHand = await page.eval(`(() => { const draft = ${JSON.stringify(unsentDraft)};
+    const status = document.getElementById('overlay-draft-status');
+    const field = document.getElementById('overlay-draft-text'); const r = field.getBoundingClientRect();
+    const stored = Object.values(localStorage).concat(Object.values(sessionStorage))
+      .some((value) => String(value).includes(draft));
+    return { status: status.hidden ? null : status.textContent, shown: !field.hidden && r.height > 0,
+      value: field.value === draft, selected: document.activeElement === field &&
+        field.selectionStart === 0 && field.selectionEnd === draft.length,
+      label: document.getElementById('overlay-draft').textContent, stored }; })()`);
+  ok("a refused copy says Couldn't copy and shows the draft selected, for a copy by hand",
+    draftByHand.status === "Couldn't copy; select the text and copy it by hand" && draftByHand.shown &&
+      draftByHand.value && draftByHand.selected && draftByHand.label === "Copy unsent draft" && !draftByHand.stored,
+    JSON.stringify({ ...draftByHand, value: draftByHand.value }));
   const moved = await second.eval(read);
   if (moved.r?.tokens) secret(moved.r.tokens.access, moved.r.tokens.refresh);
   ok("the session went over as it was: the same device, stores and passphrase",
@@ -7450,6 +7498,14 @@ if (sessionUrl && part("session")) {
   await page.navigate(sessionUrl);
   ok("Reload on the first page, the second gone: the session runs there again",
     (await page.waitFor(synced, "the session back in the first page", 60000)) && (await afterStart(page, "alice")));
+  // The draft written before the stop was stored and came back: it goes, so that what
+  // follows starts with an empty composer.
+  if (await page.waitText(unsentDraft, 5000)) {
+    await page.key("3", "Digit3", 51, 1); // Alt-3 focus composer
+    await sleep(100);
+    await page.key("c", "KeyC", 67, 2); // Ctrl-C clears the composer
+    await sleep(1600);
+  }
 
   // A soft logout's mark (as mark_soft_logout writes it): the next start asks to log in
   // again, and the same device and stores are kept.
@@ -7966,7 +8022,7 @@ if (sessionUrl && part("session")) {
     await page.screenshot("9b-step12-live.png");
 
     // Step 10 (Candidate 3 parts 3, 4, 5, 7):
-    // 1. Draft flushed immediately on visibilitychange(hidden) (< 3 s idle timer) and survives reload.
+    // 1. Draft flushed immediately on visibilitychange(hidden) (before the idle save) and survives reload.
     const openStep12Room = async () => {
       await page.key("k", "KeyK", 75, 2);
       await sleep(100);
@@ -7999,10 +8055,10 @@ if (sessionUrl && part("session")) {
     await afterStart(page, "alice");
     const visRoomReopened = await openStep12Room();
     const visDraftRestored = visRoomReopened && await page.waitText(visDraft, 10000);
-    ok("visibilitychange(hidden) flushes typed draft immediately (survives reload before 3 s idle timer)",
+    ok("visibilitychange(hidden) flushes typed draft immediately (survives reload before the idle save)",
       visDraftRestored, `draft=${visDraft}`);
 
-    // 2. Draft flushed immediately on pagehide (< 3 s idle timer) and survives reload.
+    // 2. Draft flushed immediately on pagehide (before the idle save) and survives reload.
     await page.key("3", "Digit3", 51, 1);
     await sleep(50);
     const phSuffix = "-ph";
@@ -8016,13 +8072,30 @@ if (sessionUrl && part("session")) {
     await afterStart(page, "alice");
     const phRoomReopened = await openStep12Room();
     const phDraftRestored = phRoomReopened && await page.waitText(phDraft, 10000);
-    ok("pagehide flushes typed draft immediately (survives reload before 3 s idle timer)",
+    ok("pagehide flushes typed draft immediately (survives reload before the idle save)",
       phDraftRestored, `draft=${phDraft}`);
+
+    // 2b. A real reload a moment after typing, before the idle save and with no
+    // pause after the page's own beforeunload and pagehide: the draft is still there.
+    await page.key("3", "Digit3", 51, 1);
+    await sleep(50);
+    const reloadSuffix = "-rl";
+    await page.type(reloadSuffix);
+    const reloadDraft = `${phDraft}${reloadSuffix}`;
+    await page.waitText(reloadDraft, 5000);
+    await page.navigate(sessionUrl);
+    await page.waitFor(synced, "synced after a reload right after typing", 60000);
+    await afterStart(page, "alice");
+    const reloadRoomReopened = await openStep12Room();
+    const reloadDraftRestored = reloadRoomReopened && await page.waitText(reloadDraft, 10000);
+    ok("a draft typed a moment before a reload survives it (stored at beforeunload)",
+      reloadDraftRestored, `draft=${reloadDraft}`);
     // Clear the draft so it does not linger.
     await page.key("3", "Digit3", 51, 1);
     await sleep(50);
     await page.key("c", "KeyC", 67, 2);
     await page.waitGone(phDraft, 5000);
+    await sleep(1600);
 
     // 3. Sync nudge on return from background (visibilitychange visible, online, pageshow non-persisted):
     //    leaves a healthy running sync (< 10 s since last response) alone, restarts a stale sync
@@ -8078,6 +8151,9 @@ if (sessionUrl && part("session")) {
       const steadyRoomList = roomList.some((e) => !e.timeout0);
       const encLongPolls = started.filter((e) => e.connId === "encryption" && !e.timeout0).length;
       const allHavePos = started.every((e) => e.hasPos);
+      // Which went without one, for the message: connection, timeout, answered or aborted.
+      const noPos = started.filter((e) => !e.hasPos)
+        .map((e) => `${e.connId ?? "?"}:${e.timeout}:${e.ok ? "ok" : e.aborted ? "ab" : "-"}`).join(",");
       return {
         total: started.length,
         timeout0,
@@ -8088,6 +8164,7 @@ if (sessionUrl && part("session")) {
         steadyRoomList,
         encLongPolls,
         allHavePos,
+        noPos,
       };
     };
     const readSyncPhase = async (phase) => {
@@ -8114,6 +8191,7 @@ if (sessionUrl && part("session")) {
           const timeout = params.get("timeout");
           const entry = {
             phase: state.phase,
+            at: Date.now(),
             timeout,
             timeout0: timeout === "0",
             hasPos: params.has("pos"),
@@ -8159,7 +8237,15 @@ if (sessionUrl && part("session")) {
       };
       return true;
     })()`);
+    // Quiet since the last answer the page saw. A request that starts also follows an
+    // answer on its connection: one to a request made before this watch began, which
+    // the app counts but the watch did not see.
+    const syncQuietFor = `(() => { const s = window.__syncNudge;
+      return Date.now() - Math.max(s.respAt, ...s.log.map((e) => e.at)); })()`;
     let fresh, burst, cooldown, second;
+    let encPos = false;
+    let encPosWait = 0;
+    let encPosSinceLoad = 0;
     try {
       await sleep(2200);
       await page.eval(`window.__syncNudge.phase = "fresh"; true`);
@@ -8174,8 +8260,31 @@ if (sessionUrl && part("session")) {
       fresh = await readSyncPhase("fresh");
 
       await page.eval(`window.__syncNudge.phase = "wait1"; true`);
+      // A restart keeps the `pos` a connection has. After a load the encryption connection's
+      // first request has none, and the server may hold it for its whole long poll (30 s)
+      // when there is nothing to say: until that answer, every restart sends it without one
+      // again, and there is nothing to keep. So the check goes on once that connection's
+      // requests carry a `pos`, counting the quiet time from the answer that gave it.
+      const encPosFrom = Date.now();
+      while (Date.now() - encPosFrom < 45000) {
+        const seen = await page.eval(`(async () => {
+          const s = window.__syncNudge;
+          if (s.pendingParses.length) await Promise.all(s.pendingParses.splice(0));
+          const first = s.log.find((e) => e.connId === "encryption" && e.hasPos);
+          if (!first) return null;
+          s.respAt = Math.max(s.respAt, first.at);
+          return Math.round(performance.now() - (Date.now() - first.at));
+        })()`);
+        if (seen !== null) {
+          encPos = true;
+          encPosSinceLoad = seen;
+          break;
+        }
+        await sleep(250);
+      }
+      encPosWait = Date.now() - encPosFrom;
       for (let i = 0; i < 50; i += 1) {
-        if ((await page.eval("Date.now() - window.__syncNudge.respAt")) >= 11000) break;
+        if ((await page.eval(syncQuietFor)) >= 11000) break;
         await sleep(500);
       }
 
@@ -8206,7 +8315,7 @@ if (sessionUrl && part("session")) {
 
       await page.eval(`window.__syncNudge.phase = "wait2"; true`);
       for (let i = 0; i < 50; i += 1) {
-        if ((await page.eval("Date.now() - window.__syncNudge.respAt")) >= 11000) break;
+        if ((await page.eval(syncQuietFor)) >= 11000) break;
         await sleep(500);
       }
 
@@ -8226,12 +8335,12 @@ if (sessionUrl && part("session")) {
     ok("sync nudge on visibilitychange/online/pageshow restarts stale sync without disturbing fresh sync",
       fresh.recoveryStarts === 0 && fresh.timeout0 === 0 && fresh.abortedInPhase === 0 &&
       burst.recoveryStarts === 1 && burst.selfAborted === 0 && burst.abortedInPhase <= 2 &&
-      burst.steadyRoomList && burst.encLongPolls >= 1 && burst.allHavePos &&
+      encPos && burst.steadyRoomList && burst.encLongPolls >= 1 && burst.allHavePos &&
       cooldown.recoveryStarts === 0 && cooldown.timeout0 === 0 && cooldown.abortedInPhase === 0 &&
       second.recoveryStarts === 1 && second.selfAborted === 0 &&
       second.abortedInPhase >= 1 && second.abortedInPhase <= 2 &&
       second.steadyRoomList && second.encLongPolls >= 1 && second.allHavePos,
-      `fresh(${fmtPhase(fresh)}), burst(${fmtPhase(burst)}, steady=${burst.steadyRoomList}, enc=${burst.encLongPolls}, pos=${burst.allHavePos}), cooldown(${fmtPhase(cooldown)}), second(${fmtPhase(second)}, steady=${second.steadyRoomList}, enc=${second.encLongPolls}, pos=${second.allHavePos})`);
+      `encPos=${encPos} (waited ${encPosWait} ms, ${encPosSinceLoad} ms after the load), fresh(${fmtPhase(fresh)}), burst(${fmtPhase(burst)}, steady=${burst.steadyRoomList}, enc=${burst.encLongPolls}, pos=${burst.allHavePos} [${burst.noPos}]), cooldown(${fmtPhase(cooldown)}), second(${fmtPhase(second)}, steady=${second.steadyRoomList}, enc=${second.encLongPolls}, pos=${second.allHavePos} [${second.noPos}])`);
 
     // Leave & forget Step 12 Check before logging out so the token is still valid, then
     // trigger an unread message in Test Lounge (so BadgeSync goes > 0) and cleanly log
@@ -14383,6 +14492,23 @@ if (sessionUrl && part("voice")) {
         running: recRunning, chip: draftChip, tracks: afterStop?.trackStates,
         msTitle: afterStop?.msTitle, msState: afterStop?.msState,
       }));
+    // A voice message waiting to be sent is lost with the page, so loading
+    // it again (or closing it) asks first; staying keeps the message.
+    const leaveAsked = waitEvent(
+      "Page.javascriptDialogOpening",
+      (d) => d.sessionId === deskPage.sessionId && d.params.type === "beforeunload",
+      8000,
+    ).catch(() => null);
+    deskPage.cmd("Page.reload").catch(() => {});
+    const asked = await leaveAsked;
+    if (asked) await deskPage.cmd("Page.handleJavaScriptDialog", { accept: false }).catch(() => {});
+    const keptAfterAsking = asked
+      ? await deskPage.waitFor((t) => t.includes("Voice message · 0:0"), "the voice message still waits", 5000)
+      : false;
+    ok("voice: a voice message waiting to be sent makes reloading the page ask first, and staying keeps it",
+      !!asked && keptAfterAsking,
+      JSON.stringify({ asked: !!asked, kept: keptAfterAsking }));
+
     const lastGum = afterStop?.gumConstraints?.at(-1) || null;
     const lastMr = afterStop?.mrOptions?.at(-1) || null;
     const rawMicOk = !!lastGum && lastGum.audioType === "object" && !lastGum.hasVideo &&

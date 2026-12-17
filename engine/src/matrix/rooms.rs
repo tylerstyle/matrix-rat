@@ -228,6 +228,13 @@ impl Timelines {
         }
     }
 
+    /// The worker's write fence: the big uploads write nothing to the store while it
+    /// is up.
+    pub(super) fn with_write_fence(mut self, fence: Arc<AtomicBool>) -> Self {
+        self.big_uploads.set_write_fence(fence);
+        self
+    }
+
     pub(super) fn with_bridges(
         mut self,
         bridges: super::bridge::BridgeStates,
@@ -297,7 +304,7 @@ impl Timelines {
     /// threads popup too (which, unlike them, is not bound to the open room), what
     /// commands left running, and the unread marks still to be sent. Nothing of the
     /// session goes on after it: a logout clears its stores right after.
-    pub fn stop(&mut self) {
+    pub async fn stop(&mut self) {
         self.close();
         self.member_fetches.abort_all();
         if let Some(task) = self.thread_lister.take() {
@@ -309,8 +316,10 @@ impl Timelines {
         self.actions.abort_all();
         self.lookups.abort_all();
         self.unread_flags.stop();
+        // Files being sent go no further, and are answered as not sent.
+        self.uploads.stop().await;
         // A big file being sent goes no further: its page keeps it, for another try.
-        self.big_uploads.stop();
+        self.big_uploads.stop().await;
     }
 
     /// Starts `work` among [`Self::actions`], letting go of those that are done.
@@ -604,15 +613,34 @@ impl Timelines {
             .send(MatrixEvent::ActionFailed(format!("{what}: {err:#}")));
     }
 
+    /// A [`MatrixCmd::Send`] whose message cannot reach the send queue: its text goes
+    /// back to the composer. The log only gets what kind of error it was.
+    fn text_not_sent(&self, send: u64, err: &anyhow::Error) {
+        tracing::warn!(why = %logsafe::kind_any(err), "Could not send");
+        let _ = self.events.send(MatrixEvent::TextNotSent {
+            send,
+            reason: format!("Could not send: {err:#}"),
+        });
+    }
+
     /// A [`MatrixCmd::SendFiles`] that could not even start is answered like one whose
     /// first file could not be sent: the files go back to the composer, and the app
-    /// knows that they are not being read.
-    fn files_not_sent(&self, send: u64, err: impl std::fmt::Display) {
+    /// knows that they are not being read. Those that waited their turn are no longer
+    /// noted as waiting.
+    async fn files_not_sent(
+        &self,
+        send: u64,
+        err: impl std::fmt::Display,
+        noted: Option<super::big_upload::SentNotes>,
+    ) {
         tracing::warn!("files could not be sent");
         let _ = self.events.send(MatrixEvent::FilesNotSent {
             send,
             reason: format!("Could not send: {err}"),
         });
+        if let Some(noted) = noted {
+            noted.forget_all().await;
+        }
     }
 
     /// Runs `work` in the background and reports a failure to the user.
@@ -1327,27 +1355,53 @@ impl Timelines {
                 }));
             }
             MatrixCmd::Send {
+                send,
                 room_id,
                 message,
                 reply_to,
             } => {
-                self.with_timeline(&room_id, "Could not send", |timeline| async move {
-                    match reply_to {
-                        Some(event_id) => {
-                            let event_id = EventId::parse(&event_id)
-                                .map_err(|_| anyhow!("invalid event id"))?;
-                            timeline
-                                .send_reply(content_without_relation(&message)?, event_id)
-                                .await
-                                .sdk()?;
+                // Answered either way, also when the session stops it half-way: until
+                // the send queue holds the message, its text is still the draft of its
+                // conversation (`App::draft_not_sent`).
+                let timeline = match self.timeline(&room_id).await {
+                    Ok(timeline) => timeline,
+                    Err(err) => return self.text_not_sent(send, &err),
+                };
+                let answer = super::Owed::new(
+                    self.events.clone(),
+                    MatrixEvent::TextNotSent {
+                        send,
+                        reason: super::STOPPED.to_owned(),
+                    },
+                );
+                self.spawn_action(async move {
+                    let queued = async {
+                        match reply_to {
+                            Some(event_id) => {
+                                let event_id = EventId::parse(&event_id)
+                                    .map_err(|_| anyhow!("invalid event id"))?;
+                                timeline
+                                    .send_reply(content_without_relation(&message)?, event_id)
+                                    .await
+                                    .sdk()?;
+                            }
+                            None => {
+                                timeline.send(content(&message)?.into()).await.sdk()?;
+                            }
                         }
-                        None => {
-                            timeline.send(content(&message)?.into()).await.sdk()?;
+                        anyhow::Ok(())
+                    };
+                    answer.give(match queued.await {
+                        Ok(()) => MatrixEvent::TextQueued(send),
+                        Err(err) => {
+                            tracing::warn!(why = %logsafe::kind_any(&err), "Could not send");
+                            MatrixEvent::TextNotSent {
+                                send,
+                                reason: format!("Could not send: {err:#}"),
+                            }
                         }
-                    }
-                    Ok(())
-                })
-                .await;
+                    });
+                });
             }
             MatrixCmd::Edit {
                 room_id,
@@ -1844,13 +1898,17 @@ impl Timelines {
                 // Awaited here, not in a task of its own: drafts reach the store in
                 // the order they were written, and the one the UI sends right before
                 // `Shutdown` is on disk before the session loop gets to see that.
-                // A failure is only logged; the text is still in the composer.
+                // A failure is told: the UI still has the text, and tries again.
                 let saved = match self.room(&room_id) {
                     Ok(room) => drafts::save(&room, self.thread.as_deref(), text).await,
                     Err(err) => Err(err),
                 };
                 if let Err(err) = saved {
                     tracing::warn!(why = %logsafe::kind_any(&err), "could not save the draft");
+                    let _ = self.events.send(MatrixEvent::DraftNotSaved {
+                        room_id,
+                        thread: self.thread.clone(),
+                    });
                 }
             }
             MatrixCmd::ForgetDrafts { room_id, threads } => {
@@ -2092,14 +2150,21 @@ impl Timelines {
                 files,
                 caption,
                 reply_to,
+                noted,
             } => {
+                // Files that waited their turn: their notes go as they go on, or are
+                // refused.
+                let noted = (!noted.is_empty()).then(|| self.big_uploads.sent_notes(noted));
                 let reply_to = match reply_to.map(EventId::parse).transpose() {
                     Ok(reply_to) => reply_to,
-                    Err(_) => return self.files_not_sent(send, "invalid event id"),
+                    Err(_) => return self.files_not_sent(send, "invalid event id", noted).await,
                 };
                 match self.timeline(&room_id).await {
-                    Ok(timeline) => self.uploads.send(send, timeline, files, caption, reply_to),
-                    Err(err) => self.files_not_sent(send, format!("{err:#}")),
+                    Ok(timeline) => {
+                        self.uploads
+                            .send(send, timeline, files, caption, reply_to, noted);
+                    }
+                    Err(err) => self.files_not_sent(send, format!("{err:#}"), noted).await,
                 }
             }
             MatrixCmd::BigUpload(BigUploadCmd::Start {
@@ -2118,7 +2183,7 @@ impl Timelines {
                         caption,
                         reply_to,
                     };
-                    self.big_uploads.start(start, timeline);
+                    self.big_uploads.start(start, timeline).await;
                 }
                 Err(err) => {
                     tracing::warn!(why = %logsafe::kind_any(&err), "no timeline for a big upload");
@@ -2130,7 +2195,17 @@ impl Timelines {
                 }
             },
             MatrixCmd::BigUpload(BigUploadCmd::Cancel { upload }) => {
-                self.big_uploads.cancel(upload);
+                self.big_uploads.cancel(upload).await;
+            }
+            MatrixCmd::BigUpload(BigUploadCmd::Waiting { room_id, files }) => {
+                self.big_uploads.note_waiting(&room_id, files).await;
+            }
+            MatrixCmd::BigUpload(BigUploadCmd::Forget { uploads }) => {
+                self.big_uploads.forget_waiting(&uploads).await;
+            }
+            MatrixCmd::BigUpload(BigUploadCmd::Told) => self.big_uploads.told().await,
+            MatrixCmd::BigUpload(BigUploadCmd::Keep { uploads }) => {
+                self.big_uploads.keep(&uploads).await;
             }
             _ => {}
         }
@@ -5753,7 +5828,7 @@ mod tests {
             "joined room must send both m.read and m.fully_read: {joined_receipts:?}"
         );
 
-        timelines.stop();
+        timelines.stop().await;
         drop(server);
     }
 
@@ -6142,7 +6217,7 @@ mod tests {
             "joined control room must paginate via /messages"
         );
 
-        timelines.stop();
+        timelines.stop().await;
         drop(server);
     }
 
@@ -6626,7 +6701,7 @@ mod tests {
             std::future::pending::<()>().await;
             Ok(())
         });
-        timelines.stop();
+        timelines.stop().await;
         let outcome = tokio::time::timeout(Duration::from_secs(10), released)
             .await
             .expect("the work was given up");
@@ -6666,7 +6741,7 @@ mod tests {
             waited < Duration::from_secs(2),
             "waited too long: {waited:?}"
         );
-        timelines.stop();
+        timelines.stop().await;
     }
 
     #[test]
@@ -6973,6 +7048,7 @@ mod tests {
             false,
         );
         handle.send(MatrixCmd::Send {
+            send: 0,
             room_id: room_id.clone(),
             message: outgoing,
             reply_to: None,
@@ -7208,6 +7284,7 @@ mod tests {
             generation: 1,
         });
         handle.send(MatrixCmd::Send {
+            send: 0,
             room_id: room_id.clone(),
             message: crate::format::parse(&text),
             reply_to: None,
@@ -7405,6 +7482,7 @@ mod tests {
             generation: 1,
         });
         handle.send(MatrixCmd::Send {
+            send: 0,
             room_id: room_id.clone(),
             message: crate::format::parse(&ours),
             reply_to: None,
@@ -7861,6 +7939,501 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// Files whose send the session stops before the first is in the send queue (here
+    /// it waits for the server's upload limit, which never comes) are answered as not
+    /// sent, so that they and their caption go back to the composer. Before, the answer
+    /// never came: the files were neither sent nor given back.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn files_stopped_before_the_send_queue_has_them_are_answered_as_not_sent() {
+        use crate::matrix::left::LeftRooms;
+        use crate::matrix::spaces::fake;
+        use crate::matrix::{MatrixCmd, MatrixEvent};
+
+        const ROOM: &str = "!stopped:localhost";
+        let server = fake::Server::answering(
+            serde_json::json!({ "join": { ROOM: fake::joined(false, vec![]) } }),
+            Box::new(|request| {
+                request
+                    .path
+                    .ends_with("/media/config")
+                    .then_some(fake::Reply::Never)
+            }),
+        )
+        .await;
+        let client = fake_client_with_cache(&server.url).await;
+        let (mut timelines, mut events, _watches) =
+            live_timelines_of(client.clone(), &LeftRooms::default());
+        timelines
+            .handle(MatrixCmd::OpenRoom {
+                room_id: ROOM.to_owned(),
+                generation: 1,
+            })
+            .await;
+        timeline_where(&mut events, ROOM, 1, |_| true).await;
+        let scratch = crate::upload::tests::Scratch::new("stopped-files");
+        let path = scratch.file("notes.txt", b"notes");
+        timelines
+            .handle(MatrixCmd::SendFiles {
+                send: 4,
+                room_id: ROOM.to_owned(),
+                files: vec![path.into()],
+                caption: Some(crate::format::parse("the caption")),
+                reply_to: None,
+                noted: Vec::new(),
+            })
+            .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // The session ends (stopped, as after a logout: the timelines stay until the
+        // worker lets go of them).
+        timelines.stop().await;
+        let answer = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match events.recv().await {
+                    Some(MatrixEvent::FilesNotSent { send, reason }) => return (send, reason),
+                    Some(MatrixEvent::FilesSent(_)) => panic!("the files were not sent"),
+                    Some(_) => {}
+                    None => panic!("no answer"),
+                }
+            }
+        })
+        .await
+        .expect("files stopped half-way are answered");
+        drop(timelines);
+        assert_eq!(answer.0, 4);
+        assert_eq!(answer.1, "The connection stopped before it was sent");
+    }
+
+    /// Files whose send the session stops after the first, with the caption, is in the
+    /// send queue: the files not reached yet are answered as not sent, from the second
+    /// on, so that they wait in the composer again. Before, the answer said that all of
+    /// them were sent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn files_stopped_after_the_first_is_queued_are_answered_as_partly_sent() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        use crate::matrix::left::LeftRooms;
+        use crate::matrix::spaces::fake;
+        use crate::matrix::{MatrixCmd, MatrixEvent};
+
+        const ROOM: &str = "!partly:localhost";
+        let server = fake::Server::start(
+            serde_json::json!({ "join": { ROOM: fake::joined(false, vec![]) } }),
+        )
+        .await;
+        let client = fake_client_with_cache(&server.url).await;
+        let (mut timelines, mut events, _watches) =
+            live_timelines_of(client.clone(), &LeftRooms::default());
+        // The second file is made ready only once the test lets it: the session ends
+        // while it waits.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let made = Arc::new(AtomicUsize::new(0));
+        timelines.uploads.prepare_with(Arc::new({
+            let made = Arc::clone(&made);
+            move |file, limit| {
+                if made.fetch_add(1, Ordering::SeqCst) == 1 {
+                    let _ = held.lock().unwrap().recv();
+                }
+                super::super::upload::ready(file, limit)
+            }
+        }));
+        timelines
+            .handle(MatrixCmd::OpenRoom {
+                room_id: ROOM.to_owned(),
+                generation: 1,
+            })
+            .await;
+        timeline_where(&mut events, ROOM, 1, |_| true).await;
+        let scratch = crate::upload::tests::Scratch::new("partly-sent");
+        let files = ["one.txt", "two.txt", "three.txt"]
+            .into_iter()
+            .map(|name| scratch.file(name, name.as_bytes()).into())
+            .collect();
+        timelines
+            .handle(MatrixCmd::SendFiles {
+                send: 5,
+                room_id: ROOM.to_owned(),
+                files,
+                caption: Some(crate::format::parse("the caption")),
+                reply_to: None,
+                noted: Vec::new(),
+            })
+            .await;
+        // The first is in the send queue once the second is being made ready.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while made.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the second file is made ready");
+        // The session ends (stopped, as after a logout).
+        timelines.stop().await;
+        let answer = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match events.recv().await {
+                    Some(MatrixEvent::FilesPartlySent { send, from, reason }) => {
+                        return (send, from, reason);
+                    }
+                    Some(MatrixEvent::FilesSent(_)) => panic!("not all of them were sent"),
+                    Some(MatrixEvent::FilesNotSent { .. }) => panic!("the first was sent"),
+                    Some(_) => {}
+                    None => panic!("no answer"),
+                }
+            }
+        })
+        .await
+        .expect("files stopped part-way are answered");
+        drop(timelines);
+        let _ = release.send(());
+        assert_eq!(
+            answer,
+            (5, 1, "The connection stopped before it was sent".to_owned())
+        );
+    }
+
+    /// Files that waited their turn behind a big upload, and now go on as a send, stay
+    /// noted as waiting until each reaches the send queue: the worker forgets each note
+    /// as its file gets there, and those left when the session ends meanwhile (the app
+    /// is told of those not sent; what it would say back reaches a worker that has left
+    /// the session). The next start tells of none of them: not the file that went, nor
+    /// those the app told of. A file still waiting stays noted. Before, the notes were
+    /// the app's to forget, too late at the end of a session: the next start told every
+    /// file of the send as not sent, the one that went too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn files_that_waited_their_turn_are_not_told_as_not_sent_after_the_session_ends() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        use crate::matrix::big_upload::{WaitingFile, take_interrupted};
+        use crate::matrix::left::LeftRooms;
+        use crate::matrix::spaces::fake;
+        use crate::matrix::{MatrixCmd, MatrixEvent};
+
+        const ROOM: &str = "!waited:localhost";
+        let server = fake::Server::start(
+            serde_json::json!({ "join": { ROOM: fake::joined(false, vec![]) } }),
+        )
+        .await;
+        let client = fake_client_with_cache(&server.url).await;
+        let (mut timelines, mut events, _watches) =
+            live_timelines_of(client.clone(), &LeftRooms::default());
+        // The second file is made ready only once the test lets it: the session ends
+        // while it waits.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let made = Arc::new(AtomicUsize::new(0));
+        timelines.uploads.prepare_with(Arc::new({
+            let made = Arc::clone(&made);
+            move |file, limit| {
+                if made.fetch_add(1, Ordering::SeqCst) == 1 {
+                    let _ = held.lock().unwrap().recv();
+                }
+                super::super::upload::ready(file, limit)
+            }
+        }));
+        timelines
+            .handle(MatrixCmd::OpenRoom {
+                room_id: ROOM.to_owned(),
+                generation: 1,
+            })
+            .await;
+        timeline_where(&mut events, ROOM, 1, |_| true).await;
+        let names = ["one.txt", "two.txt", "three.txt", "later.txt"];
+        let waiting = names
+            .iter()
+            .zip(101..)
+            .map(|(name, upload)| WaitingFile {
+                upload,
+                name: (*name).to_owned(),
+                size: 3,
+            })
+            .collect();
+        timelines.big_uploads.note_waiting(ROOM, waiting).await;
+        let noted = |timelines: &super::Timelines| -> Vec<String> {
+            timelines
+                .big_uploads
+                .noted()
+                .into_iter()
+                .map(|(_, name)| name)
+                .collect()
+        };
+        assert_eq!(noted(&timelines), names);
+        let scratch = crate::upload::tests::Scratch::new("waited");
+        let files = names[..3]
+            .iter()
+            .map(|name| scratch.file(name, name.as_bytes()).into())
+            .collect();
+        timelines
+            .handle(MatrixCmd::SendFiles {
+                send: 6,
+                room_id: ROOM.to_owned(),
+                files,
+                caption: None,
+                reply_to: None,
+                noted: vec![101, 102, 103],
+            })
+            .await;
+        // The first is in the send queue once the second is being made ready: no longer
+        // noted as waiting.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while made.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the second file is made ready");
+        assert_eq!(noted(&timelines), ["two.txt", "three.txt", "later.txt"]);
+        // The session ends (stopped, as after a soft logout, which keeps the store).
+        timelines.stop().await;
+        let answer = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match events.recv().await {
+                    Some(MatrixEvent::FilesPartlySent { send, from, .. }) => return (send, from),
+                    Some(MatrixEvent::FilesSent(_)) => panic!("not all of them were sent"),
+                    Some(MatrixEvent::FilesNotSent { .. }) => panic!("the first was sent"),
+                    Some(_) => {}
+                    None => panic!("no answer"),
+                }
+            }
+        })
+        .await
+        .expect("files stopped part-way are answered");
+        assert_eq!(answer, (6, 1));
+        drop(timelines);
+        let _ = release.send(());
+        let told: Vec<String> = take_interrupted(&client, &AtomicBool::default())
+            .await
+            .0
+            .into_iter()
+            .map(|cut| cut.name)
+            .collect();
+        assert_eq!(told, ["later.txt"]);
+    }
+
+    /// A big upload under way is noted in the store of the login, so that one a
+    /// closed or killed page cut off is told of at the next start, once. One sent, or
+    /// put away by the user, is not; one that failed stays noted until it is put away.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_big_upload_cut_off_is_told_at_the_next_start_once() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU8, Ordering};
+
+        use crate::files::PickedFile;
+        use crate::matrix::big_upload::take_interrupted;
+        use crate::matrix::left::LeftRooms;
+        use crate::matrix::spaces::fake;
+        use crate::matrix::{BigUploadCmd, BigUploadState, MatrixCmd, MatrixEvent};
+
+        const ROOM: &str = "!big:localhost";
+        // How the server takes the file: 0 takes it, 1 never answers, 2 refuses it.
+        let taking = Arc::new(AtomicU8::new(0));
+        let server = fake::Server::answering(
+            serde_json::json!({ "join": { ROOM: fake::joined(false, vec![]) } }),
+            Box::new({
+                let taking = Arc::clone(&taking);
+                move |request| {
+                    let path = request.path.as_str();
+                    if request.method == "GET" && path.contains("/state/m.room.encryption") {
+                        return Some(fake::Reply::Status(
+                            404,
+                            serde_json::json!({ "errcode": "M_NOT_FOUND", "error": "no" })
+                                .to_string(),
+                        ));
+                    }
+                    if path.ends_with("/media/config") {
+                        return Some(fake::Reply::Json(
+                            serde_json::json!({ "m.upload.size": 1_000_000 }).to_string(),
+                        ));
+                    }
+                    if request.method != "POST" || !path.ends_with("/media/v3/upload") {
+                        return None;
+                    }
+                    Some(match taking.load(Ordering::SeqCst) {
+                        0 => fake::Reply::Json(
+                            serde_json::json!({ "content_uri": "mxc://localhost/big" }).to_string(),
+                        ),
+                        1 => fake::Reply::Never,
+                        _ => fake::Reply::Status(
+                            403,
+                            serde_json::json!({ "errcode": "M_FORBIDDEN", "error": "no" })
+                                .to_string(),
+                        ),
+                    })
+                }
+            }),
+        )
+        .await;
+        let client = fake_client_with_cache(&server.url).await;
+        let (mut timelines, mut events, _watches) =
+            live_timelines_of(client.clone(), &LeftRooms::default());
+        timelines
+            .handle(MatrixCmd::OpenRoom {
+                room_id: ROOM.to_owned(),
+                generation: 1,
+            })
+            .await;
+        timeline_where(&mut events, ROOM, 1, |_| true).await;
+        let start = |upload: u64, name: &str| {
+            MatrixCmd::BigUpload(BigUploadCmd::Start {
+                upload,
+                attempt: 1,
+                room_id: ROOM.to_owned(),
+                file: PickedFile::from_bytes(name, "application/pdf", vec![7; 1000]),
+                caption: None,
+                reply_to: None,
+            })
+        };
+        // Waits for upload `upload` to be where `at` says.
+        async fn until(
+            events: &mut tokio::sync::mpsc::UnboundedReceiver<MatrixEvent>,
+            upload: u64,
+            at: impl Fn(&BigUploadState) -> bool,
+        ) {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    match events.recv().await {
+                        Some(MatrixEvent::BigUpload(update))
+                            if update.upload == upload && at(&update.state) =>
+                        {
+                            return;
+                        }
+                        Some(_) => {}
+                        None => panic!("no answer"),
+                    }
+                }
+            })
+            .await
+            .expect("the upload gets there");
+        }
+
+        // Sent.
+        timelines.handle(start(1, "one.pdf")).await;
+        until(&mut events, 1, |state| *state == BigUploadState::Sent).await;
+        // Refused by the server, and not put away.
+        taking.store(2, Ordering::SeqCst);
+        timelines.handle(start(2, "two.pdf")).await;
+        until(&mut events, 2, |state| {
+            matches!(state, BigUploadState::Failed(_))
+        })
+        .await;
+        // On its way, and cancelled.
+        taking.store(1, Ordering::SeqCst);
+        timelines.handle(start(3, "three.pdf")).await;
+        until(&mut events, 3, |state| {
+            matches!(state, BigUploadState::Uploading { .. })
+        })
+        .await;
+        timelines
+            .handle(MatrixCmd::BigUpload(BigUploadCmd::Cancel { upload: 3 }))
+            .await;
+        // Refused, then put away by the user (the app cancels it).
+        taking.store(2, Ordering::SeqCst);
+        timelines.handle(start(5, "five.pdf")).await;
+        until(&mut events, 5, |state| {
+            matches!(state, BigUploadState::Failed(_))
+        })
+        .await;
+        timelines
+            .handle(MatrixCmd::BigUpload(BigUploadCmd::Cancel { upload: 5 }))
+            .await;
+        // On its way when the session ends.
+        taking.store(1, Ordering::SeqCst);
+        timelines.handle(start(4, "four.pdf")).await;
+        until(&mut events, 4, |state| {
+            matches!(state, BigUploadState::Uploading { .. })
+        })
+        .await;
+        drop(timelines);
+
+        // The next start: what did not go, by room, name and size.
+        let (told, more) =
+            take_interrupted(&client, &std::sync::atomic::AtomicBool::default()).await;
+        assert_eq!(more, 0);
+        assert_eq!(
+            told.iter()
+                .map(|cut| (cut.room_id.as_str(), cut.name.as_str(), cut.size))
+                .collect::<Vec<_>>(),
+            [(ROOM, "two.pdf", 1000), (ROOM, "four.pdf", 1000)]
+        );
+        // Once the app has told of them, nothing more.
+        let (answers, _) = tokio::sync::mpsc::unbounded_channel();
+        crate::matrix::big_upload::BigUploads::new(client.clone(), answers)
+            .told()
+            .await;
+        assert!(
+            take_interrupted(&client, &std::sync::atomic::AtomicBool::default())
+                .await
+                .0
+                .is_empty()
+        );
+    }
+
+    /// A big upload is noted as under way before the worker takes its next command (a
+    /// cancel, say), under its file's own name only: one thread, so the upload's task
+    /// has not run yet when that is looked at. Before, its task noted it, which could
+    /// come after the cancel had removed the note, and the note stayed.
+    #[tokio::test]
+    async fn a_big_upload_is_noted_under_a_clean_name_before_it_starts() {
+        use crate::files::PickedFile;
+        use crate::matrix::left::LeftRooms;
+        use crate::matrix::spaces::fake;
+        use crate::matrix::{BigUploadCmd, MatrixCmd};
+
+        const ROOM: &str = "!noted:localhost";
+        let server = fake::Server::answering(
+            serde_json::json!({ "join": { ROOM: fake::joined(false, vec![]) } }),
+            Box::new(|request| {
+                let path = request.path.as_str();
+                if request.method == "GET" && path.contains("/state/m.room.encryption") {
+                    return Some(fake::Reply::Status(
+                        404,
+                        serde_json::json!({ "errcode": "M_NOT_FOUND", "error": "no" }).to_string(),
+                    ));
+                }
+                if path.ends_with("/media/config") {
+                    return Some(fake::Reply::Json(
+                        serde_json::json!({ "m.upload.size": 1_000_000 }).to_string(),
+                    ));
+                }
+                (request.method == "POST" && path.ends_with("/media/v3/upload"))
+                    .then_some(fake::Reply::Never)
+            }),
+        )
+        .await;
+        let client = fake_client_with_cache(&server.url).await;
+        let (mut timelines, mut events, _watches) =
+            live_timelines_of(client.clone(), &LeftRooms::default());
+        timelines
+            .handle(MatrixCmd::OpenRoom {
+                room_id: ROOM.to_owned(),
+                generation: 1,
+            })
+            .await;
+        timeline_where(&mut events, ROOM, 1, |_| true).await;
+        timelines
+            .handle(MatrixCmd::BigUpload(BigUploadCmd::Start {
+                upload: 1,
+                attempt: 1,
+                room_id: ROOM.to_owned(),
+                file: PickedFile::from_bytes(
+                    "../../dir/clip\u{7}.pdf",
+                    "application/pdf",
+                    vec![7; 1000],
+                ),
+                caption: None,
+                reply_to: None,
+            }))
+            .await;
+        assert_eq!(timelines.big_uploads.noted(), [(1, "clip.pdf".to_owned())]);
+        timelines
+            .handle(MatrixCmd::BigUpload(BigUploadCmd::Cancel { upload: 1 }))
+            .await;
+        assert!(timelines.big_uploads.noted().is_empty());
+        timelines.stop().await;
+    }
+
     /// A file on its way shows in the room at once as ours and being sent, with how much
     /// of it has gone (what the line under it is made from), and nothing of its message
     /// goes out before the file is up. The stand-in server takes the upload and never
@@ -7921,6 +8494,7 @@ mod tests {
                 files: vec![path.into()],
                 caption: None,
                 reply_to: None,
+                noted: Vec::new(),
             })
             .await;
         let is_ours =
@@ -8556,6 +9130,7 @@ mod tests {
             // Alice sends a message.
             let body = format!("extras test message {tag}");
             alice.handle.send(MatrixCmd::Send {
+                send: 0,
                 room_id: room_id.clone(),
                 message: crate::format::Outgoing::Text {
                     plain: body.clone(),
@@ -8946,6 +9521,7 @@ mod tests {
             // Phase 3: alice2 sends a follow-up message; the send queue must not be wedged.
             timelines
                 .handle(MatrixCmd::Send {
+                    send: 0,
                     room_id: room_id.to_string(),
                     message: crate::format::Outgoing::Text {
                         plain: "after dup reaction".to_owned(),
@@ -9085,7 +9661,7 @@ mod tests {
         let running2 = crate::rt::spawn(std::future::pending::<()>());
         let running2_handle = running2.abort_handle();
         timelines.edit_history = Some(running2);
-        timelines.stop();
+        timelines.stop().await;
         assert!(timelines.edit_history.is_none());
         tokio::time::timeout(Duration::from_secs(5), async {
             while !running2_handle.is_finished() {
@@ -9197,6 +9773,7 @@ mod tests {
             // Alice sends the original message and edits it three times.
             let orig_body = format!("v0 original {tag}");
             alice.handle.send(MatrixCmd::Send {
+                send: 0,
                 room_id: room_id.clone(),
                 message: crate::format::Outgoing::Text {
                     plain: orig_body.clone(),

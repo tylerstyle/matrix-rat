@@ -922,18 +922,11 @@ impl Shell {
         self.ask_frame();
     }
 
-    /// A send was handed to the worker and not answered yet: leaving the page now
-    /// would lose it, so the browser asks first (`beforeunload`).
-    pub(crate) fn sends_out(&self) -> bool {
-        self.app.try_borrow().is_ok_and(|app| app.sends_out())
-    }
-
-    /// A recovery key is shown, waits to be, or is being made: leaving the page now
-    /// would lose it, so the browser asks first (`beforeunload`), as for a send.
-    pub(crate) fn recovery_at_stake(&self) -> bool {
-        self.app
-            .try_borrow()
-            .is_ok_and(|app| app.recovery_at_stake())
+    /// Leaving the page now would lose something (`App::reload_held`: a send on its
+    /// way, a recovery key, a voice message recorded here, an archive being made), so
+    /// the browser asks first (`beforeunload`).
+    pub(crate) fn reload_held(&self) -> bool {
+        self.app.try_borrow().is_ok_and(|app| app.reload_held())
     }
 
     /// Whether nothing more is to be done: the app quit, or the module stopped.
@@ -1778,6 +1771,9 @@ impl Shell {
 
     /// Tears down session-owned DOM and media resources when a session ends.
     fn on_session_ended(self: &Rc<Self>) {
+        // What was being written belonged to the session too: a page that stops before
+        // the next look at the composer (`settle`) offers none of it.
+        crate::unsent::mirror("");
         // Sound, video, and any active recording belonged to the session.
         self.stop_audio(false);
         self.close_video(false);
@@ -2108,6 +2104,8 @@ impl Shell {
             let scheme_colors = (theme_update.is_none() && self.scheme_changed.replace(false))
                 .then(|| app.page_colors());
             let next_text_size = app.text_size();
+            // For the stopped page's "Copy unsent draft".
+            crate::unsent::mirror(app.composer_text());
             let text_size_update = (self.text_size.get() != next_text_size).then(|| {
                 self.text_size.set(next_text_size);
                 next_text_size
@@ -2115,7 +2113,7 @@ impl Shell {
             (
                 app.take_dirty(),
                 deadline,
-                app.sends_out(),
+                app.reload_held(),
                 theme_update,
                 scheme_colors,
                 text_size_update,
@@ -2130,7 +2128,8 @@ impl Shell {
             dom::apply_text_size(px);
             dom::dispatch_resize();
         }
-        // An update waits while something is being sent.
+        // An update waits while something is being sent, or anything else a reload
+        // would lose (also one that another tab's Reload started).
         service_worker::sending(sending);
         if dirty {
             self.ask_frame();

@@ -464,6 +464,12 @@ impl App {
         self.composer_view.first_row
     }
 
+    /// What is in the composer now: for the browser's stopped page, which offers to copy
+    /// it (a draft is stored only after a pause in typing).
+    pub fn composer_text(&self) -> &str {
+        self.composer.text()
+    }
+
     /// Tells the engine whether the browser reports a coarse primary pointer (phone/tablet):
     /// the video player's cap and what it downloads of one file go by it. Separate from [`Self::set_key_bar`] so forcing the key bar on desktop does not
     /// add phone-only menu items such as Paste.

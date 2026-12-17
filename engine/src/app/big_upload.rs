@@ -18,14 +18,23 @@
 //! an earlier attempt or another session says is dropped. A reload loses the file, and the
 //! failure says to attach it again.
 
+use std::collections::HashMap;
+
 use super::App;
 use super::attach::Scope;
+use super::drafts::Hand;
 use crate::files::{PickedFile, Source};
 use crate::format::Outgoing;
 use crate::images::human_size;
-use crate::matrix::{BigUploadCmd, BigUploadState, BigUploadUpdate, MatrixCmd};
+use crate::matrix::{
+    BigUploadCmd, BigUploadState, BigUploadUpdate, Interrupted, MatrixCmd, WaitingFile,
+};
 use crate::model::{LocalUpload, Message, OWN_NAME, SendState};
 use crate::upload::Chosen;
+
+/// The worker notes a file waiting behind an upload under this number and up: the
+/// uploads' own numbers count from 1, and stay far below.
+const WAITING_FILE: u64 = 1 << 62;
 
 /// What a failure adds: how to try again, and what a reload does.
 const AGAIN: &str = "try again while this page is open; after a reload, attach the file again";
@@ -56,7 +65,6 @@ pub(super) struct DeferredSend {
     pub(super) date: jiff::civil::Date,
     pub(super) sent_at: Option<u64>,
     pub(super) files: Vec<DeferredFile>,
-    pub(super) text: String,
     pub(super) caption: Option<Outgoing>,
     pub(super) reply_to: Option<String>,
 }
@@ -147,6 +155,19 @@ pub(crate) struct BigUploads {
     next_deferred: u64,
     /// Monotonic pick-order sequence across both `BigUpload` and `DeferredFile` stand-ins.
     order: u64,
+    /// Uploads a closed or killed page cut off, as the worker found them noted at the
+    /// start: told once the rooms are listed.
+    interrupted: Vec<Interrupted>,
+    /// How many more there were, past those the worker noted.
+    interrupted_more: usize,
+    /// Files that waited behind a big upload and went to the worker: the numbers they
+    /// are noted under, by send, until it answers (`App::on_big_upload_send_finished`).
+    /// The worker forgets those notes itself; these stay kept on resume until then
+    /// (`App::renote_big_uploads`).
+    dispatched: HashMap<u64, Vec<u64>>,
+    /// The uploads a page cut off were told of in this session: the worker is told so
+    /// again on every resume (`App::renote_big_uploads`), as it may have dropped the word.
+    told: bool,
 }
 
 /// Hand-written: names, captions and rooms stay out of logs; counts say enough.
@@ -156,6 +177,10 @@ impl std::fmt::Debug for BigUploads {
             .field("list", &self.list)
             .field("deferred", &self.deferred)
             .field("next", &self.next)
+            .field(
+                "interrupted",
+                &self.interrupted.len().saturating_add(self.interrupted_more),
+            )
             .finish()
     }
 }
@@ -165,6 +190,30 @@ impl BigUploads {
     pub(super) fn clear(&mut self) {
         self.list.clear();
         self.deferred.clear();
+        // Those of the session that ended, not told yet, are not the next one's.
+        self.interrupted.clear();
+        self.interrupted_more = 0;
+        self.dispatched.clear();
+        self.told = false;
+    }
+
+    /// The files of `send` go to the worker: the numbers of their notes as waiting, in
+    /// their order, which the worker forgets as each goes on (`MatrixCmd::SendFiles`'s
+    /// `noted`). Until it answers they are kept on resume.
+    pub(super) fn noted_until_answered(&mut self, send: &DeferredSend) -> Vec<u64> {
+        let noted: Vec<u64> = send
+            .files
+            .iter()
+            .map(|file| WAITING_FILE + file.id)
+            .collect();
+        self.dispatched.insert(send.send_id, noted.clone());
+        noted
+    }
+
+    /// Any big upload, or file behind one, was handled in this session or an earlier one
+    /// of this page: the worker may have notes of it.
+    fn ever_noted(&self) -> bool {
+        self.next > 0 || self.next_deferred > 0
     }
 
     /// Some upload is still on its way (queued, encrypting, or uploading): leaving the
@@ -244,6 +293,8 @@ struct BigUpload {
     /// finish queuing before this upload starts (`H3-2`).
     wait_for_send: Option<u64>,
     phase: Phase,
+    /// Noted in the worker as waiting its turn (`BigUploadCmd::Waiting`).
+    noted: bool,
 }
 
 /// Hand-written: the room, the name and the caption are the user's.
@@ -421,6 +472,7 @@ impl App {
             sent_at,
             wait_for_send,
             phase: Phase::Queued,
+            noted: false,
         };
         self.big_uploads.list.push(upload);
         Some(id)
@@ -451,6 +503,7 @@ impl App {
 
     /// Registers a deferred in-memory `SendFiles` run that waits behind `after_upload`
     /// with visible, cancellable `"◌ waiting"` stand-ins (`H3-2`, `uploads N1`, `N3`).
+    /// Its caption's text is held as the draft (`Hand::Files(send_id)`) by the caller.
     #[expect(
         clippy::too_many_arguments,
         reason = "mirrors send_attachments payload fields for deferred dispatch"
@@ -462,7 +515,6 @@ impl App {
         scope: &Scope,
         files: Vec<Chosen>,
         outgoing: Vec<crate::matrix::OutgoingFile>,
-        text: String,
         caption: Option<Outgoing>,
         reply_to: Option<String>,
     ) {
@@ -508,10 +560,135 @@ impl App {
             date: self.date_clock.day_of(&now),
             sent_at,
             files: entries,
-            text,
             caption,
             reply_to,
         });
+        // Each is noted as under way: a page closed before they go has them told at the
+        // next start.
+        if let Some(send) = self.big_uploads.deferred.last() {
+            let files = send
+                .files
+                .iter()
+                .map(|file| WaitingFile {
+                    upload: WAITING_FILE + file.id,
+                    name: file.chosen.name.clone(),
+                    size: file.chosen.size,
+                })
+                .collect();
+            self.note_waiting(scope, files);
+        }
+    }
+
+    /// Notes `files` of `scope`, waiting their turn, as under way in the worker, for the
+    /// next start to tell of if the page closes first.
+    fn note_waiting(&self, scope: &Scope, files: Vec<WaitingFile>) {
+        if !files.is_empty() {
+            self.send_matrix(MatrixCmd::BigUpload(BigUploadCmd::Waiting {
+                room_id: scope.0.clone(),
+                files,
+            }));
+        }
+    }
+
+    /// The files of a deferred send are put away, not sent: no longer noted as waiting.
+    pub(super) fn forget_waiting_files(&self, send: &DeferredSend) {
+        self.forget_waiting(
+            send.files
+                .iter()
+                .map(|file| WAITING_FILE + file.id)
+                .collect(),
+        );
+    }
+
+    /// `uploads` (uploads' numbers, or waiting files') are no longer noted as waiting.
+    fn forget_waiting(&self, uploads: Vec<u64>) {
+        if !uploads.is_empty() {
+            self.send_matrix(MatrixCmd::BigUpload(BigUploadCmd::Forget { uploads }));
+        }
+    }
+
+    /// Uploads that wait their turn are noted as under way, once each (the worker notes
+    /// the one that starts as it starts): one command for each conversation.
+    pub(super) fn note_queued_uploads(&mut self) {
+        let mut noting: Vec<(Scope, Vec<WaitingFile>)> = Vec::new();
+        for upload in &mut self.big_uploads.list {
+            if upload.phase == Phase::Queued && !upload.noted {
+                upload.noted = true;
+                let file = WaitingFile {
+                    upload: upload.id,
+                    name: upload.name.clone(),
+                    size: upload.size,
+                };
+                match noting.iter_mut().find(|(scope, _)| *scope == upload.scope) {
+                    Some((_, files)) => files.push(file),
+                    None => noting.push((upload.scope.clone(), vec![file])),
+                }
+            }
+        }
+        for (scope, files) in noting {
+            self.note_waiting(&scope, files);
+        }
+    }
+
+    /// After a pause of the worker, which holds only so many commands meanwhile and
+    /// drops what the app says of big uploads past them: says it again in full. The
+    /// uploads a page cut off, once told of, are said to be told again (the worker keeps
+    /// them until then, and a page closed later would have them told twice). Uploads and
+    /// files waiting their turn are noted again, only what the app still has stays noted
+    /// (`BigUploadCmd::Keep`), and a cancel not answered yet is asked again (one answer is
+    /// taken; a second finds the upload gone).
+    pub(super) fn renote_big_uploads(&self) {
+        // Saying it twice does no harm: what a start finds cut off is new, and comes with
+        // its own word to tell (`on_big_uploads_interrupted`), which this waits for again.
+        if self.big_uploads.told {
+            self.send_matrix(MatrixCmd::BigUpload(BigUploadCmd::Told));
+        }
+        if !self.big_uploads.ever_noted() {
+            return;
+        }
+        let mut keep = Vec::new();
+        let mut noting: Vec<(Scope, Vec<WaitingFile>)> = Vec::new();
+        let mut cancels = Vec::new();
+        let mut note = |scope: &Scope, file: WaitingFile| match noting
+            .iter_mut()
+            .find(|(noted, _)| noted == scope)
+        {
+            Some((_, files)) => files.push(file),
+            None => noting.push((scope.clone(), vec![file])),
+        };
+        for upload in &self.big_uploads.list {
+            keep.push(upload.id);
+            if upload.phase == Phase::Queued && upload.noted {
+                let file = WaitingFile {
+                    upload: upload.id,
+                    name: upload.name.clone(),
+                    size: upload.size,
+                };
+                note(&upload.scope, file);
+            }
+            if upload.phase == Phase::Cancelling {
+                cancels.push(upload.id);
+            }
+        }
+        for send in &self.big_uploads.deferred {
+            for file in &send.files {
+                keep.push(WAITING_FILE + file.id);
+                let waiting = WaitingFile {
+                    upload: WAITING_FILE + file.id,
+                    name: file.chosen.name.clone(),
+                    size: file.chosen.size,
+                };
+                note(&send.scope, waiting);
+            }
+        }
+        keep.extend(self.big_uploads.dispatched.values().flatten().copied());
+        for (scope, files) in noting {
+            self.note_waiting(&scope, files);
+        }
+        self.send_matrix(MatrixCmd::BigUpload(BigUploadCmd::Keep { uploads: keep }));
+        for upload in cancels {
+            self.send_matrix(MatrixCmd::BigUpload(BigUploadCmd::Cancel { upload }));
+        }
     }
 
     /// Starts the next queued big upload when no other big upload is active on the worker
@@ -546,6 +723,11 @@ impl App {
     /// Called when `MatrixEvent::FilesSent` or `FilesNotSent` settles `send_id`: unblocks
     /// any queued big uploads that followed it in the same mixed batch and pumps the queue.
     pub(super) fn on_big_upload_send_finished(&mut self, send_id: u64) {
+        // Files of it that waited behind a big upload are in the send queue now, or were
+        // not sent: the worker forgot their notes as waiting. Not for the app to say: at
+        // the end of a session the answer comes first, and the worker would have left
+        // the session by the time it heard.
+        self.big_uploads.dispatched.remove(&send_id);
         let mut unblocked = false;
         for upload in &mut self.big_uploads.list {
             if upload.wait_for_send == Some(send_id) {
@@ -646,14 +828,20 @@ impl App {
             if let BigUploadState::Cancelled { sent } = update.state {
                 let upload = self.big_uploads.list.remove(at);
                 let finished_id = upload.id;
-                self.show_toast(if sent {
-                    format!(
+                let hand = Hand::Big(upload.id);
+                if sent {
+                    self.draft_queued(hand);
+                    self.show_toast(format!(
                         "{}: the file had finished uploading; it was sent",
                         upload.name
-                    )
+                    ));
                 } else {
-                    format!("{}: upload cancelled, nothing was sent", upload.name)
-                });
+                    // Its caption was not sent either: it comes back.
+                    let said = format!("{}: upload cancelled, nothing was sent", upload.name);
+                    if !self.give_draft_back(hand, &said) {
+                        self.show_toast(said);
+                    }
+                }
                 self.flush_deferred_after(finished_id);
                 self.pump_big_uploads();
                 self.show_big_uploads();
@@ -670,19 +858,28 @@ impl App {
             BigUploadState::Uploading { sent, total } => {
                 self.big_uploads.list[at].phase = Phase::Uploading { sent, total };
             }
-            // Its message is in the send queue, and shows as any of ours on its way.
+            // Its message is in the send queue, and shows as any of ours on its way; its
+            // caption is no draft any more.
             BigUploadState::Sent => {
                 let upload = self.big_uploads.list.remove(at);
+                self.draft_queued(Hand::Big(upload.id));
                 finished_id = Some(upload.id);
             }
+            // A failed one waits to be tried again, its caption still the stored draft.
             BigUploadState::Failed(reason) => {
                 let id = self.big_uploads.list[at].id;
                 let room_id = &self.big_uploads.list[at].scope.0;
                 if self.rooms.iter().any(|room| &room.id == room_id) {
                     self.big_uploads.list[at].phase = Phase::Failed(reason);
                 } else {
-                    // The room is gone: there is no conversation to try again in.
+                    // The room is gone: there is no conversation to try again in. The
+                    // worker forgets it too, or the next start would tell of it as cut
+                    // off.
                     let upload = self.big_uploads.list.remove(at);
+                    self.forget_hand(Hand::Big(upload.id));
+                    self.send_matrix(MatrixCmd::BigUpload(BigUploadCmd::Cancel {
+                        upload: upload.id,
+                    }));
                     self.show_toast(format!("{} was not sent: {reason}", upload.name));
                 }
                 finished_id = Some(id);
@@ -732,15 +929,22 @@ impl App {
                 let group = &mut self.big_uploads.deferred[group_idx];
                 if let Some(file_idx) = group.files.iter().position(|f| f.id == local.id) {
                     let removed = group.files.remove(file_idx);
-                    removed_name = Some(removed.chosen.name);
+                    removed_name = Some((removed.id, removed.chosen.name));
                     if group.files.is_empty() {
                         let empty = self.big_uploads.deferred.remove(group_idx);
                         emptied_send = Some(empty.send_id);
                     }
                 }
             }
-            if let Some(name) = removed_name {
-                self.show_toast(format!("{name}: upload cancelled, nothing was sent"));
+            if let Some((id, name)) = removed_name {
+                self.forget_waiting(vec![WAITING_FILE + id]);
+                // The last of its send: the caption it had (held as the draft) comes back.
+                let said = format!("{name}: upload cancelled, nothing was sent");
+                let back =
+                    emptied_send.is_some_and(|send| self.give_draft_back(Hand::Files(send), &said));
+                if !back {
+                    self.show_toast(said);
+                }
             }
             self.sweep_attachments();
             if let Some(send_id) = emptied_send {
@@ -753,11 +957,14 @@ impl App {
             return true;
         };
         if self.big_uploads.list[at].phase == Phase::Queued {
+            // Not started yet: nothing was sent, and its caption comes back. The
+            // worker forgets it as waiting.
             let upload = self.big_uploads.list.remove(at);
-            self.show_toast(format!(
-                "{}: upload cancelled, nothing was sent",
-                upload.name
-            ));
+            self.forget_waiting(vec![upload.id]);
+            let said = format!("{}: upload cancelled, nothing was sent", upload.name);
+            if !self.give_draft_back(Hand::Big(upload.id), &said) {
+                self.show_toast(said);
+            }
             self.repoint_or_flush_deferred_after(at, &upload);
             self.pump_big_uploads();
         } else if self.big_uploads.list[at].active() {
@@ -766,7 +973,16 @@ impl App {
             let id = upload.id;
             self.send_matrix(MatrixCmd::BigUpload(BigUploadCmd::Cancel { upload: id }));
         } else {
+            // A failed one is discarded: its caption comes back, and the worker forgets
+            // it (a failed one stays noted as under way until it is put away).
             let upload = self.big_uploads.list.remove(at);
+            self.send_matrix(MatrixCmd::BigUpload(BigUploadCmd::Cancel {
+                upload: upload.id,
+            }));
+            self.give_draft_back(
+                Hand::Big(upload.id),
+                &format!("{}: discarded, nothing was sent", upload.name),
+            );
             self.repoint_or_flush_deferred_after(at, &upload);
             self.pump_big_uploads();
         }
@@ -803,17 +1019,106 @@ impl App {
         true
     }
 
-    /// A room is gone from the list: its uploads stop, and nothing of them is sent.
+    /// At the start of a session: big uploads that a closed or killed page cut off, never
+    /// sent, and how many more there were. Told once the rooms are listed, so that the
+    /// room has its name.
+    pub(super) fn on_big_uploads_interrupted(
+        &mut self,
+        interrupted: Vec<Interrupted>,
+        more: usize,
+    ) {
+        self.big_uploads.interrupted = interrupted;
+        self.big_uploads.interrupted_more = more;
+        // Not told yet: until they are, the worker keeps them.
+        self.big_uploads.told = false;
+        self.tell_interrupted_uploads();
+    }
+
+    /// Tells of the uploads that were cut off (see `on_big_uploads_interrupted`), once
+    /// there are rooms to name.
+    pub(super) fn tell_interrupted_uploads(&mut self) {
+        if self.rooms.is_empty() {
+            return;
+        }
+        let interrupted = std::mem::take(&mut self.big_uploads.interrupted);
+        let more = std::mem::take(&mut self.big_uploads.interrupted_more);
+        // Those past what the worker noted count too, though they are not named.
+        let total = interrupted.len().saturating_add(more);
+        let Some(first) = interrupted.first() else {
+            if total > 0 {
+                self.show_toast(format!(
+                    "{total} files were not sent (uploads cut off, or waiting their turn). \
+                     Attach them again"
+                ));
+                self.told_interrupted_uploads();
+            }
+            return;
+        };
+        let what = format!("{} ({})", first.name, human_size(first.size));
+        let place = self
+            .rooms
+            .iter()
+            .find(|room| room.id == first.room_id)
+            .map(|room| format!(" in {}", room.name))
+            .unwrap_or_default();
+        // A file that was waiting its turn never started: it did not "not finish".
+        let waited = interrupted.iter().filter(|cut| cut.waiting).count();
+        // Of those only counted, it is not known whether they started: told as a mix.
+        let (started, waited) = if more > 0 {
+            (true, true)
+        } else {
+            (waited < interrupted.len(), waited > 0)
+        };
+        self.show_toast(match (total, started, waited) {
+            (1, true, false) => {
+                format!("An upload did not finish and was not sent: {what}{place}. Attach it again")
+            }
+            (1, _, _) => {
+                format!("A file waiting to be sent was not sent: {what}{place}. Attach it again")
+            }
+            (n, true, false) => format!(
+                "{n} uploads did not finish and were not sent, {what}{place} among them. Attach \
+                 them again"
+            ),
+            (n, false, _) => format!(
+                "{n} files waiting to be sent were not sent, {what}{place} among them. Attach \
+                 them again"
+            ),
+            (n, true, true) => format!(
+                "{n} files were not sent (uploads cut off, or waiting their turn), {what}{place} \
+                 among them. Attach them again"
+            ),
+        });
+        self.told_interrupted_uploads();
+    }
+
+    /// The user was told of the uploads a page cut off: the worker keeps them no longer
+    /// (until now, a page closed before this has them told at the next start).
+    fn told_interrupted_uploads(&mut self) {
+        self.big_uploads.told = true;
+        self.send_matrix(MatrixCmd::BigUpload(BigUploadCmd::Told));
+    }
+
+    /// A room is gone from the list: its uploads stop, and nothing of them is sent. The
+    /// worker is told of the failed ones too, so that it forgets them as under way.
     pub(super) fn forget_big_uploads(&mut self, room_id: &str) {
         let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.big_uploads.list)
             .into_iter()
             .partition(|upload| upload.scope.0 == room_id);
         self.big_uploads.list = kept;
-        self.big_uploads
-            .deferred
-            .retain(|send| send.scope.0 != room_id);
+        let (gone_sends, kept_sends): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.big_uploads.deferred)
+                .into_iter()
+                .partition(|send| send.scope.0 == room_id);
+        self.big_uploads.deferred = kept_sends;
+        for send in gone_sends {
+            self.forget_waiting_files(&send);
+            self.forget_hand(Hand::Files(send.send_id));
+        }
         for upload in gone {
-            if upload.active() {
+            self.forget_hand(Hand::Big(upload.id));
+            // One being cancelled was asked already.
+            if upload.phase != Phase::Cancelling {
                 self.send_matrix(MatrixCmd::BigUpload(BigUploadCmd::Cancel {
                     upload: upload.id,
                 }));
@@ -1145,6 +1450,289 @@ mod tests {
         assert!(app.upload_progress().is_none());
     }
 
+    /// The drafts the app asked the worker to store, as "room=text".
+    fn draft_saves(sent: &[MatrixCmd]) -> Vec<String> {
+        sent.iter()
+            .filter_map(|command| match command {
+                MatrixCmd::SaveDraft { room_id, text } => Some(format!("{room_id}={text}")),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A big file's caption is stored as the draft when it is sent, and stays so
+    /// until the file's message is in the send queue, so a page closed or reloaded
+    /// meanwhile loses the file but not the text. Cancelled or discarded, it comes back
+    /// into the composer. Before, it was removed from the store at once.
+    #[test]
+    fn a_big_files_caption_stays_the_draft_until_its_message_is_queued() {
+        let (mut app, mut receiver) = connected();
+        timeline(&mut app, vec![remote("one")]);
+        commands(&mut receiver);
+        app.on_files(vec![big("holiday.mp4")]);
+        type_text(&mut app, "our holiday");
+        key(&mut app, KeyCode::Enter);
+        assert!(app.composer.is_empty());
+        let sent = commands(&mut receiver);
+        assert_eq!(draft_saves(&sent), ["!a=our holiday"]);
+        // Typing pauses, the page hides: the stored caption stays.
+        app.save_idle_draft(std::time::Duration::ZERO);
+        app.flush_draft();
+        assert_eq!(draft_saves(&commands(&mut receiver)), Vec::<String>::new());
+        // A failure keeps it, to be tried again.
+        app.on_matrix(update(1, 1, BigUploadState::Failed("refused".to_owned())));
+        app.flush_draft();
+        assert_eq!(draft_saves(&commands(&mut receiver)), Vec::<String>::new());
+        let at = app.messages().len() - 1;
+        assert!(app.retry_big_upload_at(at));
+        commands(&mut receiver);
+        app.on_matrix(update(1, 2, BigUploadState::Sent));
+        assert_eq!(draft_saves(&commands(&mut receiver)), ["!a="]);
+
+        // Cancelled before it was sent: the caption is back in the composer.
+        app.on_files(vec![big("other.mp4")]);
+        type_text(&mut app, "the other one");
+        key(&mut app, KeyCode::Enter);
+        commands(&mut receiver);
+        let at = app.messages().len() - 1;
+        assert!(app.drop_big_upload_at(at));
+        app.on_matrix(update(2, 1, BigUploadState::Cancelled { sent: false }));
+        assert_eq!(app.composer.text(), "the other one");
+        assert!(
+            toast(&app).contains("the text is back in the composer"),
+            "{}",
+            toast(&app)
+        );
+
+        // Failed, then discarded: the same.
+        app.composer.take();
+        app.save_draft();
+        app.on_files(vec![big("third.mp4")]);
+        type_text(&mut app, "a third");
+        key(&mut app, KeyCode::Enter);
+        app.on_matrix(update(3, 1, BigUploadState::Failed("refused".to_owned())));
+        let at = app.messages().len() - 1;
+        assert!(app.drop_big_upload_at(at));
+        assert_eq!(app.composer.text(), "a third");
+    }
+
+    /// The `SendFiles` among `sent`: its number.
+    fn file_sends(sent: &[MatrixCmd]) -> Vec<u64> {
+        sent.iter()
+            .filter_map(|command| match command {
+                MatrixCmd::SendFiles { send, .. } => Some(*send),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Files sent while a big upload of the conversation is still on its way wait behind
+    /// it; their caption is held as the draft from Enter on, as an in-flight send's is:
+    /// the composer is free at once, a page closed (or killed) while they wait keeps
+    /// the caption stored, and the store lets it go only once the send queue holds the
+    /// files. Before, it was held only once they went, and removed from the store at
+    /// Enter: a page closed meanwhile lost it.
+    #[test]
+    fn a_caption_waiting_behind_a_big_upload_stays_the_draft_until_its_files_are_queued() {
+        let (mut app, mut receiver) = connected();
+        timeline(&mut app, vec![remote("one")]);
+        app.on_files(vec![big("film.mp4")]);
+        key(&mut app, KeyCode::Enter);
+        commands(&mut receiver);
+        app.on_files(vec![small("photo.png")]);
+        type_text(&mut app, "the photo");
+        key(&mut app, KeyCode::Enter);
+        assert!(app.composer.is_empty());
+        let sent = commands(&mut receiver);
+        assert!(file_sends(&sent).is_empty(), "it waits behind the film");
+        assert_eq!(draft_saves(&sent), ["!a=the photo"]);
+        // Typing pauses, the page hides or closes: the stored caption stays.
+        app.save_idle_draft(std::time::Duration::ZERO);
+        app.flush_draft();
+        assert_eq!(draft_saves(&commands(&mut receiver)), Vec::<String>::new());
+        // The film is in the send queue: the photo goes, and its caption stays stored
+        // until the send queue holds it too.
+        app.on_matrix(update(1, 1, BigUploadState::Sent));
+        let sent = commands(&mut receiver);
+        let send = file_sends(&sent)[0];
+        assert_eq!(draft_saves(&sent), Vec::<String>::new());
+        app.flush_draft();
+        assert_eq!(draft_saves(&commands(&mut receiver)), Vec::<String>::new());
+        app.on_matrix(MatrixEvent::FilesSent(send));
+        assert_eq!(draft_saves(&commands(&mut receiver)), ["!a="]);
+    }
+
+    /// Files waiting behind a big upload that are taken off (Del on the last of them)
+    /// were never sent: their caption comes back into the composer, and stays stored.
+    /// Gone on after the upload ahead failed, they are sent; refused there, the caption
+    /// comes back the same way. Before, the caption was neither held nor given back.
+    #[test]
+    fn a_caption_waiting_behind_a_big_upload_comes_back_when_its_files_are_not_sent() {
+        let (mut app, mut receiver) = connected();
+        timeline(&mut app, vec![remote("one")]);
+        app.on_files(vec![big("film.mp4")]);
+        key(&mut app, KeyCode::Enter);
+        app.on_files(vec![small("photo.png")]);
+        type_text(&mut app, "the photo");
+        key(&mut app, KeyCode::Enter);
+        commands(&mut receiver);
+        let at = app
+            .messages()
+            .iter()
+            .position(|m| m.local.is_some_and(|l| l.waiting))
+            .expect("the photo's stand-in");
+        app.timeline.selected = Some(at);
+        app.perform(Action::Delete);
+        assert_eq!(app.composer.text(), "the photo");
+        assert!(
+            toast(&app).contains("the text is back in the composer"),
+            "{}",
+            toast(&app)
+        );
+        app.flush_draft();
+        let sent = commands(&mut receiver);
+        assert_eq!(draft_saves(&sent), Vec::<String>::new());
+        app.on_matrix(update(1, 1, BigUploadState::Sent));
+        assert!(file_sends(&commands(&mut receiver)).is_empty());
+
+        // The upload ahead fails: the next photo goes on; the send queue cannot take it.
+        app.composer.take();
+        app.save_draft();
+        app.on_files(vec![big("second.mp4")]);
+        key(&mut app, KeyCode::Enter);
+        app.on_files(vec![small("second.png")]);
+        type_text(&mut app, "the second");
+        key(&mut app, KeyCode::Enter);
+        commands(&mut receiver);
+        app.on_matrix(update(2, 1, BigUploadState::Failed("refused".to_owned())));
+        let send = file_sends(&commands(&mut receiver))[0];
+        assert!(app.composer.is_empty());
+        app.on_matrix(MatrixEvent::FilesNotSent {
+            send,
+            reason: "No connection".to_owned(),
+        });
+        assert_eq!(app.composer.text(), "the second");
+    }
+
+    /// Texts held as the draft are stored in the order they were written, whatever sent
+    /// them: the caption of a big upload above a message sent after it. Before, they were
+    /// ordered by what sent them, the message first.
+    #[test]
+    fn held_texts_are_stored_in_the_order_they_were_written() {
+        let (mut app, mut receiver) = connected();
+        timeline(&mut app, vec![remote("one")]);
+        app.on_files(vec![big("film.mp4")]);
+        type_text(&mut app, "A");
+        key(&mut app, KeyCode::Enter);
+        type_text(&mut app, "btw");
+        key(&mut app, KeyCode::Enter);
+        commands(&mut receiver);
+        // The store refuses the draft: it is written again, the caption first.
+        app.on_matrix(MatrixEvent::DraftNotSaved {
+            room_id: "!a".to_owned(),
+            thread: None,
+        });
+        app.save_idle_draft(std::time::Duration::ZERO);
+        assert_eq!(draft_saves(&commands(&mut receiver)), ["!a=A\n\nbtw"]);
+    }
+
+    /// While the caption of a big upload is held as the draft, what is written meanwhile
+    /// in its conversation is stored below it, not instead of it: after a pause in typing,
+    /// and when the page hides. A message sent meanwhile is stored with it until the send
+    /// queue holds the message, then the caption alone again. Before, anything written
+    /// there replaced the caption in the store, and a message sent meanwhile stayed the
+    /// stored draft until the upload ended: a page closed meanwhile lost the caption, and
+    /// brought the message back, to be sent twice.
+    #[test]
+    fn what_is_written_beside_a_big_uploads_caption_is_stored_below_it() {
+        let (mut app, mut receiver) = connected();
+        timeline(&mut app, vec![remote("one")]);
+        app.on_files(vec![big("film.mp4")]);
+        type_text(&mut app, "A");
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(draft_saves(&commands(&mut receiver)), ["!a=A"]);
+        type_text(&mut app, "B");
+        app.save_idle_draft(std::time::Duration::ZERO);
+        assert_eq!(draft_saves(&commands(&mut receiver)), ["!a=A\n\nB"]);
+        type_text(&mut app, "C");
+        app.flush_draft();
+        assert_eq!(draft_saves(&commands(&mut receiver)), ["!a=A\n\nBC"]);
+        // Sent: stored so already, until the send queue holds it.
+        key(&mut app, KeyCode::Enter);
+        assert!(app.composer.is_empty());
+        assert_eq!(draft_saves(&commands(&mut receiver)), Vec::<String>::new());
+        app.on_matrix(MatrixEvent::TextQueued(app.drafts.last_send()));
+        assert_eq!(draft_saves(&commands(&mut receiver)), ["!a=A"]);
+        // The film is in the send queue too: nothing is held any more.
+        app.on_matrix(update(1, 1, BigUploadState::Sent));
+        assert_eq!(draft_saves(&commands(&mut receiver)), ["!a="]);
+    }
+
+    /// The same for the caption of files waiting behind a big upload: what is written
+    /// meanwhile is stored below it, and a message sent meanwhile only until the send
+    /// queue holds it.
+    #[test]
+    fn what_is_written_beside_a_waiting_files_caption_is_stored_below_it() {
+        let (mut app, mut receiver) = connected();
+        timeline(&mut app, vec![remote("one")]);
+        app.on_files(vec![big("film.mp4")]);
+        key(&mut app, KeyCode::Enter);
+        commands(&mut receiver);
+        app.on_files(vec![small("photo.png")]);
+        type_text(&mut app, "A");
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(draft_saves(&commands(&mut receiver)), ["!a=A"]);
+        type_text(&mut app, "btw");
+        app.save_idle_draft(std::time::Duration::ZERO);
+        assert_eq!(draft_saves(&commands(&mut receiver)), ["!a=A\n\nbtw"]);
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(draft_saves(&commands(&mut receiver)), Vec::<String>::new());
+        app.on_matrix(MatrixEvent::TextQueued(app.drafts.last_send()));
+        assert_eq!(draft_saves(&commands(&mut receiver)), ["!a=A"]);
+        // The film is in the send queue: the photo goes, its caption stored until the
+        // send queue holds it too.
+        app.on_matrix(update(1, 1, BigUploadState::Sent));
+        let sent = commands(&mut receiver);
+        assert_eq!(draft_saves(&sent), Vec::<String>::new());
+        app.on_matrix(MatrixEvent::FilesSent(file_sends(&sent)[0]));
+        assert_eq!(draft_saves(&commands(&mut receiver)), ["!a="]);
+    }
+
+    /// A draft kept aside for a command, beside a caption that goes with files (small
+    /// ones, or a big one): the caption goes alone, the draft kept aside comes back into
+    /// the composer, and the store holds both until the send queue holds the files, then
+    /// the draft alone. Before, storing the caption before the files went put the draft
+    /// kept aside into the composer, and the composer was emptied with the caption: the
+    /// draft was gone from both once the files were in the send queue. A caption written
+    /// with the `//` escape left the draft kept aside out of the composer.
+    #[test]
+    fn a_draft_kept_aside_beside_a_caption_of_files_comes_back_once_they_go() {
+        for (picked, is_big, caption) in [
+            (small("photo.png"), false, "caption"),
+            (big("film.mp4"), true, "caption"),
+            (small("photo.png"), false, "//caption"),
+        ] {
+            let (mut app, mut receiver) = connected();
+            timeline(&mut app, vec![remote("one")]);
+            let scope = app.attach_scope().expect("a conversation is open");
+            app.put_aside_above(&scope, "kept");
+            app.on_files(vec![picked]);
+            app.composer.set_text(caption);
+            key(&mut app, KeyCode::Enter);
+            assert_eq!(app.composer.text(), "kept", "{caption}: {}", toast(&app));
+            let sent = commands(&mut receiver);
+            let saves = draft_saves(&sent);
+            assert_eq!(saves.last(), Some(&format!("!a={caption}\n\nkept")));
+            if is_big {
+                app.on_matrix(update(1, 1, BigUploadState::Sent));
+            } else {
+                app.on_matrix(MatrixEvent::FilesSent(file_sends(&sent)[0]));
+            }
+            assert_eq!(draft_saves(&commands(&mut receiver)), ["!a=kept"]);
+            assert_eq!(app.composer.text(), "kept");
+        }
+    }
+
     /// In a room that is not encrypted, small files go through the send queue first with
     /// the caption, and big uploads follow one at a time in pick order once the send
     /// queue confirms the preceding files (`H3-1`, `H3-2`).
@@ -1186,6 +1774,36 @@ mod tests {
         let sent = commands(&mut receiver);
         assert_eq!(starts(&sent), [(2, 1, "!b".to_owned(), None, false, None)]);
         assert_eq!(label(&app, 2), "◌ uploading 0%");
+    }
+
+    /// Files sent before a big one, whose send stopped part-way (the session ended once
+    /// the first was in the send queue): that send is settled, and the big file waiting
+    /// behind it starts. Before, it waited for an answer that had come already.
+    #[test]
+    fn a_big_upload_behind_files_whose_send_stopped_part_way_starts() {
+        let (mut app, mut receiver) = connected();
+        app.show_room(1);
+        commands(&mut receiver);
+        app.on_files(vec![small("notes.txt"), small("more.txt"), big("film.mp4")]);
+        key(&mut app, KeyCode::Enter);
+        let sent = commands(&mut receiver);
+        assert!(starts(&sent).is_empty());
+        let send = sent
+            .iter()
+            .find_map(|command| match command {
+                MatrixCmd::SendFiles { send, .. } => Some(*send),
+                _ => None,
+            })
+            .expect("the small files for the send queue");
+        app.on_matrix(MatrixEvent::FilesPartlySent {
+            send,
+            from: 1,
+            reason: "The connection stopped before it was sent".to_owned(),
+        });
+        assert_eq!(
+            starts(&commands(&mut receiver)),
+            [(1, 1, "!b".to_owned(), None, false, None)]
+        );
     }
 
     #[test]
@@ -1346,7 +1964,8 @@ mod tests {
         app.on_matrix(update(1, 1, BigUploadState::Failed("late".into())));
         app.on_matrix(update(1, 1, BigUploadState::Sent));
         assert_eq!(label(&app, 1), "◌ encrypting…");
-        // Failed again, then discarded: gone, nothing asked of the worker.
+        // Failed again, then discarded: gone, and the worker is told, so that it no
+        // longer has it as under way (the next start would tell of it as cut off).
         app.on_matrix(update(
             1,
             2,
@@ -1355,7 +1974,7 @@ mod tests {
         app.timeline.selected = Some(app.messages().len() - 1);
         app.perform(Action::Delete);
         assert!(stand_in(&app, 1).is_none());
-        assert!(commands(&mut receiver).is_empty());
+        assert_eq!(cancels(&commands(&mut receiver)), [1]);
     }
 
     /// Del on a running upload's stand-in cancels it: the stand-in goes at once, the
@@ -1399,7 +2018,7 @@ mod tests {
         assert_eq!(toast(&app), "film.mp4: upload cancelled, nothing was sent");
         assert_eq!(
             format!("{:?}", app.big_uploads),
-            "BigUploads { list: [], deferred: [], next: 1 }"
+            "BigUploads { list: [], deferred: [], next: 1, interrupted: 0 }"
         );
     }
 
@@ -1606,7 +2225,7 @@ mod tests {
             }
             app.timeline.selected = Some(app.messages().len() - 1);
             app.perform(Action::Delete);
-            assert_eq!(cancels(&commands(&mut receiver)).len(), usize::from(cancel));
+            assert_eq!(cancels(&commands(&mut receiver)), [1]);
             assert!(stand_in(&app, 1).is_none());
             open(&mut app, "!b");
             app.on_tick();
@@ -1637,6 +2256,38 @@ mod tests {
         key(&mut app, KeyCode::Enter);
         commands(&mut receiver);
         app.forget_big_uploads("!a");
+        assert_eq!(cancels(&commands(&mut receiver)), [1]);
+        assert!(!app.big_uploads.running());
+    }
+
+    /// A failed upload that goes with its room, or that fails once its room is gone, is
+    /// put away in the worker too: else the worker keeps it as under way, and the next
+    /// start tells of it as cut off.
+    #[test]
+    fn a_failed_upload_gone_with_its_room_is_put_away_in_the_worker_too() {
+        // Failed, then its room is left.
+        let (mut app, mut receiver) = connected();
+        app.on_files(vec![big("film.mp4")]);
+        key(&mut app, KeyCode::Enter);
+        app.on_matrix(update(1, 1, BigUploadState::Failed("no".into())));
+        commands(&mut receiver);
+        app.forget_big_uploads("!a");
+        assert_eq!(cancels(&commands(&mut receiver)), [1]);
+
+        // Failing once its room is gone.
+        let (mut app, mut receiver) = connected();
+        app.on_files(vec![big("film.mp4")]);
+        key(&mut app, KeyCode::Enter);
+        open(&mut app, "!b");
+        app.rooms.remove(0);
+        app.active = 0;
+        commands(&mut receiver);
+        app.on_matrix(update(1, 1, BigUploadState::Failed("no".into())));
+        assert!(
+            toast(&app).contains("film.mp4 was not sent"),
+            "{}",
+            toast(&app)
+        );
         assert_eq!(cancels(&commands(&mut receiver)), [1]);
         assert!(!app.big_uploads.running());
     }
@@ -2108,6 +2759,122 @@ mod tests {
         assert_eq!(after_v3[0].0, 3, "V4 (id=3) starts after V3 finishes");
     }
 
+    /// What the worker is asked to note as waiting (a number and a name) and to forget
+    /// again (a number), among `sent`.
+    fn waiting_notes(sent: &[MatrixCmd]) -> Vec<(u64, Option<String>)> {
+        sent.iter()
+            .flat_map(|command| match command {
+                MatrixCmd::BigUpload(BigUploadCmd::Waiting { files, .. }) => files
+                    .iter()
+                    .map(|file| (file.upload, Some(file.name.clone())))
+                    .collect(),
+                MatrixCmd::BigUpload(BigUploadCmd::Forget { uploads }) => {
+                    uploads.iter().map(|upload| (*upload, None)).collect()
+                }
+                _ => Vec::new(),
+            })
+            .collect()
+    }
+
+    /// Uploads and files that wait their turn behind another upload are noted in the
+    /// worker as under way, so that a page closed (or killed) before they go has them
+    /// told at the next start, like an upload cut off; once they go on, or are taken
+    /// off, or their room is gone, the note goes. The upload that starts is noted by the
+    /// worker itself. One command for the files of a send: a paused tab's worker holds
+    /// only a few. Before, only the upload that ran was noted: those waiting behind it
+    /// were lost without a word.
+    #[test]
+    fn files_waiting_their_turn_are_noted_until_they_go_on() {
+        let (mut app, mut receiver) = connected();
+        let waiting = |name: &str| Some(name.to_owned());
+        let worker_notes = |sent: &[MatrixCmd]| {
+            sent.iter()
+                .filter(|c| {
+                    matches!(
+                        c,
+                        MatrixCmd::BigUpload(
+                            BigUploadCmd::Waiting { .. } | BigUploadCmd::Forget { .. }
+                        )
+                    )
+                })
+                .count()
+        };
+        app.on_files(vec![big("v0.mp4")]);
+        key(&mut app, KeyCode::Enter);
+        assert!(waiting_notes(&commands(&mut receiver)).is_empty());
+        app.on_files(vec![big("v1.mp4"), small("p2.png"), small("p2b.png")]);
+        key(&mut app, KeyCode::Enter);
+        let sent = commands(&mut receiver);
+        assert_eq!(
+            waiting_notes(&sent),
+            [
+                (WAITING_FILE + 1, waiting("p2.png")),
+                (WAITING_FILE + 2, waiting("p2b.png")),
+                (2, waiting("v1.mp4"))
+            ]
+        );
+        assert_eq!(worker_notes(&sent), 2);
+        app.on_files(vec![small("p3.png")]);
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(
+            waiting_notes(&commands(&mut receiver)),
+            [(WAITING_FILE + 3, waiting("p3.png"))]
+        );
+
+        // Taken off: the queued upload, and a waiting file.
+        let shown = |app: &App, waits: bool, id: u64| {
+            app.messages()
+                .iter()
+                .position(|m| m.local.is_some_and(|l| l.waiting == waits && l.id == id))
+                .expect("its stand-in")
+        };
+        app.timeline.selected = Some(shown(&app, false, 2));
+        app.perform(Action::Delete);
+        assert_eq!(waiting_notes(&commands(&mut receiver)), [(2, None)]);
+        app.timeline.selected = Some(shown(&app, true, 3));
+        app.perform(Action::Delete);
+        assert_eq!(
+            waiting_notes(&commands(&mut receiver)),
+            [(WAITING_FILE + 3, None)]
+        );
+
+        // Gone on: p2 and p2b, once v0 (which they now wait behind) is in the send queue.
+        // They stay noted until the send queue holds them too (before, they were
+        // forgotten as they went to the worker, which may take a while to read them):
+        // the worker is told which notes are theirs, and forgets each as its file gets
+        // there. Nothing is left for the app to say once it answers (before, it said so
+        // then, too late where the session had ended first).
+        app.on_matrix(update(1, 1, BigUploadState::Sent));
+        let sent = commands(&mut receiver);
+        assert!(waiting_notes(&sent).is_empty());
+        let sends = file_sends(&sent);
+        assert_eq!(sends.len(), 1);
+        let noted: Vec<&Vec<u64>> = sent
+            .iter()
+            .filter_map(|command| match command {
+                MatrixCmd::SendFiles { noted, .. } => Some(noted),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(noted, [&vec![WAITING_FILE + 1, WAITING_FILE + 2]]);
+        app.on_matrix(MatrixEvent::FilesSent(sends[0]));
+        let sent = commands(&mut receiver);
+        assert!(waiting_notes(&sent).is_empty());
+        assert_eq!(worker_notes(&sent), 0);
+
+        // Their room gone: waiting files are forgotten with it.
+        app.on_files(vec![big("v4.mp4")]);
+        key(&mut app, KeyCode::Enter);
+        app.on_files(vec![small("p5.png")]);
+        key(&mut app, KeyCode::Enter);
+        commands(&mut receiver);
+        app.forget_big_uploads("!a");
+        assert_eq!(
+            waiting_notes(&commands(&mut receiver)),
+            [(WAITING_FILE + 4, None)]
+        );
+    }
+
     /// Discriminates `R3-4`: while V0 is uploading, Send 2 queues `[V1 (Picked), p2 (in-memory)]`.
     /// Pressing `Del` on queued V1 must re-point p2 onto V0 (NO `SendFiles` emitted yet!) and
     /// dispatch p2 only once V0 finishes `Sent`.
@@ -2118,10 +2885,23 @@ mod tests {
         key(&mut app, KeyCode::Enter);
         let v0_id = starts(&commands(&mut receiver))[0].0;
 
-        // Send 2: V1 (queued behind V0) + p2 (deferred after V1).
+        // Send 2: V1 (queued behind V0) + p2 (deferred after V1). Nothing is sent yet;
+        // both are only noted as waiting, p2 as it is held back, then V1.
         app.on_files(vec![big("v1.mp4"), small("p2.png")]);
         key(&mut app, KeyCode::Enter);
-        assert!(commands(&mut receiver).is_empty());
+        let sent = commands(&mut receiver);
+        let said: Vec<String> = sent.iter().map(|command| format!("{command:?}")).collect();
+        assert_eq!(
+            said,
+            ["BigUpload(Waiting(1 files))", "BigUpload(Waiting(1 files))"]
+        );
+        assert_eq!(
+            waiting_notes(&sent),
+            [
+                (WAITING_FILE + 1, Some("p2.png".to_owned())),
+                (2, Some("v1.mp4".to_owned()))
+            ]
+        );
 
         // Select V1's queued stand-in and press Del.
         let v1_row = app.rooms[0]
@@ -2139,8 +2919,9 @@ mod tests {
         app.timeline.selected = Some(v1_row);
         app.perform(Action::Delete);
 
-        // R3-4: p2 MUST NOT flush ahead of still-active V0!
+        // R3-4: p2 MUST NOT flush ahead of still-active V0! V1 is no longer noted.
         let cmds_after_del = commands(&mut receiver);
+        assert_eq!(waiting_notes(&cmds_after_del), [(2, None)]);
         assert!(
             !cmds_after_del
                 .iter()
@@ -2275,5 +3056,234 @@ mod tests {
             assert_eq!(after_p2.len(), 1, "V4 must start once deferred p2 settles");
             assert_eq!(after_p2[0].0, 2);
         }
+    }
+
+    /// Big uploads a closed or killed page cut off are told at the next start, by
+    /// name, size and room, once the rooms are listed; and only once.
+    #[test]
+    fn uploads_a_closed_page_cut_off_are_told_at_the_next_start() {
+        let (mut app, mut receiver) = connected();
+        app.rooms.clear();
+        let cut_off = |name: &str| Interrupted {
+            room_id: "!film".to_owned(),
+            name: name.to_owned(),
+            size: 3 * 1024 * 1024 * 1024,
+            waiting: false,
+        };
+        app.on_matrix(MatrixEvent::BigUploadsInterrupted {
+            uploads: vec![cut_off("holiday.mp4")],
+            more: 0,
+        });
+        // No rooms yet: it waits for them, and the worker keeps them.
+        assert_eq!(toast(&app), "");
+        assert!(
+            !commands(&mut receiver)
+                .iter()
+                .any(|command| matches!(command, MatrixCmd::BigUpload(_)))
+        );
+        let mut listed = crate::matrix::RoomSummary {
+            encrypted: false,
+            id: "!film".to_owned(),
+            name: "Film night".to_owned(),
+            category: crate::matrix::RoomCategory::Room,
+            notifications: 0,
+            preview: None,
+            server_notifications: 0,
+            mention: false,
+            mentions: 0,
+            unread: false,
+            marked_unread: false,
+            avatar: None,
+            alias: None,
+            direct: false,
+            muted: false,
+            call_participants: 0,
+            lineage: Default::default(),
+        };
+        app.on_matrix(MatrixEvent::Rooms(vec![listed.clone()]));
+        assert_eq!(
+            toast(&app),
+            format!(
+                "An upload did not finish and was not sent: holiday.mp4 ({}) in Film night. \
+                 Attach it again",
+                human_size(3 * 1024 * 1024 * 1024)
+            )
+        );
+        // Told: the worker keeps them no longer.
+        let told: Vec<String> = commands(&mut receiver)
+            .iter()
+            .filter(|command| matches!(command, MatrixCmd::BigUpload(_)))
+            .map(|command| format!("{command:?}"))
+            .collect();
+        assert_eq!(told, ["BigUpload(Told)"]);
+        // Told once.
+        app.toast = None;
+        listed.unread = true;
+        app.on_matrix(MatrixEvent::Rooms(vec![listed]));
+        assert_eq!(toast(&app), "");
+
+        // Several: how many, and the first.
+        app.on_matrix(MatrixEvent::BigUploadsInterrupted {
+            uploads: vec![cut_off("one.mp4"), cut_off("two.mp4")],
+            more: 0,
+        });
+        assert!(
+            toast(&app).starts_with("2 uploads did not finish and were not sent, one.mp4 ("),
+            "{}",
+            toast(&app)
+        );
+
+        // More than were noted: all of them are counted, the first named.
+        app.on_matrix(MatrixEvent::BigUploadsInterrupted {
+            uploads: vec![cut_off("one.mp4"), cut_off("two.mp4")],
+            more: 5,
+        });
+        assert!(
+            toast(&app).starts_with(
+                "7 files were not sent (uploads cut off, or waiting their turn), one.mp4 ("
+            ),
+            "{}",
+            toast(&app)
+        );
+        // Only counted, none named.
+        app.on_matrix(MatrixEvent::BigUploadsInterrupted {
+            uploads: Vec::new(),
+            more: 3,
+        });
+        assert_eq!(
+            toast(&app),
+            "3 files were not sent (uploads cut off, or waiting their turn). Attach them again"
+        );
+    }
+
+    /// On resume after a pause, what the app says of big uploads is said again in full:
+    /// the worker may have dropped it (it holds only so many commands while paused).
+    /// Uploads and files waiting are noted again, only what the app still has stays
+    /// noted, and a cancel not answered yet is asked again. Before, a dropped note,
+    /// forget or cancel was never made up: a file was lost without a word, or told as
+    /// not sent although it was, and a cancelled upload went on.
+    #[test]
+    fn on_resume_the_big_uploads_are_told_again_in_full() {
+        let (mut app, mut receiver) = connected();
+        // A page without big uploads says nothing more on resume.
+        app.resume_sync();
+        let said: Vec<String> = commands(&mut receiver)
+            .iter()
+            .map(|command| format!("{command:?}"))
+            .collect();
+        assert_eq!(said, ["ResumeSync"]);
+
+        // Three big films: the first runs (and is cancelled, the answer still to
+        // come), the others wait.
+        app.on_files(vec![big("one.mp4"), big("two.mp4"), big("three.mp4")]);
+        key(&mut app, KeyCode::Enter);
+        let _ = commands(&mut receiver);
+        app.big_uploads.list[0].phase = Phase::Cancelling;
+        app.resume_sync();
+        let sent = commands(&mut receiver);
+        let said: Vec<String> = sent.iter().map(|command| format!("{command:?}")).collect();
+        assert_eq!(
+            said,
+            [
+                "ResumeSync",
+                "BigUpload(Waiting(2 files))",
+                "BigUpload(Keep(3 files))",
+                "BigUpload(Cancel(upload 1))"
+            ]
+        );
+        assert_eq!(
+            waiting_notes(&sent),
+            [
+                (2, Some("two.mp4".to_owned())),
+                (3, Some("three.mp4".to_owned()))
+            ]
+        );
+    }
+
+    /// Once the uploads a page cut off are told of, every resume says so to the worker
+    /// again, in case the word was dropped while it was paused: they are told once. Not
+    /// before they are told of, and not after a logout. Before, a word dropped while the
+    /// worker was paused was never said again, and the next start told them again.
+    #[test]
+    fn the_word_that_uploads_cut_off_were_told_of_is_said_again_on_resume() {
+        let (mut app, mut receiver) = connected();
+        let said = |receiver: &mut UnboundedReceiver<MatrixCmd>| -> Vec<String> {
+            commands(receiver)
+                .iter()
+                .map(|command| format!("{command:?}"))
+                .collect()
+        };
+        let cut = vec![Interrupted {
+            room_id: "!a".to_owned(),
+            name: "film.mp4".to_owned(),
+            size: 5,
+            waiting: false,
+        }];
+        // No rooms to name yet: not told, and nothing to say on resume.
+        let rooms = std::mem::take(&mut app.rooms);
+        app.on_big_uploads_interrupted(cut.clone(), 0);
+        app.resume_sync();
+        assert_eq!(said(&mut receiver), ["ResumeSync"]);
+        app.rooms = rooms;
+        app.tell_interrupted_uploads();
+        assert_eq!(said(&mut receiver), ["BigUpload(Told)"]);
+        app.resume_sync();
+        assert_eq!(said(&mut receiver), ["ResumeSync", "BigUpload(Told)"]);
+        app.resume_sync();
+        assert_eq!(said(&mut receiver), ["ResumeSync", "BigUpload(Told)"]);
+        // A new start found more: not said until they are told of.
+        let rooms = std::mem::take(&mut app.rooms);
+        app.on_big_uploads_interrupted(cut, 0);
+        app.resume_sync();
+        assert_eq!(said(&mut receiver), ["ResumeSync"]);
+        app.rooms = rooms;
+        app.tell_interrupted_uploads();
+        assert_eq!(said(&mut receiver), ["BigUpload(Told)"]);
+        // A logout: what was told belongs to the session that ended.
+        app.big_uploads.clear();
+        app.resume_sync();
+        assert_eq!(said(&mut receiver), ["ResumeSync"]);
+    }
+
+    /// A file that was still waiting its turn when the page closed never started: it is
+    /// told as a file not sent, not as an upload that did not finish; several as files,
+    /// and a mix as both. Before, each was told as an upload cut off.
+    #[test]
+    fn a_file_that_waited_its_turn_is_told_as_not_sent() {
+        let (mut app, _commands) = connected();
+        let cut = |name: &str, waiting: bool| Interrupted {
+            room_id: "!a".to_owned(),
+            name: name.to_owned(),
+            size: 5,
+            waiting,
+        };
+        app.on_big_uploads_interrupted(vec![cut("photo.png", true)], 0);
+        assert_eq!(
+            toast(&app),
+            format!(
+                "A file waiting to be sent was not sent: photo.png ({}) in Alpha. Attach it again",
+                human_size(5)
+            )
+        );
+        app.on_big_uploads_interrupted(vec![cut("one.png", true), cut("two.png", true)], 0);
+        assert!(
+            toast(&app).starts_with("2 files waiting to be sent were not sent, one.png ("),
+            "{}",
+            toast(&app)
+        );
+        app.on_big_uploads_interrupted(vec![cut("film.mp4", false), cut("two.png", true)], 0);
+        assert!(
+            toast(&app).starts_with(
+                "2 files were not sent (uploads cut off, or waiting their turn), film.mp4 ("
+            ),
+            "{}",
+            toast(&app)
+        );
+        app.on_big_uploads_interrupted(vec![cut("film.mp4", false)], 0);
+        assert!(
+            toast(&app).starts_with("An upload did not finish and was not sent: film.mp4 ("),
+            "{}",
+            toast(&app)
+        );
     }
 }

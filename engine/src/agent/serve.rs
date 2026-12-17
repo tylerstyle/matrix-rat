@@ -633,12 +633,17 @@ impl Hub {
             | MatrixEvent::UploadLimit(_)
             | MatrixEvent::FilesNotSent { .. }
             | MatrixEvent::FilesSent(_)
+            | MatrixEvent::FilesPartlySent { .. }
+            | MatrixEvent::TextQueued(_)
+            | MatrixEvent::TextNotSent { .. }
             | MatrixEvent::BigUpload(_)
+            | MatrixEvent::BigUploadsInterrupted { .. }
             | MatrixEvent::RoomMembers { .. }
             | MatrixEvent::Manage(_)
             | MatrixEvent::SearchHistory(_)
             | MatrixEvent::SearchResults { .. }
             | MatrixEvent::Draft { .. }
+            | MatrixEvent::DraftNotSaved { .. }
             | MatrixEvent::IgnoredUsers(_)
             | MatrixEvent::IgnoreResult { .. }
             | MatrixEvent::ReportResult(_)

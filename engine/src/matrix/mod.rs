@@ -103,7 +103,7 @@ pub use manage::{
 pub use notify::Notice;
 pub use push::{PushCmd, PushEvent};
 // For `crate::logsafe` too.
-pub use big_upload::{BigUploadCmd, BigUploadState, BigUploadUpdate};
+pub use big_upload::{BigUploadCmd, BigUploadState, BigUploadUpdate, Interrupted, WaitingFile};
 pub(crate) use paging::PageError;
 pub use people::{
     OwnProfile, OwnProfileAction, UserProfile, UserSharedRoom, UserVerifyStatus, fallback_localpart,
@@ -221,7 +221,12 @@ pub enum MatrixCmd {
         room_id: String,
         generation: u64,
     },
+    /// A new message (or a reply). Answered with [`MatrixEvent::TextQueued`] once the
+    /// send queue holds it, or with [`MatrixEvent::TextNotSent`] if it never got there:
+    /// until then its text is still the draft of its conversation.
     Send {
+        /// The app's number for this send; the answer carries it.
+        send: u64,
         room_id: String,
         message: Outgoing,
         /// Event id of the message being replied to.
@@ -467,6 +472,12 @@ pub enum MatrixCmd {
         caption: Option<Outgoing>,
         /// Event id of the message being replied to (by the first file).
         reply_to: Option<String>,
+        /// The numbers the files are noted under as waiting their turn behind a big
+        /// upload ([`BigUploadCmd::Waiting`]), in the order of `files`; empty for files
+        /// that did not wait. The worker forgets each note as its file reaches the send
+        /// queue or is refused, and those left once it answers, also where the session
+        /// ends first: what the app said back then would come too late.
+        noted: Vec<u64>,
     },
     /// A file larger than `files::BIG_FILE` that the browser holds: sent in slices,
     /// around the send queue (`big_upload`). In a thread when it comes in an
@@ -785,8 +796,12 @@ impl MatrixCmd {
                 "BigUpload",
                 vec![
                     match command {
-                        BigUploadCmd::Start { room_id, .. } => id(room_id),
-                        BigUploadCmd::Cancel { .. } => None,
+                        BigUploadCmd::Start { room_id, .. }
+                        | BigUploadCmd::Waiting { room_id, .. } => id(room_id),
+                        BigUploadCmd::Cancel { .. }
+                        | BigUploadCmd::Forget { .. }
+                        | BigUploadCmd::Told
+                        | BigUploadCmd::Keep { .. } => None,
                     },
                     Some(format!("{command:?}")),
                 ],
@@ -1300,10 +1315,36 @@ pub enum MatrixEvent {
     /// The files of a [`MatrixCmd::SendFiles`] were read and handed to the send queue,
     /// which keeps its own copy (a later file that could not be was reported on its
     /// own): none of them is needed on disk any more. Every `SendFiles` is answered by
-    /// this or by [`MatrixEvent::FilesNotSent`].
+    /// this, by [`MatrixEvent::FilesNotSent`] or by [`MatrixEvent::FilesPartlySent`].
     FilesSent(u64),
+    /// A [`MatrixCmd::SendFiles`] stopped part-way (the session ended) after its first
+    /// file, with the caption and the reply, was in the send queue: what is there goes
+    /// out, and the files from `from` on (in the order they were given) were not sent.
+    /// Carries the reason.
+    FilesPartlySent {
+        send: u64,
+        from: usize,
+        reason: String,
+    },
+    /// The message of a [`MatrixCmd::Send`] (by its number) is in the send queue, which
+    /// keeps it across a restart: its text is no draft any more.
+    TextQueued(u64),
+    /// The message of a [`MatrixCmd::Send`] never reached the send queue (no timeline,
+    /// the message replied to could not be fetched, the store refused it, no session):
+    /// nothing was sent, and its text goes back to its conversation. Carries the reason.
+    TextNotSent {
+        send: u64,
+        reason: String,
+    },
     /// How a [`MatrixCmd::BigUpload`] goes.
     BigUpload(BigUploadUpdate),
+    /// At the start of a session: big uploads that were under way when the last page of
+    /// this login stopped (closed, killed, or its session ended), and so were never
+    /// sent, and how many more were (past those noted). Told once.
+    BigUploadsInterrupted {
+        uploads: Vec<Interrupted>,
+        more: usize,
+    },
     /// Joined members and `@room` permission for a room, used for `@` completions.
     /// The members come in the order of their names (see `App::on_room_members`).
     RoomMembers {
@@ -1336,6 +1377,12 @@ pub enum MatrixEvent {
         room_id: String,
         thread: Option<String>,
         text: String,
+    },
+    /// A [`MatrixCmd::SaveDraft`] for the room, or for the thread starting at `thread`,
+    /// could not be stored: the UI keeps the text and tries again.
+    DraftNotSaved {
+        room_id: String,
+        thread: Option<String>,
     },
     /// Current sorted list of ignored Matrix user IDs from `m.ignored_user_list`.
     IgnoredUsers(Vec<String>),
@@ -1669,8 +1716,25 @@ impl MatrixEvent {
             // The reason names a file.
             Self::FilesNotSent { .. } => ("FilesNotSent", vec![]),
             Self::FilesSent(_) => ("FilesSent", vec![]),
+            Self::FilesPartlySent { from, .. } => {
+                ("FilesPartlySent", vec![Some(format!("from {from}"))])
+            }
+            Self::TextQueued(send) => ("TextQueued", vec![Some(format!("send {send}"))]),
+            // The reason may be the server's words.
+            Self::TextNotSent { send, reason } => (
+                "TextNotSent",
+                vec![Some(format!("send {send}")), text(reason)],
+            ),
             // A failure's reason may be the server's words: its `Debug` leaves it out.
             Self::BigUpload(update) => ("BigUpload", vec![Some(format!("{update:?}"))]),
+            // The rooms and the names are the user's.
+            Self::BigUploadsInterrupted { uploads, more } => (
+                "BigUploadsInterrupted",
+                vec![Some(format!(
+                    "{} uploads",
+                    uploads.len().saturating_add(*more)
+                ))],
+            ),
             // Member display names and user ids are omitted from the log.
             Self::RoomMembers {
                 room_id,
@@ -1719,6 +1783,16 @@ impl MatrixEvent {
                         None => None,
                     },
                     Some(format!("{} bytes", text.len())),
+                ],
+            ),
+            Self::DraftNotSaved { room_id, thread } => (
+                "DraftNotSaved",
+                vec![
+                    id(room_id),
+                    match thread {
+                        Some(root) => id(root).or_else(|| Some("in a thread".to_owned())),
+                        None => None,
+                    },
                 ],
             ),
             Self::IgnoredUsers(users) => ("IgnoredUsers", vec![Some(users.len().to_string())]),
@@ -2482,21 +2556,11 @@ impl Worker {
                 if is_browser_panic_abandoned_any() {
                     return false;
                 }
-                let retry = rt::sleep(Duration::from_secs(5));
-                tokio::pin!(retry);
-                loop {
-                    tokio::select! {
-                        biased;
-                        () = wait_panic_abandon() => return false,
-                        _ = &mut retry => break,
-                        command = self.commands.recv() => match command {
-                            Some(MatrixCmd::Shutdown | MatrixCmd::Abandon) | None => return false,
-                            Some(MatrixCmd::SearchHistory { enabled }) => {
-                                self.options.search_history = enabled;
-                            }
-                            Some(_) => {}
-                        },
-                    }
+                let pause = Duration::from_secs(5);
+                if !wait_to_try_again(&mut self.commands, &self.events, &mut self.options, pause)
+                    .await
+                {
+                    return false;
                 }
             }
         }
@@ -2568,6 +2632,15 @@ impl Worker {
                     }
                     continue;
                 }
+                // A message or files: there is no session to send them in, and they
+                // go back to their conversation.
+                command @ (MatrixCmd::Send { .. }
+                | MatrixCmd::SendFiles { .. }
+                | MatrixCmd::BigUpload(BigUploadCmd::Start { .. })
+                | MatrixCmd::InThread { .. }) => {
+                    refuse_send(events, &command, NOT_CONNECTED);
+                    continue;
+                }
                 // Anything else was meant for a session that has ended.
                 MatrixCmd::CancelLogin
                 | MatrixCmd::RetryRestore
@@ -2578,7 +2651,6 @@ impl Worker {
                 | MatrixCmd::CancelOpenEvent { .. }
                 | MatrixCmd::Paginate { .. }
                 | MatrixCmd::PaginateForwards { .. }
-                | MatrixCmd::Send { .. }
                 | MatrixCmd::Edit { .. }
                 | MatrixCmd::SendPoll { .. }
                 | MatrixCmd::EditPoll { .. }
@@ -2617,9 +2689,13 @@ impl Worker {
                 | MatrixCmd::FetchAvatar { .. }
                 | MatrixCmd::FetchEmotePicture { .. }
                 | MatrixCmd::OpenThread { .. }
-                | MatrixCmd::InThread { .. }
-                | MatrixCmd::SendFiles { .. }
-                | MatrixCmd::BigUpload(_)
+                | MatrixCmd::BigUpload(
+                    BigUploadCmd::Cancel { .. }
+                    | BigUploadCmd::Waiting { .. }
+                    | BigUploadCmd::Forget { .. }
+                    | BigUploadCmd::Told
+                    | BigUploadCmd::Keep { .. },
+                )
                 | MatrixCmd::FetchMembers { .. }
                 | MatrixCmd::Manage(_)
                 | MatrixCmd::SearchMessages { .. }
@@ -2746,7 +2822,11 @@ impl Worker {
                         Some(MatrixCmd::SearchHistory { enabled }) => {
                             options.search_history = enabled;
                         }
-                        Some(_) => {}
+                        // Nothing is sent while a login is under way: a message or
+                        // files go back to their conversation.
+                        Some(command) => {
+                            refuse_send(events, &command, NOT_CONNECTED);
+                        }
                     },
                 }
             };
@@ -2918,6 +2998,7 @@ impl Worker {
             caught_up = true;
             start_check.caught_up(client, left);
             history.caught_up();
+            send_what_waited(client).await;
             self.emit(MatrixEvent::CaughtUp);
         }
         // As the status line has it: not a stale "needs the key" of the SDK's
@@ -2951,6 +3032,12 @@ impl Worker {
             bridges.clone(),
             own_refresh.clone(),
         ));
+        // Big uploads a closed or killed page cut off: told once, before an upload of
+        // this session's own begins.
+        let (uploads, more) = big_upload::take_interrupted(client, &self.fenced).await;
+        if !uploads.is_empty() || more > 0 {
+            self.emit(MatrixEvent::BigUploadsInterrupted { uploads, more });
+        }
         let mut timelines = rooms::Timelines::new(
             client.clone(),
             self.events.clone(),
@@ -2959,6 +3046,7 @@ impl Worker {
             own_room_names.clone(),
             left.clone(),
         )
+        .with_write_fence(std::sync::Arc::clone(&self.fenced))
         .with_bridges(bridges.clone(), bridge_fetcher.clone());
         let mut people_mgr = people::People::start(
             client.clone(),
@@ -3410,6 +3498,7 @@ impl Worker {
                             verifier.caught_up();
                             history.caught_up();
                             calls.set_caught_up();
+                            send_what_waited(client).await;
                             self.emit(MatrixEvent::CaughtUp);
                         }
                     }
@@ -3470,12 +3559,29 @@ impl Worker {
                     // the excess command instead of dropping an earlier one silently.
                     Some(command) if self.is_fenced() || sync_paused => {
                         if paused_commands.len() >= MAX_PAUSED_COMMANDS {
-                            drop(command);
                             tracing::warn!("paused worker command buffer full: refusing command");
-                            self.emit(MatrixEvent::ActionFailed(
-                                "The Matrix side is paused; try again once this tab resumes."
-                                    .to_owned(),
-                            ));
+                            // A message or files go back to their conversation, as not
+                            // sent; what the app says of big uploads waiting or gone it
+                            // says again in full on resume (`App::resume_sync`), nothing
+                            // the user did; anything else is refused with a word.
+                            if !refuse_send(&self.events, &command, PAUSED_FULL)
+                                && !matches!(
+                                    command,
+                                    MatrixCmd::BigUpload(
+                                        BigUploadCmd::Waiting { .. }
+                                            | BigUploadCmd::Forget { .. }
+                                            | BigUploadCmd::Cancel { .. }
+                                            | BigUploadCmd::Told
+                                            | BigUploadCmd::Keep { .. }
+                                    )
+                                )
+                            {
+                                self.emit(MatrixEvent::ActionFailed(
+                                    "The Matrix side is paused; try again once this tab resumes."
+                                        .to_owned(),
+                                ));
+                            }
+                            drop(command);
                         } else {
                             paused_commands.push_back(command);
                         }
@@ -3669,7 +3775,7 @@ impl Worker {
             // persistent store before tearing timelines down.
             timelines.finish_uploads(upload::SHUTDOWN_WAIT).await;
         }
-        timelines.stop();
+        timelines.stop().await;
         // Do not hang on exit if the server is unreachable (already stopped above on Abandoned).
         if !matches!(end, SessionEnd::Abandoned) {
             let _ = rt::timeout(Duration::from_secs(2), sync.stop()).await;
@@ -3853,6 +3959,132 @@ fn event_cache_failed(err: &matrix_sdk_ui::sync_service::Error) -> bool {
         | Error::Supervisor => false,
     }
 }
+
+/// Messages that waited in the send queue when the app last stopped (offline, or
+/// quit before they went) go out once the session has caught up, not only when their
+/// room is opened again: matrix-sdk starts a room's queue only when it is first asked
+/// for, and advises this once at the start. A room whose queue was stopped by a failure
+/// the server refused stays as it is (its messages show as failed, for the user).
+async fn send_what_waited(client: &Client) {
+    client
+        .send_queue()
+        .respawn_tasks_for_rooms_with_unsent_requests()
+        .await;
+}
+
+/// The answer a piece of work owes the UI, given once: by [`Self::give`], or, if the
+/// work ends without it (the session stopped it, or it was dropped), the one it was
+/// made with. So a message or a file whose task is stopped half-way is still answered
+/// as not sent, and its text goes back to its conversation instead of waiting for an
+/// answer that never comes.
+struct Owed {
+    events: UnboundedSender<MatrixEvent>,
+    owed: Option<MatrixEvent>,
+}
+
+impl Owed {
+    fn new(events: UnboundedSender<MatrixEvent>, if_stopped: MatrixEvent) -> Self {
+        Self {
+            events,
+            owed: Some(if_stopped),
+        }
+    }
+
+    fn give(mut self, answer: MatrixEvent) {
+        self.owed = None;
+        let _ = self.events.send(answer);
+    }
+
+    /// From here on, stopping the work answers with `answer`.
+    fn owe(&mut self, answer: MatrixEvent) {
+        self.owed = Some(answer);
+    }
+}
+
+impl Drop for Owed {
+    fn drop(&mut self) {
+        if let Some(answer) = self.owed.take() {
+            let _ = self.events.send(answer);
+        }
+    }
+}
+
+/// What a message or files stopped half-way are answered with.
+const STOPPED: &str = "The connection stopped before it was sent";
+
+/// A message or files handed over while there is no session to send them in (before a
+/// login, while one is under way, or while a failed session waits to start again) are
+/// answered at once, so that they go back to their conversation (see
+/// [`MatrixEvent::TextNotSent`], [`MatrixEvent::FilesNotSent`]; a big upload fails, to
+/// be tried again). Other commands are left alone: whether `command` was answered.
+fn refuse_send(events: &UnboundedSender<MatrixEvent>, command: &MatrixCmd, reason: &str) -> bool {
+    let inner = if let MatrixCmd::InThread { command, .. } = command {
+        command.as_ref()
+    } else {
+        command
+    };
+    // Only what sends is answered; the rest waits for nothing.
+    let answer = if let MatrixCmd::Send { send, .. } = inner {
+        MatrixEvent::TextNotSent {
+            send: *send,
+            reason: reason.to_owned(),
+        }
+    } else if let MatrixCmd::SendFiles { send, .. } = inner {
+        MatrixEvent::FilesNotSent {
+            send: *send,
+            reason: reason.to_owned(),
+        }
+    } else if let MatrixCmd::BigUpload(BigUploadCmd::Start {
+        upload, attempt, ..
+    }) = inner
+    {
+        MatrixEvent::BigUpload(BigUploadUpdate {
+            upload: *upload,
+            attempt: *attempt,
+            state: BigUploadState::Failed(reason.to_owned()),
+        })
+    } else {
+        return false;
+    };
+    let _ = events.send(answer);
+    true
+}
+
+/// After a session failed for what may be a passing reason: waits `pause` before it is
+/// tried again. A message or files that come meanwhile have no session to go in, and are
+/// answered at once as not sent; a change of the search history setting is kept; the
+/// rest waits for nothing. False if the worker is to stop.
+async fn wait_to_try_again(
+    commands: &mut UnboundedReceiver<MatrixCmd>,
+    events: &UnboundedSender<MatrixEvent>,
+    options: &mut WorkerOptions,
+    pause: Duration,
+) -> bool {
+    let retry = rt::sleep(pause);
+    tokio::pin!(retry);
+    loop {
+        tokio::select! {
+            biased;
+            () = wait_panic_abandon() => return false,
+            _ = &mut retry => return true,
+            command = commands.recv() => match command {
+                Some(MatrixCmd::Shutdown | MatrixCmd::Abandon) | None => return false,
+                Some(MatrixCmd::SearchHistory { enabled }) => {
+                    options.search_history = enabled;
+                }
+                Some(command) => {
+                    refuse_send(events, &command, NOT_CONNECTED);
+                }
+            },
+        }
+    }
+}
+
+/// Why a message or files are answered as not sent when there is no session.
+const NOT_CONNECTED: &str = "Could not send: not connected";
+/// Why a message or files are answered as not sent when they come while this tab is
+/// paused (frozen) and too much waits already.
+const PAUSED_FULL: &str = "Could not send: this tab is paused";
 
 /// The sync is through again after it failed: what waited for the connection goes
 /// on. The search history catches up on what an outage left short. Every room's send
@@ -5053,6 +5285,57 @@ mod tests {
             command.describe(),
             "InThread($root:example.org, Typing(!room:example.org, true))"
         );
+        // A message on its way, and its answers: the number only, never its text, the
+        // room or what the server said.
+        let command = MatrixCmd::Send {
+            send: 3,
+            room_id: "!room:example.org".into(),
+            message: crate::format::Outgoing::Text {
+                plain: "secret words".into(),
+                html: None,
+                mentions: None,
+            },
+            reply_to: Some("$event:example.org".into()),
+        };
+        assert_eq!(format!("{command:?}"), "Send");
+        let event = MatrixEvent::TextQueued(3);
+        assert_eq!(format!("{event:?}"), "TextQueued(send 3)");
+        let event = MatrixEvent::TextNotSent {
+            send: 3,
+            reason: "Could not send: refused by example.org".into(),
+        };
+        assert_eq!(format!("{event:?}"), "TextNotSent(send 3)");
+        assert_eq!(
+            event.describe(),
+            "TextNotSent(send 3, Could not send: refused by example.org)"
+        );
+        let event = MatrixEvent::DraftNotSaved {
+            room_id: "!room:example.org".into(),
+            thread: Some("$root:example.org".into()),
+        };
+        assert_eq!(format!("{event:?}"), "DraftNotSaved(in a thread)");
+        assert_eq!(
+            event.describe(),
+            "DraftNotSaved(!room:example.org, $root:example.org)"
+        );
+        // Files stopped part-way: how far, never the reason (it may name a file).
+        let event = MatrixEvent::FilesPartlySent {
+            send: 3,
+            from: 1,
+            reason: "notes.txt: stopped".into(),
+        };
+        assert_eq!(format!("{event:?}"), "FilesPartlySent(from 1)");
+        // Big uploads cut off: how many, never the room or the name.
+        let event = MatrixEvent::BigUploadsInterrupted {
+            uploads: vec![Interrupted {
+                room_id: "!room:example.org".into(),
+                name: "secret plans.mp4".into(),
+                size: 5,
+                waiting: false,
+            }],
+            more: 2,
+        };
+        assert_eq!(format!("{event:?}"), "BigUploadsInterrupted(3 uploads)");
         let bridges_ev = MatrixEvent::RoomBridges {
             room_id: "!room:example.org".into(),
             networks: vec!["Signal".into()],
@@ -5150,6 +5433,7 @@ mod tests {
             ],
             caption: Some(crate::format::parse("the secret plan for example.org")),
             reply_to: Some("$event:example.org".into()),
+            noted: Vec::new(),
         };
         assert_eq!(format!("{command:?}"), "SendFiles(2 files)");
         assert_eq!(command.describe(), "SendFiles(!room:example.org, 2 files)");
@@ -5180,6 +5464,7 @@ mod tests {
             files: vec![secret.clone().into()],
             caption: None,
             reply_to: None,
+            noted: Vec::new(),
         };
         assert_eq!(format!("{command:?}"), "SendFiles(1 files)");
         if let MatrixCmd::SendFiles { files, .. } = &command {
@@ -5210,6 +5495,27 @@ mod tests {
         );
         let command = MatrixCmd::BigUpload(BigUploadCmd::Cancel { upload: 4 });
         assert_eq!(format!("{command:?}"), "BigUpload(Cancel(upload 4))");
+        let command = MatrixCmd::BigUpload(BigUploadCmd::Waiting {
+            room_id: "!room:example.org".into(),
+            files: vec![WaitingFile {
+                upload: 5,
+                name: "secret-film.mp4".into(),
+                size: 9,
+            }],
+        });
+        assert_eq!(format!("{command:?}"), "BigUpload(Waiting(1 files))");
+        assert_eq!(
+            command.describe(),
+            "BigUpload(!room:example.org, Waiting(1 files))"
+        );
+        let command = MatrixCmd::BigUpload(BigUploadCmd::Forget { uploads: vec![5] });
+        assert_eq!(format!("{command:?}"), "BigUpload(Forget(1 files))");
+        let command = MatrixCmd::BigUpload(BigUploadCmd::Told);
+        assert_eq!(format!("{command:?}"), "BigUpload(Told)");
+        let command = MatrixCmd::BigUpload(BigUploadCmd::Keep {
+            uploads: vec![1, 2],
+        });
+        assert_eq!(format!("{command:?}"), "BigUpload(Keep(2 files))");
         let command = MatrixCmd::SetOwnAvatar {
             source: crate::files::Source::Picked(film),
         };
@@ -6094,6 +6400,7 @@ mod tests {
                                 // As the app does once it is logged in.
                                 handle.send(MatrixCmd::Previews(true));
                                 handle.send(MatrixCmd::Send {
+                                    send: 0,
                                     room_id: room.id.clone(),
                                     message: crate::format::parse(&text),
                                     reply_to: None,
@@ -6230,6 +6537,7 @@ mod tests {
                                 generation: 1,
                             });
                             handle.send(MatrixCmd::Send {
+                                send: 0,
                                 room_id: room.id.clone(),
                                 message: crate::format::parse(&format!("**{body}**")),
                                 reply_to: None,
@@ -6448,6 +6756,8 @@ mod tests {
         bad_sync: std::sync::Arc<std::sync::atomic::AtomicBool>,
         /// Sync requests so far.
         syncs: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        /// Messages sent so far (`PUT …/send/m.room.message/…`).
+        messages: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         task: tokio::task::JoinHandle<()>,
     }
 
@@ -6478,12 +6788,14 @@ mod tests {
             let expire_hard = Arc::new(AtomicBool::new(false));
             let bad_sync = Arc::new(AtomicBool::new(false));
             let syncs = Arc::new(AtomicUsize::new(0));
+            let messages = Arc::new(AtomicUsize::new(0));
             let logins = Arc::new(AtomicUsize::new(0));
 
             let es = expire_soft.clone();
             let eh = expire_hard.clone();
             let bad = bad_sync.clone();
             let counted = syncs.clone();
+            let sent = messages.clone();
             let task = tokio::spawn(async move {
                 loop {
                     let Ok((mut stream, _)) = listener.accept().await else {
@@ -6493,6 +6805,7 @@ mod tests {
                     let eh = eh.clone();
                     let bad = bad.clone();
                     let counted = counted.clone();
+                    let sent = sent.clone();
                     let logins = logins.clone();
                     tokio::spawn(async move {
                         let mut buf = vec![0u8; 8192];
@@ -6564,6 +6877,15 @@ mod tests {
                             } else {
                                 ("200 OK", r#"{"pos":"1","lists":{},"rooms":{}}"#.to_owned())
                             }
+                        } else if method == "PUT" && path.contains("/send/m.room.message/") {
+                            let n = sent.fetch_add(1, Ordering::SeqCst);
+                            ("200 OK", format!(r#"{{"event_id":"$sent{n}:localhost"}}"#))
+                        } else if method == "GET" && path.contains("/state/m.room.encryption") {
+                            // No room here is encrypted: sending asks before it sends.
+                            (
+                                "404 Not Found",
+                                r#"{"errcode":"M_NOT_FOUND","error":"not found"}"#.to_owned(),
+                            )
                         } else if path.starts_with("/_matrix/client/") {
                             ("200 OK", "{}".to_owned())
                         } else {
@@ -6585,6 +6907,7 @@ mod tests {
                 expire_hard,
                 bad_sync,
                 syncs,
+                messages,
                 task,
             }
         }
@@ -6971,6 +7294,302 @@ mod tests {
 
         handle.send(MatrixCmd::Shutdown);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// After a session failed, the worker waits a moment before it tries again: a message
+    /// or files handed over meanwhile have no session to go in either, and are answered
+    /// at once as not sent, so that they go back to their conversation. A shutdown ends
+    /// the wait. Before, they were dropped there without a word.
+    #[tokio::test]
+    async fn a_message_while_a_failed_session_waits_to_be_tried_again_is_answered_as_not_sent() {
+        let (commands, mut receiver) = unbounded_channel();
+        let (events, mut answers) = unbounded_channel();
+        let mut options = WorkerOptions::agent(SecretStoreMode::File);
+        let history = options.search_history;
+        commands
+            .send(MatrixCmd::Send {
+                send: 5,
+                room_id: "!room:localhost".into(),
+                message: crate::format::parse("hello"),
+                reply_to: None,
+            })
+            .unwrap();
+        commands
+            .send(MatrixCmd::SearchHistory { enabled: !history })
+            .unwrap();
+        let pause = Duration::from_millis(100);
+        assert!(wait_to_try_again(&mut receiver, &events, &mut options, pause).await);
+        match answers.try_recv() {
+            Ok(MatrixEvent::TextNotSent { send, reason }) => {
+                assert_eq!((send, reason.as_str()), (5, NOT_CONNECTED));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(options.search_history, !history);
+
+        commands.send(MatrixCmd::Shutdown).unwrap();
+        let pause = Duration::from_secs(600);
+        assert!(!wait_to_try_again(&mut receiver, &events, &mut options, pause).await);
+    }
+
+    /// A message or files handed over while there is no session (here: before the login,
+    /// and while one is under way) are answered at once as not sent, so that they go
+    /// back to their conversation; a big upload fails, to be tried again. Before, they
+    /// were dropped without a word: the text was gone, and the app waited for an answer
+    /// for good (a reload held, the files kept on disk).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_message_with_no_session_to_go_in_is_answered_as_not_sent() {
+        use crate::files::PickedFile;
+
+        let root =
+            std::env::temp_dir().join(format!("matrix-rat-nosession-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            log_dir: root.join("log"),
+            runtime_dir: root.join("run"),
+            profile: "nosessiontest".into(),
+        };
+        paths.create_dirs().unwrap();
+        let (handle, mut events) =
+            spawn_with(paths.clone(), WorkerOptions::agent(SecretStoreMode::File));
+        assert!(matches!(
+            events.recv().await.unwrap(),
+            MatrixEvent::NeedLogin { .. }
+        ));
+        let send = |send: u64| MatrixCmd::Send {
+            send,
+            room_id: "!room:localhost".into(),
+            message: crate::format::parse("hello"),
+            reply_to: None,
+        };
+        let files = |send: u64| MatrixCmd::SendFiles {
+            send,
+            room_id: "!room:localhost".into(),
+            files: vec![std::path::PathBuf::from("/nowhere/notes.txt").into()],
+            caption: None,
+            reply_to: None,
+            noted: Vec::new(),
+        };
+        let in_thread = |command: MatrixCmd| MatrixCmd::InThread {
+            root: "$root:localhost".into(),
+            command: Box::new(command),
+        };
+        // What came back, in order: texts and files by number, big uploads by theirs.
+        async fn answers(events: &mut UnboundedReceiver<MatrixEvent>, count: usize) -> Vec<String> {
+            let mut answered = Vec::new();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while answered.len() < count {
+                    match events.recv().await.expect("worker stopped") {
+                        MatrixEvent::TextNotSent { send, reason }
+                        | MatrixEvent::FilesNotSent { send, reason } => {
+                            assert_eq!(reason, "Could not send: not connected");
+                            answered.push(format!("not sent {send}"));
+                        }
+                        MatrixEvent::BigUpload(update) => {
+                            assert_eq!(
+                                update.state,
+                                BigUploadState::Failed("Could not send: not connected".into())
+                            );
+                            answered.push(format!("upload {} failed", update.upload));
+                        }
+                        MatrixEvent::TextQueued(send) => panic!("{send} was queued"),
+                        MatrixEvent::FilesSent(send) => panic!("{send} was sent"),
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("all are answered");
+            answered
+        }
+
+        // Before a login.
+        handle.send(send(5));
+        handle.send(in_thread(send(6)));
+        handle.send(files(7));
+        handle.send(in_thread(files(8)));
+        handle.send(MatrixCmd::BigUpload(BigUploadCmd::Start {
+            upload: 1,
+            attempt: 2,
+            room_id: "!room:localhost".into(),
+            file: PickedFile::from_bytes("film.mp4", "video/mp4", vec![7; 10]),
+            caption: None,
+            reply_to: None,
+        }));
+        assert_eq!(
+            answers(&mut events, 5).await,
+            [
+                "not sent 5",
+                "not sent 6",
+                "not sent 7",
+                "not sent 8",
+                "upload 1 failed"
+            ]
+        );
+
+        // While a login is under way (to a server that never answers).
+        let server = spaces::fake::Server::answering(
+            serde_json::json!({}),
+            Box::new(|_| Some(spaces::fake::Reply::Never)),
+        )
+        .await;
+        handle.send(MatrixCmd::LoginPassword {
+            homeserver: server.url.clone(),
+            username: "alice".to_owned(),
+            password: "alicepass".to_owned().into(),
+        });
+        // Until the server has been asked, the login may not be under way yet.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while server.requests().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the login asks the server");
+        handle.send(send(9));
+        handle.send(files(10));
+        assert_eq!(answers(&mut events, 2).await, ["not sent 9", "not sent 10"]);
+        handle.send(MatrixCmd::Shutdown);
+        while events.recv().await.is_some() {}
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A message the send queue kept from an earlier run (the app was closed, or
+    /// ended, before it went) goes out at the next start, also when its room is never
+    /// opened. Before, it waited until the room's timeline was built, which only
+    /// opening the room does.
+    #[test]
+    fn a_message_kept_from_an_earlier_run_goes_out_at_the_next_start() {
+        // With a room in its store, the worker of a test build went deeper than the 2 MiB
+        // a thread of tokio's has by default (it overflowed in the 20 s the test waits
+        // without the fix, which aborts every test of the run): its threads get more.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .thread_stack_size(16 << 20)
+            .enable_all()
+            .build()
+            .unwrap();
+        let test = runtime.spawn(message_kept_from_an_earlier_run_goes_out());
+        if let Err(err) = runtime.block_on(test) {
+            std::panic::resume_unwind(err.into_panic());
+        }
+    }
+
+    async fn message_kept_from_an_earlier_run_goes_out() {
+        use std::sync::atomic::Ordering;
+        const ROOM: &str = "!waited:localhost";
+
+        let server = MockMatrixServer::start(false).await;
+        let root = std::env::temp_dir().join(format!("matrix-rat-waited-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            log_dir: root.join("log"),
+            runtime_dir: root.join("run"),
+            profile: "waitedtest".into(),
+        };
+        paths.create_dirs().unwrap();
+
+        let (handle, mut events) =
+            spawn_with(paths.clone(), WorkerOptions::agent(SecretStoreMode::File));
+        assert!(matches!(
+            events.recv().await.unwrap(),
+            MatrixEvent::NeedLogin { .. }
+        ));
+        handle.send(MatrixCmd::LoginPassword {
+            homeserver: server.base_url.clone(),
+            username: "alice".into(),
+            password: String::from("pw").into(),
+        });
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                match events.recv().await.expect("worker stopped") {
+                    MatrixEvent::LoginFailed(e) | MatrixEvent::Error(e) => panic!("{e}"),
+                    MatrixEvent::Sync(SyncStatus::Synced) => return,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for the first sync");
+        handle.send(MatrixCmd::Shutdown);
+        while events.recv().await.is_some() {}
+
+        // The earlier run: a room it was in, and a message for it that the queue held
+        // when the app ended (here the queue is off, so it never goes).
+        let passphrase: String = {
+            let v: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(paths.session_file()).unwrap()).unwrap();
+            v["passphrase"].as_str().unwrap().to_owned()
+        };
+        {
+            let rooms = spaces::fake::Server::start(
+                serde_json::json!({ "join": { ROOM: spaces::fake::joined(false, vec![]) } }),
+            )
+            .await;
+            let client = matrix_sdk::Client::builder()
+                .homeserver_url(&rooms.url)
+                .sqlite_store(paths.store_dir(), Some(&passphrase))
+                .build()
+                .await
+                .unwrap();
+            let session = matrix_sdk::AuthSession::Matrix(
+                matrix_sdk::authentication::matrix::MatrixSession {
+                    meta: matrix_sdk::SessionMeta {
+                        user_id: "@alice:localhost".try_into().unwrap(),
+                        device_id: "SOFTDEV1".into(),
+                    },
+                    tokens: matrix_sdk::authentication::SessionTokens {
+                        access_token: "tok_1".into(),
+                        refresh_token: None,
+                    },
+                },
+            );
+            client.restore_session(session).await.unwrap();
+            client
+                .sync_once(matrix_sdk::config::SyncSettings::default())
+                .await
+                .unwrap();
+            client.send_queue().set_enabled(false).await;
+            let room_id = <&matrix_sdk::ruma::RoomId>::try_from(ROOM).unwrap();
+            let room = client.get_room(room_id).expect("the room is known");
+            room.send_queue()
+                .send(
+                    matrix_sdk::ruma::events::room::message::RoomMessageEventContent::text_plain(
+                        "kept",
+                    )
+                    .into(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(server.messages.load(Ordering::SeqCst), 0);
+        }
+
+        // The next start sends it, with nothing opened.
+        let (handle, mut events) =
+            spawn_with(paths.clone(), WorkerOptions::agent(SecretStoreMode::File));
+        let sent = tokio::time::timeout(Duration::from_secs(20), async {
+            while server.messages.load(Ordering::SeqCst) == 0 {
+                tokio::select! {
+                    Some(event) = events.recv() => {
+                        if let MatrixEvent::LoginFailed(e) | MatrixEvent::Error(e) = event {
+                            panic!("{e}");
+                        }
+                    }
+                    () = tokio::time::sleep(Duration::from_millis(50)) => {}
+                }
+            }
+        })
+        .await;
+        handle.send(MatrixCmd::Shutdown);
+        while events.recv().await.is_some() {}
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            sent.is_ok(),
+            "the message kept from the earlier run was not sent"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -7787,6 +8406,56 @@ mod tests {
             refusal.contains("paused"),
             "unexpected refusal wording: {refusal}"
         );
+        // What the app says of big uploads past the cap is dropped without a word: it
+        // says it again on resume. Before, each was refused with "The Matrix side is
+        // paused", for nothing the user did (the next loop panics on that).
+        handle.send(MatrixCmd::BigUpload(BigUploadCmd::Waiting {
+            room_id: "!none:localhost".to_owned(),
+            files: Vec::new(),
+        }));
+        handle.send(MatrixCmd::BigUpload(BigUploadCmd::Forget {
+            uploads: vec![1],
+        }));
+        handle.send(MatrixCmd::BigUpload(BigUploadCmd::Cancel { upload: 1 }));
+        handle.send(MatrixCmd::BigUpload(BigUploadCmd::Told));
+        handle.send(MatrixCmd::BigUpload(BigUploadCmd::Keep {
+            uploads: Vec::new(),
+        }));
+        // A message and files past the cap go back to their conversation, as not sent.
+        // Before, they were refused like any command, and never answered: their text
+        // and files were neither sent nor given back.
+        handle.send(MatrixCmd::Send {
+            send: 7,
+            room_id: "!none:localhost".to_owned(),
+            message: crate::format::parse("hello"),
+            reply_to: None,
+        });
+        handle.send(MatrixCmd::SendFiles {
+            send: 8,
+            room_id: "!none:localhost".to_owned(),
+            files: vec![std::path::PathBuf::from("/nowhere/notes.txt").into()],
+            caption: None,
+            reply_to: None,
+            noted: Vec::new(),
+        });
+        let not_sent = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut answered = Vec::new();
+            while answered.len() < 2 {
+                match events.recv().await.expect("worker stopped") {
+                    MatrixEvent::TextNotSent { send, reason }
+                    | MatrixEvent::FilesNotSent { send, reason } => {
+                        assert_eq!(reason, "Could not send: this tab is paused");
+                        answered.push(send);
+                    }
+                    MatrixEvent::ActionFailed(msg) => panic!("refused, not answered: {msg}"),
+                    _ => {}
+                }
+            }
+            answered
+        })
+        .await
+        .expect("a message and files past the cap are answered");
+        assert_eq!(not_sent, [7, 8]);
 
         // Resume: the first 32 commands must execute in exact FIFO order (1..=32), never 33.
         handle.disarm_write_fence();

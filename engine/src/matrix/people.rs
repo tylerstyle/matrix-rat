@@ -3702,6 +3702,7 @@ mod tests {
                 generation: 1,
             });
             handle.send(MatrixCmd::Send {
+                send: 0,
                 room_id: room_id.clone(),
                 message: Outgoing::Text {
                     plain: "hi under room nick".into(),

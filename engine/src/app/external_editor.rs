@@ -74,10 +74,11 @@ impl App {
     #[cfg(any(not(target_family = "wasm"), test))]
     pub(crate) fn finish_editor(&mut self, outcome: Outcome) {
         self.dirty = true;
+        let kept = matches!(outcome, Outcome::Kept(_));
         match outcome {
             Outcome::Failed(failure) => self.show_toast(failure.message()),
             Outcome::Unchanged => {}
-            Outcome::Text(text) => {
+            Outcome::Text(text) | Outcome::Kept(text) => {
                 self.set_focus(Pane::Composer);
                 // Through `insert`: tabs and control characters are dealt with as for
                 // anything typed or pasted.
@@ -90,9 +91,17 @@ impl App {
                 let edit_had_mentions = self.complete.edit_had_mentions;
                 self.clear_completion_marks();
                 self.complete.edit_had_mentions = edit_had_mentions;
+                // Written elsewhere, not typed here: no typing notice (an emptied draft
+                // still ends one).
+                self.typing_from = None;
                 self.update_typing();
                 // Counts as a change of the draft, like anything typed.
                 self.note_draft();
+                if kept {
+                    self.show_toast(
+                        "The editor did not end well; what it saved last is in the composer",
+                    );
+                }
             }
         }
     }
@@ -237,6 +246,54 @@ mod tests {
         write_in_editor(&mut app, |_| None);
         assert_eq!(app.composer.text(), "keep me");
         assert!(app.toast.as_ref().unwrap().0.contains("draft is as it was"));
+    }
+
+    /// An editor that ended badly after it saved: the saved text is the draft
+    /// now, and stored like anything typed, with a word about it.
+    #[test]
+    fn what_an_editor_saved_before_it_ended_badly_is_the_draft() {
+        let (mut app, mut commands) = connected();
+        app.composer.insert("before");
+        app.note_draft();
+        app.request_editor_with(argv());
+        let request = app.take_editor_request().expect("a request");
+        let dir = std::env::temp_dir().join(format!("matrix-rat-app-kept-{}", std::process::id()));
+        let outcome = crate::editor::edit(&request, &dir, |_, path| {
+            std::fs::write(path, "saved, then the window closed").map(|()| false)
+        });
+        let _ = std::fs::remove_dir(&dir);
+        app.finish_editor(outcome);
+        assert_eq!(app.composer.text(), "saved, then the window closed");
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|(text, _)| text.contains("what it saved last is in the composer"))
+        );
+        app.save_idle_draft(Duration::ZERO);
+        assert_eq!(saves(&mut commands), ["!a=saved, then the window closed"]);
+    }
+
+    /// What comes back from the editor was not typed here: no typing notice for it. A key
+    /// typed afterwards is typing.
+    #[test]
+    fn the_editors_text_tells_nobody_we_are_typing() {
+        let (mut app, mut commands) = connected();
+        let typing = |commands: &mut UnboundedReceiver<MatrixCmd>| {
+            std::iter::from_fn(|| commands.try_recv().ok())
+                .filter_map(|command| match command {
+                    MatrixCmd::Typing { typing, .. } => Some(typing),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        write_in_editor(&mut app, |_| Some("written in the editor".to_owned()));
+        assert_eq!(app.composer.text(), "written in the editor");
+        assert_eq!(typing(&mut commands), Vec::<bool>::new());
+        app.on_event(InputEvent::Key(KeyEvent::new(
+            KeyCode::Char('!'),
+            KeyModifiers::NONE,
+        )));
+        assert_eq!(typing(&mut commands), [true]);
     }
 
     #[test]

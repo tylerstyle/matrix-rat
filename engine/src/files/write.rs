@@ -22,7 +22,7 @@ pub fn write_new(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<PathBu
             .duration_since(crate::time::UNIX_EPOCH)
             .map_or(0, |d| d.subsec_nanos());
         let path = dir.join(format!(
-            ".matrix-rat-{}-{nanos}-{attempt}.part",
+            "{PARTIAL}{}-{nanos}-{attempt}.part",
             std::process::id()
         ));
         match std::fs::OpenOptions::new()
@@ -72,7 +72,7 @@ impl NewFile {
                 .duration_since(crate::time::UNIX_EPOCH)
                 .map_or(0, |d| d.subsec_nanos());
             let partial = dir.join(format!(
-                ".matrix-rat-{}-{nanos}-{attempt}.part",
+                "{PARTIAL}{}-{nanos}-{attempt}.part",
                 std::process::id()
             ));
             match std::fs::OpenOptions::new()
@@ -121,6 +121,67 @@ impl Drop for NewFile {
     }
 }
 
+/// The start of the name of a file being written (`.matrix-rat-<pid>-<nanos>-<attempt>.part`).
+const PARTIAL: &str = ".matrix-rat-";
+
+/// Removes what a run of ours that was killed while writing left in `dir`: hidden
+/// `.part` files, which hold a decrypted attachment or archive. Only those of a process
+/// that is gone: one of a matrix-rat that runs now is being written.
+pub fn remove_leftovers(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        // A name that is not UTF-8 is none of ours.
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(leftover_pid) else {
+            continue;
+        };
+        // The kind of the entry itself: a link or a folder of that name is not ours.
+        if entry.file_type().is_ok_and(|kind| kind.is_file()) && !runs(pid) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// The process number in the name of a file [`write_new`] or [`NewFile`] writes, if
+/// `name` is one: three numbers written as they write them (digits only: no sign), the
+/// first a process number there can be (above 0, within `pid_t`). Anything else only
+/// looks alike, and is left alone.
+fn leftover_pid(name: &str) -> Option<u32> {
+    let number = |part: &str| {
+        (!part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+            .then(|| part.parse::<u32>().ok())
+            .flatten()
+    };
+    let rest = name.strip_prefix(PARTIAL)?.strip_suffix(".part")?;
+    let mut parts = rest.split('-');
+    let pid = number(parts.next()?)?;
+    number(parts.next()?)?;
+    number(parts.next()?)?;
+    if parts.next().is_some() || pid == 0 || libc::pid_t::try_from(pid).is_err() {
+        return None;
+    }
+    Some(pid)
+}
+
+/// Whether a process with this number runs (or may: one of another user's is there).
+fn runs(pid: u32) -> bool {
+    if pid == std::process::id() {
+        return true;
+    }
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if pid <= 0 {
+        return false;
+    }
+    // SAFETY: a plain system call; signal 0 sends nothing, it only asks whether the
+    // process is there.
+    let answer = unsafe { libc::kill(pid, 0) };
+    answer == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
 /// Gives the finished file its name. A hard link fails if the name is taken (by
 /// anything, links included) and never shows a half-written file.
 fn publish(dir: &Path, name: &str, partial: &Path) -> std::io::Result<PathBuf> {
@@ -167,6 +228,56 @@ fn publish(dir: &Path, name: &str, partial: &Path) -> std::io::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a killed run left while writing (a hidden, decrypted `.part`) goes at the
+    /// next start; one being written by a run that is alive stays, and so do files that
+    /// only look alike: another number than a process can have (a sign, 0, beyond
+    /// `pid_t`), a link, a folder. Before, they were never removed; then, those with
+    /// such numbers were.
+    #[test]
+    fn partial_files_of_a_run_that_is_gone_are_removed() {
+        let dir = std::env::temp_dir().join(format!("matrix-rat-leftovers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A process that has ended: its number is free (until it is given out again,
+        // which in this instant is as good as impossible).
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let _ = child.wait();
+        let gone = child.id();
+        let left = dir.join(format!(".matrix-rat-{gone}-123-0.part"));
+        let ours = dir.join(format!(".matrix-rat-{}-456-1.part", std::process::id()));
+        let alike = dir.join(format!(".matrix-rat-{gone}-x-0.part"));
+        let mine = dir.join("holiday.part");
+        let signed = dir.join(format!(".matrix-rat-+{gone}-+1-+0.part"));
+        let zero = dir.join(".matrix-rat-0-1-0.part");
+        let beyond = dir.join(format!(
+            ".matrix-rat-{}-1-0.part",
+            u64::from(i32::MAX.unsigned_abs()) + 1
+        ));
+        let largest = dir.join(format!(".matrix-rat-{}-1-0.part", u32::MAX));
+        let looks_alike = [&alike, &mine, &signed, &zero, &beyond, &largest];
+        for path in [&left, &ours].into_iter().chain(looks_alike) {
+            std::fs::write(path, b"data").unwrap();
+        }
+        let folder = dir.join(format!(".matrix-rat-{gone}-1-1.part"));
+        std::fs::create_dir(&folder).unwrap();
+        let target = dir.join("target.txt");
+        std::fs::write(&target, b"kept").unwrap();
+        let link = dir.join(format!(".matrix-rat-{gone}-7-0.part"));
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        remove_leftovers(&dir);
+        assert!(!left.exists());
+        assert!(ours.exists() && folder.exists());
+        for path in looks_alike {
+            assert!(path.exists(), "{}", path.display());
+        }
+        assert!(link.symlink_metadata().is_ok() && target.exists());
+        // A file that is being written right now is not taken for one.
+        let file = NewFile::create(&dir, "notes.md").unwrap();
+        remove_leftovers(&dir);
+        assert!(file.finish().unwrap().exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn nothing_is_overwritten() {

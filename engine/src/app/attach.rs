@@ -26,22 +26,17 @@ pub(crate) const BROWSER_MAX_PENDING_BYTES: u64 = 32 * 1024 * 1024;
 /// Like drafts, they belong to the conversation they were attached in.
 pub type Scope = (String, Option<String>);
 
-/// What a send handed to the worker, to give it back if none of it could be sent.
+/// What a send handed to the worker, to give it back if none of it could be sent. Its
+/// caption is kept with the drafts (`drafts::Hand::Files`).
 struct Handed {
     scope: Scope,
     files: Vec<Chosen>,
-    text: String,
 }
 
-/// Hand-written: which room, which files and what text stay out of logs.
+/// Hand-written: which room and which files stay out of logs.
 impl std::fmt::Debug for Handed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "Handed({} files, {} bytes of text)",
-            self.files.len(),
-            self.text.len()
-        )
+        write!(f, "Handed({} files)", self.files.len())
     }
 }
 
@@ -55,7 +50,8 @@ pub struct AttachState {
     /// only some time after it was handed them, so no picture of ours goes while one
     /// is out; and each answer finds its own files, whichever comes first.
     handed: HashMap<u64, Handed>,
-    /// Sends numbered so far.
+    /// Sends numbered so far; kept by `clear`, so that an answer from before a logout is
+    /// never taken for that of new files (their caption is held under the number too).
     sends: u64,
     /// The largest file the server accepts, once it has said so.
     pub limit: Option<u64>,
@@ -191,15 +187,18 @@ impl AttachState {
         self.sweep_with(Some(big_uploads));
     }
 
-    /// Forgets everything (a logout), which stops the conversions going on.
+    /// Forgets everything (a logout), which stops the conversions going on; the count of
+    /// sends goes on.
     pub fn clear(&mut self) {
         let readings = self.readings;
         let conversion_ids = self.conversion_ids;
         let video_found = self.video_found;
+        let sends = self.sends;
         *self = Self::default();
         self.readings = readings;
         self.conversion_ids = conversion_ids;
         self.video_found = video_found;
+        self.sends = sends;
     }
 
     /// Stops the conversions whose chip is gone, and removes the files of ours (pasted
@@ -303,7 +302,23 @@ impl App {
     /// A send was handed to the worker and not answered yet: at the end, the shell
     /// gives the worker longer to finish.
     pub fn sends_out(&self) -> bool {
-        self.attach.sends_out() || self.big_uploads.running()
+        self.attach.sends_out() || self.big_uploads.running() || self.drafts.texts_out()
+    }
+
+    /// Whether loading the browser's page again now would lose something: a send on
+    /// its way, a recovery key, a voice message recorded here, or a room archive being
+    /// made. The browser asks before the page goes (`beforeunload`), and an update that
+    /// would load it again waits (`service_worker::sending`), also one that another tab
+    /// started.
+    pub fn reload_held(&self) -> bool {
+        self.sends_out() || self.recovery_at_stake() || self.voice_at_stake() || self.archive_runs()
+    }
+
+    /// A message was handed to the worker and not answered yet: its draft is cleared
+    /// only once the answer says the send queue holds it, so the shell waits a moment
+    /// for that answer before it stops the worker.
+    pub fn texts_out(&self) -> bool {
+        self.drafts.texts_out()
     }
 
     /// The files waiting to be sent to the open room.
@@ -489,6 +504,8 @@ impl App {
             .and_then(|scope| self.attach.stash.remove(&scope))
             .unwrap_or_default();
         self.composer.set_text(&draft);
+        // Put back, not typed: no typing notice for it.
+        self.typing_from = None;
     }
 
     /// Puts back the draft that `/upload` set aside for `scope` (or clears `/upload `),
@@ -722,11 +739,24 @@ impl App {
                 if matches!(files[idx].source, Source::Picked(_)) {
                     let cap = next_caption.take();
                     let rep = next_reply.take();
+                    let carries_text = first_group;
                     first_group = false;
                     if let Some(id) =
                         self.queue_big_upload(&scope, &files[idx], cap, rep, last_send)
                     {
                         last_upload = Some(id);
+                        // A big file's caption stays the stored draft until its message
+                        // is in the send queue: a page closed or reloaded meanwhile loses
+                        // the file, not the text. Stored now if it is not yet, as the
+                        // upload may take minutes.
+                        if carries_text && !raw_text.trim().is_empty() {
+                            self.save_draft_before_files();
+                            self.hand_draft(
+                                super::drafts::Hand::Big(id),
+                                scope.clone(),
+                                raw_text.clone(),
+                            );
+                        }
                     }
                     idx += 1;
                 } else {
@@ -753,6 +783,20 @@ impl App {
                     self.attach.sends += 1;
                     let send_id = self.attach.sends;
                     last_send = Some(send_id);
+                    // Their caption stays the stored draft until the send queue holds
+                    // them, also while they wait behind a big upload: stored now if it is
+                    // not yet, as that, and reading and encrypting the files, may take a
+                    // while, and a crash or a kill meanwhile would lose it. What comes
+                    // back if none of it can be sent: the text only if it was their
+                    // caption.
+                    if !handed_text.trim().is_empty() {
+                        self.save_draft_before_files();
+                    }
+                    self.hand_draft(
+                        super::drafts::Hand::Files(send_id),
+                        scope.clone(),
+                        handed_text,
+                    );
                     if let Some(after_upload) = last_upload {
                         self.defer_small_send(
                             after_upload,
@@ -760,7 +804,6 @@ impl App {
                             &scope,
                             group,
                             outgoing,
-                            handed_text,
                             cap,
                             rep,
                         );
@@ -771,19 +814,20 @@ impl App {
                             files: outgoing,
                             caption: cap,
                             reply_to: rep,
+                            noted: Vec::new(),
                         });
                         self.attach.handed.insert(
                             send_id,
                             Handed {
                                 scope: scope.clone(),
                                 files: group,
-                                text: handed_text,
                             },
                         );
                     }
                 }
             }
             self.pump_big_uploads();
+            self.note_queued_uploads();
             self.show_big_uploads();
         } else {
             // Demo mode: everything happens locally.
@@ -824,6 +868,8 @@ impl App {
         self.composer.take();
         self.clear_completion_marks();
         self.compose_mode = ComposeMode::Normal;
+        // A draft kept aside for a command is back, and still unsent, as after a message.
+        self.restore_aside_draft();
         // The caption was the draft.
         self.forget_sent_draft();
         if self.timeline.detached {
@@ -843,10 +889,22 @@ impl App {
             || item.files.is_empty()
             || !self.rooms.iter().any(|room| room.id == item.scope.0)
         {
+            // Not sent: no longer noted as waiting.
+            self.forget_waiting_files(&item);
+            // Its caption, held as the draft since Enter, goes back where it was written
+            // (quietly after a logout; with a word only, where the room is gone).
+            self.draft_not_sent(
+                super::drafts::Hand::Files(item.send_id),
+                "The files could not be sent",
+            );
             self.sweep_attachments();
             self.on_big_upload_send_finished(item.send_id);
             return;
         }
+        // Still noted as waiting until the send queue holds them, or the worker refuses
+        // them (it forgets each note then): a page closed while they are read and
+        // encrypted has them told at the next start.
+        let noted = self.big_uploads.noted_until_answered(&item);
         let mut files = Vec::with_capacity(item.files.len());
         let mut outgoing = Vec::with_capacity(item.files.len());
         for entry in item.files {
@@ -859,6 +917,7 @@ impl App {
             files: outgoing,
             caption: item.caption,
             reply_to: item.reply_to,
+            noted,
         };
         let command = match item.thread_root {
             Some(root) => MatrixCmd::InThread {
@@ -875,15 +934,15 @@ impl App {
             Handed {
                 scope: item.scope,
                 files,
-                text: item.text,
             },
         );
     }
 
     /// The worker could not send the first of a send's files, the one the caption (and a
-    /// reply) belonged to, and so sent none: they wait again, and the text is back if
-    /// nothing was written in the meantime.
+    /// reply) belonged to, and so sent none: they wait again, and so does the caption,
+    /// above anything written since (`App::draft_not_sent`).
     pub(super) fn on_files_not_sent(&mut self, send: u64, reason: String) {
+        let hand = super::drafts::Hand::Files(send);
         // Stale answers (already answered, or from before a logout) are ignored quietly
         // so they never flash an error toast over the login form.
         let Some(handed) = self.attach.handed.remove(&send) else {
@@ -892,32 +951,64 @@ impl App {
         };
         if self.logged_out {
             self.sweep_attachments();
+            // Forgets the caption too, quietly.
+            self.draft_not_sent(hand, &reason);
             return;
         }
         // A room that was left meanwhile has no composer for them to wait in.
         if self.rooms.iter().any(|room| room.id == handed.scope.0) {
-            let here = self.attach_scope().as_ref() == Some(&handed.scope);
             let waiting = self.attach.pending.entry(handed.scope).or_default();
             for file in handed.files {
                 if !waiting.iter().any(|other| other.source == file.source) {
                     waiting.push(file);
                 }
             }
-            if here && self.composer.is_empty() && self.compose_mode == ComposeMode::Normal {
-                self.composer.set_text(&handed.text);
-            }
         }
         // After the files are back: a pasted picture among them stays.
         self.sweep_attachments();
-        self.show_toast(format!("{reason}. Nothing was sent"));
+        if !self.draft_not_sent(hand, &reason) {
+            self.show_toast(format!("{reason}. Nothing was sent"));
+        }
         self.on_big_upload_send_finished(send);
     }
 
     /// The worker has read the files of a send and needs them no more: pasted pictures
-    /// that no chip shows go, once no other send is out.
+    /// that no chip shows go, once no other send is out. Their caption is in the send
+    /// queue with the first of them: no draft any more.
     pub(super) fn on_files_sent(&mut self, send: u64) {
         self.attach.handed.remove(&send);
         self.sweep_attachments();
+        self.draft_queued(super::drafts::Hand::Files(send));
+        self.on_big_upload_send_finished(send);
+    }
+
+    /// A send stopped (the session ended) after its first files were in the send queue:
+    /// those go, and their caption with the first, so it is no draft any more. The files
+    /// from `from` on were not sent, and do not wait for another try: the end of a session
+    /// (signed out, or the session expired) clears the composer right after. The user is
+    /// told how many, to attach them again.
+    pub(super) fn on_files_partly_sent(&mut self, send: u64, from: usize, reason: &str) {
+        let Some(handed) = self.attach.handed.remove(&send) else {
+            self.sweep_attachments();
+            return;
+        };
+        self.draft_queued(super::drafts::Hand::Files(send));
+        let count = handed.files.len();
+        // Not after a logout (the user knows), nor for a room that was left meanwhile.
+        let tell = !self.logged_out && self.rooms.iter().any(|room| room.id == handed.scope.0);
+        // Their files are let go, pasted pictures among them.
+        self.sweep_attachments();
+        // How many were not sent, not how many went: one before `from` that could not be
+        // sent was reported on its own, and did not go either.
+        let unsent = count.saturating_sub(from);
+        if tell {
+            self.show_toast(if unsent == 1 {
+                format!("{reason}: 1 of {count} files was not sent. Attach it again")
+            } else {
+                format!("{reason}: {unsent} of {count} files were not sent. Attach them again")
+            });
+        }
+        // The send is settled: a big upload picked after its files may start.
         self.on_big_upload_send_finished(send);
     }
 }
@@ -1674,6 +1765,116 @@ mod tests {
         assert!(sent(&mut commands).is_empty());
     }
 
+    /// A send stopped after its first file was in the send queue (the session ended):
+    /// the files after it were not sent, and the user is told how many, to attach them
+    /// again; the caption (gone with the first) does not come back. Not how many went:
+    /// one between that could not be sent did not (it was reported on its own), and was
+    /// counted. Before, they were put back and said to wait to be sent again, which the
+    /// end of the session undid at once: it clears the composer.
+    #[test]
+    fn files_not_reached_when_a_send_stopped_are_told_as_not_sent() {
+        let scratch = Scratch::new("app-partly");
+        let one = scratch.file("one.txt", b"one");
+        let two = scratch.file("two.txt", b"two");
+        let three = scratch.file("three.txt", b"three");
+        let (mut app, mut commands) = connected();
+        app.on_event(InputEvent::Paste(format!(
+            "{}\n{}\n{}",
+            one.display(),
+            two.display(),
+            three.display()
+        )));
+        type_text(&mut app, "the caption");
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(sent(&mut commands).len(), 1);
+        assert!(app.attachments().is_empty() && app.composer.is_empty());
+
+        app.on_matrix(MatrixEvent::FilesPartlySent {
+            send: app.attach.last_send(),
+            from: 1,
+            reason: "The connection stopped before it was sent".to_owned(),
+        });
+        assert!(paths(&app).is_empty());
+        assert_eq!(app.composer.text(), "");
+        assert_eq!(
+            toast(&app),
+            "The connection stopped before it was sent: 2 of 3 files were not sent. Attach \
+             them again"
+        );
+
+        // Stopped at the third, the second could not be sent: one went, one was not
+        // sent.
+        app.on_event(InputEvent::Paste(format!(
+            "{}\n{}\n{}",
+            one.display(),
+            two.display(),
+            three.display()
+        )));
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(sent(&mut commands).len(), 1);
+        app.on_matrix(MatrixEvent::FilesPartlySent {
+            send: app.attach.last_send(),
+            from: 2,
+            reason: "The connection stopped before it was sent".to_owned(),
+        });
+        assert_eq!(
+            toast(&app),
+            "The connection stopped before it was sent: 1 of 3 files was not sent. Attach it \
+             again"
+        );
+    }
+
+    /// Files sent before a logout are numbered apart from those sent after it: a late
+    /// answer from the session that ended never gives back the next session's files or
+    /// caption. Before, the numbers started again at a logout.
+    #[test]
+    fn a_late_answer_from_before_a_logout_never_takes_the_next_sessions_files() {
+        let scratch = Scratch::new("app-sends-logout");
+        let notes = scratch.file("notes.txt", b"hello");
+        let (mut app, mut commands) = connected();
+        app.on_event(InputEvent::Paste(notes.display().to_string()));
+        type_text(&mut app, "before");
+        app.on_event(key(KeyCode::Enter));
+        let before = app.attach.last_send();
+        app.reset_session();
+        // Signed in again.
+        app.logged_out = false;
+        app.rooms = vec![Room::new("!a", "Alpha", RoomKind::Room)];
+        app.active = 0;
+        app.perform(Action::Focus(crate::action::Pane::Composer));
+        app.on_event(InputEvent::Paste(notes.display().to_string()));
+        type_text(&mut app, "after");
+        app.on_event(key(KeyCode::Enter));
+        assert_ne!(app.attach.last_send(), before);
+        assert_eq!(sent(&mut commands).len(), 2);
+        app.on_matrix(MatrixEvent::FilesNotSent {
+            send: before,
+            reason: "The connection stopped before it was sent".to_owned(),
+        });
+        assert_eq!(app.composer.text(), "");
+        assert!(app.attachments().is_empty());
+        assert!(app.sends_out());
+    }
+
+    /// The caption of files is stored as the draft before they are handed to the worker,
+    /// though it was typed a moment ago: reading and encrypting them may take a while.
+    /// Before, it was stored only after a pause in typing, so a crash or a kill
+    /// meanwhile lost it.
+    #[test]
+    fn the_caption_of_files_is_stored_before_they_go() {
+        let scratch = Scratch::new("app-caption-stored");
+        let notes = scratch.file("notes.txt", b"hello");
+        let (mut app, mut commands) = connected();
+        app.on_event(InputEvent::Paste(notes.display().to_string()));
+        type_text(&mut app, "the caption");
+        app.on_event(key(KeyCode::Enter));
+        let order: Vec<String> = std::iter::from_fn(|| commands.try_recv().ok())
+            .map(|command| command.describe())
+            .filter(|seen| seen.starts_with("SaveDraft") || seen.starts_with("SendFiles"))
+            .collect();
+        assert_eq!(order, ["SaveDraft(!a, 11 bytes)", "SendFiles(!a, 1 files)"]);
+    }
+
     #[test]
     fn files_the_worker_could_not_send_come_back() {
         let scratch = Scratch::new("app-back");
@@ -1694,7 +1895,10 @@ mod tests {
             send: app.attach.last_send(),
             reason: "notes.txt does not exist".to_owned(),
         });
-        assert_eq!(toast(&app), "notes.txt does not exist. Nothing was sent");
+        assert_eq!(
+            toast(&app),
+            "notes.txt does not exist. Nothing was sent: the text is back in the composer"
+        );
         assert_eq!(paths(&app), [notes.clone(), other.clone()]);
         assert_eq!(app.composer.text(), "the caption");
         // Only once, and never over something written since.
