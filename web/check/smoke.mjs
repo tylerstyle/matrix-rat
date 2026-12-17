@@ -8151,6 +8151,9 @@ if (sessionUrl && part("session")) {
       const steadyRoomList = roomList.some((e) => !e.timeout0);
       const encLongPolls = started.filter((e) => e.connId === "encryption" && !e.timeout0).length;
       const allHavePos = started.every((e) => e.hasPos);
+      // Which went without one, for the message: connection, timeout, answered or aborted.
+      const noPos = started.filter((e) => !e.hasPos)
+        .map((e) => `${e.connId ?? "?"}:${e.timeout}:${e.ok ? "ok" : e.aborted ? "ab" : "-"}`).join(",");
       return {
         total: started.length,
         timeout0,
@@ -8161,6 +8164,7 @@ if (sessionUrl && part("session")) {
         steadyRoomList,
         encLongPolls,
         allHavePos,
+        noPos,
       };
     };
     const readSyncPhase = async (phase) => {
@@ -8187,6 +8191,7 @@ if (sessionUrl && part("session")) {
           const timeout = params.get("timeout");
           const entry = {
             phase: state.phase,
+            at: Date.now(),
             timeout,
             timeout0: timeout === "0",
             hasPos: params.has("pos"),
@@ -8232,7 +8237,15 @@ if (sessionUrl && part("session")) {
       };
       return true;
     })()`);
+    // Quiet since the last answer the page saw. A request that starts also follows an
+    // answer on its connection: one to a request made before this watch began, which
+    // the app counts but the watch did not see.
+    const syncQuietFor = `(() => { const s = window.__syncNudge;
+      return Date.now() - Math.max(s.respAt, ...s.log.map((e) => e.at)); })()`;
     let fresh, burst, cooldown, second;
+    let encPos = false;
+    let encPosWait = 0;
+    let encPosSinceLoad = 0;
     try {
       await sleep(2200);
       await page.eval(`window.__syncNudge.phase = "fresh"; true`);
@@ -8247,8 +8260,31 @@ if (sessionUrl && part("session")) {
       fresh = await readSyncPhase("fresh");
 
       await page.eval(`window.__syncNudge.phase = "wait1"; true`);
+      // A restart keeps the `pos` a connection has. After a load the encryption connection's
+      // first request has none, and the server may hold it for its whole long poll (30 s)
+      // when there is nothing to say: until that answer, every restart sends it without one
+      // again, and there is nothing to keep. So the check goes on once that connection's
+      // requests carry a `pos`, counting the quiet time from the answer that gave it.
+      const encPosFrom = Date.now();
+      while (Date.now() - encPosFrom < 45000) {
+        const seen = await page.eval(`(async () => {
+          const s = window.__syncNudge;
+          if (s.pendingParses.length) await Promise.all(s.pendingParses.splice(0));
+          const first = s.log.find((e) => e.connId === "encryption" && e.hasPos);
+          if (!first) return null;
+          s.respAt = Math.max(s.respAt, first.at);
+          return Math.round(performance.now() - (Date.now() - first.at));
+        })()`);
+        if (seen !== null) {
+          encPos = true;
+          encPosSinceLoad = seen;
+          break;
+        }
+        await sleep(250);
+      }
+      encPosWait = Date.now() - encPosFrom;
       for (let i = 0; i < 50; i += 1) {
-        if ((await page.eval("Date.now() - window.__syncNudge.respAt")) >= 11000) break;
+        if ((await page.eval(syncQuietFor)) >= 11000) break;
         await sleep(500);
       }
 
@@ -8279,7 +8315,7 @@ if (sessionUrl && part("session")) {
 
       await page.eval(`window.__syncNudge.phase = "wait2"; true`);
       for (let i = 0; i < 50; i += 1) {
-        if ((await page.eval("Date.now() - window.__syncNudge.respAt")) >= 11000) break;
+        if ((await page.eval(syncQuietFor)) >= 11000) break;
         await sleep(500);
       }
 
@@ -8299,12 +8335,12 @@ if (sessionUrl && part("session")) {
     ok("sync nudge on visibilitychange/online/pageshow restarts stale sync without disturbing fresh sync",
       fresh.recoveryStarts === 0 && fresh.timeout0 === 0 && fresh.abortedInPhase === 0 &&
       burst.recoveryStarts === 1 && burst.selfAborted === 0 && burst.abortedInPhase <= 2 &&
-      burst.steadyRoomList && burst.encLongPolls >= 1 && burst.allHavePos &&
+      encPos && burst.steadyRoomList && burst.encLongPolls >= 1 && burst.allHavePos &&
       cooldown.recoveryStarts === 0 && cooldown.timeout0 === 0 && cooldown.abortedInPhase === 0 &&
       second.recoveryStarts === 1 && second.selfAborted === 0 &&
       second.abortedInPhase >= 1 && second.abortedInPhase <= 2 &&
       second.steadyRoomList && second.encLongPolls >= 1 && second.allHavePos,
-      `fresh(${fmtPhase(fresh)}), burst(${fmtPhase(burst)}, steady=${burst.steadyRoomList}, enc=${burst.encLongPolls}, pos=${burst.allHavePos}), cooldown(${fmtPhase(cooldown)}), second(${fmtPhase(second)}, steady=${second.steadyRoomList}, enc=${second.encLongPolls}, pos=${second.allHavePos})`);
+      `encPos=${encPos} (waited ${encPosWait} ms, ${encPosSinceLoad} ms after the load), fresh(${fmtPhase(fresh)}), burst(${fmtPhase(burst)}, steady=${burst.steadyRoomList}, enc=${burst.encLongPolls}, pos=${burst.allHavePos} [${burst.noPos}]), cooldown(${fmtPhase(cooldown)}), second(${fmtPhase(second)}, steady=${second.steadyRoomList}, enc=${second.encLongPolls}, pos=${second.allHavePos} [${second.noPos}])`);
 
     // Leave & forget Step 12 Check before logging out so the token is still valid, then
     // trigger an unread message in Test Lounge (so BadgeSync goes > 0) and cleanly log
