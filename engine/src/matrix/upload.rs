@@ -311,7 +311,7 @@ impl Uploads {
                     }
                 }
                 // The first is in the send queue, with the caption: stopped from here
-                // on, the files after this one were not sent, and wait to be sent again.
+                // on, the files after this one were not sent.
                 answer.owe(if n + 1 < count {
                     MatrixEvent::FilesPartlySent {
                         send,

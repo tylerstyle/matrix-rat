@@ -337,8 +337,8 @@ sent while a big upload is on its way, which wait behind it (it comes back if yo
 them off; a page closed meanwhile has the next start tell of them too). Files sent with
 no session
 to send them in come back the same way; several files sent at once whose sending stops
-part-way (the connection to the server failed, and is made again) wait in the composer
-again, those not sent yet, and you are told how many. Messages still waiting in the
+part-way (the session ended: you were signed out, or it expired) go as far as they got, and
+you are told how many were not sent, to attach them again. Messages still waiting in the
 send queue from an earlier run go out once the app has caught up, without opening their
 room. Others see that you are typing only while you type: not for text that comes back
 into the composer (a discarded message, the editor's, a draft), nor while you scroll or

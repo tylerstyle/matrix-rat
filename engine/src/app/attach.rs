@@ -976,7 +976,9 @@ impl App {
 
     /// A send stopped (the session ended) after its first files were in the send queue:
     /// those go, and their caption with the first, so it is no draft any more. The files
-    /// from `from` on were not sent: they wait in the composer again.
+    /// from `from` on were not sent, and do not wait for another try: the end of a session
+    /// (signed out, or the session expired) clears the composer right after. The user is
+    /// told how many, to attach them again.
     pub(super) fn on_files_partly_sent(&mut self, send: u64, from: usize, reason: &str) {
         let Some(handed) = self.attach.handed.remove(&send) else {
             self.sweep_attachments();
@@ -984,26 +986,18 @@ impl App {
         };
         self.draft_queued(super::drafts::Hand::Files(send));
         let count = handed.files.len();
-        // Not after a logout, nor in a room that was left meanwhile.
-        let back = !self.logged_out && self.rooms.iter().any(|room| room.id == handed.scope.0);
-        if back {
-            let waiting = self.attach.pending.entry(handed.scope).or_default();
-            for file in handed.files.into_iter().skip(from) {
-                if !waiting.iter().any(|other| other.source == file.source) {
-                    waiting.push(file);
-                }
-            }
-        }
-        // After the files are back: a pasted picture among them stays.
+        // Not after a logout (the user knows), nor for a room that was left meanwhile.
+        let tell = !self.logged_out && self.rooms.iter().any(|room| room.id == handed.scope.0);
+        // Their files are let go, pasted pictures among them.
         self.sweep_attachments();
-        // How many wait, not how many went: one before `from` that could not be sent
-        // was reported on its own, and did not go either.
-        let waiting = count.saturating_sub(from);
-        if back {
-            self.show_toast(if waiting == 1 {
-                format!("{reason}: 1 of {count} files waits to be sent again")
+        // How many were not sent, not how many went: one before `from` that could not be
+        // sent was reported on its own, and did not go either.
+        let unsent = count.saturating_sub(from);
+        if tell {
+            self.show_toast(if unsent == 1 {
+                format!("{reason}: 1 of {count} files was not sent. Attach it again")
             } else {
-                format!("{reason}: {waiting} of {count} files wait to be sent again")
+                format!("{reason}: {unsent} of {count} files were not sent. Attach them again")
             });
         }
         // The send is settled: a big upload picked after its files may start.
@@ -1763,12 +1757,14 @@ mod tests {
         assert!(sent(&mut commands).is_empty());
     }
 
-    /// A send stopped after its first file was in the send queue: the files after it
-    /// wait in the composer again, the caption (gone with the first) does not come
-    /// back, and the user is told how many wait. Not how many went: one between that
-    /// could not be sent did not (it was reported on its own), and was counted.
+    /// A send stopped after its first file was in the send queue (the session ended):
+    /// the files after it were not sent, and the user is told how many, to attach them
+    /// again; the caption (gone with the first) does not come back. Not how many went:
+    /// one between that could not be sent did not (it was reported on its own), and was
+    /// counted. Before, they were put back and said to wait to be sent again, which the
+    /// end of the session undid at once: it clears the composer.
     #[test]
-    fn files_not_reached_when_a_send_stopped_come_back() {
+    fn files_not_reached_when_a_send_stopped_are_told_as_not_sent() {
         let scratch = Scratch::new("app-partly");
         let one = scratch.file("one.txt", b"one");
         let two = scratch.file("two.txt", b"two");
@@ -1790,15 +1786,16 @@ mod tests {
             from: 1,
             reason: "The connection stopped before it was sent".to_owned(),
         });
-        assert_eq!(paths(&app), [two.clone(), three.clone()]);
+        assert!(paths(&app).is_empty());
         assert_eq!(app.composer.text(), "");
         assert_eq!(
             toast(&app),
-            "The connection stopped before it was sent: 2 of 3 files wait to be sent again"
+            "The connection stopped before it was sent: 2 of 3 files were not sent. Attach \
+             them again"
         );
 
-        // Stopped at the third, the second could not be sent: one went, one waits.
-        app.attach.pending.clear();
+        // Stopped at the third, the second could not be sent: one went, one was not
+        // sent.
         app.on_event(InputEvent::Paste(format!(
             "{}\n{}\n{}",
             one.display(),
@@ -1814,7 +1811,8 @@ mod tests {
         });
         assert_eq!(
             toast(&app),
-            "The connection stopped before it was sent: 1 of 3 files waits to be sent again"
+            "The connection stopped before it was sent: 1 of 3 files was not sent. Attach it \
+             again"
         );
     }
 
