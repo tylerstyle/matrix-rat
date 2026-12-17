@@ -940,13 +940,26 @@ impl App {
             .find(|room| room.id == first.room_id)
             .map(|room| format!(" in {}", room.name))
             .unwrap_or_default();
-        self.show_toast(match interrupted.len() {
-            1 => {
+        // A file that was waiting its turn never started: it did not "not finish".
+        let waited = interrupted.iter().filter(|cut| cut.waiting).count();
+        self.show_toast(match (interrupted.len(), waited) {
+            (1, 0) => {
                 format!("An upload did not finish and was not sent: {what}{place}. Attach it again")
             }
-            n => format!(
+            (1, _) => {
+                format!("A file waiting to be sent was not sent: {what}{place}. Attach it again")
+            }
+            (n, 0) => format!(
                 "{n} uploads did not finish and were not sent, {what}{place} among them. Attach \
                  them again"
+            ),
+            (n, waited) if waited == n => format!(
+                "{n} files waiting to be sent were not sent, {what}{place} among them. Attach \
+                 them again"
+            ),
+            (n, _) => format!(
+                "{n} files were not sent (uploads cut off, or waiting their turn), {what}{place} \
+                 among them. Attach them again"
             ),
         });
     }
@@ -2778,6 +2791,7 @@ mod tests {
             room_id: "!film".to_owned(),
             name: name.to_owned(),
             size: 3 * 1024 * 1024 * 1024,
+            waiting: false,
         };
         app.on_matrix(MatrixEvent::BigUploadsInterrupted(vec![cut_off(
             "holiday.mp4",
@@ -2825,6 +2839,48 @@ mod tests {
         ]));
         assert!(
             toast(&app).starts_with("2 uploads did not finish and were not sent, one.mp4 ("),
+            "{}",
+            toast(&app)
+        );
+    }
+
+    /// A file that was still waiting its turn when the page closed never started: it is
+    /// told as a file not sent, not as an upload that did not finish; several as files,
+    /// and a mix as both. Before, each was told as an upload cut off.
+    #[test]
+    fn a_file_that_waited_its_turn_is_told_as_not_sent() {
+        let (mut app, _commands) = connected();
+        let cut = |name: &str, waiting: bool| Interrupted {
+            room_id: "!a".to_owned(),
+            name: name.to_owned(),
+            size: 5,
+            waiting,
+        };
+        app.on_big_uploads_interrupted(vec![cut("photo.png", true)]);
+        assert_eq!(
+            toast(&app),
+            format!(
+                "A file waiting to be sent was not sent: photo.png ({}) in Alpha. Attach it again",
+                human_size(5)
+            )
+        );
+        app.on_big_uploads_interrupted(vec![cut("one.png", true), cut("two.png", true)]);
+        assert!(
+            toast(&app).starts_with("2 files waiting to be sent were not sent, one.png ("),
+            "{}",
+            toast(&app)
+        );
+        app.on_big_uploads_interrupted(vec![cut("film.mp4", false), cut("two.png", true)]);
+        assert!(
+            toast(&app).starts_with(
+                "2 files were not sent (uploads cut off, or waiting their turn), film.mp4 ("
+            ),
+            "{}",
+            toast(&app)
+        );
+        app.on_big_uploads_interrupted(vec![cut("film.mp4", false)]);
+        assert!(
+            toast(&app).starts_with("An upload did not finish and was not sent: film.mp4 ("),
             "{}",
             toast(&app)
         );

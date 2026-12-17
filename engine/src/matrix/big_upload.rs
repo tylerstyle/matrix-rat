@@ -231,6 +231,7 @@ impl BigUploads {
                 room_id: timeline.room().room_id().to_string(),
                 name: noted_name(command.file.name()),
                 size: command.file.size(),
+                waiting: false,
             })
             .await;
         let control = Arc::new(Control::default());
@@ -310,6 +311,7 @@ impl BigUploads {
                 room_id: room_id.to_owned(),
                 name: noted_name(&file.name),
                 size: file.size,
+                waiting: true,
             })
             .collect();
         self.under_way.note_all(noted).await;
@@ -461,6 +463,10 @@ struct Noted {
     room_id: String,
     name: String,
     size: u64,
+    /// A file waiting its turn, never started ([`BigUploadCmd::Waiting`]). Notes of
+    /// earlier versions have none: they were all started uploads.
+    #[serde(default)]
+    waiting: bool,
 }
 
 /// A big upload that a closed or killed page cut off: the room it was going to, and the
@@ -470,6 +476,8 @@ pub struct Interrupted {
     pub room_id: String,
     pub name: String,
     pub size: u64,
+    /// It was waiting its turn and never started: a file, not an upload cut off.
+    pub waiting: bool,
 }
 
 /// Hand-written: the room and the name are the user's.
@@ -571,6 +579,7 @@ pub async fn take_interrupted(client: &Client) -> Vec<Interrupted> {
             room_id: noted.room_id,
             name: noted_name(&noted.name),
             size: noted.size,
+            waiting: noted.waiting,
         })
         .collect()
 }
@@ -2057,6 +2066,7 @@ mod tests {
             room_id: "!secret-room:example.org".into(),
             name: "secret-holiday.mov".into(),
             size: 3,
+            waiting: false,
         };
         assert_eq!(format!("{cut:?}"), "Interrupted(3 bytes)");
     }
@@ -2076,6 +2086,7 @@ mod tests {
             room_id: "!room:localhost".into(),
             name,
             size: 5,
+            waiting: false,
         };
         // As an earlier version noted them.
         let all = [
@@ -2136,14 +2147,33 @@ mod tests {
                 ((1 << 62) + 1, "photo.png".to_owned())
             ]
         );
-        let told: Vec<(String, u64)> = take_interrupted(&client)
+        let told: Vec<(String, u64, bool)> = take_interrupted(&client)
             .await
             .into_iter()
-            .map(|cut| (cut.name, cut.size))
+            .map(|cut| (cut.name, cut.size, cut.waiting))
             .collect();
         assert_eq!(
             told,
-            [("next.mp4".to_owned(), 9), ("photo.png".to_owned(), 3)]
+            [
+                ("next.mp4".to_owned(), 9, true),
+                ("photo.png".to_owned(), 3, true)
+            ]
+        );
+
+        // As an earlier version noted them: started uploads.
+        client
+            .state_store()
+            .set_custom_value(
+                UNDER_WAY,
+                br#"[{"upload":1,"room_id":"!room:localhost","name":"film.mp4","size":5}]"#
+                    .to_vec(),
+            )
+            .await
+            .unwrap();
+        let told = take_interrupted(&client).await;
+        assert_eq!(
+            (told[0].name.as_str(), told[0].waiting),
+            ("film.mp4", false)
         );
     }
 

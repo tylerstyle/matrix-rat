@@ -5299,6 +5299,7 @@ mod tests {
             room_id: "!room:example.org".into(),
             name: "secret plans.mp4".into(),
             size: 5,
+            waiting: false,
         }]);
         assert_eq!(format!("{event:?}"), "BigUploadsInterrupted(1 uploads)");
         let bridges_ev = MatrixEvent::RoomBridges {
