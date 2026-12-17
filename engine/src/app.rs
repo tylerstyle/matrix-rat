@@ -61,8 +61,10 @@ pub(crate) use attach::Scope;
 #[cfg(not(target_family = "wasm"))]
 pub use drafts::{read_and_remove_pending_drafts, write_pending_drafts};
 #[cfg(not(target_family = "wasm"))]
-pub use fs_query::{FS_QUERY_TIMEOUT, FsKindKey, FsQuery, FsReply};
+pub use fs_query::{FsKindKey, FsQuery, FsReply};
 pub(crate) use media::ViewerNav;
+#[cfg(not(target_family = "wasm"))]
+pub use notes::WavRequest;
 pub use playback::{AudioState, AudioView};
 pub use text_field::{EnterHint, TextFocus, TextKind};
 pub use transcode::ConvertView;

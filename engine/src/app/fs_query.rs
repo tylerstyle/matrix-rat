@@ -17,7 +17,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use super::{App, ComposeMode};
+use super::App;
 use crate::action::Pane;
 use crate::devices::KeysStage;
 use crate::format::Outgoing;
@@ -27,9 +27,15 @@ use crate::model::Attachment;
 use crate::time::Instant;
 use crate::upload::{self, Chosen, Completion};
 
-/// Maximum time the UI waits for a single background filesystem query before abandoning
-/// the pending slot and showing a truthful error (`fs M3`).
+/// Maximum time the UI waits for a quick filesystem check (stat, directory completion,
+/// dropped-path check) before abandoning the pending slot and showing a truthful error
+/// (`fs M3`).
 pub const FS_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Longer bound for [`FsQueryKind::AvatarPrepare`], which reads and decodes a full image
+/// file so a large high-resolution photo or healthy SMB share does not falsely trip the
+/// 2 s directory-stat timeout (`Pass B N7`).
+pub const AVATAR_PREPARE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Scope key identifying a room or thread's attachment list (`(room_id, thread_root)`).
 pub(super) type AttachScope = (String, Option<String>);
@@ -55,6 +61,26 @@ pub enum FsKindKey {
     DropSingleFile,
     PastePaths,
     CheckSavedFile,
+}
+
+impl FsKindKey {
+    /// Time after which a running thread on this lane is considered hung (`Pass B N5`, `N7`).
+    #[cfg(not(target_family = "wasm"))]
+    pub const fn timeout(self) -> Duration {
+        match self {
+            Self::AvatarPrepare => AVATAR_PREPARE_TIMEOUT,
+            Self::UploadComplete
+            | Self::UploadCommand
+            | Self::SendAttachmentsCheck
+            | Self::DefaultExportPath
+            | Self::ExportStat
+            | Self::ImportStat
+            | Self::PathFieldComplete
+            | Self::DropSingleFile
+            | Self::PastePaths
+            | Self::CheckSavedFile => FS_QUERY_TIMEOUT,
+        }
+    }
 }
 
 /// Which modal single-file path input requested Tab completion or avatar validation (`S-8`).
@@ -258,7 +284,16 @@ pub(super) enum FsReplyKind {
         )
     )]
     Failed,
-    /// All detached filesystem threads are currently occupied (e.g. hung mounts).
+    /// This query's lane already has an earlier thread hung past its timeout (`Pass B N5`).
+    #[cfg_attr(
+        target_family = "wasm",
+        expect(
+            dead_code,
+            reason = "only constructed by native detached-thread hung-lane fallback"
+        )
+    )]
+    Hung,
+    /// All detached filesystem threads are currently occupied by distinct slow queries.
     #[cfg_attr(
         target_family = "wasm",
         expect(
@@ -284,6 +319,7 @@ impl FsReplyKind {
             Self::PastePaths { .. } => "PastePaths",
             Self::CheckSavedFile { .. } => "CheckSavedFile",
             Self::Failed => "Failed",
+            Self::Hung => "Hung",
             Self::Busy => "Busy",
         }
     }
@@ -299,6 +335,16 @@ impl FsReply {
         }
     }
 
+    /// Immediate reply sent by the shell when this kind's single thread is already hung
+    /// past its timeout (`Pass B N5`), so one dead folder never claims extra global slots.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn hung(id: u64) -> Self {
+        Self {
+            id,
+            kind: FsReplyKind::Hung,
+        }
+    }
+
     /// Immediate reply sent by the shell when every detached FS thread slot is occupied.
     #[cfg(not(target_family = "wasm"))]
     pub fn busy(id: u64) -> Self {
@@ -306,6 +352,11 @@ impl FsReply {
             id,
             kind: FsReplyKind::Busy,
         }
+    }
+
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(crate) fn is_hung(&self) -> bool {
+        matches!(self.kind, FsReplyKind::Hung)
     }
 
     #[cfg(all(test, not(target_family = "wasm")))]
@@ -458,8 +509,12 @@ pub(super) struct PendingSendAttachments {
     pub reply_to: Option<String>,
     /// Exact composer text at Enter (`fs M1`): if edited while the check ran, abort send.
     pub composer_snapshot: String,
-    /// Exact compose mode at Enter (`fs M1`): if switched (e.g. Up to edit), abort send.
-    pub compose_mode: ComposeMode,
+    /// Whether the composer was in `ComposeMode::Edit` at Enter (`fs M1`, `Pass B N8`).
+    pub compose_edit: bool,
+    /// Event ID of the reply target at Enter (`Pass B N8`): compared by event ID rather
+    /// than `ComposeMode::Reply(index)` so back-pagination shifting indices does not abort
+    /// a valid send.
+    pub reply_target_event_id: Option<String>,
 }
 
 pub(super) struct PendingDefaultExport {
@@ -506,9 +561,14 @@ pub(super) struct PendingPastePaths {
     pub started_at: Instant,
     pub focus: Pane,
     pub scope: Option<AttachScope>,
-    pub composer_snapshot: String,
-    pub sidebar_filter_snapshot: String,
-    pub compose_mode: ComposeMode,
+    /// Composer or sidebar-filter text immediately BEFORE the paste was inserted (`Pass B N6`).
+    pub pre_paste_text: String,
+    /// Composer or sidebar-filter text immediately AFTER the paste was inserted (`Pass B N6`).
+    pub expected_after_paste: String,
+    /// Exact text inserted (fallback suffix check if earlier text was edited).
+    pub inserted_text: String,
+    /// Sidebar cursor before paste, restored if a sidebar-focused drop becomes attachments.
+    pub pre_paste_sidebar_cursor: usize,
 }
 
 pub(super) struct PendingSavedFile {
@@ -609,24 +669,42 @@ impl FsQueryState {
     }
 
     pub fn earliest_deadline(&self) -> Option<Instant> {
-        let starts = [
-            self.upload_complete.as_ref().map(|p| p.started_at),
-            self.upload_command.as_ref().map(|p| p.started_at),
-            self.pending_send.as_ref().map(|p| p.started_at),
-            self.default_export.as_ref().map(|p| p.started_at),
-            self.export_stat.as_ref().map(|p| p.started_at),
-            self.import_stat.as_ref().map(|p| p.started_at),
-            self.path_complete.as_ref().map(|p| p.started_at),
-            self.avatar_prepare.as_ref().map(|p| p.started_at),
-            self.drop_single_file.as_ref().map(|p| p.started_at),
-            self.paste_paths.as_ref().map(|p| p.started_at),
-            self.saved_file.as_ref().map(|p| p.started_at),
+        let deadlines = [
+            self.upload_complete
+                .as_ref()
+                .map(|p| p.started_at + FS_QUERY_TIMEOUT),
+            self.upload_command
+                .as_ref()
+                .map(|p| p.started_at + FS_QUERY_TIMEOUT),
+            self.pending_send
+                .as_ref()
+                .map(|p| p.started_at + FS_QUERY_TIMEOUT),
+            self.default_export
+                .as_ref()
+                .map(|p| p.started_at + FS_QUERY_TIMEOUT),
+            self.export_stat
+                .as_ref()
+                .map(|p| p.started_at + FS_QUERY_TIMEOUT),
+            self.import_stat
+                .as_ref()
+                .map(|p| p.started_at + FS_QUERY_TIMEOUT),
+            self.path_complete
+                .as_ref()
+                .map(|p| p.started_at + FS_QUERY_TIMEOUT),
+            self.avatar_prepare
+                .as_ref()
+                .map(|p| p.started_at + AVATAR_PREPARE_TIMEOUT),
+            self.drop_single_file
+                .as_ref()
+                .map(|p| p.started_at + FS_QUERY_TIMEOUT),
+            self.paste_paths
+                .as_ref()
+                .map(|p| p.started_at + FS_QUERY_TIMEOUT),
+            self.saved_file
+                .as_ref()
+                .map(|p| p.started_at + FS_QUERY_TIMEOUT),
         ];
-        starts
-            .into_iter()
-            .flatten()
-            .min()
-            .map(|started| started + FS_QUERY_TIMEOUT)
+        deadlines.into_iter().flatten().min()
     }
 }
 
@@ -801,13 +879,13 @@ impl App {
             .fs_queries
             .avatar_prepare
             .as_ref()
-            .is_some_and(|p| expired(p.started_at))
+            .is_some_and(|p| now.saturating_duration_since(p.started_at) >= AVATAR_PREPARE_TIMEOUT)
             && let Some(pending) = self.fs_queries.avatar_prepare.take()
         {
             self.report_avatar_prepare_error(
                 pending.modal_gen,
                 pending.target,
-                "The disk with that picture does not answer (a network mount?).",
+                "Preparing that picture took too long.",
             );
             self.dirty = true;
         }
@@ -830,11 +908,10 @@ impl App {
             .paste_paths
             .as_ref()
             .is_some_and(|p| expired(p.started_at))
-            && let Some(pending) = self.fs_queries.paste_paths.take()
+            && self.fs_queries.paste_paths.take().is_some()
         {
-            if self.attach_scope() == pending.scope {
-                self.show_toast("That path did not answer (a network mount?)");
-            }
+            // The pasted text was already inserted immediately (`Pass B N6`); keep it
+            // intact when the disk check times out.
             self.dirty = true;
         }
         if self
@@ -898,8 +975,9 @@ impl App {
             FsReplyKind::CheckSavedFile { exists } => {
                 self.finish_check_saved_file(reply.id, exists);
             }
-            FsReplyKind::Failed => self.handle_failed_fs_query(reply.id, false),
-            FsReplyKind::Busy => self.handle_failed_fs_query(reply.id, true),
+            FsReplyKind::Failed => self.handle_failed_fs_query(reply.id, FsFailureKind::Failed),
+            FsReplyKind::Hung => self.handle_failed_fs_query(reply.id, FsFailureKind::Hung),
+            FsReplyKind::Busy => self.handle_failed_fs_query(reply.id, FsFailureKind::Busy),
         }
     }
 
@@ -1092,9 +1170,23 @@ impl App {
         }
     }
 
-    fn handle_failed_fs_query(&mut self, id: u64, busy: bool) {
-        const BUSY_TOAST: &str = "Too many slow disk checks are waiting; try again shortly";
-        const BUSY_MODAL: &str = "Too many slow disk checks are waiting; try again shortly.";
+    fn handle_failed_fs_query(&mut self, id: u64, kind: FsFailureKind) {
+        const HUNG_TOAST: &str = "Still waiting on that folder (a network mount?)";
+        const HUNG_MODAL: &str = "Still waiting on that folder (a network mount?).";
+        const BUSY_TOAST: &str = "All disk checks are busy with slow folders; try again or restart";
+        const BUSY_MODAL: &str =
+            "All disk checks are busy with slow folders; try again or restart.";
+
+        let msg_toast = |fallback: &'static str| match kind {
+            FsFailureKind::Failed => fallback,
+            FsFailureKind::Hung => HUNG_TOAST,
+            FsFailureKind::Busy => BUSY_TOAST,
+        };
+        let msg_modal = |fallback: &'static str| match kind {
+            FsFailureKind::Failed => fallback,
+            FsFailureKind::Hung => HUNG_MODAL,
+            FsFailureKind::Busy => BUSY_MODAL,
+        };
 
         if self
             .fs_queries
@@ -1103,8 +1195,8 @@ impl App {
             .is_some_and(|p| p.id == id)
         {
             self.fs_queries.upload_complete = None;
-            if busy {
-                self.show_toast(BUSY_TOAST);
+            if kind != FsFailureKind::Failed {
+                self.show_toast(msg_toast("Could not check that folder"));
             }
             self.dirty = true;
         }
@@ -1115,11 +1207,7 @@ impl App {
             .is_some_and(|p| p.id == id)
         {
             self.fs_queries.upload_command = None;
-            self.show_toast(if busy {
-                BUSY_TOAST
-            } else {
-                "Could not inspect that file"
-            });
+            self.show_toast(msg_toast("Could not inspect that file"));
             self.dirty = true;
         }
         if self
@@ -1129,11 +1217,7 @@ impl App {
             .is_some_and(|pending| pending.id == id)
         {
             self.fs_queries.pending_send = None;
-            self.show_toast(if busy {
-                BUSY_TOAST
-            } else {
-                "Could not check the attached files"
-            });
+            self.show_toast(msg_toast("Could not check the attached files"));
             self.dirty = true;
         }
         if self
@@ -1143,11 +1227,7 @@ impl App {
             .is_some_and(|p| p.id == id)
         {
             self.fs_queries.default_export = None;
-            self.show_toast(if busy {
-                BUSY_TOAST
-            } else {
-                "Could not check the download folder"
-            });
+            self.show_toast(msg_toast("Could not check the download folder"));
             self.dirty = true;
         }
         if self
@@ -1161,20 +1241,9 @@ impl App {
                 && let Some(Modal::Keys(popup)) = &mut self.modal
                 && let KeysStage::Export(form) = &mut popup.stage
             {
-                form.error = Some(
-                    if busy {
-                        BUSY_MODAL
-                    } else {
-                        "Could not check the export path."
-                    }
-                    .to_owned(),
-                );
+                form.error = Some(msg_modal("Could not check the export path.").to_owned());
             } else {
-                self.show_toast(if busy {
-                    BUSY_TOAST
-                } else {
-                    "Could not check the export path"
-                });
+                self.show_toast(msg_toast("Could not check the export path"));
             }
             self.dirty = true;
         }
@@ -1189,20 +1258,9 @@ impl App {
                 && let Some(Modal::Keys(popup)) = &mut self.modal
                 && let KeysStage::Import(form) = &mut popup.stage
             {
-                form.error = Some(
-                    if busy {
-                        BUSY_MODAL
-                    } else {
-                        "Could not check the import file."
-                    }
-                    .to_owned(),
-                );
+                form.error = Some(msg_modal("Could not check the import file.").to_owned());
             } else {
-                self.show_toast(if busy {
-                    BUSY_TOAST
-                } else {
-                    "Could not check the import file"
-                });
+                self.show_toast(msg_toast("Could not check the import file"));
             }
             self.dirty = true;
         }
@@ -1216,11 +1274,7 @@ impl App {
             self.report_path_field_error(
                 pending.modal_gen,
                 pending.target,
-                if busy {
-                    BUSY_MODAL
-                } else {
-                    "Could not check that folder."
-                },
+                msg_modal("Could not check that folder."),
             );
             self.dirty = true;
         }
@@ -1231,15 +1285,12 @@ impl App {
             .is_some_and(|p| p.id == id)
             && let Some(pending) = self.fs_queries.avatar_prepare.take()
         {
-            self.report_avatar_prepare_error(
-                pending.modal_gen,
-                pending.target,
-                if busy {
-                    BUSY_MODAL
-                } else {
-                    "Could not inspect that picture."
-                },
-            );
+            let text = match kind {
+                FsFailureKind::Failed => "Could not inspect that picture.",
+                FsFailureKind::Hung => "Still preparing an earlier picture.",
+                FsFailureKind::Busy => BUSY_MODAL,
+            };
+            self.report_avatar_prepare_error(pending.modal_gen, pending.target, text);
             self.dirty = true;
         }
         if self
@@ -1252,11 +1303,7 @@ impl App {
             self.report_drop_file_error(
                 pending.modal_gen,
                 pending.target,
-                if busy {
-                    BUSY_MODAL
-                } else {
-                    "Could not inspect that path."
-                },
+                msg_modal("Could not inspect that path."),
             );
             self.dirty = true;
         }
@@ -1266,12 +1313,8 @@ impl App {
             .as_ref()
             .is_some_and(|p| p.id == id)
         {
+            // Keep the pasted text that was inserted immediately (`Pass B N6`).
             self.fs_queries.paste_paths = None;
-            self.show_toast(if busy {
-                BUSY_TOAST
-            } else {
-                "Could not inspect the pasted path"
-            });
             self.dirty = true;
         }
         if self
@@ -1281,19 +1324,23 @@ impl App {
             .is_some_and(|p| p.id == id)
         {
             self.fs_queries.saved_file = None;
-            self.show_toast(if busy {
-                BUSY_TOAST
-            } else {
-                "Could not check the saved file"
-            });
+            self.show_toast(msg_toast("Could not check the saved file"));
             self.dirty = true;
         }
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FsFailureKind {
+    Failed,
+    Hung,
+    Busy,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::ComposeMode;
     use crate::config::Config;
     use crate::devices::KeysStage;
     use crate::input::{KeyCode, KeyModifiers};
@@ -1718,7 +1765,7 @@ mod tests {
             "must not upload before off-thread prepare"
         );
         if let Some(Modal::OwnProfile(form)) = &app.modal {
-            assert_eq!(form.busy, Some("Checking picture…"));
+            assert_eq!(form.busy, Some("Preparing picture…"));
         }
         let q = app.take_fs_queries().into_iter().next().unwrap();
         let r = tokio::task::spawn_blocking(move || q.run()).await.unwrap();
@@ -1802,24 +1849,41 @@ mod tests {
         assert_eq!(app.composer.text(), "hello world");
         app.composer.take();
 
-        // 2. Path-like paste of an existing file queues PastePaths and attaches on reply.
+        // 2. Path-like paste of an existing file inserts text immediately (`N6`) and swaps
+        // it for an attachment once the off-thread check confirms it is a local file.
         let pasted = file_path.display().to_string();
         app.on_event(crate::input::InputEvent::Paste(pasted.clone()));
         assert!(app.attachments().is_empty(), "must not stat synchronously");
-        assert!(app.composer.is_empty());
+        assert_eq!(app.composer.text(), pasted);
         let q = app.take_fs_queries().into_iter().next().unwrap();
         let r = tokio::task::spawn_blocking(move || q.run()).await.unwrap();
         app.on_fs_reply(r);
         assert_eq!(app.attachments().len(), 1);
+        assert!(app.composer.is_empty());
 
-        // 3. Path-like paste of a non-existent path falls back to inserting text on reply.
+        // 3. Pass B N6: pasting a non-existent path inserts immediately and typing right
+        // after keeps BOTH the pasted path and the typed text (never dropped!).
         let missing = format!("{}/does-not-exist.txt", dir.display());
         app.on_event(crate::input::InputEvent::Paste(missing.clone()));
-        assert!(app.composer.is_empty());
+        assert_eq!(app.composer.text(), missing);
+        app.composer.insert(" is broken");
         let q = app.take_fs_queries().into_iter().next().unwrap();
         let r = tokio::task::spawn_blocking(move || q.run()).await.unwrap();
         app.on_fs_reply(r);
-        assert_eq!(app.composer.text(), missing);
+        assert_eq!(app.composer.text(), format!("{missing} is broken"));
+        app.composer.take();
+
+        // Two quick path pastes both stay in the composer (first is never discarded).
+        let missing2 = format!("{}/also-missing.txt", dir.display());
+        app.on_event(crate::input::InputEvent::Paste(missing.clone()));
+        app.on_event(crate::input::InputEvent::Paste(format!(" {missing2}")));
+        assert_eq!(app.composer.text(), format!("{missing} {missing2}"));
+        let qs = app.take_fs_queries();
+        for q in qs {
+            app.on_fs_reply(FsReply::hung(q.id));
+        }
+        assert_eq!(app.composer.text(), format!("{missing} {missing2}"));
+        app.composer.take();
 
         // 4. Opening a previously saved file stats `path.exists()` off-thread via CheckSavedFile.
         let att = Attachment {
@@ -1917,14 +1981,31 @@ mod tests {
             app.toast
         );
 
-        // `Busy` reply clears matching slot and shows truthful busy toast.
+        // `Busy` reply clears matching slot and shows truthful busy toast (`Pass B N5`).
         let def_id = app.fs_queries.default_export.as_ref().unwrap().id;
         app.on_fs_reply(FsReply::busy(def_id));
         assert!(app.fs_queries.default_export.is_none());
         assert!(
             app.toast
                 .as_ref()
-                .is_some_and(|(t, _)| t.contains("Too many slow disk checks")),
+                .is_some_and(|(t, _)| t.contains("All disk checks are busy")),
+            "got {:?}",
+            app.toast
+        );
+
+        // `Hung` reply clears matching slot and shows hung-folder wording (`Pass B N5`).
+        app.fs_queries.upload_command = Some(PendingUploadCommand {
+            id: 778,
+            started_at: Instant::now(),
+            composer_snapshot: "/upload /mnt/nas/file".to_owned(),
+            scope: ("!a:x".to_owned(), None),
+        });
+        app.on_fs_reply(FsReply::hung(778));
+        assert!(app.fs_queries.upload_command.is_none());
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|(t, _)| t.contains("Still waiting on that folder")),
             "got {:?}",
             app.toast
         );
@@ -1932,6 +2013,122 @@ mod tests {
         // `Failed` on export_stat clears slot and notifies.
         app.on_fs_reply(FsReply::failed(777));
         assert!(app.fs_queries.export_stat.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Pass B N7: `AvatarPrepare` uses `"Preparing picture…"` and its longer
+    /// `AVATAR_PREPARE_TIMEOUT` (15 s) so large photo decodes do not trip the 2 s
+    /// directory-stat timeout.
+    #[test]
+    fn avatar_prepare_uses_preparing_label_and_longer_decode_timeout() {
+        let (mut app, _cmds) = live_app();
+        let mut popup = OwnProfilePopup::new(Some("@alice:x".to_owned()), None);
+        popup.avatar_path.set("/tmp/big-48mp-photo.jpg");
+        app.open_modal(Modal::OwnProfile(popup));
+
+        app.click_own_profile_slot(OwnProfilePopup::SET_AVATAR);
+        assert!(app.fs_queries.avatar_prepare.is_some());
+        if let Some(Modal::OwnProfile(form)) = &app.modal {
+            assert_eq!(form.busy, Some("Preparing picture…"));
+        } else {
+            panic!("expected OwnProfile modal");
+        }
+        let started = app.fs_queries.avatar_prepare.as_ref().unwrap().started_at;
+        let _ = app.take_fs_queries();
+
+        // At 2 s (`FS_QUERY_TIMEOUT`), AvatarPrepare MUST still be running (not expired!).
+        app.tick_fs_queries_at(started + FS_QUERY_TIMEOUT + Duration::from_secs(1));
+        assert!(
+            app.fs_queries.avatar_prepare.is_some(),
+            "AvatarPrepare must not trip the 2 s directory-stat timeout (N7)"
+        );
+
+        // At 15 s (`AVATAR_PREPARE_TIMEOUT`), it expires cleanly with a truthful message.
+        app.tick_fs_queries_at(started + AVATAR_PREPARE_TIMEOUT);
+        assert!(app.fs_queries.avatar_prepare.is_none());
+        if let Some(Modal::OwnProfile(form)) = &app.modal {
+            assert!(form.busy.is_none());
+            assert_eq!(
+                form.error.as_deref(),
+                Some("Preparing that picture took too long.")
+            );
+        } else {
+            panic!("expected OwnProfile modal");
+        }
+    }
+
+    /// Pass B N8: back-pagination prepending older messages while `SendAttachmentsCheck` is
+    /// in flight remaps `ComposeMode::Reply(index)` to a new index pointing at the SAME
+    /// event ID — the send MUST still proceed instead of spuriously aborting!
+    #[tokio::test]
+    async fn send_attachments_allows_reply_index_remap_for_same_event_id() {
+        let dir = temp_dir("n8-reply-remap");
+        let file_path = dir.join("doc.txt");
+        std::fs::write(&file_path, b"payload").unwrap();
+
+        let (mut app, mut cmds) = live_app();
+        app.on_matrix(MatrixEvent::Timeline {
+            room_id: "!a:x".to_owned(),
+            generation: 1,
+            messages: vec![crate::model::Message {
+                id: "$target".to_owned(),
+                item: Some(crate::model::ItemRef::Event("$target".to_owned())),
+                sender: "@bob:x".to_owned(),
+                body: "target".to_owned(),
+                ..crate::model::Message::default()
+            }],
+            reached_start: false,
+            detached: None,
+        });
+        app.timeline.selected = Some(0);
+        app.perform(crate::action::Action::Reply);
+        assert_eq!(app.compose_mode, ComposeMode::Reply(0));
+        app.attach_files(vec![upload::check(&file_path).unwrap()]);
+        while cmds.try_recv().is_ok() {}
+
+        assert!(app.send_attachments());
+        let q = app.take_fs_queries().into_iter().next().unwrap();
+
+        // Simulate back-pagination prepending an older message: `$target` shifts from 0 -> 1.
+        app.on_matrix(MatrixEvent::Timeline {
+            room_id: "!a:x".to_owned(),
+            generation: 1,
+            messages: vec![
+                crate::model::Message {
+                    id: "$older".to_owned(),
+                    item: Some(crate::model::ItemRef::Event("$older".to_owned())),
+                    sender: "@bob:x".to_owned(),
+                    body: "older".to_owned(),
+                    ..crate::model::Message::default()
+                },
+                crate::model::Message {
+                    id: "$target".to_owned(),
+                    item: Some(crate::model::ItemRef::Event("$target".to_owned())),
+                    sender: "@bob:x".to_owned(),
+                    body: "target".to_owned(),
+                    ..crate::model::Message::default()
+                },
+            ],
+            reached_start: false,
+            detached: None,
+        });
+        assert_eq!(app.compose_mode, ComposeMode::Reply(1));
+
+        let reply = tokio::task::spawn_blocking(move || q.run()).await.unwrap();
+        app.on_fs_reply(reply);
+
+        let mut sent_reply_to = None;
+        while let Ok(cmd) = cmds.try_recv() {
+            if let MatrixCmd::SendFiles { reply_to, .. } = cmd {
+                sent_reply_to = reply_to;
+            }
+        }
+        assert_eq!(
+            sent_reply_to.as_deref(),
+            Some("$target"),
+            "SendFiles must proceed when Reply(0) remapped to Reply(1) for the same event ID (N8)"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

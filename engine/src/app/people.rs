@@ -1434,7 +1434,7 @@ impl App {
             return;
         }
         if let Some(Modal::OwnProfile(form)) = &mut self.modal {
-            form.busy = Some("Checking picture…");
+            form.busy = Some("Preparing picture…");
         }
         let id = self.fs_queries.alloc_id();
         self.fs_queries.avatar_prepare = Some(super::fs_query::PendingAvatarPrepare {

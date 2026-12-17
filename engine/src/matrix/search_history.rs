@@ -523,6 +523,10 @@ struct Marks {
     dir: Option<PathBuf>,
     /// This run wrote `history-indexing`.
     indexing: bool,
+    /// Records the OS thread that executed the last blocking mark I/O (`Pass B L3`),
+    /// proving real production `has`/`put`/`remove` run off the async worker thread.
+    #[cfg(all(test, not(target_family = "wasm")))]
+    last_io_thread: Arc<std::sync::Mutex<Option<std::thread::ThreadId>>>,
 }
 
 /// The SDK's own (`matrix_sdk::search_index`, `REINDEX_MARKER`; matrix-sdk is pinned).
@@ -535,7 +539,14 @@ impl Marks {
         Self {
             dir,
             indexing: false,
+            #[cfg(all(test, not(target_family = "wasm")))]
+            last_io_thread: Arc::new(std::sync::Mutex::new(None)),
         }
+    }
+
+    #[cfg(all(test, not(target_family = "wasm")))]
+    fn take_last_io_thread(&self) -> Option<std::thread::ThreadId> {
+        crate::locks::lock_or_recover(&self.last_io_thread).take()
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -559,9 +570,17 @@ impl Marks {
     async fn has(&self, name: &'static str) -> bool {
         #[cfg(not(target_family = "wasm"))]
         if let Some(dir) = self.dir.clone() {
-            return tokio::task::spawn_blocking(move || dir.join(name).exists())
-                .await
-                .unwrap_or(false);
+            #[cfg(test)]
+            let recorded = Arc::clone(&self.last_io_thread);
+            return tokio::task::spawn_blocking(move || {
+                #[cfg(test)]
+                {
+                    *crate::locks::lock_or_recover(&recorded) = Some(std::thread::current().id());
+                }
+                dir.join(name).exists()
+            })
+            .await
+            .unwrap_or(false);
         }
         let _ = (&self.dir, name);
         false
@@ -570,7 +589,16 @@ impl Marks {
     async fn put(&self, name: &'static str) {
         #[cfg(not(target_family = "wasm"))]
         if let Some(dir) = self.dir.clone() {
-            let _ = tokio::task::spawn_blocking(move || Self::put_file_sync(&dir, name)).await;
+            #[cfg(test)]
+            let recorded = Arc::clone(&self.last_io_thread);
+            let _ = tokio::task::spawn_blocking(move || {
+                #[cfg(test)]
+                {
+                    *crate::locks::lock_or_recover(&recorded) = Some(std::thread::current().id());
+                }
+                Self::put_file_sync(&dir, name);
+            })
+            .await;
         }
         let _ = (&self.dir, name);
     }
@@ -593,17 +621,6 @@ impl Marks {
         let _ = (&self.dir, name);
     }
 
-    #[cfg(all(test, not(target_family = "wasm")))]
-    async fn put_recording_thread(&self, name: &'static str) -> Option<std::thread::ThreadId> {
-        let dir = self.dir.clone()?;
-        tokio::task::spawn_blocking(move || {
-            Self::put_file_sync(&dir, name);
-            std::thread::current().id()
-        })
-        .await
-        .ok()
-    }
-
     fn put_sync(&self, name: &'static str) {
         #[cfg(not(target_family = "wasm"))]
         if let Some(dir) = &self.dir {
@@ -615,7 +632,16 @@ impl Marks {
     async fn remove(&self, name: &'static str) {
         #[cfg(not(target_family = "wasm"))]
         if let Some(dir) = self.dir.clone() {
-            let _ = tokio::task::spawn_blocking(move || Self::remove_file_sync(&dir, name)).await;
+            #[cfg(test)]
+            let recorded = Arc::clone(&self.last_io_thread);
+            let _ = tokio::task::spawn_blocking(move || {
+                #[cfg(test)]
+                {
+                    *crate::locks::lock_or_recover(&recorded) = Some(std::thread::current().id());
+                }
+                Self::remove_file_sync(&dir, name);
+            })
+            .await;
         }
         let _ = (&self.dir, name);
     }
@@ -2794,8 +2820,9 @@ mod tests {
         }
     }
 
-    /// A4-9 / fs L3: `Marks` runs disk reads/writes on a Tokio blocking thread (different
-    /// `ThreadId` from a single-threaded async runtime), not inline on the async worker.
+    /// A4-9 / Pass B L3: real production `Marks::put`, `Marks::has`, and `Marks::remove`
+    /// all execute disk I/O on a Tokio blocking thread (different `ThreadId` from a
+    /// `current_thread` async runtime), never inline on the async worker thread.
     #[tokio::test(flavor = "current_thread")]
     async fn marks_async_offload_reads_writes_and_cleans_leftovers() {
         let dir = std::env::temp_dir().join(format!(
@@ -2807,16 +2834,27 @@ mod tests {
 
         let async_thread = std::thread::current().id();
         let mut marks = Marks::new(Some(dir.clone()));
-        let blocking_thread = marks
-            .put_recording_thread(DONE)
-            .await
-            .expect("Marks write must run");
+
+        marks.put(DONE).await;
+        let put_thread = marks.take_last_io_thread().expect("Marks::put ran I/O");
         assert_ne!(
-            blocking_thread, async_thread,
-            "Marks filesystem I/O must run on a blocking thread, not the async worker thread"
+            put_thread, async_thread,
+            "production Marks::put must run off the async worker thread"
         );
+
         assert!(marks.has(DONE).await);
+        let has_thread = marks.take_last_io_thread().expect("Marks::has ran I/O");
+        assert_ne!(
+            has_thread, async_thread,
+            "production Marks::has must run off the async worker thread"
+        );
+
         marks.remove(DONE).await;
+        let remove_thread = marks.take_last_io_thread().expect("Marks::remove ran I/O");
+        assert_ne!(
+            remove_thread, async_thread,
+            "production Marks::remove must run off the async worker thread"
+        );
 
         assert!(!marks.has(INDEXING).await);
         marks.fetching().await;

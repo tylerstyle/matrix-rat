@@ -3544,7 +3544,7 @@ impl App {
             return;
         }
         if let Some(Modal::RoomInfo(info)) = &mut self.modal {
-            info.busy = Some("Checking picture…");
+            info.busy = Some("Preparing picture…");
             if let Some(SettingSubview::Picture { error, notice, .. }) = &mut info.setting_view {
                 *error = None;
                 *notice = None;

@@ -415,6 +415,11 @@ impl App {
     /// A paste that is nothing but the paths of existing files (what a terminal types
     /// when files are dropped on it) attaches them. False: it is plain text (or handled
     /// synchronously without touching the filesystem).
+    ///
+    /// Pass B N6: path-like pastes are inserted into the active input immediately so
+    /// typing right after a non-existent path, pasting two paths quickly, or hitting a
+    /// hung/busy disk check never drops the user's pasted text. If the async check finds
+    /// local files and the pasted text is still intact, it swaps the text for attachments.
     pub(super) fn attach_pasted(&mut self, text: &str, first_line: &str) -> bool {
         // In the browser no pasted text names a file: files come through `on_files`.
         if self.platform.is_browser() {
@@ -429,15 +434,45 @@ impl App {
         if !upload::looks_like_dropped_paths(text) {
             return false;
         }
+        let original_focus = self.focus;
+        let pre_paste_sidebar_cursor = self.sidebar.cursor;
+        let (pre_paste_text, expected_after_paste, inserted_text) = match original_focus {
+            Pane::Sidebar => {
+                let before = self.sidebar.filter.as_str().to_owned();
+                if self.sidebar.filter.paste(first_line).changed() {
+                    self.sidebar.cursor = 0;
+                    self.sidebar.reveal_cursor = true;
+                }
+                let after = self.sidebar.filter.as_str().to_owned();
+                let inserted = after
+                    .strip_prefix(&before)
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| first_line.to_owned());
+                (before, after, inserted)
+            }
+            Pane::Timeline | Pane::Composer => {
+                let before = self.composer.text().to_owned();
+                self.set_focus(Pane::Composer);
+                self.insert_composer_text(text);
+                self.allow_text_edit_reopen_completion();
+                let after = self.composer.text().to_owned();
+                let inserted = after
+                    .strip_prefix(&before)
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| text.to_owned());
+                (before, after, inserted)
+            }
+        };
         let id = self.fs_queries.alloc_id();
         self.fs_queries.paste_paths = Some(super::fs_query::PendingPastePaths {
             id,
             started_at: crate::time::Instant::now(),
-            focus: self.focus,
+            focus: original_focus,
             scope: self.attach_scope(),
-            composer_snapshot: self.composer.text().to_owned(),
-            sidebar_filter_snapshot: self.sidebar.filter.as_str().to_owned(),
-            compose_mode: self.compose_mode,
+            pre_paste_text,
+            expected_after_paste,
+            inserted_text,
+            pre_paste_sidebar_cursor,
         });
         self.dispatch_fs_query(super::fs_query::FsQuery {
             id,
@@ -452,8 +487,8 @@ impl App {
     pub(super) fn finish_paste_paths(
         &mut self,
         id: u64,
-        text: &str,
-        first_line: &str,
+        _text: &str,
+        _first_line: &str,
         dropped: Option<Vec<Result<Chosen, String>>>,
     ) {
         if self
@@ -467,62 +502,73 @@ impl App {
         let Some(pending) = self.fs_queries.paste_paths.take() else {
             return;
         };
-        match dropped {
-            Some(results) => {
-                let room_pending = self.room().is_none_or(|room| room.is_pending());
-                if room_pending
-                    || matches!(self.compose_mode, ComposeMode::Edit(_))
-                    || self.attach_scope() != pending.scope
+        let Some(results) = dropped else {
+            // Not existing local files: the pasted text is already in the input (`N6`).
+            self.dirty = true;
+            return;
+        };
+        let room_pending = self.room().is_none_or(|room| room.is_pending());
+        if room_pending
+            || matches!(self.compose_mode, ComposeMode::Edit(_))
+            || self.attach_scope() != pending.scope
+        {
+            self.dirty = true;
+            return;
+        }
+        // Only swap the pasted text for attachments if the text is still untouched at the
+        // tail (or matches the exact post-paste snapshot). If the user typed after it, keep
+        // their text untouched (`Pass B N6`).
+        let swapped = match pending.focus {
+            Pane::Sidebar => {
+                if self.sidebar.filter.as_str() == pending.expected_after_paste {
+                    self.sidebar.filter.set(&pending.pre_paste_text);
+                    self.sidebar.cursor = pending.pre_paste_sidebar_cursor;
+                    true
+                } else if !pending.inserted_text.is_empty()
+                    && let Some(prefix) = self
+                        .sidebar
+                        .filter
+                        .as_str()
+                        .strip_suffix(&pending.inserted_text)
                 {
-                    return;
-                }
-                let mut files = Vec::new();
-                for result in results {
-                    match result {
-                        Ok(file) => files.push(file),
-                        // It is a file, so it is not typed out as text either.
-                        Err(reason) => self.show_toast(reason),
-                    }
-                }
-                // A drop answers an `/upload` command that was being typed.
-                if self.attach_files(files) > 0
-                    && upload::command_argument(self.composer.text()).is_some()
-                {
-                    self.restore_draft();
+                    let kept = prefix.to_owned();
+                    self.sidebar.filter.set(&kept);
+                    true
+                } else {
+                    false
                 }
             }
-            None => {
-                // Looked like a path syntactically, but did not name existing files: fall
-                // back to pasting plain text if the user has not moved away or edited since.
-                if self.modal.is_some()
-                    || self.help_open
-                    || self.images.viewer_open()
-                    || self.video_open()
+            Pane::Timeline | Pane::Composer => {
+                if self.composer.text() == pending.expected_after_paste {
+                    self.composer.set_text(&pending.pre_paste_text);
+                    true
+                } else if !pending.inserted_text.is_empty()
+                    && let Some(prefix) = self.composer.text().strip_suffix(&pending.inserted_text)
                 {
-                    return;
-                }
-                match pending.focus {
-                    Pane::Sidebar => {
-                        if self.focus == Pane::Sidebar
-                            && self.sidebar.filter.as_str() == pending.sidebar_filter_snapshot
-                            && self.sidebar.filter.paste(first_line).changed()
-                        {
-                            self.sidebar.cursor = 0;
-                            self.sidebar.reveal_cursor = true;
-                        }
-                    }
-                    Pane::Timeline | Pane::Composer => {
-                        if self.attach_scope() == pending.scope
-                            && self.composer.text() == pending.composer_snapshot
-                            && self.compose_mode == pending.compose_mode
-                        {
-                            self.set_focus(Pane::Composer);
-                            self.insert_composer_text(text);
-                            self.allow_text_edit_reopen_completion();
-                        }
-                    }
+                    let kept = prefix.to_owned();
+                    self.composer.set_text(&kept);
+                    true
+                } else {
+                    false
                 }
             }
+        };
+        if !swapped {
+            self.dirty = true;
+            return;
+        }
+        let mut files = Vec::new();
+        for result in results {
+            match result {
+                Ok(file) => files.push(file),
+                // It is a file, so it is not typed out as text either.
+                Err(reason) => self.show_toast(reason),
+            }
+        }
+        // A drop answers an `/upload` command that was being typed.
+        if self.attach_files(files) > 0 && upload::command_argument(self.composer.text()).is_some()
+        {
+            self.restore_draft();
         }
         self.dirty = true;
     }
@@ -900,6 +946,7 @@ impl App {
             }
             self.fs_queries.pending_send = None;
         }
+        let (compose_edit, reply_target_event_id) = self.compose_target_snapshot();
         let id = self.fs_queries.alloc_id();
         self.fs_queries.pending_send = Some(super::fs_query::PendingSendAttachments {
             id,
@@ -911,13 +958,28 @@ impl App {
             caption,
             reply_to,
             composer_snapshot: self.composer.text().to_owned(),
-            compose_mode: self.compose_mode,
+            compose_edit,
+            reply_target_event_id,
         });
         self.dispatch_fs_query(super::fs_query::FsQuery {
             id,
             kind: super::fs_query::FsQueryKind::SendAttachmentsCheck { paths },
         });
         true
+    }
+
+    /// Snapshot of edit mode and reply target event ID (`Pass B N8`): avoids false aborts
+    /// when back-pagination shifts `ComposeMode::Reply(index)` to a higher index for the
+    /// same message.
+    fn compose_target_snapshot(&self) -> (bool, Option<String>) {
+        match self.compose_mode {
+            ComposeMode::Normal => (false, None),
+            ComposeMode::Edit(_) => (true, None),
+            ComposeMode::Reply(idx) => {
+                let id = self.messages().get(idx).map(|m| m.id.clone());
+                (false, id)
+            }
+        }
     }
 
     pub(super) fn finish_send_attachments_check(
@@ -943,10 +1005,14 @@ impl App {
         {
             return;
         }
-        // fs M1: if the user kept typing or switched compose mode (e.g. Up to edit) while
-        // the file stat ran, never send a stale caption or wipe what they typed since.
+        // fs M1 + Pass B N8: if the user kept typing, switched to Edit, or changed the
+        // reply target event while the file stat ran, never send a stale caption or wipe
+        // what they typed since. Back-pagination remapping `Reply(idx)` to the same event
+        // ID stays valid!
+        let (now_edit, now_reply_id) = self.compose_target_snapshot();
         if self.composer.text() != pending.composer_snapshot
-            || self.compose_mode != pending.compose_mode
+            || now_edit != pending.compose_edit
+            || now_reply_id != pending.reply_target_event_id
         {
             self.show_toast("Press Enter again to send the files");
             self.dirty = true;

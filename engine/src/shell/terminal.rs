@@ -1364,16 +1364,7 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
             // A transcription's converted sound gets its file next to the fetched one,
             // created off the UI thread so a slow runtime directory never stalls input.
             for request in app.take_wav_requests() {
-                let back = wav_news.clone();
-                wav_tasks.spawn(async move {
-                    let dir = request.dir.clone();
-                    let wav = tokio::task::spawn_blocking(move || {
-                        crate::audio::TempAudio::create(&dir, Some("audio/wav"), &[])
-                    })
-                    .await
-                    .unwrap_or_else(|_| Err(std::io::Error::other("wav temp file task failed")));
-                    let _ = back.send((request, wav));
-                });
+                spawn_wav_temp_file(request, wav_news.clone(), &mut wav_tasks);
             }
             reap_shell_join_set("shell::wav_temp", &mut wav_tasks);
             for query in app.take_fs_queries() {
@@ -1709,6 +1700,37 @@ async fn spawn_guarded_shell_child<F, T>(
         let _ = news.send(on_panic());
     })
     .await;
+}
+
+/// Creates a transcription WAV temp file off the async UI thread via `spawn_blocking`
+/// (`A4-9`, `Pass B L3`).
+fn spawn_wav_temp_file(
+    request: crate::app::WavRequest,
+    back: tokio::sync::mpsc::UnboundedSender<(
+        crate::app::WavRequest,
+        std::io::Result<crate::audio::TempAudio>,
+    )>,
+    wav_tasks: &mut rt::JoinSet<()>,
+) {
+    wav_tasks.spawn(async move {
+        let dir = request.dir.clone();
+        let wav = tokio::task::spawn_blocking(move || create_wav_temp_file_sync(&dir))
+            .await
+            .unwrap_or_else(|_| Err(std::io::Error::other("wav temp file task failed")));
+        let _ = back.send((request, wav));
+    });
+}
+
+#[cfg(test)]
+static LAST_WAV_THREAD: std::sync::Mutex<Option<std::thread::ThreadId>> =
+    std::sync::Mutex::new(None);
+
+fn create_wav_temp_file_sync(dir: &std::path::Path) -> std::io::Result<crate::audio::TempAudio> {
+    #[cfg(test)]
+    {
+        *crate::locks::lock_or_recover(&LAST_WAV_THREAD) = Some(std::thread::current().id());
+    }
+    crate::audio::TempAudio::create(dir, Some("audio/wav"), &[])
 }
 
 /// Reaps completed shell child tasks, logging a sanitized warning if any panicked past
@@ -3063,5 +3085,49 @@ mod tests {
         worker.on_crash(&paths, &mut app, t0 + Duration::from_secs(30));
         assert!(app.worker_stopped());
         assert!(worker.restart_at.is_none());
+    }
+
+    /// Pass B L3: production `spawn_wav_temp_file` (called by `terminal::run`) executes
+    /// `TempAudio::create` off the async UI thread (different `ThreadId` on a
+    /// `current_thread` runtime) and delivers the created file on the reply channel.
+    #[tokio::test(flavor = "current_thread")]
+    async fn spawn_wav_temp_file_runs_off_async_ui_thread() {
+        let dir = std::env::temp_dir().join(format!(
+            "matrix-rat-wav-prod-offload-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        *crate::locks::lock_or_recover(&super::LAST_WAV_THREAD) = None;
+        let ui_thread = std::thread::current().id();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut tasks = crate::rt::JoinSet::new();
+
+        super::spawn_wav_temp_file(
+            crate::app::WavRequest {
+                id: 55,
+                dir: dir.clone(),
+            },
+            tx,
+            &mut tasks,
+        );
+        let (req, created) = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .expect("spawn_wav_temp_file must reply")
+            .expect("channel open");
+        assert_eq!(req.id, 55);
+        let temp = created.expect("TempAudio::create succeeds");
+        assert!(temp.path().exists());
+
+        let worker_thread = crate::locks::lock_or_recover(&super::LAST_WAV_THREAD)
+            .take()
+            .expect("create_wav_temp_file_sync must record its worker thread");
+        assert_ne!(
+            worker_thread, ui_thread,
+            "production spawn_wav_temp_file must run off the async UI thread"
+        );
+        drop(temp);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
