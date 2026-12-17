@@ -1345,6 +1345,85 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await;
     }
 
+    /// Tab completion of a name that a link in the listed folder matches follows the
+    /// link: where it leads is keyed first, so a dead mount behind it marks only itself,
+    /// never the folder listed (the home folder, as often as not).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn completing_a_link_to_a_mount_that_does_not_answer_marks_only_the_mount() {
+        use crate::user_fs::tests::LinkedShare;
+
+        let share = LinkedShare::new("fs-runner-complete-link");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let runner = FsRunner::with_cap_and_timeout(tx, MAX_IN_FLIGHT, Duration::from_millis(25));
+        let at_hop = Arc::new(Barrier::new(2));
+        let resume = Arc::new(Barrier::new(2));
+        {
+            let mut state = lock_or_recover(&runner.state);
+            state.mounts_override = Some(share.mounts());
+            state.pause_after_hop = Some((Arc::clone(&at_hop), Arc::clone(&resume)));
+        }
+        // `~/n` and Tab: the home folder is listed, and its link `nas` matches.
+        runner.submit(crate::app::FsQuery::upload_complete_for_test(
+            1,
+            &format!("{}/n", share.home.display()),
+        ));
+        let hop_wait = Arc::clone(&at_hop);
+        let reached = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::task::spawn_blocking(move || hop_wait.wait()),
+        )
+        .await
+        .is_ok();
+        if !reached {
+            // The waiting thread is let go before the test fails.
+            let hop_wait = Arc::clone(&at_hop);
+            tokio::task::spawn_blocking(move || hop_wait.wait())
+                .await
+                .unwrap();
+        }
+        assert!(
+            reached,
+            "the link was followed before where it leads was keyed"
+        );
+        // The lane outlives its bound in the link's target.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        runner.submit_custom_paths(
+            2,
+            FsKindKey::ExportStat,
+            vec![share.home.join("docs/report.pdf")],
+            || FsReply::failed(2),
+        );
+        let beside = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(beside.id, 2);
+        assert!(
+            !beside.is_hung() && !beside.is_busy(),
+            "the folder listed is marked hung"
+        );
+        runner.submit_custom_paths(
+            3,
+            FsKindKey::ImportStat,
+            vec![share.link.join("film.mkv")],
+            || FsReply::failed(3),
+        );
+        let through = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(through.id, 3);
+        assert!(through.is_hung(), "the link's target is marked hung");
+
+        let resume_wait = Arc::clone(&resume);
+        tokio::task::spawn_blocking(move || resume_wait.wait())
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await;
+    }
+
     /// A query never waits behind a lane of its kind that names the same folder but is
     /// stuck in another one: the lane's walk went through a link in that folder and
     /// hangs in the link's target. The query gets a thread of its own and answers.

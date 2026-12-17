@@ -405,6 +405,19 @@ impl FsReply {
 }
 
 impl FsQuery {
+    /// A Tab completion of `/upload`'s `argument`, for the runner's tests.
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(crate) fn upload_complete_for_test(id: u64, argument: &str) -> Self {
+        Self {
+            id,
+            kind: FsQueryKind::UploadComplete {
+                command: "/upload".to_owned(),
+                argument: argument.to_owned(),
+                composer_snapshot: String::new(),
+            },
+        }
+    }
+
     /// Coalescing lane key for the terminal shell's detached-thread runner.
     #[cfg(not(target_family = "wasm"))]
     pub fn kind_key(&self) -> FsKindKey {
@@ -471,7 +484,7 @@ impl FsQuery {
                 FsReplyKind::UploadComplete {
                     command,
                     composer_snapshot,
-                    completion: upload::complete(&argument),
+                    completion: upload::complete(&argument, on_touch_path),
                 }
             }
             FsQueryKind::UploadCommand {
@@ -531,7 +544,7 @@ impl FsQuery {
             FsQueryKind::PathFieldComplete { target, current } => {
                 #[cfg(not(target_family = "wasm"))]
                 on_touch_path(&upload::candidate_complete_dir(&current));
-                let completion = upload::complete(&current);
+                let completion = upload::complete(&current, on_touch_path);
                 FsReplyKind::PathFieldComplete {
                     target,
                     current,

@@ -38,7 +38,7 @@ mod disk {
         Err(NO_DISK.to_owned())
     }
 
-    pub fn complete(_typed: &str) -> Option<Completion> {
+    pub fn complete(_typed: &str, _on_path: &dyn Fn(&Path)) -> Option<Completion> {
         None
     }
 
