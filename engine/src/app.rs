@@ -4860,8 +4860,9 @@ impl App {
             // The timeline update that follows shows it as deleted.
             let item = self.messages().get(index).and_then(|m| m.item.clone());
             // One not sent (it failed, or waits in the send queue) is taken out of the
-            // queue, and its text comes back (C3-13). Not a file's: its name or caption
-            // is no message to write again.
+            // queue, and its text comes back as it would be typed again. Not a file's, a
+            // picture's, a sticker's or a poll's: what is shown for them (a name, a
+            // caption, the poll's question) is no message to write again.
             let back = self
                 .messages()
                 .get(index)
@@ -4869,25 +4870,21 @@ impl App {
                     message.own
                         && message.state != SendState::Sent
                         && message.file.is_none()
+                        && message.image.is_none()
+                        && message.poll.is_none()
                         && !message.send_lost
                 })
-                .and_then(|message| {
-                    if message.kind == MsgKind::Emote {
-                        Some(format!("/me {}", message.body))
-                    } else if message.kind == MsgKind::Text {
-                        Some(message.body.clone())
-                    } else {
-                        None
-                    }
-                })
-                .filter(|text| !text.trim().is_empty());
+                .and_then(|message| written_again(message.kind, &message.body));
             if let (Some(item), Some(room_id)) = (item, self.room_id()) {
+                // Del again on it before the timeline shows it gone puts nothing back
+                // a second time.
+                let first = self.drafts.discard_once(&item);
                 self.send_matrix(MatrixCmd::Redact {
                     room_id,
                     item,
                     reason: None,
                 });
-                if let Some(text) = back {
+                if let Some(text) = back.filter(|_| first) {
                     self.put_discarded_back(&text);
                 }
             }
@@ -8384,6 +8381,25 @@ fn desired_theme_for(
     paired.or(default_light_partner).unwrap_or(base).to_owned()
 }
 
+/// A message of ours as it is typed to be sent again: an action as `/me`, a notice as
+/// `/notice`, and text that begins with `/` escaped (`//`), so that it is sent as text
+/// and not run as a command. Nothing for other kinds, or for no text.
+fn written_again(kind: MsgKind, body: &str) -> Option<String> {
+    if body.trim().is_empty() {
+        return None;
+    }
+    match kind {
+        MsgKind::Emote => Some(format!("/me {body}")),
+        MsgKind::Notice => Some(format!("/notice {body}")),
+        MsgKind::Text if body.trim_start().starts_with('/') => {
+            Some(format!("/{}", body.trim_start()))
+        }
+        MsgKind::Text => Some(body.to_owned()),
+        // Not written by anyone: nothing to write again.
+        MsgKind::System | MsgKind::Redacted | MsgKind::Undecryptable | MsgKind::ReadMarker => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -11274,6 +11290,77 @@ mod tests {
         app.perform(Action::Delete);
         assert_eq!(drain(&mut commands), ["Redact(!a)"]);
         assert_eq!(app.composer.text(), "");
+    }
+
+    /// Discarded, a message of ours that was not sent comes back as it would be typed
+    /// again: a notice as `/notice`, text that began with `/` escaped (else `//quit`,
+    /// sent as the text "/quit", would come back as the command). A picture, a sticker
+    /// or a poll puts nothing into the composer (what stands for them there is no
+    /// message), and Del again on the same one, before the timeline shows it gone, puts
+    /// nothing back a second time.
+    #[test]
+    fn a_discarded_message_comes_back_only_as_it_would_be_typed_again() {
+        let unsent = |id: &str, body: &str| {
+            let mut message = remote(id, "me", body);
+            message.state = SendState::Failed;
+            message.item = Some(ItemRef::Transaction(format!("txn{id}")));
+            message
+        };
+        let picture = |sticker: bool| crate::model::ImageInfo {
+            key: String::new(),
+            source: crate::model::ImageSource::Demo,
+            name: "photo.png".into(),
+            caption: None,
+            dimensions: None,
+            size: None,
+            mime: None,
+            sticker,
+        };
+        let mut notice = unsent("1", "Heads up");
+        notice.kind = MsgKind::Notice;
+        let slash = unsent("2", "/quit");
+        let mut image = unsent("3", "🖼  photo.png");
+        image.image = Some(picture(false));
+        let mut sticker = unsent("4", "[sticker] wave");
+        sticker.image = Some(picture(true));
+        let mut poll = unsent("5", "Lunch?\n1. Pizza\n2. Soup");
+        poll.poll = Some(crate::model::PollInfo::default());
+        let (mut app, _terminal, mut commands) = connected();
+        app.on_matrix(timeline(&app, vec![notice, slash, image, sticker, poll]));
+        drain(&mut commands);
+        let discard = |app: &mut App, index: usize| {
+            app.timeline.selected = Some(index);
+            app.perform(Action::Delete);
+            app.composer.take()
+        };
+
+        assert_eq!(discard(&mut app, 0), "/notice Heads up");
+        assert_eq!(discard(&mut app, 1), "//quit");
+        for index in 2..5 {
+            app.toast = None;
+            assert_eq!(discard(&mut app, index), "", "{index}");
+            assert!(app.toast.is_none(), "{index}");
+        }
+        assert_eq!(
+            drain(&mut commands)
+                .iter()
+                .filter(|command| command.starts_with("Redact"))
+                .count(),
+            5
+        );
+
+        // Del twice on one: deleted again, its text back once.
+        let (mut app, _terminal, mut commands) = connected();
+        app.on_matrix(timeline(&app, vec![unsent("6", "the words I wrote")]));
+        drain(&mut commands);
+        app.timeline.selected = Some(0);
+        app.perform(Action::Delete);
+        app.perform(Action::Delete);
+        assert_eq!(app.composer.text(), "the words I wrote");
+        assert_eq!(
+            drain(&mut commands),
+            ["Redact(!a)", "SaveDraft(!a, 17 bytes)", "Redact(!a)"]
+        );
     }
 
     /// A change of ours that could not be sent, on our own message or someone else's

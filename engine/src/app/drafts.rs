@@ -6,13 +6,14 @@
 //! Only the text of a new message is kept. An edit is not a draft (the draft put aside
 //! for it is), and a reply is stored as plain text: what it answered is not restored.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
 use super::attach::Scope;
 use super::{App, ComposeMode};
 use crate::action::Pane;
 use crate::matrix::MatrixCmd;
+use crate::model::ItemRef;
 #[cfg(test)]
 use crate::model::RoomKind;
 use crate::time::Instant;
@@ -92,6 +93,9 @@ pub struct Drafts {
     unsaved: HashMap<Scope, Instant>,
     /// When the user was last told that a draft could not be stored.
     told_unsaved: Option<Instant>,
+    /// Messages not sent that were discarded lately (their text put back), until the
+    /// timeline shows them gone: another Del on one puts nothing back again.
+    discarded: VecDeque<ItemRef>,
 }
 
 /// Hand-written: drafts are what was typed, kept under the ids of rooms and threads.
@@ -109,6 +113,7 @@ impl std::fmt::Debug for Drafts {
             .field("clear_when_queued", &self.clear_when_queued.len())
             .field("unsaved", &self.unsaved.len())
             .field("told_unsaved", &self.told_unsaved.is_some())
+            .field("discarded", &self.discarded.len())
             .finish()
     }
 }
@@ -142,6 +147,21 @@ impl Drafts {
     /// Whether a send from `scope` is out, its text still the draft there.
     fn holds(&self, scope: &Scope) -> bool {
         self.handed.values().any(|handed| handed.scope == *scope)
+    }
+
+    /// The message `item` is discarded: whether for the first time (its text is put
+    /// back then, and only then). The last few are remembered: the timeline shows one
+    /// gone well before that many more are discarded.
+    pub(super) fn discard_once(&mut self, item: &ItemRef) -> bool {
+        const REMEMBERED: usize = 64;
+        if self.discarded.contains(item) {
+            return false;
+        }
+        if self.discarded.len() >= REMEMBERED {
+            self.discarded.pop_front();
+        }
+        self.discarded.push_back(item.clone());
+        true
     }
 }
 
