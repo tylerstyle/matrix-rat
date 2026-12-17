@@ -894,6 +894,10 @@ pub struct App {
     /// Rows reserved below the overlay area on the last frame (phone key bar band), so
     /// the browser shell keeps the key bar uncovered beneath `#video-overlay`.
     pub(crate) video_bottom_rows: u16,
+    /// Non-overlapping dimmed cell rectangles for the browser's single-layer backdrop
+    /// overlay (`#backdrop`), populated during [`crate::ui::draw`] on `Platform::Browser`
+    /// (always empty on the terminal).
+    pub(crate) backdrop_dim: Vec<crate::ui::BackdropRect>,
     /// Transcripts and translations under messages, and the programs that make them.
     notes: notes::NotesState,
     /// Archiving a room and catching up on it: the requests, and the summary command.
@@ -1349,6 +1353,7 @@ impl App {
             audio: Default::default(),
             video: Default::default(),
             video_bottom_rows: 0,
+            backdrop_dim: Vec::new(),
             notes: Default::default(),
             collect: Default::default(),
             gallery_behind: None,
@@ -1961,6 +1966,13 @@ impl App {
     /// [`draw`](crate::ui::draw) frame (browser only; always empty on the terminal).
     pub fn picture_placements(&self) -> &[crate::images::PicturePlacement] {
         self.images.picture_placements()
+    }
+
+    /// Non-overlapping grid cell rectangles dimmed by the browser's single-layer backdrop
+    /// overlay (`#backdrop`) on the last [`draw`](crate::ui::draw) frame (browser only;
+    /// always empty on the terminal or when no dimming overlay is open).
+    pub fn backdrop_dim(&self) -> &[crate::ui::BackdropRect] {
+        &self.backdrop_dim
     }
 
     /// Decoded `ImageBitmap` dimensions `(width, height)` for an active browser picture
@@ -4996,11 +5008,14 @@ impl App {
                     && self.modal.is_none()
                     && let Some(message) = self.messages().get(i)
                 {
-                    let mut picker = EmojiPicker::for_reaction(i, message.id.clone());
+                    let message_id = message.id.clone();
                     // Custom emoji and recently used emoji too; packs load now if needed.
                     self.want_emotes();
-                    picker.set_recent(self.recent_emoji.entries());
-                    picker.set_custom(&self.emotes.catalog);
+                    let picker = EmojiPicker::open(
+                        Some((i, message_id)),
+                        self.recent_emoji.entries(),
+                        &self.emotes.catalog,
+                    );
                     self.open_modal(Modal::Emoji(picker));
                 }
             }
@@ -5098,9 +5113,8 @@ impl App {
                 if self.modal.is_none() {
                     self.set_focus(Pane::Composer);
                     self.want_emotes();
-                    let mut picker = EmojiPicker::default();
-                    picker.set_recent(self.recent_emoji.entries());
-                    picker.set_custom(&self.emotes.catalog);
+                    let picker =
+                        EmojiPicker::open(None, self.recent_emoji.entries(), &self.emotes.catalog);
                     self.open_modal(Modal::Emoji(picker));
                 }
             }

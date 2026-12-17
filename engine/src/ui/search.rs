@@ -22,6 +22,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, bar: &mut SearchBar) {
     let footer = "Enter older · ↓ newer · Esc";
     let (footer_text, esc_span) = popup_footer(footer, box_width.saturating_sub(2) as usize);
     // Clicking anywhere else closes it; the messages stay undimmed.
+    super::undim_backdrop(app, rect);
     app.hits.add(area, HitId::Backdrop);
     app.hits.add(rect, HitId::Overlay);
     register_popup_escape(app, rect, &footer_text, esc_span);

@@ -230,7 +230,7 @@ pub mod engine {
     pub use crate::text::width as display_width;
     pub use crate::theme::{ColorScheme, PageColors};
     pub use crate::time::Instant;
-    pub use crate::ui::draw;
+    pub use crate::ui::{BackdropRect, draw};
     // What the app hands over that may be secret (a recovery key it copies or
     // downloads): wiped from memory when the shell drops it.
     pub use zeroize::Zeroizing;

@@ -18,6 +18,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, menu: &Menu) {
     };
     // The pictures under the box go (their letter tiles come back); the rest stay.
     super::image::occlude_browser_overlays(frame, app, rect);
+    super::undim_backdrop(app, rect);
     let theme = &app.theme;
     frame.render_widget(Clear, rect);
     let mut block = Block::bordered()
