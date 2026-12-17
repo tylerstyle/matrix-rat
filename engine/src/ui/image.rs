@@ -568,9 +568,18 @@ pub fn draw_viewer(frame: &mut Frame, app: &mut App, area: Rect) {
         (None, None) => " Esc close ".to_owned(),
     };
     let max_hint = usize::from(area.width.saturating_sub(2));
-    // A notice (see below) gets up to half the bottom line: the hint gives way.
-    let max_hint = match &app.toast {
-        Some((text, _)) => {
+    // A notice (toast, or ongoing older-picture pagination) gets up to half the bottom
+    // line: the hint gives way.
+    let notice_text = app
+        .toast
+        .as_ref()
+        .map(|(text, _)| text.as_str())
+        .or_else(|| {
+            app.viewer_loading_older()
+                .then_some("Looking for older pictures…")
+        });
+    let max_hint = match notice_text {
+        Some(text) => {
             let notice = width(&crate::text::sanitize_line(text)) + 2;
             max_hint.saturating_sub(notice.min(usize::from(area.width) / 2) + 6)
         }
@@ -601,9 +610,9 @@ pub fn draw_viewer(frame: &mut Frame, app: &mut App, area: Rect) {
         )))
         .title_bottom(Line::from(Span::styled(hint, theme.style(Role::Muted))).right_aligned());
     // The viewer covers the status line, where a notice would be: a question before a
-    // large download, or how saving went, is said here.
-    let block = match &app.toast {
-        Some((text, _)) => {
+    // large download, how saving went, or an ongoing look for older pictures is said here.
+    let block = match notice_text {
+        Some(text) => {
             let room = usize::from(area.width).saturating_sub(hint_width + 8);
             let notice = truncate(&crate::text::sanitize_line(text), room);
             if notice.is_empty() {

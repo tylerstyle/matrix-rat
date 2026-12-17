@@ -10845,13 +10845,20 @@ if (sessionUrl && part("decode")) {
     const galLeftOldest = await decPage.waitText("1/3 · first.png", 8000);
     await decPage.key("ArrowRight", "ArrowRight", 39);
     const galRightVideo = await decPage.waitText("2/3 · between.mp4", 8000);
+    // Gallery viewer 1.0x horizontal touch swipe: swipe right -> older (1/3 first.png), swipe left -> newer (2/3 between.mp4).
+    await decPage.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 2 });
+    await decPage.swipeX(scx - 110, scx + 110, scy, 8, 25);
+    const galSwipeOlder = await decPage.waitText("1/3 · first.png", 8000);
+    await decPage.swipeX(scx + 110, scx - 110, scy, 8, 26);
+    const galSwipeNewer = await decPage.waitText("2/3 · between.mp4", 8000);
+    await decPage.cmd("Emulation.setTouchEmulationEnabled", { enabled: false });
     await decPage.key("Escape", "Escape", 27);
     const galEscToList = await decPage.waitText("Media and files —", 5000);
     await decPage.key("Escape", "Escape", 27);
     await decPage.waitGone("Media and files —", 5000);
-    ok("viewer-steps: gallery viewer flipped direction (Left=older 3/3->2/3->1/3, Right=newer 1/3->2/3, Esc back to gallery list)",
-      !!galStepsWalked && !!galTopNewest && !!galLeftVideo && galLeftOldest && galRightVideo && !!galEscToList,
-      `walked=${!!galStepsWalked} top=${!!galTopNewest} leftVid=${!!galLeftVideo} oldest=${galLeftOldest} rightVid=${galRightVideo} esc=${!!galEscToList}`);
+    ok("viewer-steps: gallery viewer flipped direction + 1x touch swipe (Left=older 3/3->2/3->1/3, Right=newer 1/3->2/3, Esc back to gallery list)",
+      !!galStepsWalked && !!galTopNewest && !!galLeftVideo && galLeftOldest && galRightVideo && galSwipeOlder && galSwipeNewer && !!galEscToList,
+      `walked=${!!galStepsWalked} top=${!!galTopNewest} leftVid=${!!galLeftVideo} oldest=${galLeftOldest} rightVid=${galRightVideo} swipe=${galSwipeOlder}/${galSwipeNewer} esc=${!!galEscToList}`);
 
     // 3. Decode Refusal Room: 30000x30000 PNG, 30000x30000 JPEG, and corrupt bytes are refused cleanly and Save works.
     if (downloadsDir) {

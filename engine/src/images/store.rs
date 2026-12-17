@@ -4839,4 +4839,41 @@ mod tests {
             [OsRequest::DecodeImage { .. }]
         ));
     }
+
+    #[test]
+    fn viewer_generation_increments_on_open_and_step_and_clears_on_close() {
+        let mut store = ImageStore::new(Graphics::halfblocks());
+        let first = remote_image("mxc://example.org/gen-1", Some((400, 300)));
+        let second = remote_image("mxc://example.org/gen-2", Some((400, 300)));
+
+        assert_eq!(store.viewer_generation(), None);
+
+        store.open_viewer(&first);
+        let g1 = store.viewer_generation().expect("open viewer has gen");
+        assert!(g1 >= 1);
+
+        // Stepping to another picture increments the generation immediately.
+        store.open_viewer(&second);
+        let g2 = store.viewer_generation().expect("stepped viewer has gen");
+        assert!(g2 > g1);
+
+        // Stepping to the same media key (e.g. two messages sharing an mxc:// URL) also bumps it.
+        store.open_viewer(&second);
+        let g3 = store.viewer_generation().expect("re-opened viewer has gen");
+        assert!(g3 > g2);
+
+        // Opening a video-without-still entry bumps it too.
+        store.open_viewer_without_picture(&first, "no still picture");
+        let g4 = store
+            .viewer_generation()
+            .expect("placeholder viewer has gen");
+        assert!(g4 > g3);
+
+        // Closing clears the active generation back to None; reopening continues monotonically.
+        store.close_viewer();
+        assert_eq!(store.viewer_generation(), None);
+        store.open_viewer(&first);
+        let g5 = store.viewer_generation().expect("reopened viewer has gen");
+        assert!(g5 > g4);
+    }
 }

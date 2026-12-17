@@ -265,9 +265,11 @@ in, `Enter` opens one.
 
 Opening a picture from a chat message (`o`, `v`, or a click/tap) opens the picture viewer,
 where `←` `→` (or `h` `l`, clicking/tapping `‹` `›` on its sides, or a horizontal swipe in
-the browser at `1×` zoom) step through the room's loaded pictures in time order (`←` older,
-`→` newer; pictures only — videos, files and stickers are skipped). Opened from inside a
-thread, it stays within that thread's pictures; `Esc` returns straight to the chat.
+the browser at `1×` zoom) step through the room's pictures in time order (`←` older, `→`
+newer; pictures only — videos, files and stickers are skipped), paging further back on
+demand at the oldest loaded picture until the room's start is reached. Opened from inside
+a thread, it stays within that thread's pictures; `Esc` returns straight to the chat on
+the picture shown last.
 
 **Media and files** in room info (or in a room's menu, or in `Ctrl-P`) lists the room's
 pictures, videos and files, newest first, as far back as the room goes: the list grows
@@ -276,9 +278,10 @@ on. `Enter` opens an entry: a picture or a video's still picture in the viewer, 
 `←` `→` (or `h` `l`, clicking/tapping `‹` `›`, or a horizontal swipe in the browser at `1×`
 zoom) step through the pictures and videos (`←` older, `→` newer) and `Enter` (or
 **Play**) plays a video: in the desktop's player, or in the browser in its own player,
-which `Esc` closes back to the viewer; `Esc` in the viewer returns to the list. A file opens, `s` saves it. Voice messages and
-stickers are left out. Each entry shows the time it was sent today, else its date as the
-`date_style` setting writes dates (`16 Dec` where that is `off`: the list has no day lines).
+which `Esc` closes back to the viewer; `Esc` in the viewer returns to the list. A file
+opens, `s` saves it. Voice messages and stickers are left out. Each entry shows the time
+it was sent today, else its date as the `date_style` setting writes dates (`16 Dec` where
+that is `off`: the list has no day lines).
 
 Commands for rooms and people do what the menus and popups do, and ask the same questions
 before anything changes:

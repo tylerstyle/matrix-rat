@@ -5072,13 +5072,8 @@ impl App {
                 let opened = match self.timeline.selected {
                     Some(i) => {
                         // A file or playable media message is about its file, even with
-                        // a video thumbnail or a link in the caption (pictures sent as a
-                        // file still open in the picture viewer).
-                        let has_file = self.messages().get(i).is_some_and(|m| {
-                            m.file
-                                .as_ref()
-                                .is_some_and(|f| f.kind != crate::model::MediaKind::Picture)
-                        });
+                        // a video thumbnail or a link in the caption.
+                        let has_file = self.messages().get(i).is_some_and(|m| m.file.is_some());
                         let votable = self.messages().get(i).is_some_and(|m| {
                             m.poll.is_some()
                                 && m.kind != MsgKind::Redacted
@@ -5993,6 +5988,7 @@ impl App {
                     self.timeline.reached_end = false;
                     self.timeline.empty_forward_batches = 0;
                     self.timeline.loading_newer = false;
+                    self.cancel_viewer_dig();
                 }
             }
             MatrixEvent::DetachedNew { generation, count } => {
@@ -6017,6 +6013,7 @@ impl App {
                     let grew = shown > view.count_at_request;
                     view.empty_batches = if grew { 0 } else { view.empty_batches + 1 };
                     self.search_after_load();
+                    self.viewer_after_load();
                 }
             }
             MatrixEvent::PaginatedForwards {

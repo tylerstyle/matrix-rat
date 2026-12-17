@@ -36,7 +36,15 @@ impl App {
         let in_knock = self.room().is_some_and(|r| r.kind == RoomKind::Knock);
         let in_pending = in_invite || in_knock;
         let thread_open = self.thread_open();
-        let selected = self.timeline.selected.and_then(|i| self.messages().get(i));
+        // When the viewer shows a gallery entry or a picture that left the loaded
+        // window on a timeline reset, `timeline.selected` may refer to an unrelated
+        // message: disable timeline message actions while `viewer_saves` still keeps
+        // Save and OpenExternal working on the shown entry.
+        let selected = if self.gallery_viewed().is_some() || self.timeline_viewer_detached() {
+            None
+        } else {
+            self.timeline.selected.and_then(|i| self.messages().get(i))
+        };
         let room = self.room();
         let selection = match selected {
             Some(m) => {
