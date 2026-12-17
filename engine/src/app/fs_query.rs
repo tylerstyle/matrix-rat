@@ -2221,6 +2221,66 @@ mod tests {
         }
     }
 
+    /// The avatar field's check of a large picture on disk reads its start only (the
+    /// worker reads and decodes the whole when it is sent): a picture whose type shows in
+    /// its first bytes passes although the rest would not decode, and this thread reads
+    /// little more than its first 64 KiB.
+    #[test]
+    fn the_avatar_field_checks_a_large_picture_by_its_start() {
+        // `upload::AVATAR_SNIFF_BYTES`, private to its disk module.
+        const SNIFF: u64 = 64 * 1024;
+        // How many bytes this thread has read so far; Linux tells it per thread.
+        fn read_so_far() -> Option<u64> {
+            let io = std::fs::read_to_string("/proc/thread-self/io").ok()?;
+            io.lines()
+                .find_map(|line| line.strip_prefix("rchar:"))?
+                .trim()
+                .parse()
+                .ok()
+        }
+        let dir =
+            std::env::temp_dir().join(format!("matrix-rat-avatar-by-start-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A picture's start (the PNG signature and its header chunk), then 4 MiB that no
+        // decoder reads as its pixels.
+        let mut picture = crate::upload::tests::png(64, 48);
+        picture.truncate(33);
+        picture.resize(4 * 1024 * 1024, 0);
+        let path = dir.join("me.png");
+        std::fs::write(&path, &picture).unwrap();
+
+        let opened = std::cell::Cell::new(false);
+        let before = read_so_far();
+        let reply = FsQuery {
+            id: 7,
+            kind: FsQueryKind::AvatarPrepare {
+                target: PathFieldTarget::OwnAvatar,
+                raw: path.display().to_string(),
+                limit: Some(16 * 1024 * 1024),
+            },
+        }
+        .run_with_hooks(|| opened.set(true), &|_| {});
+        let after = read_so_far();
+
+        assert!(opened.get());
+        match reply.kind {
+            FsReplyKind::AvatarPrepare { result, .. } => {
+                assert_eq!(result, Ok(path.clone()));
+            }
+            _ => panic!("expected the avatar check's answer"),
+        }
+        match before.zip(after) {
+            Some((before, after)) => assert!(
+                after - before <= SNIFF + 16 * 1024,
+                "the check read {} bytes",
+                after - before
+            ),
+            None => eprintln!("skipped the count: without /proc this thread's reads are not told"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Dropped-path paste keeps the pasted text intact and shows a visible toast on
     /// Hung, Busy, and timeout so the user knows why the file was not attached.
     #[test]
