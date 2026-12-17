@@ -7448,8 +7448,8 @@ if (sessionUrl && part("session")) {
     stopped.button === null && stoppedBarShown, stopped?.text ?? "no overlay");
   const draftOffer = await page.eval(`(() => { const b = document.getElementById('overlay-draft');
     const r = b.getBoundingClientRect(); const draft = ${JSON.stringify(unsentDraft)};
-    const stored = Object.keys(localStorage).concat(Object.keys(sessionStorage))
-      .some((k) => (localStorage.getItem(k) ?? sessionStorage.getItem(k) ?? '').includes(draft));
+    const stored = Object.values(localStorage).concat(Object.values(sessionStorage))
+      .some((value) => String(value).includes(draft));
     return { shown: !b.hidden, label: b.textContent, at: [r.left + r.width / 2, r.top + r.height / 2],
       onOverlay: document.getElementById('overlay').textContent.includes(draft), stored }; })()`);
   await send("Browser.grantPermissions", {
@@ -7475,8 +7475,8 @@ if (sessionUrl && part("session")) {
   const draftByHand = await page.eval(`(() => { const draft = ${JSON.stringify(unsentDraft)};
     const status = document.getElementById('overlay-draft-status');
     const field = document.getElementById('overlay-draft-text'); const r = field.getBoundingClientRect();
-    const stored = Object.keys(localStorage).concat(Object.keys(sessionStorage))
-      .some((k) => (localStorage.getItem(k) ?? sessionStorage.getItem(k) ?? '').includes(draft));
+    const stored = Object.values(localStorage).concat(Object.values(sessionStorage))
+      .some((value) => String(value).includes(draft));
     return { status: status.hidden ? null : status.textContent, shown: !field.hidden && r.height > 0,
       value: field.value === draft, selected: document.activeElement === field &&
         field.selectionStart === 0 && field.selectionEnd === draft.length,
