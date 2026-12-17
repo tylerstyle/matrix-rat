@@ -26,6 +26,7 @@ mod browser;
 use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use matrix_sdk::Client;
 use matrix_sdk::encryption::MediaEncryptionInfo;
@@ -320,6 +321,13 @@ impl BigUploads {
         self.under_way.note_all(noted).await;
     }
 
+    /// The worker's write fence (`H1` / `M1`): while it is up (a frozen page, or one
+    /// another took the session from), nothing is written to the store. Set before any
+    /// upload starts: each takes it along.
+    pub(super) fn set_write_fence(&mut self, fence: Arc<AtomicBool>) {
+        self.under_way.fence = fence;
+    }
+
     /// Files noted as waiting went on, or were put away (see [`BigUploadCmd::Forget`]).
     pub async fn forget_waiting(&self, uploads: &[u64]) {
         self.under_way.forget_all(uploads).await;
@@ -521,6 +529,8 @@ impl std::fmt::Debug for Interrupted {
 struct UnderWay {
     client: Client,
     noted: Arc<tokio::sync::Mutex<Notes>>,
+    /// The worker's write fence ([`BigUploads::set_write_fence`]).
+    fence: Arc<AtomicBool>,
 }
 
 /// The uploads under way: those noted, and those past [`MAX_NOTED`], only counted.
@@ -547,6 +557,7 @@ impl UnderWay {
         Self {
             client,
             noted: Arc::default(),
+            fence: Arc::default(),
         }
     }
 
@@ -600,6 +611,11 @@ impl UnderWay {
     }
 
     async fn write(&self, notes: &Notes) {
+        // The page is frozen, or another has the session: the store is not this one's
+        // to write. The notes stay as they are here, for the next write.
+        if fenced(&self.fence) {
+            return;
+        }
         let store = self.client.state_store();
         let written = if notes.all.is_empty() && notes.unnoted.is_empty() {
             store.remove_custom_value(UNDER_WAY).await.map(drop)
@@ -619,7 +635,11 @@ impl UnderWay {
 /// killed, or the session ended), and how many more were (past those noted): told
 /// once, then no more noted. At the start of a session, before any upload of its own
 /// begins.
-pub async fn take_interrupted(client: &Client) -> (Vec<Interrupted>, usize) {
+pub async fn take_interrupted(client: &Client, fence: &AtomicBool) -> (Vec<Interrupted>, usize) {
+    // Taken, they are removed: never by a page whose store is not its own to write.
+    if fenced(fence) {
+        return (Vec::new(), 0);
+    }
     let store = client.state_store();
     let bytes = match store.get_custom_value(UNDER_WAY).await {
         Ok(Some(bytes)) => bytes,
@@ -643,6 +663,11 @@ pub async fn take_interrupted(client: &Client) -> (Vec<Interrupted>, usize) {
         })
         .collect();
     (interrupted, more)
+}
+
+/// Whether the worker's write fence is up, in the worker or for the whole page.
+fn fenced(fence: &AtomicBool) -> bool {
+    fence.load(Ordering::SeqCst) || super::is_browser_write_fenced_any()
 }
 
 /// How many uploads under way were not noted, as the note in the store says.
@@ -2087,7 +2112,7 @@ mod tests {
                 .await;
         }
         uploads.stop().await;
-        let told: Vec<String> = take_interrupted(&client)
+        let told: Vec<String> = take_interrupted(&client, &AtomicBool::default())
             .await
             .0
             .into_iter()
@@ -2264,7 +2289,7 @@ mod tests {
             .set_custom_value(UNDER_WAY, encode(&all, 0))
             .await
             .unwrap();
-        let told: Vec<String> = take_interrupted(&client)
+        let told: Vec<String> = take_interrupted(&client, &AtomicBool::default())
             .await
             .0
             .into_iter()
@@ -2308,7 +2333,7 @@ mod tests {
             .set_custom_value(UNDER_WAY, bytes)
             .await
             .unwrap();
-        let (told, more) = take_interrupted(&client).await;
+        let (told, more) = take_interrupted(&client, &AtomicBool::default()).await;
         assert!((20..=21).contains(&told.len()), "{}", told.len());
         // Those past what was read are counted.
         assert_eq!(told.len() + more, 40);
@@ -2357,7 +2382,7 @@ mod tests {
                 ((1 << 62) + 1, "photo.png".to_owned())
             ]
         );
-        let told: Vec<(String, u64, bool)> = take_interrupted(&client)
+        let told: Vec<(String, u64, bool)> = take_interrupted(&client, &AtomicBool::default())
             .await
             .0
             .into_iter()
@@ -2380,7 +2405,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let (told, _) = take_interrupted(&client).await;
+        let (told, _) = take_interrupted(&client, &AtomicBool::default()).await;
         assert_eq!(
             (told[0].name.as_str(), told[0].waiting),
             ("film.mp4", false)
@@ -2443,10 +2468,56 @@ mod tests {
 
         // Left out: 2, 3, 103 and 104. One of them is put away, and is counted no more.
         under_way.forget(3).await;
-        let (told, more) = take_interrupted(&client).await;
+        let (told, more) = take_interrupted(&client, &AtomicBool::default()).await;
         assert_eq!(told.len(), MAX_NOTED);
         assert_eq!(told[0].name, "1.mp4");
         assert_eq!(more, 3);
+    }
+
+    /// While the worker's write fence is up (a frozen page, or one another took the
+    /// session from), the note of uploads under way is not written, nor taken from the
+    /// store at a start; once it is down, the next write has them all. Before, the note
+    /// was written whatever the fence said, over that of the page that had the session.
+    #[tokio::test]
+    async fn the_note_of_uploads_is_not_written_while_the_write_fence_is_up() {
+        let client = Client::builder()
+            .homeserver_url("http://127.0.0.1:1")
+            .build()
+            .await
+            .unwrap();
+        let (events, _answers) = tokio::sync::mpsc::unbounded_channel();
+        let mut uploads = BigUploads::new(client.clone(), events);
+        let fence = Arc::new(AtomicBool::new(true));
+        uploads.set_write_fence(Arc::clone(&fence));
+        let waiting = |upload: u64, name: &str| WaitingFile {
+            upload,
+            name: name.to_owned(),
+            size: 1,
+        };
+        uploads
+            .note_waiting("!room:localhost", vec![waiting(1, "one.png")])
+            .await;
+        let store = client.state_store();
+        assert_eq!(store.get_custom_value(UNDER_WAY).await.unwrap(), None);
+
+        fence.store(false, Ordering::SeqCst);
+        uploads
+            .note_waiting("!room:localhost", vec![waiting(2, "two.png")])
+            .await;
+        // Taken at a start while the fence is up: nothing, and the note stays.
+        assert!(
+            take_interrupted(&client, &AtomicBool::new(true))
+                .await
+                .0
+                .is_empty()
+        );
+        let names: Vec<String> = take_interrupted(&client, &AtomicBool::default())
+            .await
+            .0
+            .into_iter()
+            .map(|cut| cut.name)
+            .collect();
+        assert_eq!(names, ["one.png", "two.png"]);
     }
 
     /// A big file sent through the worker into an encrypted room arrives as the SDK's

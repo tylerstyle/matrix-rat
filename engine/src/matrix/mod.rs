@@ -3023,7 +3023,7 @@ impl Worker {
         ));
         // Big uploads a closed or killed page cut off: told once, before an upload of
         // this session's own begins.
-        let (uploads, more) = big_upload::take_interrupted(client).await;
+        let (uploads, more) = big_upload::take_interrupted(client, &self.fenced).await;
         if !uploads.is_empty() || more > 0 {
             self.emit(MatrixEvent::BigUploadsInterrupted { uploads, more });
         }
@@ -3035,6 +3035,7 @@ impl Worker {
             own_room_names.clone(),
             left.clone(),
         )
+        .with_write_fence(std::sync::Arc::clone(&self.fenced))
         .with_bridges(bridges.clone(), bridge_fetcher.clone());
         let mut people_mgr = people::People::start(
             client.clone(),

@@ -228,6 +228,13 @@ impl Timelines {
         }
     }
 
+    /// The worker's write fence: the big uploads write nothing to the store while it
+    /// is up.
+    pub(super) fn with_write_fence(mut self, fence: Arc<AtomicBool>) -> Self {
+        self.big_uploads.set_write_fence(fence);
+        self
+    }
+
     pub(super) fn with_bridges(
         mut self,
         bridges: super::bridge::BridgeStates,
@@ -8200,7 +8207,8 @@ mod tests {
         drop(timelines);
 
         // The next start: what did not go, by room, name and size; then nothing more.
-        let (told, more) = take_interrupted(&client).await;
+        let (told, more) =
+            take_interrupted(&client, &std::sync::atomic::AtomicBool::default()).await;
         assert_eq!(more, 0);
         assert_eq!(
             told.iter()
@@ -8208,7 +8216,12 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(ROOM, "two.pdf", 1000), (ROOM, "four.pdf", 1000)]
         );
-        assert!(take_interrupted(&client).await.0.is_empty());
+        assert!(
+            take_interrupted(&client, &std::sync::atomic::AtomicBool::default())
+                .await
+                .0
+                .is_empty()
+        );
     }
 
     /// A big upload is noted as under way before the worker takes its next command (a
