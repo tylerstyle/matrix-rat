@@ -201,6 +201,16 @@ pub(crate) fn is_crash_recorded() -> bool {
         .unwrap_or(false)
 }
 
+/// Defers releasing registered Web Locks in pure JS until the running worker signals that
+/// it has stopped (or `timeout_ms` elapses). Returns `true` when the JS crash helper
+/// accepted the deferral; returns `false` when running unwrapped so the caller can release
+/// locks synchronously.
+pub(crate) fn js_defer_crash_lock_release(timeout_ms: u32) -> bool {
+    call_crash_overlay("deferLockRelease", Some(&JsValue::from_f64(f64::from(timeout_ms))))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
 /// Invokes the pure-JS crash teardown helper (releasing registered Web Locks, wiping
 /// `#field-secret`, hiding `#field`, blurring `activeElement`, pausing media, stopping
 /// active mic tracks, suppressing `beforeunload`, and refreshing any waiting SW in `#bar`)

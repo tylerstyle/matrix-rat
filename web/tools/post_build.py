@@ -613,12 +613,42 @@ const crashOverlay = (() => {{
     }}
   }};
 
-  // Always-run safe teardown (A7-8, A7-9, M1): runs BEFORE any first-note-wins early
-  // return and from Rust's panic hook. When a live Rust stop callback is registered
-  // (e.g. a JS-only error/unhandledrejection where Wasm is still alive), it fences and
-  // stops the worker BEFORE releasing Web Locks so two tabs cannot share IndexedDB; if
-  // Wasm is genuinely trapped/dead (call throws) or takes too long, locks are released
-  // immediately without touching dead Wasm memory.
+  let lockReleaseTimer = null;
+  const finishDeferredLocks = () => {{
+    if (lockReleaseTimer !== null && typeof clearTimeout === "function") {{
+      try {{
+        clearTimeout(lockReleaseTimer);
+      }} catch (_) {{}}
+    }}
+    lockReleaseTimer = null;
+    lockReleasePending = false;
+    releaseAllLocks();
+  }};
+
+  const deferLockRelease = (timeoutMs) => {{
+    if (lockReleasePending) return true;
+    lockReleasePending = true;
+    const ms =
+      typeof timeoutMs === "number" && timeoutMs > 0 && timeoutMs <= 10000 ? timeoutMs : 3000;
+    if (typeof setTimeout === "function") {{
+      lockReleaseTimer = setTimeout(finishDeferredLocks, ms);
+      return true;
+    }}
+    finishDeferredLocks();
+    return true;
+  }};
+
+  const notifyWorkerStopped = () => {{
+    if (!stopped && !lockReleasePending) return;
+    finishDeferredLocks();
+  }};
+
+  // Always-run safe teardown: runs BEFORE any first-note-wins early return and from
+  // Rust's panic hook. When a live Rust stop callback is registered (e.g. a JS-only
+  // error/unhandledrejection where Wasm is still alive), it fences and stops the worker
+  // BEFORE releasing Web Locks so two tabs cannot share IndexedDB; if Wasm is genuinely
+  // trapped/dead (call throws) or takes too long, locks are released after the bounded
+  // delay without touching dead Wasm memory.
   const teardown = () => {{
     stopped = true;
     const firstRun = !teardownRan;
@@ -631,16 +661,8 @@ const crashOverlay = (() => {{
         const maybePromise = fn();
         if (maybePromise && typeof maybePromise.then === "function") {{
           deferredLockRelease = true;
-          lockReleasePending = true;
-          let released = false;
-          const finishLocks = () => {{
-            if (released) return;
-            released = true;
-            lockReleasePending = false;
-            releaseAllLocks();
-          }};
-          Promise.resolve(maybePromise).then(finishLocks, finishLocks);
-          if (typeof setTimeout === "function") setTimeout(finishLocks, 3000);
+          deferLockRelease(3000);
+          Promise.resolve(maybePromise).then(finishDeferredLocks, finishDeferredLocks);
         }}
       }} catch (_) {{
         deferredLockRelease = false;
@@ -1042,6 +1064,8 @@ const crashOverlay = (() => {{
     recordTrap,
     recordCrashLoop,
     teardown,
+    deferLockRelease,
+    notifyWorkerStopped,
     registerStop,
     unregisterStop,
     registerLock,

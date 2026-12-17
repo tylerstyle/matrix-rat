@@ -28,6 +28,22 @@ thread_local! {
     static IDB_SHARED_HELD: Cell<bool> = const { Cell::new(false) };
 }
 
+/// Tells the pure-JS crash overlay helper that the active worker has finished abandoning
+/// after a browser panic, so deferred Web Locks can be released immediately.
+pub(crate) fn notify_crash_worker_stopped() {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let Ok(api) = Reflect::get(&window, &JsValue::from_str("__mrCrashOverlay")) else {
+        return;
+    };
+    if let Ok(func) = Reflect::get(&api, &JsValue::from_str("notifyWorkerStopped"))
+        && let Some(func) = func.dyn_ref::<Function>()
+    {
+        let _ = func.call0(&api);
+    }
+}
+
 /// A line on the browser's console, as the shell's: a fixed kind of event only (the
 /// engine's log rule), never a name, an id, an address, a token or an error's text.
 pub(crate) fn log_kind(kind: &'static str) {
@@ -208,9 +224,35 @@ async fn try_exclusive_idb_once() -> ExclusiveIdb {
     let (Some((answer, tell)), Some((hold, release))) = (resolvable(), resolvable()) else {
         return ExclusiveIdb::Unsupported;
     };
+    // Shared flag set when this probe times out or is cancelled before returning `Held`,
+    // so a late lock grant releases immediately instead of holding `mr.idb` for life.
+    let abandoned = std::rc::Rc::new(Cell::new(false));
+    struct AbandonGuard {
+        abandoned: std::rc::Rc<Cell<bool>>,
+        release: Option<Function>,
+        disarmed: bool,
+    }
+    impl Drop for AbandonGuard {
+        fn drop(&mut self) {
+            if !self.disarmed {
+                self.abandoned.set(true);
+                if let Some(release) = self.release.take() {
+                    let _ = release.call0(&JsValue::NULL);
+                }
+            }
+        }
+    }
+    let mut guard = AbandonGuard {
+        abandoned: abandoned.clone(),
+        release: Some(release),
+        disarmed: false,
+    };
     let told = tell.clone();
     let callback = Closure::once_into_js(move |lock: JsValue| -> JsValue {
         let ok = !lock.is_null() && !lock.is_undefined();
+        if ok && abandoned.get() {
+            return JsValue::UNDEFINED;
+        }
         let state = if ok { "held" } else { "busy" };
         let _ = told.call1(&JsValue::NULL, &JsValue::from_str(state));
         if ok { hold.into() } else { JsValue::UNDEFINED }
@@ -241,7 +283,10 @@ async fn try_exclusive_idb_once() -> ExclusiveIdb {
         .and_then(Result::ok)
         .and_then(|v| v.as_string());
     match status.as_deref() {
-        Some("held") => ExclusiveIdb::Held(ExclusiveIdbGuard(Some(release))),
+        Some("held") => {
+            guard.disarmed = true;
+            ExclusiveIdb::Held(ExclusiveIdbGuard(guard.release.take()))
+        }
         Some("busy") => ExclusiveIdb::Busy,
         _ => ExclusiveIdb::Unsupported,
     }

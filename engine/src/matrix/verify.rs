@@ -888,6 +888,16 @@ impl Verifier {
         }
         self.tasks.shutdown().await;
     }
+
+    /// Ends verification work locally without sending any cancel request over the
+    /// network (used when the session is abandoned after losing tab ownership).
+    pub async fn abandon(mut self) {
+        self.remove_handlers();
+        if let Some(running) = self.running.take() {
+            running.task.abort();
+        }
+        self.tasks.shutdown().await;
+    }
 }
 
 impl Drop for Verifier {
@@ -3305,5 +3315,53 @@ pub(super) mod tests {
         v_sync.abort();
         w_sync.abort();
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Normal shutdown (`stop`) tells an active verification task to cancel, whereas
+    /// abandoning a fenced session (`abandon`) aborts it locally without sending any
+    /// cancel request over the network.
+    #[tokio::test]
+    async fn abandon_aborts_running_verification_without_sending_cancel() {
+        async fn make_verifier_with_flow() -> (Verifier, Arc<AtomicBool>) {
+            let client = matrix_sdk::Client::builder()
+                .homeserver_url("http://127.0.0.1:1")
+                .build()
+                .await
+                .unwrap();
+            let (events, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut verifier = Verifier::start(&client, events);
+            let (answers, mut answer_rx) = tokio::sync::mpsc::unbounded_channel();
+            let saw_cancel = Arc::new(AtomicBool::new(false));
+            let saw_cancel_task = saw_cancel.clone();
+            let finished = Arc::new(AtomicBool::new(false));
+            let finished_task = finished.clone();
+            let task = rt::spawn(async move {
+                if let Some(Answer::Cancel) = answer_rx.recv().await {
+                    saw_cancel_task.store(true, Ordering::SeqCst);
+                }
+                finished_task.store(true, Ordering::SeqCst);
+            });
+            verifier.running = Some(Running {
+                flow: 1,
+                answers,
+                finished,
+                task,
+            });
+            (verifier, saw_cancel)
+        }
+
+        let (verifier_stop, saw_cancel_stop) = make_verifier_with_flow().await;
+        verifier_stop.stop().await;
+        assert!(
+            saw_cancel_stop.load(Ordering::SeqCst),
+            "normal stop must deliver Answer::Cancel"
+        );
+
+        let (verifier_abandon, saw_cancel_abandon) = make_verifier_with_flow().await;
+        verifier_abandon.abandon().await;
+        assert!(
+            !saw_cancel_abandon.load(Ordering::SeqCst),
+            "abandon must abort locally without delivering Answer::Cancel"
+        );
     }
 }

@@ -914,17 +914,18 @@ pub(crate) fn event_cache_reset_databases(store: &str) -> Vec<String> {
     event_cache_database(store).into_iter().collect()
 }
 
-/// Outcome of a time-bounded IndexedDB database delete (`M2`).
+/// Outcome of a time-bounded IndexedDB database delete.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DeleteOutcome {
     Deleted,
     Blocked,
+    Unsupported,
     Failed,
     TimedOut,
 }
 
 /// Maps a startup event-cache reset reason and its real delete outcome to `(console_kind,
-/// user_notice)` (`M2`): never reports `"reset"` when the delete was blocked, timed out,
+/// user_notice)`: never reports `"reset"` when the delete was skipped, blocked, timed out,
 /// or failed.
 pub(crate) fn event_cache_reset_outcome(
     reason: EventCacheReset,
@@ -944,6 +945,10 @@ pub(crate) fn event_cache_reset_outcome(
         DeleteOutcome::Blocked => (
             "message cache reset skipped: another tab holds the cache open",
             "Couldn't reset the message cache while another tab uses it.",
+        ),
+        DeleteOutcome::Unsupported => (
+            "message cache reset skipped: browser cannot check other tabs",
+            "Couldn't verify that no other tab uses the message cache; close other matrix-rat tabs and try again.",
         ),
         DeleteOutcome::TimedOut => (
             "message cache reset timed out",
@@ -2302,6 +2307,12 @@ mod tests {
                 "Couldn't reset the message cache while another tab uses it."
             );
             assert!(!note_blk.contains("was reset"), "{note_blk}");
+
+            let (log_unsup, note_unsup) =
+                event_cache_reset_outcome(reason, DeleteOutcome::Unsupported);
+            assert!(log_unsup.contains("skipped"), "{log_unsup}");
+            assert!(note_unsup.contains("close other"), "{note_unsup}");
+            assert!(!note_unsup.contains("was reset"), "{note_unsup}");
 
             for outcome in [DeleteOutcome::TimedOut, DeleteOutcome::Failed] {
                 let (log, note) = event_cache_reset_outcome(reason, outcome);

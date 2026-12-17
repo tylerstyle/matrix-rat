@@ -65,10 +65,11 @@ pub use auth::{Hold, SecretStoreMode};
 #[cfg(test)]
 pub(crate) use auth::LOGGED_OUT_EXPIRED;
 // For the browser's shell: the answer of a login by the browser, whether one is
-// offered on this page, and the browser session write fence (`H1` / `M1`).
+// offered on this page, and the browser session write/panic fences.
 #[cfg(target_family = "wasm")]
 pub use auth::browser::{
-    browser_login_offered, hand_over_oauth_answer, is_oauth_answer, set_browser_write_fenced,
+    abandon_browser_on_panic, browser_login_offered, hand_over_oauth_answer, is_oauth_answer,
+    set_browser_write_fenced,
 };
 pub use calls::{RingingCall, checked_matrix_to_url};
 pub use collect::{
@@ -1978,6 +1979,65 @@ pub(super) fn next_timeline_prefix() -> String {
     format!("t{n}-")
 }
 
+/// Count of live worker tasks currently running in this process.
+static ACTIVE_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether at least one worker task is currently running.
+pub fn has_active_worker() -> bool {
+    ACTIVE_WORKERS.load(std::sync::atomic::Ordering::SeqCst) > 0
+}
+
+struct WorkerActiveGuard;
+
+impl WorkerActiveGuard {
+    fn enter() -> Self {
+        ACTIVE_WORKERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for WorkerActiveGuard {
+    fn drop(&mut self) {
+        let prev = ACTIVE_WORKERS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        #[cfg(target_family = "wasm")]
+        if prev == 1 && session::is_browser_panic_abandoned() {
+            auth::page::notify_crash_worker_stopped();
+        }
+        #[cfg(not(target_family = "wasm"))]
+        let _ = prev;
+    }
+}
+
+#[cfg(target_family = "wasm")]
+fn is_browser_write_fenced_any() -> bool {
+    session::is_browser_write_fenced()
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn is_browser_write_fenced_any() -> bool {
+    false
+}
+
+#[cfg(target_family = "wasm")]
+fn is_browser_panic_abandoned_any() -> bool {
+    session::is_browser_panic_abandoned()
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn is_browser_panic_abandoned_any() -> bool {
+    false
+}
+
+#[cfg(target_family = "wasm")]
+async fn wait_panic_abandon() {
+    session::wait_browser_panic_abandon().await;
+}
+
+#[cfg(not(target_family = "wasm"))]
+async fn wait_panic_abandon() {
+    std::future::pending::<()>().await;
+}
+
 /// Starts the worker on the current tokio runtime with these options.
 pub fn spawn_with(
     paths: Paths,
@@ -1989,7 +2049,9 @@ pub fn spawn_with(
     let fence_notify = std::sync::Arc::new(tokio::sync::Notify::new());
     let worker_fenced = std::sync::Arc::clone(&fenced);
     let worker_notify = std::sync::Arc::clone(&fence_notify);
+    let active_guard = WorkerActiveGuard::enter();
     rt::spawn(async move {
+        let _active_guard = active_guard;
         Worker {
             paths,
             options,
@@ -2166,7 +2228,7 @@ struct Worker {
 
 impl Worker {
     fn is_fenced(&self) -> bool {
-        self.fenced.load(std::sync::atomic::Ordering::SeqCst)
+        self.fenced.load(std::sync::atomic::Ordering::SeqCst) || is_browser_write_fenced_any()
     }
 
     fn emit(&self, event: MatrixEvent) {
@@ -2176,46 +2238,60 @@ impl Worker {
     async fn run(mut self) {
         let mut pending: Option<PendingAuth> = None;
         loop {
+            if is_browser_panic_abandoned_any() {
+                return;
+            }
             let auth = match pending.take() {
                 Some(step) => Some(step),
-                None => match session::restore(&self.paths, &self.options).await {
-                    session::RestoreOutcome::Restored(active) => {
-                        let res = self.run_active_session(active, None, &mut pending).await;
-                        if !res {
-                            return;
+                None => {
+                    let restored = tokio::select! {
+                        biased;
+                        () = wait_panic_abandon() => return,
+                        outcome = session::restore(&self.paths, &self.options) => outcome,
+                    };
+                    match restored {
+                        session::RestoreOutcome::Restored(active) => {
+                            let res = self.run_active_session(active, None, &mut pending).await;
+                            if !res {
+                                return;
+                            }
+                            continue;
                         }
-                        continue;
-                    }
-                    // A session restored with something to say (in the browser also a
-                    // login by the browser that came back).
-                    session::RestoreOutcome::Running { session, notice } => {
-                        if !self.run_active_session(session, notice, &mut pending).await {
-                            return;
+                        // A session restored with something to say (in the browser also a
+                        // login by the browser that came back).
+                        session::RestoreOutcome::Running { session, notice } => {
+                            if !self.run_active_session(session, notice, &mut pending).await {
+                                return;
+                            }
+                            continue;
                         }
-                        continue;
+                        session::RestoreOutcome::NoSession => {
+                            Some(PendingAuth::Fresh { reason: None })
+                        }
+                        session::RestoreOutcome::NeedReauth {
+                            target,
+                            passphrase,
+                            in_keyring,
+                            keyring_profile,
+                            reason,
+                        } => Some(PendingAuth::Reauth {
+                            target,
+                            passphrase,
+                            in_keyring,
+                            keyring_profile,
+                            reason: reason.unwrap_or_else(|| {
+                                "Your previous session expired. Log in again to keep this device and its verification.".to_owned()
+                            }),
+                        }),
+                        session::RestoreOutcome::Blocked(blocked) => {
+                            Some(PendingAuth::Blocked(blocked))
+                        }
+                        #[cfg(target_family = "wasm")]
+                        session::RestoreOutcome::Note(note) => {
+                            Some(PendingAuth::Fresh { reason: Some(note) })
+                        }
                     }
-                    session::RestoreOutcome::NoSession => Some(PendingAuth::Fresh { reason: None }),
-                    session::RestoreOutcome::NeedReauth {
-                        target,
-                        passphrase,
-                        in_keyring,
-                        keyring_profile,
-                        reason,
-                    } => Some(PendingAuth::Reauth {
-                        target,
-                        passphrase,
-                        in_keyring,
-                        keyring_profile,
-                        reason: reason.unwrap_or_else(|| "Your previous session expired. Log in again to keep this device and its verification.".to_owned()),
-                    }),
-                    session::RestoreOutcome::Blocked(blocked) => {
-                        Some(PendingAuth::Blocked(blocked))
-                    }
-                    #[cfg(target_family = "wasm")]
-                    session::RestoreOutcome::Note(note) => {
-                        Some(PendingAuth::Fresh { reason: Some(note) })
-                    }
-                },
+                }
             };
 
             let (active, post_notice) = match auth {
@@ -2406,9 +2482,16 @@ impl Worker {
             ..
         } = self;
         loop {
+            if is_browser_panic_abandoned_any() {
+                return None;
+            }
             let next = match first.take() {
                 Some(request) => request,
-                None => commands.recv().await?,
+                None => tokio::select! {
+                    biased;
+                    () = wait_panic_abandon() => return None,
+                    cmd = commands.recv() => cmd?,
+                },
             };
             let request = match next {
                 MatrixCmd::Shutdown | MatrixCmd::Abandon => return None,
@@ -2614,6 +2697,8 @@ impl Worker {
             // at every stage. Dropping the future abandons the attempt.
             let result = loop {
                 tokio::select! {
+                    biased;
+                    () = wait_panic_abandon() => return None,
                     result = &mut login => break Some(result),
                     command = commands.recv() => match command {
                         Some(MatrixCmd::Shutdown | MatrixCmd::Abandon) | None => return None,
@@ -2694,7 +2779,9 @@ impl Worker {
                     let saving = saving.clone();
                     let fenced = std::sync::Arc::clone(&fenced);
                     async move {
-                        if fenced.load(std::sync::atomic::Ordering::SeqCst) {
+                        if fenced.load(std::sync::atomic::Ordering::SeqCst)
+                            || is_browser_write_fenced_any()
+                        {
                             return true;
                         }
                         match saving.save().await {
@@ -3030,7 +3117,18 @@ impl Worker {
         let mut beat = std::pin::pin!(client.wait_for_sync());
         // When the room list's summary is due.
         let mut rooms_due = RoomsDue::default();
+        // Commands arriving during a plain freeze (before `ResumeSync` or `Abandon`) are
+        // buffered up to this cap so a plain resume does not lose UI work, while `Abandon`
+        // discards the entire buffer without writing to shared stores.
+        const MAX_PAUSED_COMMANDS: usize = 32;
+        let mut paused_commands: std::collections::VecDeque<MatrixCmd> =
+            std::collections::VecDeque::new();
         let end = loop {
+            if is_browser_panic_abandoned_any() {
+                self.fenced.store(true, std::sync::atomic::Ordering::SeqCst);
+                paused_commands.clear();
+                break SessionEnd::Abandoned;
+            }
             // If the write fence was armed synchronously (freeze / trap / abandon),
             // pause sync and disable the send queue before polling anything else.
             if self.is_fenced() && !sync_paused {
@@ -3038,18 +3136,32 @@ impl Worker {
                 client.send_queue().set_enabled(false).await;
                 sync.stop().await;
             }
-            // A room's timeline left unused for long goes (see `rooms::IDLE_TIMELINE`).
-            let timelines_idle = timelines.idle_due();
-            let retry_due = until(retry.next_due());
-            let rooms_now = until(rooms_due.at);
-            tokio::select! {
-                () = self.fence_notify.notified(), if !sync_paused => {
-                    if self.is_fenced() {
-                        sync_paused = true;
-                        client.send_queue().set_enabled(false).await;
-                        sync.stop().await;
+            let pending_cmd = if !self.is_fenced() && !sync_paused {
+                paused_commands.pop_front()
+            } else {
+                None
+            };
+            let incoming_cmd: Option<Option<MatrixCmd>> = if let Some(cmd) = pending_cmd {
+                Some(Some(cmd))
+            } else {
+                let mut recv_cmd: Option<Option<MatrixCmd>> = None;
+                // A room's timeline left unused for long goes (see `rooms::IDLE_TIMELINE`).
+                let timelines_idle = timelines.idle_due();
+                let retry_due = until(retry.next_due());
+                let rooms_now = until(rooms_due.at);
+                tokio::select! {
+                    () = wait_panic_abandon() => {
+                        self.fenced.store(true, std::sync::atomic::Ordering::SeqCst);
+                        paused_commands.clear();
+                        break SessionEnd::Abandoned;
                     }
-                }
+                    () = self.fence_notify.notified(), if !sync_paused => {
+                        if self.is_fenced() {
+                            sync_paused = true;
+                            client.send_queue().set_enabled(false).await;
+                            sync.stop().await;
+                        }
+                    }
                 () = rooms_now => {
                     rooms_due.made();
                     self.emit(MatrixEvent::Rooms(
@@ -3273,41 +3385,53 @@ impl Worker {
                         break end;
                     }
                 }
-                command = self.commands.recv() => match command {
-                    Some(MatrixCmd::Abandon) => {
-                        self.fenced.store(true, std::sync::atomic::Ordering::SeqCst);
+                command = self.commands.recv() => {
+                    recv_cmd = Some(command);
+                }
+            }
+            recv_cmd
+        };
+        if let Some(command) = incoming_cmd {
+            match command {
+                Some(MatrixCmd::Abandon) => {
+                    self.fenced.store(true, std::sync::atomic::Ordering::SeqCst);
+                    paused_commands.clear();
+                    break SessionEnd::Abandoned;
+                }
+                Some(MatrixCmd::Shutdown) | None => {
+                    if self.is_fenced() {
+                        paused_commands.clear();
                         break SessionEnd::Abandoned;
                     }
-                    Some(MatrixCmd::Shutdown) | None => {
-                        if self.is_fenced() {
-                            break SessionEnd::Abandoned;
+                    break SessionEnd::Shutdown;
+                }
+                Some(MatrixCmd::PauseSync) => {
+                    if !sync_paused {
+                        sync_paused = true;
+                        client.send_queue().set_enabled(false).await;
+                        sync.stop().await;
+                    }
+                }
+                Some(MatrixCmd::ResumeSync) => {
+                    if !self.is_fenced() {
+                        let was_paused = std::mem::replace(&mut sync_paused, false);
+                        let current = sync.state().get();
+                        if was_paused || retry.nudged() || !matches!(current, State::Running) {
+                            retry.started();
+                            sync.start().await;
+                            last_sync_response = crate::time::Instant::now();
                         }
-                        break SessionEnd::Shutdown;
+                        client.send_queue().set_enabled(true).await;
                     }
-                    Some(MatrixCmd::PauseSync) => {
-                        if !sync_paused {
-                            sync_paused = true;
-                            client.send_queue().set_enabled(false).await;
-                            sync.stop().await;
-                        }
+                }
+                // While fenced or paused during a freeze, buffer commands (bounded) so a
+                // plain resume delivers them in order while `Abandon` drops them untouched.
+                Some(command) if self.is_fenced() || sync_paused => {
+                    if paused_commands.len() >= MAX_PAUSED_COMMANDS {
+                        let _ = paused_commands.pop_front();
                     }
-                    Some(MatrixCmd::ResumeSync) => {
-                        if !self.is_fenced() {
-                            let was_paused = std::mem::replace(&mut sync_paused, false);
-                            let current = sync.state().get();
-                            if was_paused || retry.nudged() || !matches!(current, State::Running) {
-                                retry.started();
-                                sync.start().await;
-                                last_sync_response = crate::time::Instant::now();
-                            }
-                            client.send_queue().set_enabled(true).await;
-                        }
-                    }
-                    // While fenced (frozen / taken over / trapped), drop every other command
-                    // so queued `SaveDraft`, sends, or mutations cannot touch shared stores.
-                    Some(command) if self.is_fenced() => {
-                        drop(command);
-                    }
+                    paused_commands.push_back(command);
+                }
                     Some(MatrixCmd::Recover { key }) => {
                         // Can take a while (downloads keys); must not block the loop.
                         let recovery = client.encryption().recovery();
@@ -3445,14 +3569,16 @@ impl Worker {
                         calls.open_call_link(room_id);
                     }
                     Some(command) => timelines.handle(command).await,
-                },
+                }
             }
         };
-        // On `Abandoned` (lost `mr.worker` on freeze takeover or JS trap), abort the
-        // token saver first before any other teardown step (`H1` / `M1`).
+        // On `Abandoned` (lost `mr.worker` on freeze takeover, JS trap, or panic), stop the
+        // token saver, send queue, and active sync FIRST before tearing down local state.
         if matches!(end, SessionEnd::Abandoned) {
             token_saver.abort_all();
             while token_saver.join_next().await.is_some() {}
+            client.send_queue().set_enabled(false).await;
+            let _ = rt::timeout(Duration::from_secs(2), sync.stop()).await;
         }
         client.remove_event_handler(power_handler);
         client.remove_event_handler(space_child_handler);
@@ -3466,7 +3592,11 @@ impl Worker {
         for handler in room_state_handlers {
             client.remove_event_handler(handler);
         }
-        verifier.stop().await;
+        if matches!(end, SessionEnd::Abandoned) {
+            verifier.abandon().await;
+        } else {
+            verifier.stop().await;
+        }
         unwedge.stop();
         people_mgr.stop();
         manager.stop();
@@ -3493,8 +3623,10 @@ impl Worker {
             timelines.finish_uploads(upload::SHUTDOWN_WAIT).await;
         }
         timelines.stop();
-        // Do not hang on exit if the server is unreachable.
-        let _ = rt::timeout(Duration::from_secs(2), sync.stop()).await;
+        // Do not hang on exit if the server is unreachable (already stopped above on Abandoned).
+        if !matches!(end, SessionEnd::Abandoned) {
+            let _ = rt::timeout(Duration::from_secs(2), sync.stop()).await;
+        }
         token_saver.abort_all();
         // Waited for: a save that is running must not write the session file again
         // after the session was forgotten.
@@ -7278,6 +7410,94 @@ mod tests {
             actual_bytes, expected_bytes,
             "fenced + abandoned worker must never touch session file"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Commands arriving while fenced/paused for a plain freeze without takeover are
+    /// deferred until `ResumeSync` instead of being silently dropped.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn worker_buffers_commands_during_plain_freeze_and_delivers_on_resume() {
+        let server = MockMatrixServer::start(false).await;
+        let root = std::env::temp_dir().join(format!("matrix-rat-bufcmd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            log_dir: root.join("log"),
+            runtime_dir: root.join("run"),
+            profile: "bufcmdtest".into(),
+        };
+        paths.create_dirs().unwrap();
+
+        let (handle, mut events) =
+            spawn_with(paths.clone(), WorkerOptions::agent(SecretStoreMode::File));
+        assert!(matches!(
+            events.recv().await.unwrap(),
+            MatrixEvent::NeedLogin { .. }
+        ));
+        handle.send(MatrixCmd::LoginPassword {
+            homeserver: server.base_url.clone(),
+            username: "alice".into(),
+            password: String::from("pw").into(),
+        });
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                match events.recv().await.expect("worker stopped") {
+                    MatrixEvent::LoginFailed(e) | MatrixEvent::Error(e) => panic!("{e}"),
+                    MatrixEvent::Sync(SyncStatus::Synced) => return,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("initial sync");
+
+        // Drain any queued startup events.
+        while events.try_recv().is_ok() {}
+
+        // Freeze: arm write fence and pause sync.
+        handle.arm_write_fence();
+        handle.send(MatrixCmd::PauseSync);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+
+        // Send a command with an observable worker reply (`MeasureStores`) while frozen:
+        // it must stay buffered (not run while fenced) and execute once resumed.
+        handle.send(MatrixCmd::MeasureStores { generation: 42 });
+        let ran_while_frozen = tokio::time::timeout(Duration::from_millis(300), async {
+            loop {
+                match events.recv().await {
+                    Some(MatrixEvent::DoctorStoreSizes { generation: 42, .. }) => return true,
+                    Some(_) => {}
+                    None => return false,
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert!(
+            !ran_while_frozen,
+            "command must not run while worker is fenced/paused"
+        );
+
+        // Plain resume without takeover: disarm fence and resume sync -> buffered command runs.
+        handle.disarm_write_fence();
+        handle.send(MatrixCmd::ResumeSync);
+        let delivered = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if matches!(
+                    events.recv().await.expect("worker stopped"),
+                    MatrixEvent::DoctorStoreSizes { generation: 42, .. }
+                ) {
+                    return true;
+                }
+            }
+        })
+        .await
+        .expect("buffered command must be delivered after ResumeSync");
+        assert!(delivered);
+
+        handle.send(MatrixCmd::Shutdown);
+        handle.stopped().await;
         let _ = std::fs::remove_dir_all(&root);
     }
 }

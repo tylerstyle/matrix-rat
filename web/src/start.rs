@@ -82,14 +82,24 @@ static PANICKED: AtomicBool = AtomicBool::new(false);
 /// already.
 fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
-        // Always arm the write fence, unregister the JS stop callback, release locks, and
-        // run safe DOM/media/secret teardown before any first-note-wins early return
-        // (`A7-9`, `M1`, Browser N4).
+        // Always arm the permanent panic fence so any still-running worker task wakes,
+        // stops sync and the send queue, and exits as abandoned before Web Locks are
+        // released, and run safe DOM/media/secret teardown before any first-note-wins
+        // early return.
         STOPPED.store(true, Ordering::SeqCst);
-        matrix_rat_engine::engine::set_browser_write_fenced(true);
+        matrix_rat_engine::engine::abandon_browser_on_panic();
         dom::unregister_crash_stop();
-        // Another page (or this one, reloaded) may run the session now.
-        lock::let_go_of_all();
+        if matrix_rat_engine::engine::has_active_worker() {
+            // Defer Web Lock release until the worker finishes abandoning (notifying
+            // JS via `notifyWorkerStopped`), bounded by a pure-JS 3 s timer if the
+            // panic happened inside the worker task itself.
+            if !dom::js_defer_crash_lock_release(3000) {
+                lock::let_go_of_all();
+            }
+        } else {
+            // No worker is running: another page (or this one, reloaded) may run now.
+            lock::let_go_of_all();
+        }
         dom::js_crash_teardown();
         // Symmetric first-note-wins (Finding #3, Browser N1 & N4): neither a secondary
         // Rust panic nor a panic after an earlier JS trap may overwrite `mr.crash_note`,

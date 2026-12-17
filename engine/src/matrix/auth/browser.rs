@@ -123,6 +123,36 @@ pub fn is_browser_write_fenced() -> bool {
     BROWSER_WRITE_FENCED.load(Ordering::SeqCst)
 }
 
+/// Permanent process-wide panic-abandon latch for the browser runtime: once tripped by
+/// the panic hook, every running worker wakes immediately, stops sync and the send queue,
+/// skips store and network writes, exits as abandoned, and notifies JS to release locks.
+static BROWSER_PANIC_ABANDON: AtomicBool = AtomicBool::new(false);
+static BROWSER_PANIC_NOTIFY: std::sync::LazyLock<tokio::sync::Notify> =
+    std::sync::LazyLock::new(tokio::sync::Notify::new);
+
+/// Arms the permanent browser panic fence and wakes any running worker to abandon.
+pub fn abandon_browser_on_panic() {
+    BROWSER_WRITE_FENCED.store(true, Ordering::SeqCst);
+    BROWSER_PANIC_ABANDON.store(true, Ordering::SeqCst);
+    BROWSER_PANIC_NOTIFY.notify_waiters();
+}
+
+/// Whether the browser panic hook has permanently abandoned this page's worker.
+pub fn is_browser_panic_abandoned() -> bool {
+    BROWSER_PANIC_ABANDON.load(Ordering::SeqCst)
+}
+
+/// Resolves once [`abandon_browser_on_panic`] has been called (immediately if already set).
+pub(crate) async fn wait_browser_panic_abandon() {
+    loop {
+        let notified = BROWSER_PANIC_NOTIFY.notified();
+        if BROWSER_PANIC_ABANDON.load(Ordering::SeqCst) {
+            return;
+        }
+        notified.await;
+    }
+}
+
 thread_local! {
     /// The account service's answer (the page's query), from the shell, for the next
     /// restore only.
@@ -920,11 +950,13 @@ async fn restore_record(
         }
     }
     let mut note = note;
+    let mut pending_delete_may_block_open = false;
     // Before `store_client` opens IndexedDB: delete ONLY `{store}::event_cache` on rapid
-    // crash-loop recovery or user-requested cache reset (`A1-7`, `M2`), preserving crypto
-    // keys, state store, `mr.session`, and `mr.passphrase`. Time-bounded and guarded by an
-    // exclusive `mr.idb` probe so another open/stopped/crashed tab holding IndexedDB never
-    // causes a queued `deleteDatabase` hang; reports the real outcome.
+    // crash-loop recovery or user-requested cache reset, preserving crypto keys, state
+    // store, `mr.session`, and `mr.passphrase`. Issue `deleteDatabase` only while holding
+    // the exclusive `mr.idb` lock so startup never queues behind another tab's open
+    // connection; when another tab holds it or Web Locks are unavailable, skip the delete
+    // and report the real outcome.
     if let Some(reason) = reset_event_cache {
         let dbs = record::event_cache_reset_databases(&saved.store);
         let outcome = if dbs.is_empty() {
@@ -932,6 +964,7 @@ async fn restore_record(
         } else {
             match page::try_exclusive_idb_lock().await {
                 page::ExclusiveIdb::Busy => record::DeleteOutcome::Blocked,
+                page::ExclusiveIdb::Unsupported => record::DeleteOutcome::Unsupported,
                 page::ExclusiveIdb::Held(guard) => {
                     let mut final_outcome = record::DeleteOutcome::Deleted;
                     for db in &dbs {
@@ -941,15 +974,11 @@ async fn restore_record(
                         }
                     }
                     drop(guard);
-                    final_outcome
-                }
-                page::ExclusiveIdb::Unsupported => {
-                    let mut final_outcome = record::DeleteOutcome::Deleted;
-                    for db in &dbs {
-                        final_outcome = page::delete_database(db).await;
-                        if final_outcome != record::DeleteOutcome::Deleted {
-                            break;
-                        }
+                    if matches!(
+                        final_outcome,
+                        record::DeleteOutcome::Blocked | record::DeleteOutcome::TimedOut
+                    ) {
+                        pending_delete_may_block_open = true;
                     }
                     final_outcome
                 }
@@ -973,16 +1002,26 @@ async fn restore_record(
     let Some(session) = saved.auth_session() else {
         return blocked(Hold::Unusable, note, DAMAGED);
     };
-    let client = match store_client(
+    let open = store_client(
         &saved.homeserver,
         &saved.store,
         &passphrase,
         options.back_pagination,
-    )
-    .await
-    {
-        Ok(client) => client,
-        Err(not) => return blocked(not.hold(), note, not.text()),
+    );
+    let client = if pending_delete_may_block_open {
+        match crate::rt::timeout(page::DATABASE_WAIT, open).await {
+            Ok(Ok(client)) => client,
+            Ok(Err(not)) => return blocked(not.hold(), note, not.text()),
+            Err(_) => {
+                page::log_kind("the local stores did not open in time after a blocked reset");
+                return blocked(Hold::Unreadable, note, NO_STORES);
+            }
+        }
+    } else {
+        match open.await {
+            Ok(client) => client,
+            Err(not) => return blocked(not.hold(), note, not.text()),
+        }
     };
     if client.restore_session(session).await.is_err() {
         page::log_kind("the saved session could not be restored");
