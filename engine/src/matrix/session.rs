@@ -375,8 +375,9 @@ fn put_caches_back(_: &OnDisk, paths: &Paths, aside: CachesAside, tried: bool) {
     let _ = std::fs::remove_dir(&aside.dir);
 }
 
-/// The longest the end of a session waits for its stores to be closed, and then for
-/// their files ([`until_closed`]).
+/// The longest the work on a store's folder waits for the store to be closed
+/// ([`until_closed`]): a session's end for its own stores, a restore for what its first
+/// try opened.
 const CLOSE_MOST: Duration = Duration::from_secs(5);
 
 /// How often [`until_closed`] looks again.
@@ -449,7 +450,8 @@ pub async fn close(paths: &Paths, active: ActiveSession) {
 /// Opens the saved session's stores. If they do not open, the caches are set aside
 /// (never deleted) and the stores tried once more: a damaged cache is no reason to log
 /// in again. Whether they were set aside; the error of the first try if the second
-/// fails too, with the caches back in place.
+/// fails too, with the caches back in place, or if what the first try opened is still
+/// open (then nothing is moved).
 async fn open_store(
     paths: &Paths,
     homeserver: &str,
@@ -460,6 +462,12 @@ async fn open_store(
         Ok(client) => return Ok((client, false)),
         Err(err) => err,
     };
+    // What the first try opened closes after it failed; the caches move once it has
+    // ([`open_in`]).
+    if !until_closed(&paths.store_dir()).await {
+        tracing::warn!("the store's caches were not set aside: the store is still open");
+        return Err(err);
+    }
     let files = paths.clone();
     let Some(aside) = on_disk(move |disk| move_caches_aside(disk, &files)).await else {
         return Err(err);
@@ -473,6 +481,11 @@ async fn open_store(
             Ok((client, true))
         }
         Err(_) => {
+            // As above, for what the second try opened: the caches go back where it
+            // made new ones.
+            if !until_closed(&paths.store_dir()).await {
+                tracing::warn!("the store was still open when its caches went back");
+            }
             let files = paths.clone();
             on_disk(move |disk| put_caches_back(disk, &files, aside, true)).await;
             Err(err)
@@ -3009,7 +3022,9 @@ mod tests {
 
     /// A cache that would not open (C8-7) is set aside, never deleted, and the session
     /// runs on with a notice; when the store does not open without it either, it goes
-    /// back as it was.
+    /// back as it was. What each try opened is closed before the caches move: the
+    /// journal of a cache that opened is written into it and deleted, not moved along
+    /// to be deleted later by its name, which the new cache has then.
     #[tokio::test]
     async fn a_damaged_cache_is_set_aside_and_the_session_still_restores() {
         let paths = temp_paths("damaged-cache");
@@ -3045,7 +3060,14 @@ mod tests {
             std::fs::read(first.join(CACHE_DBS[0])).unwrap(),
             b"not a database, only damage ".repeat(200)
         );
-        assert!(first.join(CACHE_DBS[1]).is_file());
+        // The two databases, without a journal of the media cache, which the first try
+        // opened.
+        let mut moved: Vec<String> = std::fs::read_dir(&first)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        moved.sort();
+        assert_eq!(moved, CACHE_DBS);
         // New ones in their place.
         assert!(events.is_file() && media.is_file());
 
@@ -3103,6 +3125,62 @@ mod tests {
                 .is_err()
         );
         drop(held);
+        let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
+    }
+
+    /// A restore sets no cache aside while a file in the store is open in this process,
+    /// other than what its own first try opened (which it waits for): what holds it may
+    /// still delete files there by their names. The start waits ("Try again"), with the
+    /// caches where they were; once the file is closed, the same start sets the damaged
+    /// caches aside and runs on.
+    #[tokio::test]
+    async fn a_restore_sets_no_cache_aside_while_the_store_is_still_open() {
+        let paths = temp_paths("caches-still-open");
+        let keyring = TestKeyring::default();
+        let options = WorkerOptions::agent(SecretStoreMode::File);
+        let active = commit_fresh_session(&paths, logged_in("DEV1").await, &options, &keyring)
+            .await
+            .unwrap();
+        end(&paths, active).await;
+        // Both caches damaged: neither opens in the first try, so no journal of a cache
+        // is left to go by its name while they move (what would without the wait).
+        let caches = CACHE_DBS.map(|name| paths.store_dir().join(name));
+        let damage = b"not a database, only damage ".repeat(200);
+        for cache in &caches {
+            for journal in ["-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{journal}", cache.display()));
+            }
+            std::fs::write(cache, &damage).unwrap();
+        }
+        // Open as by a client of the session before that was not closed. (Not one of
+        // the databases: a database file written over while a client has it open shares
+        // that client's journal by its name.)
+        let held = std::fs::File::create(paths.store_dir().join("held")).unwrap();
+        let outcome = restore_with(&paths, &options, &keyring).await;
+        assert!(matches!(
+            outcome,
+            RestoreOutcome::Blocked(Blocked {
+                hold: Hold::Unreadable,
+                ..
+            })
+        ));
+        assert!(!damaged_cache_dir(&paths, 1).exists());
+        for cache in &caches {
+            assert_eq!(std::fs::read(cache).unwrap(), damage);
+        }
+        drop(held);
+        let RestoreOutcome::Running { session, .. } =
+            restore_with(&paths, &options, &keyring).await
+        else {
+            panic!("the closed store does not restore without its damaged cache");
+        };
+        end(&paths, session).await;
+        for name in CACHE_DBS {
+            assert_eq!(
+                std::fs::read(damaged_cache_dir(&paths, 1).join(name)).unwrap(),
+                damage
+            );
+        }
         let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
     }
 
