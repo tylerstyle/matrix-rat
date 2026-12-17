@@ -2296,7 +2296,7 @@ pub fn spawn_with(paths: Paths, options: WorkerOptions) -> (MatrixHandle, Matrix
         rt::spawn(supervise_spawned_worker(
             inner,
             events_for_supervisor,
-            store_dir,
+            async move { session::until_closed(&store_dir).await },
             || {
                 // Tiny bounded libc write (~300 B to local data dir) right after worker
                 // unwind; acceptable on the supervisor task.
@@ -2330,15 +2330,21 @@ pub fn spawn_with(paths: Paths, options: WorkerOptions) -> (MatrixHandle, Matrix
     )
 }
 
+/// How long a crash's announcement waits at most for the files of the stores to close:
+/// the wait's own bound and a second for its last look.
+#[cfg(not(target_family = "wasm"))]
+const SUPERVISOR_CLOSE_MOST: Duration = session::CLOSE_MOST.saturating_add(Duration::from_secs(1));
+
 /// Awaits the inner worker task and, if it panicked, records the crash note and emits
 /// [`MatrixEvent::WorkerCrashed`] after the worker (and its `Client`/SQLite stores) has
-/// already finished unwinding (`A4-1`), and the files of the stores in `store_dir` are
-/// closed. A clean `Ok(())` exit closes the channel silently.
+/// already finished unwinding (`A4-1`), and `stores_closed` (the wait until the files
+/// of the session's stores are closed, `true` once they are) has ended, or its bound
+/// has passed. A clean `Ok(())` exit closes the channel silently.
 #[cfg(not(target_family = "wasm"))]
 async fn supervise_spawned_worker(
     inner: rt::JoinHandle<()>,
     events: crate::matrix::MatrixEventTx,
-    store_dir: std::path::PathBuf,
+    stores_closed: impl Future<Output = bool> + Send,
     record_panic: impl FnOnce() + Send,
 ) {
     match inner.await {
@@ -2352,8 +2358,7 @@ async fn supervise_spawned_worker(
             // session does before its stores are touched again (`session::close`). The
             // wait checks its deadline only between looks, and a look at a folder on a
             // mount that does not answer never returns: the crash is told regardless.
-            let wait = session::CLOSE_MOST + Duration::from_secs(1);
-            if !rt::timeout(wait, session::until_closed(&store_dir))
+            if !rt::timeout(SUPERVISOR_CLOSE_MOST, stores_closed)
                 .await
                 .unwrap_or(false)
             {
@@ -10159,9 +10164,14 @@ mod tests {
             panic!("synthetic worker panic");
         });
         let nowhere = std::env::temp_dir().join("matrix-rat-supervise-no-store");
-        supervise_spawned_worker(inner, events_tx, nowhere.clone(), move || {
-            recorded_flag.store(true, Ordering::SeqCst);
-        })
+        supervise_spawned_worker(
+            inner,
+            events_tx,
+            session::until_closed(&nowhere),
+            move || {
+                recorded_flag.store(true, Ordering::SeqCst);
+            },
+        )
         .await;
         assert!(recorded.load(Ordering::SeqCst), "panic must be recorded");
         assert!(matches!(
@@ -10181,9 +10191,14 @@ mod tests {
         let inner = rt::spawn(async move {
             let _hold = worker_events;
         });
-        supervise_spawned_worker(inner, events_tx, nowhere, move || {
-            recorded_flag.store(true, Ordering::SeqCst);
-        })
+        supervise_spawned_worker(
+            inner,
+            events_tx,
+            session::until_closed(&nowhere),
+            move || {
+                recorded_flag.store(true, Ordering::SeqCst);
+            },
+        )
         .await;
         assert!(
             !recorded.load(Ordering::SeqCst),
@@ -10234,10 +10249,11 @@ mod tests {
             let _unwound = Unwound(Some(unwound_tx));
             panic!("synthetic worker panic");
         });
+        let stores = store_dir.clone();
         let supervisor = rt::spawn(supervise_spawned_worker(
             inner,
             events_tx,
-            store_dir.clone(),
+            async move { session::until_closed(&stores).await },
             || {},
         ));
         tokio::time::timeout(Duration::from_secs(10), unwound_rx)
@@ -10257,6 +10273,42 @@ mod tests {
         ));
         supervisor.await.unwrap();
         let _ = std::fs::remove_dir_all(&store_dir);
+    }
+
+    /// A wait for the stores' files that never ends (a look at a folder on a mount that
+    /// does not answer) holds a crash's announcement for its bound only.
+    #[tokio::test(start_paused = true)]
+    async fn a_crash_is_announced_after_the_bound_when_the_stores_never_close() {
+        let (events_tx, mut events_rx) = crate::matrix::matrix_event_channel();
+        let worker_events = events_tx.clone();
+        let inner = rt::spawn(async move {
+            let _hold = worker_events;
+            panic!("synthetic worker panic");
+        });
+        // The supervisor has the crash once the task is over.
+        let crashed = loop {
+            if inner.is_finished() {
+                break tokio::time::Instant::now();
+            }
+            tokio::task::yield_now().await;
+        };
+        let supervisor = rt::spawn(supervise_spawned_worker(
+            inner,
+            events_tx,
+            std::future::pending(),
+            || {},
+        ));
+        let told = tokio::time::timeout(Duration::from_secs(600), events_rx.recv())
+            .await
+            .expect("the crash was never announced");
+        assert!(matches!(told, Some(MatrixEvent::WorkerCrashed)));
+        let waited = crashed.elapsed();
+        let bound = session::CLOSE_MOST + Duration::from_secs(1);
+        assert!(
+            waited >= bound && waited < bound + Duration::from_millis(100),
+            "announced after {waited:?}"
+        );
+        supervisor.await.unwrap();
     }
 
     /// Unwinding a task that owns session managers and event handler drop guards drops
