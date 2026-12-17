@@ -7622,6 +7622,7 @@ impl App {
                     .is_some_and(|at| at.elapsed() >= AWAY_NUDGE)
                     && !self.platform.is_browser()
                     && !self.logged_out
+                    && self.worker_live()
                 {
                     self.send_matrix(MatrixCmd::NudgeSyncAfterFocus);
                 }
@@ -9030,7 +9031,8 @@ impl App {
         let mono_gap = mono.saturating_duration_since(last_mono);
         let wall_gap = wall.duration_since(last_wall).unwrap_or_default();
         let woke = mono_gap >= CLOCK_JUMP || wall_gap.saturating_sub(mono_gap) >= CLOCK_JUMP;
-        if woke && !self.platform.is_browser() && !self.logged_out && !self.is_demo() {
+        // A worker stopped or starting again has no sync to see to (nor has the demo).
+        if woke && !self.platform.is_browser() && !self.logged_out && self.worker_live() {
             tracing::info!("the clock jumped: seeing to the sync");
             self.nudge_sync();
         }
@@ -16423,7 +16425,7 @@ mod tests {
     /// The browser has its own (page shown again, back online): neither the focus nor the
     /// clocks nudge there, and the clocks are not even read. Logged out, nothing is sent.
     #[test]
-    fn the_browser_and_a_logged_out_app_leave_the_sync_alone_on_focus_and_clock_jumps() {
+    fn the_sync_is_left_alone_by_the_browser_a_logged_out_app_and_a_stopped_worker() {
         let (mut app, _terminal, mut commands) = connected();
         let ms = Duration::from_millis;
         app.set_platform(crate::platform::Platform::Browser);
@@ -16461,6 +16463,22 @@ mod tests {
                 .iter()
                 .any(|c| c.starts_with("NudgeSync")),
             "logged out"
+        );
+
+        let (mut app, _terminal, mut commands) = connected();
+        app.worker_state = WorkerState::Stopped;
+        drain(&mut commands);
+        app.on_event(InputEvent::FocusLost);
+        app.focus_lost_at = Instant::now().checked_sub(Duration::from_secs(60));
+        app.on_event(InputEvent::FocusGained);
+        app.clock_seen = None;
+        app.clock_tick(mono, wall);
+        app.clock_tick(mono + ms(250), wall + Duration::from_secs(600));
+        assert!(
+            !drain(&mut commands)
+                .iter()
+                .any(|c| c.starts_with("NudgeSync")),
+            "the worker stopped"
         );
     }
 
