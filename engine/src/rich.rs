@@ -931,6 +931,20 @@ struct Builder {
     table: Option<TableBuilder>,
     /// Total table rows kept so far across all tables in this message.
     table_rows_total: usize,
+    /// A paragraph has just ended (`</p>`) outside tables and code, and nothing but white
+    /// space came since: a `<p>` now is the next paragraph at the same level.
+    paragraph_ended: bool,
+    /// How many lines there were when the open paragraph began, to tell whether it
+    /// showed anything.
+    paragraph_from: Option<usize>,
+    /// A paragraph followed another: its first line gets a blank line above it. Any other
+    /// block before that line (a list, a quote, code, a table) cancels it.
+    gap: bool,
+}
+
+/// A line that shows nothing: no text and no table.
+fn is_blank(line: &RichLine) -> bool {
+    line.table.is_none() && line.segments.iter().all(|s| s.text.trim().is_empty())
 }
 
 impl Builder {
@@ -971,6 +985,18 @@ impl Builder {
         if self.open {
             return;
         }
+        // Between two paragraphs the sender left a blank line, so one is shown there: only
+        // one, however many empty paragraphs or line breaks came between, and none at the
+        // top. It goes in only once the paragraph has something to show, so none is left
+        // at the bottom either. It keeps the quote bars; a list marker waits for the text.
+        if std::mem::take(&mut self.gap) && self.rich.lines.last().is_some_and(|l| !is_blank(l)) {
+            let indent = self.indent();
+            self.rich.lines.push(RichLine {
+                prefix: indent.clone(),
+                hanging: indent,
+                ..RichLine::default()
+            });
+        }
         let (prefix, hanging) = self.take_prefix_and_hanging();
         self.current = RichLine {
             prefix,
@@ -999,7 +1025,9 @@ impl Builder {
     }
 
     /// Ends the current line if it has content; block elements start on a fresh line.
+    /// A blank line waiting for a paragraph's first line is not wanted before a block.
     fn block_break(&mut self) {
+        self.gap = false;
         if self.open
             && self
                 .current
@@ -1119,6 +1147,11 @@ impl Builder {
     }
 
     fn push_text(&mut self, text: &str) {
+        // Text between two paragraphs makes them no longer next to each other; the white
+        // space between tags does not.
+        if !text.trim().is_empty() {
+            self.paragraph_ended = false;
+        }
         let mut format = self.format();
         if let Some(tb) = &mut self.table {
             if let Some(cell) = &mut tb.cell {
@@ -1188,6 +1221,8 @@ impl Builder {
     }
 
     fn open_tag(&mut self, name: &str, attributes: &str) {
+        // Only a `<p>` right after a `</p>` is a paragraph next to the one before.
+        let paragraph_ended = std::mem::take(&mut self.paragraph_ended);
         // A block element that cannot appear outside a table cell closes an unclosed
         // `<table>` once rows have started, so following content is preserved.
         if matches!(
@@ -1392,11 +1427,17 @@ impl Builder {
             }
             "p" | "div" => {
                 if let Some(tb) = &mut self.table {
+                    // Cells stay compact: a Markdown table cannot hold paragraphs, so
+                    // no blank line a sender typed is lost there.
                     if let Some(cell) = &mut tb.cell {
                         cell.block_break();
                     }
                 } else {
                     self.block_break();
+                    if name == "p" {
+                        self.gap = paragraph_ended;
+                        self.paragraph_from = Some(self.rich.lines.len());
+                    }
                 }
             }
             "blockquote" => {
@@ -1531,6 +1572,7 @@ impl Builder {
     }
 
     fn close_tag(&mut self, name: &str) {
+        self.paragraph_ended = false;
         if name == "mx-reply" {
             self.skip = self.skip.saturating_sub(1);
             return;
@@ -1654,9 +1696,18 @@ impl Builder {
             self.formats.truncate(at);
         }
         match name {
-            "p" | "div" | "tr" | "li" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
-                self.block_break()
+            "p" => {
+                // An empty paragraph does not part the ones around it: a blank line
+                // waiting for it waits on for the next.
+                let waiting = self.gap;
+                self.block_break();
+                let shown = self
+                    .paragraph_from
+                    .take()
+                    .is_some_and(|from| self.rich.lines.len() > from);
+                self.paragraph_ended = !self.pre && (shown || waiting);
             }
+            "div" | "tr" | "li" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => self.block_break(),
             "blockquote" => {
                 self.block_break();
                 self.quotes = self.quotes.saturating_sub(1);
@@ -1717,6 +1768,9 @@ pub fn from_html(html: &str) -> Rich {
         skip: 0,
         table: None,
         table_rows_total: 0,
+        paragraph_ended: false,
+        paragraph_from: None,
+        gap: false,
     };
     for token in tokenize(html) {
         match token {
@@ -2483,9 +2537,10 @@ mod tests {
 
     #[test]
     fn blocks_breaks_and_whitespace() {
+        // Two paragraphs are parted by a blank line, as a line break is not.
         assert_eq!(
             texts(&from_html("<p>one</p>\n<p>two<br>three</p>")),
-            ["one", "two", "three"]
+            ["one", "", "two", "three"]
         );
         assert_eq!(texts(&from_html("a  \n  b")), ["a b"]);
         assert_eq!(texts(&from_html("a<br/><br/>b")), ["a", "", "b"]);
@@ -2506,6 +2561,157 @@ mod tests {
                 "<ul><li>a</li><li>b<ul><li>nested</li></ul></li></ul><ol start=\"3\"><li>x</li><li>y</li></ol>"
             )),
             ["• a", "• b", "  • nested", "3. x", "4. y"]
+        );
+    }
+
+    /// A message typed with a blank line between its paragraphs (and Markdown in one of
+    /// them, so it was sent with HTML) was shown with the blank lines gone: `<p>` ended a
+    /// line but parted nothing. Every formatted message of more than one paragraph lost
+    /// them; one without formatting is sent as plain text and kept them.
+    #[test]
+    fn a_blank_line_typed_between_paragraphs_is_shown() {
+        let rich = from_html(
+            "<p>Verstehe.<br />\nDas verstehe ich wirklich.</p>\n<p>Heute fühlte sich \
+             <em>anders</em> an. Irgendwie. Ich kann nicht sagen warum oder wie. Aber es ist \
+             dennoch so gewesen.</p>\n<p>DANKE!!!!!</p>",
+        );
+        assert_eq!(
+            texts(&rich),
+            [
+                "Verstehe.",
+                "Das verstehe ich wirklich.",
+                "",
+                "Heute fühlte sich anders an. Irgendwie. Ich kann nicht sagen warum oder wie. \
+                 Aber es ist dennoch so gewesen.",
+                "",
+                "DANKE!!!!!",
+            ]
+        );
+        let emphasised: Vec<&str> = rich.lines[3]
+            .segments
+            .iter()
+            .filter(|s| s.format.italic)
+            .map(|s| s.text.as_str())
+            .collect();
+        assert_eq!(emphasised, ["anders"]);
+        // The blank lines are rows of their own when wrapped, too.
+        assert_eq!(
+            rows("<p>one two</p><p>three</p>", 5),
+            ["one", "two", "", "three"]
+        );
+    }
+
+    #[test]
+    fn quoted_paragraphs_keep_the_quote_bar_on_the_blank_line_between_them() {
+        let html = "<blockquote>\n<p>a</p>\n<p>b</p>\n</blockquote>\n<p>after</p>";
+        assert_eq!(texts(&from_html(html)), ["┃ a", "┃ ", "┃ b", "after"]);
+        assert_eq!(rows(html, 10), ["┃ a", "┃ ", "┃ b", "after"]);
+        assert_eq!(
+            texts(&from_html(
+                "<blockquote><blockquote><p>a</p><p>b</p></blockquote></blockquote>"
+            )),
+            ["┃ ┃ a", "┃ ┃ ", "┃ ┃ b"]
+        );
+    }
+
+    /// A loose list (`- a`, a blank line, `  b`, `- c`) has paragraphs in its items:
+    /// those of one item are parted, the items are not.
+    #[test]
+    fn paragraphs_of_one_list_item_are_parted_but_its_items_are_not() {
+        assert_eq!(
+            texts(&from_html(
+                "<ul>\n<li>\n<p>a</p>\n<p>b</p>\n</li>\n<li>\n<p>c</p>\n</li>\n</ul>"
+            )),
+            ["• a", "", "  b", "• c"]
+        );
+        assert_eq!(
+            texts(&from_html(
+                "<ol start=\"2\"><li><p>a</p><p>b</p></li><li><p>c</p></li></ol>"
+            )),
+            ["2. a", "", "  b", "3. c"]
+        );
+    }
+
+    /// Markdown lets a list, a heading, a quote or code follow a paragraph without a blank
+    /// line, so none is shown there; and text between two paragraphs makes them not next
+    /// to each other.
+    #[test]
+    fn only_a_paragraph_right_after_a_paragraph_gets_a_blank_line() {
+        assert_eq!(
+            texts(&from_html(
+                "<p>a</p>\n<ul>\n<li>x</li>\n</ul>\n<p>b</p>\n<p>c</p>\n<h2>T</h2>\n<p>d</p>\n\
+                 <blockquote>q</blockquote>\n<p>e</p>\n<pre><code>f\n</code></pre>\n<p>g</p>"
+            )),
+            ["a", "• x", "b", "", "c", "T", "d", "┃ q", "e", "f", "g"]
+        );
+        let table = from_html("<p>a</p><table><tr><td>x</td></tr></table><p>b</p>");
+        assert_eq!(table.lines.len(), 3);
+        assert_eq!(table.lines[1].table, Some(0));
+        assert_eq!(texts(&from_html("<p>a</p>x<p>b</p>")), ["a", "x", "b"]);
+        assert_eq!(texts(&from_html("<p>a</p><br><p>b</p>")), ["a", "", "b"]);
+        // `<div>` is as it was.
+        assert_eq!(
+            texts(&from_html("<p>a</p><div>b</div><div>c</div><p>d</p>")),
+            ["a", "b", "c", "d"]
+        );
+        // A block opened inside the next paragraph (not valid HTML) takes the gap away.
+        assert_eq!(
+            texts(&from_html("<p>a</p><p><ul><li>x</li></ul></p>")),
+            ["a", "• x"]
+        );
+    }
+
+    /// Empty paragraphs (none from Markdown, but any sender may write them) neither stack
+    /// blank lines nor add one at either end: a message is at most one row taller for
+    /// each paragraph that follows one with text.
+    #[test]
+    fn empty_paragraphs_never_stack_blank_lines_nor_add_them_at_the_ends() {
+        assert_eq!(
+            texts(&from_html(
+                "<p></p><p> </p><p>a</p><p></p><p><b> </b></p><p></p><p>b</p><p></p><p>\n</p>"
+            )),
+            ["a", "", "b"]
+        );
+        assert_eq!(texts(&from_html("<p>a</p>\n")), ["a"]);
+        assert_eq!(texts(&from_html("<p></p><p></p>")), [""]);
+        // A line break's blank line is not doubled.
+        assert_eq!(
+            texts(&from_html("<p>a<br><br></p><p>b</p>")),
+            ["a", "", "b"]
+        );
+        let many = from_html(&"<p>a</p><p></p>\n".repeat(1000));
+        assert_eq!(many.lines.len(), 1999);
+        assert!(
+            many.lines
+                .windows(2)
+                .all(|pair| !(is_blank(&pair[0]) && is_blank(&pair[1])))
+        );
+        assert_eq!(
+            from_html(&format!(
+                "{}<p>a</p>{}",
+                "<p></p>".repeat(1000),
+                "<p> </p>".repeat(1000)
+            ))
+            .lines
+            .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn paragraphs_in_a_table_cell_or_a_reply_fallback_get_no_blank_line() {
+        let cell = from_html("<table><tr><td><p>a</p><p>b</p></td></tr></table>");
+        let lines: Vec<String> = cell.tables[0].rows[0].cells[0]
+            .lines
+            .iter()
+            .map(|line| line.iter().map(|s| s.text.as_str()).collect())
+            .collect();
+        assert_eq!(lines, ["a", "b"]);
+        assert_eq!(
+            texts(&from_html(
+                "<mx-reply><blockquote><p>q</p><p>r</p></blockquote></mx-reply><p>a</p><p>b</p>"
+            )),
+            ["a", "", "b"]
         );
     }
 
