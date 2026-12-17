@@ -450,6 +450,7 @@ impl Control {
 const UNDER_WAY: &[u8] = b"matrix-rat.big-uploads-under-way";
 /// The most uploads noted: a page sends one at a time, others (and files picked after
 /// them) waiting their turn. Well within [`MAX_NOTE_BYTES`], with the longest names.
+/// Past it, the oldest waiting one makes room; an upload that started never does.
 const MAX_NOTED: usize = 32;
 /// The most of a file's name that is noted, in columns.
 const MAX_NOTED_NAME: usize = 200;
@@ -508,13 +509,24 @@ impl UnderWay {
         self.note_all(vec![noted]).await;
     }
 
-    /// Each of `noted` is under way, in one write. The oldest notes make room.
+    /// Each of `noted` is under way, in one write. Past [`MAX_NOTED`], the oldest file
+    /// waiting its turn makes room: an upload that started is the one most worth telling
+    /// of, and is never dropped for another. With nothing waiting to drop, the new one
+    /// is not noted.
     async fn note_all(&self, noted: Vec<Noted>) {
         let mut all = self.noted.lock().await;
         for noted in noted {
             all.retain(|other| other.upload != noted.upload);
             if all.len() >= MAX_NOTED {
-                all.remove(0);
+                match all.iter().position(|other| other.waiting) {
+                    Some(oldest) => {
+                        all.remove(oldest);
+                    }
+                    None => {
+                        tracing::warn!("too many uploads under way: one is not noted");
+                        continue;
+                    }
+                }
             }
             all.push(noted);
         }
@@ -2175,6 +2187,59 @@ mod tests {
             (told[0].name.as_str(), told[0].waiting),
             ("film.mp4", false)
         );
+    }
+
+    /// Past the most notes kept, the oldest file waiting its turn makes room, never an
+    /// upload that started: that one is the most worth telling of after a closed page.
+    /// With only started ones noted, a new note is not taken. Before, the oldest note
+    /// of all went, which was the upload under way.
+    #[tokio::test]
+    async fn a_started_uploads_note_is_never_dropped_for_another() {
+        let client = Client::builder()
+            .homeserver_url("http://127.0.0.1:1")
+            .build()
+            .await
+            .unwrap();
+        let note = |upload: u64, waiting: bool| Noted {
+            upload,
+            room_id: "!room:localhost".into(),
+            name: format!("{upload}.mp4"),
+            size: 1,
+            waiting,
+        };
+        let under_way = UnderWay::new(client.clone());
+        let numbers = |under_way: &UnderWay| -> Vec<u64> {
+            under_way
+                .noted
+                .try_lock()
+                .map(|all| all.iter().map(|noted| noted.upload).collect())
+                .unwrap_or_default()
+        };
+        // The upload under way first, two files waiting, then more uploads up to the most.
+        under_way.note(note(1, false)).await;
+        under_way.note_all(vec![note(2, true), note(3, true)]).await;
+        for upload in 4..=MAX_NOTED as u64 {
+            under_way.note(note(upload, false)).await;
+        }
+        assert_eq!(numbers(&under_way).len(), MAX_NOTED);
+        under_way.note(note(100, false)).await;
+        under_way.note(note(101, true)).await;
+        let noted = numbers(&under_way);
+        assert_eq!(noted.len(), MAX_NOTED);
+        assert_eq!(noted[0], 1, "the upload under way stays");
+        assert!(!noted.contains(&2) && !noted.contains(&3), "{noted:?}");
+        assert!(noted.contains(&100) && noted.contains(&101), "{noted:?}");
+
+        // Only started ones: nothing makes room, the new one is not noted.
+        under_way.forget(101).await;
+        under_way.note(note(102, false)).await;
+        under_way.note(note(103, true)).await;
+        under_way.note(note(104, false)).await;
+        let noted = numbers(&under_way);
+        assert_eq!(noted.len(), MAX_NOTED);
+        assert_eq!(noted[0], 1);
+        assert!(noted.contains(&102), "{noted:?}");
+        assert!(!noted.contains(&103) && !noted.contains(&104), "{noted:?}");
     }
 
     /// A big file sent through the worker into an encrypted room arrives as the SDK's
