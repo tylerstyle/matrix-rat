@@ -413,6 +413,17 @@ impl App {
         }
     }
 
+    /// The timeline was reset or restored, which may have cut off the older page the
+    /// find bar waited for: it stops waiting, and Enter tries again.
+    pub(super) fn cancel_search_dig_on_reset(&mut self) {
+        if let Some(Modal::Search(bar)) = &mut self.modal
+            && bar.digging > 0
+        {
+            bar.digging = 0;
+            bar.note = Some("the timeline reloaded · Enter tries again");
+        }
+    }
+
     pub(super) fn on_search_key(&mut self, code: KeyCode, mods: KeyModifiers) {
         let Some(Modal::Search(bar)) = &mut self.modal else {
             return;
@@ -898,6 +909,37 @@ mod tests {
         );
 
         // Pressing Enter again retries pagination cleanly.
+        app.on_event(key(KeyCode::Enter));
+        let mut retried = 0;
+        while let Ok(cmd) = commands.try_recv() {
+            retried += usize::from(matches!(cmd, MatrixCmd::Paginate { .. }));
+        }
+        assert_eq!(retried, 1);
+        assert!(bar(&app).digging > 0);
+    }
+
+    /// A timeline reset (a restore that cut off the older page) stops the find bar's dig:
+    /// it no longer says it is looking, and Enter asks again.
+    #[test]
+    fn a_timeline_reset_stops_the_find_dig_and_allows_retry() {
+        let (mut app, mut commands) = app_with(&["hello world"]);
+        let generation = app.generation;
+        app.perform(Action::Search);
+        type_text(&mut app, "needle");
+        app.on_event(key(KeyCode::Enter));
+        while commands.try_recv().is_ok() {}
+        assert!(bar(&app).digging > 0);
+
+        app.on_matrix(MatrixEvent::TimelineReset {
+            room_id: "!a".into(),
+            generation,
+        });
+        assert_eq!(bar(&app).digging, 0);
+        assert_eq!(
+            bar(&app).note,
+            Some("the timeline reloaded · Enter tries again")
+        );
+
         app.on_event(key(KeyCode::Enter));
         let mut retried = 0;
         while let Ok(cmd) = commands.try_recv() {

@@ -6896,6 +6896,7 @@ impl App {
                     self.timeline.loading_newer = false;
                     self.reset_thread_start_confirmed();
                     self.cancel_viewer_dig_on_reset();
+                    self.cancel_search_dig_on_reset();
                 }
             }
             MatrixEvent::DetachedNew { generation, count } => {
