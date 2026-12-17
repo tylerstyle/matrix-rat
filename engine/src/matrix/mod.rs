@@ -794,7 +794,8 @@ impl MatrixCmd {
                         | BigUploadCmd::Waiting { room_id, .. } => id(room_id),
                         BigUploadCmd::Cancel { .. }
                         | BigUploadCmd::Forget { .. }
-                        | BigUploadCmd::Told => None,
+                        | BigUploadCmd::Told
+                        | BigUploadCmd::Keep { .. } => None,
                     },
                     Some(format!("{command:?}")),
                 ],
@@ -2686,7 +2687,8 @@ impl Worker {
                     BigUploadCmd::Cancel { .. }
                     | BigUploadCmd::Waiting { .. }
                     | BigUploadCmd::Forget { .. }
-                    | BigUploadCmd::Told,
+                    | BigUploadCmd::Told
+                    | BigUploadCmd::Keep { .. },
                 )
                 | MatrixCmd::FetchMembers { .. }
                 | MatrixCmd::Manage(_)
@@ -3553,8 +3555,21 @@ impl Worker {
                         if paused_commands.len() >= MAX_PAUSED_COMMANDS {
                             tracing::warn!("paused worker command buffer full: refusing command");
                             // A message or files go back to their conversation, as not
-                            // sent; anything else is refused with a word.
-                            if !refuse_send(&self.events, &command, PAUSED_FULL) {
+                            // sent; what the app says of big uploads waiting or gone it
+                            // says again in full on resume (`App::resume_sync`), nothing
+                            // the user did; anything else is refused with a word.
+                            if !refuse_send(&self.events, &command, PAUSED_FULL)
+                                && !matches!(
+                                    command,
+                                    MatrixCmd::BigUpload(
+                                        BigUploadCmd::Waiting { .. }
+                                            | BigUploadCmd::Forget { .. }
+                                            | BigUploadCmd::Cancel { .. }
+                                            | BigUploadCmd::Told
+                                            | BigUploadCmd::Keep { .. }
+                                    )
+                                )
+                            {
                                 self.emit(MatrixEvent::ActionFailed(
                                     "The Matrix side is paused; try again once this tab resumes."
                                         .to_owned(),
@@ -5489,6 +5504,10 @@ mod tests {
         assert_eq!(format!("{command:?}"), "BigUpload(Forget(1 files))");
         let command = MatrixCmd::BigUpload(BigUploadCmd::Told);
         assert_eq!(format!("{command:?}"), "BigUpload(Told)");
+        let command = MatrixCmd::BigUpload(BigUploadCmd::Keep {
+            uploads: vec![1, 2],
+        });
+        assert_eq!(format!("{command:?}"), "BigUpload(Keep(2 files))");
         let command = MatrixCmd::SetOwnAvatar {
             source: crate::files::Source::Picked(film),
         };
@@ -8378,6 +8397,21 @@ mod tests {
             refusal.contains("paused"),
             "unexpected refusal wording: {refusal}"
         );
+        // What the app says of big uploads past the cap is dropped without a word: it
+        // says it again on resume. Before, each was refused with "The Matrix side is
+        // paused", for nothing the user did (the next loop panics on that).
+        handle.send(MatrixCmd::BigUpload(BigUploadCmd::Waiting {
+            room_id: "!none:localhost".to_owned(),
+            files: Vec::new(),
+        }));
+        handle.send(MatrixCmd::BigUpload(BigUploadCmd::Forget {
+            uploads: vec![1],
+        }));
+        handle.send(MatrixCmd::BigUpload(BigUploadCmd::Cancel { upload: 1 }));
+        handle.send(MatrixCmd::BigUpload(BigUploadCmd::Told));
+        handle.send(MatrixCmd::BigUpload(BigUploadCmd::Keep {
+            uploads: Vec::new(),
+        }));
         // A message and files past the cap go back to their conversation, as not sent.
         // Before, they were refused like any command, and never answered: their text
         // and files were neither sent nor given back.

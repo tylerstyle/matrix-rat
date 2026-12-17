@@ -103,6 +103,11 @@ pub enum BigUploadCmd {
     /// ([`super::MatrixEvent::BigUploadsInterrupted`]): they are no longer kept for the
     /// next start. Not answered.
     Told,
+    /// After a pause, in which the worker may have dropped what it was told of big
+    /// uploads (it holds only so many commands then): only these numbers stay noted as
+    /// under way, besides uploads that run here. The note is written again in any case
+    /// (a write may have been held back by the write fence). Not answered.
+    Keep { uploads: Vec<u64> },
 }
 
 /// A file noted as waiting its turn (see [`BigUploadCmd::Waiting`]).
@@ -137,6 +142,7 @@ impl std::fmt::Debug for BigUploadCmd {
             Self::Waiting { files, .. } => write!(f, "Waiting({} files)", files.len()),
             Self::Forget { uploads } => write!(f, "Forget({} files)", uploads.len()),
             Self::Told => f.write_str("Told"),
+            Self::Keep { uploads } => write!(f, "Keep({} files)", uploads.len()),
         }
     }
 }
@@ -336,6 +342,14 @@ impl BigUploads {
     /// Files noted as waiting went on, or were put away (see [`BigUploadCmd::Forget`]).
     pub async fn forget_waiting(&self, uploads: &[u64]) {
         self.under_way.forget_all(uploads).await;
+    }
+
+    /// After a pause, only `uploads` and those running here stay noted (see
+    /// [`BigUploadCmd::Keep`]).
+    pub async fn keep(&self, uploads: &[u64]) {
+        let mut kept = uploads.to_vec();
+        kept.extend(self.running.keys().copied());
+        self.under_way.keep(&kept).await;
     }
 
     /// The app told of the uploads a page cut off (see [`BigUploadCmd::Told`]): they are
@@ -594,8 +608,16 @@ impl UnderWay {
     async fn note_all(&self, noted: Vec<Noted>) {
         let mut notes = self.noted.lock().await;
         for noted in noted {
-            notes.all.retain(|other| other.upload != noted.upload);
             notes.unnoted.retain(|other| *other != noted.upload);
+            // Noted again (another attempt, or told again after a pause): in its place.
+            if let Some(at) = notes
+                .all
+                .iter()
+                .position(|other| other.upload == noted.upload)
+            {
+                notes.all[at] = noted;
+                continue;
+            }
             if notes.all.len() >= MAX_NOTED {
                 match notes.all.iter().position(|other| other.waiting) {
                     Some(oldest) => {
@@ -628,6 +650,15 @@ impl UnderWay {
         if (notes.all.len(), notes.unnoted.len()) != before {
             self.write(&notes).await;
         }
+    }
+
+    /// Only the uploads numbered `uploads` are under way; the note is written whether
+    /// or not that changed it.
+    async fn keep(&self, uploads: &[u64]) {
+        let mut notes = self.noted.lock().await;
+        notes.all.retain(|other| uploads.contains(&other.upload));
+        notes.unnoted.retain(|other| uploads.contains(other));
+        self.write(&notes).await;
     }
 
     async fn write(&self, notes: &Notes) {
@@ -2612,6 +2643,56 @@ mod tests {
         assert_eq!(names().await, ["one.mp4", "two.mp4"]);
         uploads.told().await;
         assert!(names().await.is_empty());
+    }
+
+    /// After a pause the app says which uploads are still under way: only those stay
+    /// noted (a forget the paused worker dropped leaves no note behind), and the note is
+    /// written even where nothing changed (a write the fence held back is made up). A
+    /// file noted again keeps its place.
+    #[tokio::test]
+    async fn after_a_pause_only_the_uploads_the_app_still_has_stay_noted() {
+        let client = Client::builder()
+            .homeserver_url("http://127.0.0.1:1")
+            .build()
+            .await
+            .unwrap();
+        let (events, _answers) = tokio::sync::mpsc::unbounded_channel();
+        let mut uploads = BigUploads::new(client.clone(), events);
+        let fence = Arc::new(AtomicBool::new(false));
+        uploads.set_write_fence(Arc::clone(&fence));
+        let waiting = |upload: u64, name: &str| WaitingFile {
+            upload,
+            name: name.to_owned(),
+            size: 1,
+        };
+        uploads
+            .note_waiting(
+                "!room:localhost",
+                vec![waiting(1, "one.png"), waiting(2, "two.png")],
+            )
+            .await;
+        // Frozen: the forget of 2 never comes, nor is 3's note written.
+        fence.store(true, Ordering::SeqCst);
+        uploads
+            .note_waiting("!room:localhost", vec![waiting(3, "three.png")])
+            .await;
+        fence.store(false, Ordering::SeqCst);
+        // Told again on resume: 1 keeps its place.
+        uploads
+            .note_waiting("!room:localhost", vec![waiting(1, "one.png")])
+            .await;
+        uploads.keep(&[1, 3]).await;
+        assert_eq!(
+            uploads.noted(),
+            [(1, "one.png".to_owned()), (3, "three.png".to_owned())]
+        );
+        let names: Vec<String> = take_interrupted(&client, &AtomicBool::default())
+            .await
+            .0
+            .into_iter()
+            .map(|cut| cut.name)
+            .collect();
+        assert_eq!(names, ["one.png", "three.png"]);
     }
 
     /// A big file sent through the worker into an encrypted room arrives as the SDK's

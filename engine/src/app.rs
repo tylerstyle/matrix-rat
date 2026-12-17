@@ -2302,6 +2302,9 @@ impl App {
     pub fn resume_sync(&mut self) {
         if !self.logged_out {
             self.send_matrix(MatrixCmd::ResumeSync);
+            // What was said of big uploads meanwhile may have been dropped by the worker
+            // (review TK-9).
+            self.renote_big_uploads();
         }
     }
 

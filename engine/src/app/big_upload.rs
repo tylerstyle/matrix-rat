@@ -202,6 +202,12 @@ impl BigUploads {
         self.dispatched.insert(send.send_id, noted);
     }
 
+    /// Any big upload, or file behind one, was handled in this session or an earlier one
+    /// of this page: the worker may have notes of it.
+    fn ever_noted(&self) -> bool {
+        self.next > 0 || self.next_deferred > 0
+    }
+
     /// Some upload is still on its way (queued, encrypting, or uploading): leaving the
     /// page loses it.
     pub(crate) fn running(&self) -> bool {
@@ -613,6 +619,60 @@ impl App {
         }
         for (scope, files) in noting {
             self.note_waiting(&scope, files);
+        }
+    }
+
+    /// After a pause of the worker, which holds only so many commands meanwhile and
+    /// drops what the app says of big uploads past them: says it again in full. Uploads
+    /// and files waiting their turn are noted again, only what the app still has stays
+    /// noted (`BigUploadCmd::Keep`), and a cancel not answered yet is asked again (one
+    /// answer is taken; a second finds the upload gone).
+    pub(super) fn renote_big_uploads(&self) {
+        if !self.big_uploads.ever_noted() {
+            return;
+        }
+        let mut keep = Vec::new();
+        let mut noting: Vec<(Scope, Vec<WaitingFile>)> = Vec::new();
+        let mut cancels = Vec::new();
+        let mut note = |scope: &Scope, file: WaitingFile| match noting
+            .iter_mut()
+            .find(|(noted, _)| noted == scope)
+        {
+            Some((_, files)) => files.push(file),
+            None => noting.push((scope.clone(), vec![file])),
+        };
+        for upload in &self.big_uploads.list {
+            keep.push(upload.id);
+            if upload.phase == Phase::Queued && upload.noted {
+                let file = WaitingFile {
+                    upload: upload.id,
+                    name: upload.name.clone(),
+                    size: upload.size,
+                };
+                note(&upload.scope, file);
+            }
+            if upload.phase == Phase::Cancelling {
+                cancels.push(upload.id);
+            }
+        }
+        for send in &self.big_uploads.deferred {
+            for file in &send.files {
+                keep.push(WAITING_FILE + file.id);
+                let waiting = WaitingFile {
+                    upload: WAITING_FILE + file.id,
+                    name: file.chosen.name.clone(),
+                    size: file.chosen.size,
+                };
+                note(&send.scope, waiting);
+            }
+        }
+        keep.extend(self.big_uploads.dispatched.values().flatten().copied());
+        for (scope, files) in noting {
+            self.note_waiting(&scope, files);
+        }
+        self.send_matrix(MatrixCmd::BigUpload(BigUploadCmd::Keep { uploads: keep }));
+        for upload in cancels {
+            self.send_matrix(MatrixCmd::BigUpload(BigUploadCmd::Cancel { upload }));
         }
     }
 
@@ -3032,6 +3092,50 @@ mod tests {
         assert_eq!(
             toast(&app),
             "3 files were not sent (uploads cut off, or waiting their turn). Attach them again"
+        );
+    }
+
+    /// On resume after a pause, what the app says of big uploads is said again in full:
+    /// the worker may have dropped it (it holds only so many commands while paused).
+    /// Uploads and files waiting are noted again, only what the app still has stays
+    /// noted, and a cancel not answered yet is asked again. Before, a dropped note,
+    /// forget or cancel was never made up: a file was lost without a word, or told as
+    /// not sent although it was, and a cancelled upload went on.
+    #[test]
+    fn on_resume_the_big_uploads_are_told_again_in_full() {
+        let (mut app, mut receiver) = connected();
+        // A page without big uploads says nothing more on resume.
+        app.resume_sync();
+        let said: Vec<String> = commands(&mut receiver)
+            .iter()
+            .map(|command| format!("{command:?}"))
+            .collect();
+        assert_eq!(said, ["ResumeSync"]);
+
+        // Three big films: the first runs (and is cancelled, the answer still to
+        // come), the others wait.
+        app.on_files(vec![big("one.mp4"), big("two.mp4"), big("three.mp4")]);
+        key(&mut app, KeyCode::Enter);
+        let _ = commands(&mut receiver);
+        app.big_uploads.list[0].phase = Phase::Cancelling;
+        app.resume_sync();
+        let sent = commands(&mut receiver);
+        let said: Vec<String> = sent.iter().map(|command| format!("{command:?}")).collect();
+        assert_eq!(
+            said,
+            [
+                "ResumeSync",
+                "BigUpload(Waiting(2 files))",
+                "BigUpload(Keep(3 files))",
+                "BigUpload(Cancel(upload 1))"
+            ]
+        );
+        assert_eq!(
+            waiting_notes(&sent),
+            [
+                (2, Some("two.mp4".to_owned())),
+                (3, Some("three.mp4".to_owned()))
+            ]
         );
     }
 

@@ -2188,6 +2188,9 @@ impl Timelines {
                 self.big_uploads.forget_waiting(&uploads).await;
             }
             MatrixCmd::BigUpload(BigUploadCmd::Told) => self.big_uploads.told().await,
+            MatrixCmd::BigUpload(BigUploadCmd::Keep { uploads }) => {
+                self.big_uploads.keep(&uploads).await;
+            }
             _ => {}
         }
     }
