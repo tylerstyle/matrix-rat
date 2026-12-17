@@ -606,6 +606,7 @@ impl Hub {
             | MatrixEvent::Timeline { .. }
             | MatrixEvent::TimelineReset { .. }
             | MatrixEvent::Paginated { .. }
+            | MatrixEvent::PaginateFailed { .. }
             | MatrixEvent::PaginatedForwards { .. }
             | MatrixEvent::DetachedNew { .. }
             | MatrixEvent::JumpFailed { .. }

@@ -2142,4 +2142,55 @@ mod tests {
         assert!(!app.images.viewer_open());
         assert!(matches!(app.modal, Some(Modal::Gallery(_))));
     }
+
+    #[test]
+    fn gallery_viewer_disables_timeline_message_actions_in_palette_while_keeping_save() {
+        let mut msgs = held();
+        for m in &mut msgs {
+            m.own = true;
+        }
+        let (mut app, _commands) = app_with(msgs);
+        // Select an own message in the timeline behind the gallery.
+        app.timeline.selected = Some(0);
+        assert!(app.palette_context().selection.has_selection);
+
+        // Open the gallery and view an entry.
+        app.perform(Action::OpenGallery);
+        done(&mut app, 1, None, None);
+        app.on_event(key(KeyCode::Enter));
+        assert!(app.gallery_viewed().is_some());
+
+        // Open Command Palette over the gallery viewer: timeline message actions
+        // (Delete, Forward, React, Reply) MUST be disabled, while Save stays enabled!
+        let ctx = app.palette_context();
+        assert!(!ctx.selection.has_selection);
+        assert!(ctx.viewer_saves);
+        app.perform(Action::OpenPalette);
+        let Some(Modal::Palette(palette)) = &app.modal else {
+            panic!("palette should open over gallery viewer");
+        };
+        assert!(palette.message_target.is_none());
+        for disabled in [
+            Action::Delete,
+            Action::ForwardMessage,
+            Action::React,
+            Action::Reply,
+        ] {
+            let entry = palette
+                .entries
+                .iter()
+                .find(|e| e.target == crate::palette::Target::Action(disabled))
+                .unwrap_or_else(|| panic!("expected palette entry for {disabled:?}"));
+            assert!(
+                !entry.enabled,
+                "{disabled:?} must be disabled over gallery viewer"
+            );
+        }
+        let save = palette
+            .entries
+            .iter()
+            .find(|e| e.target == crate::palette::Target::Action(Action::Save))
+            .expect("Save entry present");
+        assert!(save.enabled, "Save must stay enabled over gallery viewer");
+    }
 }

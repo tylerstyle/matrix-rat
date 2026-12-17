@@ -605,6 +605,32 @@ impl std::fmt::Debug for PaletteContext {
     }
 }
 
+/// Snapshot of the selected message when the command palette opened, so message-targeting
+/// actions always resolve against the message the user saw and refuse if it vanished or
+/// changed state while the palette was open.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PaletteMessageTarget {
+    pub room_id: String,
+    pub thread: Option<String>,
+    pub item: Option<crate::model::ItemRef>,
+    pub id: String,
+    pub index: usize,
+    pub kind: crate::model::MsgKind,
+    pub state: crate::model::SendState,
+}
+
+/// Hand-written: room, thread, event and local IDs stay out of logs.
+impl std::fmt::Debug for PaletteMessageTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PaletteMessageTarget")
+            .field("in_thread", &self.thread.is_some())
+            .field("has_item", &self.item.is_some())
+            .field("kind", &self.kind)
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
+}
+
 /// State for the command palette popup (`Ctrl-P`).
 #[derive(Clone)]
 pub struct Palette {
@@ -620,6 +646,8 @@ pub struct Palette {
     pub reveal: bool,
     /// When `Some`, the palette picks a room for this.
     pub pick: Option<Pick>,
+    /// Selected message captured when the palette opened (if any), for NF1 validation.
+    pub message_target: Option<PaletteMessageTarget>,
 }
 
 /// Hand-written: the entries are the names of rooms, spaces and themes; only how
@@ -635,6 +663,7 @@ impl std::fmt::Debug for Palette {
             .field("rows", &self.rows)
             .field("reveal", &self.reveal)
             .field("pick", &self.pick)
+            .field("message_target", &self.message_target)
             .finish()
     }
 }
@@ -665,6 +694,7 @@ impl Palette {
             rows: 10,
             reveal: false,
             pick: None,
+            message_target: None,
         };
         palette.refilter();
         palette
@@ -716,6 +746,7 @@ impl Palette {
             rows: 10,
             reveal: false,
             pick: Some(pick),
+            message_target: None,
         };
         palette.refilter();
         palette

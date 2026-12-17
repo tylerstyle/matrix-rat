@@ -399,6 +399,17 @@ impl App {
         }
     }
 
+    /// A request for older history failed: stop digging without pretending the room's
+    /// start was reached, so Enter can try again.
+    pub(super) fn search_after_load_failed(&mut self) {
+        if let Some(Modal::Search(bar)) = &mut self.modal
+            && bar.digging > 0
+        {
+            bar.digging = 0;
+            bar.note = Some("could not load older messages · Enter tries again");
+        }
+    }
+
     pub(super) fn on_search_key(&mut self, code: KeyCode, mods: KeyModifiers) {
         let Some(Modal::Search(bar)) = &mut self.modal else {
             return;

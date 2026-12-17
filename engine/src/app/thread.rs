@@ -648,6 +648,15 @@ impl App {
         }
     }
 
+    /// True when `message` is the thread's first message shown as a stand-in at index 0
+    /// before the thread's own start is loaded (so stepping older should paginate for
+    /// older replies first rather than jumping over unloaded replies to the root).
+    pub(super) fn is_thread_root_standin(&self, message: &Message) -> bool {
+        self.threads.open.as_ref().is_some_and(|view| {
+            !view.root_loaded && !self.timeline.reached_start && message.id == ROOT_ID
+        })
+    }
+
     /// The messages of an update for the open thread. The first message keeps one
     /// identity throughout, so a selection, reply or edit on it stays put: until the
     /// thread's own copy is loaded the one known from the room stands in for it, and

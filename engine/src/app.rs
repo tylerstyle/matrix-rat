@@ -4533,7 +4533,7 @@ impl App {
         } else {
             self.remap_compose_mode_by_item(compose_item.as_ref());
         }
-        self.sync_timeline_viewer();
+        self.sync_timeline_viewer_on_timeline();
     }
 
     /// The user's own latest message that can be edited, if the composer is free for
@@ -5988,7 +5988,7 @@ impl App {
                     self.timeline.reached_end = false;
                     self.timeline.empty_forward_batches = 0;
                     self.timeline.loading_newer = false;
-                    self.cancel_viewer_dig();
+                    self.cancel_viewer_dig_on_reset();
                 }
             }
             MatrixEvent::DetachedNew { generation, count } => {
@@ -6014,6 +6014,18 @@ impl App {
                     view.empty_batches = if grew { 0 } else { view.empty_batches + 1 };
                     self.search_after_load();
                     self.viewer_after_load();
+                }
+            }
+            MatrixEvent::PaginateFailed { generation } => {
+                if generation == self.generation {
+                    let view = &mut self.timeline;
+                    view.loading_older = false;
+                    view.older_armed = false;
+                    // Stop automatic filling from retrying in a loop while keeping
+                    // `reached_start == false` so explicit user retries still work.
+                    view.empty_batches = u8::MAX;
+                    self.search_after_load_failed();
+                    self.viewer_after_load_failed();
                 }
             }
             MatrixEvent::PaginatedForwards {
@@ -6653,6 +6665,7 @@ impl App {
         // A window or the help that was over the gallery's viewer or video, gone
         // meanwhile, closed: the gallery shows again.
         self.gallery_back();
+        self.resume_timeline_viewer();
         self.prune_pending_pastes();
         // A replaced room kept in the list while it was open goes once another room is
         // open, however that came about (the list, the rooms bar, a key, the palette, a
@@ -7974,7 +7987,7 @@ impl App {
         // Also after a window closed by itself (`on_event` sees the others close).
         self.gallery_back();
         self.end_lost_gallery_walk();
-        self.sync_timeline_viewer();
+        self.resume_timeline_viewer();
         self.maybe_open_startup_target();
         self.recovery_prompt_tick();
         self.recovery_tick();
