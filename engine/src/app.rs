@@ -16480,6 +16480,22 @@ mod tests {
                 .any(|c| c.starts_with("NudgeSync")),
             "the worker stopped"
         );
+
+        let (mut app, _terminal, mut commands) = connected();
+        app.on_matrix(MatrixEvent::SessionRestarting);
+        drain(&mut commands);
+        app.on_event(InputEvent::FocusLost);
+        app.focus_lost_at = Instant::now().checked_sub(Duration::from_secs(60));
+        app.on_event(InputEvent::FocusGained);
+        app.clock_seen = None;
+        app.clock_tick(mono, wall);
+        app.clock_tick(mono + ms(250), wall + Duration::from_secs(600));
+        assert!(
+            !drain(&mut commands)
+                .iter()
+                .any(|c| c.starts_with("NudgeSync")),
+            "the session starting again"
+        );
     }
 
     #[test]

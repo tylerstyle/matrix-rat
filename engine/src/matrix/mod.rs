@@ -3418,8 +3418,8 @@ impl Worker {
         // Its last failure, as the app was told.
         let mut trouble: Option<SyncTrouble> = None;
         // A room's send queue that a passing failure stopped starts again by itself;
-        // it ends with the session.
-        let _send_retry = send_retry::SendRetry::start(client.clone());
+        // it ends with the session. It says when (`send_due`); this loop starts them.
+        let (_send_retry, mut send_due) = send_retry::SendRetry::start(client.clone());
         // The rooms the store has as joined before the sync brings any, to be checked
         // against the server's list once the first sync is in (a room left in an earlier
         // session can look joined, see `left`).
@@ -3960,6 +3960,14 @@ impl Worker {
                             retry.started();
                             sync_ops.enqueue(restart_stalled(sync.clone()));
                         }
+                    }
+                    // Rooms whose send queue a passing failure stopped are due to start
+                    // again: on the queue of sync operations, after what waits there. Not
+                    // while paused or fenced: they wait here, and a resume starts every
+                    // queue anyway (a pause cancels what was queued).
+                    Some(rooms) = send_due.recv(), if !sync_paused && !self.is_fenced() => {
+                        let client = client.clone();
+                        sync_ops.enqueue(async move { send_retry::restart(&client, rooms) });
                     }
                     () = retry_due, if !sync_paused && !self.is_fenced() => {
                         let due = retry.due(crate::time::Instant::now());

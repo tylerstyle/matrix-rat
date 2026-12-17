@@ -7,6 +7,11 @@
 //! a pause that grows with each failure in a row in that room (5 s up to a minute), once
 //! a sync has answered since the failure: a server that answers no sync takes no message
 //! either, and when its sync is back the session loop starts every queue again anyway.
+//!
+//! The task only says which rooms are due ([`Due`]): the session loop starts their queues,
+//! on its queue of sync operations, and not while it is paused or fenced (a frozen tab's
+//! worker must write nothing). A pause cancels what waits there, and a resume starts
+//! every queue again.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -16,6 +21,7 @@ use std::time::Duration;
 use matrix_sdk::Client;
 use matrix_sdk::ruma::OwnedRoomId;
 use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::rt;
 use crate::time::Instant;
@@ -32,8 +38,13 @@ const PAUSES: [Duration; 5] = [
 /// A failure this long after the room's last one starts a new row.
 const QUIET: Duration = Duration::from_secs(120);
 
-/// The task that starts the queues again; it ends with the session (dropped) or when the
-/// SDK's error channel closes.
+/// The rooms whose queue is due to start again, for the session loop (see [`restart`]).
+/// Each room comes once per failure, and a failure needs a send, which needs a queue
+/// that runs: nothing piles up while the loop is paused.
+pub(super) type Due = UnboundedReceiver<Vec<OwnedRoomId>>;
+
+/// The task that says when the queues are to start again; it ends with the session
+/// (dropped), when the SDK's error channel closes, or when [`Due`] is dropped.
 pub(super) struct SendRetry {
     task: rt::AbortHandle,
 }
@@ -45,26 +56,34 @@ impl Drop for SendRetry {
 }
 
 impl SendRetry {
-    pub(super) fn start(client: Client) -> Self {
+    pub(super) fn start(client: Client) -> (Self, Due) {
         Self::start_with(client, &PAUSES, Arc::default())
     }
 
     /// [`Self::start`] with other pauses (the tests' are short), counting the turns of
     /// its loop in `turns` (a test sees that it waits without waking).
-    fn start_with(client: Client, pauses: &'static [Duration], turns: Arc<AtomicUsize>) -> Self {
+    fn start_with(
+        client: Client,
+        pauses: &'static [Duration],
+        turns: Arc<AtomicUsize>,
+    ) -> (Self, Due) {
+        let (due, due_rx) = unbounded_channel();
         let task = rt::spawn(async move {
             // A panic here only ends the restarts: the session loop still starts every
             // queue again when the sync comes back, as before.
-            if crate::crash::catch_unwind_future(run(client, pauses, turns))
+            if crate::crash::catch_unwind_future(run(client, pauses, turns, due))
                 .await
                 .is_err()
             {
                 tracing::warn!("the send-queue restarts stopped after a panic");
             }
         });
-        Self {
-            task: task.abort_handle(),
-        }
+        (
+            Self {
+                task: task.abort_handle(),
+            },
+            due_rx,
+        )
     }
 }
 
@@ -171,7 +190,12 @@ fn unanswered(answered_at: Option<Instant>, row: &Row) -> bool {
     answered_at.is_none_or(|answered| answered < row.failed_at)
 }
 
-async fn run(client: Client, pauses: &'static [Duration], turns: Arc<AtomicUsize>) {
+async fn run(
+    client: Client,
+    pauses: &'static [Duration],
+    turns: Arc<AtomicUsize>,
+    due: UnboundedSender<Vec<OwnedRoomId>>,
+) {
     let mut errors = client.send_queue().subscribe_errors();
     let mut rows = Rows::default();
     let mut beat = std::pin::pin!(client.wait_for_sync());
@@ -200,22 +224,33 @@ async fn run(client: Client, pauses: &'static [Duration], turns: Arc<AtomicUsize
                 beat.set(client.wait_for_sync());
                 let now = Instant::now();
                 rows.answered(now);
-                restart(&client, rows.take_due(now));
+                if !hand_over(&due, rows.take_due(now)) {
+                    break;
+                }
             }
             () = super::until(next) => {
                 // A timer may wake a little early (the browser's to the millisecond):
                 // what it woke for is due all the same, and not woken for once more.
-                let now = next.map_or_else(Instant::now, |due| Instant::now().max(due));
-                restart(&client, rows.take_due(now));
+                let now = next.map_or_else(Instant::now, |at| Instant::now().max(at));
+                if !hand_over(&due, rows.take_due(now)) {
+                    break;
+                }
             }
         }
         rows.forget_quiet(Instant::now());
     }
 }
 
+/// Tells the session loop which rooms are due (none: nothing to tell); `false` once it no
+/// longer listens (the session ended).
+fn hand_over(due: &UnboundedSender<Vec<OwnedRoomId>>, rooms: Vec<OwnedRoomId>) -> bool {
+    rooms.is_empty() || due.send(rooms).is_ok()
+}
+
 /// Starts the queues of `rooms` again, of those the user is still in (a room left
-/// meanwhile keeps what did not go out, as the SDK left it).
-fn restart(client: &Client, rooms: Vec<OwnedRoomId>) {
+/// meanwhile keeps what did not go out, as the SDK left it). The session loop's, on its
+/// queue of sync operations.
+pub(super) fn restart(client: &Client, rooms: Vec<OwnedRoomId>) {
     for room_id in rooms {
         if let Some(room) = client.get_room(&room_id)
             && room.state() == matrix_sdk::RoomState::Joined
@@ -300,7 +335,10 @@ mod tests {
     /// once the pause is over and a sync has answered since; before, the room's queue
     /// stayed stopped while the sync was fine, and the message "not sent" until the user
     /// pressed Enter on it. Without a sync answering it waits, and its loop sleeps
-    /// meanwhile: it once woke at once, again and again, until a sync answered.
+    /// meanwhile: it once woke at once, again and again, until a sync answered. The retry
+    /// starts no queue itself: it hands the room to the session loop, which starts it on
+    /// its queue of sync operations and not while it is paused or fenced (it once started
+    /// it itself, in a frozen tab too).
     #[tokio::test(flavor = "multi_thread")]
     async fn a_message_that_failed_on_a_passing_error_is_sent_again_once_the_sync_answers() {
         static PAUSES: [Duration; 1] = [Duration::from_millis(300)];
@@ -309,7 +347,7 @@ mod tests {
         let server = sending(502, 3, sends.clone()).await;
         let client = fake::client(&server).await;
         let turns = Arc::new(AtomicUsize::new(0));
-        let _retry = SendRetry::start_with(client.clone(), &PAUSES, turns.clone());
+        let (_retry, mut due) = SendRetry::start_with(client.clone(), &PAUSES, turns.clone());
         let room = client
             .get_room(<&matrix_sdk::ruma::RoomId>::try_from("!r:localhost").unwrap())
             .unwrap();
@@ -333,8 +371,24 @@ mod tests {
             "the loop woke {woke} times while nothing changed"
         );
 
+        assert!(due.try_recv().is_err(), "nothing due yet");
+
         client.sync_once(SyncSettings::default()).await.unwrap();
-        until("sent again once a sync answered", || {
+        let rooms = tokio::time::timeout(Duration::from_secs(15), due.recv())
+            .await
+            .expect("due once a sync answered")
+            .expect("the retry runs");
+        let stopped = OwnedRoomId::try_from("!r:localhost").unwrap();
+        assert_eq!(rooms, vec![stopped]);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !room.send_queue().is_enabled(),
+            "the session loop starts it, not the retry"
+        );
+        assert_eq!(sends.load(Ordering::SeqCst), 3);
+
+        super::restart(&client, rooms);
+        until("sent again once started", || {
             sends.load(Ordering::SeqCst) >= 4
         })
         .await;
@@ -349,7 +403,7 @@ mod tests {
         let sends = Arc::new(AtomicUsize::new(0));
         let server = sending(403, usize::MAX, sends.clone()).await;
         let client = fake::client(&server).await;
-        let _retry = SendRetry::start_with(client.clone(), &PAUSES, Arc::default());
+        let (_retry, mut due) = SendRetry::start_with(client.clone(), &PAUSES, Arc::default());
         let room = client
             .get_room(<&matrix_sdk::ruma::RoomId>::try_from("!r:localhost").unwrap())
             .unwrap();
@@ -362,6 +416,7 @@ mod tests {
         client.sync_once(SyncSettings::default()).await.unwrap();
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(sends.load(Ordering::SeqCst), 1, "tried once");
+        assert!(due.try_recv().is_err(), "never due");
     }
 
     /// A room's queue is started again only once a sync has answered after its failure,
