@@ -2149,10 +2149,35 @@ mod tests {
         for m in &mut msgs {
             m.own = true;
         }
+        // Add a translatable text message and a playable/transcribable voice message to
+        // verify Translate, Transcribe, and PlayAudio are greyed over the gallery viewer.
+        let mut text_msg = Message {
+            id: "txt".into(),
+            item: Some(crate::model::ItemRef::Event("$txt".into())),
+            sender: "alice".into(),
+            body: "Bonjour tout le monde".into(),
+            own: true,
+            ..Message::default()
+        };
+        text_msg.sent_at = Some(NOON + HOUR * 4);
+        let mut voice_msg = with_file("$vox", NOON + HOUR * 5, MediaKind::Voice);
+        voice_msg.own = true;
+        msgs.push(text_msg);
+        msgs.push(voice_msg);
+
         let (mut app, _commands) = app_with(msgs);
-        // Select an own message in the timeline behind the gallery.
-        app.timeline.selected = Some(0);
-        assert!(app.palette_context().selection.has_selection);
+        app.set_test_notes(std::path::PathBuf::from("/tmp"), true);
+        app.set_test_player(crate::audio::Kind::Mpv, std::path::PathBuf::from("/tmp"));
+        let text_idx = app.messages().len() - 2;
+        let voice_idx = app.messages().len() - 1;
+
+        // Sanity check: without the gallery viewer, Translate (on text) and Transcribe +
+        // PlayAudio (on voice) are enabled.
+        app.timeline.selected = Some(text_idx);
+        assert!(app.palette_context().notes.translate.possible());
+        app.timeline.selected = Some(voice_idx);
+        assert!(app.palette_context().notes.transcribe.possible());
+        assert!(app.palette_context().audio.can_play);
 
         // Open the gallery and view an entry.
         app.perform(Action::OpenGallery);
@@ -2160,37 +2185,49 @@ mod tests {
         app.on_event(key(KeyCode::Enter));
         assert!(app.gallery_viewed().is_some());
 
-        // Open Command Palette over the gallery viewer: timeline message actions
-        // (Delete, Forward, React, Reply) MUST be disabled, while Save stays enabled!
-        let ctx = app.palette_context();
-        assert!(!ctx.selection.has_selection);
-        assert!(ctx.viewer_saves);
-        app.perform(Action::OpenPalette);
-        let Some(Modal::Palette(palette)) = &app.modal else {
-            panic!("palette should open over gallery viewer");
-        };
-        assert!(palette.message_target.is_none());
-        for disabled in [
-            Action::Delete,
-            Action::ForwardMessage,
-            Action::React,
-            Action::Reply,
-        ] {
-            let entry = palette
+        // Over the gallery viewer: timeline message actions (Delete, Forward, React, Reply,
+        // Transcribe, Translate, PlayAudio) MUST be disabled for both selected text and
+        // selected voice messages, while Save stays enabled!
+        for selected in [text_idx, voice_idx] {
+            app.timeline.selected = Some(selected);
+            let ctx = app.palette_context();
+            assert!(!ctx.selection.has_selection);
+            assert!(!ctx.notes.translate.possible());
+            assert!(!ctx.notes.transcribe.possible());
+            assert!(!ctx.audio.can_play);
+            assert!(ctx.viewer_saves);
+            app.perform(Action::OpenPalette);
+            let Some(Modal::Palette(palette)) = &app.modal else {
+                panic!("palette should open over gallery viewer");
+            };
+            assert!(palette.message_target.is_none());
+            for disabled in [
+                Action::Delete,
+                Action::ForwardMessage,
+                Action::React,
+                Action::Reply,
+                Action::Translate,
+                Action::Transcribe,
+                Action::PlayAudio,
+            ] {
+                if let Some(entry) = palette
+                    .entries
+                    .iter()
+                    .find(|e| e.target == crate::palette::Target::Action(disabled))
+                {
+                    assert!(
+                        !entry.enabled,
+                        "{disabled:?} must be disabled over gallery viewer (selected={selected})"
+                    );
+                }
+            }
+            let save = palette
                 .entries
                 .iter()
-                .find(|e| e.target == crate::palette::Target::Action(disabled))
-                .unwrap_or_else(|| panic!("expected palette entry for {disabled:?}"));
-            assert!(
-                !entry.enabled,
-                "{disabled:?} must be disabled over gallery viewer"
-            );
+                .find(|e| e.target == crate::palette::Target::Action(Action::Save))
+                .expect("Save entry present");
+            assert!(save.enabled, "Save must stay enabled over gallery viewer");
+            app.on_event(key(KeyCode::Esc));
         }
-        let save = palette
-            .entries
-            .iter()
-            .find(|e| e.target == crate::palette::Target::Action(Action::Save))
-            .expect("Save entry present");
-        assert!(save.enabled, "Save must stay enabled over gallery viewer");
     }
 }

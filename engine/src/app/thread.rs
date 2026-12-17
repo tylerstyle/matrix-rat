@@ -87,6 +87,10 @@ pub struct ThreadView {
     /// The thread's own timeline holds the first message (it is loaded last, with the
     /// oldest replies). Until then only the room's timeline can act on it.
     root_loaded: bool,
+    /// True once a `Timeline` update for this thread confirmed `reached_start` (or
+    /// delivered the thread's own copy of the root), never solely from an out-of-order
+    /// `Paginated` reply arriving ahead of its `Timeline` diff.
+    start_confirmed_by_timeline: bool,
     /// False when jumping directly into an older slice of a thread before the room's
     /// copy of the root message was seen.
     has_root_message: bool,
@@ -113,6 +117,10 @@ impl std::fmt::Debug for ThreadView {
             .field("focus", &self.focus)
             .field("loaded", &self.loaded)
             .field("root_loaded", &self.root_loaded)
+            .field(
+                "start_confirmed_by_timeline",
+                &self.start_confirmed_by_timeline,
+            )
             .field("has_root_message", &self.has_root_message)
             .finish_non_exhaustive()
     }
@@ -292,6 +300,7 @@ impl App {
             focus: self.focus,
             loaded: false,
             root_loaded: false,
+            start_confirmed_by_timeline: false,
             has_root_message: true,
         });
         self.timeline_rev += 1;
@@ -360,6 +369,7 @@ impl App {
             focus: self.focus,
             loaded: false,
             root_loaded: false,
+            start_confirmed_by_timeline: false,
             has_root_message,
         });
         self.timeline_rev += 1;
@@ -648,12 +658,21 @@ impl App {
         }
     }
 
+    /// Resets thread start confirmation when the worker sends `TimelineReset`.
+    pub(super) fn reset_thread_start_confirmed(&mut self) {
+        if let Some(view) = &mut self.threads.open {
+            view.root_loaded = false;
+            view.start_confirmed_by_timeline = false;
+        }
+    }
+
     /// True when `message` is the thread's first message shown as a stand-in at index 0
-    /// before the thread's own start is loaded (so stepping older should paginate for
-    /// older replies first rather than jumping over unloaded replies to the root).
-    pub(super) fn is_thread_root_standin(&self, message: &Message) -> bool {
+    /// before a `Timeline` update has confirmed the thread's start (or delivered the
+    /// thread's own copy of the root). Until then there may be unloaded replies between
+    /// index 0 and index 1, so stepping across that gap pages back first.
+    pub(super) fn is_unbridged_thread_root(&self, message: &Message) -> bool {
         self.threads.open.as_ref().is_some_and(|view| {
-            !view.root_loaded && !self.timeline.reached_start && message.id == ROOT_ID
+            !view.root_loaded && !view.start_confirmed_by_timeline && message.id == ROOT_ID
         })
     }
 
@@ -682,6 +701,9 @@ impl App {
             .iter_mut()
             .find(|m| matches!(&m.item, Some(ItemRef::Event(id)) if id == root));
         view.root_loaded = own.is_some();
+        if own.is_some() || reached_start {
+            view.start_confirmed_by_timeline = true;
+        }
         match own {
             Some(first) => {
                 view.has_root_message = true;

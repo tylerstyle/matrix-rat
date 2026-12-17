@@ -867,4 +867,40 @@ mod tests {
         assert_eq!(bar(&app).total, 1);
         assert_eq!(app.timeline.selected, Some(1));
     }
+
+    #[test]
+    fn failed_pagination_stops_find_dig_and_allows_retry() {
+        let (mut app, mut commands) = app_with(&["hello world"]);
+        let generation = app.generation;
+        app.perform(Action::Search);
+        type_text(&mut app, "needle");
+        assert_eq!(bar(&app).total, 0);
+
+        // Press Enter to dig into older history.
+        app.on_event(key(KeyCode::Enter));
+        let mut asked = 0;
+        while let Ok(cmd) = commands.try_recv() {
+            asked += usize::from(matches!(cmd, MatrixCmd::Paginate { .. }));
+        }
+        assert_eq!(asked, 1);
+        assert!(bar(&app).digging > 0);
+
+        // Pagination failure stops digging with a retry hint and leaves reached_start false.
+        app.on_matrix(MatrixEvent::PaginateFailed { generation });
+        assert_eq!(bar(&app).digging, 0);
+        assert!(!app.timeline.reached_start);
+        assert_eq!(
+            bar(&app).note,
+            Some("could not load older messages · Enter tries again")
+        );
+
+        // Pressing Enter again retries pagination cleanly.
+        app.on_event(key(KeyCode::Enter));
+        let mut retried = 0;
+        while let Ok(cmd) = commands.try_recv() {
+            retried += usize::from(matches!(cmd, MatrixCmd::Paginate { .. }));
+        }
+        assert_eq!(retried, 1);
+        assert!(bar(&app).digging > 0);
+    }
 }

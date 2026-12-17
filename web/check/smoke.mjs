@@ -10277,7 +10277,7 @@ if (sessionUrl && part("decode")) {
       });
     }
 
-    // Room 2c: Viewer Steps Room (first.png, clip.mp4 video, second.png) for S2 timeline + gallery stepping & touch swipe.
+    // Room 2c: Viewer Steps Room (first.png, clip.mp4 video, second.png) for timeline + gallery stepping & touch swipe.
     const rSteps = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
       name: "Viewer Steps Room",
       preset: "private_chat",
@@ -10724,7 +10724,7 @@ if (sessionUrl && part("decode")) {
       clippedOk && occludedSnap.count === 0 && restoredSnap.inlineCount === 3,
       `ready=${realReady} sticker=${!!stickerCanvas} video=${!!videoCanvas} clipped=${clippedOk} occluded=${occludedSnap.count} restored=${restoredSnap.inlineCount}`);
 
-    // 2c. S2 viewer-steps: timeline picture viewer (pictures only, Left=older, Right=newer,
+    // 2c. Timeline picture viewer (pictures only, Left=older, Right=newer,
     // ‹/› click, 1x touch swipe vs zoomed pan, Esc back to chat) + flipped gallery viewer.
     const openedSteps = await openRoomByQuickJump("Viewer Steps Room", "viewer steps");
     let stepsReady = false;

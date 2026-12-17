@@ -588,13 +588,17 @@ impl App {
     }
 
     pub(crate) fn audio_caps(&self) -> AudioCaps {
+        self.audio_caps_for(self.timeline.selected)
+    }
+
+    /// Same as [`Self::audio_caps`] for a specific message selection (used by the command
+    /// palette so PlayAudio's selected-message check obeys palette selection eligibility).
+    pub(crate) fn audio_caps_for(&self, index: Option<usize>) -> AudioCaps {
         if !Action::PlayAudio.available_on(self.platform) {
             return AudioCaps::default();
         }
         let room_id = self.room_id();
-        let selected = self
-            .timeline
-            .selected
+        let selected = index
             .and_then(|index| self.messages().get(index))
             .filter(|message| message.is_sound());
         let is_it = selected.is_some_and(|message| {
@@ -612,6 +616,11 @@ impl App {
             speed: self.audio.speed,
             speed_refused: self.audio_speed_refused(),
         }
+    }
+
+    /// True while a voice or audio message is loading or playing.
+    pub(super) fn audio_active(&self) -> bool {
+        self.audio.current.is_some()
     }
 
     /// The message of `room` that the sound belongs to, and what it shows there.

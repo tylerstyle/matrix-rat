@@ -513,6 +513,9 @@ pub struct TimelineState {
     pub count_at_request: usize,
     /// Consecutive history requests that added nothing visible.
     pub empty_batches: u8,
+    /// A history request failed: stop automatic viewport filling from looping, while
+    /// leaving `reached_start == false` so explicit user retries still work.
+    pub auto_fill_failed: bool,
     /// The messages were drawn in the last frame.
     pub drawn: bool,
     /// Event id of the newest message a read receipt was sent for.
@@ -559,6 +562,7 @@ impl std::fmt::Debug for TimelineState {
             .field("view_full", &self.view_full)
             .field("count_at_request", &self.count_at_request)
             .field("empty_batches", &self.empty_batches)
+            .field("auto_fill_failed", &self.auto_fill_failed)
             .field("drawn", &self.drawn)
             .field("marked_read", &self.marked_read.is_some())
             .field("hidden_read_state", &self.hidden_read_state.is_some())
@@ -4364,7 +4368,7 @@ impl App {
         if !std::mem::take(&mut view.want_older) || view.loading_older || view.reached_start {
             return;
         }
-        let filling = !view.view_full && view.empty_batches < MAX_EMPTY;
+        let filling = !view.view_full && !view.auto_fill_failed && view.empty_batches < MAX_EMPTY;
         if !(view.older_armed || filling) {
             return;
         }
@@ -5984,10 +5988,12 @@ impl App {
                     self.timeline.generation = None;
                     self.timeline.reached_start = false;
                     self.timeline.empty_batches = 0;
+                    self.timeline.auto_fill_failed = false;
                     self.timeline.loading_older = false;
                     self.timeline.reached_end = false;
                     self.timeline.empty_forward_batches = 0;
                     self.timeline.loading_newer = false;
+                    self.reset_thread_start_confirmed();
                     self.cancel_viewer_dig_on_reset();
                 }
             }
@@ -6011,7 +6017,14 @@ impl App {
                     view.loading_older = false;
                     view.reached_start |= reached_start;
                     let grew = shown > view.count_at_request;
-                    view.empty_batches = if grew { 0 } else { view.empty_batches + 1 };
+                    view.empty_batches = if grew {
+                        0
+                    } else {
+                        view.empty_batches.saturating_add(1)
+                    };
+                    if grew || view.reached_start {
+                        view.auto_fill_failed = false;
+                    }
                     self.search_after_load();
                     self.viewer_after_load();
                 }
@@ -6021,9 +6034,7 @@ impl App {
                     let view = &mut self.timeline;
                     view.loading_older = false;
                     view.older_armed = false;
-                    // Stop automatic filling from retrying in a loop while keeping
-                    // `reached_start == false` so explicit user retries still work.
-                    view.empty_batches = u8::MAX;
+                    view.auto_fill_failed = true;
                     self.search_after_load_failed();
                     self.viewer_after_load_failed();
                 }
@@ -6041,7 +6052,7 @@ impl App {
                     view.empty_forward_batches = if grew {
                         0
                     } else {
-                        view.empty_forward_batches + 1
+                        view.empty_forward_batches.saturating_add(1)
                     };
                 }
             }
@@ -10640,6 +10651,62 @@ mod tests {
         app.on_matrix(slice(&app, false));
         assert!(app.timeline.detached);
         assert!(!app.timeline.reached_start && !app.timeline.reached_end);
+    }
+
+    #[test]
+    fn failed_pagination_stops_auto_fill_without_overflow_or_false_start() {
+        let (mut app, mut terminal, mut commands) = connected();
+        app.on_matrix(timeline(&app, vec![remote("1", "ann", "hello")]));
+        let _ = drain(&mut commands);
+        // Unfilled viewport auto-fills once on draw.
+        redraw(&mut app, &mut terminal);
+        app.after_draw();
+        assert!(drain(&mut commands).contains(&"Paginate(!a)".to_owned()));
+        assert!(app.timeline.loading_older);
+
+        // Pagination error stops auto-fill without setting reached_start.
+        app.on_matrix(MatrixEvent::PaginateFailed {
+            generation: app.generation,
+        });
+        assert!(!app.timeline.loading_older);
+        assert!(!app.timeline.reached_start);
+        assert!(app.timeline.auto_fill_failed);
+
+        // Drawing again MUST NOT auto-fill in a loop.
+        redraw(&mut app, &mut terminal);
+        app.after_draw();
+        assert!(!drain(&mut commands).contains(&"Paginate(!a)".to_owned()));
+
+        // Explicit user retry (arming older pagination) sends Paginate; an empty answer
+        // afterward does not overflow `empty_batches` and keeps auto-fill paused.
+        app.timeline.older_armed = true;
+        redraw(&mut app, &mut terminal);
+        app.after_draw();
+        assert!(drain(&mut commands).contains(&"Paginate(!a)".to_owned()));
+        app.on_matrix(MatrixEvent::Paginated {
+            generation: app.generation,
+            reached_start: false,
+        });
+        assert!(!app.timeline.reached_start);
+        assert!(app.timeline.auto_fill_failed);
+        redraw(&mut app, &mut terminal);
+        app.after_draw();
+        assert!(!drain(&mut commands).contains(&"Paginate(!a)".to_owned()));
+
+        // Once a later retry actually grows the timeline, auto-fill re-arms cleanly.
+        app.timeline.older_armed = true;
+        redraw(&mut app, &mut terminal);
+        app.after_draw();
+        assert!(drain(&mut commands).contains(&"Paginate(!a)".to_owned()));
+        app.on_matrix(timeline(
+            &app,
+            vec![remote("0", "ann", "older"), remote("1", "ann", "hello")],
+        ));
+        app.on_matrix(MatrixEvent::Paginated {
+            generation: app.generation,
+            reached_start: false,
+        });
+        assert!(!app.timeline.auto_fill_failed);
     }
 
     #[test]

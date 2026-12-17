@@ -124,8 +124,8 @@ impl App {
             recording: self.recording().is_some(),
             can_play_voice_note: self.can_play_voice_note(),
             playing_voice_note: self.playing_voice_note_here(),
-            audio: self.audio_caps(),
-            notes: self.note_caps(),
+            audio: self.audio_caps_for(selected_idx),
+            notes: self.note_caps_for(selected_idx),
             transcribe_command: self.notes.transcribe_text(),
             translate_command: self.notes.translate_text(),
             translate_language: crate::notes::language(&self.notes.translate_language),
@@ -205,7 +205,7 @@ impl App {
 
     /// Selected message index eligible for command-palette message actions: `None` while
     /// a gallery viewer is open or while the timeline viewer's shown picture does not
-    /// match `timeline.selected` (NF2).
+    /// match `timeline.selected`.
     fn palette_selected_index(&self) -> Option<usize> {
         if self.gallery_viewed().is_some() {
             return None;
@@ -217,7 +217,7 @@ impl App {
         self.messages().get(idx).map(|_| idx)
     }
 
-    /// Captures the identity and state of `index` when the command palette opens (NF1).
+    /// Captures the identity and state of `index` when the command palette opens.
     fn capture_palette_message_target(&self, index: usize) -> Option<PaletteMessageTarget> {
         let message = self.messages().get(index)?;
         Some(PaletteMessageTarget {
@@ -231,24 +231,40 @@ impl App {
         })
     }
 
-    /// Resolves a message target captured when the palette opened; `None` if the room or
-    /// thread changed, the message left the timeline, or its kind/send-state changed.
-    fn resolve_palette_message_target(&self, target: &PaletteMessageTarget) -> Option<usize> {
+    /// Resolves a message target captured when the palette opened, distinguishing a
+    /// vanished message (removed or outside the window) from one still present whose
+    /// kind or send state changed (e.g. redacted in place, decrypted, or echo sent).
+    fn resolve_palette_message_target(&self, target: &PaletteMessageTarget) -> TargetStatus {
         if self.room_id().as_deref() != Some(target.room_id.as_str())
             || self.thread_key() != target.thread.as_deref()
         {
-            return None;
+            return TargetStatus::Gone;
         }
         let msgs = self.messages();
-        let idx = if let Some(wanted) = &target.item {
-            msgs.iter().position(|m| m.item.as_ref() == Some(wanted))
-        } else if !target.id.is_empty() {
-            msgs.iter().position(|m| m.id == target.id)
+        let by_item = target
+            .item
+            .as_ref()
+            .and_then(|wanted| msgs.iter().position(|m| m.item.as_ref() == Some(wanted)));
+        let idx = by_item.or_else(|| {
+            if !target.id.is_empty() {
+                msgs.iter().position(|m| m.id == target.id)
+            } else if target.item.is_none() {
+                (target.index < msgs.len()).then_some(target.index)
+            } else {
+                None
+            }
+        });
+        let Some(idx) = idx else {
+            return TargetStatus::Gone;
+        };
+        let Some(msg) = msgs.get(idx) else {
+            return TargetStatus::Gone;
+        };
+        if msg.kind == target.kind && msg.state == target.state {
+            TargetStatus::Ready(idx)
         } else {
-            (target.index < msgs.len()).then_some(target.index)
-        }?;
-        let msg = msgs.get(idx)?;
-        (msg.kind == target.kind && msg.state == target.state).then_some(idx)
+            TargetStatus::Changed
+        }
     }
 
     pub(super) fn open_palette(&mut self) {
@@ -336,19 +352,43 @@ impl App {
         // Verify, Logout confirmation) are not blocked by `self.modal.is_none()`.
         self.modal = None;
         let viewer_saves = self.viewer_saves();
-        // NF1: message-targeting actions resolve against the message captured when the
-        // palette opened; if that message vanished or was redacted/changed meanwhile,
-        // refuse cleanly instead of acting on whatever is selected now.
-        if let Target::Action(action) = entry.target
-            && palette_action_targets_message(action, viewer_saves)
-            && let Some(target) = message_target.as_ref()
+        let audio_active = self.audio_active();
+        // Refuse saving or opening a timeline picture that was redacted or edited into
+        // non-picture media while the palette was open (keep working if it only left the
+        // loaded window after a timeline reset).
+        if viewer_saves
+            && matches!(
+                entry.target,
+                Target::Action(Action::Save | Action::OpenExternal)
+            )
+            && self.timeline_viewer_redacted_or_changed()
         {
-            match self.resolve_palette_message_target(target) {
-                Some(idx) => {
+            self.mark_timeline_viewer_palette_refused();
+            self.show_toast(super::media::PALETTE_MESSAGE_CHANGED);
+            return;
+        }
+        // Message-targeting actions always resolve against the message captured when the
+        // palette opened (and refuse if none was captured, or if it vanished or changed
+        // kind/state meanwhile), never falling through to an unrelated selection.
+        if let Target::Action(action) = entry.target
+            && palette_action_targets_message(action, viewer_saves, audio_active, self.focus)
+        {
+            let status = match message_target.as_ref() {
+                Some(target) => self.resolve_palette_message_target(target),
+                None => TargetStatus::Gone,
+            };
+            match status {
+                TargetStatus::Ready(idx) => {
                     self.timeline.selected = Some(idx);
                 }
-                None => {
+                TargetStatus::Gone => {
+                    self.mark_timeline_viewer_palette_refused();
                     self.show_toast(super::media::PALETTE_MESSAGE_GONE);
+                    return;
+                }
+                TargetStatus::Changed => {
+                    self.mark_timeline_viewer_palette_refused();
+                    self.show_toast(super::media::PALETTE_MESSAGE_CHANGED);
                     return;
                 }
             }
@@ -524,9 +564,22 @@ impl App {
     }
 }
 
+/// Outcome of resolving a [`PaletteMessageTarget`] captured when the palette opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetStatus {
+    Ready(usize),
+    Changed,
+    Gone,
+}
+
 /// Whether `action`, invoked from the command palette, targets the timeline's selected
 /// message (and must therefore resolve against the message captured when the palette opened).
-fn palette_action_targets_message(action: Action, viewer_saves: bool) -> bool {
+fn palette_action_targets_message(
+    action: Action,
+    viewer_saves: bool,
+    audio_active: bool,
+    focus: crate::action::Pane,
+) -> bool {
     match action {
         Action::Reply
         | Action::Edit
@@ -550,6 +603,8 @@ fn palette_action_targets_message(action: Action, viewer_saves: bool) -> bool {
         | Action::Translate
         | Action::TranslateAgain => true,
         Action::Save | Action::OpenExternal => !viewer_saves,
+        Action::PlayAudio => !audio_active,
+        Action::ContextMenu => focus == crate::action::Pane::Timeline,
         Action::Quit
         | Action::Suspend
         | Action::FocusNext
@@ -610,7 +665,6 @@ fn palette_action_targets_message(action: Action, viewer_saves: bool) -> bool {
         | Action::LeaveRoom
         | Action::InviteUser
         | Action::Manage(_)
-        | Action::ContextMenu
         | Action::JumpToOldest
         | Action::SidebarTop
         | Action::SidebarBottom
@@ -623,7 +677,6 @@ fn palette_action_targets_message(action: Action, viewer_saves: bool) -> bool {
         | Action::Devices(_)
         | Action::CreatePoll
         | Action::OpenStickers
-        | Action::PlayAudio
         | Action::PlayVoiceNote
         | Action::PauseAudio
         | Action::SeekAudio(_)

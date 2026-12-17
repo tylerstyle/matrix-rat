@@ -10,17 +10,31 @@ use super::*;
 use crate::images::{EncodeDone, Graphics, ImageStore};
 use crate::model::{Attachment, ImageInfo, Message, MsgKind};
 
-/// Rounds of loading older history for one "step older" in the timeline viewer before
-/// pausing, matching `app/search.rs::MAX_DIG`.
+/// Rounds of loading older history for one viewer dig before pausing, matching
+/// `app/search.rs::MAX_DIG`.
 const MAX_VIEWER_DIG: u8 = 15;
 
 pub(super) const PALETTE_MESSAGE_GONE: &str = "That message is no longer available";
+pub(super) const PALETTE_MESSAGE_CHANGED: &str = "That message changed · open the palette again";
 const VIEWER_DELETED: &str = "That message was deleted or changed";
 const VIEWER_LOOKING: &str = "Looking for older pictures…";
 const VIEWER_NO_OLDER: &str = "No older pictures";
 const VIEWER_DIG_PAUSED: &str = "No older pictures found further back · ← keeps looking";
+const VIEWER_DIG_NEWER_PAUSED: &str = "Earlier replies not loaded yet · → keeps looking";
 const VIEWER_LOAD_FAILED: &str = "Could not load older messages · ← tries again";
+const VIEWER_LOAD_NEWER_FAILED: &str = "Could not load earlier replies · → tries again";
 const VIEWER_RESET_DIG: &str = "Timeline refreshed · ← keeps looking";
+const VIEWER_RESET_NEWER_DIG: &str = "Timeline refreshed · → keeps looking";
+
+/// Direction a timeline-viewer pagination dig will step once older pages arrive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DigDir {
+    /// Stepping `←` from the oldest loaded picture (or oldest loaded reply in a thread).
+    Older,
+    /// Stepping `→` from an unbridged thread-root stand-in: load back to the thread's
+    /// start first so the viewer lands on the earliest reply rather than skipping replies.
+    NewerFromRoot,
+}
 
 /// Navigation metadata for the full-window picture viewer, shared between the gallery
 /// viewer and the timeline picture viewer (`ui::image::draw_viewer`).
@@ -90,8 +104,6 @@ pub(crate) struct TimelineViewer {
     room_id: String,
     /// Open thread key when opened inside a thread, else `None` (main room).
     thread_key: Option<String>,
-    /// Picture that was first opened, so stepping away and back leaves chat scroll alone (NF4).
-    opened_key: PictureKey,
     /// Currently viewed message identity.
     current: PictureKey,
     /// Server timestamp of the currently viewed picture, for neighbour lookup if a
@@ -99,11 +111,16 @@ pub(crate) struct TimelineViewer {
     sent_at: Option<u64>,
     /// Last `(media_key, name)` opened in `ImageStore`, to detect in-place edits.
     shown_media: (String, String),
-    /// Rounds of older history still allowed while looking for an older picture.
+    /// Rounds of older history still allowed while paging back.
     digging: u8,
-    /// True right after a dig ended without finding a picture (`Paginated` beat the
-    /// trailing `Timeline` diff), allowing the next timeline update to still step once (NF5).
+    /// Which direction the active (or tail) dig should step once history arrives.
+    dig_dir: DigDir,
+    /// True right after a dig ended without finding a picture (when `Paginated` arrived
+    /// ahead of its trailing `Timeline` diff), allowing the next timeline update to step once.
     dig_tail: bool,
+    /// Set when the command palette just refused a message action on a vanished or changed
+    /// target, so the immediate fallback sync preserves that refusal toast.
+    palette_refused: bool,
     /// Attachment of the currently viewed picture (keeps Save/Open working even if a
     /// `TimelineReset` temporarily drops the message outside the loaded window).
     pub(crate) attachment: Option<Attachment>,
@@ -118,6 +135,7 @@ impl fmt::Debug for TimelineViewer {
         f.debug_struct("TimelineViewer")
             .field("in_thread", &self.thread_key.is_some())
             .field("digging", &self.digging)
+            .field("dig_dir", &self.dig_dir)
             .field("dig_tail", &self.dig_tail)
             .field("has_attachment", &self.attachment.is_some())
             .finish_non_exhaustive()
@@ -212,32 +230,38 @@ impl App {
             && self.room().is_some_and(|room| !room.is_pending())
     }
 
-    /// Whether `message` is a steppable picture target right now, skipping the synthetic
-    /// thread-root stand-in at index 0 before the thread's start is loaded (NF3).
+    /// Whether `message` is a picture that can be stepped onto without crossing an
+    /// unbridged gap at the thread's stand-in root message.
     fn is_steppable_picture(&self, message: &Message) -> bool {
-        timeline_image(message).is_some() && !self.is_thread_root_standin(message)
+        timeline_image(message).is_some() && !self.is_unbridged_thread_root(message)
     }
 
-    /// Zero-clone summary of the timeline's steppable pictures around `current`:
-    /// `(total_pictures, current_picture_position_if_present, current_is_root_standin)`.
+    /// True when the active thread has a picture stand-in at index 0 whose gap to the
+    /// loaded replies has not yet been bridged by a `Timeline` update.
+    fn has_unbridged_thread_root_picture(&self) -> bool {
+        self.messages()
+            .first()
+            .is_some_and(|m| self.is_unbridged_thread_root(m) && timeline_image(m).is_some())
+    }
+
+    /// Zero-clone summary of every picture in `messages()` around `current`:
+    /// `(total_pictures, current_picture_position_if_present, current_is_unbridged_root)`.
+    /// Counts the thread-root stand-in consistently whether viewing it or viewing a reply.
     fn picture_counts(&self, current: &PictureKey) -> (usize, Option<usize>, bool) {
         let mut total = 0usize;
         let mut current_pos = None;
-        let mut on_standin = false;
+        let mut on_unbridged_root = false;
         for (i, message) in self.messages().iter().enumerate() {
             if timeline_image(message).is_none() {
                 continue;
             }
-            let standin = self.is_thread_root_standin(message);
             if current.matches(i, message) {
                 current_pos = Some(total);
-                on_standin = standin;
-                total += 1;
-            } else if !standin {
-                total += 1;
+                on_unbridged_root = self.is_unbridged_thread_root(message);
             }
+            total += 1;
         }
-        (total, current_pos, on_standin)
+        (total, current_pos, on_unbridged_root)
     }
 
     /// Message index of the newest steppable picture strictly older than `sent_at` (for
@@ -312,12 +336,13 @@ impl App {
             Some(TimelineViewer {
                 room_id,
                 thread_key,
-                opened_key: key.clone(),
                 current: key,
                 sent_at,
                 shown_media: (info.key.clone(), name.clone()),
                 digging: 0,
+                dig_dir: DigDir::Older,
                 dig_tail: false,
+                palette_refused: false,
                 attachment,
                 name,
                 size,
@@ -378,7 +403,7 @@ impl App {
     }
 
     /// True when the active timeline viewer matches message `index` in the active room and
-    /// thread (NF2: `palette_context` never exposes an unrelated selection).
+    /// thread, so the command palette never exposes an unrelated selection.
     pub(super) fn timeline_viewer_matches_index(&self, index: usize) -> bool {
         let Some(tv) = self.timeline_viewed() else {
             return false;
@@ -394,6 +419,35 @@ impl App {
             .is_some_and(|m| tv.current.matches(index, m))
     }
 
+    /// True when the active timeline viewer's message is still present in `messages()`
+    /// but is no longer a picture (redacted, undecryptable, or edited into non-picture
+    /// media while a covering popup held the fallback). False when the message merely left
+    /// the loaded window after a timeline reset.
+    pub(super) fn timeline_viewer_redacted_or_changed(&self) -> bool {
+        let Some(tv) = self.timeline_viewed() else {
+            return false;
+        };
+        if self.chat_closed
+            || self.room_id().as_deref() != Some(tv.room_id.as_str())
+            || self.thread_key() != tv.thread_key.as_deref()
+        {
+            return false;
+        }
+        self.messages()
+            .iter()
+            .enumerate()
+            .find(|(i, m)| tv.current.matches(*i, m))
+            .is_some_and(|(_, m)| timeline_image(m).is_none())
+    }
+
+    /// Notes that the command palette just refused an action on a vanished or changed
+    /// message so the immediate fallback sync preserves that refusal toast.
+    pub(super) fn mark_timeline_viewer_palette_refused(&mut self) {
+        if let Some(tv) = self.timeline_viewer.as_mut() {
+            tv.palette_refused = true;
+        }
+    }
+
     /// Whether the timeline picture viewer is open for `room_id`.
     pub(super) fn timeline_viewer_in(&self, room_id: &str) -> bool {
         self.timeline_viewer
@@ -402,7 +456,7 @@ impl App {
     }
 
     /// Cancels any active on-demand pagination dig for the timeline viewer and clears the
-    /// "Looking for older pictures…" toast (NF7).
+    /// "Looking for older pictures…" toast.
     pub(super) fn cancel_viewer_dig(&mut self) {
         if let Some(tv) = self.timeline_viewer.as_mut() {
             tv.digging = 0;
@@ -412,19 +466,23 @@ impl App {
     }
 
     /// Cancels an active dig on `TimelineReset`: if a dig was running, clears "Looking…"
-    /// and tells the user so; if not digging, leaves the toast untouched (M2 + NF7).
+    /// and tells the user so; if not digging, leaves the toast untouched.
     pub(super) fn cancel_viewer_dig_on_reset(&mut self) {
-        let was_digging = self
+        let active_dir = self
             .timeline_viewer
             .as_ref()
-            .is_some_and(|tv| tv.digging > 0);
+            .and_then(|tv| (tv.digging > 0).then_some(tv.dig_dir));
         if let Some(tv) = self.timeline_viewer.as_mut() {
             tv.digging = 0;
             tv.dig_tail = false;
         }
-        if was_digging {
+        if let Some(dir) = active_dir {
             self.clear_looking_toast();
-            self.show_toast(VIEWER_RESET_DIG);
+            let msg = match dir {
+                DigDir::Older => VIEWER_RESET_DIG,
+                DigDir::NewerFromRoot => VIEWER_RESET_NEWER_DIG,
+            };
+            self.show_toast(msg);
             self.dirty = true;
         }
     }
@@ -440,20 +498,18 @@ impl App {
     }
 
     /// Closes the picture viewer when a palette action takes over: clears any "Looking…"
-    /// toast (NF7) and reveals the selected message only if the user stepped away (NF4).
+    /// toast and asks the timeline to reveal the selected message if off-screen.
     pub(super) fn close_viewer_for_palette(&mut self) {
-        if let Some(tv) = self.timeline_viewer.take() {
-            if tv.current != tv.opened_key {
-                self.timeline.reveal_selected = true;
-            }
+        if self.timeline_viewer.take().is_some() {
+            self.timeline.reveal_selected = true;
             self.clear_looking_toast();
         }
         self.images.close_viewer();
     }
 
     /// Switches the open timeline viewer to the picture at `msg_idx`, cloning only that
-    /// single picture's metadata and moving timeline selection to match (H1) without
-    /// scrolling the hidden timeline underneath (NF4 reveals once on close).
+    /// single picture's metadata and moving timeline selection to match without scrolling
+    /// the hidden timeline underneath (the viewer reveals once when closing).
     fn select_timeline_picture(&mut self, msg_idx: usize) -> bool {
         let Some((key, info, attachment, name, size, sent_at)) = ({
             let msgs = self.messages();
@@ -479,6 +535,7 @@ impl App {
             tv.sent_at = sent_at;
             tv.shown_media = (info.key.clone(), name.clone());
             tv.digging = 0;
+            tv.dig_dir = DigDir::Older;
             tv.dig_tail = false;
             tv.attachment = attachment;
             tv.name = name;
@@ -505,10 +562,13 @@ impl App {
     }
 
     /// Clears any dig-outcome toast ("Looking…", "No older pictures", or dig pause) when
-    /// a late timeline update actually delivered an older picture (NF5).
+    /// a late timeline update actually delivered the target picture.
     fn clear_dig_toasts(&mut self) {
         if self.toast.as_ref().is_some_and(|(text, _)| {
-            text == VIEWER_LOOKING || text == VIEWER_NO_OLDER || text == VIEWER_DIG_PAUSED
+            text == VIEWER_LOOKING
+                || text == VIEWER_NO_OLDER
+                || text == VIEWER_DIG_PAUSED
+                || text == VIEWER_DIG_NEWER_PAUSED
         }) {
             self.toast = None;
         }
@@ -540,31 +600,33 @@ impl App {
         {
             return None;
         }
-        let (total, current_pos, on_standin) = self.picture_counts(&tv.current);
+        let (total, current_pos, on_unbridged_root) = self.picture_counts(&tv.current);
         let pos = current_pos?;
-        // Nothing can be older than the thread's own root stand-in (NF3).
-        let can_load_older = !on_standin && self.viewer_can_paginate_older();
-        if total < 2 && !can_load_older && tv.digging == 0 {
+        // Nothing can be older than the thread's own root stand-in, whereas `→` from it
+        // can still page back to discover older replies before the loaded slice.
+        let can_load_older = !on_unbridged_root && self.viewer_can_paginate_older();
+        let can_load_newer_from_root = on_unbridged_root && self.viewer_can_paginate_older();
+        if total < 2 && !can_load_older && !can_load_newer_from_root && tv.digging == 0 {
             return None;
         }
         Some(ViewerNav {
             at: pos + 1,
             of: total,
             older: pos > 0 || can_load_older,
-            newer: pos + 1 < total,
+            newer: pos + 1 < total || can_load_newer_from_root,
             video: false,
             from_gallery: false,
         })
     }
 
-    /// Called from `apply_timeline` when fresh messages arrive (allows `dig_tail` to
-    /// consume one trailing diff for NF5).
+    /// Called from `apply_timeline` when fresh messages arrive (allows a post-dig tail to
+    /// consume one trailing diff that arrived after its `Paginated` reply).
     pub(super) fn sync_timeline_viewer_on_timeline(&mut self) {
         self.sync_timeline_viewer_inner(true);
     }
 
     /// Called after any modal/Help closes or on tick: applies any deferred sync or resumes
-    /// a dig whose `Paginated` arrived while a popup covered the viewer (NF1).
+    /// a dig whose `Paginated` arrived while a popup covered the viewer.
     pub(super) fn resume_timeline_viewer(&mut self) {
         self.sync_timeline_viewer_inner(false);
         if self.viewer_interactive()
@@ -581,15 +643,15 @@ impl App {
     /// Keeps the timeline picture viewer aligned with live room/thread timeline updates
     /// without cloning unrelated pictures:
     /// - While covered by a popup/Help (`!viewer_interactive()`): holds automatic steps
-    ///   and fallbacks until the covering overlay closes (NF1).
-    /// - Present and still a picture: keeps `timeline.selected` on the shown picture (NF2),
+    ///   and fallbacks until the covering overlay closes.
+    /// - Present and still a picture: keeps `timeline.selected` on the shown picture,
     ///   reloads on in-place edit, and steps immediately if a dig or post-dig tail brought
-    ///   an older picture (M1 + NF5).
+    ///   the next picture in the dig's direction.
     /// - Present in `messages()` but no longer a picture (redacted, undecryptable, or edited
-    ///   to non-picture): steps to the immediate neighbour by `msg_idx` (N-b), or closes
-    ///   cleanly if none remain.
+    ///   to non-picture): steps to the immediate neighbour by `msg_idx` (including the
+    ///   thread's first message if it is the only other picture), or closes if none remain.
     /// - Missing altogether from `messages()` (e.g. `TimelineReset` / gappy sync): keeps
-    ///   showing the loaded picture with NO toast and keeps Save working (M2)!
+    ///   showing the loaded picture with no toast and keeps Save working.
     fn sync_timeline_viewer_inner(&mut self, on_timeline: bool) {
         if !self.images.viewer_open() {
             self.timeline_viewer = None;
@@ -605,8 +667,8 @@ impl App {
             self.close_timeline_viewer();
             return;
         }
-        // NF1: never automatically step, fall back, or shift timeline selection while a
-        // popup (palette, Help, settings) covers the viewer — wait until it closes.
+        // Never automatically step, fall back, or shift timeline selection while a popup
+        // (palette, Help, settings) covers the viewer — wait until it closes.
         if !self.viewer_interactive() {
             return;
         }
@@ -623,21 +685,23 @@ impl App {
                 msg_idx: usize,
                 sent_at: Option<u64>,
                 reload: Option<Box<ReloadPicture>>,
-                step_older: Option<usize>,
+                step_to: Option<usize>,
+                no_newer_after_root: bool,
                 consume_tail: bool,
             },
             RedactedOrChanged {
                 fallback_msg: Option<usize>,
             },
             OutsideWindow {
-                step_older: Option<usize>,
+                step_to: Option<usize>,
                 consume_tail: bool,
             },
         }
 
         let action = {
             let msgs = self.messages();
-            let want_older = tv.digging > 0 || tv.dig_tail;
+            let want_step = tv.digging > 0 || tv.dig_tail;
+            let dig_dir = tv.dig_dir;
             let consume_tail = on_timeline && tv.dig_tail;
             let found_msg = msgs
                 .iter()
@@ -648,12 +712,35 @@ impl App {
                 Some(msg_idx) => {
                     let msg = &msgs[msg_idx];
                     if let Some(img) = timeline_image(msg) {
-                        let immediate_older = msgs[..msg_idx]
-                            .iter()
-                            .enumerate()
-                            .rev()
-                            .find(|(_, m)| self.is_steppable_picture(m))
-                            .map(|(i, _)| i);
+                        let (step_to, no_newer_after_root) = if !want_step {
+                            (None, false)
+                        } else {
+                            match dig_dir {
+                                DigDir::Older => {
+                                    let older = msgs[..msg_idx]
+                                        .iter()
+                                        .enumerate()
+                                        .rev()
+                                        .find(|(_, m)| self.is_steppable_picture(m))
+                                        .map(|(i, _)| i);
+                                    (older, false)
+                                }
+                                DigDir::NewerFromRoot => {
+                                    // Wait until a Timeline update bridges the stand-in gap,
+                                    // then step to the oldest reply picture after the root.
+                                    if self.is_unbridged_thread_root(msg) {
+                                        (None, false)
+                                    } else {
+                                        let first_reply = msgs[msg_idx + 1..]
+                                            .iter()
+                                            .enumerate()
+                                            .find(|(_, m)| timeline_image(m).is_some())
+                                            .map(|(offset, _)| msg_idx + 1 + offset);
+                                        (first_reply, first_reply.is_none())
+                                    }
+                                }
+                            }
+                        };
                         let changed = img.key != tv.shown_media.0 || img.name != tv.shown_media.1;
                         let reload = changed.then(|| {
                             Box::new(ReloadPicture {
@@ -667,22 +754,24 @@ impl App {
                             msg_idx,
                             sent_at: msg.sent_at,
                             reload,
-                            step_older: want_older.then_some(immediate_older).flatten(),
+                            step_to,
+                            no_newer_after_root,
                             consume_tail,
                         }
                     } else {
                         // Event is still in `messages()` (redacted, undecryptable, or edited
-                        // into non-picture media): pick immediate neighbour by `msg_idx` (N-b).
+                        // into non-picture media): pick immediate neighbour by `msg_idx`,
+                        // allowing fallback onto the thread's first message if needed.
                         let older_neighbor = msgs[..msg_idx]
                             .iter()
                             .enumerate()
                             .rev()
-                            .find(|(_, m)| self.is_steppable_picture(m))
+                            .find(|(_, m)| timeline_image(m).is_some())
                             .map(|(i, _)| i);
                         let newer_neighbor = msgs[msg_idx + 1..]
                             .iter()
                             .enumerate()
-                            .find(|(_, m)| self.is_steppable_picture(m))
+                            .find(|(_, m)| timeline_image(m).is_some())
                             .map(|(offset, _)| msg_idx + 1 + offset);
                         SyncAction::RedactedOrChanged {
                             fallback_msg: older_neighbor.or(newer_neighbor),
@@ -691,30 +780,45 @@ impl App {
                 }
                 None => {
                     // Missing altogether from `messages()` (e.g. `TimelineReset` / gappy
-                    // sync reloaded only the latest page): NOT a deletion!
-                    let step_older = want_older
+                    // sync reloaded only the latest page): not a deletion.
+                    let step_to = (want_step && dig_dir == DigDir::Older)
                         .then(|| self.older_picture_by_time(tv.sent_at))
                         .flatten();
                     SyncAction::OutsideWindow {
-                        step_older,
+                        step_to,
                         consume_tail,
                     }
                 }
             }
         };
 
+        let keep_refusal = self
+            .timeline_viewer
+            .as_mut()
+            .is_some_and(|tv| std::mem::take(&mut tv.palette_refused));
+
         match action {
             SyncAction::Keep {
                 msg_idx,
                 sent_at,
                 reload,
-                step_older,
+                step_to,
+                no_newer_after_root,
                 consume_tail,
             } => {
-                if let Some(older_idx) = step_older {
+                if let Some(target_idx) = step_to {
                     self.clear_dig_toasts();
-                    self.select_timeline_picture(older_idx);
+                    self.select_timeline_picture(target_idx);
                     return;
+                }
+                if no_newer_after_root {
+                    if let Some(tv) = self.timeline_viewer.as_mut() {
+                        tv.digging = 0;
+                        tv.dig_tail = false;
+                    }
+                    self.clear_looking_toast();
+                    self.show_toast("This is the newest picture");
+                    self.dirty = true;
                 }
                 if let Some(tv) = self.timeline_viewer.as_mut() {
                     tv.sent_at = sent_at;
@@ -722,8 +826,8 @@ impl App {
                         tv.dig_tail = false;
                     }
                 }
-                // NF2: re-establish selection invariant whenever the shown picture is in
-                // the loaded list (e.g. after a reset refill or dig reload).
+                // Re-establish the selection invariant whenever the shown picture is in
+                // the loaded list (e.g. after a reset refill or an empty dig reload).
                 if self.timeline.selected != Some(msg_idx) && self.selectable(msg_idx) {
                     self.timeline.selected = Some(msg_idx);
                 }
@@ -745,35 +849,29 @@ impl App {
                     self.dirty = true;
                 }
             }
-            SyncAction::RedactedOrChanged { fallback_msg } => {
-                let keep_refusal = self
-                    .toast
-                    .as_ref()
-                    .is_some_and(|(text, _)| text == PALETTE_MESSAGE_GONE);
-                match fallback_msg {
-                    Some(next_msg_idx) => {
-                        self.select_timeline_picture(next_msg_idx);
-                        if !keep_refusal {
-                            self.show_toast(VIEWER_DELETED);
-                        }
-                    }
-                    None => {
-                        self.timeline_viewer = None;
-                        self.images.close_viewer();
-                        if !keep_refusal {
-                            self.show_toast(VIEWER_DELETED);
-                        }
-                        self.dirty = true;
+            SyncAction::RedactedOrChanged { fallback_msg } => match fallback_msg {
+                Some(next_msg_idx) => {
+                    self.select_timeline_picture(next_msg_idx);
+                    if !keep_refusal {
+                        self.show_toast(VIEWER_DELETED);
                     }
                 }
-            }
+                None => {
+                    self.timeline_viewer = None;
+                    self.images.close_viewer();
+                    if !keep_refusal {
+                        self.show_toast(VIEWER_DELETED);
+                    }
+                    self.dirty = true;
+                }
+            },
             SyncAction::OutsideWindow {
-                step_older,
+                step_to,
                 consume_tail,
             } => {
-                if let Some(older_idx) = step_older {
+                if let Some(target_idx) = step_to {
                     self.clear_dig_toasts();
-                    self.select_timeline_picture(older_idx);
+                    self.select_timeline_picture(target_idx);
                 } else if consume_tail && let Some(tv) = self.timeline_viewer.as_mut() {
                     tv.dig_tail = false;
                 }
@@ -781,26 +879,42 @@ impl App {
         }
     }
 
-    /// Asks the worker for older messages while looking for an older picture, bounded by
+    /// Asks the worker for older messages while paging back for the viewer, bounded by
     /// `rounds` (matching `app/search.rs::search_dig`). `from_load`: true when continuing
-    /// after a finished `Paginated` answer (arms `dig_tail` for late diffs, NF5).
-    fn viewer_dig(&mut self, rounds: u8, from_load: bool) {
+    /// after a finished `Paginated` reply (arms `dig_tail` for late trailing diffs).
+    fn viewer_dig(&mut self, rounds: u8, dir: DigDir, from_load: bool) {
         let can_load = self.viewer_can_paginate_older();
         if !can_load {
+            let waiting_on_root_timeline = from_load && self.has_unbridged_thread_root_picture();
             if let Some(tv) = self.timeline_viewer.as_mut() {
                 tv.digging = 0;
+                tv.dig_dir = dir;
                 tv.dig_tail = from_load;
             }
-            self.show_toast(VIEWER_NO_OLDER);
+            // When `Paginated{reached_start:true}` beat the trailing `Timeline` in a
+            // thread with an unbridged root stand-in, wait for that `Timeline` to bridge
+            // the gap instead of falsely announcing "No older pictures".
+            if !waiting_on_root_timeline {
+                let msg = match dir {
+                    DigDir::Older => VIEWER_NO_OLDER,
+                    DigDir::NewerFromRoot => "This is the newest picture",
+                };
+                self.show_toast(msg);
+            }
             self.dirty = true;
             return;
         }
         if rounds == 0 {
             if let Some(tv) = self.timeline_viewer.as_mut() {
                 tv.digging = 0;
+                tv.dig_dir = dir;
                 tv.dig_tail = from_load;
             }
-            self.show_toast(VIEWER_DIG_PAUSED);
+            let msg = match dir {
+                DigDir::Older => VIEWER_DIG_PAUSED,
+                DigDir::NewerFromRoot => VIEWER_DIG_NEWER_PAUSED,
+            };
+            self.show_toast(msg);
             self.dirty = true;
             return;
         }
@@ -808,14 +922,15 @@ impl App {
             && self
                 .timeline_viewer
                 .as_ref()
-                .is_some_and(|tv| tv.digging > 0);
+                .is_some_and(|tv| tv.digging > 0 && tv.dig_dir == dir);
         if let Some(tv) = self.timeline_viewer.as_mut() {
-            // Pressing ← again while a page is already in flight does not refill rounds.
+            // Repeating the key while a page is already in flight does not refill rounds.
             tv.digging = if waiting {
                 tv.digging.min(rounds)
             } else {
                 rounds
             };
+            tv.dig_dir = dir;
             tv.dig_tail = false;
         }
         self.show_toast(VIEWER_LOOKING);
@@ -834,7 +949,7 @@ impl App {
     }
 
     /// Older history arrived (or the room's start was reached): carry on with a timeline
-    /// viewer that was digging for an older picture. Held while covered by a popup (NF1).
+    /// viewer that was digging. Held while covered by a popup or Help.
     pub(super) fn viewer_after_load(&mut self) {
         if !self.images.viewer_open() {
             self.timeline_viewer = None;
@@ -850,20 +965,24 @@ impl App {
             return;
         }
         self.sync_timeline_viewer_inner(false);
-        // If `sync_timeline_viewer_inner` already stepped to a newly loaded older picture
-        // (or closed the viewer), `digging` is now 0.
-        let Some(digging) = self.timeline_viewer.as_ref().map(|tv| tv.digging) else {
+        // If `sync_timeline_viewer_inner` already stepped (or closed the viewer),
+        // `digging` is now 0.
+        let Some((digging, dir)) = self
+            .timeline_viewer
+            .as_ref()
+            .map(|tv| (tv.digging, tv.dig_dir))
+        else {
             return;
         };
         if digging == 0 {
             return;
         }
         let rounds = digging - 1;
-        self.viewer_dig(rounds, true);
+        self.viewer_dig(rounds, dir, true);
     }
 
     /// A pagination request failed (network/server error): stop digging without setting
-    /// `reached_start`, leaving `‹` live so `←` can try again (NF6).
+    /// `reached_start`, leaving `‹` live so `←` can try again.
     pub(super) fn viewer_after_load_failed(&mut self) {
         if !self.images.viewer_open() {
             self.timeline_viewer = None;
@@ -875,9 +994,14 @@ impl App {
         if tv.digging == 0 {
             return;
         }
+        let dir = tv.dig_dir;
         tv.digging = 0;
         tv.dig_tail = false;
-        self.show_toast(VIEWER_LOAD_FAILED);
+        let msg = match dir {
+            DigDir::Older => VIEWER_LOAD_FAILED,
+            DigDir::NewerFromRoot => VIEWER_LOAD_NEWER_FAILED,
+        };
+        self.show_toast(msg);
         self.dirty = true;
     }
 
@@ -894,9 +1018,9 @@ impl App {
 
     /// Steps the timeline picture viewer to the next older (`older = true`) or newer
     /// (`older = false`) picture in the active room or open thread, paging back on demand
-    /// when reaching the oldest loaded picture.
+    /// when reaching the oldest loaded picture or crossing an unbridged thread-root gap.
     fn step_timeline_viewer(&mut self, older: bool) {
-        // Explicit user step cancels any pending post-dig tail (NF5).
+        // Explicit user step cancels any pending post-dig tail.
         if let Some(tv) = self.timeline_viewer.as_mut() {
             tv.dig_tail = false;
         }
@@ -904,21 +1028,29 @@ impl App {
         let Some(tv) = self.timeline_viewer.as_ref() else {
             return;
         };
-        let (target, on_standin) = {
+        let (target, on_unbridged_root) = {
             let msgs = self.messages();
             let current_msg = msgs
                 .iter()
                 .enumerate()
                 .find(|(i, m)| timeline_image(m).is_some() && tv.current.matches(*i, m))
                 .map(|(i, _)| i);
-            let on_standin = current_msg.is_some_and(|cur| self.is_thread_root_standin(&msgs[cur]));
+            let on_unbridged_root =
+                current_msg.is_some_and(|cur| self.is_unbridged_thread_root(&msgs[cur]));
             let target = match (current_msg, older) {
-                (Some(_), true) if on_standin => None,
+                (Some(_), true) if on_unbridged_root => None,
+                // Stepping newer from an unbridged thread-root stand-in pages back to
+                // bridge the gap first when connected, instead of skipping unloaded replies.
+                (Some(_), false) if on_unbridged_root && self.viewer_can_paginate_older() => None,
                 (Some(cur), true) => msgs[..cur]
                     .iter()
                     .enumerate()
                     .rev()
-                    .find(|(_, m)| self.is_steppable_picture(m))
+                    .find(|(_, m)| {
+                        timeline_image(m).is_some()
+                            && (!self.is_unbridged_thread_root(m)
+                                || !self.viewer_can_paginate_older())
+                    })
                     .map(|(i, _)| i),
                 (Some(cur), false) => msgs[cur + 1..]
                     .iter()
@@ -929,7 +1061,7 @@ impl App {
                 (None, true) => self.older_picture_by_time(tv.sent_at),
                 (None, false) => self.newer_picture_by_time(tv.sent_at),
             };
-            (target, on_standin)
+            (target, on_unbridged_root)
         };
         if let Some(next_msg_idx) = target {
             self.clear_dig_toasts();
@@ -937,12 +1069,15 @@ impl App {
             return;
         }
         if older {
-            if on_standin {
+            if on_unbridged_root {
+                self.cancel_viewer_dig();
                 self.show_toast(VIEWER_NO_OLDER);
                 self.dirty = true;
             } else {
-                self.viewer_dig(MAX_VIEWER_DIG, false);
+                self.viewer_dig(MAX_VIEWER_DIG, DigDir::Older, false);
             }
+        } else if on_unbridged_root && self.viewer_can_paginate_older() {
+            self.viewer_dig(MAX_VIEWER_DIG, DigDir::NewerFromRoot, false);
         } else {
             // Turning around calls off any active older-history dig.
             self.cancel_viewer_dig();
@@ -1041,12 +1176,10 @@ impl App {
     /// back, its selection on the entry that was shown last: at once, or, while a
     /// window or the help is over the viewer, once that closes. Opened from a chat
     /// message, returns straight to the chat (or open thread) with the last shown
-    /// picture selected, preserving original scroll when closing on the same picture (NF4).
+    /// picture selected, revealing it once on close (a no-op when already visible).
     pub(super) fn close_viewer(&mut self) {
-        if let Some(tv) = self.timeline_viewer.take() {
-            if tv.current != tv.opened_key {
-                self.timeline.reveal_selected = true;
-            }
+        if self.timeline_viewer.take().is_some() {
+            self.timeline.reveal_selected = true;
             self.clear_looking_toast();
         }
         self.images.close_viewer();
@@ -2926,7 +3059,7 @@ mod tests {
             Some("mxc://example.org/b")
         );
         assert_eq!(app.timeline.selected, Some(0));
-        // NF4: intermediate steps do not scroll the hidden timeline; Esc reveals once.
+        // Intermediate steps do not scroll the hidden timeline; Esc reveals once.
         assert!(!app.timeline.reveal_selected);
 
         // Esc returns straight to the chat with B (not A!) selected and revealed.
@@ -3579,7 +3712,7 @@ mod tests {
     }
 
     #[test]
-    fn nf1_palette_freezes_target_and_holds_automatic_steps_under_popups() {
+    fn palette_freezes_target_and_holds_automatic_steps_under_popups() {
         let mut p1 = picture("p1", named_image("mxc://example.org/p1", "one.png"));
         p1.own = true;
         let mut p2 = picture("p2", named_image("mxc://example.org/p2", "two.png"));
@@ -3631,8 +3764,9 @@ mod tests {
             "Delete must target the captured p2, never p1!"
         );
 
-        // (b) Moderator redacts p2 while palette is open: fallback is held under the
-        //     palette, and running Delete is REFUSED (never deletes p1!).
+        // (b) Moderator redacts p2 in place while palette is open: fallback is held under
+        //     the palette, and running Delete is REFUSED with the "changed" toast (never
+        //     deletes p1!). Once the palette closes, fallback runs and preserves the toast.
         let (mut app, _terminal, mut commands) = app_with(
             Graphics::halfblocks(),
             vec![p1.clone(), p2.clone(), p3.clone()],
@@ -3662,7 +3796,7 @@ mod tests {
             take_redacts(&mut commands).is_empty(),
             "Delete on a message redacted under palette must be refused, never hit p1!"
         );
-        assert_eq!(viewer_toast(&app), PALETTE_MESSAGE_GONE);
+        assert_eq!(viewer_toast(&app), PALETTE_MESSAGE_CHANGED);
         // Once palette closed, fallback ran cleanly to p1.
         assert_eq!(
             app.images.viewer_info().map(|i| i.key.as_str()),
@@ -3702,8 +3836,185 @@ mod tests {
         assert_eq!(app.timeline.selected, Some(0));
     }
 
+    fn run_palette_action(app: &mut App, action: crate::action::Action) {
+        let idx = match &app.modal {
+            Some(crate::modal::Modal::Palette(palette)) => palette
+                .filtered
+                .iter()
+                .position(|&entry_idx| {
+                    palette.entries[entry_idx].target == crate::palette::Target::Action(action)
+                })
+                .expect("action present in palette"),
+            _ => panic!("palette not open"),
+        };
+        if let Some(crate::modal::Modal::Palette(palette)) = &mut app.modal {
+            palette.selected = idx;
+        }
+        app.on_event(key(KeyCode::Enter));
+    }
+
     #[test]
-    fn nf2_reset_refill_and_empty_dig_restore_selection_invariant() {
+    fn palette_distinguishes_gone_changed_missing_target_and_redacted_viewer_save() {
+        let mut p1 = picture("p1", named_image("mxc://example.org/p1", "one.png"));
+        p1.own = true;
+        let mut p2 = picture("p2", named_image("mxc://example.org/p2", "two.png"));
+        p2.own = true;
+        let mut p3 = picture("p3", named_image("mxc://example.org/p3", "three.png"));
+        p3.own = true;
+
+        // (a) Message vanishes (reset drops p2 outside the loaded window) while palette is
+        //     open: Delete refuses with "no longer available", Save still works on p2's
+        //     cached attachment, and the refusal flag does NOT leak to a later redaction.
+        let (mut app, _terminal, mut commands) = app_with(
+            Graphics::halfblocks(),
+            vec![p1.clone(), p2.clone(), p3.clone()],
+        );
+        let generation = app.generation;
+        assert!(app.open_image(1));
+        app.perform(crate::action::Action::OpenPalette);
+        app.on_matrix(MatrixEvent::TimelineReset {
+            room_id: "!a".into(),
+            generation,
+        });
+        app.on_matrix(MatrixEvent::Timeline {
+            room_id: "!a".into(),
+            generation,
+            messages: vec![p3.clone()],
+            reached_start: false,
+            detached: None,
+        });
+        run_palette_action(&mut app, crate::action::Action::Delete);
+        assert!(take_redacts(&mut commands).is_empty());
+        assert_eq!(viewer_toast(&app), PALETTE_MESSAGE_GONE);
+
+        // Save over the still-shown detached p2 continues to work after a reset.
+        app.perform(crate::action::Action::OpenPalette);
+        run_palette_action(&mut app, crate::action::Action::Save);
+        let saved: Vec<String> = std::iter::from_fn(|| commands.try_recv().ok())
+            .filter_map(|cmd| match cmd {
+                MatrixCmd::SaveFile { file, .. } => Some(file.name),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(saved, vec!["two.png"]);
+
+        // Later when p2 comes back and gets redacted, the earlier refusal flag was already
+        // consumed so the real "deleted or changed" toast is shown normally.
+        let mut redacted_p2 = text("p2", "Message deleted");
+        redacted_p2.kind = MsgKind::Redacted;
+        app.on_matrix(MatrixEvent::Timeline {
+            room_id: "!a".into(),
+            generation,
+            messages: vec![p1.clone(), redacted_p2.clone(), p3.clone()],
+            reached_start: true,
+            detached: None,
+        });
+        assert_eq!(viewer_toast(&app), VIEWER_DELETED);
+
+        // (b) Save from the palette over a timeline picture redacted in place under the
+        //     palette is refused with the "changed" toast and emits zero SaveFile commands.
+        let (mut app, _terminal, mut commands) = app_with(
+            Graphics::halfblocks(),
+            vec![p1.clone(), p2.clone(), p3.clone()],
+        );
+        let generation = app.generation;
+        assert!(app.open_image(1));
+        app.perform(crate::action::Action::OpenPalette);
+        app.on_matrix(MatrixEvent::Timeline {
+            room_id: "!a".into(),
+            generation,
+            messages: vec![p1.clone(), redacted_p2, p3.clone()],
+            reached_start: true,
+            detached: None,
+        });
+        run_palette_action(&mut app, crate::action::Action::Save);
+        let saves: usize = std::iter::from_fn(|| commands.try_recv().ok())
+            .filter(|cmd| matches!(cmd, MatrixCmd::SaveFile { .. }))
+            .count();
+        assert_eq!(saves, 0, "redacted picture must not be saved via palette");
+        assert_eq!(viewer_toast(&app), PALETTE_MESSAGE_CHANGED);
+        assert_eq!(
+            app.images.viewer_info().map(|i| i.key.as_str()),
+            Some("mxc://example.org/p1")
+        );
+
+        // (c) Message still present whose send state changed (Sending echo -> Sent event
+        //     with same id) or kind changed (Undecryptable -> Text) reports "changed",
+        //     not "no longer available".
+        let mut sending = text("echo", "still sending");
+        sending.own = true;
+        sending.state = SendState::Sending;
+        sending.item = Some(ItemRef::Transaction("local-echo".to_owned()));
+        let mut undecrypt = text("enc", "Unable to decrypt");
+        undecrypt.kind = MsgKind::Undecryptable;
+        let (mut app, _terminal, _commands) =
+            app_with(Graphics::halfblocks(), vec![sending, undecrypt]);
+        let generation = app.generation;
+        app.focus = Pane::Timeline;
+        app.timeline.selected = Some(0);
+        app.perform(crate::action::Action::OpenPalette);
+        let mut sent = text("echo", "still sending");
+        sent.own = true;
+        sent.state = SendState::Sent;
+        sent.item = Some(ItemRef::Event("$ev-echo".to_owned()));
+        let decrypted = text("enc", "hello decrypted");
+        app.on_matrix(MatrixEvent::Timeline {
+            room_id: "!a".into(),
+            generation,
+            messages: vec![sent, decrypted],
+            reached_start: true,
+            detached: None,
+        });
+        run_palette_action(&mut app, crate::action::Action::Copy);
+        assert_eq!(viewer_toast(&app), PALETTE_MESSAGE_CHANGED);
+
+        // Undecryptable -> Text under the palette also says "changed".
+        let mut undecrypt2 = text("enc2", "Unable to decrypt");
+        undecrypt2.kind = MsgKind::Undecryptable;
+        let (mut app, _terminal, _commands) = app_with(Graphics::halfblocks(), vec![undecrypt2]);
+        let generation = app.generation;
+        app.focus = Pane::Timeline;
+        app.timeline.selected = Some(0);
+        app.perform(crate::action::Action::OpenPalette);
+        let decrypted2 = text("enc2", "plaintext now");
+        app.on_matrix(MatrixEvent::Timeline {
+            room_id: "!a".into(),
+            generation,
+            messages: vec![decrypted2],
+            reached_start: true,
+            detached: None,
+        });
+        run_palette_action(&mut app, crate::action::Action::MessageDetails);
+        assert_eq!(viewer_toast(&app), PALETTE_MESSAGE_CHANGED);
+        assert!(app.modal.is_none());
+
+        // (d) Any message-targeting action with no captured target (`message_target == None`)
+        //     is refused with "no longer available", never falling through to timeline.selected.
+        let (mut app, _terminal, mut commands) = app_with(Graphics::halfblocks(), vec![p1.clone()]);
+        app.focus = Pane::Timeline;
+        app.timeline.selected = Some(0);
+        app.perform(crate::action::Action::OpenPalette);
+        if let Some(crate::modal::Modal::Palette(palette)) = &mut app.modal {
+            palette.message_target = None;
+        }
+        run_palette_action(&mut app, crate::action::Action::Delete);
+        assert!(take_redacts(&mut commands).is_empty());
+        assert_eq!(viewer_toast(&app), PALETTE_MESSAGE_GONE);
+
+        // ContextMenu while timeline is focused is also message-targeting and refused when
+        // no target was captured (does not open a message menu on the raw selection).
+        app.perform(crate::action::Action::OpenPalette);
+        if let Some(crate::modal::Modal::Palette(palette)) = &mut app.modal {
+            palette.message_target = None;
+        }
+        run_palette_action(&mut app, crate::action::Action::ContextMenu);
+        assert!(app.modal.is_none());
+        assert_eq!(viewer_toast(&app), PALETTE_MESSAGE_GONE);
+        let _ = &mut commands;
+    }
+
+    #[test]
+    fn reset_refill_and_empty_dig_restore_selection_invariant() {
         let mut p1 = picture("p1", named_image("mxc://example.org/p1", "one.png"));
         p1.sent_at = Some(1_000);
         let mut p2 = picture("p2", named_image("mxc://example.org/p2", "two.png"));
@@ -3801,20 +4112,38 @@ mod tests {
     }
 
     #[test]
-    fn nf3_and_nc_thread_root_standin_skipped_while_digging_in_thread() {
+    fn thread_root_standin_digs_before_crossing_gap_in_both_directions() {
         let root_pic = picture("root", named_image("mxc://example.org/root", "root.png"));
+        let r_first = picture(
+            "rfirst",
+            named_image("mxc://example.org/rfirst", "reply-first.png"),
+        );
+        let r0 = picture("r0", named_image("mxc://example.org/r0", "reply0.png"));
+        let r1 = picture("r1", named_image("mxc://example.org/r1", "reply1.png"));
+        let r2 = picture("r2", named_image("mxc://example.org/r2", "reply2.png"));
+
+        let count_in_thread_paginates = |commands: &mut UnboundedReceiver<MatrixCmd>| -> usize {
+            std::iter::from_fn(|| commands.try_recv().ok())
+                .filter(|cmd| {
+                    matches!(
+                        cmd,
+                        MatrixCmd::InThread { root, command }
+                            if root == "$evroot"
+                                && matches!(command.as_ref(), MatrixCmd::Paginate { .. })
+                    )
+                })
+                .count()
+        };
+
+        // (a) Stepping `←` from oldest loaded reply digs via InThread(Paginate) before
+        //     crossing the unbridged stand-in gap, while counting the stand-in consistently.
         let (mut app, _terminal, mut commands) =
             app_with(Graphics::halfblocks(), vec![root_pic.clone()]);
         app.open_thread(0);
         assert!(app.thread_open());
         let generation = app.generation;
-        let _ = count_paginates(&mut commands);
+        let _ = count_in_thread_paginates(&mut commands);
 
-        // Initial thread page has replies r1, r2 only (`!reached_start`, `!root_loaded`):
-        // `thread_snapshot` inserts the synthetic ROOT_ID stand-in at index 0.
-        let r0 = picture("r0", named_image("mxc://example.org/r0", "reply0.png"));
-        let r1 = picture("r1", named_image("mxc://example.org/r1", "reply1.png"));
-        let r2 = picture("r2", named_image("mxc://example.org/r2", "reply2.png"));
         app.on_matrix(MatrixEvent::Timeline {
             room_id: "!a".into(),
             generation,
@@ -3825,14 +4154,13 @@ mod tests {
         assert_eq!(app.messages().len(), 3);
         assert_eq!(app.messages()[0].id, "thread-root");
 
-        // Open oldest loaded reply (r1 at index 1): stand-in at index 0 is excluded, so
-        // nav is 1/2 with `older = true` (can paginate)!
+        // Open oldest loaded reply r1 (index 1): counter includes stand-in (2/3).
         assert!(app.open_image(1));
         assert_eq!(
             app.viewer_nav(),
             Some(ViewerNav {
-                at: 1,
-                of: 2,
+                at: 2,
+                of: 3,
                 older: true,
                 newer: true,
                 video: false,
@@ -3840,25 +4168,14 @@ mod tests {
             })
         );
 
-        // Pressing `←` MUST dig in-thread (`InThread(Paginate)`) rather than jumping straight
-        // to the stand-in root picture and skipping unloaded replies!
         app.on_event(key(KeyCode::Left));
-        let in_thread_paginates: usize = std::iter::from_fn(|| commands.try_recv().ok())
-            .filter(|cmd| {
-                matches!(
-                    cmd,
-                    MatrixCmd::InThread { root, command }
-                        if root == "$evroot" && matches!(command.as_ref(), MatrixCmd::Paginate { .. })
-                )
-            })
-            .count();
-        assert_eq!(in_thread_paginates, 1);
+        assert_eq!(count_in_thread_paginates(&mut commands), 1);
         assert_eq!(
             app.images.viewer_info().map(|i| i.key.as_str()),
             Some("mxc://example.org/r1")
         );
 
-        // Older reply page arrives (still !root_loaded, !reached_start) -> steps to r0!
+        // Intermediate page brings r0 (still unbridged) -> steps to r0 (2/4).
         app.on_matrix(MatrixEvent::Timeline {
             room_id: "!a".into(),
             generation,
@@ -3875,15 +4192,18 @@ mod tests {
             Some("mxc://example.org/r0")
         );
         assert_eq!(app.timeline.selected, Some(1));
+        assert_eq!(
+            app.viewer_nav().map(|n| (n.at, n.of, n.older, n.newer)),
+            Some((2, 4, true, true))
+        );
 
-        // Dig once more to thread start (`root_loaded = true`, `reached_start = true`):
-        // NOW the thread root picture is reached in proper chronological order!
+        // Final page reaches thread start -> NOW steps onto thread root (1/4).
         app.on_event(key(KeyCode::Left));
-        assert_eq!(count_paginates(&mut commands), 1);
+        assert_eq!(count_in_thread_paginates(&mut commands), 1);
         app.on_matrix(MatrixEvent::Timeline {
             room_id: "!a".into(),
             generation,
-            messages: vec![root_pic, r0, r1, r2],
+            messages: vec![root_pic.clone(), r0.clone(), r1.clone(), r2.clone()],
             reached_start: true,
             detached: None,
         });
@@ -3902,24 +4222,186 @@ mod tests {
         );
         app.on_event(key(KeyCode::Left));
         assert_eq!(viewer_toast(&app), VIEWER_NO_OLDER);
+
+        // (b) Paginated{reached_start:true} arriving BEFORE its trailing Timeline diff in a
+        //     thread MUST NOT prematurely jump onto the stand-in root and skip older replies!
+        let (mut app, _terminal, mut commands) =
+            app_with(Graphics::halfblocks(), vec![root_pic.clone()]);
+        app.open_thread(0);
+        let generation = app.generation;
+        let _ = count_in_thread_paginates(&mut commands);
+        app.on_matrix(MatrixEvent::Timeline {
+            room_id: "!a".into(),
+            generation,
+            messages: vec![r1.clone(), r2.clone()],
+            reached_start: false,
+            detached: None,
+        });
+        assert!(app.open_image(1));
+        app.on_event(key(KeyCode::Left));
+        assert_eq!(count_in_thread_paginates(&mut commands), 1);
+
+        // Paginated arrives first — stand-in is STILL unbridged until Timeline arrives.
+        app.on_matrix(MatrixEvent::Paginated {
+            generation,
+            reached_start: true,
+        });
+        assert_eq!(
+            app.images.viewer_info().map(|i| i.key.as_str()),
+            Some("mxc://example.org/r1"),
+            "must not jump onto unbridged root stand-in before the trailing Timeline diff"
+        );
+        assert_eq!(viewer_toast(&app), VIEWER_LOOKING);
+
+        // Trailing Timeline delivers r0 and bridges the root -> steps straight to r0!
+        app.on_matrix(MatrixEvent::Timeline {
+            room_id: "!a".into(),
+            generation,
+            messages: vec![root_pic.clone(), r0.clone(), r1.clone(), r2.clone()],
+            reached_start: true,
+            detached: None,
+        });
+        assert_eq!(
+            app.images.viewer_info().map(|i| i.key.as_str()),
+            Some("mxc://example.org/r0")
+        );
+        assert_eq!(app.timeline.selected, Some(1));
+        assert_eq!(viewer_toast(&app), "");
+
+        // (c) Stepping `→` from the unbridged thread-root stand-in pages back to the start
+        //     first and lands on the earliest reply rather than skipping unloaded replies,
+        //     and the counter stays consistent across both states.
+        let (mut app, _terminal, mut commands) =
+            app_with(Graphics::halfblocks(), vec![root_pic.clone()]);
+        app.open_thread(0);
+        let generation = app.generation;
+        let _ = count_in_thread_paginates(&mut commands);
+        app.on_matrix(MatrixEvent::Timeline {
+            room_id: "!a".into(),
+            generation,
+            messages: vec![r1.clone(), r2.clone()],
+            reached_start: false,
+            detached: None,
+        });
+        assert!(app.open_image(0));
+        assert_eq!(
+            app.viewer_nav().map(|n| (n.at, n.of, n.older, n.newer)),
+            Some((1, 3, false, true))
+        );
+
+        // `→` digs via InThread(Paginate) instead of jumping over unloaded replies to r1.
+        app.on_event(key(KeyCode::Right));
+        assert_eq!(count_in_thread_paginates(&mut commands), 1);
+        assert_eq!(
+            app.images.viewer_info().map(|i| i.key.as_str()),
+            Some("mxc://example.org/root")
+        );
+
+        // Intermediate page adds r0 while still !reached_start: stays on root (1/4, never
+        // drops backwards!) and requests the next page back.
+        app.on_matrix(MatrixEvent::Timeline {
+            room_id: "!a".into(),
+            generation,
+            messages: vec![r0.clone(), r1.clone(), r2.clone()],
+            reached_start: false,
+            detached: None,
+        });
+        app.on_matrix(MatrixEvent::Paginated {
+            generation,
+            reached_start: false,
+        });
+        assert_eq!(
+            app.images.viewer_info().map(|i| i.key.as_str()),
+            Some("mxc://example.org/root")
+        );
+        assert_eq!(
+            app.viewer_nav().map(|n| (n.at, n.of, n.older, n.newer)),
+            Some((1, 4, false, true))
+        );
+        assert_eq!(count_in_thread_paginates(&mut commands), 1);
+
+        // Final page bridges the stand-in gap -> steps straight to earliest reply r_first (2/5)!
+        app.on_matrix(MatrixEvent::Timeline {
+            room_id: "!a".into(),
+            generation,
+            messages: vec![
+                root_pic.clone(),
+                r_first.clone(),
+                r0.clone(),
+                r1.clone(),
+                r2.clone(),
+            ],
+            reached_start: true,
+            detached: None,
+        });
+        assert_eq!(
+            app.images.viewer_info().map(|i| i.key.as_str()),
+            Some("mxc://example.org/rfirst")
+        );
+        assert_eq!(app.timeline.selected, Some(1));
+        assert_eq!(
+            app.viewer_nav().map(|n| (n.at, n.of, n.older, n.newer)),
+            Some((2, 5, true, true))
+        );
+        assert_eq!(viewer_toast(&app), "");
+
+        // (d) Deleted/changed fallback in a thread whose only other picture is the unbridged
+        //     first message falls back onto the first message instead of closing the viewer.
+        let (mut app, _terminal, _commands) =
+            app_with(Graphics::halfblocks(), vec![root_pic.clone()]);
+        app.open_thread(0);
+        let generation = app.generation;
+        app.on_matrix(MatrixEvent::Timeline {
+            room_id: "!a".into(),
+            generation,
+            messages: vec![r1.clone()],
+            reached_start: false,
+            detached: None,
+        });
+        assert!(app.open_image(1));
+        let mut redacted_r1 = text("r1", "Message deleted");
+        redacted_r1.kind = MsgKind::Redacted;
+        app.on_matrix(MatrixEvent::Timeline {
+            room_id: "!a".into(),
+            generation,
+            messages: vec![redacted_r1],
+            reached_start: false,
+            detached: None,
+        });
+        assert!(app.images.viewer_open());
+        assert_eq!(
+            app.images.viewer_info().map(|i| i.key.as_str()),
+            Some("mxc://example.org/root")
+        );
+        assert_eq!(app.timeline.selected, Some(0));
     }
 
     #[test]
-    fn nf4_stepping_away_and_back_preserves_live_scroll() {
-        let mut msgs = vec![
-            picture("b", named_image("mxc://example.org/b", "older.png")),
-            picture("a", named_image("mxc://example.org/a", "newer.png")),
-        ];
-        // Enough text messages after picture A so revealing B would scroll far up if run live.
+    fn stepping_away_and_back_preserves_visible_scroll_and_reveals_offscreen() {
+        let mut msgs = vec![picture(
+            "b",
+            named_image("mxc://example.org/b", "older.png"),
+        )];
+        // Push older picture B far off-screen while keeping newer picture A visible at scroll 0.
         for i in 0..35 {
+            msgs.push(text(&format!("m{i}"), &format!("middle line {i}")));
+        }
+        let idx_a = msgs.len();
+        msgs.push(picture(
+            "a",
+            named_image("mxc://example.org/a", "newer.png"),
+        ));
+        for i in 0..3 {
             msgs.push(text(&format!("t{i}"), &format!("trailing line {i}")));
         }
         let (mut app, mut terminal, _commands) = app_with(Graphics::halfblocks(), msgs);
+        frame(&mut app, &mut terminal);
         assert_eq!(app.timeline.scroll, 0);
 
-        // Open A (index 1), step ← to B (index 0), render frames, step → back to A, press Esc:
-        // live scroll (`0`) MUST be preserved!
-        assert!(app.open_image(1));
+        // Open visible A, step ← to off-screen B, render frames, step → back to A, press Esc:
+        // intermediate steps do not scroll, and plain reveal on close is a no-op when A is
+        // already in view, so live scroll (`0`) stays `0`!
+        assert!(app.open_image(idx_a));
         frame(&mut app, &mut terminal);
         app.on_event(key(KeyCode::Left));
         assert!(!app.timeline.reveal_selected);
@@ -3928,20 +4410,22 @@ mod tests {
         app.on_event(key(KeyCode::Right));
         frame(&mut app, &mut terminal);
         app.on_event(key(KeyCode::Esc));
-        assert!(!app.timeline.reveal_selected);
+        assert!(app.timeline.reveal_selected);
         frame(&mut app, &mut terminal);
         assert_eq!(app.timeline.scroll, 0);
 
-        // Stepping A -> B and pressing Esc DOES reveal B once on close!
-        assert!(app.open_image(1));
+        // Stepping A -> off-screen B and pressing Esc DOES reveal B once on close!
+        assert!(app.open_image(idx_a));
         app.on_event(key(KeyCode::Left));
         app.on_event(key(KeyCode::Esc));
         assert!(app.timeline.reveal_selected);
         assert_eq!(app.timeline.selected, Some(0));
+        frame(&mut app, &mut terminal);
+        assert!(app.timeline.scroll > 0);
     }
 
     #[test]
-    fn nf5_late_timeline_after_paginated_still_steps_via_dig_tail() {
+    fn late_timeline_after_paginated_still_steps_via_dig_tail() {
         let p1 = picture("p1", named_image("mxc://example.org/p1", "one.png"));
         let p2 = picture("p2", named_image("mxc://example.org/p2", "two.png"));
         let (mut app, _terminal, mut commands) = app_with(Graphics::halfblocks(), vec![p2.clone()]);
@@ -3978,7 +4462,7 @@ mod tests {
     }
 
     #[test]
-    fn nf6_paginate_failed_keeps_reached_start_false_and_allows_retry() {
+    fn paginate_failed_keeps_reached_start_false_and_allows_retry() {
         let p2 = picture("p2", named_image("mxc://example.org/p2", "two.png"));
         let p3 = picture("p3", named_image("mxc://example.org/p3", "three.png"));
         let (mut app, _terminal, mut commands) = app_with(Graphics::halfblocks(), vec![p2, p3]);
@@ -4002,14 +4486,22 @@ mod tests {
             Some((1, 2, true, true))
         );
 
-        // Pressing `←` again cleanly retries pagination!
+        // Pressing `←` again cleanly retries pagination, and receiving an empty page
+        // afterward must NOT overflow `empty_batches` or falsely set `reached_start`.
         app.on_event(key(KeyCode::Left));
         assert_eq!(count_paginates(&mut commands), 1);
         assert!(app.viewer_loading_older());
+        app.on_matrix(MatrixEvent::Paginated {
+            generation,
+            reached_start: false,
+        });
+        assert!(!app.timeline.reached_start);
+        assert!(app.viewer_loading_older());
+        assert_eq!(count_paginates(&mut commands), 1);
     }
 
     #[test]
-    fn nf7_cancel_close_and_reset_clear_looking_toast() {
+    fn cancel_close_and_reset_clear_looking_toast() {
         let p2 = picture("p2", named_image("mxc://example.org/p2", "two.png"));
         let (mut app, _terminal, mut commands) = app_with(Graphics::halfblocks(), vec![p2]);
         app.timeline.reached_start = false;
@@ -4038,7 +4530,7 @@ mod tests {
     }
 
     #[test]
-    fn nb_redacted_fallback_uses_msg_idx_when_older_pages_arrive_together() {
+    fn redacted_fallback_uses_msg_idx_when_older_pages_arrive_together() {
         let p0 = picture("p0", named_image("mxc://example.org/p0", "zero.png"));
         let p1 = picture("p1", named_image("mxc://example.org/p1", "one.png"));
         let p2 = picture("p2", named_image("mxc://example.org/p2", "two.png"));

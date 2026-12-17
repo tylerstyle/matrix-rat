@@ -646,7 +646,8 @@ pub struct Palette {
     pub reveal: bool,
     /// When `Some`, the palette picks a room for this.
     pub pick: Option<Pick>,
-    /// Selected message captured when the palette opened (if any), for NF1 validation.
+    /// Selected message captured when the palette opened, so message actions resolve
+    /// against that exact message and refuse if it vanished or changed meanwhile.
     pub message_target: Option<PaletteMessageTarget>,
 }
 
