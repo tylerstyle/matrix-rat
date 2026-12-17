@@ -343,23 +343,33 @@ fn first_two_components(normalized: &Path) -> PathBuf {
     }
 }
 
-/// Returns `true` for desktop FUSE mounts that multiplex independent remote shares under
-/// one mount point (GNOME `gvfs` and KDE `kio-fuse`), where keying by the first component
-/// below the mount isolates one dead share from healthy sibling shares.
-fn is_aggregating_fuse_mount(entry: &MountEntry) -> bool {
-    entry.fs_type == "fuse.gvfsd-fuse"
-        || entry.fs_type == "fuse.kio-fuse"
-        || entry
-            .path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name == "gvfs" || name == "kio-fuse")
+/// How many components below a desktop FUSE mount that multiplexes independent remote
+/// shares name one share, so one dead share is keyed apart from healthy ones: one for
+/// GNOME `gvfs` (`smb-share:server=a,share=b`), two for KDE `kio-fuse`, which lays URLs
+/// out as `<scheme>/<authority>/...` (its folders are named `kio-fuse-XXXXXX`). `None`
+/// for any other mount.
+fn share_depth(entry: &MountEntry) -> Option<usize> {
+    let name = entry
+        .path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    if entry.fs_type == "fuse.gvfsd-fuse" || name == "gvfs" {
+        Some(1)
+    } else if entry.fs_type == "fuse.kio-fuse"
+        || name == "kio-fuse"
+        || name.starts_with("kio-fuse-")
+    {
+        Some(2)
+    } else {
+        None
+    }
 }
 
 /// Maps `path` to its hung-tracking key: the longest non-root mount point prefix in
-/// `mounts` (refined to the first child share under aggregating FUSE mounts such as `gvfs`
-/// and `kio-fuse`), falling back to the first two path components when only `/` matches or
-/// no mount table is available. Never touches `path` on disk.
+/// `mounts` (refined to one share under aggregating FUSE mounts such as `gvfs` and
+/// `kio-fuse`, see [`share_depth`]), falling back to the first two path components when
+/// only `/` matches or no mount table is available. Never touches `path` on disk.
 pub(crate) fn resolve_mount_key(path: &Path, mounts: &[MountEntry]) -> PathBuf {
     let normalized = normalize_lexical(path);
     let root = Path::new("/");
@@ -375,15 +385,20 @@ pub(crate) fn resolve_mount_key(path: &Path, mounts: &[MountEntry]) -> PathBuf {
             )
         });
     match best_mount {
-        Some(entry) if is_aggregating_fuse_mount(entry) => {
-            if let Ok(rel) = normalized.strip_prefix(&entry.path)
-                && let Some(Component::Normal(share)) = rel.components().next()
+        Some(entry) => {
+            let mut key = entry.path.clone();
+            if let Some(depth) = share_depth(entry)
+                && let Ok(rel) = normalized.strip_prefix(&entry.path)
             {
-                return entry.path.join(share);
+                for comp in rel.components().take(depth) {
+                    let Component::Normal(part) = comp else {
+                        break;
+                    };
+                    key.push(part);
+                }
             }
-            entry.path.clone()
+            key
         }
-        Some(entry) => entry.path.clone(),
         None => first_two_components(&normalized),
     }
 }
@@ -698,7 +713,8 @@ mod tests {
               46 45 0:43 / /mnt/nas/my\\040share rw,relatime - fuse.sshfs host:/dir rw\n\
               47 22 0:44 / /tmp rw,nosuid - tmpfs tmpfs rw\n\
               48 22 0:45 / /run/user/1000/gvfs rw,nosuid - fuse.gvfsd-fuse gvfsd-fuse rw\n\
-              49 22 0:46 / /run/user/1000/kio-fuse-abc rw,nosuid - fuse.kio-fuse kio-fuse rw\n",
+              49 22 0:46 / /run/user/1000/kio-fuse-abc rw,nosuid - fuse.kio-fuse kio-fuse rw\n\
+              51 22 0:48 / /run/user/1001/kio-fuse-XyZ12 rw,nosuid - fuse kio-fuse rw\n",
         );
         #[cfg(unix)]
         raw.extend_from_slice(b"50 22 0:47 / /mnt/raw\xffdir rw - nfs4 server:/raw rw\n");
@@ -752,12 +768,32 @@ mod tests {
                 &mounts
             ),
         );
+        // kio-fuse lays URLs out as `<scheme>/<authority>/...`: one host's share is keyed
+        // apart from another's under the same scheme.
         assert_eq!(
             resolve_mount_key(
                 Path::new("/run/user/1000/kio-fuse-abc/sftp/host/file.txt"),
                 &mounts
             ),
-            PathBuf::from("/run/user/1000/kio-fuse-abc/sftp")
+            PathBuf::from("/run/user/1000/kio-fuse-abc/sftp/host")
+        );
+        assert_ne!(
+            resolve_mount_key(
+                Path::new("/run/user/1000/kio-fuse-abc/sftp/dead-host/a.txt"),
+                &mounts
+            ),
+            resolve_mount_key(
+                Path::new("/run/user/1000/kio-fuse-abc/sftp/live-host/b.txt"),
+                &mounts
+            ),
+        );
+        // Known by its folder's name too (`kio-fuse-XXXXXX`), whatever type it reports.
+        assert_eq!(
+            resolve_mount_key(
+                Path::new("/run/user/1001/kio-fuse-XyZ12/smb/nas/photos/1.jpg"),
+                &mounts
+            ),
+            PathBuf::from("/run/user/1001/kio-fuse-XyZ12/smb/nas")
         );
         // Non-UTF-8 mount point matches losslessly on Unix.
         #[cfg(unix)]
