@@ -132,10 +132,13 @@ impl RunnerState {
     }
 
     /// Whether a query of `kind` for `paths` would read a file that a lane or a thread
-    /// of that kind still reads after it opened.
+    /// of that kind still reads after it opened. The whole list is compared: an unquoted
+    /// path with spaces brings each of its words as a candidate too, which two pictures
+    /// of one folder share (`/home/u/My Pictures/a.jpg` and `.../b.jpg` both bring
+    /// `/home/u/My`). A retry of the same text brings the same list.
     fn still_reads(&self, kind: FsKindKey, paths: &[PathBuf]) -> bool {
         let wanted: Vec<PathBuf> = paths.iter().map(|path| normalize_lexical(path)).collect();
-        let named = |read: &[PathBuf]| read.iter().any(|path| wanted.contains(path));
+        let named = |read: &[PathBuf]| read == wanted.as_slice();
         self.lanes
             .values()
             .any(|lane| lane.kind == kind && lane.reading.as_deref().is_some_and(named))
@@ -1580,6 +1583,17 @@ mod tests {
         id: u64,
         picture: &Path,
     ) -> Arc<Barrier> {
+        an_avatar_read_of_candidates_that_opened(runner, rx, id, vec![picture.to_path_buf()]).await
+    }
+
+    /// As [`an_avatar_read_that_opened`], for the candidates the avatar field's text
+    /// brings (`upload::candidate_command_paths`).
+    async fn an_avatar_read_of_candidates_that_opened(
+        runner: &FsRunner,
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<FsReply>,
+        id: u64,
+        candidates: Vec<PathBuf>,
+    ) -> Arc<Barrier> {
         let opened = Arc::new(Barrier::new(2));
         let release = Arc::new(Barrier::new(2));
         {
@@ -1587,7 +1601,7 @@ mod tests {
             runner.submit_custom_paths_with_open(
                 id,
                 FsKindKey::AvatarPrepare,
-                vec![picture.to_path_buf()],
+                candidates,
                 move |on_open| {
                     on_open();
                     opened.wait();
@@ -1630,6 +1644,39 @@ mod tests {
             .expect("the query waited behind the lane that reads")
             .unwrap();
         assert_eq!(reply.id, 2);
+        assert_eq!(runner.spawned_threads(), 2);
+
+        tokio::task::spawn_blocking(move || release.wait())
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await;
+    }
+
+    /// Two pictures of a folder whose name has a space share a word of their paths: the
+    /// one is not refused as "still reading" while the other is read.
+    #[tokio::test]
+    async fn a_picture_is_not_refused_for_another_whose_path_shares_a_word() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let runner = FsRunner::with_cap_and_timeout(tx, MAX_IN_FLIGHT, Duration::from_secs(60));
+        lock_or_recover(&runner.state).mounts_override = Some(Vec::new());
+        let first = crate::upload::candidate_command_paths("/mnt/slow-share/My Photos/a.jpg");
+        let second = crate::upload::candidate_command_paths("/mnt/slow-share/My Photos/b.jpg");
+        assert!(
+            first.iter().any(|path| second.contains(path)),
+            "the two share a candidate, as the field's unquoted text brings them"
+        );
+        let release = an_avatar_read_of_candidates_that_opened(&runner, &mut rx, 1, first).await;
+
+        runner.submit_custom_paths(2, FsKindKey::AvatarPrepare, second, || FsReply::failed(2));
+        let reply = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply.id, 2);
+        assert!(
+            !reply.is_still_reading(),
+            "the other picture is refused as being read"
+        );
         assert_eq!(runner.spawned_threads(), 2);
 
         tokio::task::spawn_blocking(move || release.wait())
