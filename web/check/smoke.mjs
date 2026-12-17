@@ -1168,6 +1168,383 @@ if (part("leftovers")) {
     afterCorrupt.mrKeep === "sentinel-keep" &&
     afterCorrupt.hasMrKeepDb,
     `mrwDbs=${afterCorrupt.mrwDbs.length}, mrKeepDb=${afterCorrupt.hasMrKeepDb}`);
+
+  // A newer matrix-rat's page: its mark (mr.format) stops this build before it deletes,
+  // opens or changes anything, names the version to use, and offers no login. The
+  // store not in use would otherwise go at this start.
+  const newerStore = "mr-0123456789abcdef01234567";
+  const unusedStore = "mr-ffffffffffffffffffffffff";
+  const newerMark = '{"format":99,"since":"9.1.0"}';
+  const newerRecord = '{"version":7,"from":"the future"}';
+  // What is there already (the kept mr-keep-test of the parts above) stays too.
+  const dbsBefore = await page.eval(`(async () =>
+    (await indexedDB.databases()).map((d) => d.name).filter((n) => n.startsWith('mr-')))()`);
+  await page.eval(`(async () => {
+    localStorage.setItem('mr.format', ${JSON.stringify(newerMark)});
+    localStorage.setItem('mr.session', ${JSON.stringify(newerRecord)});
+    localStorage.setItem('mr.passphrase', 'newer-passphrase');
+    await ${openDb(newerStore)};
+    await ${openDb(`${newerStore}::matrix-sdk-crypto`)};
+    await ${openDb(unusedStore)};
+    return true;
+  })()`);
+  await page.navigate(pageUrl);
+  const newerShown = await page.waitText("9.1.0");
+  const newerScreen = await page.text();
+  const afterNewer = await page.eval(`(async () => {
+    const dbs = (await indexedDB.databases()).map((d) => d.name);
+    return {
+      mark: localStorage.getItem('mr.format'),
+      record: localStorage.getItem('mr.session'),
+      passphrase: localStorage.getItem('mr.passphrase'),
+      dbs: dbs.filter((n) => n.startsWith('mr-')).sort(),
+    };
+  })()`);
+  const newerDbs = [...new Set([...dbsBefore, newerStore, `${newerStore}::matrix-sdk-crypto`, unusedStore])].sort();
+  const newerChecks = {
+    named: newerShown,
+    tryAgain: newerScreen.includes("Try again"),
+    noLogin: !newerScreen.includes("Log in with browser"),
+    kept: afterNewer.mark === newerMark && afterNewer.record === newerRecord &&
+      afterNewer.passphrase === "newer-passphrase",
+    dbs: JSON.stringify(afterNewer.dbs) === JSON.stringify(newerDbs),
+    said: consoleLines.some((l) => l.includes("matrix-rat: a newer matrix-rat's session and stores: kept, nothing opened")),
+  };
+  ok("a newer matrix-rat's page: stopped before anything is deleted or opened, the version named, no login offered",
+    Object.values(newerChecks).every(Boolean),
+    `${Object.entries(newerChecks).filter(([, v]) => !v).map(([k]) => k).join(" ") || "all met"}; dbs=${afterNewer.dbs.length} of ${newerDbs.length}`);
+
+  // A browser that cannot list its databases (no indexedDB.databases()): the saved
+  // session's crypto store is asked for by name, and stores that are gone are not made
+  // anew (they would give an old device new keys).
+  const goneStore = "mr-aaaaaaaaaaaaaaaaaaaaaaaa";
+  const goneToken = "mrw-secret-unlisted-token";
+  secret(goneToken, "unlisted.invalid", "UNLISTEDDEV");
+  const goneRecord = JSON.stringify({
+    version: 1, homeserver: "http://unlisted.invalid/", store: goneStore, login: { kind: "password" },
+    user: "@a:unlisted.invalid", device: "UNLISTEDDEV", tokens: { access: goneToken },
+  });
+  const noList = await page.cmd("Page.addScriptToEvaluateOnNewDocument", {
+    source: "window.__mrDatabases = IDBFactory.prototype.databases; " +
+      "Object.defineProperty(IDBFactory.prototype, 'databases', { value: undefined, configurable: true });",
+  });
+  await page.eval(`(() => {
+    localStorage.clear();
+    localStorage.setItem('mr.session', ${JSON.stringify(goneRecord)});
+    localStorage.setItem('mr.passphrase', 'unlisted-passphrase');
+    return true;
+  })()`);
+  const linesBefore = consoleLines.length;
+  await page.navigate(pageUrl);
+  const goneSaid = await page.waitFor(
+    () => consoleLines.slice(linesBefore).some((l) => l.includes("matrix-rat: the saved session's stores are gone")),
+    "the stores said to be gone");
+  await page.cmd("Page.removeScriptToEvaluateOnNewDocument", { identifier: noList.identifier });
+  const afterGone = await page.eval(`(async () => {
+    const dbs = (await window.__mrDatabases.call(indexedDB)).map((d) => d.name);
+    return { made: dbs.filter((n) => n.startsWith(${JSON.stringify(goneStore)})),
+      record: localStorage.getItem('mr.session') !== null,
+      passphrase: localStorage.getItem('mr.passphrase') !== null };
+  })()`);
+  ok("no list of databases: stores that are gone are found so, not made anew, and the session is kept",
+    goneSaid && afterGone.made.length === 0 && afterGone.record && afterGone.passphrase &&
+    !consoleLines.slice(linesBefore).some((l) => l.includes("taken as there")),
+    `made=${afterGone.made.length}`);
+
+  // Stores of a newer version without the mark (as a build from before the mark leaves
+  // them): the browser refuses to open them at this build's version (its VersionError,
+  // as the SDK passes it on), and the page says a newer matrix-rat wrote them and keeps
+  // them. The SDK has no type for that error, only its text: an SDK that words it
+  // otherwise fails here instead of having the stores taken for unreadable ones.
+  const versionStore = "mr-cccccccccccccccccccccccc";
+  const versionToken = "mrw-secret-version-token";
+  secret(versionToken, "version.invalid", "VERSIONDEV");
+  const versionRecord = JSON.stringify({
+    version: 1, homeserver: "http://version.invalid/", store: versionStore, login: { kind: "password" },
+    user: "@a:version.invalid", device: "VERSIONDEV", tokens: { access: versionToken },
+  });
+  const versionDbs = [`${versionStore}::matrix-sdk-state`, `${versionStore}::matrix-sdk-crypto`];
+  const openAt = (name, version) => `new Promise((resolve, reject) => {
+    const req = indexedDB.open(${JSON.stringify(name)}, ${version});
+    req.onsuccess = () => { req.result.close(); resolve(true); };
+    req.onerror = () => reject(req.error);
+  })`;
+  await page.eval(`(async () => {
+    localStorage.clear();
+    localStorage.setItem('mr.session', ${JSON.stringify(versionRecord)});
+    localStorage.setItem('mr.passphrase', 'version-passphrase');
+    await ${openAt(versionDbs[0], 999)};
+    await ${openAt(versionDbs[1], 1)};
+    return true;
+  })()`);
+  const versionFrom = consoleLines.length;
+  await page.navigate(pageUrl);
+  const versionShown = await page.waitText("written by a newer matrix-rat", 30000);
+  const versionScreen = await page.text();
+  const afterVersion = await page.eval(`(async () => {
+    const dbs = (await indexedDB.databases()).map((d) => d.name);
+    return { kept: ${JSON.stringify(versionDbs)}.every((n) => dbs.includes(n)),
+      record: localStorage.getItem('mr.session') === ${JSON.stringify(versionRecord)},
+      passphrase: localStorage.getItem('mr.passphrase') === 'version-passphrase' };
+  })()`);
+  const versionChecks = {
+    shown: versionShown,
+    said: consoleLines.slice(versionFrom).some((l) => l.includes("matrix-rat: the local stores are of a newer version")),
+    notUnreadable: !consoleLines.slice(versionFrom).some((l) => l.includes("matrix-rat: the local stores could not be opened")),
+    tryAgain: versionScreen.includes("Try again"),
+    noLogin: !versionScreen.includes("Log in with browser"),
+    kept: afterVersion.kept && afterVersion.record && afterVersion.passphrase,
+  };
+  ok("stores of a newer version without the mark: the browser's refusal is told as a newer matrix-rat's, and they are kept",
+    Object.values(versionChecks).every(Boolean),
+    Object.entries(versionChecks).filter(([, v]) => !v).map(([k]) => k).join(" ") || "all met");
+  // They are this check's own: gone again before the next start, from a page that holds
+  // no stores (the demo), so that no later count of the stores meets them.
+  await page.navigate(demoUrl);
+  await page.waitText("Rooms");
+  await page.eval(`(async () => {
+    localStorage.clear();
+    for (const name of ${JSON.stringify(versionDbs)}) {
+      await new Promise((resolve) => {
+        const req = indexedDB.deleteDatabase(name);
+        req.onsuccess = req.onerror = req.onblocked = () => resolve(true);
+      });
+    }
+    return true;
+  })()`);
+
+  // What a check below made goes again before the next one, from a page that holds no
+  // stores (the demo): the storage, and the databases of the stores named.
+  const dropStores = async (stores) => {
+    await page.navigate(demoUrl);
+    await page.waitText("Rooms");
+    await page.eval(`(async () => {
+      localStorage.clear();
+      const list = window.__mrDatabases ?? IDBFactory.prototype.databases;
+      const names = (await list.call(indexedDB)).map((d) => d.name)
+        .filter((n) => ${JSON.stringify(stores)}.some((s) => n.startsWith(s)));
+      for (const name of names) {
+        await new Promise((resolve) => {
+          const req = indexedDB.deleteDatabase(name);
+          req.onsuccess = req.onerror = req.onblocked = () => resolve(true);
+        });
+      }
+      return true;
+    })()`);
+  };
+  const recordOf = (store, host, device, extra) => JSON.stringify({
+    version: 1, homeserver: `http://${host}/`, store, login: { kind: "password" },
+    user: `@a:${host}`, device, ...extra,
+  });
+
+  // Each store has its own way of saying it is of a newer version: the crypto store
+  // checks its version itself (no VersionError then), the event cache's and the media
+  // store's come as a transaction's error. One store newer at a time, the others as
+  // this build leaves them (the state store not there yet): each is told as a newer
+  // matrix-rat's, and kept.
+  for (const [kind, store, newerDb] of [
+    ["the crypto store", "mr-c1c1c1c1c1c1c1c1c1c1c1c1", "matrix-sdk-crypto"],
+    ["the event cache", "mr-e1e1e1e1e1e1e1e1e1e1e1e1", "event_cache"],
+    ["the media store", "mr-d1d1d1d1d1d1d1d1d1d1d1d1", "media"],
+  ]) {
+    const token = `mrw-secret-newer-${newerDb}-token`;
+    secret(token);
+    const record = recordOf(store, "newer.invalid", "NEWERDEV", { tokens: { access: token } });
+    const bumped = `${store}::${newerDb}`;
+    const crypto = `${store}::matrix-sdk-crypto`;
+    await page.eval(`(async () => {
+      localStorage.clear();
+      localStorage.setItem('mr.session', ${JSON.stringify(record)});
+      localStorage.setItem('mr.passphrase', 'newer-passphrase');
+      if (${JSON.stringify(bumped)} !== ${JSON.stringify(crypto)}) await ${openAt(crypto, 1)};
+      await ${openAt(bumped, 999)};
+      return true;
+    })()`);
+    const from = consoleLines.length;
+    await page.navigate(pageUrl);
+    const shown = await page.waitText("written by a newer matrix-rat", 30000);
+    const screen = await page.text();
+    const after = await page.eval(`(async () => {
+      const dbs = await indexedDB.databases();
+      return { bumped: dbs.find((d) => d.name === ${JSON.stringify(bumped)})?.version ?? 0,
+        record: localStorage.getItem('mr.session') === ${JSON.stringify(record)},
+        passphrase: localStorage.getItem('mr.passphrase') === 'newer-passphrase' };
+    })()`);
+    const checks = {
+      shown,
+      said: consoleLines.slice(from).some((l) => l.includes("matrix-rat: the local stores are of a newer version")),
+      notUnreadable: !consoleLines.slice(from).some((l) => l.includes("matrix-rat: the local stores could not be opened")),
+      noLogin: !screen.includes("Log in with browser"),
+      kept: after.bumped === 999 && after.record && after.passphrase,
+    };
+    ok(`${kind} alone of a newer version: told as a newer matrix-rat's, and kept`,
+      Object.values(checks).every(Boolean),
+      Object.entries(checks).filter(([, v]) => !v).map(([k]) => k).join(" ") || "all met");
+    await dropStores([store]);
+  }
+
+  // No list of databases, and the question whether the crypto store is there outlasts
+  // the start's wait: a page that still holds it open while it is being deleted holds
+  // the question back. The start does not wait for ever, and the question that is
+  // answered late makes no empty crypto store (new keys for an old device) and stops
+  // nothing (its handlers are the page's, not the dropped future's).
+  const lateStore = "mr-1a1a1a1a1a1a1a1a1a1a1a1a";
+  const lateCrypto = `${lateStore}::matrix-sdk-crypto`;
+  const lateToken = "mrw-secret-late-token";
+  secret(lateToken);
+  const lateRecord = recordOf(lateStore, "late.invalid", "LATEDEV", { tokens: { access: lateToken } });
+  const unlisted = await page.cmd("Page.addScriptToEvaluateOnNewDocument", {
+    source: "window.__mrDatabases = IDBFactory.prototype.databases; " +
+      "Object.defineProperty(IDBFactory.prototype, 'databases', { value: undefined, configurable: true });",
+  });
+  const holder = await page.cmd("Page.addScriptToEvaluateOnNewDocument", {
+    source: `window.__mrRelease = () => false;
+      (() => {
+        const req = indexedDB.open(${JSON.stringify(lateCrypto)}, 1);
+        req.onsuccess = () => {
+          const db = req.result;
+          db.onversionchange = () => {};
+          indexedDB.deleteDatabase(${JSON.stringify(lateCrypto)});
+          window.__mrRelease = () => { db.close(); return true; };
+        };
+      })();`,
+  });
+  await page.eval(`(() => {
+    localStorage.clear();
+    localStorage.setItem('mr.session', ${JSON.stringify(lateRecord)});
+    localStorage.setItem('mr.passphrase', 'late-passphrase');
+    return true;
+  })()`);
+  const lateFrom = consoleLines.length;
+  await page.navigate(pageUrl);
+  const lateTold = await page.waitFor(
+    () => consoleLines.slice(lateFrom).some((l) => l.includes("matrix-rat: the saved session's stores could not be checked: kept")),
+    "the stores not checked in time", 30000);
+  await page.cmd("Page.removeScriptToEvaluateOnNewDocument", { identifier: holder.identifier });
+  const released = await page.eval("window.__mrRelease()");
+  // The deletion goes on, then the question held back behind it.
+  await sleep(3000);
+  const afterLate = await page.eval(`(async () => {
+    const dbs = (await window.__mrDatabases.call(indexedDB)).map((d) => d.name);
+    return { made: dbs.filter((n) => n.startsWith(${JSON.stringify(lateStore)})),
+      record: localStorage.getItem('mr.session') === ${JSON.stringify(lateRecord)},
+      passphrase: localStorage.getItem('mr.passphrase') === 'late-passphrase' };
+  })()`);
+  const lateLines = consoleLines.slice(lateFrom);
+  const lateChecks = {
+    told: lateTold,
+    released,
+    noEmptyStore: afterLate.made.length === 0,
+    kept: afterLate.record && afterLate.passphrase,
+    noPanic: !lateLines.some((l) => l.includes("closure invoked") || l.includes("stopped by a panic")),
+  };
+  ok("no list of databases, a question answered after the start's wait: no empty crypto store made, nothing stopped",
+    Object.values(lateChecks).every(Boolean),
+    `${Object.entries(lateChecks).filter(([, v]) => !v).map(([k]) => k).join(" ") || "all met"}; made=${afterLate.made.length}`);
+
+  // No list of databases, a crypto store that is there: found so, and the session goes
+  // on (here: asked to log in again, as its record says), never taken for gone.
+  const thereStore = "mr-2b2b2b2b2b2b2b2b2b2b2b2b";
+  const thereRecord = recordOf(thereStore, "there.invalid", "THEREDEV", { soft_logout: true });
+  await page.eval(`(async () => {
+    localStorage.clear();
+    localStorage.setItem('mr.session', ${JSON.stringify(thereRecord)});
+    localStorage.setItem('mr.passphrase', 'there-passphrase');
+    await ${openAt(`${thereStore}::matrix-sdk-crypto`, 1)};
+    return true;
+  })()`);
+  const thereFrom = consoleLines.length;
+  await page.navigate(pageUrl);
+  const thereShown = await page.waitText("Re-authenticate", 30000);
+  const thereDbs = await page.eval(`(async () =>
+    (await window.__mrDatabases.call(indexedDB)).map((d) => d.name)
+      .filter((n) => n.startsWith(${JSON.stringify(thereStore)})))()`);
+  ok("no list of databases, a crypto store that is there: found so, and the session asks to log in again",
+    thereShown && thereDbs.length === 1 &&
+    !consoleLines.slice(thereFrom).some((l) => l.includes("matrix-rat: the saved session's stores are gone")),
+    `dbs=${thereDbs.length}`);
+  await page.cmd("Page.removeScriptToEvaluateOnNewDocument", { identifier: unlisted.identifier });
+  await dropStores([lateStore, thereStore]);
+
+  // The key of the stores that the browser will not let be read just now: the stores
+  // and the session are kept as they are, and the start says why (never "gone").
+  const keyStore = "mr-3c3c3c3c3c3c3c3c3c3c3c3c";
+  const keyToken = "mrw-secret-unread-key-token";
+  secret(keyToken);
+  const keyRecord = recordOf(keyStore, "unread.invalid", "UNREADDEV", { tokens: { access: keyToken } });
+  await page.eval(`(async () => {
+    localStorage.clear();
+    localStorage.setItem('mr.session', ${JSON.stringify(keyRecord)});
+    localStorage.setItem('mr.passphrase', 'unread-passphrase');
+    await ${openAt(`${keyStore}::matrix-sdk-crypto`, 1)};
+    return true;
+  })()`);
+  const noKey = await page.cmd("Page.addScriptToEvaluateOnNewDocument", {
+    source: "{ const getItem = Storage.prototype.getItem; " +
+      "Storage.prototype.getItem = function (name) { " +
+      "if (name === 'mr.passphrase') throw new DOMException('not now', 'SecurityError'); " +
+      "return getItem.call(this, name); }; }",
+  });
+  const keyFrom = consoleLines.length;
+  await page.navigate(pageUrl);
+  const keyTold = await page.waitFor(
+    () => consoleLines.slice(keyFrom).some((l) => l.includes("matrix-rat: the stores' passphrase could not be read: kept")),
+    "the key not read", 30000);
+  const keyTryAgain = await page.waitText("Try again", 10000);
+  await page.cmd("Page.removeScriptToEvaluateOnNewDocument", { identifier: noKey.identifier });
+  const afterKey = await page.eval(`(async () => {
+    const dbs = (await indexedDB.databases()).map((d) => d.name);
+    return { db: dbs.includes(${JSON.stringify(`${keyStore}::matrix-sdk-crypto`)}),
+      record: localStorage['mr.session'] === ${JSON.stringify(keyRecord)},
+      passphrase: localStorage['mr.passphrase'] === 'unread-passphrase' };
+  })()`);
+  ok("a key of the stores the browser will not let be read: the session and its stores kept, Try again offered",
+    keyTold && keyTryAgain && afterKey.db && afterKey.record && afterKey.passphrase &&
+    !consoleLines.slice(keyFrom).some((l) => l.includes("matrix-rat: the stores' passphrase is missing")),
+    Object.entries(afterKey).filter(([, v]) => !v).map(([k]) => k).join(" ") || "kept");
+  await dropStores([keyStore]);
+
+  // A browser whose list of databases never comes: the start waits a few seconds for
+  // it, not for ever, and deletes nothing.
+  const noAnswer = await page.cmd("Page.addScriptToEvaluateOnNewDocument", {
+    source: "IDBFactory.prototype.databases = function () { return new Promise(() => {}); };",
+  });
+  await page.eval(`(() => { localStorage.clear(); return true; })()`);
+  const listFrom = consoleLines.length;
+  const listStart = Date.now();
+  await page.navigate(pageUrl);
+  const loginAfterList = await page.waitText("Log in to Matrix", 40000);
+  const listWaited = Date.now() - listStart;
+  await page.cmd("Page.removeScriptToEvaluateOnNewDocument", { identifier: noAnswer.identifier });
+  ok("a list of databases that never comes: the start goes on to the login screen after a few seconds",
+    loginAfterList && listWaited < 40000 &&
+    consoleLines.slice(listFrom).some((l) => l.includes("matrix-rat: the databases could not be listed: none deleted")),
+    `${listWaited} ms`);
+
+  // A browser whose IndexedDB does not answer a deletion: the start waits a few seconds
+  // for it, not for ever, asks no more of it (one deletion asked for, of two), and
+  // leaves the rest for the next start.
+  const wedged = await page.cmd("Page.addScriptToEvaluateOnNewDocument", {
+    source: "window.__mrDeletes = 0; IDBFactory.prototype.deleteDatabase = function () { " +
+      "window.__mrDeletes += 1; return {}; };",
+  });
+  await page.eval(`(async () => {
+    localStorage.clear();
+    await ${openDb("mr-bbbbbbbbbbbbbbbbbbbbbbbb")};
+    await ${openDb("mr-bbbbbbbbbbbbbbbbbbbbbbbb::matrix-sdk-crypto")};
+    return true;
+  })()`);
+  const wedgedFrom = consoleLines.length;
+  const wedgedStart = Date.now();
+  await page.navigate(pageUrl);
+  const loginAfterWedge = await page.waitText("Log in to Matrix", 30000);
+  const waited = Date.now() - wedgedStart;
+  await page.cmd("Page.removeScriptToEvaluateOnNewDocument", { identifier: wedged.identifier });
+  const deletesAsked = await page.eval("window.__mrDeletes");
+  ok("a deletion IndexedDB does not answer: the start goes on to the login screen after a few seconds",
+    loginAfterWedge && waited < 20000 && deletesAsked === 1 &&
+    consoleLines.slice(wedgedFrom).some((l) => l.includes("matrix-rat: a database was not deleted in time")),
+    `${waited} ms, ${deletesAsked} deletion(s) asked for`);
   await page.close();
 }
 
@@ -5905,7 +6282,9 @@ if (sessionUrl && part("session")) {
               await sleep(25);
             }
             // User taps "Use here" in the focused loser while winner is still restoring.
-            await takeoverLoserTab.eval("document.querySelector('#overlay button')?.click(); true");
+            // `#overlay-button` by its id: the overlay has other buttons before it (Copy
+            // note, Copy unsent draft), hidden here.
+            await takeoverLoserTab.eval("document.getElementById('overlay-button')?.click(); true");
             const takeoverClick = await takeoverClickPromise;
             const loserTookOverOpened =
               !!takeoverClick &&

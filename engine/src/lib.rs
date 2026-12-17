@@ -254,7 +254,9 @@ pub mod cli {
             pub use crate::agent::proto::Trust;
         }
         pub mod serve {
-            pub use crate::agent::serve::{EXIT_NEED_LOGIN, NeedLogin, run};
+            pub use crate::agent::serve::{
+                EXIT_NEED_LOGIN, EXIT_TEMPORARY, NeedLogin, exit_code, run,
+            };
         }
     }
     pub mod config {

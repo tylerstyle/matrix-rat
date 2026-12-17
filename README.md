@@ -410,7 +410,10 @@ The palette (`Ctrl-P`) offers the same while a room warns.
   existing file) and **I've saved it**, the only way to close it; until then neither
   quitting nor the browser's Reload throws it away. While the key is being made, the
   first Quit (or Reload) waits and says so, and a second one within a few seconds
-  leaves anyway, without the key. Both are in the
+  leaves anyway, without the key. If matrix-rat ends some other way before
+  **I've saved it** (killed, or a phone that drops the page), its next start says so
+  and offers **Make a new key**, **I have it**, or **Later** (asked again at the next
+  start). Both are in the
   command palette too ("Set up key backup and recovery…", "Reset recovery key…"), greyed
   with the reason where they cannot be done. `e` exports all message keys of this device to a file protected
   by a passphrase, `i` imports such a file (from matrix-rat or Element); drop the file
@@ -468,9 +471,12 @@ lines, ready to paste into a terminal or a file. (`c` copies the whole message i
 
 Everything is optional. The settings menu (`F2`) covers the common choices and writes
 them into `~/.config/matrix-rat/config.toml`, keeping your comments; a few settings
-exist only in that file (marked below). A setting whose value is not understood keeps
+exist only in that file (marked below). If `config.toml` is a link (home-manager's, say),
+the file it points to is written and the link stays; where that file cannot be written,
+a change made in the menu lasts until you quit, and the app says so. A setting whose value is not understood keeps
 its default and is named when the app starts; the rest of the file still counts. Only a
-file that is not valid TOML at all stops the start.
+file that is not valid TOML at all stops the start; the browser app sets such settings
+aside in its storage instead, says so, and starts with the defaults.
 
 ### Themes
 
@@ -616,12 +622,46 @@ There is no command that lists or removes profiles; a profile is its two folders
   that was started at least once.
 - **To remove one:** have your recovery key first. Either way below, the encryption
   keys in the profile's store are gone, and they may exist nowhere else. Then start the
-  profile and choose **Log out** in the settings (`F2`). That tells the server to end
-  the session and deletes the login, the message store with its keys and the search
-  index. Quit, then delete what is left (the lock file and the logs):
+  profile and choose **Log out** in the settings (`F2`), then once more to confirm
+  (the confirmation says so when key backup is not on, messages are not sent yet or
+  stores of earlier logins of the account go with it).
+  That tells the server to end the session and deletes the login, the message store
+  with its keys and the search index. Quit, then delete what is left (the lock file
+  and the logs):
   `rm -r ~/.local/share/matrix-rat/work ~/.local/state/matrix-rat/work`. Deleting the
   folders without logging out removes the same, but leaves the session listed on your
   account and, with `secret_store = "keyring"`, the profile's entry in the keyring.
+- **A session that does not open is kept.** When a start cannot open the saved session
+  (the keyring is locked, the store cannot be read), the login screen says why and
+  offers **Try again** first: mend the cause, then press it. Logging in instead makes a
+  new device. The earlier login's store is not deleted then: it is set aside, with its
+  key, in `store.previous.1` (then `.2`, up to 20) of the profile's folder, which holds
+  its `store` folder and its `session.json`. To use it again, quit, move the current
+  `store` and `session.json` into a folder of their own (rather than deleting them),
+  then move the two from `store.previous.<n>` in their place. A session the server
+  ended keeps its store and key the same way until the next login. **Log out** deletes the set-aside stores of the same
+  account with the rest (its confirmation says how many); those of other accounts, and
+  ones whose account is not known (an older build's `store.previous`), stay. Where the
+  new login takes over the keyring entry of the old one (the same device), the old key
+  first gets an entry of its own, named for the folder it was set aside in with a random
+  part (its `session.json` names it; with `secret_store = "file"`, or `"auto"` while
+  it keeps the key in the file, no entry is taken over, and the old one stays as it
+  is).
+  The browser app keeps them too, in the page's storage (`localStorage`): up to 20, as
+  `mr.previous.<n>.session` (the session, without its tokens) and
+  `mr.previous.<n>.passphrase` (the key of its stores in IndexedDB), though it has no
+  way yet to open one again. A session the server ended stays in `mr.session`, without
+  its tokens, until a login sets it aside or a logout deletes it. The stores a logout
+  leaves for the next start to delete are listed in `mr.logged_out` until they are
+  gone. A profile last used by a newer
+  matrix-rat (it marks the profile's form in a `format` file beside `session.json`, in
+  the browser under `mr.format`) is left alone: nothing of it is opened or changed, the
+  login screen offers only **Try again** and names the version to use, and `serve`
+  stops with exit code 78. A store whose key database is missing or empty is never
+  opened either (that would give the device new keys); the start says so instead. A
+  message or media cache that would not open is no reason to log in again: it is set
+  aside in `store/damaged-cache.1` (then `.2`, …), the session starts with an empty
+  one, and a notice says so.
 
 ## Good to know
 
@@ -920,9 +960,12 @@ There is no command that lists or removes profiles; a profile is its two folders
     only (mode 0600), and read again at the next start. **That file holds the text of
     messages, also of encrypted rooms, in plain form outside the encrypted store.**
     The file belongs to the account: a session the server ended, after which you log in
-    again, keeps it, and a file another account left there is removed unread.
-    Switching the setting off removes the file, and so does logging out. A message
-    that is deleted loses its transcript and translation, in the file too.
+    again, keeps it, and a file another account left there is removed unread. A
+    damaged file is put aside next to it (`notes.json.damaged`) and the notes start
+    anew; one written by a newer matrix-rat is left untouched, and new notes are not
+    kept until it is gone. Switching the setting off removes the file, and logging out
+    removes it with what was put aside. A message that is deleted loses its transcript
+    and translation, in the file too.
 - **Recording a voice message**: `Alt-M` or the 🎤 at the end of the composer's first
   row starts it; while it runs the composer shows `● 0:07 ▅ · Alt-M stops · Esc
   discards` and the 🎤 is a red `■`. With the mouse, hold the 🎤 while you speak and let
@@ -988,8 +1031,10 @@ There is no command that lists or removes profiles; a profile is its two folders
   Unicode or custom, never message text) belongs to the account and is kept on this
   machine only, as plain JSON in `recent-emoji.json` in the profile's data folder
   (readable by you alone; `mr.recent_emoji` in `localStorage` in the browser), loaded on
-  login and removed on logout. Stickers show as small pictures; "Send a sticker…" in the
-  command palette (or `/sticker`, with words to filter by) lists yours by name.
+  login and removed on logout. A damaged file is put aside next to it
+  (`recent-emoji.json.damaged`); one written by a newer matrix-rat is left untouched.
+  Stickers show as small pictures; "Send a sticker…" in the command palette (or
+  `/sticker`, with words to filter by) lists yours by name.
 - **Key backup and recovery are set up here only where nothing is replaced.** An account
   that has recovery already is not set up again (enter its key, or make a new one from
   a verified device). A key backup that another app made without recovery is neither

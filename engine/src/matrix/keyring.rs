@@ -131,16 +131,16 @@ impl ResolvePassphraseError {
         };
         match self {
             Self::KeyringLocked(detail) => format!(
-                "System keyring is locked{ssh_hint}: {detail}.{store_note} Unlock it and restart, or log in as a new session."
+                "System keyring is locked{ssh_hint}: {detail}.{store_note} Unlock it, then try again."
             ),
             Self::KeyringUnavailable(detail) => format!(
-                "System keyring is unavailable{ssh_hint}: {detail}.{store_note} Restore keyring access and restart, set secret_store = \"file\", or log in as a new session."
+                "System keyring is unavailable{ssh_hint}: {detail}.{store_note} Restore keyring access, then try again."
             ),
             Self::KeyringFailed(detail) => {
                 format!("Could not read passphrase from system keyring: {detail}.{store_note}")
             }
             Self::MissingFromKeyring => format!(
-                "Saved session requires its passphrase from the system keyring, but no entry was found.{store_note} Restore the keyring entry or log in as a new session."
+                "Saved session requires its passphrase from the system keyring, but no entry was found.{store_note} Restore the keyring entry, then try again."
             ),
             Self::FileStore(detail) => {
                 format!("Could not update session file: {detail}.{store_note}")
@@ -171,9 +171,15 @@ pub trait KeyringBackend: Send + Sync {
     fn delete(&self, key: &KeyringKey) -> impl Future<Output = Result<(), KeyringError>> + Send;
 }
 
+/// Where the passphrase is kept when not in the keyring (the session file). Its reads and
+/// writes are futures: on the disk they run on the blocking threads, which a migration
+/// between it and the keyring waits for without holding up the async ones.
 pub trait PassphraseFileStore {
-    fn read_passphrase(&self) -> Result<Option<String>, String>;
-    fn write_passphrase(&mut self, passphrase: Option<&str>) -> Result<(), String>;
+    fn read_passphrase(&self) -> impl Future<Output = Result<Option<String>, String>> + Send;
+    fn write_passphrase(
+        &mut self,
+        passphrase: Option<&str>,
+    ) -> impl Future<Output = Result<(), String>> + Send;
 }
 
 /// Writes `secret` to `keyring` and verifies by reading it back before returning `Ok(())`.
@@ -202,7 +208,7 @@ async fn migrate_file_to_keyring<K: KeyringBackend, F: PassphraseFileStore>(
 ) -> Result<bool, KeyringError> {
     write_and_verify_keyring(keyring, key, passphrase).await?;
     // The reason is text, which can quote the session file: only the fact is logged.
-    if file_store.write_passphrase(None).is_err() {
+    if file_store.write_passphrase(None).await.is_err() {
         tracing::warn!("migrated passphrase to keyring, but could not strip session file");
         return Ok(false);
     }
@@ -217,8 +223,8 @@ async fn migrate_keyring_to_file<K: KeyringBackend, F: PassphraseFileStore>(
     key: &KeyringKey,
     passphrase: &str,
 ) -> Result<(), String> {
-    file_store.write_passphrase(Some(passphrase))?;
-    let read_back = file_store.read_passphrase()?;
+    file_store.write_passphrase(Some(passphrase)).await?;
+    let read_back = file_store.read_passphrase().await?;
     if read_back.as_deref() != Some(passphrase) {
         return Err("session file read-back verification did not match".into());
     }
@@ -420,14 +426,14 @@ mod tests {
     }
 
     impl PassphraseFileStore for MockFileStore {
-        fn read_passphrase(&self) -> Result<Option<String>, String> {
+        async fn read_passphrase(&self) -> Result<Option<String>, String> {
             if self.fail_read {
                 return Err("disk read failed".into());
             }
             Ok(self.passphrase.clone())
         }
 
-        fn write_passphrase(&mut self, passphrase: Option<&str>) -> Result<(), String> {
+        async fn write_passphrase(&mut self, passphrase: Option<&str>) -> Result<(), String> {
             if self.fail_write {
                 return Err("disk write failed".into());
             }

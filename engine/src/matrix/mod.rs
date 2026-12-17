@@ -60,7 +60,7 @@ use stores::measure_stores;
 
 #[cfg(not(target_family = "wasm"))]
 pub use agent::{AgentCmd, AgentEvent, MAX_WATCHED as AGENT_MAX_WATCHED};
-pub use auth::SecretStoreMode;
+pub use auth::{Hold, SecretStoreMode};
 // For the app's tests: the longest note the login screen gets after a logout.
 #[cfg(test)]
 pub(crate) use auth::LOGGED_OUT_EXPIRED;
@@ -177,6 +177,9 @@ pub enum MatrixCmd {
         homeserver: String,
     },
     CancelLogin,
+    /// "Try again" on the login screen of a start that could not open the saved
+    /// session ([`MatrixEvent::Blocked`]): the restore runs again.
+    RetryRestore,
     Recover {
         key: Secret,
     },
@@ -651,6 +654,7 @@ impl MatrixCmd {
             ),
             Self::LoginBrowser { homeserver } => ("LoginBrowser", vec![id(homeserver)]),
             Self::CancelLogin => ("CancelLogin", vec![]),
+            Self::RetryRestore => ("RetryRestore", vec![]),
             Self::Recover { .. } => ("Recover", vec![]),
             Self::OpenRoom { room_id, .. } => ("OpenRoom", vec![id(room_id)]),
             Self::CloseRoom => ("CloseRoom", vec![]),
@@ -1082,7 +1086,19 @@ pub enum MatrixEvent {
     NeedLogin {
         reason: Option<String>,
     },
+    /// The saved session is there but could not be opened at this start (`hold` says
+    /// why, `reason` what the login screen says). It has not ended: nothing of it is
+    /// tidied away, and the login screen offers "Try again" ([`MatrixCmd::RetryRestore`])
+    /// first; a login (none for [`Hold::Newer`]) makes a new device.
+    Blocked {
+        hold: Hold,
+        reason: String,
+    },
     LoginFailed(String),
+    /// Whether the session's refreshed tokens are saved: `false` when a save failed
+    /// (the worker tries again every [`TOKENS_RETRY`] until one works), `true` once one
+    /// worked after that. Without them, the next start would find a used-up token.
+    SessionSaved(bool),
     /// The page the user has to open to continue a browser login.
     BrowserLoginUrl(String),
     /// The browser's, after `NeedLogin` or `NeedReauth` at a page start: a login by the
@@ -1096,6 +1112,10 @@ pub enum MatrixEvent {
     LoggedIn {
         user_id: String,
     },
+    /// After `LoggedIn`: how many stores set aside at earlier logins of the same account
+    /// are kept here. A logout deletes them with the session, so its confirmation says
+    /// so; those of other accounts stay.
+    EarlierStores(usize),
     /// The user logged out (`MatrixCmd::Logout`) and the session's files here are
     /// gone. What the account kept in the app's storage (saved messages, kept notes)
     /// is the app's to remove. Comes before the `NeedLogin` that follows; a session
@@ -1473,7 +1493,11 @@ impl MatrixEvent {
                     format!("reason: {}", reason.is_some())
                 })],
             ),
+            Self::Blocked { hold, reason } => {
+                ("Blocked", vec![Some(format!("{hold:?}")), text(reason)])
+            }
             Self::LoginFailed(error) => ("LoginFailed", vec![text(error)]),
+            Self::SessionSaved(saved) => ("SessionSaved", vec![Some(saved.to_string())]),
             Self::BrowserLoginUrl(_) => ("BrowserLoginUrl", vec![]),
             Self::BrowserLoginBack { homeserver, again } => (
                 "BrowserLoginBack",
@@ -1483,6 +1507,7 @@ impl MatrixEvent {
                 ],
             ),
             Self::LoggedIn { user_id } => ("LoggedIn", vec![id(user_id)]),
+            Self::EarlierStores(count) => ("EarlierStores", vec![Some(count.to_string())]),
             Self::LoggedOut => ("LoggedOut", vec![]),
             Self::Sync(status) => ("Sync", vec![Some(format!("{status:?}"))]),
             Self::SyncTrouble(trouble) => ("SyncTrouble", vec![Some(format!("{trouble:?}"))]),
@@ -1951,11 +1976,23 @@ fn keep_note_over_reload(_note: &str) {}
 /// them until it is done.
 #[cfg(target_family = "wasm")]
 async fn before_logout(paths: &Paths, target: &ReauthTarget) {
-    session::forget(paths, Some(target)).await;
+    session::drop_before_logout(paths, target).await;
 }
 
 #[cfg(not(target_family = "wasm"))]
 async fn before_logout(_paths: &Paths, _target: &ReauthTarget) {}
+
+/// What came of waiting on the login screen.
+enum LoginNext {
+    /// A login: its session, and a note for the user if there is one.
+    Session(session::ActiveSession, Option<String>),
+    /// "Try again" after a start that could not open the saved session.
+    Retry,
+}
+
+/// Said when a login is asked for on a start blocked by a newer matrix-rat's session.
+const NEWER_NO_LOGIN: &str = "This profile was last used by a newer matrix-rat: use that \
+     version (or a newer one). This one changes nothing here.";
 
 enum SessionEnd {
     Shutdown,
@@ -2001,10 +2038,14 @@ enum PendingAuth {
     Fresh {
         reason: Option<String>,
     },
+    /// The saved session could not be opened: the login screen offers to try again.
+    Blocked(auth::Blocked),
     Reauth {
         target: ReauthTarget,
         passphrase: String,
         in_keyring: bool,
+        /// See [`session::RestoreOutcome::NeedReauth`].
+        keyring_profile: Option<String>,
         reason: String,
     },
 }
@@ -2035,9 +2076,8 @@ impl Worker {
                         }
                         continue;
                     }
-                    // The browser's: a login by the browser that came back, or a
-                    // session restored with something to say.
-                    #[cfg(target_family = "wasm")]
+                    // A session restored with something to say (in the browser also a
+                    // login by the browser that came back).
                     session::RestoreOutcome::Running { session, notice } => {
                         if !self.run_active_session(session, notice, &mut pending).await {
                             return;
@@ -2049,15 +2089,21 @@ impl Worker {
                         target,
                         passphrase,
                         in_keyring,
+                        keyring_profile,
                         reason,
                     } => Some(PendingAuth::Reauth {
                         target,
                         passphrase,
                         in_keyring,
+                        keyring_profile,
                         reason: reason.unwrap_or_else(|| "Your previous session expired. Log in again to keep this device and its verification.".to_owned()),
                     }),
-                    session::RestoreOutcome::Blocked(reason) => {
-                        Some(PendingAuth::Fresh { reason: Some(reason) })
+                    session::RestoreOutcome::Blocked(blocked) => {
+                        Some(PendingAuth::Blocked(blocked))
+                    }
+                    #[cfg(target_family = "wasm")]
+                    session::RestoreOutcome::Note(note) => {
+                        Some(PendingAuth::Fresh { reason: Some(note) })
                     }
                 },
             };
@@ -2066,29 +2112,60 @@ impl Worker {
                 Some(PendingAuth::Fresh { reason }) => {
                     self.emit(MatrixEvent::NeedLogin { reason });
                     let first = browser_login_back(&self.events, false);
-                    let Some(pair) = self.wait_for_login(None, first).await else {
-                        return;
+                    match self.wait_for_login(None, None, first).await {
+                        None => return,
+                        Some(LoginNext::Session(active, notice)) => (active, notice),
+                        Some(LoginNext::Retry) => continue,
+                    }
+                }
+                Some(PendingAuth::Blocked(blocked)) => {
+                    let hold = blocked.hold;
+                    self.emit(MatrixEvent::Blocked {
+                        hold,
+                        reason: blocked.reason,
+                    });
+                    // No login on a newer matrix-rat's profile: what a login by the
+                    // browser left for the login screen stays for the build that opens it.
+                    let first = if hold == Hold::Newer {
+                        None
+                    } else {
+                        browser_login_back(&self.events, false)
                     };
-                    pair
+                    match self.wait_for_login(None, Some(hold), first).await {
+                        None => return,
+                        Some(LoginNext::Session(active, notice)) => (active, notice),
+                        // The restore again, from the start.
+                        Some(LoginNext::Retry) => continue,
+                    }
                 }
                 Some(PendingAuth::Reauth {
                     target,
                     passphrase,
                     in_keyring,
+                    keyring_profile,
                     reason,
                 }) => {
                     self.emit(MatrixEvent::NeedReauth {
                         target: target.clone(),
                         reason,
                     });
+                    // After it (the screen starts its session anew): the form's "Log out"
+                    // deletes these too, and says so.
+                    let earlier = session::own_earlier_stores(&self.paths, &target.user_id).await;
+                    self.emit(MatrixEvent::EarlierStores(earlier));
                     let first = browser_login_back(&self.events, true);
-                    let Some(pair) = self
-                        .wait_for_login(Some((target, passphrase, in_keyring)), first)
+                    match self
+                        .wait_for_login(
+                            Some((target, passphrase, in_keyring, keyring_profile)),
+                            None,
+                            first,
+                        )
                         .await
-                    else {
-                        return;
-                    };
-                    pair
+                    {
+                        None => return,
+                        Some(LoginNext::Session(active, notice)) => (active, notice),
+                        Some(LoginNext::Retry) => continue,
+                    }
                 }
                 None => unreachable!(),
             };
@@ -2122,7 +2199,8 @@ impl Worker {
                 let target = active.target.clone();
                 let passphrase = active.passphrase.clone();
                 let in_keyring = active.in_keyring;
-                if let Err(err) = session::mark_soft_logout(&self.paths, &active) {
+                let keyring_profile = active.keyring_profile.clone().filter(|_| in_keyring);
+                if let Err(err) = session::mark_soft_logout(&self.paths, &active).await {
                     tracing::warn!(why = %crate::logsafe::kind_any(&err), "could not record soft logout state");
                 }
                 let joined = search::joined_room_ids(&active.client, &left);
@@ -2132,6 +2210,7 @@ impl Worker {
                     target,
                     passphrase,
                     in_keyring,
+                    keyring_profile,
                     reason: "Your session expired (soft logout). Log in again to keep this device and its verification.".to_owned(),
                 });
             }
@@ -2194,12 +2273,15 @@ impl Worker {
 
     /// Handles login (and soft-logout re-authentication) commands until one succeeds,
     /// starting with `first` if given (the browser's login started again by itself).
-    /// Returns the active session and any non-fatal warning notice (`None` means shut down).
+    /// Returns the active session and any non-fatal warning notice, or (after a start
+    /// that was `blocked`) the user's "Try again"; `None` means shut down. A start
+    /// blocked by a newer matrix-rat's session takes no login: it would set that aside.
     async fn wait_for_login(
         &mut self,
-        mut reauth: Option<(ReauthTarget, String, bool)>,
+        mut reauth: Option<(ReauthTarget, String, bool, Option<String>)>,
+        blocked: Option<Hold>,
         mut first: Option<MatrixCmd>,
-    ) -> Option<(session::ActiveSession, Option<String>)> {
+    ) -> Option<LoginNext> {
         let Worker {
             paths,
             options,
@@ -2218,6 +2300,16 @@ impl Worker {
                     options.search_history = enabled;
                     continue;
                 }
+                MatrixCmd::RetryRestore if blocked.is_some() => return Some(LoginNext::Retry),
+                MatrixCmd::LoginPassword { .. }
+                | MatrixCmd::LoginBrowser { .. }
+                | MatrixCmd::ReauthPassword { .. }
+                | MatrixCmd::ReauthBrowser
+                    if blocked == Some(Hold::Newer) =>
+                {
+                    let _ = events.send(MatrixEvent::LoginFailed(NEWER_NO_LOGIN.to_owned()));
+                    continue;
+                }
                 request @ (MatrixCmd::LoginPassword { .. }
                 | MatrixCmd::LoginBrowser { .. }
                 | MatrixCmd::ReauthPassword { .. }
@@ -2226,7 +2318,7 @@ impl Worker {
                 // login again goes, here only (its token no longer works, so the server
                 // cannot be told); then the login screen, as after any logout.
                 MatrixCmd::Logout => {
-                    if let Some((target, _, _)) = reauth.take() {
+                    if let Some((target, ..)) = reauth.take() {
                         session::clear(paths, Some(&target)).await;
                         keep_note_over_reload(auth::LOGGED_OUT_EXPIRED);
                         let _ = events.send(MatrixEvent::LoggedOut);
@@ -2238,6 +2330,7 @@ impl Worker {
                 }
                 // Anything else was meant for a session that has ended.
                 MatrixCmd::CancelLogin
+                | MatrixCmd::RetryRestore
                 | MatrixCmd::Recover { .. }
                 | MatrixCmd::OpenRoom { .. }
                 | MatrixCmd::CloseRoom
@@ -2349,7 +2442,9 @@ impl Worker {
                         Ok((s, None))
                     }
                     MatrixCmd::ReauthPassword { password } => {
-                        let Some((target, passphrase, in_keyring)) = reauth.as_ref() else {
+                        let Some((target, passphrase, in_keyring, keyring_profile)) =
+                            reauth.as_ref()
+                        else {
                             anyhow::bail!(
                                 "session is not awaiting re-authentication; please log in again"
                             );
@@ -2360,6 +2455,7 @@ impl Worker {
                             password,
                             passphrase,
                             *in_keyring,
+                            keyring_profile.as_deref(),
                             &login_options,
                         )
                         .await?;
@@ -2369,7 +2465,9 @@ impl Worker {
                         Ok((outcome.session, notice))
                     }
                     MatrixCmd::ReauthBrowser => {
-                        let Some((target, passphrase, in_keyring)) = reauth.as_ref() else {
+                        let Some((target, passphrase, in_keyring, keyring_profile)) =
+                            reauth.as_ref()
+                        else {
                             anyhow::bail!(
                                 "session is not awaiting re-authentication; please log in again"
                             );
@@ -2380,6 +2478,7 @@ impl Worker {
                             events,
                             passphrase,
                             *in_keyring,
+                            keyring_profile.as_deref(),
                             &login_options,
                         )
                         .await?;
@@ -2408,7 +2507,7 @@ impl Worker {
                 }
             };
             match result {
-                Some(Ok(ok)) => return Some(ok),
+                Some(Ok((active, notice))) => return Some(LoginNext::Session(active, notice)),
                 Some(Err(err)) => {
                     tracing::warn!(why = %crate::logsafe::kind_any(&err), "login failed");
                     let _ = events.send(MatrixEvent::LoginFailed(format!("{err:#}")));
@@ -2428,11 +2527,17 @@ impl Worker {
         let client = &active.client;
         let passphrase = active.passphrase.as_str();
         let in_keyring = active.in_keyring;
+        let keyring_profile = active.keyring_profile.as_deref();
         let user_id = client
             .user_id()
             .ok_or_else(|| anyhow!("logged in without a user id"))?
             .to_string();
-        self.emit(MatrixEvent::LoggedIn { user_id });
+        self.emit(MatrixEvent::LoggedIn {
+            user_id: user_id.clone(),
+        });
+        // What a logout would delete besides this session, for its confirmation.
+        let earlier = session::own_earlier_stores(&self.paths, &user_id).await;
+        self.emit(MatrixEvent::EarlierStores(earlier));
         if let Some(notice) = post_notice {
             self.emit(MatrixEvent::ActionFailed(notice));
         }
@@ -2454,29 +2559,37 @@ impl Worker {
         // that fails to start (an early return below) must not leave it running.
         let mut token_saver = rt::JoinSet::new();
         {
-            let mut changes = client.subscribe_to_session_changes();
-            let (paths, client, passphrase) =
-                (self.paths.clone(), client.clone(), passphrase.to_owned());
-            token_saver.spawn(async move {
-                use tokio::sync::broadcast::error::RecvError;
-                loop {
-                    match changes.recv().await {
-                        // Having missed news means tokens may have changed: save.
-                        Ok(SessionChange::TokensRefreshed) | Err(RecvError::Lagged(_)) => {
-                            if let Err(err) =
-                                session::save_tokens(&paths, &client, &passphrase, in_keyring)
-                            {
+            let changes = client.subscribe_to_session_changes();
+            let saving = TokenSave {
+                paths: self.paths.clone(),
+                client: client.clone(),
+                passphrase: zeroize::Zeroizing::new(passphrase.to_owned()),
+                in_keyring,
+                keyring_profile: keyring_profile.map(str::to_owned),
+            };
+            let events = self.events.clone();
+            token_saver.spawn(keep_tokens_saved(
+                changes,
+                move || {
+                    let saving = saving.clone();
+                    async move {
+                        match saving.save().await {
+                            Ok(()) => true,
+                            Err(err) => {
                                 tracing::error!(
                                     why = %crate::logsafe::kind_any(&err),
                                     "could not save refreshed tokens"
                                 );
+                                false
                             }
                         }
-                        Ok(SessionChange::UnknownToken { .. }) => {}
-                        Err(RecvError::Closed) => break,
                     }
-                }
-            });
+                },
+                move |saved| {
+                    let _ = events.send(MatrixEvent::SessionSaved(saved));
+                },
+                TOKENS_RETRY,
+            ));
         }
 
         // Without the SDK's offline mode: that starts the sync again the moment the server
@@ -3201,12 +3314,80 @@ impl Worker {
         // after the session was forgotten.
         while token_saver.join_next().await.is_some() {}
         // Once more on the way out, in case a refresh happened during the shutdown.
+        let saving = TokenSave {
+            paths: self.paths.clone(),
+            client: client.clone(),
+            passphrase: zeroize::Zeroizing::new(passphrase.to_owned()),
+            in_keyring,
+            keyring_profile: keyring_profile.map(str::to_owned),
+        };
         if matches!(end, SessionEnd::Shutdown)
-            && let Err(err) = session::save_tokens(&self.paths, client, passphrase, in_keyring)
+            && let Err(err) = saving.save().await
         {
             tracing::error!(why = %crate::logsafe::kind_any(&err), "could not save the session");
         }
         Ok(end)
+    }
+}
+
+/// How often a failed save of refreshed tokens is tried again.
+const TOKENS_RETRY: Duration = Duration::from_secs(30);
+
+/// Saves the session each time the SDK refreshed its tokens (`save` says whether it
+/// worked). A save that failed is tried again every `retry` until one works, and `tell`
+/// hears when it starts to fail (`false`) and when it works again (`true`), for the app
+/// to say so until then.
+/// What a save of the session's tokens needs.
+#[derive(Clone)]
+struct TokenSave {
+    paths: Paths,
+    client: matrix_sdk::Client,
+    passphrase: zeroize::Zeroizing<String>,
+    in_keyring: bool,
+    keyring_profile: Option<String>,
+}
+
+impl TokenSave {
+    /// Natively the session file is written whole and flushed to the disk, on the
+    /// blocking threads (`session::save_tokens`).
+    async fn save(self) -> Result<()> {
+        session::save_tokens(
+            &self.paths,
+            &self.client,
+            &self.passphrase,
+            self.in_keyring,
+            self.keyring_profile.as_deref(),
+        )
+        .await
+    }
+}
+
+async fn keep_tokens_saved<F: Future<Output = bool>>(
+    mut changes: tokio::sync::broadcast::Receiver<SessionChange>,
+    mut save: impl FnMut() -> F,
+    tell: impl Fn(bool),
+    retry: Duration,
+) {
+    use tokio::sync::broadcast::error::RecvError;
+    let mut unsaved = false;
+    loop {
+        let change = if unsaved {
+            // The time to try again is a reason to save as good as news.
+            rt::timeout(retry, changes.recv()).await.ok()
+        } else {
+            Some(changes.recv().await)
+        };
+        match change {
+            // Having missed news means tokens may have changed: save.
+            Some(Ok(SessionChange::TokensRefreshed) | Err(RecvError::Lagged(_))) | None => {}
+            Some(Ok(SessionChange::UnknownToken { .. })) => continue,
+            Some(Err(RecvError::Closed)) => break,
+        }
+        let saved = save().await;
+        if saved == unsaved {
+            unsaved = !saved;
+            tell(saved);
+        }
     }
 }
 
@@ -3915,6 +4096,7 @@ mod tests {
             client,
             passphrase: String::new(),
             in_keyring: false,
+            keyring_profile: None,
             target: ReauthTarget {
                 homeserver: String::new(),
                 user_id: String::new(),
@@ -4944,10 +5126,20 @@ mod tests {
             MatrixEvent::LoggedIn {
                 user_id: "@alice:example.org".into(),
             },
+            MatrixEvent::Blocked {
+                hold: Hold::Unreadable,
+                reason: failed.into(),
+            },
         ] {
             let text = format!("{event:?}");
             assert!(!text.contains("example.org"), "{text}");
         }
+        let blocked = MatrixEvent::Blocked {
+            hold: Hold::Keyring,
+            reason: failed.into(),
+        };
+        assert_eq!(format!("{blocked:?}"), "Blocked(Keyring)");
+        assert_eq!(format!("{:?}", MatrixCmd::RetryRestore), "RetryRestore");
         assert_eq!(
             MatrixEvent::ActionFailed(failed.into()).describe(),
             format!("ActionFailed({failed})")
@@ -5009,6 +5201,7 @@ mod tests {
                 text: zeroize::Zeroizing::new(format!("Recovery key: {KEY}")),
             }),
             MatrixCmd::Devices(DevicesCmd::DismissRecoveryHint),
+            MatrixCmd::Devices(DevicesCmd::KeyConfirmed),
         ];
         let outcomes = [
             RecoveryOutcome::Done {
@@ -5042,6 +5235,7 @@ mod tests {
                     result: Err("raw error detail".into()),
                 }),
                 MatrixEvent::Devices(DevicesEvent::RecoveryHint),
+                MatrixEvent::Devices(DevicesEvent::KeyUnconfirmed),
             ]);
         let mut text = String::new();
         for command in &commands {
@@ -5925,6 +6119,222 @@ mod tests {
         client.encryption().ed25519_key().await.unwrap_or_default()
     }
 
+    /// A failed save of refreshed tokens is said, and tried again on a timer until it
+    /// works (C3-10); a save that works is said once, and nothing more until the next
+    /// failure.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_token_save_is_said_and_tried_again_until_it_works() {
+        use std::sync::{Arc, Mutex};
+        let (news, changes) = tokio::sync::broadcast::channel(4);
+        // Taken from the end: fails twice, then works; later fails once, then works.
+        let results = Arc::new(Mutex::new(vec![true, false, true, false, false]));
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let saver = tokio::spawn(keep_tokens_saved(
+            changes,
+            {
+                let results = results.clone();
+                move || std::future::ready(results.lock().unwrap().pop().unwrap_or(true))
+            },
+            {
+                let told = told.clone();
+                move |saved| told.lock().unwrap().push(saved)
+            },
+            Duration::from_millis(20),
+        ));
+        let wait_for = |count: usize| {
+            let told = told.clone();
+            async move {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while told.lock().unwrap().len() < count {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("told in time");
+            }
+        };
+        news.send(SessionChange::TokensRefreshed).unwrap();
+        // Failed: said; tried again by itself, failed, tried again, worked: said.
+        wait_for(2).await;
+        assert_eq!(*told.lock().unwrap(), [false, true]);
+        assert_eq!(results.lock().unwrap().len(), 2, "three saves so far");
+        // Once saved, it waits for news; the next failure is said again.
+        news.send(SessionChange::TokensRefreshed).unwrap();
+        wait_for(4).await;
+        assert_eq!(*told.lock().unwrap(), [false, true, false, true]);
+        drop(news);
+        tokio::time::timeout(Duration::from_secs(5), saver)
+            .await
+            .expect("ends with its news")
+            .unwrap();
+        assert_eq!(
+            format!("{:?}", MatrixEvent::SessionSaved(false)),
+            "SessionSaved(false)"
+        );
+    }
+
+    /// A start that could not open the saved session tidies nothing away and waits:
+    /// "Try again" restores again, from the start; a login is refused only when a newer
+    /// matrix-rat wrote the session.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn try_again_after_a_blocked_start_restores_again() {
+        let root = std::env::temp_dir().join(format!("matrix-rat-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            log_dir: root.join("log"),
+            runtime_dir: root.join("run"),
+            profile: "retrytest".into(),
+        };
+        paths.create_dirs().unwrap();
+        std::fs::write(paths.session_file(), b"not a session").unwrap();
+        std::fs::create_dir_all(paths.store_dir()).unwrap();
+        std::fs::write(paths.store_dir().join("db"), b"keys").unwrap();
+
+        let (handle, mut events) =
+            spawn_with(paths.clone(), WorkerOptions::agent(SecretStoreMode::File));
+        let first = tokio::time::timeout(Duration::from_secs(10), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(
+                first,
+                MatrixEvent::Blocked {
+                    hold: Hold::Unusable,
+                    ..
+                }
+            ),
+            "{first:?}"
+        );
+        // Nothing was tidied away.
+        assert_eq!(
+            std::fs::read(paths.session_file()).unwrap(),
+            b"not a session"
+        );
+        assert_eq!(
+            std::fs::read(paths.store_dir().join("db")).unwrap(),
+            b"keys"
+        );
+        assert!(events.try_recv().is_err());
+
+        // Mended meanwhile (here: the damaged file moved away by hand): Try again.
+        std::fs::remove_file(paths.session_file()).unwrap();
+        handle.send(MatrixCmd::RetryRestore);
+        let again = tokio::time::timeout(Duration::from_secs(10), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(again, MatrixEvent::NeedLogin { .. }), "{again:?}");
+        // On a login screen that is not after a blocked start, it is nothing.
+        handle.send(MatrixCmd::RetryRestore);
+        handle.send(MatrixCmd::Shutdown);
+        while let Some(event) = events.recv().await {
+            assert!(
+                !matches!(
+                    event,
+                    MatrixEvent::NeedLogin { .. } | MatrixEvent::Blocked { .. }
+                ),
+                "{event:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A start blocked by a newer matrix-rat's profile takes no login of any kind (it
+    /// would set that profile aside): each says why, and nothing of the profile changes;
+    /// "Try again" still restores again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_profile_of_a_newer_matrix_rat_takes_no_login() {
+        let root = std::env::temp_dir().join(format!("matrix-rat-newer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            log_dir: root.join("log"),
+            runtime_dir: root.join("run"),
+            profile: "newertest".into(),
+        };
+        paths.create_dirs().unwrap();
+        let newer = r#"{"format":99,"since":"9.1.0"}"#;
+        std::fs::write(paths.data_dir.join("format"), newer).unwrap();
+        std::fs::write(paths.session_file(), b"a newer session").unwrap();
+        std::fs::create_dir_all(paths.store_dir()).unwrap();
+        std::fs::write(paths.store_dir().join("db"), b"keys").unwrap();
+
+        let (handle, mut events) =
+            spawn_with(paths.clone(), WorkerOptions::agent(SecretStoreMode::File));
+        let first = tokio::time::timeout(Duration::from_secs(10), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(
+                first,
+                MatrixEvent::Blocked {
+                    hold: Hold::Newer,
+                    ..
+                }
+            ),
+            "{first:?}"
+        );
+        for login in [
+            MatrixCmd::LoginPassword {
+                homeserver: "http://127.0.0.1:9".to_owned(),
+                username: "alice".to_owned(),
+                password: Secret::new("alicepass".to_owned()),
+            },
+            MatrixCmd::LoginBrowser {
+                homeserver: "http://127.0.0.1:9".to_owned(),
+            },
+        ] {
+            handle.send(login);
+            let answer = tokio::time::timeout(Duration::from_secs(10), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let MatrixEvent::LoginFailed(why) = answer else {
+                panic!("a login was taken: {answer:?}");
+            };
+            assert_eq!(why, NEWER_NO_LOGIN);
+            assert!(events.try_recv().is_err());
+        }
+        // Nothing of the profile changed.
+        assert_eq!(
+            std::fs::read_to_string(paths.data_dir.join("format")).unwrap(),
+            newer
+        );
+        assert_eq!(
+            std::fs::read(paths.session_file()).unwrap(),
+            b"a newer session"
+        );
+        assert_eq!(
+            std::fs::read(paths.store_dir().join("db")).unwrap(),
+            b"keys"
+        );
+        let entries = std::fs::read_dir(&paths.data_dir).unwrap().count();
+        handle.send(MatrixCmd::RetryRestore);
+        let again = tokio::time::timeout(Duration::from_secs(10), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(
+                again,
+                MatrixEvent::Blocked {
+                    hold: Hold::Newer,
+                    ..
+                }
+            ),
+            "{again:?}"
+        );
+        assert_eq!(std::fs::read_dir(&paths.data_dir).unwrap().count(), entries);
+        handle.send(MatrixCmd::Shutdown);
+        while events.recv().await.is_some() {}
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// The sync keeps failing in the app (on an iPhone, 2026-12-03, the event cache held what
     /// its store never got; here the server sends what the app cannot read). The SDK's
     /// offline mode started the sync again at once each time, about once a second, and the
@@ -6136,7 +6546,7 @@ mod tests {
         assert_eq!(reauth_target.user_id, "@alice:localhost");
         assert_eq!(reauth_target.device_id, "SOFTDEV1");
         assert!(paths.store_dir().exists());
-        assert!(!paths.data_dir.join("store.previous").exists());
+        assert!(!paths.data_dir.join("store.previous.1").exists());
 
         // Shutdown before inspecting the encrypted store directly so SQLite locks close,
         // then start a fresh worker to also verify soft_logout survives restart.
@@ -6174,7 +6584,7 @@ mod tests {
         })
         .await
         .expect("timed out waiting for re-auth sync");
-        assert!(!paths.data_dir.join("store.previous").exists());
+        assert!(!paths.data_dir.join("store.previous.1").exists());
 
         // Shutdown and verify the encrypted Olm identity key survived intact.
         handle.send(MatrixCmd::Shutdown);
@@ -6188,8 +6598,8 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn worker_hard_logout_deletes_session_and_device_mismatch_starts_fresh() {
-        // Part 1: hard logout (soft_logout = false) forgets session.json and emits NeedLogin.
+    async fn worker_hard_logout_ends_the_session_and_device_mismatch_sets_the_store_aside() {
+        // Part 1: hard logout (soft_logout = false) marks session.json ended and emits NeedLogin.
         let server = MockMatrixServer::start(false).await;
         let root = std::env::temp_dir().join(format!("matrix-rat-hard-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -6242,7 +6652,12 @@ mod tests {
         })
         .await
         .unwrap();
-        assert!(!paths.session_file().exists());
+        // The session file stays, marked ended, with the passphrase of the store it
+        // opens: the next login sets both aside together.
+        let ended: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(paths.session_file()).unwrap()).unwrap();
+        assert_eq!(ended["auth"]["kind"], "ended");
+        assert!(ended["passphrase"].as_str().is_some_and(|p| !p.is_empty()));
         handle.send(MatrixCmd::Shutdown);
         while events.recv().await.is_some() {}
         let _ = std::fs::remove_dir_all(&root);
@@ -6311,7 +6726,13 @@ mod tests {
         })
         .await
         .unwrap();
-        assert!(paths2.data_dir.join("store.previous").exists());
+        assert!(paths2.data_dir.join("store.previous.1/store").exists());
+        assert!(
+            paths2
+                .data_dir
+                .join("store.previous.1/session.json")
+                .exists()
+        );
         handle2.send(MatrixCmd::Shutdown);
         while events2.recv().await.is_some() {}
         let _ = std::fs::remove_dir_all(&root2);
@@ -6386,13 +6807,14 @@ mod tests {
 
         // Server invalidates the old access token via /logout and we record soft-logout state.
         active.client.logout().await.unwrap();
-        session::mark_soft_logout(&paths, &active).unwrap();
+        session::mark_soft_logout(&paths, &active).await.unwrap();
         drop(active);
 
         let session::RestoreOutcome::NeedReauth {
             target,
             passphrase,
             in_keyring,
+            keyring_profile,
             ..
         } = session::restore(&paths, &WorkerOptions::agent(SecretStoreMode::File)).await
         else {
@@ -6406,13 +6828,14 @@ mod tests {
             &password,
             &passphrase,
             in_keyring,
+            keyring_profile.as_deref(),
             &WorkerOptions::agent(SecretStoreMode::File),
         )
         .await
         .unwrap();
         assert!(reauth.kept_device);
         assert_eq!(reauth.session.target.device_id, orig_device);
-        assert!(!paths.data_dir.join("store.previous").exists());
+        assert!(!paths.data_dir.join("store.previous.1").exists());
         let reauth_key = reauth
             .session
             .client

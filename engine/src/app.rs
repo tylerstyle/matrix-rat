@@ -303,6 +303,21 @@ pub enum UpdateBanner {
     SyncReload,
 }
 
+/// What the logout's confirmation says it loses (`App::logout_losses`).
+const LOGOUT_UNSENT: &str = "Some messages are not sent yet: logging out drops them.";
+const LOGOUT_NO_BACKUP: &str = "Key backup is not on: encrypted messages read here may not \
+     open again after logging out.";
+const LOGOUT_EARLIER_STORE: &str = "Logging out also deletes the store kept here from an \
+     earlier login of this account, with its keys.";
+const LOGOUT_UNSENT_NO_BACKUP: &str = "Some messages are not sent yet, and key backup is not \
+     on: logging out drops them, and encrypted messages read here may not open again.";
+
+/// The status line's note while the session's refreshed tokens are not saved.
+const SESSION_UNSAVED: &str = "session not saved: trying again";
+/// What a toast says when that starts.
+const SESSION_UNSAVED_LONG: &str = "Could not save the session here. matrix-rat tries again \
+     every 30 seconds; until it works, the next start may ask you to log in again.";
+
 /// Whether a room (by its id) is the one sought: `App::set_startup_room`.
 pub type RoomTest = Box<dyn Fn(&str) -> bool>;
 
@@ -605,6 +620,12 @@ pub struct App {
     pub(crate) crash_note: Option<crate::crash::CrashNote>,
     /// User dismissed the crash-note status pill for this session while keeping the note file.
     pub(crate) crash_pill_hidden: bool,
+    /// The worker could not save the session's refreshed tokens and tries again: said in
+    /// the status line until a save works ([`MatrixEvent::SessionSaved`]).
+    pub(crate) session_unsaved: bool,
+    /// How many stores set aside at earlier logins of this account are kept here: a
+    /// logout deletes them, and its confirmation says so ([`MatrixEvent::EarlierStores`]).
+    pub(crate) earlier_stores: usize,
     /// Bounded queue of `(request_id, active text target)` pairs recorded when async
     /// `OsRequest::ReadClipboard { id }` calls were issued, so late or out-of-order
     /// clipboard reads are matched by ID, never mis-paired after a dropped/hung read,
@@ -929,6 +950,8 @@ impl std::fmt::Debug for App {
             .field("update_banner", &self.update_banner)
             .field("page_note", &self.page_note.is_some())
             .field("crash_note", &self.crash_note.is_some())
+            .field("session_unsaved", &self.session_unsaved)
+            .field("earlier_stores", &self.earlier_stores)
             .field("notify_mode", &self.notify_mode)
             .field("notify_auto", &self.notify_auto)
             .field("notification_permission", &self.notification_permission)
@@ -1179,6 +1202,8 @@ impl App {
             page_note: None,
             crash_note: None,
             crash_pill_hidden: false,
+            session_unsaved: false,
+            earlier_stores: 0,
             pending_pastes: std::collections::VecDeque::new(),
             next_paste_id: 1,
             rooms,
@@ -1658,6 +1683,16 @@ impl App {
     /// Whether a persistent browser page note is already set.
     pub fn has_page_note(&self) -> bool {
         self.page_note.is_some()
+    }
+
+    /// What the status line says for as long as it holds: an unsaved session first
+    /// (a restart could ask to log in again), else the page's note.
+    pub(crate) fn status_note(&self) -> Option<&'static str> {
+        if self.session_unsaved {
+            Some(SESSION_UNSAVED)
+        } else {
+            self.page_note
+        }
     }
 
     /// The Reload pill: in the browser, takes the offered update, or loads the page anew
@@ -2857,6 +2892,68 @@ impl App {
         }
     }
 
+    /// What the "Log out" of the login screen (of a session to log in to again) says:
+    /// what it loses, and the stores of earlier logins it deletes too.
+    pub(crate) fn logout_offer(&self) -> String {
+        let offer = LoginForm::LOGOUT_OFFER;
+        match self.earlier_stores_lost() {
+            Some(earlier) => format!("{offer} {earlier}"),
+            None => offer.to_owned(),
+        }
+    }
+
+    /// What a logout also deletes: the stores set aside at earlier logins of the
+    /// account ([`MatrixEvent::EarlierStores`]), if any.
+    pub(crate) fn earlier_stores_lost(&self) -> Option<String> {
+        match self.earlier_stores {
+            0 => None,
+            1 => Some(LOGOUT_EARLIER_STORE.to_owned()),
+            count => Some(format!(
+                "Logging out also deletes the {count} stores kept here from earlier logins \
+                 of this account, with their keys."
+            )),
+        }
+    }
+
+    /// What a logout loses that the user may not know of, for its confirmation:
+    /// messages not sent yet (or a change to one, or a file on its way), where key
+    /// backup is known not to be on, the keys of what can be read here, and the stores
+    /// set aside at earlier logins of the account. None when it loses only what the
+    /// setting's hint says.
+    pub(crate) fn logout_losses(&self) -> Option<String> {
+        let waiting = |messages: &[crate::model::Message]| {
+            messages
+                .iter()
+                .any(|message| message.state == SendState::Sending || message.failed_any())
+        };
+        // A room whose thread is open keeps its own messages beside the thread's.
+        let unsent = self.sends_out()
+            || self.rooms.iter().any(|room| waiting(&room.messages))
+            || self
+                .threads
+                .open
+                .as_ref()
+                .is_some_and(|view| waiting(view.room_messages()));
+        let no_backup = self.verify.security.is_some_and(|security| {
+            !matches!(
+                security.backup,
+                crate::matrix::BackupStatus::Enabled | crate::matrix::BackupStatus::Downloading
+            )
+        });
+        let lost = match (unsent, no_backup) {
+            (false, false) => None,
+            (true, false) => Some(LOGOUT_UNSENT),
+            (false, true) => Some(LOGOUT_NO_BACKUP),
+            (true, true) => Some(LOGOUT_UNSENT_NO_BACKUP),
+        };
+        match (lost, self.earlier_stores_lost()) {
+            (None, None) => None,
+            (Some(lost), None) => Some(lost.to_owned()),
+            (None, Some(earlier)) => Some(earlier),
+            (Some(lost), Some(earlier)) => Some(format!("{lost} {earlier}")),
+        }
+    }
+
     /// The user logs out: what the account kept in the storage goes, with everything
     /// set aside or half written for it. The saved messages name its rooms and
     /// messages; the kept notes are message text in plain form. Done the moment the
@@ -3137,6 +3234,8 @@ impl App {
         self.user_id = None;
         self.recovery_prompted = false;
         self.recovery_due = false;
+        self.session_unsaved = false;
+        self.earlier_stores = 0;
         self.verify = Default::default();
         self.logged_out = true;
         self.spaces.clear();
@@ -5008,6 +5107,7 @@ impl App {
             Action::LoginSubmit => self.submit_login(false),
             Action::LoginBrowser => self.submit_login(true),
             Action::LoginLogout => self.logout_from_login(),
+            Action::LoginRetry => self.retry_restore(),
             Action::RecoverySubmit => self.submit_recovery(),
             Action::CloseModal => self.close_modal(),
             Action::OpenSettings => {
@@ -5241,6 +5341,20 @@ impl App {
         self.forget_what_the_account_kept();
     }
 
+    /// "Try again" after a start that could not open the saved session: the worker
+    /// restores it again (and says again what is in the way, if something still is).
+    fn retry_restore(&mut self) {
+        let Some(Modal::Login(form)) = &mut self.modal else {
+            return;
+        };
+        if form.busy.is_some() || !form.can_try_again() {
+            return;
+        }
+        form.error = None;
+        form.busy = Some(LoginForm::TRYING_AGAIN.to_owned());
+        self.send_matrix(MatrixCmd::RetryRestore);
+    }
+
     fn submit_recovery(&mut self) {
         let Some(Modal::Recovery(form)) = &mut self.modal else {
             return;
@@ -5265,6 +5379,9 @@ impl App {
     /// the offer back).
     fn close_modal(&mut self) {
         match &mut self.modal {
+            // Opening the saved session again cannot be stopped (the worker is not
+            // waiting for a login then): what comes of it replaces the form.
+            Some(Modal::Login(form)) if form.retrying() => {}
             Some(Modal::Login(form)) => {
                 if form.busy.take().is_some() {
                     form.browser_url = None;
@@ -5433,6 +5550,7 @@ impl App {
                     KeyCode::Tab | KeyCode::Down => form.next(),
                     KeyCode::BackTab | KeyCode::Up => form.previous(),
                     KeyCode::Enter => match form.focus {
+                        LoginForm::TRY_AGAIN_BUTTON => self.retry_restore(),
                         LoginForm::BROWSER_BUTTON => self.submit_login(true),
                         LoginForm::PASSWORD_BUTTON => self.submit_login(false),
                         LoginForm::LOGOUT_BUTTON => self.logout_from_login(),
@@ -5642,6 +5760,14 @@ impl App {
                 let form = LoginForm::new(reason).browser_login(self.browser_login);
                 self.open_modal(Modal::Login(form));
             }
+            MatrixEvent::Blocked { hold, reason } => {
+                // Not the session's end: what it keeps here (the notes on disk, push)
+                // stays for when it opens again.
+                self.composer.set_selection(None);
+                self.reset_session();
+                let form = LoginForm::blocked(hold, reason).browser_login(self.browser_login);
+                self.open_modal(Modal::Login(form));
+            }
             MatrixEvent::NeedReauth { target, reason } => {
                 // Soft logout: keep notes.json on disk until reauth, as with saved.json.
                 self.composer.set_selection(None);
@@ -5668,6 +5794,13 @@ impl App {
                     form.browser_url = None;
                     form.error = Some(error);
                 }
+            }
+            MatrixEvent::EarlierStores(count) => self.earlier_stores = count,
+            MatrixEvent::SessionSaved(saved) => {
+                if !saved && !self.session_unsaved {
+                    self.show_toast(SESSION_UNSAVED_LONG);
+                }
+                self.session_unsaved = !saved;
             }
             // In the browser the page goes there itself, and comes back with the
             // answer: its address is not shown (it holds the login's state). Only while

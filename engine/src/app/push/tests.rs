@@ -639,6 +639,25 @@ fn logging_out_drops_the_subscription_and_switches_the_setting_off() {
 }
 
 #[test]
+fn a_start_that_could_not_open_the_session_keeps_push_on() {
+    // A locked keyring (or a store that cannot be read just now) is not the session's
+    // end: its device and its subscription stay, and so does the setting.
+    let config = Config::parse("push_when_closed = true").unwrap();
+    let (mut app, storage, _commands) = offered_session(&config, NotificationPermission::Granted);
+    app.take_os_requests();
+    app.on_matrix(MatrixEvent::Blocked {
+        hold: crate::matrix::Hold::Keyring,
+        reason: "System keyring is locked.".into(),
+    });
+    assert!(stored(&storage));
+    assert!(
+        !os_push(&mut app)
+            .iter()
+            .any(|asked| matches!(asked, OsRequest::PushUnsubscribe { .. }))
+    );
+}
+
+#[test]
 fn the_palette_offers_the_row_greyed_with_the_reason_or_with_its_value() {
     let (app, _storage, _commands) = {
         let (mut app, storage, mut commands) = browser(&Config::default());

@@ -54,7 +54,10 @@ fn snapshot_of(event: &MatrixEvent) -> Option<Snapshot<'_>> {
         MatrixEvent::Typing { generation, .. } => Some(Snapshot::Typing(*generation)),
         MatrixEvent::DetachedNew { generation, .. } => Some(Snapshot::DetachedNew(*generation)),
         MatrixEvent::NeedLogin { .. }
+        | MatrixEvent::Blocked { .. }
         | MatrixEvent::LoginFailed(_)
+        | MatrixEvent::SessionSaved(_)
+        | MatrixEvent::EarlierStores(_)
         | MatrixEvent::BrowserLoginUrl(_)
         | MatrixEvent::BrowserLoginBack { .. }
         | MatrixEvent::LoggedIn { .. }
@@ -151,6 +154,7 @@ impl HeldEvents {
         matches!(
             event,
             MatrixEvent::NeedLogin { .. }
+                | MatrixEvent::Blocked { .. }
                 | MatrixEvent::NeedReauth { .. }
                 | MatrixEvent::LoggedIn { .. }
                 | MatrixEvent::LoggedOut

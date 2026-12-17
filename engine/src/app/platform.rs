@@ -1472,6 +1472,38 @@ fn a_login_by_the_browser_that_came_back_fills_the_login_screen() {
     assert!(form.busy.is_some());
 }
 
+/// The "Log out" of the re-authenticate form deletes the stores kept from earlier
+/// logins of the account too (the worker counts them right after the form's event): its
+/// offer says so, as the settings' logout does.
+#[test]
+fn the_reauth_form_s_logout_offer_names_the_earlier_stores() {
+    use crate::matrix::{MatrixEvent, ReauthKind, ReauthTarget};
+    let mut app = App::demo();
+    let (handle, _commands) = MatrixHandle::for_test();
+    app.matrix = Some(handle);
+    app.on_matrix(MatrixEvent::NeedReauth {
+        target: ReauthTarget {
+            homeserver: "https://matrix.example.org".to_owned(),
+            user_id: "@me:example.org".to_owned(),
+            device_id: "DEVICE".to_owned(),
+            kind: ReauthKind::Password,
+            client_id: None,
+        },
+        reason: "Log in again.".to_owned(),
+    });
+    assert_eq!(app.logout_offer(), LoginForm::LOGOUT_OFFER);
+    app.on_matrix(MatrixEvent::EarlierStores(2));
+    key(&mut app, KeyCode::Esc);
+    let (_, screen) = render(&mut app, 100, 30);
+    assert!(screen.contains("Log out here?"), "{screen}");
+    let offer = app.logout_offer();
+    assert!(offer.starts_with(LoginForm::LOGOUT_OFFER), "{offer}");
+    assert!(
+        offer.ends_with("also deletes the 2 stores kept here from earlier logins of this account, with their keys."),
+        "{offer}"
+    );
+}
+
 /// The re-authenticate form is no dead end: "Log out" logs out of the session waiting
 /// for a login again, in the browser and in the terminal. Esc shows what it loses, and
 /// never moves the focus: logging out is an act of its own (Tab to it and Enter, or a
@@ -2408,4 +2440,156 @@ fn the_browsers_key_bindings_editor_names_no_mpv() {
         "{shown}"
     );
     assert!(!shown.contains("mpv"), "{shown}");
+}
+
+/// A start that could not open the saved session (a locked keyring, say) is not its
+/// end: the login screen offers "Try again" first, with the focus on it, and says that
+/// a login makes a new device. Enter, or a tap on it, has the worker restore again.
+#[test]
+fn a_blocked_start_offers_try_again_first_and_says_a_login_makes_a_new_device() {
+    use crate::matrix::{Hold, MatrixCmd, MatrixEvent};
+    for platform in [Platform::Terminal, Platform::Browser] {
+        let mut app = App::demo();
+        app.set_platform(platform);
+        let (handle, mut commands) = MatrixHandle::for_test();
+        app.matrix = Some(handle);
+        app.on_matrix(MatrixEvent::Blocked {
+            hold: Hold::Keyring,
+            reason: "System keyring is locked: no unlock. Unlock it, then try again.".into(),
+        });
+        let Some(Modal::Login(form)) = &app.modal else {
+            panic!("no login screen");
+        };
+        assert_eq!(form.focus, LoginForm::TRY_AGAIN_BUTTON);
+        let (_, screen) = render(&mut app, 80, 24);
+        assert!(screen.contains("Try again"), "{screen}");
+        assert!(screen.contains("Unlock it"), "{screen}");
+        assert!(screen.contains("new device"), "{screen}");
+        // A login is still there, after it.
+        assert!(screen.contains("Username"), "{screen}");
+        assert!(app.hits.rect_of(HitId::Do(Action::LoginRetry)).is_some());
+        key(&mut app, KeyCode::Enter);
+        assert!(matches!(commands.try_recv(), Ok(MatrixCmd::RetryRestore)));
+        let Some(Modal::Login(form)) = &app.modal else {
+            panic!("no login screen");
+        };
+        assert_eq!(form.busy.as_deref(), Some("Trying again…"));
+        // Once more is nothing while it runs.
+        app.perform(Action::LoginRetry);
+        assert!(commands.try_recv().is_err());
+        // Nor does Esc stop it, nor say it would: what comes of it replaces the form.
+        let (_, screen) = render(&mut app, 80, 24);
+        assert!(!screen.contains("Esc cancel"), "{screen}");
+        key(&mut app, KeyCode::Esc);
+        assert!(commands.try_recv().is_err());
+        let Some(Modal::Login(form)) = &app.modal else {
+            panic!("no login screen");
+        };
+        assert!(form.retrying());
+        // Tab reaches the login after it, and back.
+        app.on_matrix(MatrixEvent::Blocked {
+            hold: Hold::Unreadable,
+            reason: "Could not open local encrypted store.".into(),
+        });
+        key(&mut app, KeyCode::Tab);
+        let Some(Modal::Login(form)) = &app.modal else {
+            panic!("no login screen");
+        };
+        assert_eq!(form.focus, 0);
+    }
+    // A login screen that is not after a blocked start has no "Try again".
+    let mut app = App::demo();
+    let (handle, mut commands) = MatrixHandle::for_test();
+    app.matrix = Some(handle);
+    app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+    let (_, screen) = render(&mut app, 80, 24);
+    assert!(!screen.contains("Try again"), "{screen}");
+    app.perform(Action::LoginRetry);
+    assert!(commands.try_recv().is_err());
+}
+
+/// The login screen after a blocked start on a narrow phone: the button that does not
+/// fit after "Try again" and "Log in" goes under them, whole; on a short screen the
+/// login by the browser is shown while it has the focus, never focused unseen.
+#[test]
+fn a_blocked_start_shows_every_button_whole_and_each_one_focused() {
+    use crate::matrix::{Hold, MatrixEvent};
+    let mut app = App::demo();
+    let (handle, _commands) = MatrixHandle::for_test();
+    app.matrix = Some(handle);
+    app.on_matrix(MatrixEvent::Blocked {
+        hold: Hold::Unreadable,
+        reason: "Could not open local encrypted store.".into(),
+    });
+    let (_, screen) = render(&mut app, 40, 30);
+    let retry = app.hits.rect_of(HitId::Do(Action::LoginRetry)).unwrap();
+    let login = app.hits.rect_of(HitId::Do(Action::LoginSubmit)).unwrap();
+    let browser = app.hits.rect_of(HitId::Do(Action::LoginBrowser)).unwrap();
+    assert_eq!(login.y, retry.y, "{screen}");
+    assert!(browser.y > retry.y, "{screen}");
+    assert_eq!(usize::from(browser.width), " Log in with browser ".len());
+    assert!(screen.contains("Log in with browser"), "{screen}");
+    // Short: Tab through every button; the focused one is always drawn.
+    for _ in 0..8 {
+        key(&mut app, KeyCode::Tab);
+        let Some(Modal::Login(form)) = &app.modal else {
+            panic!("no login screen");
+        };
+        let focus = form.focus;
+        render(&mut app, 60, 10);
+        let shown = match focus {
+            LoginForm::TRY_AGAIN_BUTTON => app.hits.rect_of(HitId::Do(Action::LoginRetry)),
+            LoginForm::PASSWORD_BUTTON => app.hits.rect_of(HitId::Do(Action::LoginSubmit)),
+            LoginForm::BROWSER_BUTTON => app.hits.rect_of(HitId::Do(Action::LoginBrowser)),
+            field => app.hits.rect_of(HitId::Field(field)),
+        };
+        assert!(shown.is_some(), "the focus {focus} is not shown");
+    }
+}
+
+/// A profile a newer matrix-rat wrote: no login is offered (it would set that session
+/// aside), only "Try again", and what to start instead.
+#[test]
+fn a_profile_of_a_newer_matrix_rat_offers_no_login() {
+    use crate::matrix::{Hold, MatrixCmd, MatrixEvent};
+    let mut app = App::demo();
+    let (handle, mut commands) = MatrixHandle::for_test();
+    app.matrix = Some(handle);
+    app.on_matrix(MatrixEvent::Blocked {
+        hold: Hold::Newer,
+        reason: "This profile was last used by matrix-rat 9.0.0.".into(),
+    });
+    let (_, screen) = render(&mut app, 80, 24);
+    assert!(screen.contains("Try again"), "{screen}");
+    assert!(screen.contains("at least as new"), "{screen}");
+    assert!(!screen.contains("Username"), "{screen}");
+    assert!(!screen.contains("Log in with browser"), "{screen}");
+    assert!(app.hits.rect_of(HitId::Do(Action::LoginSubmit)).is_none());
+    for step in [KeyCode::Tab, KeyCode::BackTab] {
+        key(&mut app, step);
+        let Some(Modal::Login(form)) = &app.modal else {
+            panic!("no login screen");
+        };
+        assert_eq!(form.focus, LoginForm::TRY_AGAIN_BUTTON);
+    }
+    app.perform(Action::LoginSubmit);
+    app.perform(Action::LoginBrowser);
+    assert!(commands.try_recv().is_err());
+    key(&mut app, KeyCode::Enter);
+    assert!(matches!(commands.try_recv(), Ok(MatrixCmd::RetryRestore)));
+    // Small screens too.
+    app.on_matrix(MatrixEvent::Blocked {
+        hold: Hold::Newer,
+        reason: "This profile was last used by matrix-rat 9.0.0.".into(),
+    });
+    let (_, screen) = render(&mut app, 41, 8);
+    assert!(screen.contains("Try again"), "{screen}");
+    // Where a login by the browser cannot be offered, why is not said: there is none.
+    app.set_browser_login_offered(false);
+    app.on_matrix(MatrixEvent::Blocked {
+        hold: Hold::Newer,
+        reason: "This profile was last used by matrix-rat 9.0.0.".into(),
+    });
+    let (_, screen) = render(&mut app, 80, 24);
+    assert!(!screen.contains("needs this page on https"), "{screen}");
 }

@@ -5655,6 +5655,97 @@ mod tests {
         assert!(!screen.contains("Sync keeps failing"), "{screen}");
     }
 
+    /// A failed save of the session's refreshed tokens is said in a toast and then in
+    /// the status line, in the terminal and in the browser, until a save works (C3-10).
+    #[test]
+    fn an_unsaved_session_is_said_in_the_status_line_until_it_is_saved() {
+        use crate::matrix::MatrixEvent;
+        use crate::platform::Platform;
+        for platform in [Platform::Terminal, Platform::Browser] {
+            let mut app = App::demo();
+            app.set_platform(platform);
+            app.on_matrix(MatrixEvent::SessionSaved(false));
+            let toast = app.toast.as_ref().map(|(text, _)| text.clone());
+            assert!(
+                toast
+                    .as_deref()
+                    .is_some_and(|text| text.contains("tries again")),
+                "{toast:?}"
+            );
+            app.toast = None;
+            let screen = render(&mut app, 100, 30);
+            assert!(
+                screen
+                    .lines()
+                    .last()
+                    .unwrap()
+                    .contains("session not saved: trying again"),
+                "{platform:?}\n{screen}"
+            );
+            // Still failing: no new toast.
+            app.on_matrix(MatrixEvent::SessionSaved(false));
+            assert!(app.toast.is_none());
+            // Saved after all: the note goes.
+            app.on_matrix(MatrixEvent::SessionSaved(true));
+            let screen = render(&mut app, 100, 30);
+            assert!(!screen.contains("session not saved"), "{screen}");
+        }
+    }
+
+    /// The unsaved-session note and the crash item of an earlier run share the status
+    /// line: both are shown where there is room, and in the browser's narrow row, which
+    /// wraps onto a second line, neither pushes the other out. On a narrow terminal the
+    /// note stays whole; the crash item is the terminal's lowest-priority item and may
+    /// give way there, as it does beside any other notice.
+    #[test]
+    fn an_unsaved_session_and_a_crash_item_are_both_in_the_status_line() {
+        use crate::matrix::MatrixEvent;
+        use crate::platform::Platform;
+        let note = crate::crash::format_note(
+            Platform::Terminal,
+            crate::crash::CrashPart::Ui,
+            Some("717c556 (release)"),
+            Some("x86_64-unknown-linux-gnu"),
+            Some("engine/src/ui/timeline.rs"),
+            Some(412),
+            Some(1_797_430_925),
+        );
+        // The status rows at the bottom, as one line of single spaces, so a word
+        // wrapped onto the second row still reads on.
+        let status_rows = |screen: &str| {
+            let rows: Vec<&str> = screen.lines().collect();
+            rows[rows.len().saturating_sub(2)..]
+                .join(" ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        for (platform, width, crash_shown) in [
+            (Platform::Terminal, 200, true),
+            (Platform::Terminal, 40, false),
+            (Platform::Browser, 200, true),
+            (Platform::Browser, 50, true),
+        ] {
+            let mut app = App::demo();
+            app.set_platform(platform);
+            app.set_crash_note(Some(note.clone()));
+            app.on_matrix(MatrixEvent::SessionSaved(false));
+            app.toast = None;
+            let screen = render(&mut app, width, 30);
+            let rows = status_rows(&screen);
+            assert!(
+                rows.contains("session not saved: trying again"),
+                "{platform:?} {width}\n{screen}"
+            );
+            if crash_shown {
+                assert!(
+                    rows.contains("rashed View"),
+                    "{platform:?} {width}\n{screen}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn status_line_update_banner_page_note_and_palette_reload() {
         use crate::app::{OsRequest, UpdateBanner};

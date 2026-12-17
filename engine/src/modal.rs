@@ -4,7 +4,7 @@ use emojis::Emoji;
 
 use crate::emoji;
 use crate::lineedit::LineEdit;
-use crate::matrix::{CustomEmoji, EmoteCatalog, ReauthKind, ReauthTarget, StickerItem};
+use crate::matrix::{CustomEmoji, EmoteCatalog, Hold, ReauthKind, ReauthTarget, StickerItem};
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct ReauthInfo {
@@ -28,7 +28,8 @@ pub struct LoginForm {
     pub username: LineEdit,
     pub password: LineEdit,
     /// 0–2 are the text fields, 3 and 4 the two login buttons, 5 "Log out" (on the
-    /// re-authenticate form only).
+    /// re-authenticate form only), 6 "Try again" (after a start that could not open the
+    /// saved session only).
     pub focus: usize,
     /// A progress message while a login is running; input is locked meanwhile.
     pub busy: Option<String>,
@@ -46,6 +47,9 @@ pub struct LoginForm {
     /// Present after a soft logout: homeserver and user are fixed so logging in again
     /// preserves the device and local encrypted store.
     pub reauth: Option<ReauthInfo>,
+    /// After a start that could not open the saved session: why. "Try again" comes
+    /// first; a login makes a new device (and none is offered for [`Hold::Newer`]).
+    pub blocked: Option<Hold>,
 }
 
 impl Default for LoginForm {
@@ -62,6 +66,7 @@ impl Default for LoginForm {
             logout_offered: false,
             no_browser: None,
             reauth: None,
+            blocked: None,
         }
     }
 }
@@ -71,7 +76,15 @@ impl LoginForm {
     pub const PASSWORD_BUTTON: usize = 3;
     pub const BROWSER_BUTTON: usize = 4;
     pub const LOGOUT_BUTTON: usize = 5;
-    const SLOTS: usize = 6;
+    pub const TRY_AGAIN_BUTTON: usize = 6;
+    const SLOTS: usize = 7;
+
+    /// What the form says under why a start could not open the saved session.
+    pub const BLOCKED_NOTE: &str = "Try again once that is mended. Logging in instead \
+         makes this a new device: the old store is set aside with its keys, not deleted.";
+    /// The same, when a newer matrix-rat wrote the saved session: no login is offered.
+    pub const NEWER_NOTE: &str = "Start a matrix-rat that is at least as new as the one \
+         that last used this profile. This one changes nothing here.";
 
     /// What the form says while "Log out" is offered: what it loses.
     pub const LOGOUT_OFFER: &str = "Log out here? It deletes this device's keys and the \
@@ -84,6 +97,43 @@ impl LoginForm {
             error,
             ..Self::default()
         }
+    }
+
+    /// After a start that could not open the saved session (`reason` says why): "Try
+    /// again" has the focus.
+    pub fn blocked(hold: Hold, reason: String) -> Self {
+        let note = if hold == Hold::Newer {
+            Self::NEWER_NOTE
+        } else {
+            Self::BLOCKED_NOTE
+        };
+        Self {
+            homeserver: LineEdit::from("matrix.org"),
+            focus: Self::TRY_AGAIN_BUTTON,
+            error: Some(reason),
+            note: Some(note.to_owned()),
+            blocked: Some(hold),
+            ..Self::default()
+        }
+    }
+
+    /// Whether the form offers "Try again".
+    pub fn can_try_again(&self) -> bool {
+        self.blocked.is_some()
+    }
+
+    /// What the form says while the saved session is opened again ("Try again").
+    pub const TRYING_AGAIN: &str = "Trying again…";
+
+    /// Whether the saved session is being opened again: that cannot be stopped, and
+    /// what comes of it replaces the form.
+    pub fn retrying(&self) -> bool {
+        self.busy.as_deref() == Some(Self::TRYING_AGAIN)
+    }
+
+    /// Whether the form offers a login at all: not on a profile a newer matrix-rat wrote.
+    pub fn offers_login(&self) -> bool {
+        self.blocked != Some(Hold::Newer)
     }
 
     pub fn reauth(target: ReauthTarget, note: String) -> Self {
@@ -107,6 +157,7 @@ impl LoginForm {
                 device_id: target.device_id,
                 kind: target.kind,
             }),
+            blocked: None,
         }
     }
 
@@ -132,17 +183,19 @@ impl LoginForm {
     }
 
     pub fn allows_password(&self) -> bool {
-        matches!(
-            &self.reauth,
-            None | Some(ReauthInfo {
-                kind: ReauthKind::Password,
-                ..
-            })
-        )
+        self.offers_login()
+            && matches!(
+                &self.reauth,
+                None | Some(ReauthInfo {
+                    kind: ReauthKind::Password,
+                    ..
+                })
+            )
     }
 
     pub fn allows_browser(&self) -> bool {
         self.no_browser.is_none()
+            && self.offers_login()
             && matches!(
                 &self.reauth,
                 None | Some(ReauthInfo {
@@ -153,6 +206,12 @@ impl LoginForm {
     }
 
     pub fn can_focus(&self, slot: usize) -> bool {
+        if slot == Self::TRY_AGAIN_BUTTON {
+            return self.can_try_again();
+        }
+        if !self.offers_login() {
+            return false;
+        }
         match &self.reauth {
             None => {
                 slot < Self::LOGOUT_BUTTON
@@ -312,6 +371,7 @@ impl std::fmt::Debug for LoginForm {
             .field("focus", &self.focus)
             .field("busy", &self.busy)
             .field("reauth", &self.reauth.as_ref().map(|r| r.kind))
+            .field("blocked", &self.blocked)
             .finish_non_exhaustive()
     }
 }

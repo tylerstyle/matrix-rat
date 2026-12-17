@@ -228,7 +228,10 @@ pub const MATRIX_BATCH_BUDGET_MS: f64 = 5.0;
 pub fn is_session_ended(event: &MatrixEvent) -> bool {
     matches!(
         event,
-        MatrixEvent::LoggedOut | MatrixEvent::NeedLogin { .. } | MatrixEvent::NeedReauth { .. }
+        MatrixEvent::LoggedOut
+            | MatrixEvent::NeedLogin { .. }
+            | MatrixEvent::Blocked { .. }
+            | MatrixEvent::NeedReauth { .. }
     )
 }
 

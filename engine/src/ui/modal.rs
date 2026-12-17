@@ -286,17 +286,26 @@ pub(super) fn draw_paste_text(frame: &mut Frame, app: &mut App, row_rect: Rect) 
 
 /// What the selected row does, for the bottom of the settings. In the browser the
 /// notifications row also says what the browser answered, and the row for
-/// notifications when closed why it cannot be used.
-fn settings_hint(app: &App, setting: Setting) -> &'static str {
+/// notifications when closed why it cannot be used. A logout to confirm says what it
+/// loses ([`App::logout_losses`]).
+fn settings_hint(app: &App, menu: &SettingsMenu) -> std::borrow::Cow<'static, str> {
+    let setting = menu.current();
+    // Asked to confirm a logout: what it loses, where that is more than the hint says.
+    if setting == Setting::Logout
+        && menu.confirm_logout
+        && let Some(losses) = app.logout_losses()
+    {
+        return losses.into();
+    }
     if setting == Setting::PushWhenClosed
         && let Some(why) = app.push_shown().why
     {
-        return why;
+        return why.into();
     }
     if setting != Setting::Notifications || !app.platform.is_browser() {
-        return setting.hint_for(app.platform);
+        return setting.hint_for(app.platform).into();
     }
-    match app.notification_permission {
+    let hint = match app.notification_permission {
         NotificationPermission::Default => setting.hint_for(app.platform),
         NotificationPermission::Granted => {
             "Browser notifications while the app is open. Allowed by this browser."
@@ -307,7 +316,8 @@ fn settings_hint(app: &App, setting: Setting) -> &'static str {
         NotificationPermission::Unavailable => {
             "This browser does not offer notifications here (on iPhone, add the app to the Home Screen)."
         }
-    }
+    };
+    hint.into()
 }
 
 /// The settings' label column: room for the labels that fit beside their values
@@ -859,10 +869,8 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
     let theme = app.theme.clone();
     // The last lines belong to what the selected row does: they are kept free also
     // where the rows alone would fill the popup, and the rows scroll instead.
-    let hint_wrapped = crate::text::wrap_at_spaces(
-        settings_hint(app, menu.current()),
-        inner.width.max(1) as usize,
-    );
+    let hint_wrapped =
+        crate::text::wrap_at_spaces(&settings_hint(app, menu), inner.width.max(1) as usize);
     let needed_hint = u16::try_from(hint_wrapped.len()).unwrap_or(u16::MAX);
     let hint_lines: u16 = match inner.height {
         0..=5 => 0,
@@ -1210,6 +1218,10 @@ fn logout_button(frame: &mut Frame, app: &mut App, buttons: Rect, x: u16, form: 
     );
 }
 
+/// The label of "Try again" on the login screen of a start that could not open the
+/// saved session.
+const TRY_AGAIN: &str = " Try again ";
+
 fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
     let mut urgent_lines = match (&form.browser_url, &form.busy) {
         (Some(url), _) => vec![(
@@ -1217,16 +1229,16 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
             Role::Muted,
         )],
         (None, Some(busy)) => vec![(sanitize(busy), Role::Muted)],
-        (None, None) if form.logout_offered => {
-            vec![(LoginForm::LOGOUT_OFFER.to_owned(), Role::Error)]
-        }
+        (None, None) if form.logout_offered => vec![(app.logout_offer(), Role::Error)],
         (None, None) => match &form.error {
             Some(error) => vec![(sanitize(error), Role::Error)],
             None => Vec::new(),
         },
     };
     let mut note_lines = Vec::new();
-    if urgent_lines.is_empty()
+    // After a start that could not open the saved session, what a login would do stays
+    // said under whatever else is.
+    if (urgent_lines.is_empty() || form.can_try_again())
         && let Some(note) = &form.note
     {
         note_lines.push((sanitize(note), Role::Muted));
@@ -1235,6 +1247,7 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
     if form.busy.is_none()
         && form.browser_url.is_none()
         && !form.logout_offered
+        && form.offers_login()
         && let Some(why) = form.no_browser
     {
         note_lines.push((why.to_owned(), Role::Muted));
@@ -1248,6 +1261,7 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
     }
     let msg_start_est: u16 = match &form.reauth {
         Some(reauth) if matches!(reauth.kind, ReauthKind::Browser) => 7,
+        _ if !form.offers_login() => 3,
         _ => 9,
     };
     let box_w = 64u16.min(area.width.saturating_sub(2));
@@ -1268,6 +1282,7 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
         u16::try_from(wrapped_urgent.len().saturating_add(wrapped_notes.len())).unwrap_or(u16::MAX);
     let show_paste = app.platform.is_browser()
         && form.busy.is_none()
+        && form.offers_login()
         && !matches!(&form.reauth, Some(r) if r.kind == ReauthKind::Browser);
     let paste_rows = u16::from(show_paste);
     let desired_h = msg_start_est
@@ -1285,6 +1300,9 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
             .unwrap_or("Ctrl-Q")
     });
     let footer = match (form.busy.is_some(), quit) {
+        // Opening the saved session again cannot be stopped.
+        (true, Some(quit)) if form.retrying() => format!("{quit} quit"),
+        (true, None) if form.retrying() => "Wait a moment".to_owned(),
         (true, Some(quit)) => format!("Esc cancel · {quit} quit"),
         (true, None) => "Esc cancel".to_owned(),
         (false, quit) => {
@@ -1310,6 +1328,8 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
     };
     let title = if form.is_reauth() {
         "Re-authenticate session"
+    } else if form.can_try_again() {
+        "Your session did not open"
     } else {
         "Log in to Matrix"
     };
@@ -1382,6 +1402,18 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
                 7
             }
         }
+    } else if !form.offers_login() {
+        // A newer matrix-rat's profile: trying again is all there is.
+        login_button(
+            frame,
+            app,
+            row(inner, 1),
+            TRY_AGAIN,
+            LoginForm::TRY_AGAIN_BUTTON,
+            Action::LoginRetry,
+            form,
+        );
+        3
     } else {
         let fields = [
             (0usize, "Homeserver", &mut form.homeserver, false),
@@ -1417,14 +1449,28 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
             ),
         ];
         let mut x = buttons.x;
-        let offered = if form.no_browser.is_some() { 1 } else { 2 };
-        for (label, slot, action) in labels.into_iter().take(offered) {
-            let slice = Rect::new(
-                x,
-                buttons.y,
-                buttons.right().saturating_sub(x),
-                buttons.height,
+        // First: the saved session may open now.
+        if form.can_try_again() {
+            x = login_button(
+                frame,
+                app,
+                buttons,
+                TRY_AGAIN,
+                LoginForm::TRY_AGAIN_BUTTON,
+                Action::LoginRetry,
+                form,
             );
+        }
+        let offered = if form.no_browser.is_some() { 1 } else { 2 };
+        let mut line = buttons;
+        for (label, slot, action) in labels.into_iter().take(offered) {
+            // One that does not fit after the others (a narrow phone, with "Try
+            // again" first) goes on the line under them, which is free.
+            if x > line.x && x.saturating_add(width(label) as u16) > line.right() {
+                line = row(inner, 8);
+                x = line.x;
+            }
+            let slice = Rect::new(x, line.y, line.right().saturating_sub(x), line.height);
             x = login_button(frame, app, slice, label, slot, action, form);
         }
         9
@@ -1491,9 +1537,34 @@ fn login_short(
     let busy = form.busy.is_some();
     let show_paste = app.platform.is_browser()
         && !busy
+        && form.offers_login()
         && !matches!(&form.reauth, Some(r) if r.kind == ReauthKind::Browser);
+    let try_again: LoginBtn = (TRY_AGAIN, LoginForm::TRY_AGAIN_BUTTON, Action::LoginRetry);
     let (fields, primary, secondary): (Vec<FieldSlot>, LoginBtn, Option<LoginBtn>) =
-        if let Some(reauth) = &form.reauth {
+        if !form.offers_login() {
+            (Vec::new(), try_again, None)
+        } else if form.can_try_again() {
+            // Trying again first; a login after it: by password, or by the browser
+            // while that has the focus (there is room for one of them only).
+            let login = if form.focus == LoginForm::BROWSER_BUTTON {
+                (
+                    " Log in with browser ",
+                    LoginForm::BROWSER_BUTTON,
+                    Action::LoginBrowser,
+                )
+            } else {
+                (" Log in ", LoginForm::PASSWORD_BUTTON, Action::LoginSubmit)
+            };
+            (
+                vec![
+                    FieldSlot::HomeserverEdit,
+                    FieldSlot::UsernameEdit,
+                    FieldSlot::PasswordEdit,
+                ],
+                try_again,
+                Some(login),
+            )
+        } else if let Some(reauth) = &form.reauth {
             match reauth.kind {
                 ReauthKind::Password => (
                     vec![

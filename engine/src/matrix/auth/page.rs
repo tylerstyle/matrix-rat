@@ -9,6 +9,10 @@ use zeroize::Zeroizing;
 
 use crate::time::Instant;
 
+/// How long the browser is given to delete a database, or to say whether one is there:
+/// a start never hangs on a wedged IndexedDB.
+const DATABASE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// A line on the browser's console, as the shell's: a fixed kind of event only (the
 /// engine's log rule), never a name, an id, an address, a token or an error's text.
 pub(crate) fn log_kind(kind: &'static str) {
@@ -64,14 +68,17 @@ pub(crate) fn here() -> Option<Here> {
 }
 
 /// The names of the origin's IndexedDB databases (`indexedDB.databases()`); None where
-/// the browser cannot list them.
+/// the browser cannot list them, or does not answer in [`DATABASE_WAIT`].
 pub(crate) async fn database_names() -> Option<Vec<String>> {
     let factory = web_sys::window()?.indexed_db().ok()??;
     let databases = Reflect::get(&factory, &JsValue::from_str("databases")).ok()?;
     let databases = databases.dyn_ref::<Function>()?;
     let promise = databases.call0(&factory).ok()?;
     // `resolve`, in case a browser gives no promise back.
-    let list = JsFuture::from(Promise::resolve(&promise)).await.ok()?;
+    let list = crate::rt::timeout(DATABASE_WAIT, JsFuture::from(Promise::resolve(&promise)))
+        .await
+        .ok()?
+        .ok()?;
     Some(
         Array::from(&list)
             .iter()
@@ -81,33 +88,107 @@ pub(crate) async fn database_names() -> Option<Vec<String>> {
     )
 }
 
+/// A handler for an IndexedDB request's event that belongs to the page, not to the
+/// future waiting for it: the page frees it once it has run. A future that stops
+/// waiting (its time is up, or it is dropped) leaves nothing the browser could call
+/// after it was freed, and the handler still does its part when the event comes late.
+/// One that never runs stays (a few bytes, once per request).
+fn page_handler(run: impl FnOnce() + 'static) -> JsValue {
+    Closure::once_into_js(run)
+}
+
 /// Deletes a database and waits until the browser has done so, refused, or found it
-/// open elsewhere (`blocked`: then it goes once that page has closed it).
-pub(crate) async fn delete_database(name: &str) {
+/// open elsewhere (`blocked`: then it goes once that page has closed it), for at most
+/// [`DATABASE_WAIT`]: a deletion that hangs is left to the browser, and the start goes
+/// on. Whether the browser answered in time (false: it is not answering now).
+pub(crate) async fn delete_database(name: &str) -> bool {
     let Some(factory) = web_sys::window().and_then(|window| window.indexed_db().ok().flatten())
     else {
-        return;
+        return true;
     };
     let Ok(request) = factory.delete_database(name) else {
-        return;
+        return true;
     };
     let mut resolve = None;
     let done = Promise::new(&mut |res, _reject| resolve = Some(res));
     let Some(resolve) = resolve else {
-        return;
+        return true;
     };
-    // One closure for the three events, unhooked and freed once the first has come.
-    let on_event = Closure::<dyn FnMut()>::new(move || {
-        let _ = resolve.call0(&JsValue::NULL);
+    let answer = |resolve: Function| {
+        page_handler(move || {
+            let _ = resolve.call0(&JsValue::NULL);
+        })
+    };
+    request.set_onsuccess(Some(answer(resolve.clone()).unchecked_ref()));
+    request.set_onerror(Some(answer(resolve.clone()).unchecked_ref()));
+    request.set_onblocked(Some(answer(resolve).unchecked_ref()));
+    let answered = crate::rt::timeout(DATABASE_WAIT, JsFuture::from(done))
+        .await
+        .is_ok();
+    if !answered {
+        log_kind("a database was not deleted in time: left to the browser");
+    }
+    answered
+}
+
+/// How [`database_exists`]'s request ended.
+const THERE: &str = "there";
+const NOT_THERE: &str = "not there";
+const FAILED: &str = "failed";
+
+/// Whether the database `name` is there, without making it, for a browser that cannot
+/// list its databases: opened without a version, a database that is not there asks to
+/// be made (`upgradeneeded`), and that is undone (its transaction aborted), so the open
+/// fails and nothing is left. `None` when the browser did not answer in
+/// [`DATABASE_WAIT`] or failed otherwise. An open that comes after that is still undone
+/// (or, for a database that was there, closed again): the handlers are the page's.
+pub(crate) async fn database_exists(name: &str) -> Option<bool> {
+    let factory = web_sys::window()?.indexed_db().ok()??;
+    let request = factory.open(name).ok()?;
+    let mut resolve = None;
+    let done = Promise::new(&mut |res, _reject| resolve = Some(res));
+    let resolve = resolve?;
+    let made = std::rc::Rc::new(std::cell::Cell::new(false));
+    let on_upgrade = page_handler({
+        let (request, made) = (request.clone(), made.clone());
+        move || {
+            made.set(true);
+            if let Some(transaction) = request.transaction() {
+                let _ = transaction.abort();
+            }
+        }
     });
-    request.set_onsuccess(Some(on_event.as_ref().unchecked_ref()));
-    request.set_onerror(Some(on_event.as_ref().unchecked_ref()));
-    request.set_onblocked(Some(on_event.as_ref().unchecked_ref()));
-    let _ = JsFuture::from(done).await;
-    request.set_onsuccess(None);
-    request.set_onerror(None);
-    request.set_onblocked(None);
-    drop(on_event);
+    let on_success = page_handler({
+        let (request, resolve) = (request.clone(), resolve.clone());
+        move || {
+            // It was there: closed again at once.
+            if let Some(database) = request
+                .result()
+                .ok()
+                .and_then(|result| result.dyn_into::<web_sys::IdbDatabase>().ok())
+            {
+                database.close();
+            }
+            let _ = resolve.call1(&JsValue::NULL, &JsValue::from_str(THERE));
+        }
+    });
+    let on_error = page_handler(move || {
+        let how = if made.get() { NOT_THERE } else { FAILED };
+        let _ = resolve.call1(&JsValue::NULL, &JsValue::from_str(how));
+    });
+    request.set_onupgradeneeded(Some(on_upgrade.unchecked_ref()));
+    request.set_onsuccess(Some(on_success.unchecked_ref()));
+    request.set_onerror(Some(on_error.unchecked_ref()));
+    let how = crate::rt::timeout(DATABASE_WAIT, JsFuture::from(done))
+        .await
+        .ok()?
+        .ok()?
+        .as_string()?;
+    match how.as_str() {
+        THERE => Some(true),
+        NOT_THERE => Some(false),
+        _ => None,
+    }
 }
 
 /// Answer of [`fetch_no_redirect`]. Never implements `Debug` (the body may contain

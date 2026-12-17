@@ -16,7 +16,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use anyhow::{Result, anyhow, bail};
-use matrix_rat_engine::engine::{Aside, Key, Listing, Removal, Storage};
+use matrix_rat_engine::engine::{Aside, Config, Key, Listing, Removal, Storage};
 
 /// A store of text by name, as `localStorage` is: each call can fail (the browser
 /// refuses, its storage is full).
@@ -169,6 +169,35 @@ impl<S: KeyValue> Storage for BrowserStorage<S> {
     }
 }
 
+/// Said at start when the stored settings could not be read and were set aside.
+pub const CONFIG_SET_ASIDE: &str =
+    "Settings could not be read: they were set aside, and the defaults are used";
+/// Said at start when they could not be read, nor set aside.
+pub const CONFIG_UNREAD: &str = "Settings could not be read: the defaults are used";
+
+/// The settings at start, and what the page says if they could not be read. Settings
+/// that are not TOML are set aside (`mr.aside.config.damaged`), to be mended by hand,
+/// and the defaults used: the next change saves anew, where it would fail on them each
+/// time. (The terminal stops on such a file; a page that does not start could not be
+/// mended here.) The demo (`demo`) changes nothing kept: it leaves them as they are.
+pub fn load_config(storage: &dyn Storage, demo: bool) -> (Config, Option<&'static str>) {
+    match Config::load_from(storage) {
+        Ok(config) => (config, None),
+        Err(_) => {
+            let note = if !demo
+                && storage
+                    .set_aside(&Key::Config, "damaged", Aside::Move)
+                    .is_ok()
+            {
+                CONFIG_SET_ASIDE
+            } else {
+                CONFIG_UNREAD
+            };
+            (Config::default(), Some(note))
+        }
+    }
+}
+
 /// A [`KeyValue`] in memory: the native tests' store, and the page's where the browser
 /// refuses `localStorage`.
 #[derive(Default)]
@@ -252,6 +281,36 @@ mod tests {
 
     fn storage() -> BrowserStorage<MemoryStore> {
         BrowserStorage::new(MemoryStore::default())
+    }
+
+    /// C8-10: settings that are not TOML are set aside, not left to fail every change.
+    #[test]
+    fn settings_that_cannot_be_read_are_set_aside_and_the_next_change_saves() {
+        let storage = storage();
+        let (config, note) = load_config(&storage, false);
+        assert_eq!((config.mouse, note), (Config::default().mouse, None));
+        storage.write(&Key::Config, b"mouse = [ broken").unwrap();
+        // The demo uses the defaults and leaves them where they are.
+        let (config, note) = load_config(&storage, true);
+        assert_eq!(note, Some(CONFIG_UNREAD));
+        assert_eq!(config.mouse, Config::default().mouse);
+        assert_eq!(names(&storage), ["mr.config"]);
+        let (config, note) = load_config(&storage, false);
+        assert_eq!(note, Some(CONFIG_SET_ASIDE));
+        assert_eq!(config.mouse, Config::default().mouse);
+        assert_eq!(names(&storage), ["mr.aside.config.damaged"]);
+        assert_eq!(
+            storage
+                .store()
+                .get("mr.aside.config.damaged")
+                .unwrap()
+                .as_deref(),
+            Some("mouse = [ broken")
+        );
+        // Nothing left to fail on: what is saved next is read back.
+        storage.write(&Key::Config, b"mouse = false\n").unwrap();
+        let (config, note) = load_config(&storage, false);
+        assert_eq!((config.mouse, note), (false, None));
     }
 
     fn names(storage: &BrowserStorage<impl KeyValue>) -> Vec<String> {

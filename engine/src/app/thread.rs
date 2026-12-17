@@ -535,6 +535,7 @@ impl App {
                 MatrixCmd::LoginPassword { .. }
                 | MatrixCmd::LoginBrowser { .. }
                 | MatrixCmd::CancelLogin
+                | MatrixCmd::RetryRestore
                 | MatrixCmd::Recover { .. }
                 | MatrixCmd::OpenRoom { .. }
                 | MatrixCmd::CloseRoom
@@ -871,6 +872,26 @@ mod tests {
         assert_eq!(app.rooms[welcome].messages.len(), 1);
         let thread = app.rooms[welcome].messages[0].thread.as_ref().unwrap();
         assert_eq!(thread.demo_replies.len(), 3);
+    }
+
+    /// A message of the room not sent yet still counts for the logout's warning while
+    /// one of its threads is shown in the room's place.
+    #[test]
+    fn a_room_message_not_sent_counts_for_a_logout_while_a_thread_is_open() {
+        let (mut app, _terminal, _) = connected();
+        app.rooms[0].messages.push(Message {
+            state: crate::model::SendState::Failed,
+            ..Message::default()
+        });
+        assert!(app.logout_losses().is_some());
+        app.open_thread(5);
+        assert!(app.thread_open());
+        assert!(
+            app.logout_losses()
+                .is_some_and(|text| text.contains("not sent yet")),
+            "{:?}",
+            app.logout_losses()
+        );
     }
 
     #[test]

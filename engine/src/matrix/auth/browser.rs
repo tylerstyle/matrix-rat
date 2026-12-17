@@ -29,14 +29,17 @@ use tokio::sync::mpsc::UnboundedSender;
 use url::Url;
 use zeroize::Zeroizing;
 
-use super::kv::{Kv, PageStorage};
+use super::format;
+use super::kv::{Kv, PageStorage, Unreadable};
 use super::leftovers::{self, LogoutDecision, LogoutPlan};
 use super::oauth::{
     self, AfterInvalidClient, Answer, Pending, Refusal, Registration, Return, Unusable,
 };
 use super::page;
-use super::record::{self, Login, Record, Relogin, Saved, Tokens};
-pub use super::{ActiveSession, ReauthKind, ReauthOutcome, ReauthTarget, RestoreOutcome};
+use super::record::{self, Login, NotSetAside, Record, Relogin, Saved, Tokens};
+pub use super::{
+    ActiveSession, Blocked, Hold, ReauthKind, ReauthOutcome, ReauthTarget, RestoreOutcome,
+};
 use crate::logsafe::Why;
 use crate::matrix::media_store::LeanMediaStore;
 use crate::matrix::{MatrixCmd, MatrixEvent, WorkerOptions};
@@ -53,12 +56,25 @@ const NO_STORAGE: &str = "This browser keeps nothing for this page (its storage 
      this is a private window), so a login could not be kept.";
 const NO_REDIRECT: &str = "A login by the browser needs this page on https (or on \
      localhost); log in with a password here.";
-const OTHER_VERSION: &str = "The saved session was written by another version of matrix-rat; \
-     it was kept. Log in to replace it.";
-const DAMAGED: &str = "The saved session could not be read; it was kept. Log in to replace it.";
-const NO_PASSPHRASE: &str = "The key of the local stores is missing. Log in again.";
-const NO_STORES: &str = "Could not open the local stores. Log in again to start new ones.";
+const OTHER_VERSION: &str = "The saved session here was written by a newer matrix-rat; it \
+     was kept.";
+const DAMAGED: &str = "The saved session could not be read; it was kept.";
+const NO_PASSPHRASE: &str = "The key of the local stores is missing; the stores were kept.";
+/// The browser would not let the stores' passphrase be read just now.
+const PASSPHRASE_UNREAD: &str = "The key of the local stores could not be read just now; \
+     the stores were kept.";
+const NO_STORES: &str = "Could not open the local stores just now; they were kept.";
+/// The stores' databases are of a newer version than this build's (the browser's
+/// `VersionError`): a newer matrix-rat wrote them.
+const NEWER_STORES: &str = "The local stores here were written by a newer matrix-rat; they \
+     were kept.";
 const NOT_RESTORED: &str = "Could not restore your session. Log in again.";
+/// At start, the session was kept: trying again may be all it takes.
+const NOT_RESTORED_KEPT: &str = "Could not restore your session just now; it was kept.";
+/// Every place for a session set aside is taken (`record::PREVIOUS_MOST`).
+const PREVIOUS_FULL: &str = "This browser keeps the stores of 20 earlier sessions already, \
+     and this login would set aside one more. Clearing this site's data in the browser's \
+     settings deletes them (and their keys); then log in again.";
 const NOT_REACHED: &str = "The account service could not be reached; try again here.";
 const NOT_READ: &str = "The account service's answer could not be read; try again here.";
 /// Said by the login screen when a browser login went to the account service and the
@@ -67,6 +83,9 @@ const LOGIN_NOT_BACK: &str = "The browser login did not come back to this page; 
 const FRESH_STORE: &str = "Server issued a new device ID; started a fresh local store.";
 const STORES_GONE: &str = "The local stores of the saved session are gone; log in again to \
      start new ones.";
+/// This browser cannot list its databases, and did not say whether the stores are there.
+const STORES_NOT_CHECKED: &str = "Could not check the local stores just now; they were \
+     kept. Try again in a moment.";
 /// On the re-authenticate form, whose "Log out" is the way on.
 const STORES_GONE_REAUTH: &str = "The local stores of this session are gone, so its device \
      cannot be used here again: log out, then log in.";
@@ -210,6 +229,12 @@ fn join(first: Option<String>, then: &str) -> String {
     }
 }
 
+/// A start that could not open the saved session: `hold` says why, `note` (what came
+/// before) and `then` what the login screen says.
+fn blocked(hold: Hold, note: Option<String>, then: &str) -> RestoreOutcome {
+    RestoreOutcome::Blocked(Blocked::new(hold, join(note, then)))
+}
+
 /// Where the tokens of a login that is not kept are given back.
 #[derive(Clone)]
 enum GiveBack {
@@ -325,6 +350,38 @@ async fn memory_client(homeserver: &str) -> Result<Client> {
         })
 }
 
+/// Whether opening the stores failed because one of them was written by a newer
+/// matrix-rat. By the SDK's (0.20) error types where it has them: the crypto store's own
+/// check of its version, and the browser's `VersionError` (a database of a higher
+/// version than this build opens it at) as the state, crypto, event cache and media
+/// stores pass it on. The event cache and media stores' errors of a transaction are of
+/// a type the SDK does not export: there the name is looked for in the error's text
+/// ([`record::written_by_newer`]). The browser suite opens each of the four newer.
+fn stores_newer(err: &matrix_sdk_indexeddb::OpenStoreError) -> bool {
+    use matrix_sdk_indexeddb::{
+        IndexeddbCryptoStoreError as Crypto, IndexeddbEventCacheStoreError as EventCache,
+        IndexeddbMediaStoreError as Media, IndexeddbStateStoreError as State,
+        OpenStoreError as Open,
+    };
+    let newer = |name: &str| name == record::VERSION_ERROR;
+    let typed = match err {
+        Open::State(matrix_sdk_base::StoreError::Backend(inner)) => matches!(
+            inner.downcast_ref::<State>(),
+            Some(State::DomException { name, .. }) if newer(name)
+        ),
+        Open::Crypto(Crypto::SchemaTooNewError { .. }) => true,
+        Open::Crypto(Crypto::DomException { name, .. })
+        | Open::Event(EventCache::DomException { name, .. })
+        | Open::Media(Media::DomException { name, .. }) => newer(name),
+        Open::State(_)
+        | Open::Crypto(_)
+        | Open::FailedToLoadStoreCipher
+        | Open::Event(_)
+        | Open::Media(_) => false,
+    };
+    typed || record::written_by_newer(err)
+}
+
 /// A client on a login's stores, at the known address (no request: a saved session
 /// starts offline too). The stores are the SDK's IndexedDB stores, encrypted with the
 /// passphrase, as `ClientBuilder::indexeddb_store` opens them; only its media store has
@@ -334,12 +391,17 @@ async fn store_client(
     store: &str,
     passphrase: &str,
     back_pagination: bool,
-) -> Result<Client> {
+) -> Result<Client, StoresNotOpen> {
     let stores = IndexeddbStores::open(store, Some(passphrase))
         .await
-        .map_err(|_| {
-            page::log_kind("the local stores could not be opened");
-            anyhow!(NO_STORES)
+        .map_err(|err| {
+            if stores_newer(&err) {
+                page::log_kind("the local stores are of a newer version");
+                StoresNotOpen::Newer
+            } else {
+                page::log_kind("the local stores could not be opened");
+                StoresNotOpen::Unreadable
+            }
         })?;
     // One page holds the stores, as one process does natively: the lease of the SDK's
     // lock between processes would be written to IndexedDB 20 times a second. (One page
@@ -360,9 +422,40 @@ async fn store_client(
         .build()
         .await
         .map_err(|_| {
-            page::log_kind("the local stores could not be opened");
-            anyhow!(NO_STORES)
+            page::log_kind("the client could not be built on the local stores");
+            StoresNotOpen::Unreadable
         })
+}
+
+/// Why [`store_client`] could not open a login's stores.
+#[derive(Clone, Copy)]
+enum StoresNotOpen {
+    /// A newer matrix-rat wrote them: this build changes nothing of them.
+    Newer,
+    /// Anything else (the browser's storage failed just now, say): trying again may do.
+    Unreadable,
+}
+
+impl StoresNotOpen {
+    fn hold(self) -> Hold {
+        match self {
+            Self::Newer => Hold::Newer,
+            Self::Unreadable => Hold::Unreadable,
+        }
+    }
+
+    fn text(self) -> &'static str {
+        match self {
+            Self::Newer => NEWER_STORES,
+            Self::Unreadable => NO_STORES,
+        }
+    }
+}
+
+impl From<StoresNotOpen> for anyhow::Error {
+    fn from(not: StoresNotOpen) -> Self {
+        anyhow!(not.text())
+    }
 }
 
 /// A login's session, before it has stores.
@@ -424,8 +517,9 @@ impl NewSession {
 }
 
 /// A new login gets new stores, made for its device: a new prefix and passphrase. The
-/// previous stores (and the previous passphrase) go: the next start deletes what the
-/// record no longer names. A login that could not be kept gives its tokens back.
+/// saved session it replaces is set aside with its passphrase (`record::set_aside`), so
+/// that the next start keeps its stores. A login that could not be kept gives its
+/// tokens back.
 async fn commit_fresh(
     local: &PageStorage,
     new: NewSession,
@@ -461,16 +555,32 @@ async fn commit_new_stores(
         page::log_kind("the new session could not be started");
         anyhow!(NOT_RESTORED)
     })?;
+    // The saved session (one that would not open, say) keeps its stores: its record
+    // and passphrase are kept aside until a logout.
+    let aside = record::set_aside(local).map_err(|not| match not {
+        NotSetAside::Full => anyhow!(PREVIOUS_FULL),
+        NotSetAside::Refused => anyhow!(NO_STORAGE),
+    })?;
+    if aside.is_some() {
+        page::log_kind("the saved session was set aside with its stores");
+    }
     // Both or neither: the old record never pairs with the new stores' passphrase.
-    record::write_new(local, &record, &passphrase).map_err(|_| anyhow!(NO_STORAGE))?;
+    if record::write_new(local, &record, &passphrase).is_err() {
+        if let Some(n) = aside {
+            record::unset_aside(local, n);
+        }
+        bail!(NO_STORAGE);
+    }
     if let Some(typed) = typed_homeserver.as_deref() {
         record::remember_homeserver(local, typed);
     }
+    record::mark_format(local);
     page::log_kind("logged in: new stores");
     Ok(ActiveSession {
         client,
         passphrase,
         in_keyring: false,
+        keyring_profile: None,
         target: record.target(),
     })
 }
@@ -504,11 +614,13 @@ async fn commit_kept(
         bail!(NOT_RESTORED);
     }
     saved.write(local).map_err(|_| anyhow!(NO_STORAGE))?;
+    record::mark_format(local);
     page::log_kind("logged in again: the stores were kept");
     Ok(ActiveSession {
         client,
         passphrase,
         in_keyring: false,
+        keyring_profile: None,
         target: saved.target(),
     })
 }
@@ -538,17 +650,19 @@ async fn finish_reauth(
     options: &WorkerOptions,
 ) -> Result<ReauthOutcome> {
     let saved = record::read(local);
+    let same_device = (new.user.as_str(), new.device.as_str()) == target;
     let stores = match (&saved, passphrase) {
-        (Saved::Record(saved), Some(passphrase)) if !passphrase.is_empty() => {
-            match page::database_names().await {
-                Some(names) => record::stores_exist(&names, &saved.store),
-                None => {
-                    page::log_kind(
-                        "the databases could not be listed: the stores are taken as there",
-                    );
-                    true
-                }
-            }
+        // Only the same device's are opened: only then does it matter.
+        (Saved::Record(saved), Some(passphrase)) if !passphrase.is_empty() && same_device => {
+            let names = page::database_names().await;
+            // Never opened on a guess: missing, they would be made anew, with new keys
+            // for an old device. Nor are the tokens given back: that would end the
+            // device whose stores may well be there.
+            let Some(there) = stores_there(names.as_deref(), &saved.store).await else {
+                page::log_kind("the stores could not be checked: nothing changed");
+                bail!(STORES_NOT_CHECKED);
+            };
+            there
         }
         (Saved::Record(_) | Saved::None | Saved::OtherVersion | Saved::Damaged, _) => false,
     };
@@ -619,6 +733,9 @@ pub async fn restore(_paths: &Paths, options: &WorkerOptions) -> RestoreOutcome 
         RestoreOutcome::Restored(_) | RestoreOutcome::Running { .. }
     ) {
         forget_back();
+        if let Some(local) = PageStorage::local() {
+            record::mark_format(&local);
+        }
     }
     outcome
 }
@@ -632,15 +749,40 @@ async fn restore_here(options: &WorkerOptions) -> RestoreOutcome {
             leftovers::remove_session_keys(session);
         }
         page::log_kind("no localStorage here: no session can be kept");
-        return RestoreOutcome::Blocked(NO_STORAGE.to_owned());
+        return RestoreOutcome::Note(NO_STORAGE.to_owned());
     };
     let databases = page::database_names().await;
+    // A newer matrix-rat's session and stores: nothing of them is deleted, opened or
+    // changed, and no login is offered (it would set them aside for new ones).
+    if let format::Found::Newer(since) = record::format_found(&local)
+        && record::anything_kept(&local, databases.as_deref())
+    {
+        page::log_kind("a newer matrix-rat's session and stores: kept, nothing opened");
+        return blocked(Hold::Newer, kept, &format::newer_reason(since.as_deref()));
+    }
     // Clean up any leftovers of the phase 1 test build (`mrw.*` and `mrw-*`), before any
     // client opens a database and regardless of `mr.session`'s state.
     let mut changed = clean_leftovers(&local, session_storage.as_ref(), databases.as_deref()).await;
-    // Before any client opens a database.
-    if let Some(keep) = record::read(&local).stores_in_use() {
-        changed |= delete_unused(keep, databases.as_deref()).await;
+    // Before any client opens a database. Where one of the stores kept cannot be told,
+    // only those of sessions logged out here go.
+    let logged_out = record::logged_out_stores(&local);
+    let deleting = match record::stores_kept(&local) {
+        Some(keep) => databases
+            .as_deref()
+            .map(|names| record::unused_databases(names, &keep)),
+        None => databases
+            .as_deref()
+            .map(|names| record::databases_of(names, &logged_out)),
+    };
+    match deleting {
+        Some(unused) => {
+            let (deleted, all) = delete_databases(&unused).await;
+            changed |= deleted;
+            if all {
+                record::forget_logged_out(&local, &logged_out);
+            }
+        }
+        None => page::log_kind("the databases could not be listed: none deleted"),
     }
 
     let returned = match session_storage.as_ref() {
@@ -691,16 +833,26 @@ async fn restore_here(options: &WorkerOptions) -> RestoreOutcome {
     };
 
     match record::read(&local) {
-        Saved::None => note.map_or(RestoreOutcome::NoSession, RestoreOutcome::Blocked),
+        Saved::None => note.map_or(RestoreOutcome::NoSession, RestoreOutcome::Note),
         Saved::OtherVersion => {
             page::log_kind("the saved session is of another version: kept");
-            RestoreOutcome::Blocked(join(note, OTHER_VERSION))
+            blocked(Hold::Newer, note, OTHER_VERSION)
         }
         Saved::Damaged => {
             page::log_kind("the saved session could not be read: kept");
-            RestoreOutcome::Blocked(join(note, DAMAGED))
+            blocked(Hold::Unusable, note, DAMAGED)
         }
         Saved::Record(saved) => restore_record(&local, saved, note, databases, options).await,
+    }
+}
+
+/// Whether the stores named `store` are there (their crypto database, which holds the
+/// device's keys): by the list of the page's databases (`names`), or, where the browser
+/// cannot list them, by asking for that one. `None` when the browser did not say.
+async fn stores_there(names: Option<&[String]>, store: &str) -> Option<bool> {
+    match names {
+        Some(names) => Some(record::stores_exist(names, store)),
+        None => page::database_exists(&record::crypto_database(store)).await,
     }
 }
 
@@ -712,19 +864,35 @@ async fn restore_record(
     databases: Option<Vec<String>>,
     options: &WorkerOptions,
 ) -> RestoreOutcome {
-    let Some(passphrase) = local.get(record::PASSPHRASE) else {
-        page::log_kind("the stores' passphrase is missing");
-        return RestoreOutcome::Blocked(join(note, NO_PASSPHRASE));
+    // The server ended it: the login screen, as with no session; the record keeps its
+    // stores until a login sets them aside.
+    if saved.ended {
+        page::log_kind("the saved session was ended by the server: its stores kept");
+        return note.map_or(RestoreOutcome::NoSession, RestoreOutcome::Note);
+    }
+    let passphrase = match local.read(record::PASSPHRASE) {
+        Ok(Some(passphrase)) => passphrase,
+        Ok(None) => {
+            page::log_kind("the stores' passphrase is missing");
+            return blocked(Hold::Unusable, note, NO_PASSPHRASE);
+        }
+        Err(Unreadable) => {
+            page::log_kind("the stores' passphrase could not be read: kept");
+            return blocked(Hold::Unreadable, note, PASSPHRASE_UNREAD);
+        }
     };
     // Opening stores that are gone would make them anew: an empty crypto store, new
     // keys for an old device. (A login again would do the same.)
-    match databases {
-        Some(names) if !record::stores_exist(&names, &saved.store) => {
+    match stores_there(databases.as_deref(), &saved.store).await {
+        Some(true) => {}
+        Some(false) => {
             page::log_kind("the saved session's stores are gone");
-            return RestoreOutcome::Blocked(join(note, STORES_GONE));
+            return blocked(Hold::Unusable, note, STORES_GONE);
         }
-        Some(_) => {}
-        None => page::log_kind("the databases could not be listed: the stores are taken as there"),
+        None => {
+            page::log_kind("the saved session's stores could not be checked: kept");
+            return blocked(Hold::Unreadable, note, STORES_NOT_CHECKED);
+        }
     }
     let target = saved.target();
     if saved.needs_reauth() {
@@ -733,11 +901,12 @@ async fn restore_record(
             target,
             passphrase,
             in_keyring: false,
+            keyring_profile: None,
             reason: note,
         };
     }
     let Some(session) = saved.auth_session() else {
-        return RestoreOutcome::Blocked(join(note, DAMAGED));
+        return blocked(Hold::Unusable, note, DAMAGED);
     };
     let client = match store_client(
         &saved.homeserver,
@@ -748,17 +917,18 @@ async fn restore_record(
     .await
     {
         Ok(client) => client,
-        Err(_) => return RestoreOutcome::Blocked(join(note, NO_STORES)),
+        Err(not) => return blocked(not.hold(), note, not.text()),
     };
     if client.restore_session(session).await.is_err() {
         page::log_kind("the saved session could not be restored");
-        return RestoreOutcome::Blocked(join(note, NOT_RESTORED));
+        return blocked(Hold::Unreadable, note, NOT_RESTORED_KEPT);
     }
     page::log_kind("session restored");
     let session = ActiveSession {
         client,
         passphrase,
         in_keyring: false,
+        keyring_profile: None,
         target,
     };
     match note {
@@ -798,7 +968,10 @@ async fn clean_leftovers(
     }
     leftovers::remove_keys(local, session_kv);
     for name in &found.databases {
-        page::delete_database(name).await;
+        // A browser that does not answer one is not asked about the rest now.
+        if !page::delete_database(name).await {
+            break;
+        }
     }
     page::log_kind("removed the test build's leftovers");
     !found.databases.is_empty()
@@ -897,22 +1070,22 @@ async fn discover_revocation_endpoint(
     None
 }
 
-/// Deletes our databases that the saved session's stores (`keep`) are not.
-/// Whether it went to delete a database.
-async fn delete_unused(keep: Option<&str>, databases: Option<&[String]>) -> bool {
-    let Some(names) = databases else {
-        page::log_kind("the databases could not be listed: none deleted");
-        return false;
-    };
-    let unused = record::unused_databases(names, keep);
-    if unused.is_empty() {
-        return false;
+/// Deletes the databases `unused`: whether the browser deleted one (the list changed),
+/// and whether it answered for all of them.
+async fn delete_databases(unused: &[String]) -> (bool, bool) {
+    let mut deleted = false;
+    for name in unused {
+        // A browser that does not answer one is not asked about the rest now: they go
+        // at a later start.
+        if !page::delete_database(name).await {
+            return (deleted, false);
+        }
+        deleted = true;
     }
-    for name in &unused {
-        page::delete_database(name).await;
+    if deleted {
+        page::log_kind("deleted the stores of an earlier login");
     }
-    page::log_kind("deleted the stores of an earlier login");
-    true
+    (deleted, true)
 }
 
 /// The account service did not come back with `pending`'s client id (a page start found
@@ -1063,7 +1236,18 @@ async fn finish_redirect(
         // while this tab was away): by the one rule.
         let confirmed_user = new.user.clone();
         let target = pending.relogin_target(&confirmed_user);
-        let passphrase = local.get(record::PASSPHRASE).map(Zeroizing::new);
+        let passphrase = match local.read(record::PASSPHRASE) {
+            Ok(passphrase) => passphrase.map(Zeroizing::new),
+            Err(Unreadable) => {
+                // Not "the stores are gone": nothing of the session is removed. The
+                // tokens of the same device are not given back (that would end it).
+                page::log_kind("the stores' passphrase could not be read: nothing changed");
+                if (new.user.as_str(), new.device.as_str()) != target {
+                    new.unkept().give_back().await;
+                }
+                return Err(PASSPHRASE_UNREAD.to_owned());
+            }
+        };
         finish_reauth(
             local,
             new,
@@ -1123,7 +1307,7 @@ async fn whoami(
 
 /// Writes the soft-logout mark into the record: a reload still asks to log in again,
 /// keeping the device and the stores.
-pub fn mark_soft_logout(_paths: &Paths, active: &ActiveSession) -> Result<()> {
+pub async fn mark_soft_logout(_paths: &Paths, active: &ActiveSession) -> Result<()> {
     let local = local()?;
     match record::read(&local) {
         Saved::Record(mut saved)
@@ -1140,56 +1324,95 @@ pub fn mark_soft_logout(_paths: &Paths, active: &ActiveSession) -> Result<()> {
 
 /// Saves refreshed tokens at once: the old refresh token no longer works. Only into
 /// the record of this session; one that is gone (logged out meanwhile) stays gone.
-pub fn save_tokens(
+pub async fn save_tokens(
     _paths: &Paths,
     client: &Client,
     _passphrase: &str,
     _in_keyring: bool,
+    _keyring_profile: Option<&str>,
 ) -> Result<()> {
     let local = local()?;
-    let Saved::Record(mut saved) = record::read(&local) else {
-        return Ok(());
-    };
     let (Some(meta), Some(tokens)) = (client.session_meta(), client.session_tokens()) else {
         return Ok(());
     };
     // A login by the browser's tokens go with the running client's id, which refreshes
     // them (a record whose client id was dropped gets it back).
     let client_id = client.oauth().client_id().map(|id| id.as_str().to_owned());
-    if saved.take_tokens(
+    record::save_refreshed(
+        &local,
         meta.user_id.as_str(),
         meta.device_id.as_str(),
         tokens.into(),
         client_id.as_deref(),
-    ) {
-        saved
-            .write(&local)
-            .map_err(|_| anyhow!("the browser refused to keep the refreshed tokens"))?;
-    }
-    Ok(())
+    )
+    .map_err(|_| anyhow!("the browser refused to keep the refreshed tokens"))
 }
 
-/// Removes the saved session, for when the server no longer accepts it: the record and
-/// the passphrase (the stores cannot be read from here on; the next start deletes
-/// them), and a login by the browser left under way.
+/// The server no longer accepts the saved session: its record stays, marked ended and
+/// without its tokens, with its passphrase (`record::keep_ended`), so its stores stay
+/// until a login sets them aside or a logout deletes them; a login by the browser left
+/// under way goes.
 pub async fn forget(_paths: &Paths, _target: Option<&ReauthTarget>) {
     let local = PageStorage::local();
     if let Some(local) = local.as_ref() {
-        record::remove(local);
+        record::keep_ended(local);
     }
+    forget_under_way(local.as_ref());
+}
+
+/// Before the server is told of a logout: the record and the passphrase go, so that a
+/// page closed meanwhile keeps nothing of the session (its stores go at the next start).
+/// Nothing is set aside: it is being logged out.
+pub async fn drop_before_logout(_paths: &Paths, target: &ReauthTarget) {
+    let local = PageStorage::local();
+    if let Some(local) = local.as_ref() {
+        record::drop_for_logout(local, &target.user_id);
+    }
+    forget_under_way(local.as_ref());
+}
+
+/// A login by the browser left under way goes.
+fn forget_under_way(local: Option<&PageStorage>) {
     if let Some(session) = PageStorage::session() {
-        match local.as_ref() {
+        match local {
             Some(local) => oauth::forget_under_way(&session, local, js_sys::Date::now()),
             None => session.remove(oauth::PENDING),
         }
     }
 }
 
-/// Logging out: as [`forget`]. The SDK keeps its databases open until the page goes,
-/// so the app reloads the page (`OsRequest::Reload`) and its start deletes them.
-pub async fn clear(paths: &Paths, target: Option<&ReauthTarget>) {
-    forget(paths, target).await;
+/// Logging out: the record, the passphrase and every session set aside go. The SDK
+/// keeps its databases open until the page goes, so the app reloads the page
+/// (`OsRequest::Reload`) and its start deletes them.
+pub async fn clear(_paths: &Paths, target: Option<&ReauthTarget>) {
+    let local = PageStorage::local();
+    if let Some(local) = local.as_ref() {
+        // Whose session this is: its sessions set aside go with it, those of other
+        // accounts (and any, when that is not known) stay.
+        let ours = match record::read(local) {
+            Saved::Record(saved) => Some(saved.user),
+            Saved::None | Saved::OtherVersion | Saved::Damaged => {
+                target.map(|target| target.user_id.clone())
+            }
+        };
+        // Noted, so that the next start deletes them even where a damaged place keeps
+        // it from telling every store it keeps.
+        record::note_logged_out(local, &record::stores_of_user(local, ours.as_deref()));
+        record::remove(local);
+        record::remove_previous(local, ours.as_deref());
+        // With nothing left, its mark speaks for nothing.
+        if !record::anything_kept(local, Some(&[])) {
+            local.remove(record::FORMAT);
+        }
+    }
+    forget_under_way(local.as_ref());
     page::log_kind("logged out: the stores go at the next start");
+}
+
+/// How many sessions set aside at earlier logins are of the account `user_id`: a logout
+/// discards them with the session ([`clear`]), and its confirmation says so.
+pub async fn own_earlier_stores(_paths: &Paths, user_id: &str) -> usize {
+    PageStorage::local().map_or(0, |local| record::previous_of(&local, user_id).len())
 }
 
 // ----- logging in -----------------------------------------------------------------
@@ -1225,6 +1448,7 @@ pub async fn reauth_password(
     password: &str,
     existing_passphrase: &str,
     _was_in_keyring: bool,
+    _keyring_profile: Option<&str>,
     options: &WorkerOptions,
 ) -> Result<ReauthOutcome> {
     if password.is_empty() {
@@ -1277,6 +1501,7 @@ pub async fn reauth_browser(
     events: &UnboundedSender<MatrixEvent>,
     _existing_passphrase: &str,
     _was_in_keyring: bool,
+    _keyring_profile: Option<&str>,
     _options: &WorkerOptions,
 ) -> Result<ReauthOutcome> {
     let _under_way = start_redirect(&target.homeserver, Some(target), events).await?;

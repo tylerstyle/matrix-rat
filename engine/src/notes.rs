@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::storage::{Key, Removal, Storage};
+use crate::storage::{Aside, Key, Removal, Storage};
 #[cfg(any(not(target_family = "wasm"), test))]
 use crate::textcmd::Failure;
 use crate::textcmd::{Command, MAX_OUTPUT, Step};
@@ -159,6 +159,8 @@ pub struct Notes {
     next_seq: u64,
     /// Changes with every change: the timeline's rows are laid out again.
     pub rev: u64,
+    /// The file is not ours to write over (see [`Notes::load`]).
+    locked: bool,
 }
 
 /// Hand-written: the keys are event ids and the notes hold message text.
@@ -167,6 +169,7 @@ impl fmt::Debug for Notes {
         f.debug_struct("Notes")
             .field("notes", &self.map.len())
             .field("rev", &self.rev)
+            .field("locked", &self.locked)
             .finish()
     }
 }
@@ -284,8 +287,12 @@ impl Notes {
 
     /// Writes the finished notes of `owner` to `storage` (on this system the file,
     /// owner-only, in one step). They are message text in plain form: only done where
-    /// the user turned `keep_notes` on.
+    /// the user turned `keep_notes` on. A file that is not ours to change (a newer
+    /// matrix-rat's, or a damaged one that could not be set aside) is left alone.
     pub fn save(&self, storage: &dyn Storage, owner: &str) -> anyhow::Result<()> {
+        if self.locked {
+            return Ok(());
+        }
         let kept = FileOut {
             version: FILE_VERSION,
             owner,
@@ -297,31 +304,55 @@ impl Notes {
 
     /// Takes in the notes of `owner` from `storage`, as far as they are sound: bounded
     /// in number and size, and made safe for the screen again (the file may have been
-    /// written by anything). A file that is not there, not a plain file (a link is not
-    /// followed), too large (see `FsStorage`), of another version or not readable
-    /// gives none.
+    /// written by anything). A file that is not there or not a plain file (a link is
+    /// not followed) gives none.
+    ///
+    /// As `saved.rs` does with its list: a damaged file (also one too large, or that
+    /// cannot be read) is set aside
+    /// (`notes.json.damaged`) for a person to look at, and the notes start empty; one a
+    /// newer matrix-rat wrote stays as it is, and nothing is written over it. What the
+    /// user is told then, if anything.
     ///
     /// A file without an owner (from before notes named their account) or belonging to
     /// another account is ignored and removed from disk, so its plain message text is
     /// never shown to the wrong person.
-    pub fn load(&mut self, storage: &dyn Storage, owner: &str) {
+    pub fn load(&mut self, storage: &dyn Storage, owner: &str) -> Option<&'static str> {
+        self.locked = false;
         if owner.is_empty() {
-            return;
+            return None;
         }
-        let Ok(Some(bytes)) = storage.read(&Key::Notes) else {
-            return;
+        let kept = match storage.read(&Key::Notes) {
+            Ok(None) => return None,
+            Ok(Some(bytes)) => match serde_json::from_slice::<Versioned>(&bytes) {
+                Ok(versioned) if versioned.version > FILE_VERSION => {
+                    self.locked = true;
+                    return Some(NOTES_NEWER);
+                }
+                Ok(versioned) if versioned.version == FILE_VERSION => {
+                    serde_json::from_slice::<FileIn>(&bytes).ok()
+                }
+                Ok(_) | Err(_) => None,
+            },
+            // There, but not to be read (too large, no rights): not taken for nothing,
+            // which the next save would write over.
+            Err(_) => None,
         };
-        let kept = match serde_json::from_slice::<FileIn>(&bytes) {
-            Ok(kept) if kept.version == FILE_VERSION => kept,
-            _ => {
-                tracing::debug!("the file of kept notes could not be read");
-                return;
+        let Some(kept) = kept else {
+            tracing::debug!("the file of kept notes could not be read: set aside");
+            if storage
+                .set_aside(&Key::Notes, DAMAGED_LABEL, Aside::Move)
+                .is_ok()
+            {
+                return Some(NOTES_DAMAGED);
             }
+            // What could not be moved out of the way is not written over.
+            self.locked = true;
+            return Some(NOTES_UNREAD);
         };
         if kept.owner.as_deref() != Some(owner) {
             tracing::debug!("dropping kept notes file without a matching owner");
             let _ = storage.remove(&Key::Notes, Removal::Value);
-            return;
+            return None;
         }
         // Only what is sound counts toward the bound, and the newest of that stay.
         let sound: Vec<(Kept, String)> = kept
@@ -340,7 +371,27 @@ impl Notes {
                 self.toggle_hidden(&note.event, note.kind);
             }
         }
+        None
     }
+}
+
+/// What a damaged file of notes is set aside as (see [`Storage::set_aside`]): on this
+/// system `notes.json.damaged` next to it.
+const DAMAGED_LABEL: &str = "damaged";
+/// Said when the kept notes were set aside.
+pub(crate) const NOTES_DAMAGED: &str = "The kept notes were damaged: they start anew (the old \
+     file is kept as notes.json.damaged)";
+/// Said when they could not be read, nor set aside.
+pub(crate) const NOTES_UNREAD: &str = "The kept notes could not be read: new ones are not kept";
+/// Said when a newer matrix-rat wrote them.
+pub(crate) const NOTES_NEWER: &str = "The kept notes were written by a newer matrix-rat: they \
+     are not shown, and new ones are not kept";
+
+/// Only the version of a file of notes: read first, so that a newer one is known as
+/// such whatever else it holds.
+#[derive(Deserialize)]
+struct Versioned {
+    version: u32,
 }
 
 /// The file's format; a file of another is not read.
@@ -356,9 +407,9 @@ struct FileOut<'a> {
     notes: Vec<Kept>,
 }
 
+/// A file of [`FILE_VERSION`] (its version is read first, by [`Versioned`]).
 #[derive(Deserialize)]
 struct FileIn {
-    version: u32,
     #[serde(default)]
     owner: Option<String>,
     notes: Vec<Kept>,
@@ -833,6 +884,57 @@ mod tests {
         files.remove(&Key::Notes, Removal::Value).unwrap();
     }
 
+    /// C8-8: a file a newer matrix-rat wrote survives a save; a damaged one is set aside
+    /// (never written over) and the notes start anew; a logout removes them all.
+    #[test]
+    fn a_newer_or_damaged_file_of_notes_is_not_written_over() {
+        let dir = Dir::new("notes-kept-aside");
+        let file = dir.0.join("notes.json");
+        let owner = "@alice:example.org";
+        let files = FsStorage::default().with_notes(&file);
+        let mut mine = Notes::default();
+        mine.set(
+            "$mine",
+            NoteKind::Transcript,
+            NoteState::Done("mine".into()),
+        );
+
+        let newer =
+            format!(r#"{{"version":2,"owner":"{owner}","notes":{{"more":"than we know"}}}}"#);
+        std::fs::write(&file, &newer).unwrap();
+        let mut back = Notes::default();
+        assert_eq!(back.load(&files, owner), Some(NOTES_NEWER));
+        assert!(back.is_empty());
+        back.set("$new", NoteKind::Transcript, NoteState::Done("new".into()));
+        back.save(&files, owner).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), newer);
+
+        for (n, damaged) in ["not json", r#"{"version":0,"notes":[]}"#]
+            .iter()
+            .enumerate()
+        {
+            std::fs::write(&file, damaged).unwrap();
+            let mut back = Notes::default();
+            assert_eq!(back.load(&files, owner), Some(NOTES_DAMAGED));
+            assert!(back.is_empty() && !file.exists());
+            let aside = match n {
+                0 => dir.0.join("notes.json.damaged"),
+                n => dir.0.join(format!("notes.json.damaged.{n}")),
+            };
+            assert_eq!(std::fs::read_to_string(&aside).unwrap(), *damaged);
+            // Nothing in the way now: the next save is read back.
+            mine.save(&files, owner).unwrap();
+            let mut again = Notes::default();
+            assert_eq!(again.load(&files, owner), None);
+            assert!(again.get("$mine", NoteKind::Transcript).is_some());
+        }
+
+        // A logout takes what was set aside with the rest: it is message text.
+        files.remove(&Key::Notes, Removal::All).unwrap();
+        let left: Vec<_> = std::fs::read_dir(&dir.0).unwrap().flatten().collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
     #[test]
     fn a_link_a_folder_or_a_huge_file_in_place_of_the_notes_is_not_read_or_written_through() {
         let dir = Dir::new("notes-odd");
@@ -867,7 +969,8 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), good);
         std::fs::remove_file(&file).unwrap();
 
-        // Larger than anything we write: not read into memory.
+        // Larger than anything we write: not read into memory, and set aside, not
+        // written over.
         std::fs::write(&file, &good).unwrap();
         std::fs::OpenOptions::new()
             .write(true)
@@ -876,9 +979,11 @@ mod tests {
             .set_len(MAX_FILE + 1)
             .unwrap();
         let mut back = Notes::default();
-        back.load(&files, owner);
-        assert!(back.is_empty());
-        std::fs::remove_file(&file).unwrap();
+        assert_eq!(back.load(&files, owner), Some(NOTES_DAMAGED));
+        assert!(back.is_empty() && !file.exists());
+        let aside = dir.0.join("notes.json.damaged");
+        assert_eq!(std::fs::metadata(&aside).unwrap().len(), MAX_FILE + 1);
+        std::fs::remove_file(&aside).unwrap();
 
         // A folder: no notes, and writing fails without touching what is in it.
         std::fs::create_dir(&file).unwrap();

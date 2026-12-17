@@ -126,6 +126,7 @@ macro_rules! action_table {
                 Action::LoginSubmit
                 | Action::LoginBrowser
                 | Action::LoginLogout
+                | Action::LoginRetry
                 | Action::RecoverySubmit
                 | Action::CloseModal
                 | Action::Verify(_)

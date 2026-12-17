@@ -1574,8 +1574,8 @@ mod tests {
         /// Reads what is there, refuses every write.
         struct Refusing(MemoryKv);
         impl Kv for Refusing {
-            fn get(&self, name: &str) -> Option<String> {
-                self.0.get(name)
+            fn read(&self, name: &str) -> Result<Option<String>, super::super::kv::Unreadable> {
+                self.0.read(name)
             }
             fn set(&self, _: &str, _: &str) -> Result<(), Refused> {
                 Err(Refused)

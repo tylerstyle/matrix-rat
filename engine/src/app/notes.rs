@@ -291,7 +291,10 @@ impl App {
         self.notes.owner = Some(owner.to_owned());
         if self.notes.stored {
             if self.notes.keep {
-                self.notes.notes.load(self.storage.as_ref(), owner);
+                if let Some(problem) = self.notes.notes.load(self.storage.as_ref(), owner) {
+                    tracing::warn!("the file of kept notes could not be taken in");
+                    self.show_toast(problem);
+                }
             } else {
                 let _ = self.storage.remove(&Key::Notes, Removal::Value);
             }
@@ -1840,6 +1843,25 @@ mod tests {
         select(&mut third, 0);
         assert_eq!(third.note_caps().translate, NoteOffer::Show);
 
+        // C8-8: a file a newer matrix-rat wrote is said, and not written over.
+        let newer = format!(r#"{{"version":2,"owner":"{owner}","notes":[]}}"#);
+        std::fs::write(&file, &newer).unwrap();
+        let (mut fourth, _commands) = app_with(vec![text("t", "Guten Morgen")], &dir, true);
+        fourth.notes.keep = true;
+        fourth.set_note_paths(dir.0.as_path().to_owned(), file.clone());
+        fourth.on_matrix(MatrixEvent::LoggedIn {
+            user_id: owner.to_owned(),
+        });
+        assert_eq!(
+            fourth.toast.as_ref().map(|(text, _)| text.as_str()),
+            Some(crate::notes::NOTES_NEWER)
+        );
+        select(&mut fourth, 0);
+        fourth.perform(Action::Translate);
+        let request = fourth.take_note_starts().remove(0);
+        wrote(&mut fourth, request.id, "Good morning");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), newer);
+
         // Switched off: the file goes, the notes of the session stay.
         third.toggle_keep_notes();
         assert!(!file.exists());
@@ -1956,6 +1978,37 @@ mod tests {
         app.on_matrix(MatrixEvent::NeedLogin { reason: None });
         assert!(app.notes().is_empty());
         assert!(!file.exists(), "NeedLogin removes notes.json");
+    }
+
+    #[test]
+    fn a_start_that_could_not_open_the_session_keeps_the_notes_file() {
+        let dir = Dir::new("notes-blocked");
+        let file = dir.0.join("notes.json");
+        let owner = "@alice:example.org";
+        let (mut app, _commands) = app_with(vec![text("u", "zwei")], &dir, true);
+        app.notes.keep = true;
+        app.set_note_paths(dir.0.clone(), file.clone());
+        app.load_notes(owner);
+        select(&mut app, 0);
+        app.perform(Action::Translate);
+        let request = app.take_note_starts().remove(0);
+        wrote(&mut app, request.id, "two");
+        assert!(file.exists());
+        // The keyring was locked at this start: the session has not ended, and its
+        // kept notes stay for when it opens.
+        app.on_matrix(MatrixEvent::Blocked {
+            hold: crate::matrix::Hold::Keyring,
+            reason: "System keyring is locked.".into(),
+        });
+        assert!(app.notes().is_empty());
+        assert!(file.exists(), "a blocked start keeps notes.json");
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: owner.into(),
+        });
+        assert_eq!(
+            note(&app, "$u", NoteKind::Translation),
+            Some(NoteState::Done("two".into()))
+        );
     }
 
     #[test]
