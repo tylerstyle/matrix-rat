@@ -456,6 +456,63 @@ fn stopped(name: &str) -> String {
     format!("Stopped reading {name}")
 }
 
+/// How much of a picture the avatar field's check reads: its type, and for nearly every
+/// file its size in pixels, are in its first bytes. The whole picture is read and
+/// decoded once, by the Matrix worker when it is sent, under that read's own progress
+/// bounds (`user_fs`).
+pub const AVATAR_SNIFF_BYTES: u64 = 64 * 1024;
+
+/// Whether the file at `path` can be an avatar, from its start alone: a regular file
+/// within `limit`, of a picture type this app reads, and, when the first
+/// [`AVATAR_SNIFF_BYTES`] are the whole file, a picture whose header reads within the
+/// bounds. Calls `on_opened` once the file is open and its metadata read, before
+/// anything of it is read. The error is a sentence for the user.
+pub fn avatar_header_check(
+    path: &Path,
+    limit: Option<u64>,
+    on_opened: impl FnOnce(),
+) -> Result<(), String> {
+    let name = display_name(path);
+    let file = open(path).map_err(|err| unreadable(&name, &err))?;
+    let meta = file.metadata().map_err(|err| unreadable(&name, &err))?;
+    on_opened();
+    if meta.is_dir() {
+        return Err(format!("{name} is a folder; only files can be sent"));
+    }
+    if !meta.is_file() {
+        return Err(format!("{name} is not a regular file"));
+    }
+    if let Some(reason) = too_large(&name, meta.len(), limit) {
+        return Err(reason);
+    }
+    avatar_header(&name, file, meta.len())
+}
+
+/// [`avatar_header_check`] of the open `file` of `len` bytes: reads at most
+/// [`AVATAR_SNIFF_BYTES`] of it.
+fn avatar_header(name: &str, file: impl Read, len: u64) -> Result<(), String> {
+    let mut head = Vec::new();
+    file.take(AVATAR_SNIFF_BYTES)
+        .read_to_end(&mut head)
+        .map_err(|err| unreadable(name, &err))?;
+    let not_an_image = || format!("{name} is not a supported image");
+    let whole = head.len() as u64 >= len;
+    if whole {
+        return super::picture_type(&head)
+            .map(|_| ())
+            .ok_or_else(not_an_image);
+    }
+    // Only the start was read: its type must be a picture's this app reads. Whether the
+    // rest decodes, and its size in pixels (a JPEG's can come after more than this of
+    // camera data), the worker's read of the whole has the last word on.
+    match image::guess_format(&head) {
+        Ok(format) if format.reading_enabled() && format.to_mime_type().starts_with("image/") => {
+            Ok(())
+        }
+        _ => Err(not_an_image()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
@@ -910,5 +967,62 @@ mod tests {
         );
         assert!(stopped.is_err());
         assert!(seen.take().is_empty());
+    }
+
+    /// The avatar field's check reads the picture's start only, however large the file:
+    /// the whole is read once, by the worker, when it is sent.
+    #[test]
+    fn the_avatar_check_reads_only_the_start_of_a_picture() {
+        struct Counted<'a> {
+            data: &'a [u8],
+            at: usize,
+        }
+        impl Read for Counted<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let rest = self.data.get(self.at..).unwrap_or_default();
+                let n = rest.len().min(buf.len());
+                buf[..n].copy_from_slice(&rest[..n]);
+                self.at += n;
+                Ok(n)
+            }
+        }
+        let mut big = crate::upload::tests::png(64, 48);
+        big.resize(8 * 1024 * 1024, 0);
+        let mut reader = Counted { data: &big, at: 0 };
+        assert_eq!(
+            avatar_header("big.png", &mut reader, big.len() as u64),
+            Ok(())
+        );
+        assert!(
+            reader.at as u64 <= AVATAR_SNIFF_BYTES,
+            "read {} bytes of the picture",
+            reader.at
+        );
+
+        // On disk: a large picture passes on its start, once it is open; a large file
+        // that is no picture, or a small damaged one, does not.
+        let scratch = Scratch::new("avatar-start");
+        let opened = std::cell::Cell::new(false);
+        let path = scratch.file("photo.dat", &big);
+        assert_eq!(
+            avatar_header_check(&path, Some(16 * 1024 * 1024), || opened.set(true)),
+            Ok(())
+        );
+        assert!(opened.get());
+        let text = scratch.file("notes.png", &vec![b'a'; 200 * 1024]);
+        assert_eq!(
+            avatar_header_check(&text, None, || {}),
+            Err("notes.png is not a supported image".to_owned())
+        );
+        let damaged = scratch.file("damaged.png", b"\x89PNG\r\n\x1a\nnot a picture at all");
+        assert!(avatar_header_check(&damaged, None, || {}).is_err());
+        // Over the server's limit, from its metadata alone.
+        assert!(avatar_header_check(&path, Some(1024 * 1024), || {}).is_err());
+        // A file that cannot be opened never says it was.
+        let opened = std::cell::Cell::new(false);
+        assert!(
+            avatar_header_check(&scratch.0.join("missing.png"), None, || opened.set(true)).is_err()
+        );
+        assert!(!opened.get());
     }
 }

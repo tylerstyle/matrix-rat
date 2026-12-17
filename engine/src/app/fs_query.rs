@@ -31,9 +31,10 @@ use crate::upload::{self, Chosen, Completion};
 /// dropped-path check) before abandoning the pending slot and showing a truthful error.
 pub const FS_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Longer bound for [`FsQueryKind::AvatarPrepare`], which reads and decodes a full image
-/// file so a large high-resolution photo or healthy SMB share does not falsely trip the
-/// 2 s directory-stat timeout.
+/// Longer bound for [`FsQueryKind::AvatarPrepare`] once the file is open: reading the
+/// picture's start (`upload::AVATAR_SNIFF_BYTES`, 64 KiB). A share that cannot deliver
+/// that in 15 s does not answer; the whole picture is read and decoded by the Matrix
+/// worker when it is sent, under that read's own progress bounds.
 pub const AVATAR_PREPARE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Scope key identifying a room or thread's attachment list (`(room_id, thread_root)`).
@@ -64,8 +65,8 @@ pub enum FsKindKey {
 
 impl FsKindKey {
     /// Initial time after which a running thread on this lane is considered hung
-    /// (for `AvatarPrepare`, covers open/stat; once open succeeds and decode begins,
-    /// the runner switches the lane to [`AVATAR_PREPARE_TIMEOUT`]).
+    /// (for `AvatarPrepare`, covers open/stat; once the file is open and its start is
+    /// read, the runner switches the lane to [`AVATAR_PREPARE_TIMEOUT`]).
     #[cfg(not(target_family = "wasm"))]
     pub const fn timeout(self) -> Duration {
         let _ = self;
@@ -252,9 +253,9 @@ pub(super) enum FsReplyKind {
         raw: String,
         result: Result<PathBuf, String>,
     },
-    /// Sent once an `AvatarPrepare` query finished open/stat on disk and began decoding
-    /// the image, switching the UI from `"Checking picture…"` (2 s) to `"Preparing picture…"`
-    /// (`AVATAR_PREPARE_TIMEOUT`, 15 s).
+    /// Sent once an `AvatarPrepare` query finished open/stat on disk and began reading the
+    /// picture's start, switching the UI from `"Checking picture…"` (2 s) to
+    /// `"Reading picture…"` (`AVATAR_PREPARE_TIMEOUT`, 15 s).
     #[cfg_attr(
         target_family = "wasm",
         expect(
@@ -625,8 +626,8 @@ pub(super) struct PendingPathComplete {
 pub(super) struct PendingAvatarPrepare {
     pub id: u64,
     pub started_at: Instant,
-    /// Set once open/stat succeeds and image decode starts (switching timeout from 2 s
-    /// to `AVATAR_PREPARE_TIMEOUT`).
+    /// Set once open/stat succeeds and the picture's start is being read (switching the
+    /// timeout from 2 s to `AVATAR_PREPARE_TIMEOUT`).
     pub decoding_since: Option<Instant>,
     pub modal_gen: u64,
     pub target: PathFieldTarget,
@@ -979,7 +980,7 @@ impl App {
             && let Some(pending) = self.fs_queries.avatar_prepare.take()
         {
             let msg = if pending.decoding_since.is_some() {
-                "Preparing that picture took too long."
+                "Reading that picture is too slow."
             } else {
                 "That folder does not answer (a network mount?)."
             };
@@ -1125,12 +1126,12 @@ impl App {
         match target {
             PathFieldTarget::OwnAvatar => {
                 if let Some(Modal::OwnProfile(form)) = &mut self.modal {
-                    form.busy = Some("Preparing picture…");
+                    form.busy = Some("Reading picture…");
                 }
             }
             PathFieldTarget::RoomPicture => {
                 if let Some(Modal::RoomInfo(info)) = &mut self.modal {
-                    info.busy = Some("Preparing picture…");
+                    info.busy = Some("Reading picture…");
                 }
             }
         }
@@ -2146,8 +2147,8 @@ mod tests {
     }
 
     /// `AvatarPrepare` bounds open/stat to `FS_QUERY_TIMEOUT` (2 s) so a dead mount fails
-    /// fast with folder wording, and switches to `"Preparing picture…"` with
-    /// `AVATAR_PREPARE_TIMEOUT` (15 s) once open/stat succeeds and decode begins.
+    /// fast with folder wording, and switches to `"Reading picture…"` with
+    /// `AVATAR_PREPARE_TIMEOUT` (15 s) once open/stat succeeds and its start is read.
     #[test]
     fn avatar_prepare_uses_short_stat_timeout_and_longer_decode_timeout() {
         // 1. Stuck during open/stat -> expires at 2 s with folder-not-answering error.
@@ -2181,14 +2182,14 @@ mod tests {
             panic!("expected OwnProfile modal");
         }
 
-        // 2. Once open/stat succeeds (`AvatarDecoding`), label becomes `"Preparing picture…"`
+        // 2. Once open/stat succeeds (`AvatarDecoding`), label becomes `"Reading picture…"`
         // and the decode gets the full `AVATAR_PREPARE_TIMEOUT` (15 s).
         app.click_own_profile_slot(OwnProfilePopup::SET_AVATAR);
         let id = app.fs_queries.avatar_prepare.as_ref().unwrap().id;
         let _ = app.take_fs_queries();
         app.on_fs_reply(FsReply::avatar_decoding(id));
         if let Some(Modal::OwnProfile(form)) = &app.modal {
-            assert_eq!(form.busy, Some("Preparing picture…"));
+            assert_eq!(form.busy, Some("Reading picture…"));
         } else {
             panic!("expected OwnProfile modal");
         }
@@ -2212,7 +2213,7 @@ mod tests {
             assert!(form.busy.is_none());
             assert_eq!(
                 form.error.as_deref(),
-                Some("Preparing that picture took too long.")
+                Some("Reading that picture is too slow.")
             );
         } else {
             panic!("expected OwnProfile modal");

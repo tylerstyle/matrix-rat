@@ -46,6 +46,14 @@ mod disk {
         Err(NO_DISK.to_owned())
     }
 
+    pub fn avatar_header_check(
+        _path: &Path,
+        _limit: Option<u64>,
+        _on_opened: impl FnOnce(),
+    ) -> Result<(), String> {
+        Err(NO_DISK.to_owned())
+    }
+
     pub fn prepare_as(
         _path: &Path,
         _name: String,
@@ -73,8 +81,8 @@ pub use disk::{
     prepare_as_with_progress, prepare_with_progress,
 };
 pub use disk::{
-    check, command_files_with_hook, complete, dropped_files_with_hook, looks_like_dropped_paths,
-    prepare, prepare_as,
+    avatar_header_check, check, command_files_with_hook, complete, dropped_files_with_hook,
+    looks_like_dropped_paths, prepare, prepare_as,
 };
 
 /// What is accepted when the server's own limit could not be asked for: the whole file
