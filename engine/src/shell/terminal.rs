@@ -870,6 +870,9 @@ impl WorkerRestartBudget {
     }
 }
 
+/// The most of what a worker that went said before it, applied at a quit: what is held
+/// and the channel are bounded already, this only bounds the loop.
+const QUIT_ANSWERS_MOST: usize = 4096;
 /// Maximum grace time to wait for a crashed worker's previous `Client` (and its
 /// SingleProcess SQLite/crypto stores) to finish dropping before respawning.
 const WORKER_CLIENT_DROP_FENCE: Duration = Duration::from_secs(4);
@@ -924,7 +927,10 @@ impl WorkerLoopState {
     /// At quit: a worker whose command channel has closed has crashed, though its
     /// `WorkerCrashed` may still be held back until its stores' files close. The app
     /// takes it as down now, so the quit writes the open draft and the recent saves to
-    /// `pending-drafts.json` instead of sending them into the closed channel.
+    /// `pending-drafts.json` instead of sending them into the closed channel. What the
+    /// worker said before it went is applied first, as at a quit with a live worker
+    /// (`wait_for_text_answers`): a message the send queue holds already is not given
+    /// back, to be sent at the next start and stand in its composer too.
     fn take_gone_worker_at_quit(&mut self, app: &mut App) {
         if !self
             .matrix
@@ -941,7 +947,23 @@ impl WorkerLoopState {
         {
             self.dying_client = prev_slot;
         }
-        self.events = None;
+        let mut events = self.events.take();
+        let mut held = std::mem::take(&mut self.held);
+        for _ in 0..QUIT_ANSWERS_MOST {
+            let Some(event) = held
+                .pop()
+                .or_else(|| events.as_mut().and_then(|events| events.try_recv().ok()))
+            else {
+                break;
+            };
+            if matches!(
+                event,
+                MatrixEvent::WorkerCrashed | MatrixEvent::WorkerNeedsRestart
+            ) {
+                break;
+            }
+            app.on_matrix(event);
+        }
         self.alive = false;
         self.restart_at = None;
         app.on_worker_crashed(false);
@@ -3703,7 +3725,8 @@ mod tests {
     /// A quit after a crash whose `WorkerCrashed` has not come yet (it waits until the
     /// stores' files close, up to seconds) writes the open draft to
     /// `pending-drafts.json`: the worker's command channel is closed, so the save the
-    /// quit would send there is lost.
+    /// quit would send there is lost. The messages the worker said the send queue holds,
+    /// held or still in the channel, are not written with it.
     #[tokio::test]
     async fn a_quit_before_a_crash_is_told_keeps_the_open_draft() {
         use super::{App, Config};
@@ -3746,17 +3769,34 @@ mod tests {
             call_participants: 0,
             lineage: Default::default(),
         }]));
+        // Two messages went before the crash, as the worker said: one answer held, one
+        // still in the channel.
+        let mut commands = commands;
+        let mut sent = Vec::new();
+        for message in ["see you at eight", "bring the keys"] {
+            app.composer.set_text(message);
+            app.perform(crate::action::Action::Send);
+            while let Ok(command) = commands.try_recv() {
+                if let crate::matrix::MatrixCmd::Send { send, .. } = command {
+                    sent.push(send);
+                }
+            }
+        }
+        assert_eq!(sent.len(), 2);
         app.composer.set_text("half-written reply");
         // The worker crashed: its command receiver went with the unwind, and the event
         // that tells it has not come.
         drop(commands);
         let (events_tx, events) = crate::matrix::matrix_event_channel();
+        let mut held = super::external_editor::HeldEvents::default();
+        held.push(MatrixEvent::TextQueued(sent[0]));
+        let _ = events_tx.send(MatrixEvent::TextQueued(sent[1]));
         drop(events_tx);
         let worker = super::WorkerLoopState {
             matrix: Some(handle),
             events: Some(events),
             alive: true,
-            held: super::external_editor::HeldEvents::default(),
+            held,
             budget: super::WorkerRestartBudget::default(),
             restart_at: None,
             dying_client: None,
