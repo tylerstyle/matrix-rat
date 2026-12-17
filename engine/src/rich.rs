@@ -943,8 +943,8 @@ struct Builder {
 }
 
 /// A line that shows nothing: no text and no table.
-fn is_blank(line: &RichLine) -> bool {
-    line.table.is_none() && line.segments.iter().all(|s| s.text.trim().is_empty())
+fn shows_nothing(line: &RichLine) -> bool {
+    line.table.is_none() && line.segments.iter().all(|s| is_blank(&s.text))
 }
 
 impl Builder {
@@ -989,7 +989,9 @@ impl Builder {
         // one, however many empty paragraphs or line breaks came between, and none at the
         // top. It goes in only once the paragraph has something to show, so none is left
         // at the bottom either. It keeps the quote bars; a list marker waits for the text.
-        if std::mem::take(&mut self.gap) && self.rich.lines.last().is_some_and(|l| !is_blank(l)) {
+        if std::mem::take(&mut self.gap)
+            && self.rich.lines.last().is_some_and(|l| !shows_nothing(l))
+        {
             let indent = self.indent();
             self.rich.lines.push(RichLine {
                 prefix: indent.clone(),
@@ -2684,7 +2686,7 @@ mod tests {
         assert!(
             many.lines
                 .windows(2)
-                .all(|pair| !(is_blank(&pair[0]) && is_blank(&pair[1])))
+                .all(|pair| !(shows_nothing(&pair[0]) && shows_nothing(&pair[1])))
         );
         assert_eq!(
             from_html(&format!(
@@ -2699,7 +2701,7 @@ mod tests {
     }
 
     #[test]
-    fn paragraphs_in_a_table_cell_or_a_reply_fallback_get_no_blank_line() {
+    fn paragraphs_in_a_table_cell_stay_compact_and_a_reply_fallback_adds_no_blank_line() {
         let cell = from_html("<table><tr><td><p>a</p><p>b</p></td></tr></table>");
         let lines: Vec<String> = cell.tables[0].rows[0].cells[0]
             .lines
