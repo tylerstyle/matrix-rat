@@ -2268,6 +2268,7 @@ pub fn spawn_with(paths: Paths, options: WorkerOptions) -> (MatrixHandle, Matrix
     #[cfg(not(target_family = "wasm"))]
     {
         let events_for_supervisor = events.clone();
+        let store_dir = paths.store_dir();
         let worker_slot = client_slot.clone();
         let inner = rt::spawn(crate::crash::supervise_worker_task(async move {
             let _active_guard = active_guard;
@@ -2286,6 +2287,7 @@ pub fn spawn_with(paths: Paths, options: WorkerOptions) -> (MatrixHandle, Matrix
         rt::spawn(supervise_spawned_worker(
             inner,
             events_for_supervisor,
+            store_dir,
             || {
                 // Tiny bounded libc write (~300 B to local data dir) right after worker
                 // unwind; acceptable on the supervisor task.
@@ -2321,11 +2323,13 @@ pub fn spawn_with(paths: Paths, options: WorkerOptions) -> (MatrixHandle, Matrix
 
 /// Awaits the inner worker task and, if it panicked, records the crash note and emits
 /// [`MatrixEvent::WorkerCrashed`] after the worker (and its `Client`/SQLite stores) has
-/// already finished unwinding (`A4-1`). A clean `Ok(())` exit closes the channel silently.
+/// already finished unwinding (`A4-1`), and the files of the stores in `store_dir` are
+/// closed. A clean `Ok(())` exit closes the channel silently.
 #[cfg(not(target_family = "wasm"))]
 async fn supervise_spawned_worker(
     inner: rt::JoinHandle<()>,
     events: crate::matrix::MatrixEventTx,
+    store_dir: std::path::PathBuf,
     record_panic: impl FnOnce() + Send,
 ) {
     match inner.await {
@@ -2333,6 +2337,13 @@ async fn supervise_spawned_worker(
         Err(err) if err.is_panic() => {
             tracing::error!("matrix worker task panicked");
             record_panic();
+            // The unwind dropped the session's client without closing it, and its stores'
+            // files close on the blocking threads a moment later. The restart opens them
+            // again (or sets them aside), so it waits for that, as every other end of a
+            // session does before its stores are touched again (`session::close`).
+            if !session::until_closed(&store_dir).await {
+                tracing::warn!("the stores of a session that crashed were still open");
+            }
             let _ = events.send(MatrixEvent::WorkerCrashed);
         }
         Err(_) => {}
@@ -10102,7 +10113,8 @@ mod tests {
             let _hold = worker_events;
             panic!("synthetic worker panic");
         });
-        supervise_spawned_worker(inner, events_tx, move || {
+        let nowhere = std::env::temp_dir().join("matrix-rat-supervise-no-store");
+        supervise_spawned_worker(inner, events_tx, nowhere.clone(), move || {
             recorded_flag.store(true, Ordering::SeqCst);
         })
         .await;
@@ -10124,7 +10136,7 @@ mod tests {
         let inner = rt::spawn(async move {
             let _hold = worker_events;
         });
-        supervise_spawned_worker(inner, events_tx, move || {
+        supervise_spawned_worker(inner, events_tx, nowhere, move || {
             recorded_flag.store(true, Ordering::SeqCst);
         })
         .await;
@@ -10136,6 +10148,48 @@ mod tests {
             events_rx.recv().await.is_none(),
             "clean exit must close events without WorkerCrashed"
         );
+    }
+
+    /// After a crash, the restart is announced only once no file of the crashed
+    /// session's stores is open any more: what the unwind dropped closes them a moment
+    /// later, and the next worker opens them again (or sets them aside).
+    #[tokio::test]
+    async fn a_crash_is_announced_only_once_the_stores_files_are_closed() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let store_dir = std::env::temp_dir().join(format!(
+            "matrix-rat-supervise-store-open-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&store_dir);
+        std::fs::create_dir_all(&store_dir).unwrap();
+        let open = std::fs::File::create(store_dir.join("matrix-sdk-state.sqlite3")).unwrap();
+        let closed = Arc::new(AtomicBool::new(false));
+        let closed_flag = Arc::clone(&closed);
+        // What the blocking threads do after the unwind: the file closes 300 ms later.
+        let closer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            closed_flag.store(true, Ordering::SeqCst);
+            drop(open);
+        });
+        let (events_tx, mut events_rx) = crate::matrix::matrix_event_channel();
+        let worker_events = events_tx.clone();
+        let inner = rt::spawn(async move {
+            let _hold = worker_events;
+            panic!("synthetic worker panic");
+        });
+        supervise_spawned_worker(inner, events_tx, store_dir.clone(), || {}).await;
+        assert!(matches!(
+            events_rx.recv().await,
+            Some(MatrixEvent::WorkerCrashed)
+        ));
+        assert!(
+            closed.load(Ordering::SeqCst),
+            "the crash was announced while a store file was still open"
+        );
+        closer.join().unwrap();
+        let _ = std::fs::remove_dir_all(&store_dir);
     }
 
     /// Unwinding a task that owns session managers and event handler drop guards drops

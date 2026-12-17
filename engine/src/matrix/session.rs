@@ -538,7 +538,7 @@ pub(super) async fn store_open_below(dir: PathBuf) -> Option<bool> {
 
 /// Waits until no file in `dir` is open in this process ([`open_in`]), at most
 /// [`CLOSE_MOST`]: whether none is (or that cannot be told).
-async fn until_closed(dir: &Path) -> bool {
+pub(super) async fn until_closed(dir: &Path) -> bool {
     let deadline = crate::time::Instant::now() + CLOSE_MOST;
     loop {
         let folder = dir.to_owned();
