@@ -75,14 +75,14 @@ use crate::images::{MAX_DECODE_ALLOC, MAX_DECODE_SIDE, human_size_down, human_si
 use crate::movie::Movie;
 use crate::text::sanitize_line;
 
+pub use disk::{
+    avatar_header_check, check, command_files_with_hook, complete, dropped_files_with_hook,
+    looks_like_dropped_paths, prepare, prepare_as,
+};
 #[cfg(not(target_family = "wasm"))]
 pub use disk::{
     candidate_command_paths, candidate_complete_dir, candidate_dropped_paths,
     prepare_as_with_progress, prepare_with_progress,
-};
-pub use disk::{
-    avatar_header_check, check, command_files_with_hook, complete, dropped_files_with_hook,
-    looks_like_dropped_paths, prepare, prepare_as,
 };
 
 /// What is accepted when the server's own limit could not be asked for: the whole file
