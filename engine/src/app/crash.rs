@@ -2920,34 +2920,47 @@ mod tests {
         last.expect("a message was handed to the worker")
     }
 
-    /// A message and the caption of files sent after it come back in the order they
-    /// were sent, whichever kind each is: the oldest on top.
+    /// A message and the caption of files sent before or after it come back in the order
+    /// they were sent, whichever kind each is: the oldest on top.
     #[test]
-    fn a_crash_returns_a_message_and_a_later_caption_in_the_order_they_were_sent() {
+    fn a_crash_returns_messages_and_captions_in_the_order_they_were_sent() {
         use crate::upload::{Chosen, Source};
         const MESSAGE: &str = "we meet at the venue";
         const CAPTION: &str = "the venue, from the north side";
 
-        let (mut app, _commands) = logged_in_to_a_and_b();
-        app.composer.set_text(MESSAGE);
-        app.perform(Action::Send);
-        app.composer.set_text(CAPTION);
-        app.attach_files(vec![Chosen {
-            source: Source::Bytes {
+        let send_message = |app: &mut App| {
+            app.composer.set_text(MESSAGE);
+            app.perform(Action::Send);
+        };
+        let send_files = |app: &mut App| {
+            app.composer.set_text(CAPTION);
+            app.attach_files(vec![Chosen {
+                source: Source::Bytes {
+                    name: "venue.jpg".to_owned(),
+                    mime: "image/jpeg".to_owned(),
+                    data: vec![1, 2, 3].into(),
+                    small: None,
+                    video: None,
+                },
                 name: "venue.jpg".to_owned(),
-                mime: "image/jpeg".to_owned(),
-                data: vec![1, 2, 3].into(),
-                small: None,
-                video: None,
-            },
-            name: "venue.jpg".to_owned(),
-            size: 3,
-        }]);
-        assert!(app.send_attachments());
-        assert!(app.composer.is_empty());
+                size: 3,
+            }]);
+            assert!(app.send_attachments());
+        };
 
+        let (mut app, _commands) = logged_in_to_a_and_b();
+        send_message(&mut app);
+        send_files(&mut app);
+        assert!(app.composer.is_empty());
         app.on_worker_crashed(false);
         assert_eq!(app.composer.text(), format!("{MESSAGE}\n\n{CAPTION}"));
+
+        let (mut app, _commands) = logged_in_to_a_and_b();
+        send_files(&mut app);
+        send_message(&mut app);
+        assert!(app.composer.is_empty());
+        app.on_worker_crashed(false);
+        assert_eq!(app.composer.text(), format!("{CAPTION}\n\n{MESSAGE}"));
     }
 
     /// A message given back at a crash comes back once: the answer the stopped worker
@@ -2963,19 +2976,22 @@ mod tests {
         let send = last_text_send(&mut commands);
         app.on_worker_crashed(true);
         assert_eq!(app.composer.text(), MESSAGE);
+        // The user writes it anew.
+        const ANEW: &str = "we meet at the station";
+        app.composer.set_text(ANEW);
 
         app.on_matrix(MatrixEvent::TextNotSent {
             send,
             reason: "Could not send: not connected".to_owned(),
         });
-        assert_eq!(app.composer.text(), MESSAGE, "given back once");
+        assert_eq!(app.composer.text(), ANEW, "given back once");
         let (handle, _commands) = crate::matrix::MatrixHandle::for_test();
         app.attach_worker(handle);
         app.on_matrix(MatrixEvent::LoggedIn {
             user_id: "@alice:x".to_owned(),
         });
         app.on_worker_crashed(false);
-        assert_eq!(app.composer.text(), MESSAGE, "nor at the next crash");
+        assert_eq!(app.composer.text(), ANEW, "nor at the next crash");
     }
 
     /// A message out when the session ends in a soft logout is kept for after it once,
