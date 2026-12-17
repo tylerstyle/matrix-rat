@@ -449,6 +449,24 @@ const CLOSE_LOOK: Duration = Duration::from_millis(10);
 const STORE_STILL_OPEN: &str = "The local store of the session before is still in use; \
      nothing was changed. Try again in a moment.";
 
+/// Said when a start (or a login again) finds the store, which would not open, still
+/// open after all, and so sets none of its caches aside ([`open_store`]).
+const STORE_IN_USE: &str =
+    "The local store is still in use; nothing was changed. Try again in a moment.";
+
+/// The error of [`open_store`] when the store is still open: the start says
+/// [`STORE_IN_USE`] and nothing more.
+#[derive(Debug)]
+struct StoreInUse;
+
+impl std::fmt::Display for StoreInUse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(STORE_IN_USE)
+    }
+}
+
+impl std::error::Error for StoreInUse {}
+
 /// Whether a file in `dir` (below it, not `dir` itself) is open in this process; `None`
 /// where that cannot be told (without `/proc`, as off Linux, or without `dir`). A file
 /// deleted while open counts: what holds it may still use its name.
@@ -604,8 +622,8 @@ async fn let_go(client: Client, paths: &Paths) {
 /// Opens the saved session's stores. If they do not open, the caches are set aside
 /// (never deleted) and the stores tried once more: a damaged cache is no reason to log
 /// in again. Whether they were set aside; the error of the first try if the second
-/// fails too, with the caches back in place, or if what the first try opened is still
-/// open (then nothing is moved).
+/// fails too, with the caches back in place; [`StoreInUse`] if a file of the store is
+/// still open after the first try (then nothing is moved).
 async fn open_store(
     paths: &Paths,
     homeserver: &str,
@@ -619,8 +637,11 @@ async fn open_store(
     // What the first try opened closes after it failed; the caches move once it has
     // ([`open_in`]).
     if !until_closed(&paths.store_dir()).await {
-        tracing::warn!("the store's caches were not set aside: the store is still open");
-        return Err(err);
+        tracing::warn!(
+            why = %crate::logsafe::kind_any(&err),
+            "the store's caches were not set aside: the store is still open"
+        );
+        return Err(StoreInUse.into());
     }
     let files = paths.clone();
     let Some(aside) = on_disk(move |disk| move_caches_aside(disk, &files)).await else {
@@ -1338,6 +1359,9 @@ pub async fn restore_with<K: KeyringBackend>(
     .await
     {
         Ok(opened) => opened,
+        Err(err) if err.is::<StoreInUse>() => {
+            return RestoreOutcome::Blocked(Blocked::new(Hold::Unreadable, STORE_IN_USE));
+        }
         Err(err) => {
             return RestoreOutcome::Blocked(Blocked::new(
                 Hold::Unreadable,
@@ -3544,14 +3568,16 @@ mod tests {
         // the databases: a database file written over while a client has it open shares
         // that client's journal by its name.)
         let held = std::fs::File::create(paths.store_dir().join("held")).unwrap();
-        let outcome = restore_with(&paths, &options, &keyring).await;
-        assert!(matches!(
-            outcome,
-            RestoreOutcome::Blocked(Blocked {
-                hold: Hold::Unreadable,
-                ..
-            })
-        ));
+        if store_open(&paths).await.is_none() {
+            return no_proc();
+        }
+        let RestoreOutcome::Blocked(Blocked { hold, reason }) =
+            restore_with(&paths, &options, &keyring).await
+        else {
+            panic!("a cache was set aside while the store was open");
+        };
+        assert_eq!(hold, Hold::Unreadable);
+        assert_eq!(reason, STORE_IN_USE);
         assert!(!damaged_cache_dir(&paths, 1).exists());
         for cache in &caches {
             assert_eq!(std::fs::read(cache).unwrap(), damage);
