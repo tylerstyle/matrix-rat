@@ -2003,6 +2003,20 @@ async fn end_session(_paths: &Paths, active: session::ActiveSession) {
     drop(active);
 }
 
+/// A session that ends for good, whose stores and search index are deleted next (a
+/// logout, an expired session): natively as [`end_session`], and its search index is
+/// closed too and its rooms' folders deleted (`session::close_for_good`).
+#[cfg(not(target_family = "wasm"))]
+async fn end_session_for_good(paths: &Paths, active: session::ActiveSession) {
+    session::close_for_good(paths, active).await;
+}
+
+/// The browser's, as [`end_session`].
+#[cfg(target_family = "wasm")]
+async fn end_session_for_good(_paths: &Paths, active: session::ActiveSession) {
+    drop(active);
+}
+
 /// What came of waiting on the login screen.
 enum LoginNext {
     /// A login: its session, and a note for the user if there is one.
@@ -2237,7 +2251,7 @@ impl Worker {
             }
             Ok(SessionEnd::Expired) => {
                 let target = active.target.clone();
-                end_session(&self.paths, active).await;
+                end_session_for_good(&self.paths, active).await;
                 session::forget(&self.paths, Some(&target)).await;
                 *pending = Some(PendingAuth::Fresh {
                     reason: Some("Your session has expired. Please log in again.".to_owned()),
@@ -2260,8 +2274,8 @@ impl Worker {
                     }
                 }
                 // Closed before they are deleted: what still used them would make a
-                // database again in the folder being deleted.
-                end_session(&self.paths, active).await;
+                // database again in the folder being deleted, or a room's index.
+                end_session_for_good(&self.paths, active).await;
                 session::clear(&self.paths, Some(&target)).await;
                 if let Some(note) = &reason {
                     keep_note_over_reload(note);

@@ -498,12 +498,11 @@ async fn until_closed(dir: &Path) -> bool {
     }
 }
 
-/// Closes the stores of `client`, whose files are in `store`, lets the client go, and
-/// waits until those files are closed ([`until_closed`]): whether they are. A closed
-/// store refuses everyone, also the SDK's own tasks, which may hold the client a while
-/// after its session ended (its encryption setup asks the server): none of them opens a
-/// database again, or writes into one, once the session is over.
-async fn close_stores(client: Client, store: &Path) -> bool {
+/// Closes the stores of `client`, at most [`CLOSE_MOST`]. A closed store refuses
+/// everyone, also the SDK's own tasks, which may hold the client a while after its
+/// session ended (its encryption setup asks the server): none of them opens a database
+/// again, or writes into one, once the session is over.
+async fn pause(client: &Client) {
     match crate::rt::timeout(CLOSE_MOST, client.pause()).await {
         Ok(Ok(())) => {}
         Ok(Err(err)) => {
@@ -513,6 +512,13 @@ async fn close_stores(client: Client, store: &Path) -> bool {
             tracing::warn!(why = %crate::logsafe::TIMED_OUT, "could not close the stores");
         }
     }
+}
+
+/// Closes the stores of `client`, whose files are in `store` ([`pause`]), lets the
+/// client go, and waits until those files are closed ([`until_closed`]): whether they
+/// are.
+async fn close_stores(client: Client, store: &Path) -> bool {
+    pause(&client).await;
     drop(client);
     until_closed(store).await
 }
@@ -524,6 +530,64 @@ pub async fn close(paths: &Paths, active: ActiveSession) {
     if !close_stores(active.client, &paths.store_dir()).await {
         tracing::warn!("the stores of a session that ended were still open");
     }
+}
+
+/// [`close`], for a session whose search index is deleted next with its stores (a
+/// logout, an expired session): the index is closed too, and its rooms' folders
+/// deleted, before the client goes ([`clear_index`]). The SDK's own tasks may hold the
+/// client a while longer, and with it the index of each room it opened, which writes
+/// into the room's folder whenever it is given events; the folder of the index would
+/// then be made again, or stay half deleted. When this returns, no file of the index is
+/// open either, unless that took longer than [`CLOSE_MOST`].
+pub async fn close_for_good(paths: &Paths, active: ActiveSession) {
+    let client = active.client;
+    pause(&client).await;
+    clear_index(&client).await;
+    drop(client);
+    if !until_closed(&paths.store_dir()).await {
+        tracing::warn!("the stores of a session that ended were still open");
+    }
+    if !until_closed(&paths.search_dir()).await {
+        tracing::warn!("the search index of a session that ended was still open");
+    }
+}
+
+/// Closes the search index of `client` and deletes its rooms' folders
+/// ([`delete_index`]), at most [`CLOSE_MOST`]. The SDK deletes the folders in its async
+/// function without leaving the thread, so this is a step on the blocking threads, as
+/// all the session's disk work is ([`on_disk`]): a folder that will not go holds one of
+/// those, never a thread the worker's tasks run on, and the session's end goes on
+/// without it after [`CLOSE_MOST`].
+async fn clear_index(client: &Client) {
+    let index = client.search_index().clone();
+    let runtime = tokio::runtime::Handle::current();
+    let cleared = on_disk(move |disk| delete_index(disk, &runtime, &index));
+    match crate::rt::timeout(CLOSE_MOST, cleared).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            tracing::warn!(why = %crate::logsafe::kind(&err), "could not delete the search index");
+        }
+        Err(_) => {
+            tracing::warn!(why = %crate::logsafe::TIMED_OUT, "could not delete the search index");
+        }
+    }
+}
+
+/// The SDK's [`clear`](matrix_sdk::search_index::SearchIndex::clear) of the search
+/// index: it waits until nothing writes into the index, closes the index of every room,
+/// and deletes their folders and its mark that the stored events were indexed (any
+/// other file in the folder stays).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a step on the blocking threads, which waits for an async function of the SDK \
+              that deletes folders without leaving its thread"
+)]
+fn delete_index(
+    _: &OnDisk,
+    runtime: &tokio::runtime::Handle,
+    index: &matrix_sdk::search_index::SearchIndex,
+) -> std::io::Result<()> {
+    runtime.block_on(index.clear())
 }
 
 /// Lets a client go whose session does not go on after its stores opened (a step after
@@ -3238,6 +3302,84 @@ mod tests {
                 .await
                 .is_err()
         );
+        drop(held);
+        let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
+    }
+
+    /// A session that ends for good (a logout, an expired session) closes its search
+    /// index before the index's folder is deleted ([`close_for_good`]), also where the
+    /// client lives on (the SDK's own tasks hold it a while): what still holds it has
+    /// no room's index open any more, which would write into the room's folder, nothing
+    /// of the index is open, and the folder goes whole.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_end_for_good_closes_the_search_index_while_a_task_holds_the_client() {
+        use crate::matrix::spaces::fake;
+        use matrix_sdk::authentication::SessionTokens;
+        const ROOM: &str = "!indexed:localhost";
+        const WORD: &str = "mooncake";
+        let said = serde_json::json!({
+            "type": "m.room.message",
+            "content": { "msgtype": "m.text", "body": format!("a {WORD} for everyone") },
+            "sender": "@bob:localhost",
+            "event_id": "$said",
+            "origin_server_ts": 1_700_000_000_000_u64,
+        });
+        let mut room = fake::joined(false, vec![]);
+        room["timeline"] = serde_json::json!({ "events": [said], "limited": false });
+        let server = fake::Server::start(serde_json::json!({ "join": { ROOM: room } })).await;
+        let paths = temp_paths("index-closed");
+        let client = offline_client(&paths, &server.url, "a passphrase", false)
+            .await
+            .unwrap();
+        let session = AuthSession::Matrix(MatrixSession {
+            meta: matrix_sdk::SessionMeta {
+                user_id: fake::ME.try_into().unwrap(),
+                device_id: "FAKE".into(),
+            },
+            tokens: SessionTokens {
+                access_token: "token".into(),
+                refresh_token: None,
+            },
+        });
+        client.restore_session(session).await.unwrap();
+        client
+            .sync_once(matrix_sdk::config::SyncSettings::default())
+            .await
+            .unwrap();
+        // How many messages a search of the room's index finds.
+        async fn found(client: &Client) -> usize {
+            let room = client.get_room(ROOM.try_into().unwrap()).expect("the room");
+            room.search(WORD, 10, None)
+                .await
+                .map_or(0, |result| result.total_count)
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while found(&client).await == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the index never found it");
+        assert!(paths.search_dir().join(ROOM).is_dir());
+
+        let held = client.clone();
+        let active = ActiveSession {
+            client,
+            passphrase: "a passphrase".to_owned(),
+            in_keyring: false,
+            keyring_profile: None,
+            target: logged_in_target("FAKE"),
+        };
+        close_for_good(&paths, active).await;
+        assert_eq!(found(&held).await, 0, "the room's index is still open");
+        assert!(!paths.search_dir().join(ROOM).exists());
+        let search = paths.search_dir();
+        match on_disk(move |disk| open_in(disk, &search)).await {
+            Some(open) => assert!(!open, "a file of the index stayed open"),
+            None => no_proc(),
+        }
+        clear_with(&paths, None, &TestKeyring::default()).await;
+        assert!(!paths.search_dir().exists());
         drop(held);
         let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
     }
