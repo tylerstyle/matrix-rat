@@ -202,7 +202,12 @@ async fn run(client: Client, pauses: &'static [Duration], turns: Arc<AtomicUsize
                 rows.answered(now);
                 restart(&client, rows.take_due(now));
             }
-            () = super::until(next) => restart(&client, rows.take_due(Instant::now())),
+            () = super::until(next) => {
+                // A timer may wake a little early (the browser's to the millisecond):
+                // what it woke for is due all the same, and not woken for once more.
+                let now = next.map_or_else(Instant::now, |due| Instant::now().max(due));
+                restart(&client, rows.take_due(now));
+            }
         }
         rows.forget_quiet(Instant::now());
     }
