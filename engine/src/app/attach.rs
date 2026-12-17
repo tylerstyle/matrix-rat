@@ -791,6 +791,13 @@ impl App {
                             rep,
                         );
                     } else {
+                        // Their caption stays the stored draft until the send queue holds
+                        // them: stored now if it is not yet, as reading and encrypting
+                        // the files may take a while, and a crash or a kill meanwhile
+                        // would lose it.
+                        if !handed_text.trim().is_empty() {
+                            self.save_draft();
+                        }
                         self.send_matrix(MatrixCmd::SendFiles {
                             send: send_id,
                             room_id: room_id.clone(),
@@ -1776,6 +1783,25 @@ mod tests {
             "The connection stopped before it was sent: 1 of 3 files went, the others wait \
              to be sent again"
         );
+    }
+
+    /// The caption of files is stored as the draft before they are handed to the worker,
+    /// though it was typed a moment ago: reading and encrypting them may take a while.
+    /// Before, it was stored only after a pause in typing, so a crash or a kill
+    /// meanwhile lost it.
+    #[test]
+    fn the_caption_of_files_is_stored_before_they_go() {
+        let scratch = Scratch::new("app-caption-stored");
+        let notes = scratch.file("notes.txt", b"hello");
+        let (mut app, mut commands) = connected();
+        app.on_event(InputEvent::Paste(notes.display().to_string()));
+        type_text(&mut app, "the caption");
+        app.on_event(key(KeyCode::Enter));
+        let order: Vec<String> = std::iter::from_fn(|| commands.try_recv().ok())
+            .map(|command| command.describe())
+            .filter(|seen| seen.starts_with("SaveDraft") || seen.starts_with("SendFiles"))
+            .collect();
+        assert_eq!(order, ["SaveDraft(!a, 11 bytes)", "SendFiles(!a, 1 files)"]);
     }
 
     #[test]
