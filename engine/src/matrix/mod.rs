@@ -2554,7 +2554,9 @@ impl Worker {
                             }
                             // A message or files are answered as not sent; anything
                             // else waits for nothing.
-                            Some(command) => refuse_send(&self.events, &command),
+                            Some(command) => {
+                                refuse_send(&self.events, &command, NOT_CONNECTED);
+                            }
                         },
                     }
                 }
@@ -2634,7 +2636,7 @@ impl Worker {
                 | MatrixCmd::SendFiles { .. }
                 | MatrixCmd::BigUpload(BigUploadCmd::Start { .. })
                 | MatrixCmd::InThread { .. }) => {
-                    refuse_send(events, &command);
+                    refuse_send(events, &command, NOT_CONNECTED);
                     continue;
                 }
                 // Anything else was meant for a session that has ended.
@@ -2814,7 +2816,9 @@ impl Worker {
                         }
                         // Nothing is sent while a login is under way: a message or
                         // files go back to their conversation.
-                        Some(command) => refuse_send(events, &command),
+                        Some(command) => {
+                            refuse_send(events, &command, NOT_CONNECTED);
+                        }
                     },
                 }
             };
@@ -3546,12 +3550,16 @@ impl Worker {
                     // the excess command instead of dropping an earlier one silently.
                     Some(command) if self.is_fenced() || sync_paused => {
                         if paused_commands.len() >= MAX_PAUSED_COMMANDS {
-                            drop(command);
                             tracing::warn!("paused worker command buffer full: refusing command");
-                            self.emit(MatrixEvent::ActionFailed(
-                                "The Matrix side is paused; try again once this tab resumes."
-                                    .to_owned(),
-                            ));
+                            // A message or files go back to their conversation, as not
+                            // sent; anything else is refused with a word.
+                            if !refuse_send(&self.events, &command, PAUSED_FULL) {
+                                self.emit(MatrixEvent::ActionFailed(
+                                    "The Matrix side is paused; try again once this tab resumes."
+                                        .to_owned(),
+                                ));
+                            }
+                            drop(command);
                         } else {
                             paused_commands.push_back(command);
                         }
@@ -3986,9 +3994,8 @@ const STOPPED: &str = "The connection stopped before it was sent";
 /// login, while one is under way, or while a failed session waits to start again) are
 /// answered at once, so that they go back to their conversation (see
 /// [`MatrixEvent::TextNotSent`], [`MatrixEvent::FilesNotSent`]; a big upload fails, to
-/// be tried again). Other commands are left alone.
-fn refuse_send(events: &UnboundedSender<MatrixEvent>, command: &MatrixCmd) {
-    const NOT_CONNECTED: &str = "Could not send: not connected";
+/// be tried again). Other commands are left alone: whether `command` was answered.
+fn refuse_send(events: &UnboundedSender<MatrixEvent>, command: &MatrixCmd, reason: &str) -> bool {
     let inner = if let MatrixCmd::InThread { command, .. } = command {
         command.as_ref()
     } else {
@@ -3998,12 +4005,12 @@ fn refuse_send(events: &UnboundedSender<MatrixEvent>, command: &MatrixCmd) {
     let answer = if let MatrixCmd::Send { send, .. } = inner {
         MatrixEvent::TextNotSent {
             send: *send,
-            reason: NOT_CONNECTED.to_owned(),
+            reason: reason.to_owned(),
         }
     } else if let MatrixCmd::SendFiles { send, .. } = inner {
         MatrixEvent::FilesNotSent {
             send: *send,
-            reason: NOT_CONNECTED.to_owned(),
+            reason: reason.to_owned(),
         }
     } else if let MatrixCmd::BigUpload(BigUploadCmd::Start {
         upload, attempt, ..
@@ -4012,13 +4019,20 @@ fn refuse_send(events: &UnboundedSender<MatrixEvent>, command: &MatrixCmd) {
         MatrixEvent::BigUpload(BigUploadUpdate {
             upload: *upload,
             attempt: *attempt,
-            state: BigUploadState::Failed(NOT_CONNECTED.to_owned()),
+            state: BigUploadState::Failed(reason.to_owned()),
         })
     } else {
-        return;
+        return false;
     };
     let _ = events.send(answer);
+    true
 }
+
+/// Why a message or files are answered as not sent when there is no session.
+const NOT_CONNECTED: &str = "Could not send: not connected";
+/// Why a message or files are answered as not sent when they come while this tab is
+/// paused (frozen) and too much waits already.
+const PAUSED_FULL: &str = "Could not send: this tab is paused";
 
 /// The sync is through again after it failed: what waited for the connection goes
 /// on. The search history catches up on what an outage left short. Every room's send
@@ -8276,6 +8290,40 @@ mod tests {
             refusal.contains("paused"),
             "unexpected refusal wording: {refusal}"
         );
+        // A message and files past the cap go back to their conversation, as not sent.
+        // Before, they were refused like any command, and never answered: their text
+        // and files were neither sent nor given back.
+        handle.send(MatrixCmd::Send {
+            send: 7,
+            room_id: "!none:localhost".to_owned(),
+            message: crate::format::parse("hello"),
+            reply_to: None,
+        });
+        handle.send(MatrixCmd::SendFiles {
+            send: 8,
+            room_id: "!none:localhost".to_owned(),
+            files: vec![std::path::PathBuf::from("/nowhere/notes.txt").into()],
+            caption: None,
+            reply_to: None,
+        });
+        let not_sent = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut answered = Vec::new();
+            while answered.len() < 2 {
+                match events.recv().await.expect("worker stopped") {
+                    MatrixEvent::TextNotSent { send, reason }
+                    | MatrixEvent::FilesNotSent { send, reason } => {
+                        assert_eq!(reason, "Could not send: this tab is paused");
+                        answered.push(send);
+                    }
+                    MatrixEvent::ActionFailed(msg) => panic!("refused, not answered: {msg}"),
+                    _ => {}
+                }
+            }
+            answered
+        })
+        .await
+        .expect("a message and files past the cap are answered");
+        assert_eq!(not_sent, [7, 8]);
 
         // Resume: the first 32 commands must execute in exact FIFO order (1..=32), never 33.
         handle.disarm_write_fence();
