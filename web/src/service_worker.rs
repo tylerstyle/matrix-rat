@@ -24,7 +24,7 @@ use web_sys::{
 };
 
 use crate::dom;
-use crate::update::{CHECK_EVERY, Prompt, Step, Update, check_due};
+use crate::update::{CHECK_EVERY, Prompt, Step, Update, check_due, is_waiting_update};
 
 /// The worker's file, next to the page (the page's base is its directory).
 const SCRIPT: &str = "sw.js";
@@ -357,9 +357,14 @@ fn follow(registration: &ServiceWorkerRegistration) {
     });
 }
 
-/// A new build waits: the status line (and `#bar` while stopped) offers it.
+/// A new build waits beside an already-active worker: the status line (and `#bar` while
+/// stopped) offers it. Requires `active()` to exist so a cold first-visit install briefly
+/// passing through `waiting` never surfaces a spurious update banner (`A1-10`).
 fn look(registration: &ServiceWorkerRegistration) {
-    if registration.waiting().is_some() {
+    if is_waiting_update(
+        registration.active().is_some(),
+        registration.waiting().is_some(),
+    ) {
         act(Update::waiting);
     }
 }

@@ -27,6 +27,15 @@ pub fn check_due(last_ms: Option<f64>, now_ms: f64) -> bool {
     last_ms.is_none_or(|last| now_ms - last >= needed)
 }
 
+/// Whether a service worker registration currently holds a *newer* waiting build rather
+/// than the very first install briefly passing through `waiting` before activating
+/// (`A1-10`): per the W3C Service Worker Install algorithm, `registration.waiting` is
+/// populated before `registration.active` on initial install, so `has_active` must be
+/// `true` before surfacing an update banner.
+pub const fn is_waiting_update(has_active: bool, has_waiting: bool) -> bool {
+    has_active && has_waiting
+}
+
 /// What the bar says about an update.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Prompt {
@@ -429,6 +438,13 @@ mod tests {
 
     #[test]
     fn uncontrolled_first_load_ignores_initial_activation_but_surfaces_later_updates() {
+        // Cold first visit: initial install briefly has `waiting` before `active` exists -> NOT an update.
+        assert!(!is_waiting_update(false, false));
+        assert!(!is_waiting_update(false, true));
+        assert!(!is_waiting_update(true, false));
+        // Subsequent build installing beside an existing active worker -> real update!
+        assert!(is_waiting_update(true, true));
+
         let mut update = Update::for_page(false);
         assert_eq!(update.prompt(), Prompt::Nothing);
 
