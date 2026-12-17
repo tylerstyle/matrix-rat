@@ -768,6 +768,13 @@ impl Progress {
         }
     }
 
+    /// What the bytes went to held the download up for `waited` (a slow disk): that is
+    /// not the network's idling, and puts the end off by as much.
+    #[cfg(not(target_family = "wasm"))]
+    fn held(&mut self, waited: Duration) {
+        self.deadline = self.deadline.checked_add(waited).unwrap_or(self.deadline);
+    }
+
     fn deadline(&self) -> crate::time::Instant {
         self.deadline
     }
@@ -783,7 +790,7 @@ enum Piece {
 
 /// Downloads `source` into `dir` under its `name` (or a free name like it), decrypting
 /// it if needed, piece by piece: never more than `limit` bytes, given up after `idle`
-/// without a byte. The file appears under its name only when it is complete (and, if it
+/// without progress ([`PROGRESS`] bytes). The file appears under its name only when it is complete (and, if it
 /// was encrypted, its hash checked); one given up leaves nothing behind. A file the SDK
 /// keeps in its media store (one of ours still on its way, or one seen before) is taken
 /// from there.
@@ -922,14 +929,18 @@ async fn stream_pieces(
         let Some(chunk) = next.map_err(|_| stalled())?.map_err(download_failed)? else {
             return Ok(());
         };
-        progress.came(chunk.len(), crate::time::Instant::now());
-        length = length.saturating_add(chunk.len() as u64);
+        let bytes = chunk.len();
+        length = length.saturating_add(bytes as u64);
         if length > limit {
             return Err(Refused::TooLarge(None));
         }
+        let handed = crate::time::Instant::now();
         if pieces.send(Piece::Bytes(chunk)).await.is_err() {
             return Ok(());
         }
+        let now = crate::time::Instant::now();
+        progress.held(now.saturating_duration_since(handed));
+        progress.came(bytes, now);
     }
 }
 
@@ -2776,6 +2787,16 @@ mod tests {
                             }
                             tokio::time::sleep(Duration::from_millis(600)).await;
                         }
+                    } else if path.ends_with("/pause") {
+                        // Two pieces at once, the third after 2.6 s.
+                        let extra = "Content-Length: 24576\r\n";
+                        let _ = socket.write_all(head("200 OK", extra).as_bytes()).await;
+                        for wait in [0, 600, 2000] {
+                            tokio::time::sleep(Duration::from_millis(wait)).await;
+                            if socket.write_all(&[b'p'; 8192]).await.is_err() {
+                                return;
+                            }
+                        }
                     } else if path.ends_with("/trickle") {
                         let extra = "Content-Length: 40\r\n";
                         let _ = socket.write_all(head("200 OK", extra).as_bytes()).await;
@@ -2890,6 +2911,37 @@ mod tests {
         assert_eq!(trickled, Err(Refused::Failed));
         let took = began.elapsed();
         assert!(took < Duration::from_millis(1500), "{took:?}");
+    }
+
+    /// The time the writer takes (a slow disk) is not the network's idling: a download
+    /// that waited on its writer for longer than the idle time goes on. Before, the end
+    /// was set when the bytes came, and had passed when the disk took them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_download_that_waits_on_a_slow_disk_is_not_given_up_as_idle() {
+        let client = serve_on(Arc::default(), Vec::new(), None).await;
+        let url = client.homeserver().join("pause").unwrap();
+        // Counted from when the second piece came (0.6 s), the end passes before the
+        // third comes (2.6 s); counted from when the disk took it (2 s), it does not.
+        let idle = Duration::from_millis(1500);
+        let response = open_get(&client, url, false, 1 << 20, idle)
+            .await
+            .unwrap()
+            .unwrap();
+        let (pieces, mut received) = tokio::sync::mpsc::channel(1);
+        let disk = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let mut written = 0;
+            while let Some(piece) = received.recv().await {
+                if let Piece::Bytes(bytes) = piece {
+                    written += bytes.len();
+                }
+            }
+            written
+        });
+        let streamed = stream_pieces(response, 1 << 20, idle, &pieces).await;
+        drop(pieces);
+        assert_eq!(streamed, Ok(()), "given up while the disk was slow");
+        assert_eq!(disk.await.unwrap(), 3 * 8192);
     }
 
     /// Empty pieces, and pieces short of [`PROGRESS`] together, leave the end where it
