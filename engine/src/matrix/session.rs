@@ -227,7 +227,8 @@ const STORES_NOT_OPENED: &str = "could not open the local stores";
 /// a database one of them had begun to open on the blocking threads is then opened
 /// after all, a moment later and by nothing that is waited for. Whatever follows a
 /// failed open (the caches set aside, [`open_store`]) waits for the store's files to
-/// be closed ([`open_in`]), which only sees a database once it is open.
+/// be closed ([`open_in`]), which only sees a database once it is open. Those that
+/// opened are closed before a failed open returns ([`close_opened`]).
 pub(super) async fn offline_client(
     paths: &Paths,
     homeserver: &str,
@@ -241,13 +242,23 @@ pub(super) async fn offline_client(
         matrix_sdk::SqliteMediaStore::open_with_config(&config),
         matrix_sdk::SqliteCryptoStore::open_with_config(&config),
     );
-    let stores = matrix_sdk::config::StoreConfig::new(
-        matrix_sdk_base::cross_process_lock::CrossProcessLockConfig::SingleProcess,
-    )
-    .state_store(state.context(STORES_NOT_OPENED)?)
-    .event_cache_store(events.context(STORES_NOT_OPENED)?)
-    .media_store(media.context(STORES_NOT_OPENED)?)
-    .crypto_store(crypto.context(STORES_NOT_OPENED)?);
+    let stores = match (state, events, media, crypto) {
+        (Ok(state), Ok(events), Ok(media), Ok(crypto)) => matrix_sdk::config::StoreConfig::new(
+            matrix_sdk_base::cross_process_lock::CrossProcessLockConfig::SingleProcess,
+        )
+        .state_store(state)
+        .event_cache_store(events)
+        .media_store(media)
+        .crypto_store(crypto),
+        (state, events, media, crypto) => {
+            close_opened(&state, &events, &media, &crypto).await;
+            let failed = [state.err(), events.err(), media.err(), crypto.err()];
+            return match failed.into_iter().flatten().next() {
+                Some(err) => Err(err).context(STORES_NOT_OPENED),
+                None => Err(anyhow!(STORES_NOT_OPENED)),
+            };
+        }
+    };
     Client::builder()
         .homeserver_url(homeserver)
         .store_config(stores)
@@ -272,6 +283,36 @@ pub(super) async fn offline_client(
         .build()
         .await
         .context(STORES_NOT_OPENED)
+}
+
+/// Closes those of the stores that opened when another did not ([`offline_client`]),
+/// at most [`CLOSE_MOST`]: each writes its journal into its database and lets its
+/// connection to write go, on every system. (What closes their files last still runs
+/// later on the blocking threads, which [`until_closed`] waits for where it can tell.)
+async fn close_opened(
+    state: &std::result::Result<matrix_sdk::SqliteStateStore, impl Sized>,
+    events: &std::result::Result<matrix_sdk::SqliteEventCacheStore, impl Sized>,
+    media: &std::result::Result<matrix_sdk::SqliteMediaStore, impl Sized>,
+    crypto: &std::result::Result<matrix_sdk::SqliteCryptoStore, impl Sized>,
+) {
+    let closing = async {
+        // What fails to close is dropped as it is, as before.
+        if let Ok(store) = state {
+            let _ = matrix_sdk_base::StateStore::close(store).await;
+        }
+        if let Ok(store) = events {
+            let _ = store.close().await;
+        }
+        if let Ok(store) = media {
+            let _ = store.close().await;
+        }
+        if let Ok(store) = crypto {
+            let _ = matrix_sdk_base::crypto::store::CryptoStore::close(store).await;
+        }
+    };
+    if crate::rt::timeout(CLOSE_MOST, closing).await.is_err() {
+        tracing::warn!(why = %crate::logsafe::TIMED_OUT, "could not close the stores that opened");
+    }
 }
 
 fn generate_passphrase(disk: &OnDisk) -> Result<String> {
@@ -3247,6 +3288,62 @@ mod tests {
         for paths in [alone, paths] {
             let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
         }
+    }
+
+    /// The stores that opened beside one that did not are closed before the open fails
+    /// ([`close_opened`]): each writes its journal into its database then, on every
+    /// system, not only once its last connection goes on the blocking threads. The SDK
+    /// logs a line for each store it closes.
+    #[tokio::test]
+    async fn a_store_that_does_not_open_has_the_others_closed_before_the_open_fails() {
+        #[derive(Clone, Default)]
+        struct Written(std::sync::Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Written {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        // As in the gateway's test of its log: with a second subscriber registered,
+        // tracing asks this one too at every call site, whatever another test's thread
+        // made of the call site before.
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
+        let written = Written::default();
+        let writer = written.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .without_time()
+            .with_env_filter(tracing_subscriber::EnvFilter::new(
+                "off,matrix_sdk_sqlite=info",
+            ))
+            .finish();
+        let _logging = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+
+        let paths = temp_paths("closed-beside");
+        std::fs::create_dir_all(paths.store_dir()).unwrap();
+        std::fs::write(
+            paths.store_dir().join("matrix-sdk-state.sqlite3"),
+            b"the state is damaged ".repeat(200),
+        )
+        .unwrap();
+        assert!(
+            offline_client(&paths, OFFLINE, "a passphrase", false)
+                .await
+                .is_err()
+        );
+        let log = String::from_utf8(written.0.lock().unwrap().clone()).unwrap();
+        for store in ["Event cache store", "Media store", "Crypto store"] {
+            let line = format!("{store} pause: pool closed");
+            assert_eq!(log.matches(&line).count(), 1, "{store}: {log}");
+        }
+        assert_eq!(log.matches("pause: pool closed").count(), 3, "{log}");
+        assert!(until_closed(&paths.store_dir()).await);
+        let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
     }
 
     /// A login sets no store aside that this process still has open: what holds it open
