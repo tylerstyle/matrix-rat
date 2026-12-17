@@ -819,6 +819,150 @@ mod tests {
         assert!(html.starts_with("<p>one</p>"), "{html}");
     }
 
+    /// What is sent is shown as it was typed: Markdown makes a blank line between two
+    /// paragraphs into two `<p>`, and the timeline shows the blank line again.
+    #[test]
+    fn a_blank_line_typed_between_paragraphs_survives_being_sent_and_shown() {
+        let sent_and_shown = |typed: &str| {
+            let Outgoing::Text {
+                plain,
+                html: Some(html),
+                ..
+            } = parse(typed)
+            else {
+                panic!("emphasis should be formatted");
+            };
+            assert_eq!(plain, typed);
+            let shown: Vec<String> = crate::rich::from_html(&html)
+                .lines
+                .iter()
+                .map(|line| line.segments.iter().map(|s| s.text.as_str()).collect())
+                .collect();
+            (html, shown)
+        };
+        let (html, shown) = sent_and_shown("a\n\nb *x*");
+        assert_eq!(shown, ["a", "", "b x"], "{html}");
+        // The message that showed it: two paragraphs, the first with a line break.
+        let (html, shown) = sent_and_shown(
+            "Verstehe.\nDas verstehe ich wirklich.\n\nHeute fühlte sich *anders* an.\n\nDANKE!!!!!",
+        );
+        assert_eq!(
+            html,
+            "<p>Verstehe.<br />\nDas verstehe ich wirklich.</p>\n\
+             <p>Heute fühlte sich <em>anders</em> an.</p>\n<p>DANKE!!!!!</p>"
+        );
+        assert_eq!(
+            shown,
+            [
+                "Verstehe.",
+                "Das verstehe ich wirklich.",
+                "",
+                "Heute fühlte sich anders an.",
+                "",
+                "DANKE!!!!!"
+            ]
+        );
+    }
+
+    /// What the timeline shows of `typed` once it is sent, and the HTML it is sent with.
+    fn shown(typed: &str) -> (Vec<String>, String) {
+        let Outgoing::Text {
+            html: Some(html), ..
+        } = parse(typed)
+        else {
+            panic!("{typed:?} should be formatted");
+        };
+        let lines = crate::rich::from_html(&html)
+            .lines
+            .iter()
+            .map(|line| {
+                let text: String = line.segments.iter().map(|s| s.text.as_str()).collect();
+                format!("{}{text}", line.prefix)
+            })
+            .collect();
+        (lines, html)
+    }
+
+    /// Markdown goes on with a list item or a quote on the next line, so a paragraph after
+    /// one was typed after a blank line, and it is shown so.
+    #[test]
+    fn a_paragraph_typed_after_a_list_or_a_quote_keeps_its_blank_line() {
+        for (typed, expected) in [
+            ("- a\n\nafter", &["• a", "", "after"][..]),
+            ("1. a\n2. b\n\nafter", &["1. a", "2. b", "", "after"]),
+            ("> q\n\nafter", &["┃ q", "", "after"]),
+            ("> > q\n>\n> after", &["┃ ┃ q", "┃ ", "┃ after"]),
+        ] {
+            let (lines, html) = shown(typed);
+            assert_eq!(lines, expected, "{html}");
+        }
+        // Without the blank line the text is still the item's or the quote's.
+        assert_eq!(shown("- a\nafter").0, ["• a", "  after"]);
+        assert_eq!(shown("> q\nafter").0, ["┃ q", "┃ after"]);
+    }
+
+    /// A blank line between items makes a loose list: its items are shown parted.
+    #[test]
+    fn the_items_of_a_list_typed_with_blank_lines_are_parted() {
+        assert_eq!(shown("- a\n\n- b").0, ["• a", "", "• b"]);
+        assert_eq!(shown("1. a\n\n2. b").0, ["1. a", "", "2. b"]);
+        assert_eq!(shown("> - a\n>\n> - b").0, ["┃ • a", "┃ ", "┃ • b"]);
+        // A tight list is as it was.
+        assert_eq!(shown("- a\n- b").0, ["• a", "• b"]);
+        assert_eq!(shown("1. a\n2. b").0, ["1. a", "2. b"]);
+    }
+
+    /// Two quotes in a row are one quote unless a blank line was typed between them: they
+    /// are shown parted, the blank line outside the quotes.
+    #[test]
+    fn two_quotes_typed_with_a_blank_line_between_them_are_parted() {
+        let (lines, html) = shown("> a\n\n> b");
+        assert_eq!(
+            html,
+            "<blockquote>\n<p>a</p>\n</blockquote>\n<blockquote>\n<p>b</p>\n</blockquote>"
+        );
+        assert_eq!(lines, ["┃ a", "", "┃ b"]);
+        assert_eq!(shown("> - a\n\n> b").0, ["┃ • a", "", "┃ b"]);
+        assert_eq!(shown("> > a\n>\n> > b").0, ["┃ ┃ a", "┃ ", "┃ ┃ b"]);
+        // Without the blank line it is one quote, and its lines are as they were.
+        assert_eq!(shown("> a\n> b").0, ["┃ a", "┃ b"]);
+        // Whatever the first quote ends with: after code the next `>` line still goes on
+        // with the same quote, so two quotes mean a blank line was typed.
+        let (one, one_html) = shown("> ```\n> x\n> ```\n> b");
+        let (two, two_html) = shown("> ```\n> x\n> ```\n\n> b");
+        assert_ne!(one_html, two_html);
+        assert_eq!(one, ["┃ x", "┃ b"], "{one_html}");
+        assert_eq!(two, ["┃ x", "", "┃ b"], "{two_html}");
+    }
+
+    /// Where Markdown makes the same HTML with or without a blank line, none is added:
+    /// a list, a quote, a heading or code may follow a paragraph straight away, anything
+    /// may follow a heading or a code block, and a quote or a list that ends with one of
+    /// those (or with nothing) ends at the next line anyway.
+    #[test]
+    fn where_a_typed_blank_line_cannot_be_told_none_is_added() {
+        for (tight, loose, expected) in [
+            ("a\n- b", "a\n\n- b", &["a", "• b"][..]),
+            ("a\n> q", "a\n\n> q", &["a", "┃ q"]),
+            ("a\n# T", "a\n\n# T", &["a", "T"]),
+            ("a\n```\nx\n```", "a\n\n```\nx\n```", &["a", "x"]),
+            ("# T\nb", "# T\n\nb", &["T", "b"]),
+            ("# T\n- b", "# T\n\n- b", &["T", "• b"]),
+            ("```\nx\n```\nb", "```\nx\n```\n\nb", &["x", "b"]),
+            (
+                "> ```\n> x\n> ```\nafter",
+                "> ```\n> x\n> ```\n\nafter",
+                &["┃ x", "after"],
+            ),
+            ("- # T\nafter", "- # T\n\nafter", &["• T", "after"]),
+            ("a\n>\nb", "a\n>\n\nb", &["a", "b"]),
+        ] {
+            let (lines, html) = shown(tight);
+            assert_eq!(shown(loose).1, html, "{tight:?}");
+            assert_eq!(lines, expected, "{html}");
+        }
+    }
+
     #[test]
     fn spoilers_may_have_spaces_inside_the_bars() {
         let spoiled = Some("the end: <span data-mx-spoiler>he dies</span>".to_owned());
