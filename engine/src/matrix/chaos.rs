@@ -121,6 +121,9 @@ pub(super) struct Request {
 struct State {
     rules: Vec<Rule>,
     seen: Vec<Request>,
+    /// Connections refused while the homeserver was "down" (never in `seen`: they
+    /// brought no request).
+    refused: usize,
     /// The longest a sync request may wait for news (`short_polls`).
     poll_cap: Option<Duration>,
 }
@@ -153,11 +156,14 @@ impl Proxy {
         let shared = state.clone();
         let downs = down.clone();
         let task = tokio::spawn(async move {
+            // Ended with the proxy (its task aborted), and with them what they hold.
+            let mut connections = tokio::task::JoinSet::new();
             while let Ok((client, _)) = listener.accept().await {
+                while connections.try_join_next().is_some() {}
                 let state = shared.clone();
                 let downs = downs.subscribe();
                 let upstream = upstream.clone();
-                tokio::spawn(async move { serve(client, upstream, state, downs).await });
+                connections.spawn(async move { serve(client, upstream, state, downs).await });
             }
         });
         Self {
@@ -187,6 +193,11 @@ impl Proxy {
     pub(super) fn down_for(&self, time: Duration) {
         self.down
             .send_replace(Some(tokio::time::Instant::now() + time));
+    }
+
+    /// The connections refused so far while the homeserver was down.
+    pub(super) fn refused(&self) -> usize {
+        self.state.lock().unwrap().refused
     }
 
     /// The requests so far whose path has `path` in it.
@@ -220,6 +231,7 @@ async fn serve(
     mut downs: watch::Receiver<Option<tokio::time::Instant>>,
 ) {
     if is_down(&downs) {
+        state.lock().unwrap().refused += 1;
         reset(client);
         return;
     }
@@ -243,13 +255,13 @@ async fn serve(
         _ => request,
     };
     let work = answer(&mut client, &upstream, &request, fault);
+    // Also when the proxy is gone (its sender dropped): nothing is held after it.
     let went_down = async {
         while downs.changed().await.is_ok() {
             if is_down(&downs) {
                 return;
             }
         }
-        std::future::pending::<()>().await;
     };
     let reset_it = tokio::select! {
         () = work => matches!(fault, Some(Fault::Reset)),
@@ -283,9 +295,28 @@ async fn read_request(stream: &mut TcpStream) -> Option<Request> {
         Some((path, query)) => (path.to_owned(), query.to_owned()),
         None => (target, String::new()),
     };
-    let head: Vec<String> = std::iter::once(first)
+    let mut head: Vec<String> = std::iter::once(first)
         .chain(lines.map(ToOwned::to_owned))
         .collect();
+    let header = |line: &String, wanted: &str| {
+        line.split_once(':')
+            .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case(wanted))
+    };
+    if head.iter().any(|line| {
+        header(line, "transfer-encoding") && line.to_ascii_lowercase().contains("chunked")
+    }) {
+        // Passed on whole, with its length.
+        let body = dechunk(stream, bytes[end + 4..].to_vec()).await?;
+        head.retain(|line| !header(line, "transfer-encoding") && !header(line, "content-length"));
+        head.push(format!("Content-Length: {}", body.len()));
+        return Some(Request {
+            method,
+            path,
+            query,
+            head,
+            body,
+        });
+    }
     let length: usize = head
         .iter()
         .find_map(|line| {
@@ -310,6 +341,43 @@ async fn read_request(stream: &mut TcpStream) -> Option<Request> {
         head,
         body,
     })
+}
+
+/// A body sent in chunks (`Transfer-Encoding: chunked`; `buffered`: what of it was read
+/// with the head), whole. Trailers are not expected.
+async fn dechunk(stream: &mut TcpStream, buffered: Vec<u8>) -> Option<Vec<u8>> {
+    let mut data = buffered;
+    let mut chunk = [0u8; 8192];
+    let mut body = Vec::new();
+    let mut at = 0;
+    loop {
+        let line_end = loop {
+            if let Some(n) = data[at..].windows(2).position(|w| w == b"\r\n") {
+                break at + n;
+            }
+            let n = stream.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            data.extend_from_slice(&chunk[..n]);
+        };
+        let size_line = String::from_utf8_lossy(&data[at..line_end]).into_owned();
+        let size = usize::from_str_radix(size_line.split(';').next()?.trim(), 16).ok()?;
+        at = line_end + 2;
+        // The piece and the line end after it (after the last, empty one: the body's end).
+        while data.len() < at + size + 2 {
+            let n = stream.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            data.extend_from_slice(&chunk[..n]);
+        }
+        if size == 0 {
+            return Some(body);
+        }
+        body.extend_from_slice(&data[at..at + size]);
+        at += size + 2;
+    }
 }
 
 /// The request with its `timeout` (the wait for news, in milliseconds) at most `cap`.
@@ -379,6 +447,13 @@ async fn fetch(upstream: &str, request: &Request) -> Option<(Vec<u8>, Vec<u8>)> 
     Some((head.into_bytes(), answer[end + 4..].to_vec()))
 }
 
+/// Holds a stalled answer until the client gives up on it (closes the connection): its
+/// task and socket are not kept after that.
+async fn until_closed(client: &mut TcpStream) {
+    let mut buf = [0u8; 512];
+    while matches!(client.read(&mut buf).await, Ok(n) if n > 0) {}
+}
+
 async fn answer(client: &mut TcpStream, upstream: &str, request: &Request, fault: Option<Fault>) {
     match fault {
         Some(Fault::Reset) => {}
@@ -391,7 +466,8 @@ async fn answer(client: &mut TcpStream, upstream: &str, request: &Request, fault
             let mut extra = String::new();
             if let Some(after) = retry_after {
                 body["retry_after_ms"] = serde_json::json!(after.as_millis() as u64);
-                extra = format!("Retry-After: {}\r\n", after.as_secs());
+                // Whole seconds, rounded up: a part of one is no "0".
+                extra = format!("Retry-After: {}\r\n", after.as_millis().div_ceil(1000));
             }
             let body = body.to_string();
             let head = format!(
@@ -424,7 +500,7 @@ async fn answer(client: &mut TcpStream, upstream: &str, request: &Request, fault
             let _ = client.write_all(head.as_bytes()).await;
             let _ = client.write_all(body.as_bytes()).await;
         }
-        Some(Fault::Stall { after_head: false }) => std::future::pending::<()>().await,
+        Some(Fault::Stall { after_head: false }) => until_closed(client).await,
         other => {
             let Some((head, body)) = fetch(upstream, request).await else {
                 return;
@@ -432,7 +508,7 @@ async fn answer(client: &mut TcpStream, upstream: &str, request: &Request, fault
             match other {
                 Some(Fault::Stall { .. }) => {
                     let _ = client.write_all(&head).await;
-                    std::future::pending::<()>().await;
+                    until_closed(client).await;
                 }
                 Some(Fault::Truncate { at }) => {
                     let _ = client.write_all(&head).await;
@@ -478,6 +554,88 @@ mod tests {
 
     const SYNC: &str = "/sync";
 
+    /// Waits up to two seconds for `done`.
+    async fn soon(what: &str, mut done: impl FnMut() -> bool) {
+        for _ in 0..100 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("{what}");
+    }
+
+    /// A stalled answer is not held after its client gave up, and nothing of the proxy is
+    /// held after it is gone: each such connection's task, its socket and the proxy's
+    /// state were kept until the test's runtime ended.
+    #[tokio::test]
+    async fn a_stalled_connection_ends_with_its_client_and_all_end_with_the_proxy() {
+        use tokio::io::AsyncWriteExt;
+
+        // A stall before the head never asks the upstream.
+        let proxy = Proxy::start("127.0.0.1:9").await;
+        proxy.add(Rule::on("/stall", Fault::Stall { after_head: false }));
+        let address = proxy.url.trim_start_matches("http://").to_owned();
+        let ask = || async {
+            let mut client = tokio::net::TcpStream::connect(&address).await.unwrap();
+            client
+                .write_all(b"GET /stall HTTP/1.1\r\nHost: x\r\n\r\n")
+                .await
+                .unwrap();
+            client
+        };
+        let state = std::sync::Arc::downgrade(&proxy.state);
+        let held = || state.strong_count();
+        let idle = held();
+        let client = ask().await;
+        soon("the connection served", || held() == idle + 1).await;
+        drop(client);
+        soon("the stalled answer let go when its client left", || {
+            held() == idle
+        })
+        .await;
+        let _client = ask().await;
+        soon("the connection served", || held() == idle + 1).await;
+        drop(proxy);
+        soon("nothing held after the proxy", || held() == 0).await;
+    }
+
+    /// A request whose body comes in chunks is passed on whole, with its length: it was
+    /// passed on with no length, and its body cut to what came with its head.
+    #[tokio::test]
+    async fn a_request_with_a_chunked_body_is_read_whole() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let sender = tokio::spawn(async move {
+            let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+            client
+                .write_all(
+                    b"POST /sync HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n",
+                )
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            client
+                .write_all(b"6;x=y\r\n world\r\n0\r\n\r\n")
+                .await
+                .unwrap();
+            client
+        });
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let request = super::read_request(&mut stream).await.expect("a request");
+        let _client = sender.await.unwrap();
+        assert_eq!(request.body, b"hello world");
+        assert!(request.head.iter().any(|line| line == "Content-Length: 11"));
+        assert!(
+            !request
+                .head
+                .iter()
+                .any(|line| line.to_ascii_lowercase().starts_with("transfer-encoding"))
+        );
+    }
+
     fn homeserver() -> String {
         std::env::var("MATRIX_RAT_TEST_HOMESERVER")
             .unwrap_or_else(|_| "http://127.0.0.1:6167".to_owned())
@@ -493,6 +651,18 @@ mod tests {
         paths: Paths,
         handle: MatrixHandle,
         events: MatrixEventRx,
+    }
+
+    impl Session {
+        /// Ends the worker and waits until it has (its store closed), so that its folder
+        /// is not removed under it. (A test that panics leaves that to `drop`.)
+        async fn end(mut self) {
+            self.handle.send(MatrixCmd::Shutdown);
+            let _ = tokio::time::timeout(Duration::from_secs(30), async {
+                while self.events.recv().await.is_some() {}
+            })
+            .await;
+        }
     }
 
     impl Drop for Session {
@@ -667,15 +837,20 @@ mod tests {
         .await
         .expect("synced again, with what came meanwhile");
         assert_eq!(offline, 1, "offline once");
-        let tries = tries.unwrap_or_default();
+        // The sync's tries while it was down are refused connections: they bring no
+        // request to count. Those after it was back are requests.
+        let refused = proxy.refused();
+        let tries = tries.unwrap_or_default() + refused;
+        assert!(refused >= 1, "the sync tried while it was down");
         assert!(
             tries <= 30,
-            "no hot loop while it is down: {tries} sync requests"
+            "no hot loop while it is down: {tries} tries of the sync, {refused} refused"
         );
+        session.end().await;
     }
 
     /// 2. Sync requests get no answer (a black-holed network): the app is told, the bar
-    ///    goes offline, and the sync is started again until it is through (C5-1, C5-2).
+    ///    goes offline, and the sync is started again until it is through.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs a local homeserver (scripts/dev-homeserver.sh)"]
     async fn chaos_a_sync_that_hangs_is_told_and_started_again() {
@@ -700,11 +875,12 @@ mod tests {
             matches!(event, MatrixEvent::Sync(SyncStatus::Synced))
         })
         .await;
+        session.end().await;
     }
 
     /// 3. The server asks the sync to wait ten minutes (a 429): the wait is honoured no
     ///    longer than the watchdog lets a sync go without an answer, and the sync is
-    ///    through once the server takes it again (C5-1, C5-2).
+    ///    through once the server takes it again.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs a local homeserver (scripts/dev-homeserver.sh)"]
     async fn chaos_a_429_asking_for_ten_minutes_holds_the_sync_no_longer_than_the_watchdog() {
@@ -731,14 +907,17 @@ mod tests {
             matches!(event, MatrixEvent::Sync(SyncStatus::Synced))
         })
         .await;
+        session.end().await;
     }
 
     /// 4. A message whose sending fails three times with 502 (the send queue's own
-    ///    tries) and then on a reset goes out by itself while the sync is fine (C5-6).
+    ///    tries) and then on a reset goes out by itself while the sync is fine.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs a local homeserver (scripts/dev-homeserver.sh)"]
     async fn chaos_a_message_sent_through_502s_and_a_reset_goes_out_by_itself() {
         let proxy = Proxy::start(&homeserver()).await;
+        // A sync answer wakes the send retry: not after a long poll of 30 s.
+        proxy.short_polls(Duration::from_secs(1));
         let mut session = log_in(&proxy, "send", options(crate::matrix::SYNC_STALL)).await;
         let helper = helper().await;
         let room_id = room_with(&helper, 0).await.room_id().to_string();
@@ -795,10 +974,11 @@ mod tests {
         .await
         .expect("the message went out by itself");
         assert!(proxy.seen("/send/").len() >= 5);
+        session.end().await;
     }
 
     /// 6. A page of older messages that fails (both tries of the request) is told as a
-    ///    failure, not as the start of the room, and the next one loads (C5-5).
+    ///    failure, not as the start of the room, and the next one loads.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs a local homeserver (scripts/dev-homeserver.sh)"]
     async fn chaos_a_page_of_history_that_fails_is_told_and_the_next_one_loads() {
@@ -859,6 +1039,7 @@ mod tests {
             matches!(event, MatrixEvent::Paginated { generation: 1, .. })
         })
         .await;
+        session.end().await;
     }
 
     /// 7. Two sync answers the app cannot read: told, the sync sessions are started
@@ -902,6 +1083,7 @@ mod tests {
             after.iter().any(|request| !request.query.contains("pos=")),
             "a sync started anew, without its position"
         );
+        session.end().await;
     }
 
     /// 8. A real sync answered with "unknown token, soft logout": the app asks to log in
@@ -944,5 +1126,6 @@ mod tests {
             String::from_utf8_lossy(&again.body).contains(&device_id),
             "the same device"
         );
+        session.end().await;
     }
 }
