@@ -2778,12 +2778,17 @@ mod tests {
             ["• T", "after"]
         );
         assert_eq!(
-            texts(&from_html("<blockquote><hr></blockquote><p>b</p>")),
-            ["┃ ───", "b"]
+            texts(&from_html("<blockquote><p>a</p><hr></blockquote><p>b</p>")),
+            ["┃ a", "┃ ───", "b"]
         );
         let table = from_html("<ul><li><table><tr><td>x</td></tr></table></li></ul><p>b</p>");
         assert_eq!(table.lines.len(), 2);
         assert_eq!(table.lines[0].table, Some(0));
+        let table = from_html(
+            "<blockquote><p>a</p><table><tr><td>x</td></tr></table></blockquote><p>b</p>",
+        );
+        assert_eq!(table.lines.len(), 3);
+        assert_eq!(table.lines[1].table, Some(0));
         assert_eq!(
             texts(&from_html(
                 "<p>a</p>\n<blockquote>\n</blockquote>\n<p>b</p>"
@@ -2793,6 +2798,10 @@ mod tests {
         assert_eq!(
             texts(&from_html("<p>a</p><ul><li></li></ul><p>b</p>")),
             ["a", "b"]
+        );
+        assert_eq!(
+            texts(&from_html("<ul><li>a</li><li></li></ul><p>b</p>")),
+            ["• a", "b"]
         );
         // What counts is the last block: a paragraph after code, or the text of an item
         // inside a quote, still takes the next line in.
@@ -2807,6 +2816,14 @@ mod tests {
                 "<blockquote><ul><li>a</li></ul></blockquote><p>b</p>"
             )),
             ["┃ • a", "", "b"]
+        );
+        // A custom emoji is such text.
+        assert_eq!(
+            texts(&from_html(
+                "<ul><li><img data-mx-emoticon src=\"mxc://example.org/blob\" alt=\":x:\"></li>\
+                 </ul><p>b</p>"
+            )),
+            ["• :x:", "", "b"]
         );
         // Text that ends a table left open is such text too.
         assert_eq!(
