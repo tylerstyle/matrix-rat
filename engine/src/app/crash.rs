@@ -2805,6 +2805,44 @@ mod tests {
         assert_eq!(app.composer.text(), CAPTION);
     }
 
+    /// During an edit begun over a command, a returned caption waits where a stored draft
+    /// would: behind `/upload`, as the caption of the file it asks for; behind another
+    /// command, kept aside until the command is sent or given up. Either way it is the
+    /// room's draft meanwhile, and the command comes back as it was when the edit ends.
+    #[test]
+    fn a_crash_during_an_edit_over_a_command_keeps_a_file_sends_caption_aside() {
+        const CAPTION: &str = "the venue, from the north side";
+        for command in ["/upload ", "/me waves"] {
+            let editing_over = |app: &mut App| {
+                app.composer.set_text(command);
+                app.begin_edit(0, "see you at eight");
+            };
+            let scope = ("!a:x".to_owned(), None);
+
+            let mut app = files_sent_in_a(&[CAPTION], &editing_over);
+            assert_eq!(app.draft_text(&scope), CAPTION, "behind {command:?}");
+            if command.starts_with("/upload") {
+                assert_eq!(app.attach.stashed(&scope), CAPTION);
+            }
+            let payload = app
+                .take_unsaved_drafts_for_quit()
+                .expect("the caption must be written at quit");
+            assert!(
+                payload
+                    .drafts
+                    .iter()
+                    .any(|d| d.room_id == "!a:x" && d.text == CAPTION),
+                "behind {command:?}: {:?}",
+                payload.drafts
+            );
+
+            let mut app = files_sent_in_a(&[CAPTION], &editing_over);
+            app.perform(Action::CancelCompose);
+            assert_eq!(app.composer.text(), command);
+            assert_eq!(app.draft_text(&scope), CAPTION, "behind {command:?}");
+        }
+    }
+
     /// Captions of several sends come back in the order the text of sends does: the
     /// oldest on top.
     #[test]
