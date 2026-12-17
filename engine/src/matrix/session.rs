@@ -3287,8 +3287,8 @@ mod tests {
                 ..
             })
         ));
-        // Nothing the two tries opened is open any more.
-        assert_eq!(store_open(&paths).await, Some(false));
+        // Nothing the two tries opened is open any more (where that can be told).
+        assert_ne!(store_open(&paths).await, Some(true));
         assert_eq!(
             std::fs::read(&events).unwrap(),
             b"damaged again ".repeat(200)
@@ -3318,7 +3318,10 @@ mod tests {
             .await
             .unwrap();
         let held = active.client.clone();
-        assert_eq!(store_open(&paths).await, Some(true));
+        let Some(open) = store_open(&paths).await else {
+            return no_proc();
+        };
+        assert!(open);
         close(&paths, active).await;
         assert_eq!(store_open(&paths).await, Some(false));
         assert!(
@@ -3524,6 +3527,9 @@ mod tests {
         let held = commit_fresh_session(&paths, logged_in("DEV1").await, &options, &keyring)
             .await
             .unwrap();
+        if store_open(&paths).await.is_none() {
+            return no_proc();
+        }
         let session = std::fs::read(paths.session_file()).unwrap();
         let err = commit_fresh_session(&paths, logged_in("DEV2").await, &options, &keyring)
             .await

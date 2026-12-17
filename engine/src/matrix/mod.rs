@@ -6654,6 +6654,10 @@ mod tests {
         let store = std::fs::canonicalize(&paths.data_dir)
             .unwrap()
             .join("store");
+        if session::store_open_below(store.clone()).await.is_none() {
+            eprintln!("skipped: without /proc what is open cannot be told");
+            return;
+        }
 
         let (handle, mut events) =
             spawn_with(paths.clone(), WorkerOptions::agent(SecretStoreMode::File));
