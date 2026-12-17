@@ -3583,7 +3583,9 @@ impl App {
         self.timeline.loading_older = false;
         self.timeline.loading_newer = false;
         self.timeline.want_newer = false;
+        self.timeline.auto_fill_failed = false;
         self.timeline.generation = None;
+        self.cancel_viewer_dig();
         self.pending_jump = None;
         self.pending_date_jump = None;
         self.complete.clear_pending_member_fetch();

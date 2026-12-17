@@ -4449,10 +4449,7 @@ fn refuse_command_during_restart(command: MatrixCmd, events: &crate::matrix::Mat
             });
         }
         MatrixCmd::Paginate { generation, .. } => {
-            let _ = events.send(MatrixEvent::Paginated {
-                generation,
-                reached_start: false,
-            });
+            let _ = events.send(MatrixEvent::PaginateFailed { generation });
         }
         MatrixCmd::PaginateForwards { generation, .. } => {
             let _ = events.send(MatrixEvent::PaginatedForwards {

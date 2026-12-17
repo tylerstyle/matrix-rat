@@ -6588,6 +6588,24 @@ mod tests {
                 reached_start: false,
             }
         ));
+
+        // 6. Non-panic pagination error reports `PaginateFailed` without setting `detached_start`.
+        let err_detached = Arc::new(AtomicBool::new(false));
+        let (ev, fence) = super::paginate_back_with_fence(
+            false,
+            || true,
+            || async { Some("$e1".to_owned()) },
+            || async { Err(super::PageError::Panicked { cleared: false }) },
+            Some(Arc::clone(&err_detached)),
+            16,
+        )
+        .await;
+        assert_eq!(fence, None);
+        assert!(!err_detached.load(Ordering::Acquire));
+        assert!(matches!(
+            ev,
+            crate::matrix::MatrixEvent::PaginateFailed { generation: 16 }
+        ));
     }
 
     /// A panic inside one parked cache-miss action reports `ActionFailed` for
