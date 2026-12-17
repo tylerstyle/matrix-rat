@@ -11211,6 +11211,36 @@ mod tests {
         assert_eq!(typing(&mut commands), ["Typing(!a, false)"]);
     }
 
+    /// Esc on a command written over a draft (kept aside meanwhile), or on an
+    /// `/upload` command, brings the draft back: put back, not typed, so no typing
+    /// notice. Before, the room was told we were typing.
+    #[test]
+    fn a_draft_back_from_a_command_given_up_is_no_typing() {
+        let (mut app, _terminal, mut commands) = connected();
+        let typing = |commands: &mut tokio::sync::mpsc::UnboundedReceiver<MatrixCmd>| {
+            drain(commands)
+                .into_iter()
+                .filter(|seen| seen.starts_with("Typing"))
+                .collect::<Vec<_>>()
+        };
+        app.perform(Action::Focus(Pane::Composer));
+        app.composer.set_text("real draft");
+        app.stash_draft_for_command("/topic ");
+        assert_eq!(app.composer.text(), "/topic ");
+        app.typing_sent = None;
+        drain(&mut commands);
+        app.on_event(key(KeyCode::Esc));
+        assert_eq!(app.composer.text(), "real draft");
+        assert_eq!(typing(&mut commands), Vec::<String>::new());
+
+        app.composer.set_text("/upload ");
+        app.attach
+            .stash_draft(("!a".to_owned(), None), "caption words".to_owned());
+        app.on_event(key(KeyCode::Esc));
+        assert_eq!(app.composer.text(), "caption words");
+        assert_eq!(typing(&mut commands), Vec::<String>::new());
+    }
+
     /// A send of ours whose file was lost (a reload of the page in the browser): the
     /// status line offers no "try again", Enter does not try it again but says what
     /// works, and Del discards it, as any message that was not sent.

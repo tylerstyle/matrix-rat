@@ -500,6 +500,8 @@ impl App {
             .and_then(|scope| self.attach.stash.remove(&scope))
             .unwrap_or_default();
         self.composer.set_text(&draft);
+        // Put back, not typed: no typing notice for it.
+        self.typing_from = None;
     }
 
     /// Puts back the draft that `/upload` set aside for `scope` (or clears `/upload `),

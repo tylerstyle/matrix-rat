@@ -376,6 +376,8 @@ impl App {
         let Some(aside) = self.drafts.aside.remove(&scope) else {
             return false;
         };
+        // Put back, not typed: no typing notice for it.
+        self.typing_from = None;
         if self.composer.text().trim().is_empty() {
             self.composer.set_text(&aside.text);
             self.complete.marks = aside.marks;
