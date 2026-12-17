@@ -1076,9 +1076,14 @@ impl App {
             return;
         }
         if !self.worker_live() {
+            // `touched` speaks for the open conversation only: set for a room in the
+            // background, it would make an empty composer whose stored draft has not
+            // arrived yet count as cleared, and that draft would be erased.
+            if self.draft_scope().as_ref() == Some(&scope) {
+                self.drafts.touched = true;
+            }
             let owner = self.user_id.as_deref();
             self.offline_drafts.record(owner, scope, text);
-            self.drafts.touched = true;
             return;
         }
         self.offline_drafts

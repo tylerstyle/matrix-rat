@@ -2543,6 +2543,103 @@ mod tests {
         assert_eq!(payload.drafts[0].text, "bob offline draft");
     }
 
+    /// A text sent in one room comes back into it after a crash while another room is
+    /// open whose stored draft has not been reported yet: that open room's draft is
+    /// neither erased on reconnect nor written as empty at a quit while down.
+    #[test]
+    fn restoring_a_send_into_a_background_room_never_erases_the_open_rooms_unseen_draft() {
+        use crate::action::Action;
+        use crate::config::Config;
+        use crate::matrix::{MatrixCmd, MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
+
+        let room = |id: &str, name: &str| RoomSummary {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            category: RoomCategory::Room,
+            notifications: 0,
+            preview: None,
+            server_notifications: 0,
+            mention: false,
+            mentions: 0,
+            unread: false,
+            marked_unread: false,
+            avatar: None,
+            alias: None,
+            direct: false,
+            muted: false,
+            encrypted: true,
+            call_participants: 0,
+            lineage: Default::default(),
+        };
+        let crashed_in_b = || {
+            let (h1, _c1) = MatrixHandle::for_test();
+            let mut app = App::new_in_scheme(
+                &Config::default(),
+                Box::new(crate::storage::MemStorage::default()),
+                Box::new(crate::probes::TestProbes::default()),
+                Some(h1),
+                crate::theme::ColorScheme::Dark,
+            );
+            app.on_matrix(MatrixEvent::LoggedIn {
+                user_id: "@alice:x".to_owned(),
+            });
+            app.on_matrix(MatrixEvent::Rooms(vec![
+                room("!a:x", "Room A"),
+                room("!b:x", "Room B"),
+            ]));
+            app.composer.set_text("on my way");
+            app.perform(Action::Send);
+            // B opens; its stored draft would come with the worker's answer, which the
+            // crash cuts off.
+            app.show_room(1);
+            app.on_worker_crashed(true);
+            assert_eq!(app.room_id().as_deref(), Some("!b:x"));
+            assert!(app.composer.is_empty());
+            app
+        };
+
+        // Reconnect: A's text is saved again, B's unseen draft is left alone.
+        let mut app = crashed_in_b();
+        let (h2, mut c2) = MatrixHandle::for_test();
+        app.attach_worker(h2);
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        let mut saves = Vec::new();
+        while let Ok(cmd) = c2.try_recv() {
+            if let MatrixCmd::SaveDraft { room_id, text } = cmd {
+                saves.push((room_id, text));
+            }
+        }
+        assert!(
+            saves.contains(&("!a:x".to_owned(), "on my way".to_owned())),
+            "the restored text must be saved for A: {saves:?}"
+        );
+        assert!(
+            !saves.iter().any(|(room_id, _)| room_id == "!b:x"),
+            "B's stored draft was never seen, so nothing may be saved over it: {saves:?}"
+        );
+
+        // A quit while down writes A's text and nothing for B.
+        let mut app = crashed_in_b();
+        let payload = app
+            .take_unsaved_drafts_for_quit()
+            .expect("the restored text must be written at quit");
+        assert!(
+            payload
+                .drafts
+                .iter()
+                .any(|d| d.room_id == "!a:x" && d.text == "on my way"),
+            "{:?}",
+            payload.drafts
+        );
+        assert!(
+            !payload.drafts.iter().any(|d| d.room_id == "!b:x"),
+            "an empty draft for B would erase its stored one at the next start: {:?}",
+            payload.drafts
+        );
+    }
+
     /// A `pending-drafts.json` load arriving when the worker is not live (e.g. `LoggedIn`
     /// and `WorkerCrashed` in the same batch) merges nothing; after an offline edit and
     /// respawn `LoggedIn`, only the newer text is kept and the file is never applied twice.
