@@ -8,21 +8,26 @@
 //! Instead, queries run on detached `std::thread`s capped globally at [`MAX_IN_FLIGHT`]:
 //! - Hung state is keyed by **mount point / folder** (resolved from Linux
 //!   `/proc/self/mountinfo` read on detached OS threads — never on async threads and
-//!   never touching target paths — falling back to the first two path components), NOT
-//!   by [`FsKindKey`].
-//! - When a lane outlives its timeout (presumed hung on a dead folder/mount), its mount
-//!   key(s) move into `hung_threads` until that thread eventually exits, and its kind
-//!   lane is freed so healthy paths of ANY kind (including the same kind) keep working.
+//!   never touching target paths — refined to individual shares under `gvfs`/`kio-fuse`,
+//!   with symlinks resolved component-by-component on the detached thread, falling back to
+//!   the first two path components), NOT by [`FsKindKey`].
+//! - For multi-path queries, the thread updates `current_key` right before touching each
+//!   path, so a timeout marks ONLY the folder/mount that actually failed to answer — never
+//!   healthy sibling folders named by the same query.
+//! - Once a lane outlives its timeout (presumed hung on a dead folder/mount), its hung
+//!   key moves into `hung_threads` until that thread eventually exits, its kind lane is
+//!   freed, and any healthy job queued behind it is relaunched on a fresh lane within
+//!   [`MAX_IN_FLIGHT`].
 //! - Any query of ANY kind whose target path(s) fall under a currently hung mount/folder
 //!   key immediately receives [`FsReply::hung`] with zero threads spawned and zero global
-//!   slots consumed, so one dead mount holds at most 1 slot across all kinds.
+//!   slots consumed (one slot per dead folder after its first timeout).
 //! - For live (non-hung) lanes, newer queries of the same kind replace a single
 //!   `queued_latest` slot and run on that same thread without spawning another OS thread.
 //! - Once `in_flight` reaches [`MAX_IN_FLIGHT`] across distinct lanes, new queries on
 //!   healthy paths receive [`FsReply::busy`] immediately.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -31,19 +36,24 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::app::{FsKindKey, FsQuery, FsReply};
 use crate::locks::lock_or_recover;
 use crate::time::Instant;
-use crate::user_fs::{read_mount_points, resolve_mount_keys};
+use crate::user_fs::{
+    MountEntry, read_mount_points, resolve_mount_key, resolve_mount_keys, resolve_symlinks_bounded,
+};
 
 /// Maximum number of detached OS threads allowed to run user-path filesystem queries
 /// concurrently across all query kinds and hung mounts.
 pub(crate) const MAX_IN_FLIGHT: usize = 4;
 
-type JobFn = Box<dyn FnOnce(&dyn Fn()) -> FsReply + Send + 'static>;
+type JobFn = Box<dyn FnOnce(&dyn Fn(), &dyn Fn(&Path)) -> FsReply + Send + 'static>;
 
 struct ActiveLane {
     token: u64,
     started_at: Instant,
     timeout: Duration,
     mount_keys: Vec<PathBuf>,
+    /// The single mount/folder key currently being touched on disk (updated right before
+    /// each open/stat/read_dir), so multi-path queries mark only the hung folder on timeout.
+    current_key: Option<PathBuf>,
 }
 
 struct QueuedJob {
@@ -56,7 +66,7 @@ struct QueuedJob {
 struct RunnerState {
     in_flight: usize,
     next_token: u64,
-    mounts: Vec<PathBuf>,
+    mounts: Vec<MountEntry>,
     active_kinds: HashMap<FsKindKey, ActiveLane>,
     /// Detached threads that outlived their timeout, keyed by `token -> mount_keys`.
     /// Entries stay until the parked OS thread exits and drops its slot.
@@ -79,32 +89,42 @@ impl RunnerState {
                 .any(|hung_keys| keys.iter().any(|k| hung_keys.contains(k)))
     }
 
-    /// Promotes any active lane that has outlived its phase timeout into `hung_threads`,
-    /// freeing `active_kinds[kind]` so healthy paths of the same kind can run while every
-    /// path under the hung mount/folder is refused immediately across all kinds.
-    fn promote_timed_out_lanes(&mut self, now: Instant) -> Vec<FsReply> {
+    /// Promotes any active lane that has outlived its phase timeout into `hung_threads`
+    /// (recording only the currently touched folder/mount if known), freeing
+    /// `active_kinds[kind]`. Queued jobs targeting a hung mount get immediate `Hung`
+    /// replies; queued jobs targeting healthy paths are returned to relaunch on a fresh
+    /// lane instead of failing.
+    fn promote_timed_out_lanes(
+        &mut self,
+        now: Instant,
+    ) -> (Vec<FsReply>, Vec<(FsKindKey, QueuedJob)>) {
         let mut timed_out = Vec::new();
         for (&kind, lane) in &self.active_kinds {
             if now.saturating_duration_since(lane.started_at) >= lane.timeout {
                 timed_out.push(kind);
             }
         }
-        let mut orphaned_replies = Vec::new();
+        let mut hung_replies = Vec::new();
+        let mut relaunch = Vec::new();
         for kind in timed_out {
             let Some(lane) = self.active_kinds.remove(&kind) else {
                 continue;
             };
-            self.hung_threads.insert(lane.token, lane.mount_keys);
+            let hung_keys = match lane.current_key {
+                Some(key) => vec![key],
+                None => lane.mount_keys,
+            };
+            self.hung_threads.insert(lane.token, hung_keys);
             if let Some(queued) = self.queued_latest.remove(&kind) {
                 let queued_keys = resolve_mount_keys(&queued.target_paths, &self.mounts);
                 if self.is_key_hung(&queued_keys) {
-                    orphaned_replies.push(FsReply::hung(queued.id));
+                    hung_replies.push(FsReply::hung(queued.id));
                 } else {
-                    orphaned_replies.push(FsReply::failed(queued.id));
+                    relaunch.push((kind, queued));
                 }
             }
         }
-        orphaned_replies
+        (hung_replies, relaunch)
     }
 }
 
@@ -199,23 +219,38 @@ impl FsRunner {
             id,
             kind,
             target_paths,
-            Box::new(move |on_avatar_decoding| query.run_with_progress(on_avatar_decoding)),
+            Box::new(move |on_avatar_decoding, on_touch_path| {
+                query.run_with_hooks(on_avatar_decoding, on_touch_path)
+            }),
         );
+    }
+
+    /// Promotes any active lane past its timeout and relaunches healthy jobs queued behind
+    /// it even when no new query is submitted.
+    pub(crate) fn promote_expired(&self) {
+        let now = Instant::now();
+        let (hung_replies, relaunch) = lock_or_recover(&self.state).promote_timed_out_lanes(now);
+        for reply in hung_replies {
+            let _ = self.reply_tx.send(reply);
+        }
+        for (kind, queued) in relaunch {
+            self.submit_job(queued.id, kind, queued.target_paths, queued.job);
+        }
     }
 
     fn submit_job(&self, id: u64, kind: FsKindKey, target_paths: Vec<PathBuf>, job: JobFn) {
         let lane_timeout = self.timeout_for(kind);
         let now = Instant::now();
-        let (spawn_payload, orphaned_replies, immediate_reply) = {
+        let (spawn_payload, hung_replies, relaunch, immediate_reply) = {
             let mut guard = lock_or_recover(&self.state);
-            let orphaned = guard.promote_timed_out_lanes(now);
+            let (hung_replies, relaunch) = guard.promote_timed_out_lanes(now);
             let keys = resolve_mount_keys(&target_paths, &guard.mounts);
 
             // Hung tracking is per mount/folder across ALL kinds: any query targeting a
             // hung mount gets `Hung` immediately with zero threads spawned and zero extra
-            // global slots consumed.
+            // global slots consumed (one slot per dead folder after its first timeout).
             if guard.is_key_hung(&keys) {
-                (None, orphaned, Some(FsReply::hung(id)))
+                (None, hung_replies, relaunch, Some(FsReply::hung(id)))
             } else if guard.active_kinds.contains_key(&kind) {
                 // Live (non-timed-out) lane for this kind: coalesce onto the existing thread.
                 guard.queued_latest.insert(
@@ -226,9 +261,9 @@ impl FsRunner {
                         job,
                     },
                 );
-                (None, orphaned, None)
+                (None, hung_replies, relaunch, None)
             } else if guard.in_flight >= self.max_in_flight {
-                (None, orphaned, Some(FsReply::busy(id)))
+                (None, hung_replies, relaunch, Some(FsReply::busy(id)))
             } else {
                 guard.next_token += 1;
                 let token = guard.next_token;
@@ -244,15 +279,32 @@ impl FsRunner {
                         started_at: now,
                         timeout: lane_timeout,
                         mount_keys: keys,
+                        current_key: None,
                     },
                 );
                 guard.queued_latest.remove(&kind);
-                (Some((token, target_paths, job)), orphaned, None)
+                (
+                    Some((token, target_paths, job)),
+                    hung_replies,
+                    relaunch,
+                    None,
+                )
             }
         };
 
-        for reply in orphaned_replies {
+        for reply in hung_replies {
             let _ = self.reply_tx.send(reply);
+        }
+        // Relaunch any healthy job that had been queued behind a just-promoted hung lane
+        // (skipping `kind` if the newly submitted query just superseded it on a fresh lane).
+        let fresh_kind_spawned = spawn_payload.is_some();
+        for (r_kind, queued) in relaunch {
+            if fresh_kind_spawned && r_kind == kind {
+                // Superseded by the newer query of the same kind: the UI already dropped
+                // the older slot ID, so no extra thread is needed.
+                continue;
+            }
+            self.submit_job(queued.id, r_kind, queued.target_paths, queued.job);
         }
         if let Some(reply) = immediate_reply {
             let _ = self.reply_tx.send(reply);
@@ -284,11 +336,12 @@ impl FsRunner {
                     if !mounts.is_empty() {
                         let resolved = resolve_mount_keys(&cur_paths, &mounts);
                         let mut guard = lock_or_recover(&state);
-                        guard.mounts = mounts;
+                        guard.mounts = mounts.clone();
                         if let Some(active) = guard.active_kinds.get_mut(&kind)
                             && active.token == token
                         {
                             active.mount_keys = resolved;
+                            active.current_key = None;
                         }
                     }
 
@@ -307,17 +360,43 @@ impl FsRunner {
                         let _ = progress_tx.send(FsReply::avatar_decoding(cur_id));
                     };
 
-                    let reply =
-                        match crate::crash::catch_unwind_sync(move || cur_job(&on_avatar_decoding))
+                    let touch_state = Arc::clone(&state);
+                    let touch_mounts = mounts;
+                    let on_touch_path = move |path: &Path| {
+                        // Record the lexical mount/folder key FIRST (in case symlink
+                        // resolution itself hangs on the link's parent folder), then
+                        // refine to the symlink target's mount key.
+                        let lexical_key = resolve_mount_key(path, &touch_mounts);
                         {
-                            Ok(reply) => reply,
-                            Err(_) => {
-                                tracing::warn!(kind = ?kind, "filesystem query thread panicked");
-                                FsReply::failed(cur_id)
+                            let mut guard = lock_or_recover(&touch_state);
+                            if let Some(active) = guard.active_kinds.get_mut(&kind)
+                                && active.token == token
+                            {
+                                active.current_key = Some(lexical_key);
                             }
-                        };
+                        }
+                        let resolved_path = resolve_symlinks_bounded(path);
+                        let target_key = resolve_mount_key(&resolved_path, &touch_mounts);
+                        let mut guard = lock_or_recover(&touch_state);
+                        if let Some(active) = guard.active_kinds.get_mut(&kind)
+                            && active.token == token
+                        {
+                            active.current_key = Some(target_key);
+                        }
+                    };
+
+                    let reply = match crate::crash::catch_unwind_sync(move || {
+                        cur_job(&on_avatar_decoding, &on_touch_path)
+                    }) {
+                        Ok(reply) => reply,
+                        Err(_) => {
+                            tracing::warn!(kind = ?kind, "filesystem query thread panicked");
+                            FsReply::failed(cur_id)
+                        }
+                    };
                     let _ = reply_tx.send(reply);
 
+                    let mut queued_hung_reply = None;
                     let next = {
                         let mut guard = lock_or_recover(&state);
                         if guard
@@ -328,12 +407,22 @@ impl FsRunner {
                             if let Some(queued) = guard.queued_latest.remove(&kind) {
                                 let resolved =
                                     resolve_mount_keys(&queued.target_paths, &guard.mounts);
-                                if let Some(active) = guard.active_kinds.get_mut(&kind) {
-                                    active.started_at = Instant::now();
-                                    active.timeout = lane_timeout;
-                                    active.mount_keys = resolved;
+                                if guard.is_key_hung(&resolved) {
+                                    queued_hung_reply = Some(FsReply::hung(queued.id));
+                                    guard.active_kinds.remove(&kind);
+                                    guard.hung_threads.remove(&token);
+                                    guard.in_flight = guard.in_flight.saturating_sub(1);
+                                    slot.slot_released = true;
+                                    None
+                                } else {
+                                    if let Some(active) = guard.active_kinds.get_mut(&kind) {
+                                        active.started_at = Instant::now();
+                                        active.timeout = lane_timeout;
+                                        active.mount_keys = resolved;
+                                        active.current_key = None;
+                                    }
+                                    Some((queued.id, queued.target_paths, queued.job))
                                 }
-                                Some((queued.id, queued.target_paths, queued.job))
                             } else {
                                 // Release lane, hung entry, and `in_flight` inside the SAME
                                 // critical section before breaking out so neither a same-kind
@@ -352,6 +441,9 @@ impl FsRunner {
                             None
                         }
                     };
+                    if let Some(reply) = queued_hung_reply {
+                        let _ = reply_tx.send(reply);
+                    }
                     match next {
                         Some(job) => current = job,
                         None => break,
@@ -393,7 +485,18 @@ impl FsRunner {
         paths: Vec<PathBuf>,
         work: impl FnOnce() -> FsReply + Send + 'static,
     ) {
-        self.submit_job(id, kind, paths, Box::new(move |_| work()));
+        self.submit_job(id, kind, paths, Box::new(move |_, _| work()));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn submit_custom_paths_with_touch(
+        &self,
+        id: u64,
+        kind: FsKindKey,
+        paths: Vec<PathBuf>,
+        work: impl FnOnce(&dyn Fn(&Path)) -> FsReply + Send + 'static,
+    ) {
+        self.submit_job(id, kind, paths, Box::new(move |_, on_touch| work(on_touch)));
     }
 
     #[cfg(test)]
@@ -707,5 +810,136 @@ mod tests {
             .expect("channel open");
         assert_eq!(second.id, 2);
         assert!(!second.is_busy() && !second.is_hung());
+    }
+
+    /// A multi-path query that checks a healthy folder and then hangs on a dead mount
+    /// marks ONLY the dead mount hung; a follow-up query targeting the healthy folder
+    /// alone still runs and succeeds.
+    #[tokio::test]
+    async fn multi_path_hang_marks_only_the_hung_folder_not_healthy_siblings() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let runner = FsRunner::with_cap_and_timeout(tx, MAX_IN_FLIGHT, Duration::from_millis(25));
+
+        let healthy = std::env::temp_dir().join("healthy-sibling-file.txt");
+        let dead = PathBuf::from("/mnt/dead-multi/file.txt");
+        let started = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let s = Arc::clone(&started);
+        let r = Arc::clone(&release);
+        let h_clone = healthy.clone();
+        let d_clone = dead.clone();
+
+        runner.submit_custom_paths_with_touch(
+            1,
+            FsKindKey::SendAttachmentsCheck,
+            vec![healthy.clone(), dead.clone()],
+            move |on_touch| {
+                on_touch(&h_clone);
+                on_touch(&d_clone);
+                s.wait();
+                r.wait();
+                FsReply::failed(1)
+            },
+        );
+        let s_wait = Arc::clone(&started);
+        tokio::task::spawn_blocking(move || s_wait.wait())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // Dead path is refused immediately with Hung.
+        runner.submit_custom_paths(2, FsKindKey::SendAttachmentsCheck, vec![dead], || {
+            FsReply::failed(2)
+        });
+        let dead_reply = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(dead_reply.id, 2);
+        assert!(dead_reply.is_hung());
+
+        // Healthy sibling folder STILL runs and succeeds (not poisoned by the multi-path hang!).
+        runner.submit_custom_paths(3, FsKindKey::SendAttachmentsCheck, vec![healthy], || {
+            FsReply::failed(3)
+        });
+        let ok_reply = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ok_reply.id, 3);
+        assert!(!ok_reply.is_hung() && !ok_reply.is_busy());
+
+        let r_wait = Arc::clone(&release);
+        tokio::task::spawn_blocking(move || r_wait.wait())
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await;
+    }
+
+    /// A healthy query queued behind a same-kind lane that then hangs is relaunched on a
+    /// fresh lane once the hanging lane times out instead of being failed.
+    #[tokio::test]
+    async fn healthy_query_queued_behind_hanging_lane_runs_on_fresh_lane_after_timeout() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let runner = FsRunner::with_cap_and_timeout(tx, MAX_IN_FLIGHT, Duration::from_millis(25));
+
+        let dead = PathBuf::from("/mnt/dead-queue/a.txt");
+        let healthy = std::env::temp_dir().join("queued-healthy-file.txt");
+        let started = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let s = Arc::clone(&started);
+        let r = Arc::clone(&release);
+        let ran_healthy = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran_flag = Arc::clone(&ran_healthy);
+
+        runner.submit_custom_paths(1, FsKindKey::UploadComplete, vec![dead], move || {
+            s.wait();
+            r.wait();
+            FsReply::failed(1)
+        });
+        let s_wait = Arc::clone(&started);
+        tokio::task::spawn_blocking(move || s_wait.wait())
+            .await
+            .unwrap();
+
+        // Queue a healthy same-kind query BEFORE the dead lane's timeout expires.
+        runner.submit_custom_paths(2, FsKindKey::UploadComplete, vec![healthy], move || {
+            ran_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            FsReply::failed(2)
+        });
+
+        // Once the dead lane passes its timeout, submitting another query promotes the
+        // dead lane and relaunches queued job 2 on a fresh thread instead of failing it!
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        runner.submit_custom_paths(
+            3,
+            FsKindKey::ExportStat,
+            vec![std::env::temp_dir().join("other-trigger.txt")],
+            || FsReply::failed(3),
+        );
+
+        let mut replies = Vec::new();
+        for _ in 0..2 {
+            let reply = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .expect("queued healthy query and trigger query must both run")
+                .unwrap();
+            assert!(!reply.is_hung() && !reply.is_busy());
+            replies.push(reply.id);
+        }
+        assert!(
+            replies.contains(&2),
+            "queued healthy query (id 2) must run after hanging lane promotes, got {replies:?}"
+        );
+        assert!(
+            ran_healthy.load(std::sync::atomic::Ordering::SeqCst),
+            "queued healthy closure must actually execute on the relaunched lane"
+        );
+
+        let r_wait = Arc::clone(&release);
+        tokio::task::spawn_blocking(move || r_wait.wait())
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await;
     }
 }

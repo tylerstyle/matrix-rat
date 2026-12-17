@@ -1653,7 +1653,10 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                 // Progressive image-encode budget (or overwritten emoji) requested another
                 // frame: yield briefly to input events, then paint without waiting 250 ms.
                 () = rt::sleep(PROGRESSIVE_DRAW_WAIT), if app.dirty => {}
-                _ = wait_deadline(app.fs_query_deadline()) => app.tick_fs_queries(),
+                _ = wait_deadline(app.fs_query_deadline()) => {
+                    fs_runner.promote_expired();
+                    app.tick_fs_queries();
+                }
                 _ = wait_deadline(app.search_debounce_deadline()) => app.tick_global_search(),
                 _ = wait_deadline(app.user_search_debounce_deadline()) => app.tick_user_search(),
                 _ = wait_deadline(app.dir_search_debounce_deadline()) => app.tick_dir_search(),

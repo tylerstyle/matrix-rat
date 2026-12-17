@@ -419,17 +419,33 @@ impl FsQuery {
     /// Executes the filesystem query synchronously, invoking `on_avatar_decoding` once an
     /// `AvatarPrepare` query has finished open/stat and entered image decoding.
     pub fn run_with_progress(self, on_avatar_decoding: impl FnOnce()) -> FsReply {
+        self.run_with_hooks(on_avatar_decoding, &|_| {})
+    }
+
+    /// Executes the filesystem query synchronously, invoking `on_touch_path` right before
+    /// touching each path on disk (so a detached-thread runner knows which exact folder or
+    /// mount a multi-path query hung on) and `on_avatar_decoding` once `AvatarPrepare`
+    /// finishes open/stat and begins image decoding.
+    pub fn run_with_hooks(
+        self,
+        on_avatar_decoding: impl FnOnce(),
+        on_touch_path: &dyn Fn(&std::path::Path),
+    ) -> FsReply {
         let id = self.id;
         let kind = match self.kind {
             FsQueryKind::UploadComplete {
                 command,
                 argument,
                 composer_snapshot,
-            } => FsReplyKind::UploadComplete {
-                command,
-                composer_snapshot,
-                completion: upload::complete(&argument),
-            },
+            } => {
+                #[cfg(not(target_family = "wasm"))]
+                on_touch_path(&upload::candidate_complete_dir(&argument));
+                FsReplyKind::UploadComplete {
+                    command,
+                    composer_snapshot,
+                    completion: upload::complete(&argument),
+                }
+            }
             FsQueryKind::UploadCommand {
                 argument,
                 composer_snapshot,
@@ -437,12 +453,19 @@ impl FsQuery {
             } => FsReplyKind::UploadCommand {
                 composer_snapshot,
                 scope,
-                result: upload::command_files(&argument),
+                result: upload::command_files_with_hook(&argument, on_touch_path),
             },
             FsQueryKind::SendAttachmentsCheck { paths } => FsReplyKind::SendAttachmentsCheck {
-                results: paths.iter().map(|path| upload::check(path)).collect(),
+                results: paths
+                    .iter()
+                    .map(|path| {
+                        on_touch_path(path);
+                        upload::check(path)
+                    })
+                    .collect(),
             },
             FsQueryKind::DefaultExportPath { download_dir, date } => {
+                on_touch_path(&download_dir);
                 #[cfg(not(target_family = "wasm"))]
                 let taken = |path: &std::path::Path| std::fs::symlink_metadata(path).is_ok();
                 #[cfg(target_family = "wasm")]
@@ -451,6 +474,7 @@ impl FsQuery {
                 FsReplyKind::DefaultExportPath { path }
             }
             FsQueryKind::ExportStat { path } => {
+                on_touch_path(&path);
                 #[cfg(not(target_family = "wasm"))]
                 let (is_dir, exists) = (path.is_dir(), std::fs::symlink_metadata(&path).is_ok());
                 #[cfg(target_family = "wasm")]
@@ -461,6 +485,7 @@ impl FsQuery {
                 FsReplyKind::ExportStat { is_dir, exists }
             }
             FsQueryKind::ImportStat { path } => {
+                on_touch_path(&path);
                 #[cfg(not(target_family = "wasm"))]
                 let outcome = match std::fs::metadata(&path) {
                     Ok(meta) if meta.is_file() => ImportStatOutcome::File,
@@ -476,6 +501,8 @@ impl FsQuery {
                 FsReplyKind::ImportStat { outcome }
             }
             FsQueryKind::PathFieldComplete { target, current } => {
+                #[cfg(not(target_family = "wasm"))]
+                on_touch_path(&upload::candidate_complete_dir(&current));
                 let completion = upload::complete(&current);
                 FsReplyKind::PathFieldComplete {
                     target,
@@ -485,7 +512,12 @@ impl FsQuery {
             }
             FsQueryKind::AvatarPrepare { target, raw, limit } => FsReplyKind::AvatarPrepare {
                 target,
-                result: super::validate_avatar_path_with_progress(&raw, limit, on_avatar_decoding),
+                result: super::validate_avatar_path_with_hooks(
+                    &raw,
+                    limit,
+                    on_avatar_decoding,
+                    on_touch_path,
+                ),
                 raw,
             },
             FsQueryKind::DropSingleFile {
@@ -493,7 +525,7 @@ impl FsQuery {
                 full_text,
                 first_line,
             } => {
-                let result = match upload::dropped_files(&full_text) {
+                let result = match upload::dropped_files_with_hook(&full_text, on_touch_path) {
                     None => Ok(None),
                     Some(paths) if paths.len() > 1 => Err("Drop one image file."),
                     Some(mut paths) => Ok(paths.pop()),
@@ -505,8 +537,15 @@ impl FsQuery {
                 }
             }
             FsQueryKind::PastePaths { text, first_line } => {
-                let dropped = upload::dropped_files(&text)
-                    .map(|paths| paths.iter().map(|path| upload::check(path)).collect());
+                let dropped = upload::dropped_files_with_hook(&text, on_touch_path).map(|paths| {
+                    paths
+                        .iter()
+                        .map(|path| {
+                            on_touch_path(path);
+                            upload::check(path)
+                        })
+                        .collect()
+                });
                 FsReplyKind::PastePaths {
                     text,
                     first_line,
@@ -514,6 +553,7 @@ impl FsQuery {
                 }
             }
             FsQueryKind::CheckSavedFile { path } => {
+                on_touch_path(&path);
                 #[cfg(not(target_family = "wasm"))]
                 let exists = path.exists();
                 #[cfg(target_family = "wasm")]

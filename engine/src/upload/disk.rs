@@ -86,13 +86,17 @@ fn typed_path(word: &str) -> PathBuf {
     }
 }
 
-fn existing_files<'a>(words: impl Iterator<Item = &'a str>) -> Option<Vec<PathBuf>> {
+fn existing_files_with_hook<'a>(
+    words: impl Iterator<Item = &'a str>,
+    on_path: &dyn Fn(&Path),
+) -> Option<Vec<PathBuf>> {
     let mut paths = Vec::new();
     for word in words {
         let path = dropped_path(word)?;
         if paths.contains(&path) {
             continue;
         }
+        on_path(&path);
         if paths.len() == MAX_DROP_FILES
             || !std::fs::metadata(&path).is_ok_and(|meta| meta.is_file())
         {
@@ -177,16 +181,28 @@ pub fn candidate_command_paths(argument: &str) -> Vec<PathBuf> {
     if argument.is_empty() {
         return Vec::new();
     }
-    let mut out = vec![typed_path(argument)];
-    if let Some(words) = shell_words(argument) {
+    if let Some(words) = shell_words(argument)
+        && (words.len() > 1 || words.first().is_some_and(|w| w != argument))
+    {
+        let mut out = Vec::new();
+        // Only add the whole-argument candidate when it is itself an unquoted absolute /
+        // home / file: path (e.g. an unquoted path with spaces); never join a quoted
+        // string like `"/mnt/nas/a.jpg"` against cwd.
+        let unquoted_direct = argument.starts_with('/')
+            || argument.starts_with("~/")
+            || argument.starts_with("file:");
+        if unquoted_direct {
+            out.push(typed_path(argument));
+        }
         for word in words.iter().take(MAX_DROP_FILES) {
             let path = typed_path(word);
             if !out.contains(&path) {
                 out.push(path);
             }
         }
+        return out;
     }
-    out
+    vec![typed_path(argument)]
 }
 
 /// Pure syntactic extraction of the folder `complete(typed)` will list, without touching disk.
@@ -211,18 +227,25 @@ pub fn candidate_complete_dir(typed: &str) -> PathBuf {
 /// files: what a terminal types when files are dropped on it (one per line or
 /// separated by spaces, plain, quoted, backslash-escaped or as `file://` addresses).
 /// Anything else is text.
+#[cfg(test)]
 pub fn dropped_files(text: &str) -> Option<Vec<PathBuf>> {
+    dropped_files_with_hook(text, &|_| {})
+}
+
+/// [`dropped_files`], invoking `on_path` right before each path is statted on disk so a
+/// detached-thread runner knows which exact folder/mount is currently being touched.
+pub fn dropped_files_with_hook(text: &str, on_path: &dyn Fn(&Path)) -> Option<Vec<PathBuf>> {
     let text = text.trim();
     if text.is_empty() || text.len() > MAX_DROP_TEXT || text.contains('\0') {
         return None;
     }
     // Whole lines first: a plain path may contain spaces.
     let lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
-    if let Some(paths) = existing_files(lines) {
+    if let Some(paths) = existing_files_with_hook(lines, on_path) {
         return Some(paths);
     }
     let words = shell_words(text)?;
-    existing_files(words.iter().map(String::as_str))
+    existing_files_with_hook(words.iter().map(String::as_str), on_path)
 }
 
 // ----- the /upload command -----------------------------------------------------------
@@ -230,20 +253,50 @@ pub fn dropped_files(text: &str) -> Option<Vec<PathBuf>> {
 /// The files an `/upload` argument names: one path (which may contain spaces), or
 /// several written as a shell would take them. Relative paths count from the folder the
 /// app was started in.
+#[cfg(test)]
 pub fn command_files(argument: &str) -> Result<Vec<Chosen>, String> {
+    command_files_with_hook(argument, &|_| {})
+}
+
+/// [`command_files`], invoking `on_path` right before each path is checked on disk.
+pub fn command_files_with_hook(
+    argument: &str,
+    on_path: &dyn Fn(&Path),
+) -> Result<Vec<Chosen>, String> {
     let argument = argument.trim();
     if argument.is_empty() {
         return Err("/upload needs the path of a file (Tab completes it)".to_owned());
     }
-    let whole = check(&typed_path(argument));
-    if whole.is_ok() {
-        return whole.map(|file| vec![file]);
-    }
-    match shell_words(argument) {
-        Some(words) if words.len() > 1 || words.first().is_some_and(|w| w != argument) => {
-            words.iter().map(|word| check(&typed_path(word))).collect()
+    let whole_path = typed_path(argument);
+    // When shell parsing yields quoted/multiple words, only probe the raw string first if
+    // it does not start with a shell quote (avoiding a bogus cwd lookup on `"/mnt/nas/…"`).
+    let raw_quoted = argument.starts_with('"') || argument.starts_with('\'');
+    let whole = if raw_quoted {
+        None
+    } else {
+        on_path(&whole_path);
+        let res = check(&whole_path);
+        if res.is_ok() {
+            return res.map(|file| vec![file]);
         }
-        _ => whole.map(|file| vec![file]),
+        Some(res)
+    };
+    match shell_words(argument) {
+        Some(words) if words.len() > 1 || words.first().is_some_and(|w| w != argument) => words
+            .iter()
+            .map(|word| {
+                let path = typed_path(word);
+                on_path(&path);
+                check(&path)
+            })
+            .collect(),
+        _ => match whole {
+            Some(res) => res.map(|file| vec![file]),
+            None => {
+                on_path(&whole_path);
+                check(&whole_path).map(|file| vec![file])
+            }
+        },
     }
 }
 
@@ -315,12 +368,45 @@ pub fn prepare(path: &Path, limit: Option<u64>) -> Result<Prepared, String> {
     prepare_as(path, display_name(path), limit)
 }
 
+/// [`prepare`] reporting open/metadata completion, chunk read progress, and decoding
+/// phase transitions so the worker runner can separate open hangs from slow reads.
+pub fn prepare_with_progress(
+    path: &Path,
+    limit: Option<u64>,
+    on_opened: impl FnMut(),
+    on_progress: impl FnMut(usize),
+    on_decoding: impl FnMut(),
+) -> Result<Prepared, String> {
+    prepare_as_with_progress(
+        path,
+        display_name(path),
+        limit,
+        on_opened,
+        on_progress,
+        on_decoding,
+    )
+}
+
 /// [`prepare`] for a file that is called `name` whatever its path says: what cannot
 /// be sent is then reported under that name.
 pub fn prepare_as(path: &Path, name: String, limit: Option<u64>) -> Result<Prepared, String> {
+    prepare_as_with_progress(path, name, limit, || {}, |_| {}, || {})
+}
+
+/// Chunked [`prepare_as`] reporting `on_opened` after `open` + `metadata` succeed,
+/// `on_progress(n)` after each chunk read, and `on_decoding` right before decoding.
+pub fn prepare_as_with_progress(
+    path: &Path,
+    name: String,
+    limit: Option<u64>,
+    mut on_opened: impl FnMut(),
+    mut on_progress: impl FnMut(usize),
+    mut on_decoding: impl FnMut(),
+) -> Result<Prepared, String> {
     let file = open(path).map_err(|err| unreadable(&name, &err))?;
     // Asked of the open file, so it is the very thing that gets read.
     let meta = file.metadata().map_err(|err| unreadable(&name, &err))?;
+    on_opened();
     if meta.is_dir() {
         return Err(format!("{name} is a folder; only files can be sent"));
     }
@@ -332,13 +418,25 @@ pub fn prepare_as(path: &Path, name: String, limit: Option<u64>) -> Result<Prepa
     }
     // The file may have grown since: never read past the limit.
     let most = limit.unwrap_or(FALLBACK_LIMIT);
-    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
-    file.take(most.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|err| unreadable(&name, &err))?;
+    let cap = usize::try_from(meta.len().min(most)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(cap);
+    let mut reader = file.take(most.saturating_add(1));
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                bytes.extend_from_slice(&chunk[..n]);
+                on_progress(n);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(unreadable(&name, &err)),
+        }
+    }
     if let Some(reason) = too_large(&name, bytes.len() as u64, limit) {
         return Err(reason);
     }
+    on_decoding();
     Ok(prepared(name, bytes, None, None, Small::Decode))
 }
 
@@ -702,5 +800,17 @@ mod tests {
         assert_eq!(mime("fake.png", b"not a png"), "image/png");
         assert_eq!(mime("x.zst", &[0x28, 0xb5]), "application/zstd");
         assert!(BY_EXTENSION.is_sorted_by(|a, b| a.0 < b.0));
+    }
+
+    #[test]
+    fn candidate_command_paths_does_not_join_quoted_absolute_path_with_cwd() {
+        let paths = candidate_command_paths("\"/mnt/nas/My Photos/a.jpg\"");
+        assert_eq!(paths, vec![PathBuf::from("/mnt/nas/My Photos/a.jpg")]);
+
+        let multi = candidate_command_paths("\"/mnt/nas/a.jpg\" \"/tmp/b.jpg\"");
+        assert_eq!(
+            multi,
+            vec![PathBuf::from("/mnt/nas/a.jpg"), PathBuf::from("/tmp/b.jpg"),]
+        );
     }
 }

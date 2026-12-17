@@ -144,9 +144,33 @@ impl PartialEq<PathBuf> for OutgoingFile {
 /// takes.
 type Ready = (String, AttachmentSource, mime::Mime, AttachmentConfig);
 
-/// What makes a file ready ([`ready`]); a test puts in one that waits.
+/// What makes a file ready ([`prepare`]); a test puts in one that waits. A file read
+/// from this machine's disk gets how its read goes (`Progress`), by which a read from a
+/// folder that hangs is bounded.
 pub(super) type Prepare =
-    Arc<dyn Fn(OutgoingFile, Option<u64>) -> Result<Ready, String> + Send + Sync>;
+    Arc<dyn Fn(OutgoingFile, Option<u64>, Option<Progress>) -> Result<Ready, String> + Send + Sync>;
+
+/// How a read from this machine's disk goes ([`crate::user_fs::ReadProgress`]).
+#[cfg(not(target_family = "wasm"))]
+pub(super) type Progress = crate::user_fs::ReadProgress;
+/// The browser reads nothing from a disk.
+#[cfg(target_family = "wasm")]
+pub(super) type Progress = ();
+
+/// Makes a file ready, its read bounded by `progress` if it comes from the disk.
+pub(super) fn prepare(
+    file: OutgoingFile,
+    limit: Option<u64>,
+    progress: Option<Progress>,
+) -> Result<Ready, String> {
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(progress) = progress {
+        return ready_with_progress(file, limit, &progress);
+    }
+    #[cfg(target_family = "wasm")]
+    let _ = progress;
+    ready(file, limit)
+}
 
 pub struct Uploads {
     client: Client,
@@ -204,7 +228,7 @@ impl Uploads {
         Self {
             client,
             events,
-            prepare: Arc::new(ready),
+            prepare: Arc::new(prepare),
             limit_task,
             sends: JoinSet::new(),
             noted: Vec::new(),
@@ -289,17 +313,17 @@ impl Uploads {
                         Source::Path(path) => {
                             let path = path.clone();
                             let prepare = Arc::clone(&prepare);
-                            crate::user_fs::run_user_path_read(
+                            crate::user_fs::run_user_path_read_progress(
                                 path,
-                                Duration::from_secs(30),
-                                move || prepare(file, limit),
+                                crate::user_fs::ReadBounds::for_upload(),
+                                move |progress| prepare(file, limit, Some(progress)),
                             )
                             .await
                             .map_err(|err| err.user_message().to_owned())
                         }
                         Source::Bytes { .. } | Source::Picked(_) => {
                             let prepare = Arc::clone(&prepare);
-                            tokio::task::spawn_blocking(move || prepare(file, limit))
+                            tokio::task::spawn_blocking(move || prepare(file, limit, None))
                                 .await
                                 .map_err(|err| {
                                     tracing::warn!(why = %logsafe::kind(&err), "preparing a file for sending failed");
@@ -309,7 +333,7 @@ impl Uploads {
                     };
                     // The browser has the page's thread only: the work is done in place.
                     #[cfg(target_family = "wasm")]
-                    let ready = Ok::<_, String>(prepare(file, limit));
+                    let ready = Ok::<_, String>(prepare(file, limit, None));
                     let outcome = match ready {
                         Ok(Ok((told, source, mime, mut config))) => {
                             // Only ever with the first file.
@@ -411,6 +435,38 @@ pub(super) fn caption_content(
 /// A file read (or taken from memory) and ready for the SDK, under the name the user
 /// is told about it; or why it cannot be sent, as a sentence for the user. Reads the
 /// file, decodes a picture: not for the worker's loop.
+#[cfg(not(target_family = "wasm"))]
+fn ready_with_progress(
+    file: OutgoingFile,
+    limit: Option<u64>,
+    progress: &crate::user_fs::ReadProgress,
+) -> Result<Ready, String> {
+    let prepared = match file.voice {
+        // The file of a recording has a name of this app's making.
+        Some(_) => upload::prepare_source_as_with_progress(
+            &file.source,
+            VOICE_TOLD.to_owned(),
+            limit,
+            || progress.opened(),
+            |n| progress.bytes(n),
+            || progress.decoding(),
+        )?,
+        None => upload::prepare_source_with_progress(
+            &file.source,
+            limit,
+            || progress.opened(),
+            |n| progress.bytes(n),
+            || progress.decoding(),
+        )?,
+    };
+    let told = match file.voice {
+        Some(_) => VOICE_TOLD_WITHIN.to_owned(),
+        None => prepared.name.clone(),
+    };
+    let (source, mime, config) = attachment(prepared, file.voice)?;
+    Ok((told, source, mime, config))
+}
+
 pub(super) fn ready(file: OutgoingFile, limit: Option<u64>) -> Result<Ready, String> {
     let prepared = match file.voice {
         // The file of a recording has a name of this app's making.

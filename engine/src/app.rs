@@ -8998,16 +8998,17 @@ pub(super) fn format_completion_options(options: &[String]) -> Option<String> {
 /// Calls `on_open_ok` once the file has been statted and opened (before reading and
 /// decoding the full image) so the caller can switch from the short folder-stat timeout
 /// to the longer image-decode timeout.
-pub(super) fn validate_avatar_path_with_progress(
+pub(super) fn validate_avatar_path_with_hooks(
     raw: &str,
     limit: Option<u64>,
     on_open_ok: impl FnOnce(),
+    on_touch_path: &dyn Fn(&std::path::Path),
 ) -> Result<PathBuf, String> {
     let raw = raw.trim();
     if raw.is_empty() {
         return Err("Enter an image file path first.".to_owned());
     }
-    let files = crate::upload::command_files(raw)?;
+    let files = crate::upload::command_files_with_hook(raw, on_touch_path)?;
     // One file, which a command names by its path.
     let [
         crate::upload::Chosen {

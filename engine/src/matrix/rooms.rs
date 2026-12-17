@@ -11272,11 +11272,11 @@ mod tests {
         let made = Arc::new(AtomicUsize::new(0));
         timelines.uploads.prepare_with(Arc::new({
             let made = Arc::clone(&made);
-            move |file, limit| {
+            move |file, limit, progress| {
                 if made.fetch_add(1, Ordering::SeqCst) == 1 {
                     let _ = held.lock().unwrap().recv();
                 }
-                super::super::upload::ready(file, limit)
+                super::super::upload::prepare(file, limit, progress)
             }
         }));
         timelines
@@ -11367,11 +11367,11 @@ mod tests {
         let made = Arc::new(AtomicUsize::new(0));
         timelines.uploads.prepare_with(Arc::new({
             let made = Arc::clone(&made);
-            move |file, limit| {
+            move |file, limit, progress| {
                 if made.fetch_add(1, Ordering::SeqCst) == 1 {
                     let _ = held.lock().unwrap().recv();
                 }
-                super::super::upload::ready(file, limit)
+                super::super::upload::prepare(file, limit, progress)
             }
         }));
         timelines

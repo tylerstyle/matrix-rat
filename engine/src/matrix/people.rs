@@ -1858,10 +1858,18 @@ pub(super) async fn prepare_avatar_upload(
         Source::Picked(file) => return Err(upload::too_large_for_a_picture(&file)),
     };
     #[cfg(not(target_family = "wasm"))]
-    let prepared = crate::user_fs::run_user_path_read(
+    let prepared = crate::user_fs::run_user_path_read_progress(
         owned_path.clone(),
-        Duration::from_secs(15),
-        move || upload::prepare(&owned_path, limit),
+        crate::user_fs::ReadBounds::for_avatar(),
+        move |progress| {
+            upload::prepare_with_progress(
+                &owned_path,
+                limit,
+                || progress.opened(),
+                |n| progress.bytes(n),
+                || progress.decoding(),
+            )
+        },
     )
     .await
     .map_err(|err| err.user_message().to_owned())??;
