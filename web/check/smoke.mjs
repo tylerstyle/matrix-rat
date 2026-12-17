@@ -15264,15 +15264,28 @@ if (part("worker")) {
     `hlOff=${JSON.stringify(hlOff)}, asked=${synOfflineAsked.join(" ") || "none"}`);
 
   // From one build to the next (check/next-build.sh): a second tab, then the next build at
-  // the same address.
+  // the same address. Also keep a lone uncontrolled first-visit tab open across the swap
+  // to verify it offers the later build and Reload actually loads Build 2.
   if (next) {
     const nextBuilt = workerOf(next);
-    const second = await Page.open("worker, second tab", demoUrl, 1280, 800, "dark", page.context);
-    const drawn = [await second.waitText("Rooms")];
-    await page.navigate(demoUrl);
-    drawn.push(await page.waitText("Rooms"));
-    await server("__requests");
-    await server("__swap");
+    const firstVisit = await Page.open("worker-first-visit", demoUrl);
+    await firstVisit.cmd("ServiceWorker.enable");
+    let firstVisitReg = null;
+    try {
+      await firstVisit.waitText("Rooms");
+      for (let i = 0; i < 150 && firstVisitReg?.active !== "activated"; i++) {
+        await sleep(100);
+        firstVisitReg = await firstVisit.eval(REGISTRATION);
+      }
+      const firstUncontrolled = await firstVisit.eval("navigator.serviceWorker.controller === null");
+      const firstSpuriousOffer = (await firstVisit.text()).includes("Update available");
+
+      const second = await Page.open("worker, second tab", demoUrl, 1280, 800, "dark", page.context);
+      const drawn = [await second.waitText("Rooms")];
+      await page.navigate(demoUrl);
+      drawn.push(await page.waitText("Rooms"));
+      await server("__requests");
+      await server("__swap");
     // The next build's .wasm is held back, so its worker is still installing while the
     // pages start to watch it (a real network: the files take seconds to come).
     await server("__hold_wasm");
@@ -15460,6 +15473,30 @@ if (part("worker")) {
       ok("the first build's cache is gone", same(Object.keys(kept), [prefix + nextBuilt.build]) &&
         same(kept[prefix + nextBuilt.build], addresses(nextBuilt)),
         Object.keys(kept).map((name) => name.slice(prefix.length)).join(", "));
+
+      // Lone uncontrolled first-visit page: Build 2 is now served, so asking the
+      // registration for an update installs and auto-activates Build 2 without a waiting
+      // worker; the status line must still offer Reload and clicking Reload must load
+      // Build 2 cleanly.
+      await firstVisit.eval(`navigator.serviceWorker.getRegistration().then((r) => r?.update()).catch(() => {})`);
+      const firstOffer = await offered(firstVisit);
+      const stillUncontrolled = await firstVisit.eval("navigator.serviceWorker.controller === null");
+      if (firstOffer.reload) {
+        await firstVisit.click(firstOffer.reload.cx, firstOffer.reload.cy);
+      }
+      const firstAfter = await updated(firstVisit);
+      const firstAfterDrawn = await firstVisit.waitText("Rooms");
+      const firstControlledAfter = await firstVisit.eval("navigator.serviceWorker.controller !== null");
+      const firstAfterStatus = await statusOffer(firstVisit);
+      ok("uncontrolled first-visit page offers a later build and Reload loads the next build",
+        firstVisitReg?.active === "activated" && firstUncontrolled && !firstSpuriousOffer &&
+          firstOffer.hasOffer && firstOffer.reload !== null && stillUncontrolled &&
+          firstAfter.version === barText(nextBuilt) && firstAfterDrawn &&
+          firstControlledAfter && !firstAfterStatus.hasOffer,
+        `${firstOffer.bar.version} -> ${firstAfter.version} (uncontrolled=${firstUncontrolled}/${stillUncontrolled}, controlledAfter=${firstControlledAfter})`);
+    }
+    } finally {
+      await firstVisit.close().catch(() => {});
     }
   } else {
     info("no SMOKE_NEXT: the update from one build to the next is not checked");
@@ -16567,6 +16604,144 @@ if (only === "crash-note-panic") {
     if (trapTab2) await trapTab2.close().catch(() => {});
     await trapPage.close().catch(() => {});
   }
+
+  // 6. Real Rust panic in a UI handler of a logged-in tab: the worker must obey the
+  //    process-wide panic fence, abort its active `/sync` fetch, and stop BEFORE
+  //    `mr.page`/`mr.worker` Web Locks are released for another tab.
+  if (sessionUrl) {
+    const homeserver = new URL(sessionUrl).origin;
+    const panicLive = await Page.open("crash-note-panic-live", null, 1280, 800);
+    let panicTab2 = null;
+    let panicToken = "";
+    try {
+      await panicLive.cmd("Page.addScriptToEvaluateOnNewDocument", {
+        source: `(() => {
+          const origFetch = window.fetch;
+          const st = window.__panicSync = {
+            count: 0,
+            activeSignal: null,
+            abortAt: -1,
+          };
+          window.fetch = function(input, init) {
+            const url = typeof input === "string" ? input : (input && input.url) || "";
+            if (url.includes("/sync")) {
+              st.count += 1;
+              const sig = (init && init.signal) || (input && input.signal) || null;
+              if (sig) {
+                st.activeSignal = sig;
+                st.abortAt = -1;
+                const watchSig = sig;
+                watchSig.addEventListener("abort", () => {
+                  if (st.activeSignal === watchSig) st.abortAt = performance.now();
+                }, { once: true });
+              }
+            }
+            return origFetch.apply(this, arguments);
+          };
+        })()`,
+      });
+      await panicLive.navigate(sessionUrl);
+      await panicLive.waitText("Log in to Matrix", 60000);
+      secret("bobpass");
+      await panicLive.clearField();
+      await panicLive.type(homeserver);
+      await panicLive.key("Tab", "Tab", 9);
+      await panicLive.type("bob");
+      await panicLive.key("Tab", "Tab", 9);
+      await panicLive.type("bobpass");
+      await panicLive.key("Enter", "Enter", 13);
+      const synced = await panicLive.waitFor((t) => isSyncedScreen(t), "logged-in panic tab synced", 60000) &&
+        (await afterLogin(panicLive, "bob"));
+      const rec = await panicLive.eval("JSON.parse(localStorage.getItem('mr.session') || 'null')");
+      if (rec) {
+        secret(rec.store, rec.tokens?.access, rec.tokens?.refresh);
+        secrets.push(rec.user, rec.device);
+        panicToken = rec.tokens?.access ?? "";
+      }
+      // Wait for an active `/sync` long-poll to be in flight.
+      let hasActiveSync = false;
+      for (let i = 0; i < 80 && !hasActiveSync; i++) {
+        hasActiveSync = await panicLive.eval(
+          "!!window.__panicSync?.activeSignal && !window.__panicSync.activeSignal.aborted",
+        );
+        if (!hasActiveSync) await sleep(100);
+      }
+      const panicRes = await panicLive.eval(`(async () => {
+        const st = window.__panicSync;
+        const locksBefore = (await navigator.locks.query()).held.map((l) => l.name);
+        const btn = document.createElement("button");
+        btn.hidden = true;
+        document.body.appendChild(btn);
+        let trapped = false;
+        btn.addEventListener("click", () => {
+          try {
+            window.wasmBindings.test_crash_hook_panic();
+          } catch (_) {
+            trapped = true;
+          }
+        });
+        btn.click();
+        btn.remove();
+        let locksFreeAt = -1;
+        let abortedAtFree = false;
+        let syncsAtFree = -1;
+        const t0 = performance.now();
+        while (performance.now() - t0 < 5000) {
+          const held = (await navigator.locks.query()).held.map((l) => l.name);
+          if (!held.includes("mr.page") && !held.includes("mr.worker")) {
+            locksFreeAt = performance.now();
+            abortedAtFree = !!st.activeSignal && st.activeSignal.aborted;
+            syncsAtFree = st.count;
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        await new Promise((r) => setTimeout(r, 600));
+        return {
+          trapped,
+          hadLocksBefore: locksBefore.includes("mr.page") && locksBefore.includes("mr.worker"),
+          locksFree: locksFreeAt >= 0,
+          abortedBeforeOrAtFree: abortedAtFree && st.abortAt > 0 && st.abortAt <= locksFreeAt + 15,
+          abortedAtFree,
+          syncsAtFree,
+          syncsAfter: st.count,
+          overlayShown: !document.getElementById("overlay")?.hidden,
+          note: localStorage.getItem("mr.crash_note") || "",
+        };
+      })()`);
+      panicTab2 = await Page.open("crash-note-panic-live-tab2", sessionUrl, 1280, 800, "dark", panicLive.browserContextId);
+      const tab2Synced = await panicTab2.waitFor((t) => isSyncedScreen(t), "tab 2 takes over after logged-in panic", 60000);
+      ok("crash-note-panic: real UI-handler panic in logged-in tab aborts active /sync before releasing mr.worker and lets tab 2 take over",
+        synced && hasActiveSync && panicRes.trapped && panicRes.hadLocksBefore &&
+        panicRes.locksFree && panicRes.abortedBeforeOrAtFree &&
+        panicRes.syncsAfter === panicRes.syncsAtFree &&
+        panicRes.overlayShown && panicRes.note.includes("where: web/src/start.rs:") &&
+        tab2Synced,
+        JSON.stringify({
+          synced,
+          hasActiveSync,
+          trapped: panicRes.trapped,
+          locksFree: panicRes.locksFree,
+          abortedAtFree: panicRes.abortedAtFree,
+          abortedBeforeOrAtFree: panicRes.abortedBeforeOrAtFree,
+          syncs: `${panicRes.syncsAtFree}->${panicRes.syncsAfter}`,
+          tab2Synced,
+        }));
+    } finally {
+      if (panicTab2) await panicTab2.close().catch(() => {});
+      if (panicToken) {
+        await fetch(`${homeserver}/_matrix/client/v3/logout`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${panicToken}`, "Content-Type": "application/json" },
+          body: "{}",
+          signal: AbortSignal.timeout(10000),
+        }).catch(() => {});
+      }
+      await panicLive.close().catch(() => {});
+    }
+  } else {
+    info("crash-note-panic logged-in sync-abort check needs SMOKE_SESSION_URL: skipped");
+  }
 }
 
 // --- H4: browser-crash-safety (A7-8, A7-9, A1-7, A1-8, A1-9) ---------------------
@@ -16574,43 +16749,56 @@ if (only === "crash-note-panic") {
 if (part("browser-crash-safety")) {
   secret("CANARY_H4_SECRET", "CANARY_H4_OOM", "CANARY_H4_REJ", "@h4secret:evil.invalid");
 
-  // 1. A7-8 + A7-9 + L4: Synthetic WebAssembly.RuntimeError while holding mr.page/mr.worker,
-  //    canary in #field-secret, REAL playing <audio>, and REAL fake-device getUserMedia mic
-  //    track -> releases locks, wipes secret, pauses real <audio>, stops real mic track,
+  // 1. Synthetic WebAssembly.RuntimeError while holding mr.page/mr.worker, canary in
+  //    #field-secret, and the app's OWN off-DOM AudioOut element (detached from the DOM so
+  //    querySelectorAll cannot reach it) -> releases locks, wipes secret, pauses AudioOut,
   //    saves sanitized note, and 2nd tab starts cleanly without deadlock.
+  const CAPTURE_APP_AUDIO = `(() => {
+    window.__appAudioElements = [];
+    const OrigAudio = window.Audio;
+    const WrappedAudio = function(...args) {
+      const el = new OrigAudio(...args);
+      window.__appAudioElements.push(el);
+      return el;
+    };
+    WrappedAudio.prototype = OrigAudio.prototype;
+    Object.setPrototypeOf(WrappedAudio, OrigAudio);
+    window.Audio = WrappedAudio;
+  })()`;
+  const MAKE_SILENT_WAV_URL = `(() => {
+    const samples = 4000;
+    const buf = new ArrayBuffer(44 + samples);
+    const dv = new DataView(buf);
+    const str = (off, s) => { for (let i = 0; i < s.length; i++) dv.setUint8(off + i, s.charCodeAt(i)); };
+    str(0, "RIFF"); dv.setUint32(4, 36 + samples, true); str(8, "WAVEfmt ");
+    dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, 1, true);
+    dv.setUint32(24, 8000, true); dv.setUint32(28, 8000, true);
+    dv.setUint16(32, 1, true); dv.setUint16(34, 8, true);
+    str(36, "data"); dv.setUint32(40, samples, true);
+    new Uint8Array(buf, 44).fill(0x80);
+    return URL.createObjectURL(new Blob([buf], { type: "audio/wav" }));
+  })()`;
   {
-    const tabA = await Page.open("h4-trap-a", pageUrl, 1280, 800);
+    const tabA = await Page.open("h4-trap-a", null, 1280, 800);
     let tabB = null;
     try {
+      await tabA.cmd("Page.addScriptToEvaluateOnNewDocument", { source: CAPTURE_APP_AUDIO });
+      await tabA.navigate(pageUrl);
       await tabA.waitText("Log in to Matrix", 30000);
       // Click once for sticky user activation so real <audio>.play() is permitted.
       await tabA.click(100, 100);
       const beforeLocks = await tabA.eval(`navigator.locks.query().then((s) => (s.held || []).map((l) => l.name).sort())`);
       const trapRes = await tabA.eval(`(async () => {
-        // Real playing <audio> element backed by a valid 0.5 s silent PCM WAV blob.
-        const samples = 4000;
-        const buf = new ArrayBuffer(44 + samples);
-        const dv = new DataView(buf);
-        const str = (off, s) => { for (let i = 0; i < s.length; i++) dv.setUint8(off + i, s.charCodeAt(i)); };
-        str(0, "RIFF"); dv.setUint32(4, 36 + samples, true); str(8, "WAVEfmt ");
-        dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, 1, true);
-        dv.setUint32(24, 8000, true); dv.setUint32(28, 8000, true);
-        dv.setUint16(32, 1, true); dv.setUint16(34, 8, true);
-        str(36, "data"); dv.setUint32(40, samples, true);
-        new Uint8Array(buf, 44).fill(0x80);
-        const audioUrl = URL.createObjectURL(new Blob([buf], { type: "audio/wav" }));
-        const audio = document.createElement("audio");
-        audio.src = audioUrl;
-        audio.loop = true;
-        document.body.appendChild(audio);
-        await audio.play();
-        const audioPlayingBefore = !audio.paused;
-
-        // Real fake-device microphone MediaStream (--use-fake-device-for-media-stream).
-        const micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        window.__mrCrashOverlay.registerMediaStream(micStream);
-        const micLiveBefore = micStream.getTracks().length > 0 && micStream.getTracks().every((t) => t.readyState === "live");
-
+        const appAudio = (window.__appAudioElements || [])[0] || null;
+        const audioDetached = !!appAudio && !appAudio.isConnected;
+        const audioUrl = ${MAKE_SILENT_WAV_URL};
+        let audioPlayingBefore = false;
+        if (appAudio) {
+          appAudio.src = audioUrl;
+          appAudio.loop = true;
+          await appAudio.play();
+          audioPlayingBefore = !appAudio.paused;
+        }
         const fld = document.getElementById('field');
         const sec = document.getElementById('field-secret');
         const vo = document.getElementById('video-overlay');
@@ -16621,21 +16809,18 @@ if (part("browser-crash-safety")) {
           error: new WebAssembly.RuntimeError("CANARY_H4_OOM @h4secret:evil.invalid"),
           filename: "https://evil.invalid/secret.js",
         }));
-        const audioPausedAfter = audio.paused;
-        const micEndedAfter = micStream.getTracks().every((t) => t.readyState === "ended");
+        const audioPausedAfter = !!appAudio && appAudio.paused;
         URL.revokeObjectURL(audioUrl);
         return {
+          audioDetached,
           audioPlayingBefore,
           audioPausedAfter,
-          micLiveBefore,
-          micEndedAfter,
           overlayShown: !document.getElementById('overlay')?.hidden,
           noteText: document.getElementById('overlay-note')?.textContent || '',
           stored: localStorage.getItem('mr.crash_note') || '',
           fieldHidden: !!document.getElementById('field')?.hidden,
           secretVal: document.getElementById('field-secret')?.value ?? 'x',
           videoHidden: !!document.getElementById('video-overlay')?.hidden,
-          // L5: login screen has no mr.session -> #overlay-reset-cache stays hidden.
           resetHiddenNoSession: !!document.getElementById('overlay-reset-cache')?.hidden,
           crashLoop: sessionStorage.getItem('mr.crash_loop') || '',
         };
@@ -16650,20 +16835,118 @@ if (part("browser-crash-safety")) {
       const noCanary = !trapRes.stored.includes("CANARY_H4") &&
         !trapRes.stored.includes("h4secret") &&
         !trapRes.stored.includes("evil.invalid");
-      ok("browser-crash-safety: WebAssembly.RuntimeError releases locks, wipes #field-secret, pauses real <audio>, stops real mic track, and tab B starts without deadlock",
+      ok("browser-crash-safety: WebAssembly.RuntimeError releases locks, wipes #field-secret, pauses app's off-DOM AudioOut, and tab B starts without deadlock",
         beforeLocks.includes("mr.page") && beforeLocks.includes("mr.worker") &&
         !afterLocks.includes("mr.page") && !afterLocks.includes("mr.worker") &&
-        trapRes.audioPlayingBefore && trapRes.audioPausedAfter &&
-        trapRes.micLiveBefore && trapRes.micEndedAfter &&
+        trapRes.audioDetached && trapRes.audioPlayingBefore && trapRes.audioPausedAfter &&
         trapRes.overlayShown && trapRes.noteText.includes("where: wasm-oom-or-trap\n") &&
         trapRes.stored === trapRes.noteText && noCanary &&
         trapRes.fieldHidden && trapRes.secretVal === "" && trapRes.videoHidden &&
         trapRes.resetHiddenNoSession && /^[0-9]+$/.test(trapRes.crashLoop) &&
         tabBStarted && tabBElapsed < 15000,
-        `before=${JSON.stringify(beforeLocks)}, after=${JSON.stringify(afterLocks)}, audio=${trapRes.audioPlayingBefore}->${trapRes.audioPausedAfter}, mic=${trapRes.micLiveBefore}->${trapRes.micEndedAfter}, tabB=${tabBStarted} (${tabBElapsed}ms)`);
+        `before=${JSON.stringify(beforeLocks)}, after=${JSON.stringify(afterLocks)}, detached=${trapRes.audioDetached}, audio=${trapRes.audioPlayingBefore}->${trapRes.audioPausedAfter}, tabB=${tabBStarted} (${tabBElapsed}ms)`);
     } finally {
       if (tabB) await tabB.close().catch(() => {});
       await tabA.close().catch(() => {});
+    }
+  }
+
+  // 1b. App's OWN voice-recorder MediaStream registration (started through real Settings +
+  //     Alt-M, never registered by the test) AND Drop for AudioOut unregistering its off-DOM
+  //     <audio> element when the shell stops cleanly on takeover.
+  {
+    const micTab = await Page.open("h4-app-mic", null, 1280, 800);
+    const dropA = await Page.open("h4-audio-drop-a", null, 1280, 800);
+    let dropB = null;
+    try {
+      await micTab.cmd("Page.addScriptToEvaluateOnNewDocument", {
+        source: `(() => {
+          window.__appMicStreams = [];
+          const md = navigator.mediaDevices;
+          if (md && typeof md.getUserMedia === "function") {
+            const origGum = md.getUserMedia.bind(md);
+            md.getUserMedia = async function(...args) {
+              const stream = await origGum(...args);
+              window.__appMicStreams.push(stream);
+              return stream;
+            };
+          }
+        })()`,
+      });
+      await micTab.navigate(demoUrl);
+      await micTab.waitText("Rooms", 30000);
+      await micTab.key("Enter", "Enter", 13);
+      await micTab.waitText("Message", 10000);
+      // Enable "Record voice messages" via Settings (F2) and start recording via Alt-M.
+      await micTab.key("F2", "F2", 113);
+      await micTab.waitText("Settings", 8000);
+      let foundVoiceRow = false;
+      for (let i = 0; i < 45; i++) {
+        const txt = await micTab.text();
+        if (txt.includes("› Record voice messages")) {
+          foundVoiceRow = true;
+          break;
+        }
+        await micTab.key("ArrowDown", "ArrowDown", 40);
+        await sleep(30);
+      }
+      if (foundVoiceRow) {
+        await micTab.key("Enter", "Enter", 13);
+        await micTab.waitFor(
+          (t) => (t.split("\n").find((l) => l.includes("Record voice messages")) || "").includes("on"),
+          "voice setting toggled on",
+          4000,
+        );
+      }
+      await micTab.key("Escape", "Escape", 27);
+      await micTab.waitGone("Record voice messages", 5000);
+      await micTab.key("m", "KeyM", 77, 1);
+      const recordingLive = await micTab.waitFor((t) => /● 0:0[0-9]/.test(t), "app voice recorder live", 10000);
+      const micRes = await micTab.eval(`(() => {
+        const streams = window.__appMicStreams || [];
+        const liveBefore = streams.length > 0 && streams.every((s) =>
+          s.getTracks().length > 0 && s.getTracks().every((t) => t.readyState === "live"));
+        window.dispatchEvent(new ErrorEvent("error", {
+          error: new WebAssembly.RuntimeError("CANARY_H4_OOM"),
+        }));
+        const endedAfter = streams.length > 0 && streams.every((s) =>
+          s.getTracks().every((t) => t.readyState === "ended"));
+        return { streamCount: streams.length, liveBefore, endedAfter };
+      })()`);
+
+      // Drop for AudioOut: takeover stops dropA's Shell and drops AudioOut, which must
+      // call unregisterMediaElement so a subsequent teardown no longer pauses that element.
+      await dropA.cmd("Page.addScriptToEvaluateOnNewDocument", { source: CAPTURE_APP_AUDIO });
+      await dropA.navigate(pageUrl);
+      await dropA.waitText("Log in to Matrix", 30000);
+      await dropA.click(100, 100);
+      dropB = await Page.open("h4-audio-drop-b", pageUrl, 1280, 800, "dark", dropA.browserContextId);
+      const dropChoice = await dropB.waitOverlay((o) => o.shown && o.button === "Use here", "Use here for AudioOut drop", 15000);
+      if (dropChoice?.button === "Use here") await dropB.clickOverlayButton();
+      const dropAStopped = await dropA.waitOverlay((o) => o.shown && o.text.includes("this page stopped"), "dropA stopped on takeover", 15000);
+      const dropRes = await dropA.eval(`(async () => {
+        const appAudio = (window.__appAudioElements || [])[0] || null;
+        if (!appAudio || appAudio.isConnected) return { ok: false };
+        const audioUrl = ${MAKE_SILENT_WAV_URL};
+        appAudio.src = audioUrl;
+        appAudio.loop = true;
+        await appAudio.play();
+        const playingBefore = !appAudio.paused;
+        window.__mrCrashOverlay.teardown();
+        const stillPlayingAfter = !appAudio.paused;
+        appAudio.pause();
+        URL.revokeObjectURL(audioUrl);
+        return { ok: true, playingBefore, stillPlayingAfter };
+      })()`);
+
+      ok("browser-crash-safety: trap stops app's own voice-recorder mic tracks and dropping AudioOut unregisters its off-DOM element",
+        foundVoiceRow && recordingLive && micRes.streamCount >= 1 && micRes.liveBefore && micRes.endedAfter &&
+        !!dropAStopped?.shown && dropRes.ok && dropRes.playingBefore && dropRes.stillPlayingAfter,
+        JSON.stringify({ foundVoiceRow, recordingLive, micRes, dropRes }));
+    } finally {
+      if (dropB) await dropB.close().catch(() => {});
+      await dropA.close().catch(() => {});
+      await micTab.close().catch(() => {});
     }
   }
 
@@ -16928,8 +17211,51 @@ if (part("browser-crash-safety")) {
         m2Screen.includes("Couldn't reset the message cache while another tab uses it"),
         `elapsed=${m2Elapsed}ms, skippedLog=${skippedLogsAfter - skippedLogsBefore}, falseResetLog=${reqLogsAfterM2 - reqLogsBeforeM2}, sawNotice=${m2Screen.includes("Couldn't reset")}`);
 
-      // Close stopped Tab A (`live`) so `blockedTab` is now the SOLE tab holding mr.idb.
+      // Without Web Locks (`navigator.locks = undefined`) while stopped Tab A (`live`)
+      // still holds IndexedDB open: cache reset MUST skip `deleteDatabase` completely
+      // (zero queued deletes), show the close-other-tabs notice, and start without hanging.
+      await blockedTab.close().catch(() => {});
+      blockedTab = null;
+      const noLocksResetTab = await Page.open("h4-nolocks-reset", null, 1280, 800, "dark", live.browserContextId);
+      try {
+        await noLocksResetTab.cmd("Page.addScriptToEvaluateOnNewDocument", {
+          source: `(() => {
+            Object.defineProperty(Navigator.prototype, "locks", { configurable: true, get: () => undefined });
+            window.__h4NoLocksDeleteCalls = 0;
+            const orig = IDBFactory.prototype.deleteDatabase;
+            IDBFactory.prototype.deleteDatabase = function(name) {
+              if (typeof name === "string" && name.endsWith("::event_cache")) {
+                window.__h4NoLocksDeleteCalls += 1;
+              }
+              return orig.call(this, name);
+            };
+            sessionStorage.setItem("mr.reset_event_cache", "1");
+          })()`,
+        });
+        const unsupLogsBefore = consoleLines.filter((l) => l.includes("browser cannot check other tabs")).length;
+        const unsupStart = Date.now();
+        await noLocksResetTab.navigate(sessionUrl);
+        const unsupStarted = await noLocksResetTab.waitFor((t) => isSyncedScreen(t), "no-locks reset normal start", 30000);
+        const unsupElapsed = Date.now() - unsupStart;
+        const unsupScreen = await noLocksResetTab.text();
+        await afterLogin(noLocksResetTab, "bob");
+        const unsupDeleteCalls = await noLocksResetTab.eval("window.__h4NoLocksDeleteCalls || 0");
+        const unsupLogsAfter = consoleLines.filter((l) => l.includes("browser cannot check other tabs")).length;
+        ok("browser-crash-safety: cache reset without Web Locks skips deleteDatabase while stopped tab stays open and starts cleanly",
+          unsupStarted && unsupElapsed < 25000 && unsupDeleteCalls === 0 &&
+          unsupLogsAfter > unsupLogsBefore &&
+          unsupScreen.includes("close other matrix-rat tabs") &&
+          !unsupScreen.includes("Message cache was reset"),
+          `elapsed=${unsupElapsed}ms, deleteCalls=${unsupDeleteCalls}, skippedLog=${unsupLogsAfter - unsupLogsBefore}`);
+      } finally {
+        await noLocksResetTab.close().catch(() => {});
+      }
+
+      // Close stopped Tab A (`live`) and open a fresh sole tab (`blockedTab`) for 3a/3b/3c/3d.
       await live.close().catch(() => {});
+      blockedTab = await Page.open("h4-cache-sole", sessionUrl, 1280, 800, "dark", live.browserContextId);
+      await blockedTab.waitFor((t) => isSyncedScreen(t), "sole tab synced for cache reset", 60000);
+      await afterLogin(blockedTab, "bob");
 
       // Spy on IDBFactory.prototype.deleteDatabase on future reloads of `blockedTab` so we
       // verify `{store}::event_cache` is genuinely deleted (absent from databases() right on
@@ -17048,6 +17374,34 @@ if (part("browser-crash-safety")) {
       const resumeLogsBefore = consoleLines.filter((l) => l.includes("page resumed: re-acquired worker lock")).length;
       await blockedTab.cmd("Emulation.setFocusEmulationEnabled", { enabled: false });
       tabB = await Page.open("h4-freeze-b", "", 1280, 800, "dark", blockedTab.browserContextId, false);
+      // Install a fetch `/sync` AbortSignal spy before Tab B loads so the trap check below
+      // observes the live in-flight `/sync` long-poll abort BEFORE `mr.worker` is released.
+      await tabB.cmd("Page.addScriptToEvaluateOnNewDocument", {
+        source: `(() => {
+          const origFetch = window.fetch;
+          const st = window.__h4SyncSpy = {
+            count: 0,
+            activeSignal: null,
+            abortAt: -1,
+          };
+          window.fetch = function(input, init) {
+            const url = typeof input === "string" ? input : (input && input.url) || "";
+            if (url.includes("/sync")) {
+              st.count += 1;
+              const sig = (init && init.signal) || (input && input.signal) || null;
+              if (sig) {
+                st.activeSignal = sig;
+                st.abortAt = -1;
+                const watchSig = sig;
+                watchSig.addEventListener("abort", () => {
+                  if (st.activeSignal === watchSig) st.abortAt = performance.now();
+                }, { once: true });
+              }
+            }
+            return origFetch.apply(this, arguments);
+          };
+        })()`,
+      });
       await sleep(200);
       await blockedTab.cmd("Page.setWebLifecycleState", { state: "frozen" });
       await sleep(300);
@@ -17121,55 +17475,75 @@ if (part("browser-crash-safety")) {
         freeze2After > freeze2Before && resumedOk && tabBStillRunning,
         `freeze=${freeze2After - freeze2Before}, resumed=${resumedOk}, stillRunning=${tabBStillRunning}`);
 
-      // 3d. M1: synthetic unhandledrejection in a logged-in tab fences and stops the worker
-      //     (zero further /sync requests) BEFORE mr.page/mr.worker locks are released!
+      // 3d. Synthetic unhandledrejection in a logged-in tab fences and stops the worker:
+      //     the active `/sync` AbortSignal must abort BEFORE `mr.worker` releases, and
+      //     even a freshly sent room message must trigger zero further `/sync` requests.
+      let tabBHasActiveSync = false;
+      for (let i = 0; i < 80 && !tabBHasActiveSync; i++) {
+        tabBHasActiveSync = await tabB.eval(
+          "!!window.__h4SyncSpy?.activeSignal && !window.__h4SyncSpy.activeSignal.aborted",
+        );
+        if (!tabBHasActiveSync) await sleep(100);
+      }
       const m1Res = await tabB.eval(`(async () => {
-        let syncRequests = 0;
-        const origFetch = window.fetch;
-        window.fetch = function(input, init) {
-          const url = typeof input === "string" ? input : (input && input.url) || "";
-          if (url.includes("/sync")) syncRequests += 1;
-          return origFetch.apply(this, arguments);
-        };
+        const st = window.__h4SyncSpy;
         const locksBefore = (await navigator.locks.query()).held.map((l) => l.name);
         window.dispatchEvent(new PromiseRejectionEvent("unhandledrejection", {
           promise: Promise.resolve(),
           reason: new Error("CANARY_H4_REJ"),
         }));
-        // Poll until mr.page & mr.worker are released (after worker_stopped() settles).
         let locksFreeAt = -1;
-        const t0 = Date.now();
-        while (Date.now() - t0 < 5000) {
+        let abortedAtFree = false;
+        let syncsAtFree = -1;
+        const t0 = performance.now();
+        while (performance.now() - t0 < 5000) {
           const held = (await navigator.locks.query()).held.map((l) => l.name);
           if (!held.includes("mr.page") && !held.includes("mr.worker")) {
-            locksFreeAt = Date.now() - t0;
+            locksFreeAt = performance.now();
+            abortedAtFree = !!st.activeSignal && st.activeSignal.aborted;
+            syncsAtFree = st.count;
             break;
           }
-          await new Promise((r) => setTimeout(r, 25));
+          await new Promise((r) => setTimeout(r, 10));
         }
-        const syncsAtFree = syncRequests;
-        await new Promise((r) => setTimeout(r, 600));
-        const syncsAfter = syncRequests;
         return {
           hadLocksBefore: locksBefore.includes("mr.page") && locksBefore.includes("mr.worker"),
-          locksFreeAt,
+          locksFree: locksFreeAt >= 0,
+          abortedAtFree,
+          abortedBeforeOrAtFree: abortedAtFree && st.abortAt > 0 && st.abortAt <= locksFreeAt + 15,
           syncsAtFree,
-          syncsAfter,
           overlayShown: !document.getElementById('overlay')?.hidden,
           note: localStorage.getItem('mr.crash_note') || '',
         };
       })()`);
-      ok("browser-crash-safety: M1 unhandledrejection in logged-in tab stops worker (zero further /sync) before releasing mr.page/mr.worker",
-        m1Res.hadLocksBefore && m1Res.locksFreeAt >= 0 &&
-        m1Res.syncsAfter === m1Res.syncsAtFree &&
+      // Send a live room message right after locks free: any still-running worker would
+      // wake its long-poll and issue a follow-up `/sync` immediately.
+      if (created?.room_id && sessionToken) {
+        await fetch(
+          `${homeserver}/_matrix/client/v3/rooms/${encodeURIComponent(created.room_id)}/send/m.room.message/h4_after_${Date.now()}`,
+          {
+            method: "PUT",
+            headers: { Authorization: `Bearer ${sessionToken}`, "Content-Type": "application/json" },
+            body: JSON.stringify({ msgtype: "m.text", body: "post-trap probe" }),
+            signal: AbortSignal.timeout(10000),
+          },
+        ).catch(() => {});
+      }
+      await sleep(1000);
+      const syncsAfterTrap = await tabB.eval("window.__h4SyncSpy?.count ?? -1");
+      ok("browser-crash-safety: unhandledrejection in logged-in tab aborts active /sync before releasing mr.worker and issues zero further /sync",
+        tabBHasActiveSync && m1Res.hadLocksBefore && m1Res.locksFree &&
+        m1Res.abortedBeforeOrAtFree && syncsAfterTrap === m1Res.syncsAtFree &&
         m1Res.overlayShown &&
         m1Res.note.includes("where: unhandled-rejection\n") &&
         !m1Res.note.includes("CANARY_H4_REJ"),
         JSON.stringify({
+          tabBHasActiveSync,
           hadLocksBefore: m1Res.hadLocksBefore,
-          locksFreeAt: m1Res.locksFreeAt,
-          syncsAtFree: m1Res.syncsAtFree,
-          syncsAfter: m1Res.syncsAfter,
+          locksFree: m1Res.locksFree,
+          abortedAtFree: m1Res.abortedAtFree,
+          abortedBeforeOrAtFree: m1Res.abortedBeforeOrAtFree,
+          syncs: `${m1Res.syncsAtFree}->${syncsAfterTrap}`,
           overlayShown: m1Res.overlayShown,
         }));
     } finally {
@@ -17231,6 +17605,26 @@ if (part("browser-crash-safety")) {
         !!tabAStopped?.shown && tabBReady &&
         keysAfterExit.owner === null && keysAfterExit.bus === null,
         `fallbackLogs=${fallbackLogsAfter - fallbackLogsBefore}, barNote=${tabAState.barNote}, owner=${tabAState.owner}, keysAfterExit=${JSON.stringify(keysAfterExit)}`);
+
+      // Fallback heartbeat ownership check: if another tab's fresh heartbeat appears in
+      // mr.tab_owner (e.g. while this tab was suspended without freeze/resume), the next
+      // heartbeat tick must stop this tab instead of overwriting mr.tab_owner.
+      await noLockB.navigate(sessionUrl);
+      const tabBReopened = await noLockB.waitText("Log in to Matrix", 30000);
+      const rivalOwner = await noLockB.eval(`(() => {
+        const val = "deadbeef01234567:" + Math.floor(Date.now());
+        localStorage.setItem("mr.tab_owner", val);
+        return val;
+      })()`);
+      const tabBStoppedOnRival = await noLockB.waitOverlay(
+        (o) => o.shown && o.text.includes("moved to another tab"),
+        "fallback owner stops when rival heartbeat appears",
+        10000,
+      );
+      const ownerAfterTick = await noLockB.eval("localStorage.getItem('mr.tab_owner')");
+      ok("browser-crash-safety: fallback heartbeat stops tab instead of overwriting another fresh owner",
+        tabBReopened && !!tabBStoppedOnRival?.shown && ownerAfterTick === rivalOwner,
+        `stopped=${!!tabBStoppedOnRival?.shown}, ownerPreserved=${ownerAfterTick === rivalOwner}`);
     } finally {
       if (noLockB) await noLockB.close().catch(() => {});
       await noLockA.close().catch(() => {});

@@ -37,7 +37,7 @@ echo "PASS  check_dist.py rejects --features test-crash-hook release build (debu
 SMOKE_DIST="$dist_dir" \
   SMOKE_ONLY=crash-note-panic \
   SMOKE_NEXT="" \
-  SMOKE_SESSION_URL="" \
+  SMOKE_SESSION_URL="${SMOKE_SESSION_URL:-}" \
   SMOKE_HTTP_PORT="${SMOKE_HTTP_PORT:-8097}" \
   SMOKE_OTHER_PORT="${SMOKE_OTHER_PORT:-8098}" \
   SMOKE_DEBUG_PORT="${SMOKE_DEBUG_PORT:-9237}" \

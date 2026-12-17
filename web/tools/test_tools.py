@@ -1631,13 +1631,23 @@ function runScaffold({
       );
     },
   };
+  const timers = [];
+  let nextTimer = 1;
   const ctx = {
     window: windowObj,
     document,
     localStorage,
     sessionStorage,
     console: { log(msg) { consoleLogs.push(String(msg)); } },
-    setTimeout(fn) { return 1; },
+    setTimeout(fn, ms) {
+      const id = nextTimer++;
+      timers.push({ id, fn, ms, cleared: false });
+      return id;
+    },
+    clearTimeout(id) {
+      const entry = timers.find((x) => x.id === id);
+      if (entry) entry.cleared = true;
+    },
     location: {
       href: "https://example.invalid/app/" + search + "#frag",
       search,
@@ -1665,6 +1675,11 @@ function runScaffold({
     getSwActivated: () => swActivated,
     getQsaCount: () => qsaCount,
     getSwRegCount: () => swRegCount,
+    flushTimers: () => {
+      for (const entry of timers.splice(0)) {
+        if (!entry.cleared) entry.fn();
+      }
+    },
   };
 }
 
@@ -1870,6 +1885,34 @@ async function checkRegisterStop() {
     api.registerStop(() => { throw new WebAssembly.RuntimeError("unreachable"); });
     api.recordTrap("wasm-oom-or-trap");
     assert.strictEqual(lockReleased, 1, "locks must release immediately when Wasm stop throws");
+  }
+  // Panic-hook deferral: deferLockRelease keeps locks held through teardown() until
+  // notifyWorkerStopped() releases them immediately, while calling notifyWorkerStopped()
+  // before stopped/deferLockRelease is a no-op.
+  {
+    const { api, flushTimers } = runScaffold();
+    let lockReleased = 0;
+    api.registerLock(() => { lockReleased += 1; });
+    api.notifyWorkerStopped();
+    assert.strictEqual(lockReleased, 0, "notifyWorkerStopped before stopped must not release locks");
+    assert.strictEqual(api.deferLockRelease(3000), true);
+    api.teardown();
+    assert.strictEqual(lockReleased, 0, "teardown must keep locks held while deferred");
+    api.notifyWorkerStopped();
+    assert.strictEqual(lockReleased, 1, "notifyWorkerStopped releases deferred locks immediately");
+    flushTimers();
+    assert.strictEqual(lockReleased, 1, "cleared timer must not double-release");
+  }
+  // Panic-hook deferral fallback timer: if the worker never notifies, JS timer releases locks.
+  {
+    const { api, flushTimers } = runScaffold();
+    let lockReleased = 0;
+    api.registerLock(() => { lockReleased += 1; });
+    assert.strictEqual(api.deferLockRelease(3000), true);
+    api.teardown();
+    assert.strictEqual(lockReleased, 0);
+    flushTimers();
+    assert.strictEqual(lockReleased, 1, "fallback timer must release deferred locks when worker stalls");
   }
 }
 
