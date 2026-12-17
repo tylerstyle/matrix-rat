@@ -710,7 +710,7 @@ impl App {
 
     /// A message of ours that was not sent is discarded: its text comes back into the
     /// open conversation's draft, above anything written since, so that one click loses
-    /// nothing (C3-13).
+    /// nothing.
     pub(super) fn put_discarded_back(&mut self, text: &str) {
         let Some(scope) = self.draft_scope() else {
             return;
@@ -1347,7 +1347,7 @@ mod tests {
         assert_eq!(saves(&mut commands), ["!a=abcd"]);
     }
 
-    /// C3-6: a pause of a second and a half in typing is enough for the tick to store
+    /// A pause of a second and a half in typing is enough for the tick to store
     /// the draft, so that a crash, a kill or a closed tab loses little. Before, it took
     /// three seconds.
     #[test]
@@ -1408,7 +1408,7 @@ mod tests {
         assert_eq!(app.rooms[0].draft, "");
     }
 
-    /// C3-2: until the worker says the send queue holds a message, its text stays the
+    /// Until the worker says the send queue holds a message, its text stays the
     /// stored draft: a pause, leaving the room or quitting never clears it, so a crash,
     /// a kill or a failure meanwhile loses nothing. (Before, the draft was cleared at
     /// once, while the message was still on its way to the queue.)
@@ -1449,7 +1449,7 @@ mod tests {
         assert_eq!(app.composer.text(), "next");
     }
 
-    /// C3-2: a message that never reached the send queue (the worker says so) comes
+    /// A message that never reached the send queue (the worker says so) comes
     /// back above what was written since, into the composer and the store, with the
     /// reason; one from a room that is not open waits there. Before, it was lost with a
     /// toast.
@@ -1508,7 +1508,7 @@ mod tests {
         assert_eq!(app.composer.text(), "hello");
     }
 
-    /// C3-5: a draft the store refused is written again after a pause, though the UI
+    /// A draft the store refused is written again after a pause, though the UI
     /// thought it stored, also when its conversation is not the open one; the user is
     /// told, not more than once a minute. Before, the failure was only logged, and the
     /// draft was not written again until it changed.

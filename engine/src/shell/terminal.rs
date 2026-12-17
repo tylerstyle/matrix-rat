@@ -2078,7 +2078,7 @@ mod tests {
         assert_eq!(app.composer.text(), "draftab");
     }
 
-    /// C3-6: a panic in the interface's loop is caught long enough to send what was
+    /// A panic in the interface's loop is caught long enough to send what was
     /// being written to the worker, then the order to stop. Before, the panic ended the
     /// app with only what the last pause in typing had saved.
     #[tokio::test]
@@ -2124,7 +2124,7 @@ mod tests {
         assert_eq!(said, ["typed a moment ago", "shutdown"]);
     }
 
-    /// C3-2 at quit: the answer to a message sent a moment ago is waited for, so that
+    /// At quit: the answer to a message sent a moment ago is waited for, so that
     /// the draft it emptied is removed once the send queue holds it (it would come back
     /// at the next start); with no answer, quitting goes on after the wait, and the
     /// draft stays stored.

@@ -155,7 +155,7 @@ fn normalise(text: &str) -> String {
 mod tests {
     use super::*;
 
-    /// C3-7: an editor that ends with an error (vim gets SIGHUP when its window is
+    /// An editor that ends with an error (vim gets SIGHUP when its window is
     /// closed, and exits 1) gives back what it saved, if that differs from the draft.
     /// Before, it was thrown away with the file. An emptied file, the same text or an
     /// unreadable one leave the draft as it was.

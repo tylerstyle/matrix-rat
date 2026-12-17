@@ -8058,7 +8058,7 @@ mod tests {
         );
     }
 
-    /// C3-9: a big upload under way is noted in the store of the login, so that one a
+    /// A big upload under way is noted in the store of the login, so that one a
     /// closed or killed page cut off is told of at the next start, once. One sent, or
     /// put away by the user, is not; one that failed stays noted until it is put away.
     #[tokio::test(flavor = "multi_thread")]

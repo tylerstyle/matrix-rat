@@ -877,7 +877,7 @@ mod tests {
     #[test]
     fn a_failing_editor_keeps_only_what_it_saved() {
         let dir = Dir::new("fail");
-        // It wrote something, and then it failed: what it saved is kept (C3-7).
+        // It wrote something, and then it failed: what it saved is kept.
         let outcome = run("draft", sh("printf 'saved' > \"$1\"; exit 1"), &dir);
         assert_eq!(outcome, Outcome::Kept("saved".to_owned()));
         // It saved nothing new: the draft is as it was.

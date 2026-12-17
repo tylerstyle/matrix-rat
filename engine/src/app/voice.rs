@@ -1442,7 +1442,7 @@ mod tests {
         assert!(!path.exists());
     }
 
-    /// C3-8: quitting throws away a voice message recorded here and not sent (its file
+    /// Quitting throws away a voice message recorded here and not sent (its file
     /// goes at the next start), and one being recorded: the first Quit says so and
     /// waits, a second one within a few seconds goes ahead. Before, Quit left at once.
     #[test]
@@ -1475,7 +1475,7 @@ mod tests {
         assert!(app.should_quit(), "asked twice: it goes");
     }
 
-    /// A1-10: loading the browser's page again (an update another tab started, or the
+    /// Loading the browser's page again (an update another tab started, or the
     /// page closed) loses a voice message waiting to be sent: the page holds the reload
     /// and asks before it goes, as it does for a send on its way. Before, only sends and
     /// a recovery key held it.

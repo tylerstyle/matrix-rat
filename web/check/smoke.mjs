@@ -7417,7 +7417,7 @@ if (sessionUrl && part("session")) {
     }
   }
 
-  // C3-6: something is being written in the first page when it stops; the stopped page
+  // Something is being written in the first page when it stops; the stopped page
   // offers to copy it, never showing it.
   const unsentDraft = "unsent-draft-smoke-c36";
   secret(unsentDraft);
@@ -8075,7 +8075,7 @@ if (sessionUrl && part("session")) {
     ok("pagehide flushes typed draft immediately (survives reload before the idle save)",
       phDraftRestored, `draft=${phDraft}`);
 
-    // 2b. A1-9: a real reload a moment after typing, before the idle save and with no
+    // 2b. A real reload a moment after typing, before the idle save and with no
     // pause after the page's own beforeunload and pagehide: the draft is still there.
     await page.key("3", "Digit3", 51, 1);
     await sleep(50);
@@ -8088,7 +8088,7 @@ if (sessionUrl && part("session")) {
     await afterStart(page, "alice");
     const reloadRoomReopened = await openStep12Room();
     const reloadDraftRestored = reloadRoomReopened && await page.waitText(reloadDraft, 10000);
-    ok("a draft typed a moment before a reload survives it (stored at beforeunload, A1-9)",
+    ok("a draft typed a moment before a reload survives it (stored at beforeunload)",
       reloadDraftRestored, `draft=${reloadDraft}`);
     // Clear the draft so it does not linger.
     await page.key("3", "Digit3", 51, 1);
@@ -14492,7 +14492,7 @@ if (sessionUrl && part("voice")) {
         running: recRunning, chip: draftChip, tracks: afterStop?.trackStates,
         msTitle: afterStop?.msTitle, msState: afterStop?.msState,
       }));
-    // C3-8 / A1-10: a voice message waiting to be sent is lost with the page, so loading
+    // A voice message waiting to be sent is lost with the page, so loading
     // it again (or closing it) asks first; staying keeps the message.
     const leaveAsked = waitEvent(
       "Page.javascriptDialogOpening",

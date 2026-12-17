@@ -2446,7 +2446,7 @@ mod tests {
         }
     }
 
-    /// C3-9: big uploads a closed or killed page cut off are told at the next start, by
+    /// Big uploads a closed or killed page cut off are told at the next start, by
     /// name, size and room, once the rooms are listed; and only once.
     #[test]
     fn uploads_a_closed_page_cut_off_are_told_at_the_next_start() {

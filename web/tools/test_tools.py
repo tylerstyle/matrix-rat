@@ -1428,7 +1428,7 @@ class PrecompressTests(unittest.TestCase):
             "preventScroll",
             "data-crash-recorded",
             'document.getElementById("overlay-link")',
-            # C3-6: "Copy unsent draft" is the page's script too.
+            # "Copy unsent draft" is the page's script too.
             "overlay-draft",
             "__mrDraft",
             "overlay-draft-text",
@@ -2042,6 +2042,7 @@ async function checkBarReload() {
 }
 
 Promise.all([checkBarReload(), checkRegisterStop()]).catch((err) => { console.error(err); process.exit(1); });
+
 // 7. "Copy unsent draft" copies the text the module left on the button (a property,
 //    never shown) and says "Copied"; where the browser refuses, or has no clipboard, it
 //    says so and shows the text, selected, for a copy by hand.

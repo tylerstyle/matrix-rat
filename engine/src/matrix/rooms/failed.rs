@@ -1046,7 +1046,7 @@ async fn every_message_is_answered_queued_or_not_sent() {
     assert_eq!(stopped.1, "The connection stopped before it was sent");
 }
 
-/// C3-5: a draft the store does not take (a room it does not know, a thread root that
+/// A draft the store does not take (a room it does not know, a thread root that
 /// is no event id) is told to the UI, which keeps the text and tries again. Before, the
 /// failure was only logged.
 #[tokio::test(flavor = "multi_thread")]

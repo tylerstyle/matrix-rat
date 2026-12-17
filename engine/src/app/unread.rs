@@ -1498,7 +1498,7 @@ mod tests {
         assert_eq!(sent(&mut commands), Vec::<String>::new());
         app.composer.set_text("hello");
         app.perform(Action::Send);
-        // The stored draft stays until the send queue holds the message (C3-2).
+        // The stored draft stays until the send queue holds the message.
         assert_eq!(sent(&mut commands), ["Send(!a)", "SetUnread(!a, false)"]);
         assert!(!app.rooms[0].shows_unread());
 

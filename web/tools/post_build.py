@@ -340,7 +340,7 @@ CRASH_NOTE_UNSAVED_HINT = (
     "Not saved locally in this browser — copy it now if you want to keep it. "
     "Nothing is sent automatically."
 )
-# "Copy unsent draft" (C3-6): the button's words (as in index.html and web/src/unsent.rs),
+# "Copy unsent draft": the button's words (as in index.html and web/src/unsent.rs),
 # what it says once copied, and what it says when the browser refuses the copy.
 DRAFT_COPY_LABEL = "Copy unsent draft"
 DRAFT_COPY_DONE = "Copied"

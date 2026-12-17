@@ -1215,7 +1215,7 @@ mod tests {
         assert_eq!(sent(&mut commands), [format!("Retry({ROOM})")]);
         right_click(&mut app, &mut terminal, "did not make it");
         choose(&mut app, &mut terminal, "Discard");
-        // Its text comes back into the composer, and is stored (C3-13).
+        // Its text comes back into the composer, and is stored.
         assert_eq!(
             sent(&mut commands)[..2],
             [

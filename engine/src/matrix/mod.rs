@@ -7340,7 +7340,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// C3-3: a message the send queue kept from an earlier run (the app was closed, or
+    /// A message the send queue kept from an earlier run (the app was closed, or
     /// ended, before it went) goes out at the next start, also when its room is never
     /// opened. Before, it waited until the room's timeline was built, which only
     /// opening the room does.

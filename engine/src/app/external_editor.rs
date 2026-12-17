@@ -248,7 +248,7 @@ mod tests {
         assert!(app.toast.as_ref().unwrap().0.contains("draft is as it was"));
     }
 
-    /// C3-7: an editor that ended badly after it saved: the saved text is the draft
+    /// An editor that ended badly after it saved: the saved text is the draft
     /// now, and stored like anything typed, with a word about it.
     #[test]
     fn what_an_editor_saved_before_it_ended_badly_is_the_draft() {

@@ -11133,7 +11133,7 @@ mod tests {
         type_text(&mut app, "x");
         app.on_event(key(KeyCode::Enter));
         let seen = drain(&mut commands);
-        // The stored draft stays until the send queue holds the message (C3-2).
+        // The stored draft stays until the send queue holds the message.
         assert_eq!(
             seen[seen.len() - 2..],
             ["Send(!b)", "Typing(!b, false)"],
@@ -11152,7 +11152,7 @@ mod tests {
         find(&terminal, "try again");
         app.on_event(key(KeyCode::Enter));
         app.on_event(key(KeyCode::Delete));
-        // Discarded, its text comes back into the composer (C3-13).
+        // Discarded, its text comes back into the composer.
         assert_eq!(drain(&mut commands)[..2], ["Retry(!b)", "Redact(!b)"]);
         assert_eq!(app.composer.text(), "did not go");
         assert_eq!(app.compose_mode, ComposeMode::Normal);
@@ -11278,7 +11278,7 @@ mod tests {
         assert_eq!(drain(&mut commands), ["Redact(!a)"]);
     }
 
-    /// C3-13: Discard (Del) on a message of ours that was not sent takes it out of the
+    /// Discard (Del) on a message of ours that was not sent takes it out of the
     /// send queue and puts its text back into the composer, above what is there. Before,
     /// one click lost it. A message that went out is deleted as before.
     #[test]
