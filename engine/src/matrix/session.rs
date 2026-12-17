@@ -420,12 +420,25 @@ const STORE_STILL_OPEN: &str = "The local store of the session before is still i
 /// into a damaged copy that was set aside (which makes it whole again), a database made
 /// again in a folder that is being deleted (which then stays), or the journal of the new
 /// store made in its place deleted from under it.
-fn open_in(_: &OnDisk, dir: &Path) -> Option<bool> {
+fn open_in(disk: &OnDisk, dir: &Path) -> Option<bool> {
     let dir = std::fs::canonicalize(dir).ok()?;
+    open_below(disk, &dir)
+}
+
+/// Whether a file below `dir`, a path as the system names it (no link in it), is open in
+/// this process, also one deleted since (by the name it had); `None` without `/proc`.
+fn open_below(_: &OnDisk, dir: &Path) -> Option<bool> {
     let fds = std::fs::read_dir("/proc/self/fd").ok()?;
     Some(fds.flatten().any(|fd| {
-        std::fs::read_link(fd.path()).is_ok_and(|file| file != dir && file.starts_with(&dir))
+        std::fs::read_link(fd.path()).is_ok_and(|file| file != dir && file.starts_with(dir))
     }))
+}
+
+/// [`open_below`], for the worker's tests: whether a store a logout deleted is still
+/// open.
+#[cfg(test)]
+pub(super) async fn store_open_below(dir: PathBuf) -> Option<bool> {
+    on_disk(move |disk| open_below(disk, &dir)).await
 }
 
 /// Waits until no file in `dir` is open in this process ([`open_in`]), at most

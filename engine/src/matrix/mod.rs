@@ -6620,6 +6620,67 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A logout closes the session's stores before it deletes them (`end_session`):
+    /// once it is done no file of the store is open here, not even a deleted one that
+    /// could still be written to or made again by its name, and the store is gone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn worker_logout_closes_the_stores_before_it_deletes_them() {
+        let server = MockMatrixServer::start(false).await;
+        let root = std::env::temp_dir().join(format!("matrix-rat-logout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            log_dir: root.join("log"),
+            runtime_dir: root.join("run"),
+            profile: "logouttest".into(),
+        };
+        paths.create_dirs().unwrap();
+        // As the system names it, also once it is deleted.
+        let store = std::fs::canonicalize(&paths.data_dir)
+            .unwrap()
+            .join("store");
+
+        let (handle, mut events) =
+            spawn_with(paths.clone(), WorkerOptions::agent(SecretStoreMode::File));
+        handle.send(MatrixCmd::LoginPassword {
+            homeserver: server.base_url.clone(),
+            username: "alice".into(),
+            password: String::from("pw").into(),
+        });
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                match events.recv().await.expect("worker stopped") {
+                    MatrixEvent::LoginFailed(e) | MatrixEvent::Error(e) => panic!("{e}"),
+                    MatrixEvent::Sync(SyncStatus::Synced) => return,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for the first sync");
+        assert_eq!(session::store_open_below(store.clone()).await, Some(true));
+
+        handle.send(MatrixCmd::Logout);
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                match events.recv().await.expect("worker stopped") {
+                    MatrixEvent::LoggedOut => return,
+                    MatrixEvent::Error(e) => panic!("{e}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for the logout");
+        assert_eq!(session::store_open_below(store.clone()).await, Some(false));
+        assert!(!paths.store_dir().exists());
+
+        handle.send(MatrixCmd::Shutdown);
+        while events.recv().await.is_some() {}
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn worker_hard_logout_ends_the_session_and_device_mismatch_sets_the_store_aside() {
         // Part 1: hard logout (soft_logout = false) marks session.json ended and emits NeedLogin.
