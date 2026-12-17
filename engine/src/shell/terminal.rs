@@ -2207,7 +2207,10 @@ mod tests {
         super::wait_for_text_answers(&mut app, &mut held, &mut events, Duration::from_secs(1))
             .await;
         assert!(!app.texts_out());
-        assert_eq!(drafts_saved(&mut commands).1, [String::new()]);
+        // Taken from the held events. Nothing more is written: the store has the empty
+        // draft since the first answer.
+        assert!(held.is_empty());
+        assert!(drafts_saved(&mut commands).1.is_empty());
     }
 
     /// A logout held when the app closes (it came while the external editor had the
