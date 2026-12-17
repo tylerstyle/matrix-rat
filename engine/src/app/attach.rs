@@ -50,7 +50,8 @@ pub struct AttachState {
     /// only some time after it was handed them, so no picture of ours goes while one
     /// is out; and each answer finds its own files, whichever comes first.
     handed: HashMap<u64, Handed>,
-    /// Sends numbered so far.
+    /// Sends numbered so far; kept by `clear`, so that an answer from before a logout is
+    /// never taken for that of new files (their caption is held under the number too).
     sends: u64,
     /// The largest file the server accepts, once it has said so.
     pub limit: Option<u64>,
@@ -186,15 +187,18 @@ impl AttachState {
         self.sweep_with(Some(big_uploads));
     }
 
-    /// Forgets everything (a logout), which stops the conversions going on.
+    /// Forgets everything (a logout), which stops the conversions going on; the count of
+    /// sends goes on.
     pub fn clear(&mut self) {
         let readings = self.readings;
         let conversion_ids = self.conversion_ids;
         let video_found = self.video_found;
+        let sends = self.sends;
         *self = Self::default();
         self.readings = readings;
         self.conversion_ids = conversion_ids;
         self.video_found = video_found;
+        self.sends = sends;
     }
 
     /// Stops the conversions whose chip is gone, and removes the files of ours (pasted
@@ -1812,6 +1816,38 @@ mod tests {
             toast(&app),
             "The connection stopped before it was sent: 1 of 3 files waits to be sent again"
         );
+    }
+
+    /// Files sent before a logout are numbered apart from those sent after it: a late
+    /// answer from the session that ended never gives back the next session's files or
+    /// caption. Before, the numbers started again at a logout.
+    #[test]
+    fn a_late_answer_from_before_a_logout_never_takes_the_next_sessions_files() {
+        let scratch = Scratch::new("app-sends-logout");
+        let notes = scratch.file("notes.txt", b"hello");
+        let (mut app, mut commands) = connected();
+        app.on_event(InputEvent::Paste(notes.display().to_string()));
+        type_text(&mut app, "before");
+        app.on_event(key(KeyCode::Enter));
+        let before = app.attach.last_send();
+        app.reset_session();
+        // Signed in again.
+        app.logged_out = false;
+        app.rooms = vec![Room::new("!a", "Alpha", RoomKind::Room)];
+        app.active = 0;
+        app.perform(Action::Focus(crate::action::Pane::Composer));
+        app.on_event(InputEvent::Paste(notes.display().to_string()));
+        type_text(&mut app, "after");
+        app.on_event(key(KeyCode::Enter));
+        assert_ne!(app.attach.last_send(), before);
+        assert_eq!(sent(&mut commands).len(), 2);
+        app.on_matrix(MatrixEvent::FilesNotSent {
+            send: before,
+            reason: "The connection stopped before it was sent".to_owned(),
+        });
+        assert_eq!(app.composer.text(), "");
+        assert!(app.attachments().is_empty());
+        assert!(app.sends_out());
     }
 
     /// The caption of files is stored as the draft before they are handed to the worker,
