@@ -1599,7 +1599,7 @@ mod tests {
     }
 
     /// An unacknowledged text send in flight when the worker crashes is restored into the
-    /// composer; only an exact `TextSendOutcome` clears it (an unrelated own message with
+    /// composer; only its own `TextQueued` clears it (an unrelated own message with
     /// the same body in `Timeline` does NOT prematurely clear a new pending send).
     #[test]
     fn mid_send_worker_crash_restores_unacknowledged_text_only_until_outcome() {
@@ -1661,7 +1661,7 @@ mod tests {
         app.perform(Action::Send);
         let mut send_id = 0;
         while let Ok(cmd) = cmds2.try_recv() {
-            if let MatrixCmd::Send { send_id: id, .. } = cmd {
+            if let MatrixCmd::Send { send: id, .. } = cmd {
                 send_id = id;
             }
         }
@@ -1691,11 +1691,8 @@ mod tests {
             app.composer.is_empty(),
             "unrelated ActionFailed must not restore in-flight text send"
         );
-        // Once the exact TextSendOutcome arrives, a later crash does NOT re-add it.
-        app.on_matrix(MatrixEvent::TextSendOutcome {
-            send_id,
-            error: None,
-        });
+        // Once its own TextQueued arrives, a later crash does NOT re-add it.
+        app.on_matrix(MatrixEvent::TextQueued(send_id));
         app.on_worker_crashed(true);
         assert!(
             app.composer.is_empty(),
@@ -2237,23 +2234,20 @@ mod tests {
 
         let next_send_id = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<MatrixCmd>| -> u64 {
             while let Ok(cmd) = rx.try_recv() {
-                if let MatrixCmd::Send { send_id, .. } = cmd {
-                    return send_id;
+                if let MatrixCmd::Send { send, .. } = cmd {
+                    return send;
                 }
             }
             panic!("expected MatrixCmd::Send");
         };
 
-        // 1. Room switch after send + TextSendOutcome ok -> NOT restored on subsequent crash.
+        // 1. Room switch after send + TextQueued -> NOT restored on subsequent crash.
         app.composer.set_text("sent before switch");
         app.perform(Action::Send);
         let id1 = next_send_id(&mut cmds);
         assert_ne!(id1, 0);
         app.show_room(1);
-        app.on_matrix(MatrixEvent::TextSendOutcome {
-            send_id: id1,
-            error: None,
-        });
+        app.on_matrix(MatrixEvent::TextQueued(id1));
         app.on_worker_crashed(true);
         assert!(
             app.rooms[0].draft.is_empty(),
@@ -2313,17 +2307,20 @@ mod tests {
         app.perform(Action::Send);
         let id3 = next_send_id(&mut cmds2);
         app.show_room(1);
-        app.on_matrix(MatrixEvent::TextSendOutcome {
-            send_id: id3,
-            error: Some("Could not send: forbidden".to_owned()),
+        app.on_matrix(MatrixEvent::TextNotSent {
+            send: id3,
+            reason: "Could not send: forbidden".to_owned(),
         });
         assert_eq!(
             app.rooms[0].draft, "failed send text",
             "failed send without echo must restore text into originating room"
         );
-        assert_eq!(
-            app.toast.as_ref().map(|(t, _)| t.as_str()),
-            Some("Could not send: forbidden")
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|(t, _)| t.starts_with("Could not send: forbidden")),
+            "{:?}",
+            app.toast
         );
 
         // 4. Two rapid sends in the same room: neither overwrites the other on crash.
@@ -2450,15 +2447,15 @@ mod tests {
         app2.perform(Action::Send);
         let mut send_id = 0;
         while let Ok(cmd) = c2.try_recv() {
-            if let MatrixCmd::Send { send_id: id, .. } = cmd {
+            if let MatrixCmd::Send { send: id, .. } = cmd {
                 send_id = id;
             }
         }
         app2.show_room(1);
         while c2.try_recv().is_ok() {}
-        app2.on_matrix(MatrixEvent::TextSendOutcome {
-            send_id,
-            error: Some("Could not send: forbidden".to_owned()),
+        app2.on_matrix(MatrixEvent::TextNotSent {
+            send: send_id,
+            reason: "Could not send: forbidden".to_owned(),
         });
         let mut saved = Vec::new();
         while let Ok(cmd) = c2.try_recv() {
@@ -2885,6 +2882,164 @@ mod tests {
         }
         app.on_worker_crashed(false);
         assert_eq!(app.composer.text(), format!("{FIRST}\n\n{SECOND}"));
+    }
+
+    /// An app logged in to rooms A and B, with A open, whose worker's commands are kept.
+    fn logged_in_to_a_and_b() -> (
+        App,
+        tokio::sync::mpsc::UnboundedReceiver<crate::matrix::MatrixCmd>,
+    ) {
+        let (handle, commands) = crate::matrix::MatrixHandle::for_test();
+        let mut app = App::new_in_scheme(
+            &crate::config::Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(handle),
+            crate::theme::ColorScheme::Dark,
+        );
+        app.on_matrix(crate::matrix::MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        app.on_matrix(crate::matrix::MatrixEvent::Rooms(vec![
+            listed_room("!a:x", "Room A"),
+            listed_room("!b:x", "Room B"),
+        ]));
+        (app, commands)
+    }
+
+    /// The number of the last message handed to the worker.
+    fn last_text_send(
+        commands: &mut tokio::sync::mpsc::UnboundedReceiver<crate::matrix::MatrixCmd>,
+    ) -> u64 {
+        let mut last = None;
+        while let Ok(command) = commands.try_recv() {
+            if let crate::matrix::MatrixCmd::Send { send, .. } = command {
+                last = Some(send);
+            }
+        }
+        last.expect("a message was handed to the worker")
+    }
+
+    /// A message and the caption of files sent after it come back in the order they
+    /// were sent, whichever kind each is: the oldest on top.
+    #[test]
+    fn a_crash_returns_a_message_and_a_later_caption_in_the_order_they_were_sent() {
+        use crate::upload::{Chosen, Source};
+        const MESSAGE: &str = "we meet at the venue";
+        const CAPTION: &str = "the venue, from the north side";
+
+        let (mut app, _commands) = logged_in_to_a_and_b();
+        app.composer.set_text(MESSAGE);
+        app.perform(Action::Send);
+        app.composer.set_text(CAPTION);
+        app.attach_files(vec![Chosen {
+            source: Source::Bytes {
+                name: "venue.jpg".to_owned(),
+                mime: "image/jpeg".to_owned(),
+                data: vec![1, 2, 3].into(),
+                small: None,
+                video: None,
+            },
+            name: "venue.jpg".to_owned(),
+            size: 3,
+        }]);
+        assert!(app.send_attachments());
+        assert!(app.composer.is_empty());
+
+        app.on_worker_crashed(false);
+        assert_eq!(app.composer.text(), format!("{MESSAGE}\n\n{CAPTION}"));
+    }
+
+    /// A message given back at a crash comes back once: the answer the stopped worker
+    /// still gives for it (that it was not sent) finds nothing to give back.
+    #[test]
+    fn a_message_given_back_at_a_crash_is_not_given_back_again_by_a_late_answer() {
+        use crate::matrix::MatrixEvent;
+        const MESSAGE: &str = "we meet at the venue";
+
+        let (mut app, mut commands) = logged_in_to_a_and_b();
+        app.composer.set_text(MESSAGE);
+        app.perform(Action::Send);
+        let send = last_text_send(&mut commands);
+        app.on_worker_crashed(true);
+        assert_eq!(app.composer.text(), MESSAGE);
+
+        app.on_matrix(MatrixEvent::TextNotSent {
+            send,
+            reason: "Could not send: not connected".to_owned(),
+        });
+        assert_eq!(app.composer.text(), MESSAGE, "given back once");
+        let (handle, _commands) = crate::matrix::MatrixHandle::for_test();
+        app.attach_worker(handle);
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        app.on_worker_crashed(false);
+        assert_eq!(app.composer.text(), MESSAGE, "nor at the next crash");
+    }
+
+    /// A message out when the session ends in a soft logout is kept for after it once,
+    /// also where the store was last given it with the draft (it was written there until
+    /// the send queue held it).
+    #[test]
+    fn a_message_out_at_a_soft_logout_is_kept_once() {
+        use crate::matrix::{MatrixEvent, ReauthKind, ReauthTarget};
+        const MESSAGE: &str = "we meet at the venue";
+
+        let (mut app, _commands) = logged_in_to_a_and_b();
+        app.composer.set_text(MESSAGE);
+        app.perform(Action::Send);
+        // Room A left: the store is given A's draft, the message above nothing.
+        app.show_room(1);
+        app.on_matrix(MatrixEvent::NeedReauth {
+            target: ReauthTarget {
+                homeserver: "https://example.org".into(),
+                user_id: "@alice:x".into(),
+                device_id: "DEV1".into(),
+                kind: ReauthKind::Password,
+                client_id: None,
+            },
+            reason: "session expired".into(),
+        });
+        let kept = app
+            .take_unsaved_drafts_for_quit()
+            .expect("the message must be kept");
+        let in_a: Vec<&str> = kept
+            .drafts
+            .iter()
+            .filter(|draft| draft.room_id == "!a:x")
+            .map(|draft| draft.text.as_str())
+            .collect();
+        assert_eq!(in_a, [MESSAGE]);
+    }
+
+    /// A draft of a room not open that the store refused, written again while the worker
+    /// is down, is kept with the drafts written then: a quit writes it to disk.
+    #[test]
+    fn a_refused_draft_written_again_while_the_worker_is_down_is_kept_for_quit() {
+        use crate::matrix::MatrixEvent;
+        const DRAFT: &str = "notes for room A";
+
+        let (mut app, _commands) = logged_in_to_a_and_b();
+        app.composer.set_text(DRAFT);
+        app.show_room(1);
+        app.on_matrix(MatrixEvent::DraftNotSaved {
+            room_id: "!a:x".to_owned(),
+            thread: None,
+        });
+        app.on_worker_crashed(false);
+        app.save_idle_draft(std::time::Duration::ZERO);
+
+        let kept = app
+            .take_unsaved_drafts_for_quit()
+            .expect("the draft must be kept");
+        assert!(
+            kept.drafts
+                .iter()
+                .any(|draft| draft.room_id == "!a:x" && draft.text == DRAFT),
+            "{:?}",
+            kept.drafts
+        );
     }
 
     /// A `pending-drafts.json` load arriving when the worker is not live (e.g. `LoggedIn`

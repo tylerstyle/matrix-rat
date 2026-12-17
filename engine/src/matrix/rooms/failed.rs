@@ -156,7 +156,6 @@ impl Stage {
             room_id: ROOM.to_owned(),
             message: text_of(text),
             reply_to: None,
-            send_id: 0,
         })
         .await;
     }
@@ -777,7 +776,6 @@ async fn failed_changes_can_be_retried_or_discarded() {
         room_id: room_id.clone(),
         message: text(body),
         reply_to: None,
-        send_id: 0,
     };
     let on_server = |messages: &[Message], body: &str| {
         messages
@@ -995,7 +993,6 @@ async fn every_message_is_answered_queued_or_not_sent() {
         room_id: room_id.to_owned(),
         message: text_of(body),
         reply_to: reply_to.map(str::to_owned),
-        send_id: 0,
     };
     stage.handle(send(7, ROOM, "plain", None)).await;
     stage

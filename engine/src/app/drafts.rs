@@ -355,6 +355,18 @@ impl std::fmt::Debug for Handed {
     }
 }
 
+/// Where a text given back went (`App::put_text_back`).
+enum Back {
+    /// Nowhere, nor is anything said: the account logged out.
+    Dropped,
+    /// Its room was left.
+    Nowhere,
+    /// Into the open conversation.
+    Composer,
+    /// Into the draft of a conversation not open.
+    Waiting,
+}
+
 #[derive(Default)]
 pub struct Drafts {
     /// What the store holds per conversation, as far as known: what the worker
@@ -430,15 +442,6 @@ impl Drafts {
         self.sends = sends;
     }
 
-    /// Takes the text `hand` took from the composer, if it took any, for the caller to
-    /// give back.
-    pub(super) fn take_handed(&mut self, hand: Hand) -> String {
-        self.handed
-            .remove(&hand)
-            .map(|handed| handed.text)
-            .unwrap_or_default()
-    }
-
     /// The number for the next new message.
     pub(super) fn next_send(&mut self) -> u64 {
         self.sends += 1;
@@ -459,6 +462,32 @@ impl Drafts {
         self.handed
             .keys()
             .any(|hand| matches!(hand, Hand::Text(_) | Hand::Files(_)))
+    }
+
+    /// Takes the messages and files' captions out: the text of each conversation's, in
+    /// the order it was written. The captions of big uploads stay.
+    fn take_sends_out(&mut self) -> Vec<(Scope, String)> {
+        let mut out: Vec<(Hand, u64)> = self
+            .handed
+            .iter()
+            .filter(|(hand, _)| matches!(hand, Hand::Text(_) | Hand::Files(_)))
+            .map(|(hand, handed)| (*hand, handed.order))
+            .collect();
+        out.sort_unstable_by_key(|(_, order)| *order);
+        let mut texts: Vec<(Scope, String)> = Vec::new();
+        for (hand, _) in out {
+            let Some(Handed { scope, text, .. }) = self.handed.remove(&hand) else {
+                continue;
+            };
+            match texts.iter_mut().find(|(kept, _)| *kept == scope) {
+                Some((_, kept)) => {
+                    kept.push_str("\n\n");
+                    kept.push_str(&text);
+                }
+                None => texts.push((scope, text)),
+            }
+        }
+        texts
     }
 
     /// The text of the sends from `scope` that are out, which the store is to keep
@@ -947,6 +976,15 @@ impl App {
     /// text being `text` (with that of sends from there still out, `Drafts::to_store`).
     fn write_draft_of(&mut self, scope: Scope, text: String) {
         let text = self.drafts.to_store(&scope, text);
+        if !self.is_demo() && !self.worker_live() {
+            // No worker to take it: kept with the drafts written while it is down, which
+            // go to the store once a session is back and to disk at quit.
+            let owner = self.user_id.as_deref();
+            self.offline_drafts.record(owner, scope, text);
+            return;
+        }
+        self.offline_drafts
+            .remove_scope_for(self.user_id.as_deref(), &scope);
         let command = MatrixCmd::SaveDraft {
             room_id: scope.0.clone(),
             text: text.clone(),
@@ -1077,26 +1115,67 @@ impl App {
         let Some(Handed { scope, text, .. }) = self.drafts.handed.remove(&hand) else {
             return false;
         };
+        match self.put_text_back(scope, &text) {
+            Back::Dropped => {}
+            Back::Nowhere => self.show_toast(said),
+            Back::Composer => self.show_toast(format!("{said}: the text is back in the composer")),
+            Back::Waiting => self.show_toast(format!("{said}: the text waits in its conversation")),
+        }
+        true
+    }
+
+    /// The worker that had the messages and the files' captions out is gone (a crash, a
+    /// restart of the session): none of them will be answered, and their texts come
+    /// back, each to its conversation, as `give_draft_back` puts them, without a toast
+    /// for each (the caller says it once). The newest goes back first, so that the oldest
+    /// ends up on top, as they were written. The caption of a big upload stays: the
+    /// upload waits to be tried again. True if any text came back.
+    pub(super) fn give_sends_back_on_restart(&mut self) -> bool {
+        let mut out: Vec<(u64, Hand)> = self
+            .drafts
+            .handed
+            .iter()
+            .filter(|(hand, _)| matches!(hand, Hand::Text(_) | Hand::Files(_)))
+            .map(|(hand, handed)| (handed.order, *hand))
+            .collect();
+        out.sort_unstable_by_key(|(order, _)| std::cmp::Reverse(*order));
+        // All are taken first: one given back is then stored without the others above it
+        // (`Drafts::to_store`), which come back into the text themselves.
+        let out: Vec<Handed> = out
+            .into_iter()
+            .filter_map(|(_, hand)| self.drafts.handed.remove(&hand))
+            .collect();
+        let mut back = false;
+        for Handed { scope, text, .. } in out {
+            back |= matches!(
+                self.put_text_back(scope, &text),
+                Back::Composer | Back::Waiting
+            );
+        }
+        back
+    }
+
+    /// Puts `text`, which a send took from `scope`, back there: into the composer if it
+    /// is open (`put_back_open`), or into the draft waiting there, and into the store.
+    fn put_text_back(&mut self, scope: Scope, text: &str) -> Back {
         if self.logged_out {
-            return true;
+            return Back::Dropped;
         }
         // A room that was left meanwhile has no conversation for it to go back to.
         if !self.rooms.iter().any(|room| room.id == scope.0) {
-            self.show_toast(said);
-            return true;
+            return Back::Nowhere;
         }
         if self.draft_scope().as_ref() == Some(&scope) {
-            self.put_back_open(&scope, &text);
+            self.put_back_open(&scope, text);
             self.note_draft();
             self.save_draft();
-            self.show_toast(format!("{said}: the text is back in the composer"));
+            Back::Composer
         } else {
             let (room_id, thread) = scope.clone();
-            let merged = self.put_back_waiting(room_id, thread, &text);
+            let merged = self.put_back_waiting(room_id, thread, text);
             self.write_draft_of(scope, merged);
-            self.show_toast(format!("{said}: the text waits in its conversation"));
+            Back::Waiting
         }
-        true
     }
 
     /// A message of ours that was not sent is discarded: its text comes back into the
@@ -1116,19 +1195,10 @@ impl App {
     /// an edit or an `/upload` command begun meanwhile. Above what is there: it was
     /// written first.
     fn put_back_open(&mut self, scope: &Scope, text: &str) {
-        let above = |below: &str| {
-            if below.trim().is_empty() {
-                text.to_owned()
-            } else {
-                format!("{text}\n\n{below}")
-            }
-        };
         if matches!(self.compose_mode, ComposeMode::Edit(_)) {
-            let below = self.edit_stash.take().unwrap_or_default();
-            if !below.trim().is_empty() {
-                self.anchor_edit_stash_marks(&below, text.len() + 2);
-            }
-            self.edit_stash = Some(above(&below));
+            // Where the draft the edit put aside waits, as that draft's own text would
+            // go: behind a command kept there it is not put above the command.
+            self.merge_into_edit_stash(scope, text);
         } else if crate::upload::command_argument(self.composer.text()).is_some() {
             self.attach
                 .merge_stashed_draft(scope.clone(), text.to_owned());
@@ -1144,44 +1214,6 @@ impl App {
         }
         // Put back, not typed: no typing notice for it.
         self.typing_from = None;
-    }
-
-    /// Persists a restored text-send draft for `scope` (whether open or in a background
-    /// room/thread): sends `SaveDraft` immediately when the worker is live, or records
-    /// it in `offline_drafts` when the worker is down so reconnect and quit keep it.
-    pub(super) fn persist_restored_draft(&mut self, scope: Scope, text: String) {
-        if self.is_demo() || self.logged_out {
-            return;
-        }
-        if !self.worker_live() {
-            // `touched` speaks for the open conversation only: set for a room in the
-            // background, it would make an empty composer whose stored draft has not
-            // arrived yet count as cleared, and that draft would be erased.
-            if self.draft_scope().as_ref() == Some(&scope) {
-                self.drafts.touched = true;
-            }
-            let owner = self.user_id.as_deref();
-            self.offline_drafts.record(owner, scope, text);
-            return;
-        }
-        self.offline_drafts
-            .remove_scope_for(self.user_id.as_deref(), &scope);
-        let cmd = MatrixCmd::SaveDraft {
-            room_id: scope.0.clone(),
-            text: text.clone(),
-        };
-        let wrapped = match &scope.1 {
-            Some(root) => MatrixCmd::InThread {
-                root: root.clone(),
-                command: Box::new(cmd),
-            },
-            None => cmd,
-        };
-        if let Some(matrix) = &self.matrix {
-            matrix.send(wrapped);
-        }
-        self.drafts.sent_by_us.insert(scope.clone(), Instant::now());
-        self.drafts.stored.insert(scope, text);
     }
 
     /// Moves drafts we sent via `SaveDraft` in this session into offline storage when
@@ -1239,28 +1271,20 @@ impl App {
             }
         }
         self.stash_sent_drafts(keep_empty);
-        let pending: Vec<super::PendingTextSend> = self
-            .pending_text_sends
-            .drain(..)
-            .filter(|entry| entry.at.elapsed() < super::PENDING_TEXT_SEND_TTL)
-            .collect();
-        for entry in pending.into_iter().rev() {
-            if entry.raw.trim().is_empty() {
-                continue;
-            }
-            let merged = match self
-                .offline_drafts
-                .by_owner
-                .get(&owner)
-                .and_then(|bucket| bucket.dirty.get(&entry.scope))
-            {
-                Some(existing) if !existing.trim().is_empty() => {
-                    format!("{}\n\n{existing}", entry.raw)
-                }
-                _ => entry.raw,
+        // The messages and captions out, which no worker will answer now: their text goes
+        // above what is kept of their conversation. What the store was last given holds
+        // it already (`Drafts::to_store`), and is not given it twice.
+        for (scope, held) in self.drafts.take_sends_out() {
+            let bucket = self.offline_drafts.by_owner.get(&owner);
+            let existing = bucket
+                .and_then(|bucket| bucket.dirty.get(&scope))
+                .or_else(|| bucket.and_then(|bucket| bucket.resend_only.get(&scope)));
+            let merged = match existing {
+                Some(existing) if existing.starts_with(&held) => continue,
+                Some(existing) if !existing.trim().is_empty() => format!("{held}\n\n{existing}"),
+                _ => held,
             };
-            self.offline_drafts
-                .record(Some(&owner), entry.scope, merged);
+            self.offline_drafts.record(Some(&owner), scope, merged);
         }
     }
 

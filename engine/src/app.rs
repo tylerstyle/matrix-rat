@@ -132,21 +132,6 @@ enum KeyFrom {
     BarEnter,
 }
 
-/// An unacknowledged text send kept briefly so a mid-send worker crash restores the
-/// message into the composer just like `attach.handed` does for files.
-/// One unacknowledged text send kept briefly so a mid-send worker crash or explicit
-/// failure outcome can return the raw typed message to its exact room/thread draft.
-pub(super) struct PendingTextSend {
-    send_id: u64,
-    pub(super) scope: attach::Scope,
-    pub(super) raw: String,
-    pub(super) at: Instant,
-}
-
-/// How long an unacknowledged text send stays eligible for crash or failure restoration
-/// (long enough for a slow reply-event fetch or homeserver retry).
-pub(super) const PENDING_TEXT_SEND_TTL: Duration = Duration::from_secs(300);
-
 /// Summary of unsent work rescued during [`App::clear_in_flight_for_restart`].
 #[derive(Clone, Copy, Default)]
 pub(crate) struct RestartRescue {
@@ -720,10 +705,6 @@ pub struct App {
     worker_restarted: bool,
     /// Set when the user clicks `[ Restart ]` or invokes `Action::RestartWorker`.
     worker_restart_requested: bool,
-    /// Unacknowledged text sends keyed by monotonic `send_id` so each send is
-    /// acknowledged independently across room switches and restored on failure/crash.
-    pending_text_sends: Vec<PendingTextSend>,
-    next_text_send_id: u64,
     /// Cancellable background filesystem queries (`/upload`, key export/import stat checks).
     fs_queries: fs_query::FsQueryState,
     /// Monotonic generation bumped whenever a modal opens, closes, or is replaced so late
@@ -1085,7 +1066,6 @@ impl std::fmt::Debug for App {
             .field("is_demo", &self.is_demo())
             .field("session_restarting", &self.session_restarting)
             .field("worker_state", &self.worker_state)
-            .field("pending_text_sends", &self.pending_text_sends.len())
             .field("fs_queries", &self.fs_queries)
             .field("notify_mode", &self.notify_mode)
             .field("notify_auto", &self.notify_auto)
@@ -1348,8 +1328,6 @@ impl App {
             worker_state: WorkerState::Running,
             worker_restarted: false,
             worker_restart_requested: false,
-            pending_text_sends: Vec::new(),
-            next_text_send_id: 1,
             fs_queries: fs_query::FsQueryState::default(),
             modal_gen: 0,
             pending_pastes: std::collections::VecDeque::new(),
@@ -3640,7 +3618,7 @@ impl App {
         self.pending_date_jump = None;
         self.complete.clear_pending_member_fetch();
         let returned_files = self.return_handed_files_on_restart();
-        let restored_text = self.restore_pending_text_sends_on_restart();
+        let restored_text = self.give_sends_back_on_restart();
         if self.big_uploads.fail_running_on_restart() {
             self.timeline_rev += 1;
         }
@@ -3877,7 +3855,6 @@ impl App {
         self.room_history.clear();
         self.timeline = TimelineState::default();
         self.composer.take();
-        self.pending_text_sends.clear();
         self.compose_mode = ComposeMode::Normal;
         self.edit_stash = None;
         self.typing_sent = None;
@@ -4451,27 +4428,12 @@ impl App {
             // Numbered, so that the answer finds its text: until the send queue holds
             // the message, the text stays the stored draft (`Self::draft_queued`).
             let send = self.drafts.next_send();
-            let is_edit = matches!(self.compose_mode, ComposeMode::Edit(_));
-            let (send_id, pending_send_record) = if !is_edit {
-                let send_id = self.next_text_send_id;
-                self.next_text_send_id = self.next_text_send_id.wrapping_add(1).max(1);
-                let record = self.attach_scope().map(|scope| PendingTextSend {
-                    send_id,
-                    scope,
-                    raw: self.composer.text().to_owned(),
-                    at: Instant::now(),
-                });
-                (send_id, record)
-            } else {
-                (0, None)
-            };
             let command = match self.compose_mode {
                 ComposeMode::Normal => MatrixCmd::Send {
                     send,
                     room_id,
                     message: outgoing,
                     reply_to: None,
-                    send_id,
                 },
                 ComposeMode::Reply(i) => {
                     match self.messages().get(i).and_then(|m| m.item.clone()) {
@@ -4480,7 +4442,6 @@ impl App {
                             room_id,
                             message: outgoing,
                             reply_to: Some(event_id),
-                            send_id,
                         },
                         _ => return self.show_toast("That message has not been sent yet"),
                     }
@@ -4521,14 +4482,6 @@ impl App {
                 self.save_draft();
             }
             self.send_matrix(command);
-            if let Some(pending) = pending_send_record {
-                self.pending_text_sends
-                    .retain(|entry| entry.at.elapsed() < PENDING_TEXT_SEND_TTL);
-                if self.pending_text_sends.len() >= 16 {
-                    self.pending_text_sends.remove(0);
-                }
-                self.pending_text_sends.push(pending);
-            }
             // Whoever writes in a room has read it.
             if let Some(open) = self.open_index() {
                 self.clear_marked_unread(open);
@@ -6970,19 +6923,6 @@ impl App {
                     room.typing = (!names.is_empty()).then(|| names.join(", "));
                 }
             }
-            MatrixEvent::TextSendOutcome { send_id, error } => {
-                let entry = self
-                    .pending_text_sends
-                    .iter()
-                    .position(|p| p.send_id == send_id)
-                    .map(|idx| self.pending_text_sends.remove(idx));
-                if let Some(reason) = error {
-                    if let Some(entry) = entry {
-                        self.restore_text_send_into_scope(entry.scope, entry.raw);
-                    }
-                    self.show_toast(reason);
-                }
-            }
             MatrixEvent::ActionFailed(error) => {
                 self.show_toast(error);
             }
@@ -8941,8 +8881,6 @@ impl App {
     pub fn on_tick(&mut self) {
         self.date_tick();
         self.tick_fs_queries();
-        self.pending_text_sends
-            .retain(|pending| pending.at.elapsed() < PENDING_TEXT_SEND_TTL);
         self.verify_tick();
         // Also after a window closed by itself (`on_event` sees the others close).
         self.gallery_back();
@@ -8999,72 +8937,6 @@ impl App {
             self.today = today;
             self.dirty = true;
         }
-    }
-
-    fn restore_text_send_into_scope(&mut self, scope: attach::Scope, raw: String) -> bool {
-        if raw.trim().is_empty() || !self.rooms.iter().any(|r| r.id == scope.0) {
-            return false;
-        }
-        let open_scope = self.attach_scope();
-        if open_scope.as_ref() == Some(&scope) {
-            if matches!(self.compose_mode, ComposeMode::Edit(_)) {
-                // The composer holds the edit; the draft it put aside is where this goes.
-                self.merge_into_edit_stash(&scope, &raw);
-            } else if self.composer.is_empty() && self.compose_mode == ComposeMode::Normal {
-                self.composer.set_text(&raw);
-            } else {
-                self.merge_saved_draft(&scope, &raw, false);
-            }
-            self.note_draft();
-            let merged = self.draft_text(&scope);
-            self.persist_restored_draft(scope, merged);
-            true
-        } else if let Some(thread_key) = scope.1.clone() {
-            let slot = self
-                .threads
-                .drafts
-                .entry((scope.0.clone(), thread_key))
-                .or_default();
-            if slot.trim().is_empty() {
-                *slot = raw;
-            } else {
-                *slot = format!("{raw}\n\n{slot}");
-            }
-            let merged = slot.clone();
-            self.persist_restored_draft(scope, merged);
-            true
-        } else if let Some(room) = self.rooms.iter_mut().find(|r| r.id == scope.0) {
-            if room.draft.trim().is_empty() {
-                room.draft = raw;
-            } else {
-                room.draft = format!("{raw}\n\n{}", room.draft);
-            }
-            let merged = room.draft.clone();
-            self.persist_restored_draft(scope, merged);
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Restores any recent unacknowledged text sends back into their exact room/thread
-    /// draft or composer on a worker crash/restart. Returns `true` if any text returned.
-    fn restore_pending_text_sends_on_restart(&mut self) -> bool {
-        let pending: Vec<PendingTextSend> = self
-            .pending_text_sends
-            .drain(..)
-            .filter(|entry| entry.at.elapsed() < PENDING_TEXT_SEND_TTL)
-            .collect();
-        if pending.is_empty() {
-            return false;
-        }
-        let mut restored = false;
-        for entry in pending.into_iter().rev() {
-            if self.restore_text_send_into_scope(entry.scope, entry.raw) {
-                restored = true;
-            }
-        }
-        restored
     }
 }
 

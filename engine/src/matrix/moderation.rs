@@ -1545,7 +1545,6 @@ mod tests {
                 room_id: room_id.clone(),
                 message: format::parse("bob plain msg"),
                 reply_to: None,
-                send_id: 0,
             });
             let sent = wait_timeline_msg(&mut ev_b, &room_id, |msgs| {
                 msgs.iter()
@@ -1759,7 +1758,6 @@ mod tests {
                 room_id: room_id.clone(),
                 message: format::parse("pin worthy message"),
                 reply_to: None,
-                send_id: 0,
             });
             let msg = wait_timeline_msg(&mut ev1, &room_id, |msgs| {
                 msgs.iter()
@@ -1909,7 +1907,6 @@ mod tests {
                 room_id: src_room.clone(),
                 message: format::parse("root message"),
                 reply_to: None,
-                send_id: 0,
             });
             let base = wait_timeline_msg(&mut events, &src_room, |msgs| {
                 msgs.iter()
@@ -1925,7 +1922,6 @@ mod tests {
                 room_id: src_room.clone(),
                 message: format::parse("forwarded standalone reply"),
                 reply_to: Some(base_id),
-                send_id: 0,
             });
             let reply_msg = wait_timeline_msg(&mut events, &src_room, |msgs| {
                 msgs.iter()
@@ -2088,7 +2084,6 @@ mod tests {
                     room_id: room_id.clone(),
                     message: format::parse(body),
                     reply_to: None,
-                    send_id: 0,
                 });
                 let sent = wait_timeline_msg(&mut ev_b, &room_id, |msgs| {
                     msgs.iter()

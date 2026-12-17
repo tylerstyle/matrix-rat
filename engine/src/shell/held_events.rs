@@ -78,7 +78,6 @@ fn snapshot_of(event: &MatrixEvent) -> Option<Snapshot<'_>> {
         | MatrixEvent::PaginateFailed { .. }
         | MatrixEvent::PaginatedForwards { .. }
         | MatrixEvent::JumpFailed { .. }
-        | MatrixEvent::TextSendOutcome { .. }
         | MatrixEvent::ActionFailed(_)
         | MatrixEvent::Error(_)
         | MatrixEvent::Image { .. }

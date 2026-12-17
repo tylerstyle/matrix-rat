@@ -1326,7 +1326,8 @@ impl App {
     /// Returns any file batches that were in flight to the worker when the connection
     /// crashed or restarted back into the composer instead of silently dropping them.
     /// So are the in-memory files still waiting behind a big upload: the worker never had
-    /// them, and the upload they waited for fails with the restart.
+    /// them, and the upload they waited for fails with the restart. Their captions come
+    /// back with the texts of the other sends that were out (`give_sends_back_on_restart`).
     pub(super) fn return_handed_files_on_restart(&mut self) -> bool {
         let mut entries: Vec<(u64, Handed)> = self.attach.handed.drain().collect();
         let deferred = self.big_uploads.take_deferred();
@@ -1345,10 +1346,7 @@ impl App {
         }
         entries.sort_by_key(|(id, _)| *id);
         let mut returned = false;
-        let mut captions = Vec::new();
-        for (send, handed) in entries {
-            // The caption is held with the drafts until the send queue has it.
-            let caption = self.drafts.take_handed(super::drafts::Hand::Files(send));
+        for (_, handed) in entries {
             if self.rooms.iter().any(|room| room.id == handed.scope.0) {
                 let waiting = self.attach.pending.entry(handed.scope.clone()).or_default();
                 for file in handed.files {
@@ -1357,16 +1355,7 @@ impl App {
                         returned = true;
                     }
                 }
-                captions.push((handed.scope, caption));
             }
-        }
-        // The caption was cleared from the draft when the files went; it goes back where
-        // a text send's goes: into an empty open composer, merged with what is typed
-        // there, or into its room's or thread's draft, which is saved (or kept offline
-        // while the worker is down) like any draft. Each goes above what is there, so the
-        // newest goes first and the oldest ends up on top, as with the text sends.
-        for (scope, text) in captions.into_iter().rev() {
-            self.restore_text_send_into_scope(scope, text);
         }
         self.sweep_attachments();
         if had_deferred {

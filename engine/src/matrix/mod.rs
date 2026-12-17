@@ -233,8 +233,6 @@ pub enum MatrixCmd {
         message: Outgoing,
         /// Event id of the message being replied to.
         reply_to: Option<String>,
-        /// Per-send correlation ID allocated by `App` (`0` for direct worker callers).
-        send_id: u64,
     },
     Edit {
         room_id: String,
@@ -1216,13 +1214,6 @@ pub enum MatrixEvent {
         generation: u64,
         names: Vec<String>,
     },
-    /// Outcome of a text [`MatrixCmd::Send`] with a non-zero `send_id`: `error: None`
-    /// once queued into the SDK send queue, or `Some(reason)` when sending failed before
-    /// any local echo existed so the UI restores the unsent text into the right scope.
-    TextSendOutcome {
-        send_id: u64,
-        error: Option<String>,
-    },
     /// Something the user did could not be carried out.
     ActionFailed(String),
     Error(String),
@@ -1667,14 +1658,6 @@ impl MatrixEvent {
                 generation: g,
                 names,
             } => ("Typing", vec![generation(g), Some(names.len().to_string())]),
-            Self::TextSendOutcome { send_id, error } => (
-                "TextSendOutcome",
-                vec![
-                    Some(format!("send {send_id}")),
-                    ok(error.is_none()),
-                    error.as_deref().and_then(text),
-                ],
-            ),
             Self::ActionFailed(error) => ("ActionFailed", vec![text(error)]),
             Self::Error(error) => ("Error", vec![text(error)]),
             Self::Image {
@@ -6670,7 +6653,6 @@ mod tests {
                 mentions: None,
             },
             reply_to: None,
-            send_id: 0,
             send: 3,
         })
         .unwrap();
@@ -6961,7 +6943,6 @@ mod tests {
                 mentions: None,
             },
             reply_to: Some("$event:example.org".into()),
-            send_id: 0,
         };
         assert_eq!(format!("{command:?}"), "Send");
         let event = MatrixEvent::TextQueued(3);
@@ -8070,7 +8051,6 @@ mod tests {
                                     room_id: room.id.clone(),
                                     message: crate::format::parse(&text),
                                     reply_to: None,
-                                    send_id: 0,
                                 });
                             }
                             if let Some(preview) = &room.preview
@@ -8208,7 +8188,6 @@ mod tests {
                                 room_id: room.id.clone(),
                                 message: crate::format::parse(&format!("**{body}**")),
                                 reply_to: None,
-                                send_id: 0,
                             });
                         }
                     }
@@ -8980,7 +8959,6 @@ mod tests {
                 room_id: "!room:localhost".into(),
                 message: crate::format::parse("hello"),
                 reply_to: None,
-                send_id: 0,
             })
             .unwrap();
         commands
@@ -9007,6 +8985,29 @@ mod tests {
                 .await,
             ErrorRetryAction::Shutdown
         ));
+    }
+
+    /// What the app notes of big uploads is said again in full once a session is back
+    /// (`App::renote_big_uploads`): while one restarts, it is let go without a word.
+    #[test]
+    fn notes_of_big_uploads_while_a_session_restarts_are_let_go_without_a_word() {
+        let (events, mut answers) = crate::matrix::matrix_event_channel();
+        for command in [
+            BigUploadCmd::Waiting {
+                room_id: "!room:localhost".into(),
+                files: vec![WaitingFile {
+                    upload: 5,
+                    name: "film.mp4".into(),
+                    size: 9,
+                }],
+            },
+            BigUploadCmd::Forget { uploads: vec![5] },
+            BigUploadCmd::Told,
+            BigUploadCmd::Keep { uploads: vec![5] },
+        ] {
+            refuse_command_during_restart(MatrixCmd::BigUpload(command), &events);
+        }
+        assert!(answers.try_recv().is_err());
     }
 
     /// A message or files handed over while there is no session (here: before the login,
@@ -9040,7 +9041,6 @@ mod tests {
             room_id: "!room:localhost".into(),
             message: crate::format::parse("hello"),
             reply_to: None,
-            send_id: 0,
         };
         let files = |send: u64| MatrixCmd::SendFiles {
             send,
@@ -10107,7 +10107,6 @@ mod tests {
             room_id: "!none:localhost".to_owned(),
             message: crate::format::parse("hello"),
             reply_to: None,
-            send_id: 0,
         });
         handle.send(MatrixCmd::SendFiles {
             send: 8,
@@ -10601,7 +10600,6 @@ mod tests {
                 mentions: None,
             },
             reply_to: None,
-            send_id: 0,
             send: 7,
         })
         .unwrap();

@@ -624,7 +624,6 @@ impl Hub {
             | MatrixEvent::DetachedNew { .. }
             | MatrixEvent::JumpFailed { .. }
             | MatrixEvent::Typing { .. }
-            | MatrixEvent::TextSendOutcome { .. }
             | MatrixEvent::ActionFailed(_)
             | MatrixEvent::Error(_)
             | MatrixEvent::Image { .. }

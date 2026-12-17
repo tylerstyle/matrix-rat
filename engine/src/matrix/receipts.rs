@@ -811,7 +811,6 @@ mod tests {
             room_id: room_id.clone(),
             message: crate::format::parse(&text),
             reply_to: None,
-            send_id: 0,
         });
 
         // Waits for a state of the room's messages that `check` accepts.
