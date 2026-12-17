@@ -217,7 +217,7 @@ async fn handle_ignore_op(
     }
 
     // In a queue: a server that asks for minutes of patience holds up the changes behind
-    // this one no longer than the budget (A4-7).
+    // this one no longer than the budget.
     let sent = rt::timeout(budget, client.account().set_account_data(content.clone()))
         .await
         .map_or_else(

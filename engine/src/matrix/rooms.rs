@@ -55,7 +55,7 @@ const IDLE_TIMELINE: Duration = timeline_cache_limits(cfg!(target_family = "wasm
 const PAGE: u16 = 40;
 /// What a page of older or newer messages the user waits for may take, the first page's
 /// second try included (see `page_back`): in the browser nothing else ends a request that
-/// gets no answer, and natively the SDK retries a failing server for minutes (C5-5).
+/// gets no answer, and natively the SDK retries a failing server for minutes.
 const PAGE_BUDGET: Duration = Duration::from_secs(45);
 /// At a shutdown, the changes commands left running (a message on its way to the send
 /// queue, a reaction) are waited for this long at most. Stopping the sync (up to two
@@ -3621,7 +3621,7 @@ impl UnreadFlags {
     }
 
     /// [`Self::start`], where each request may take `budget` in all: a server that asks
-    /// for minutes of patience holds up the marks behind it no longer than that (A4-7).
+    /// for minutes of patience holds up the marks behind it no longer than that.
     fn start_within(
         events: crate::matrix::MatrixEventTx,
         left: super::left::LeftRooms,
@@ -5387,7 +5387,7 @@ mod tests {
 
     use super::ForwardHooks;
 
-    /// A4-7: the "marked as unread" requests go out one after the other; one that a
+    /// The "marked as unread" requests go out one after the other; one that a
     /// server answers with "slow down, for ten minutes" ends after its budget, says so,
     /// and the next goes out. Before, the SDK waited the ten minutes (and then again), and
     /// every mark behind it with it.

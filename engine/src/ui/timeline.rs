@@ -2240,7 +2240,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
     if room.messages.is_empty() {
         let ready =
             !app.timeline.loading_older && (app.sync.is_none() || app.timeline.reached_start);
-        // What could not be loaded is not an empty room (C5-5).
+        // What could not be loaded is not an empty room.
         let failed = !app.timeline.loading_older && app.timeline.older_failed.is_some();
         let text = if failed {
             " Could not load the messages; trying again soon."

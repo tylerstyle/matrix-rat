@@ -174,7 +174,7 @@ const SYNC_FOCUS_STALE: Duration = Duration::from_secs(40);
 /// often a stop that has not ended is told again to the room list's loop ([`stop_sync`]).
 const SYNC_STOP_AGAIN: Duration = Duration::from_millis(50);
 /// A sync that runs and has had no answer of the server for this long has stalled, and
-/// is started again (C5-1, C5-2): a long poll comes back within 30 s however quiet the
+/// is started again: a long poll comes back within 30 s however quiet the
 /// account, the room list's and the encryption's alike. Without this the bar said
 /// "Synced" while nothing came: in the browser for good (nothing ends a request there),
 /// natively for about three minutes (the SDK gives a sync request 60 s and three tries),
@@ -3417,8 +3417,8 @@ impl Worker {
         let mut retry = sync_retry::Retry::default();
         // Its last failure, as the app was told.
         let mut trouble: Option<SyncTrouble> = None;
-        // A room's send queue that a passing failure stopped starts again by itself
-        // (C5-6); it ends with the session.
+        // A room's send queue that a passing failure stopped starts again by itself;
+        // it ends with the session.
         let _send_retry = send_retry::SendRetry::start(client.clone());
         // The rooms the store has as joined before the sync brings any, to be checked
         // against the server's list once the first sync is in (a room left in an earlier
@@ -3935,7 +3935,7 @@ impl Worker {
                     // network, a hung server, a 429 with a long wait). Counted and told as a
                     // failure (`retry` says when the bar goes offline), and started again at
                     // once: the watchdog's own wait is longer than any of `retry`'s pauses.
-                    // Looked at again a stall from now on, whatever the state (C5-1, C5-2).
+                    // Looked at again a stall from now on, whatever the state.
                     // Not while paused or fenced: nothing may start the sync then.
                     () = stall_due, if !sync_paused && !self.is_fenced() => {
                         let now = crate::time::Instant::now();
@@ -7518,6 +7518,14 @@ mod tests {
         assert_eq!(MatrixCmd::ResumeSync.describe(), "ResumeSync");
         assert_eq!(format!("{:?}", MatrixCmd::Abandon), "Abandon");
         assert_eq!(MatrixCmd::Abandon.describe(), "Abandon");
+        assert_eq!(
+            format!("{:?}", MatrixCmd::NudgeSyncAfterFocus),
+            "NudgeSyncAfterFocus"
+        );
+        assert_eq!(
+            MatrixCmd::NudgeSyncAfterFocus.describe(),
+            "NudgeSyncAfterFocus"
+        );
         // Files: how many, and how many of them are voice messages. No path, no
         // caption, and nothing of the sound.
         let mut command = MatrixCmd::SendFiles {

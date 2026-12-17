@@ -9014,7 +9014,7 @@ impl App {
     /// The terminal asks the worker to see to the sync when the clocks say the machine
     /// slept (the wall clock went on, the monotonic one stood still, and with it every
     /// timer of the worker, its watchdog's too) or the app was stopped (Ctrl-Z): both went
-    /// on, but no tick came for long (C5-2). A wall clock set back says nothing.
+    /// on, but no tick came for long. A wall clock set back says nothing.
     fn clock_tick(&mut self, mono: Instant, wall: crate::time::SystemTime) {
         let Some((last_mono, last_wall)) = self.clock_seen.replace((mono, wall)) else {
             return;
@@ -11575,7 +11575,7 @@ mod tests {
         assert!(!drain(&mut commands).contains(&"Paginate(!a)".to_owned()));
     }
 
-    /// C5-5: a page of older messages that could not be loaded is not the start of the
+    /// A page of older messages that could not be loaded is not the start of the
     /// room (the worker said so before, and older history stayed out of reach until the
     /// room was opened again). The view says it could not load them, does not ask again
     /// at once (a server that is down would be asked over and over), and asks again once

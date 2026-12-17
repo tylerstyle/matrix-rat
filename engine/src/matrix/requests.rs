@@ -1,4 +1,4 @@
-//! What one request to the homeserver may cost in retries and in time (A4-7).
+//! What one request to the homeserver may cost in retries and in time.
 //!
 //! The SDK's own default, for every request that sets no policy of its own, retries a
 //! 5xx answer or a 429 ("slow down") for up to fifteen minutes, and before each try waits
@@ -47,7 +47,7 @@ mod tests {
     use crate::matrix::spaces::fake;
     use crate::paths::Paths;
 
-    /// A4-7: a request that sets no policy of its own, sent by the app's client, gives up
+    /// A request that sets no policy of its own, sent by the app's client, gives up
     /// on a server that keeps answering 503 after one retry, within seconds. The SDK's
     /// default tried again and again for fifteen minutes.
     #[tokio::test]
