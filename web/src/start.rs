@@ -167,7 +167,7 @@ pub fn test_crash_hook_unreachable_async() {
     use wasm_bindgen::closure::Closure;
 
     if let Some(window) = dom::window() {
-        let cb = Closure::once_into_js(|| {
+        let cb = Closure::<dyn FnMut()>::once_into_js(|| -> () {
             core::arch::wasm32::unreachable();
         });
         let _ = window.request_animation_frame(cb.unchecked_ref());
