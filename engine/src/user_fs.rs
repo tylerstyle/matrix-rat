@@ -15,6 +15,9 @@
 //! 2. Bounded component-by-component symlink resolution ([`resolve_symlinks_bounded`]) run
 //!    only on detached OS threads so a symlink into a dead mount keys the target mount
 //!    rather than the home folder.
+//!    Each hop records its key at once (a walk that hangs inside a dead target marks the
+//!    target), and the link itself is remembered ([`LinkAliases`]) so a later path under
+//!    the same link is checked against its target's key without touching the disk.
 //! 3. [`run_user_path_read_progress`]: bounded detached-thread execution for the Matrix
 //!    worker's user-path reads (`matrix/upload.rs` and `matrix/people.rs`), separating a
 //!    short open/metadata hang timeout (the only phase that marks a mount hung) from a
@@ -23,7 +26,7 @@
 //!    told to stop ([`ReadProgress`] returns `false`), so it frees its slot at its next
 //!    chunk instead of reading on to the end of the file.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 #[cfg(unix)]
 use std::os::unix::ffi::OsStringExt;
@@ -52,6 +55,9 @@ pub(crate) const READ_CHUNK_BYTES: usize = 64 * 1024;
 /// [`READ_CHUNK_BYTES`] at a time, so in practice every chunk that arrives resets it, and
 /// a read that returns less than this (the file's end) is followed by its end at once.
 pub(crate) const MIN_READ_PROGRESS_BYTES: usize = 4 * 1024;
+
+/// Most links [`LinkAliases`] remembers; the oldest is forgotten first.
+const MAX_LINK_ALIASES: usize = 64;
 
 /// Parsed entry from Linux `/proc/self/mountinfo`.
 #[derive(Clone, PartialEq, Eq)]
@@ -301,7 +307,19 @@ fn normalize_lexical(path: &Path) -> PathBuf {
 /// Resolves symlinks along `path` component-by-component (up to [`MAX_SYMLINK_HOPS`]) so a
 /// symlink pointing onto a network mount keys the target mount rather than the link's
 /// folder. Call ONLY from a detached OS thread, AFTER recording the lexical fallback key.
+#[cfg(test)]
 pub(crate) fn resolve_symlinks_bounded(path: &Path) -> PathBuf {
+    resolve_symlinks_bounded_with(path, |_, _, _| {})
+}
+
+/// [`resolve_symlinks_bounded`], calling `on_hop(link, target, now)` after each link is
+/// read and before the walk goes on into its target: `link` is the link's own path,
+/// `target` where it points, `now` the path as far as it is resolved (the target with
+/// the rest of `path` after it).
+fn resolve_symlinks_bounded_with(
+    path: &Path,
+    mut on_hop: impl FnMut(&Path, &Path, &Path),
+) -> PathBuf {
     let mut current = normalize_lexical(path);
     for _ in 0..MAX_SYMLINK_HOPS {
         let mut built = PathBuf::new();
@@ -327,11 +345,13 @@ pub(crate) fn resolve_symlinks_bounded(path: &Path) -> PathBuf {
                         } else {
                             built.parent().unwrap_or(Path::new("/")).join(target)
                         };
+                        let target = normalize_lexical(&base);
                         let mut rebuilt = base;
                         for rest in comps {
                             rebuilt.push(rest.as_os_str());
                         }
                         current = normalize_lexical(&rebuilt);
+                        on_hop(&built, &target, &current);
                         followed = true;
                         break;
                     }
@@ -343,6 +363,71 @@ pub(crate) fn resolve_symlinks_bounded(path: &Path) -> PathBuf {
         }
     }
     current
+}
+
+/// Resolves `path`'s symlinks ([`resolve_symlinks_bounded`]) and keys where it leads, for
+/// a runner's hung tracking. After each hop, before the walk goes into the target,
+/// `on_step(Some((link, target)), key)` gets the link, where it points and the key of
+/// where the path now leads, so a walk that hangs inside a dead target has marked the
+/// target already (not the link's folder). At the end `on_step(None, key)` gets the key
+/// of the resolved path. Call ONLY from a detached OS thread.
+pub(crate) fn resolve_symlinks_keyed(
+    path: &Path,
+    mounts: &[MountEntry],
+    mut on_step: impl FnMut(Option<(&Path, &Path)>, PathBuf),
+) -> PathBuf {
+    let resolved = resolve_symlinks_bounded_with(path, |link, target, now| {
+        on_step(Some((link, target)), resolve_mount_key(now, mounts));
+    });
+    on_step(None, resolve_mount_key(&resolved, mounts));
+    resolved
+}
+
+/// Symlinks the runners walked through, each with where it points (bounded to
+/// [`MAX_LINK_ALIASES`], the oldest forgotten first). A path is keyed by its own text
+/// before anything touches the disk, so without this a retry through a link to a dead
+/// mount (`~/nas -> /mnt/nas`) would be keyed by the link's folder, never match the
+/// target's hung key, and take a new thread each time.
+#[derive(Default)]
+pub(crate) struct LinkAliases {
+    links: VecDeque<(PathBuf, PathBuf)>,
+}
+
+impl LinkAliases {
+    /// Records that `link` points to `target`.
+    pub(crate) fn record(&mut self, link: &Path, target: &Path) {
+        if let Some(entry) = self.links.iter_mut().find(|(known, _)| known == link) {
+            entry.1 = target.to_path_buf();
+            return;
+        }
+        if self.links.len() >= MAX_LINK_ALIASES {
+            self.links.pop_front();
+        }
+        self.links
+            .push_back((link.to_path_buf(), target.to_path_buf()));
+    }
+
+    /// The key of where `path` leads through the recorded links, followed as the walk
+    /// would meet them (the one nearest the root first, up to [`MAX_SYMLINK_HOPS`]);
+    /// `None` if it lies under none. Never touches the disk.
+    pub(crate) fn target_key(&self, path: &Path, mounts: &[MountEntry]) -> Option<PathBuf> {
+        let mut current = normalize_lexical(path);
+        let mut followed = false;
+        for _ in 0..MAX_SYMLINK_HOPS {
+            let Some((link, target)) = self
+                .links
+                .iter()
+                .filter(|(link, _)| current.starts_with(link))
+                .min_by_key(|(link, _)| link.components().count())
+            else {
+                break;
+            };
+            let rest = current.strip_prefix(link).unwrap_or(Path::new(""));
+            current = normalize_lexical(&target.join(rest));
+            followed = true;
+        }
+        followed.then(|| resolve_mount_key(&current, mounts))
+    }
 }
 
 /// Reduces `path` to its first two normal components (e.g. `/mnt/dead/a/b` -> `/mnt/dead`).
@@ -466,9 +551,28 @@ struct WorkerFsState {
     in_flight: usize,
     next_token: u64,
     mounts: Vec<MountEntry>,
+    aliases: LinkAliases,
     active: HashMap<u64, WorkerActiveEntry>,
     #[cfg(test)]
     spawned_threads: usize,
+    /// Mount table the threads use instead of `/proc/self/mountinfo`.
+    #[cfg(test)]
+    mounts_override: Option<Vec<MountEntry>>,
+    /// Holds a thread right after its first symlink hop (as a walk that hangs inside a
+    /// dead target would), until the test lets it go.
+    #[cfg(test)]
+    pause_after_hop: Option<(Arc<std::sync::Barrier>, Arc<std::sync::Barrier>)>,
+}
+
+/// The mount table a worker thread keys paths with.
+fn worker_mounts(state: &Mutex<WorkerFsState>) -> Vec<MountEntry> {
+    #[cfg(test)]
+    if let Some(mounts) = lock_or_recover(state).mounts_override.clone() {
+        return mounts;
+    }
+    #[cfg(not(test))]
+    let _ = state;
+    read_mount_points()
 }
 
 struct WorkerFsRunner {
@@ -497,11 +601,12 @@ impl WorkerFsRunner {
         let token = {
             let mut guard = lock_or_recover(&self.state);
             let key = resolve_mount_key(&path, &guard.mounts);
-            if guard
-                .active
-                .values()
-                .any(|entry| entry.is_hung(now) && entry.key == key)
-            {
+            // A path under a link the runner walked before is also checked against where
+            // the link leads.
+            let link_key = guard.aliases.target_key(&path, &guard.mounts);
+            if guard.active.values().any(|entry| {
+                entry.is_hung(now) && (entry.key == key || link_key.as_ref() == Some(&entry.key))
+            }) {
                 return Err(UserPathError::Hung);
             }
             let lexical = normalize_lexical(&path);
@@ -590,33 +695,42 @@ impl WorkerFsRunner {
                     state: Arc::clone(&state),
                     token,
                 };
-                // Refresh Linux mountinfo on this detached thread (never on async threads)
-                // and resolve symlinks after recording the lexical key so a hang marks the
-                // target mount (or the link's folder if symlink resolution itself hangs).
-                let mounts = read_mount_points();
-                if !mounts.is_empty() {
-                    let lexical_key = resolve_mount_key(&thread_path, &mounts);
-                    {
-                        let mut guard = lock_or_recover(&state);
-                        guard.mounts = mounts.clone();
-                        if let Some(entry) = guard.active.get_mut(&token) {
-                            entry.key = lexical_key;
-                        }
-                    }
-                    let resolved = resolve_symlinks_bounded(&thread_path);
-                    let target_key = resolve_mount_key(&resolved, &mounts);
+                // Refresh Linux mountinfo on this detached thread (never on async threads),
+                // record the lexical key first (in case the walk hangs on the link's own
+                // folder), then follow the links, keying each hop's target before walking
+                // into it.
+                let mounts = worker_mounts(&state);
+                {
                     let mut guard = lock_or_recover(&state);
-                    if let Some(entry) = guard.active.get_mut(&token) {
-                        entry.key = target_key;
+                    if !mounts.is_empty() {
+                        guard.mounts.clone_from(&mounts);
                     }
-                } else {
-                    let resolved = resolve_symlinks_bounded(&thread_path);
-                    let target_key = resolve_mount_key(&resolved, &[]);
-                    let mut guard = lock_or_recover(&state);
                     if let Some(entry) = guard.active.get_mut(&token) {
-                        entry.key = target_key;
+                        entry.key = resolve_mount_key(&thread_path, &mounts);
                     }
                 }
+                resolve_symlinks_keyed(&thread_path, &mounts, |hop, key| {
+                    let mut guard = lock_or_recover(&state);
+                    if let Some((link, target)) = hop {
+                        guard.aliases.record(link, target);
+                    }
+                    if let Some(entry) = guard.active.get_mut(&token) {
+                        entry.key = key;
+                    }
+                    #[cfg(test)]
+                    {
+                        let hook = if hop.is_some() {
+                            guard.pause_after_hop.take()
+                        } else {
+                            None
+                        };
+                        drop(guard);
+                        if let Some((at_hop, resume)) = hook {
+                            at_hop.wait();
+                            resume.wait();
+                        }
+                    }
+                });
                 let result = crate::crash::catch_unwind_sync(move || work(progress));
                 let _ = done_tx.send(result);
             });
@@ -760,7 +874,7 @@ pub(crate) async fn run_user_path_read_progress<T: Send + 'static>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::{Arc, Barrier};
 
     use super::*;
@@ -863,6 +977,46 @@ mod tests {
             let non_utf8_file = non_utf8_mount.join("file.bin");
             assert_eq!(resolve_mount_key(&non_utf8_file, &mounts), non_utf8_mount);
         }
+    }
+
+    /// Recorded links are followed as a walk meets them: a link high up
+    /// (`/home -> /usr/home`) takes paths under it to their own place, and only those
+    /// under the inner link (`/usr/home/alice/nas -> /mnt/nas`) lead to the share.
+    #[test]
+    fn recorded_links_are_followed_in_order_and_only_for_paths_under_them() {
+        let mounts = vec![
+            MountEntry {
+                path: PathBuf::from("/usr/home"),
+                fs_type: "ext4".to_owned(),
+            },
+            MountEntry {
+                path: PathBuf::from("/mnt/nas"),
+                fs_type: "nfs4".to_owned(),
+            },
+        ];
+        let mut aliases = LinkAliases::default();
+        aliases.record(Path::new("/home"), Path::new("/usr/home"));
+        aliases.record(Path::new("/usr/home/alice/nas"), Path::new("/mnt/nas"));
+        assert_eq!(
+            aliases.target_key(Path::new("/home/alice/nas/film.mkv"), &mounts),
+            Some(PathBuf::from("/mnt/nas"))
+        );
+        assert_eq!(
+            aliases.target_key(Path::new("/home/bob/notes.txt"), &mounts),
+            Some(PathBuf::from("/usr/home"))
+        );
+        assert_eq!(aliases.target_key(Path::new("/srv/data/x"), &mounts), None);
+        // A link to its own folder ends within the hop bound.
+        aliases.record(Path::new("/srv/loop"), Path::new("/srv"));
+        assert_eq!(
+            aliases.target_key(Path::new("/srv/loop/loop/loop/x"), &mounts),
+            Some(PathBuf::from("/srv/x"))
+        );
+        // The table stays bounded.
+        for n in 0..(MAX_LINK_ALIASES + 10) {
+            aliases.record(&PathBuf::from(format!("/l/{n}")), Path::new("/mnt/nas"));
+        }
+        assert_eq!(aliases.links.len(), MAX_LINK_ALIASES);
     }
 
     #[cfg(unix)]
@@ -1179,6 +1333,161 @@ mod tests {
         assert_eq!(err.user_message(), "That picture took too long to decode.");
         let r_wait = Arc::clone(&release);
         tokio::task::spawn_blocking(move || r_wait.wait())
+            .await
+            .unwrap();
+        wait_until_idle(&runner).await;
+    }
+
+    /// A home folder with a link into a network mount (`~/nas -> /mnt/nas`), both
+    /// listed as mounts, in a temp folder of the test's own.
+    #[cfg(unix)]
+    pub(crate) struct LinkedShare {
+        pub(crate) root: PathBuf,
+        pub(crate) home: PathBuf,
+        pub(crate) nas: PathBuf,
+        pub(crate) link: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl LinkedShare {
+        pub(crate) fn new(label: &str) -> Self {
+            // Resolved, so the only link the walks meet is the test's own.
+            let tmp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+            let root = tmp.join(format!("matrix-rat-linked-{label}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let home = root.join("home-alice");
+            let nas = root.join("mnt-nas");
+            std::fs::create_dir_all(home.join("docs")).unwrap();
+            std::fs::create_dir_all(&nas).unwrap();
+            let link = home.join("nas");
+            std::os::unix::fs::symlink(&nas, &link).unwrap();
+            Self {
+                root,
+                home,
+                nas,
+                link,
+            }
+        }
+
+        pub(crate) fn mounts(&self) -> Vec<MountEntry> {
+            vec![
+                MountEntry {
+                    path: self.home.clone(),
+                    fs_type: "ext4".to_owned(),
+                },
+                MountEntry {
+                    path: self.nas.clone(),
+                    fs_type: "nfs4".to_owned(),
+                },
+            ]
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for LinkedShare {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    /// A read through a link to a mount that then hangs marks the target; retries
+    /// through the link are refused without a thread (the slot bound holds), and a file
+    /// beside the link still reads.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn retries_through_a_link_to_a_hung_mount_are_refused_without_a_thread() {
+        let share = LinkedShare::new("worker-retry");
+        let runner = Arc::new(WorkerFsRunner::new(MAX_WORKER_USER_FS));
+        lock_or_recover(&runner.state).mounts_override = Some(share.mounts());
+        let bounds = quick_bounds();
+        let started = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let s = Arc::clone(&started);
+        let r = Arc::clone(&release);
+        let err = runner
+            .run_with_progress(share.link.join("movie.mp4"), bounds, move |_progress| {
+                // The walk got through; the open on the dead share hangs.
+                s.wait();
+                r.wait();
+                0usize
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err, UserPathError::TimedOut);
+        let s_wait = Arc::clone(&started);
+        tokio::task::spawn_blocking(move || s_wait.wait())
+            .await
+            .unwrap();
+
+        for n in 0..4 {
+            let retry = runner
+                .run_with_progress(share.link.join(format!("other-{n}.mp4")), bounds, |_| {
+                    1usize
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(retry, UserPathError::Hung);
+        }
+        assert_eq!(lock_or_recover(&runner.state).spawned_threads, 1);
+
+        let ok = runner
+            .run_with_progress(share.home.join("docs/report.pdf"), bounds, |progress| {
+                progress.opened();
+                2usize
+            })
+            .await
+            .expect("a file beside the link still reads");
+        assert_eq!(ok, 2);
+
+        let r_wait = Arc::clone(&release);
+        tokio::task::spawn_blocking(move || r_wait.wait())
+            .await
+            .unwrap();
+        wait_until_idle(&runner).await;
+    }
+
+    /// A walk that hangs inside the link's target (a dead mount whose cached entries
+    /// expired) has keyed the target already: the target is marked hung, the home folder
+    /// holding the link is not.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_walk_that_hangs_inside_a_links_target_marks_the_target_not_the_links_folder() {
+        let share = LinkedShare::new("worker-walk");
+        let runner = Arc::new(WorkerFsRunner::new(MAX_WORKER_USER_FS));
+        let at_hop = Arc::new(Barrier::new(2));
+        let resume = Arc::new(Barrier::new(2));
+        {
+            let mut state = lock_or_recover(&runner.state);
+            state.mounts_override = Some(share.mounts());
+            state.pause_after_hop = Some((Arc::clone(&at_hop), Arc::clone(&resume)));
+        }
+        let bounds = quick_bounds();
+        let err = runner
+            .run_with_progress(share.link.join("deep/movie.mp4"), bounds, |_| 0usize)
+            .await
+            .unwrap_err();
+        assert_eq!(err, UserPathError::TimedOut);
+        let hop_wait = Arc::clone(&at_hop);
+        tokio::task::spawn_blocking(move || hop_wait.wait())
+            .await
+            .unwrap();
+
+        let ok = runner
+            .run_with_progress(share.home.join("docs/report.pdf"), bounds, |progress| {
+                progress.opened();
+                3usize
+            })
+            .await
+            .expect("the home folder holding the link is not marked hung");
+        assert_eq!(ok, 3);
+        let refused = runner
+            .run_with_progress(share.nas.join("film.mkv"), bounds, |_| 4usize)
+            .await
+            .unwrap_err();
+        assert_eq!(refused, UserPathError::Hung);
+
+        let resume_wait = Arc::clone(&resume);
+        tokio::task::spawn_blocking(move || resume_wait.wait())
             .await
             .unwrap();
         wait_until_idle(&runner).await;
