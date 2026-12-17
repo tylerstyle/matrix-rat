@@ -661,7 +661,8 @@ enum ListKind {
 }
 
 /// What was just closed outside tables and code, with nothing but white space read since:
-/// whether a `<p>` now is one the sender parted from what came before with a blank line.
+/// whether a `<p>` (or a `<blockquote>`) now is one the sender parted from what came before
+/// with a blank line.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum Ended {
     #[default]
@@ -670,9 +671,14 @@ enum Ended {
     /// one in a list item or a quote) on the next line unless the sender typed a blank
     /// line, so a paragraph after one of them was parted by one.
     Block,
-    /// A quote that ended with a paragraph: like [`Ended::Block`], and a quote right after
-    /// it was parted from it too (without the blank line it would be the same quote).
+    /// A quote that ended with a paragraph: like [`Ended::Block`], and like
+    /// [`Ended::QuoteOnly`].
     Quote,
+    /// A quote that ended with anything else (code, a heading, a rule, a table, nothing): a
+    /// paragraph after it comes either way, but a quote right after it was parted from it,
+    /// as after any quote. Without a blank line typed between them, the `>` lines of the
+    /// second would have gone on with the first.
+    QuoteOnly,
     /// An item of a loose list (it ended with one of those), and then perhaps the next
     /// item's `<li>`: that item's first paragraph is parted from it.
     Item,
@@ -1488,7 +1494,7 @@ impl Builder {
                 } else {
                     self.block_break();
                     if name == "p" {
-                        self.gap = ended != Ended::Nothing;
+                        self.gap = matches!(ended, Ended::Block | Ended::Quote | Ended::Item);
                         self.paragraph_from = Some(self.rich.lines.len());
                     }
                 }
@@ -1501,9 +1507,9 @@ impl Builder {
                 } else {
                     self.block_break();
                     self.lazy_end = false;
-                    // A quote right after one that ended with a paragraph: the blank line
-                    // between them is outside both.
-                    if ended == Ended::Quote {
+                    // A quote right after another one: the blank line between them is
+                    // outside both.
+                    if matches!(ended, Ended::Quote | Ended::QuoteOnly) {
                         self.quote_gap = Some(self.indent());
                     }
                     self.quotes += 1;
@@ -1795,9 +1801,14 @@ impl Builder {
                 self.block_break();
                 // A blank line waiting for this quote's first row has no quote to go before.
                 self.quote_gap = None;
-                // Only a paragraph at its end would have taken the next line in.
-                if !self.pre && self.quotes > 0 && self.lazy_end {
-                    self.ended = Ended::Quote;
+                // Only a paragraph at its end would have taken the next line in; a next
+                // quote's `>` lines would have gone on with it whatever it ended with.
+                if !self.pre && self.quotes > 0 {
+                    self.ended = if self.lazy_end {
+                        Ended::Quote
+                    } else {
+                        Ended::QuoteOnly
+                    };
                 }
                 self.quotes = self.quotes.saturating_sub(1);
             }
@@ -2799,6 +2810,8 @@ mod tests {
             texts(&from_html("<p>a</p><ul><li></li></ul><p>b</p>")),
             ["a", "b"]
         );
+        assert_eq!(texts(&from_html("<p>a</p><ul></ul><p>b</p>")), ["a", "b"]);
+        assert_eq!(texts(&from_html("<p>a</p><ol></ol><p>b</p>")), ["a", "b"]);
         assert_eq!(
             texts(&from_html("<ul><li>a</li><li></li></ul><p>b</p>")),
             ["• a", "b"]
@@ -2871,16 +2884,49 @@ mod tests {
         );
         assert_eq!(texts(&table)[..2], ["┃ a", ""]);
         assert_eq!(table.lines[2].table, Some(0));
-        // A quote that ended with code is ended by the next line anyway, text between the
-        // quotes parts them already, and a line break first in the second quote is the
-        // sender's own blank line.
+        // Whatever the first quote ended with: the second quote's `>` lines would have
+        // gone on with it. A paragraph after such a quote is not parted (it comes either
+        // way), a quote is.
         assert_eq!(
             texts(&from_html(
                 "<blockquote><pre><code>x\n</code></pre></blockquote>\
                  <blockquote><p>b</p></blockquote>"
             )),
-            ["┃ x", "┃ b"]
+            ["┃ x", "", "┃ b"]
         );
+        assert_eq!(
+            texts(&from_html(
+                "<blockquote><h1>T</h1></blockquote><blockquote><p>b</p></blockquote>"
+            )),
+            ["┃ T", "", "┃ b"]
+        );
+        assert_eq!(
+            texts(&from_html(
+                "<blockquote><hr></blockquote><blockquote><p>b</p></blockquote>"
+            )),
+            ["┃ ───", "", "┃ b"]
+        );
+        assert_eq!(
+            texts(&from_html(
+                "<p>z</p><blockquote></blockquote><blockquote><p>b</p></blockquote>"
+            )),
+            ["z", "", "┃ b"]
+        );
+        assert_eq!(
+            texts(&from_html(
+                "<blockquote><blockquote><pre><code>x\n</code></pre></blockquote>\
+                 <blockquote><p>b</p></blockquote></blockquote>"
+            )),
+            ["┃ ┃ x", "┃ ", "┃ ┃ b"]
+        );
+        assert_eq!(
+            texts(&from_html(
+                "<blockquote><pre><code>x\n</code></pre></blockquote><p>b</p>"
+            )),
+            ["┃ x", "b"]
+        );
+        // Text between the quotes parts them already, and a line break first in the second
+        // quote is the sender's own blank line.
         assert_eq!(
             texts(&from_html(
                 "<blockquote><p>a</p></blockquote>x<blockquote><p>b</p></blockquote>"
