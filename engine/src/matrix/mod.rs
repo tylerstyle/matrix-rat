@@ -6589,6 +6589,11 @@ mod tests {
             key: zeroize::Zeroizing::new("secret-key".to_owned()),
         })
         .unwrap();
+        tx.send(MatrixCmd::Paginate {
+            room_id: "!a:x".to_owned(),
+            generation: 42,
+        })
+        .unwrap();
         tx.send(MatrixCmd::Logout).unwrap();
 
         let started = crate::time::Instant::now();
@@ -6609,11 +6614,13 @@ mod tests {
         let mut refused_send = false;
         let mut refused_files = false;
         let mut refused_recover = false;
+        let mut refused_paginate = false;
         while let Ok(ev) = events_rx.try_recv() {
             match ev {
                 MatrixEvent::TextNotSent { send: 3, .. } => refused_send = true,
                 MatrixEvent::FilesNotSent { send: 9, .. } => refused_files = true,
                 MatrixEvent::RecoverResult(Err(_)) => refused_recover = true,
+                MatrixEvent::PaginateFailed { generation: 42 } => refused_paginate = true,
                 _ => {}
             }
         }
@@ -6628,6 +6635,10 @@ mod tests {
         assert!(
             refused_recover,
             "Recover during backoff must emit RecoverResult(Err)"
+        );
+        assert!(
+            refused_paginate,
+            "Paginate during backoff must emit PaginateFailed"
         );
     }
 

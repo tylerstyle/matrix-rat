@@ -4251,19 +4251,30 @@ async fn run_guarded_list_threads<F, Fut>(
 /// so [`forward`] can tell when that page's own events have actually reached the timeline
 /// stream (rather than releasing `Paginated` on an unrelated `PushBack`, receipt, or
 /// virtual `TimelineStart` item).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct PageEffectFence {
     before_first_event: Option<String>,
 }
 
-/// Returns the event ID (or transaction ID for a local echo) of the earliest real event
-/// item in `items`, skipping virtual items such as `TimelineStart` or date dividers.
+/// Hand-written: never print event or transaction IDs in logs/`Debug`.
+impl std::fmt::Debug for PageEffectFence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PageEffectFence")
+            .field("has_before", &self.before_first_event.is_some())
+            .finish()
+    }
+}
+
+/// Returns a stable identifier for the earliest real event item in `items`, skipping
+/// virtual items such as `TimelineStart` or date dividers. Prefers `transaction_id()`
+/// when present so an unsent local echo's server ack does not change the identifier and
+/// prematurely release a deferred pagination fence.
 fn first_event_id(items: &Vector<Arc<TimelineItem>>) -> Option<String> {
     items.iter().find_map(|item| {
         let ev = item.as_event()?;
-        ev.event_id()
-            .map(ToString::to_string)
-            .or_else(|| ev.transaction_id().map(|id| format!("txn:{id}")))
+        ev.transaction_id()
+            .map(|id| format!("txn:{id}"))
+            .or_else(|| ev.event_id().map(ToString::to_string))
     })
 }
 
@@ -4497,6 +4508,7 @@ fn handle_forward_stream_event<T, S, P>(
     has_start: impl Fn(&Vector<T>) -> bool,
     first_event: impl Fn(&Vector<T>) -> Option<String>,
     now: Instant,
+    live_page_wait: Duration,
 ) -> ForwardStepOutcome<P>
 where
     T: Clone,
@@ -4596,7 +4608,7 @@ where
                         (!closed && first_event(items) == fence.before_first_event).then_some(fence)
                     });
                     if let Some(fence) = need_wait {
-                        *deferred_emit = Some((event, fence, now + LIVE_PAGE_DIFF_WAIT));
+                        *deferred_emit = Some((event, fence, now + live_page_wait));
                     } else {
                         emit_after.push(event);
                     }
@@ -4663,10 +4675,29 @@ trait ForwardHooks {
     }
 }
 
+/// Closes `ctl`, emits any already-deferred pagination answer, and drains every queued
+/// `ForwardCtl::FlushAndEmit` so a forwarder exit (room left, stream closed, watch closed)
+/// can never drop a pagination answer and wedge `loading_older`.
+fn drain_ctl_on_exit(
+    ctl: &mut UnboundedReceiver<ForwardCtl>,
+    deferred_emit: &mut Option<(MatrixEvent, PageEffectFence, Instant)>,
+    events: &crate::matrix::MatrixEventTx,
+) {
+    ctl.close();
+    if let Some((ev, _, _)) = deferred_emit.take() {
+        let _ = events.send(ev);
+    }
+    while let Ok(msg) = ctl.try_recv() {
+        if let ForwardCtl::FlushAndEmit { event, .. } = msg {
+            let _ = events.send(event);
+        }
+    }
+}
+
 /// Core event loop shared by [`forward`] and forwarder unit tests: spawns any uncached
 /// initial pin load off the start-up path, coalesces timeline diffs, fences live
-/// pagination answers on front-event changes, flushes deferred answers when a room is
-/// left mid-page, and handles ignore-list, profile/bridge, live-tail, and typing updates.
+/// pagination answers on front-event changes, flushes deferred and queued answers on
+/// every exit path, and handles ignore-list, profile/bridge, live-tail, and typing updates.
 #[allow(clippy::too_many_arguments)]
 async fn run_forward_loop<H, S, PS, LS, PinLoad, PinFut, I, R>(
     mut hooks: H,
@@ -4682,6 +4713,7 @@ async fn run_forward_loop<H, S, PS, LS, PinLoad, PinFut, I, R>(
     mut live_changes: Option<LS>,
     mut typing: Option<tokio::sync::broadcast::Receiver<H::Typing>>,
     mut ctl: UnboundedReceiver<ForwardCtl>,
+    live_page_wait: Duration,
 ) where
     H: ForwardHooks,
     S: futures::Stream<Item = Vec<VectorDiff<H::Item>>>,
@@ -4690,169 +4722,161 @@ async fn run_forward_loop<H, S, PS, LS, PinLoad, PinFut, I, R>(
     PinLoad: FnOnce() -> PinFut,
     PinFut: std::future::Future<Output = Option<Vec<H::PinId>>> + SendOutsideWasm + 'static,
 {
-    if !hooks.is_joined() {
-        return;
-    }
-    // Initial pins: read cached state immediately and never block the loop's start-up
-    // (or `ForwardCtl` pagination answers) on a network `load_pinned_events()` GET that
-    // could retry 5xx for up to 15 minutes. When cached pins are `None`, emit an initial
-    // empty list and fetch asynchronously with a short timeout; dropping `_initial_pin_task`
-    // cancels the fetch when the room closes.
-    let mut _initial_pin_task = rt::JoinSet::new();
-    let (mut last_pinned, mut initial_pin_rx) = match cached_pins {
-        Some(ids) => (ids.into_iter().map(|id| id.to_string()).collect(), None),
-        None => {
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            let fut = load_initial_pins();
-            _initial_pin_task.spawn(async move {
-                if let Ok(Some(ids)) = rt::timeout(INITIAL_PIN_LOAD_TIMEOUT, fut).await {
-                    let _ = tx.send(ids);
-                }
-            });
-            (Vec::new(), Some(rx))
-        }
-    };
-    if events
-        .send(MatrixEvent::PinnedEvents {
-            room_id: room_id.clone(),
-            ids: last_pinned.clone(),
-        })
-        .is_err()
-    {
-        return;
-    }
-    pin_mut!(changes);
-    pin_mut!(pin_stream);
-    let mut pin_open = true;
-    let mut ctl_open = true;
-    let mut due = TimelineDue::default();
     let mut deferred_emit: Option<(MatrixEvent, PageEffectFence, Instant)> = None;
+    'run: {
+        if !hooks.is_joined() {
+            break 'run;
+        }
+        // Initial pins: read cached state immediately and never block the loop's start-up
+        // (or `ForwardCtl` pagination answers) on a network `load_pinned_events()` GET that
+        // could retry 5xx for up to 15 minutes. When cached pins are `None`, emit an initial
+        // empty list and fetch asynchronously with a short timeout; dropping `_initial_pin_task`
+        // cancels the fetch when the room closes.
+        let mut _initial_pin_task = rt::JoinSet::new();
+        let (mut last_pinned, mut initial_pin_rx) = match cached_pins {
+            Some(ids) => (ids.into_iter().map(|id| id.to_string()).collect(), None),
+            None => {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let fut = load_initial_pins();
+                _initial_pin_task.spawn(async move {
+                    if let Ok(Some(ids)) = rt::timeout(INITIAL_PIN_LOAD_TIMEOUT, fut).await {
+                        let _ = tx.send(ids);
+                    }
+                });
+                (Vec::new(), Some(rx))
+            }
+        };
+        if events
+            .send(MatrixEvent::PinnedEvents {
+                room_id: room_id.clone(),
+                ids: last_pinned.clone(),
+            })
+            .is_err()
+        {
+            break 'run;
+        }
+        pin_mut!(changes);
+        pin_mut!(pin_stream);
+        let mut pin_open = true;
+        let mut ctl_open = true;
+        let mut due = TimelineDue::default();
 
-    loop {
-        let flush_deadline =
-            next_forward_deadline(due.at, deferred_emit.as_ref().map(|(_, _, at)| *at));
-        tokio::select! {
-            stream_event = next_diff_or_pin(
-                &mut changes,
-                flush_deadline,
-                &mut pin_stream,
-                &mut pin_open,
-                &mut initial_pin_rx,
-                &mut ctl,
-                &mut ctl_open,
-            ) => {
-                if !hooks.is_joined() {
-                    if let Some((ev, _, _)) = deferred_emit.take() {
-                        let _ = events.send(ev);
-                    }
-                    if let DiffPinEvent::Ctl(ForwardCtl::FlushAndEmit { event, .. }) = stream_event {
-                        let _ = events.send(event);
-                    }
-                    return;
-                }
-                let step = handle_forward_stream_event(
-                    stream_event,
+        loop {
+            let flush_deadline =
+                next_forward_deadline(due.at, deferred_emit.as_ref().map(|(_, _, at)| *at));
+            tokio::select! {
+                stream_event = next_diff_or_pin(
                     &mut changes,
-                    &mut items,
-                    &mut due,
-                    &mut deferred_emit,
-                    |items| hooks.has_start(items),
-                    |items| hooks.first_event(items),
-                    Instant::now(),
-                );
-                if let Some((saw_clear, had_start)) = step.flush_snapshot
-                    && hooks.is_joined()
-                    && !hooks
-                        .emit_snapshot(&items, Some((saw_clear, had_start)), &events)
-                        .await
-                {
-                    return;
-                }
-                for after in step.emit_after {
-                    if events.send(after).is_err() {
-                        return;
+                    flush_deadline,
+                    &mut pin_stream,
+                    &mut pin_open,
+                    &mut initial_pin_rx,
+                    &mut ctl,
+                    &mut ctl_open,
+                ) => {
+                    if !hooks.is_joined() {
+                        if let Some((ev, _, _)) = deferred_emit.take() {
+                            let _ = events.send(ev);
+                        }
+                        if let DiffPinEvent::Ctl(ForwardCtl::FlushAndEmit { event, .. }) = stream_event {
+                            let _ = events.send(event);
+                        }
+                        break 'run;
                     }
-                }
-                if let Some(ids) = step.pinned {
-                    let next: Vec<String> = ids.into_iter().map(|id| id.to_string()).collect();
-                    if next != last_pinned {
-                        last_pinned = next.clone();
-                        if events
-                            .send(MatrixEvent::PinnedEvents {
-                                room_id: room_id.clone(),
-                                ids: next,
-                            })
-                            .is_err()
-                        {
-                            return;
+                    let step = handle_forward_stream_event(
+                        stream_event,
+                        &mut changes,
+                        &mut items,
+                        &mut due,
+                        &mut deferred_emit,
+                        |items| hooks.has_start(items),
+                        |items| hooks.first_event(items),
+                        Instant::now(),
+                        live_page_wait,
+                    );
+                    if let Some((saw_clear, had_start)) = step.flush_snapshot
+                        && hooks.is_joined()
+                        && !hooks
+                            .emit_snapshot(&items, Some((saw_clear, had_start)), &events)
+                            .await
+                    {
+                        break 'run;
+                    }
+                    for after in step.emit_after {
+                        if events.send(after).is_err() {
+                            break 'run;
                         }
                     }
-                }
-                if step.exit {
-                    return;
-                }
-            }
-            changed = ignored.changed() => {
-                if changed.is_err() {
-                    return;
-                }
-                if !hooks.is_joined() {
-                    if let Some((ev, _, _)) = deferred_emit.take() {
-                        let _ = events.send(ev);
+                    if let Some(ids) = step.pinned {
+                        let next: Vec<String> = ids.into_iter().map(|id| id.to_string()).collect();
+                        if next != last_pinned {
+                            last_pinned = next.clone();
+                            if events
+                                .send(MatrixEvent::PinnedEvents {
+                                    room_id: room_id.clone(),
+                                    ids: next,
+                                })
+                                .is_err()
+                            {
+                                break 'run;
+                            }
+                        }
                     }
-                    return;
-                }
-                let pending_flush = due.pending().then(|| due.take_emitted(Instant::now()));
-                if !hooks.on_ignored_changed(&items, pending_flush, &events).await {
-                    return;
-                }
-            }
-            changed = own_refresh.changed() => {
-                if changed.is_err() {
-                    return;
-                }
-                if !hooks.is_joined() {
-                    if let Some((ev, _, _)) = deferred_emit.take() {
-                        let _ = events.send(ev);
+                    if step.exit {
+                        break 'run;
                     }
-                    return;
                 }
-                let pending_flush = due.pending().then(|| due.take_emitted(Instant::now()));
-                if !hooks.on_own_refresh(&items, pending_flush, &events).await {
-                    return;
+                changed = ignored.changed() => {
+                    if changed.is_err() || !hooks.is_joined() {
+                        break 'run;
+                    }
+                    let pending_flush = due.pending().then(|| due.take_emitted(Instant::now()));
+                    if !hooks.on_ignored_changed(&items, pending_flush, &events).await {
+                        break 'run;
+                    }
                 }
-            }
-            diffs = async {
-                match live_changes.as_mut() {
-                    Some(stream) => stream.next().await,
-                    None => std::future::pending().await,
+                changed = own_refresh.changed() => {
+                    if changed.is_err() || !hooks.is_joined() {
+                        break 'run;
+                    }
+                    let pending_flush = due.pending().then(|| due.take_emitted(Instant::now()));
+                    if !hooks.on_own_refresh(&items, pending_flush, &events).await {
+                        break 'run;
+                    }
                 }
-            } => {
-                let Some(diffs) = diffs else {
-                    live_changes = None;
-                    continue;
-                };
-                if !hooks.on_live_diffs(diffs, &events).await {
-                    return;
+                diffs = async {
+                    match live_changes.as_mut() {
+                        Some(stream) => stream.next().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let Some(diffs) = diffs else {
+                        live_changes = None;
+                        continue;
+                    };
+                    if !hooks.on_live_diffs(diffs, &events).await {
+                        break 'run;
+                    }
                 }
-            }
-            users = async {
-                match typing.as_mut() {
-                    Some(rx) => rx.recv().await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                let users = match users {
-                    Ok(users) => users,
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(_) => return,
-                };
-                if !hooks.on_typing(users, &events).await {
-                    return;
+                users = async {
+                    match typing.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let users = match users {
+                        Ok(users) => users,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(_) => break 'run,
+                    };
+                    if !hooks.on_typing(users, &events).await {
+                        break 'run;
+                    }
                 }
             }
         }
     }
+    drain_ctl_on_exit(&mut ctl, &mut deferred_emit, &events);
 }
 
 struct RoomForwardHooks {
@@ -5283,6 +5307,7 @@ async fn forward(
         live_changes,
         Some(typing),
         ctl,
+        LIVE_PAGE_DIFF_WAIT,
     )
     .await;
 }
@@ -5612,6 +5637,7 @@ mod tests {
                         None::<stream::Pending<()>>,
                         None,
                         ctl_rx,
+                        super::LIVE_PAGE_DIFF_WAIT,
                     )
                     .await;
                 });
@@ -5709,6 +5735,7 @@ mod tests {
                 None::<stream::Pending<()>>,
                 None,
                 ctl_rx,
+                super::LIVE_PAGE_DIFF_WAIT,
             )
             .await;
         });
@@ -5818,6 +5845,7 @@ mod tests {
                 |_| false,
                 |items| items.front().map(ToString::to_string),
                 t1,
+                super::LIVE_PAGE_DIFF_WAIT,
             );
             assert!(
                 step.flush_snapshot.is_some(),
@@ -5899,6 +5927,7 @@ mod tests {
                 None::<stream::Pending<()>>,
                 None,
                 ctl_rx,
+                Duration::from_secs(2),
             )
             .await;
         });
@@ -6109,7 +6138,7 @@ mod tests {
         ));
 
         // 4. Diffs applied BEFORE `Ctl` (after the settle window has elapsed so nothing is
-        // pending or ready) release `Paginated` immediately (< 80 ms, NOT 250 ms).
+        // pending or ready) release `Paginated` promptly without waiting for the 2 s backstop.
         tokio::time::sleep(Duration::from_millis(30)).await;
         diff_tx
             .send(vec![VectorDiff::Insert {
@@ -6126,7 +6155,6 @@ mod tests {
             crate::matrix::MatrixEvent::Timeline { ref messages, .. }
                 if messages.first().map(|m| m.id.as_str()) == Some("$e0")
         ));
-        let started = crate::time::Instant::now();
         ctl_tx
             .send(super::ForwardCtl::FlushAndEmit {
                 event: crate::matrix::MatrixEvent::Paginated {
@@ -6138,9 +6166,9 @@ mod tests {
                 }),
             })
             .unwrap();
-        let fast_ans = tokio::time::timeout(Duration::from_millis(80), events_rx.recv())
+        let fast_ans = tokio::time::timeout(Duration::from_millis(500), events_rx.recv())
             .await
-            .expect("diffs already applied before Ctl must release Paginated immediately")
+            .expect("diffs already applied before Ctl must release Paginated well before the 2 s backstop")
             .unwrap();
         assert!(matches!(
             fast_ans,
@@ -6149,14 +6177,46 @@ mod tests {
                 reached_start: false,
             }
         ));
-        assert!(
-            started.elapsed() < Duration::from_millis(80),
-            "pre-Ctl diff must not incur LIVE_PAGE_DIFF_WAIT latency"
-        );
+
+        drop(diff_tx);
+        forwarder.await.unwrap();
 
         // 5. Empty page producing no front-event change still releases via the safety
-        // backstop (`LIVE_PAGE_DIFF_WAIT`) without wedging.
-        ctl_tx
+        // backstop without wedging (tested with a dedicated short backstop).
+        let (diff_tx2, diff_rx2) = unbounded_channel::<Vec<VectorDiff<TestForwardItem>>>();
+        let (ctl_tx2, ctl_rx2) = unbounded_channel();
+        let (events_tx2, mut events_rx2) = crate::matrix::matrix_event_channel();
+        let (_ignored_tx2, ignored_rx2) = watch::channel(0u64);
+        let (_own_tx2, own_rx2) = watch::channel(0u64);
+        let mut init2 = Vector::new();
+        init2.push_back(TestForwardItem::Event("$e0".to_owned()));
+        let forwarder2 = tokio::spawn(async move {
+            let changes = stream::unfold(diff_rx2, |mut rx| async move {
+                rx.recv().await.map(|v| (v, rx))
+            });
+            super::run_forward_loop(
+                TestForwardHooks::new(7),
+                "!r:example.org".to_owned(),
+                events_tx2,
+                init2,
+                changes,
+                stream::pending::<Vec<String>>(),
+                Some(Vec::<String>::new()),
+                || async { None },
+                ignored_rx2,
+                own_rx2,
+                None::<stream::Pending<()>>,
+                None,
+                ctl_rx2,
+                Duration::from_millis(80),
+            )
+            .await;
+        });
+        let _ = tokio::time::timeout(Duration::from_secs(1), events_rx2.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        ctl_tx2
             .send(super::ForwardCtl::FlushAndEmit {
                 event: crate::matrix::MatrixEvent::Paginated {
                     generation: 7,
@@ -6167,7 +6227,7 @@ mod tests {
                 }),
             })
             .unwrap();
-        let bounded = tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
+        let bounded = tokio::time::timeout(Duration::from_secs(1), events_rx2.recv())
             .await
             .unwrap()
             .unwrap();
@@ -6178,9 +6238,8 @@ mod tests {
                 reached_start: true,
             }
         ));
-
-        drop(diff_tx);
-        forwarder.await.unwrap();
+        drop(diff_tx2);
+        forwarder2.await.unwrap();
     }
 
     /// A slow/stalled initial `load_pinned_events` fetch passed to `run_forward_loop` must
@@ -6220,6 +6279,7 @@ mod tests {
                 None::<stream::Pending<()>>,
                 None,
                 ctl_rx,
+                super::LIVE_PAGE_DIFF_WAIT,
             )
             .await;
         });
@@ -6312,6 +6372,7 @@ mod tests {
                 None::<stream::Pending<()>>,
                 None,
                 ctl_rx,
+                super::LIVE_PAGE_DIFF_WAIT,
             )
             .await;
         });
@@ -6362,6 +6423,155 @@ mod tests {
         ));
     }
 
+    /// A `ForwardCtl::FlushAndEmit` still queued in `ctl` when the forwarder exits (on
+    /// room-leave racing a diff in the same tick, or on a watch channel closing) is
+    /// drained and emitted so `loading_older` never wedges.
+    #[tokio::test]
+    async fn queued_ctl_flush_and_emit_drains_on_every_forward_exit() {
+        use futures::stream;
+        use matrix_sdk_ui::eyeball_im::{Vector, VectorDiff};
+        use tokio::sync::mpsc::unbounded_channel;
+        use tokio::sync::watch;
+
+        // 1. Room left + diff + queued FlushAndEmit in the same tick.
+        let (diff_tx, diff_rx) = unbounded_channel::<Vec<VectorDiff<TestForwardItem>>>();
+        let (ctl_tx, ctl_rx) = unbounded_channel();
+        let (events_tx, mut events_rx) = crate::matrix::matrix_event_channel();
+        let (_ignored_tx, ignored_rx) = watch::channel(0u64);
+        let (_own_tx, own_rx) = watch::channel(0u64);
+
+        let hooks = TestForwardHooks::new(11);
+        let joined = Arc::clone(&hooks.joined);
+        let forwarder = tokio::spawn(async move {
+            let changes =
+                stream::unfold(
+                    diff_rx,
+                    |mut rx| async move { rx.recv().await.map(|v| (v, rx)) },
+                );
+            super::run_forward_loop(
+                hooks,
+                "!r:example.org".to_owned(),
+                events_tx,
+                Vector::new(),
+                changes,
+                stream::pending::<Vec<String>>(),
+                Some(Vec::<String>::new()),
+                || async { None },
+                ignored_rx,
+                own_rx,
+                None::<stream::Pending<()>>,
+                None,
+                ctl_rx,
+                Duration::from_secs(2),
+            )
+            .await;
+        });
+        let _ = tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        // Queue a FlushAndEmit, flip joined=false, and send a diff in the same tick so
+        // whichever select! arm runs first exits and MUST drain `ctl`.
+        joined.store(false, Ordering::Release);
+        ctl_tx
+            .send(super::ForwardCtl::FlushAndEmit {
+                event: crate::matrix::MatrixEvent::Paginated {
+                    generation: 11,
+                    reached_start: false,
+                },
+                wait_for_diff: None,
+            })
+            .unwrap();
+        diff_tx
+            .send(vec![VectorDiff::PushBack {
+                value: TestForwardItem::Event("$kicked".to_owned()),
+            }])
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), forwarder)
+            .await
+            .expect("forwarder must exit promptly after room leave")
+            .unwrap();
+        let mut saw_paginated = false;
+        while let Ok(ev) = events_rx.try_recv() {
+            if matches!(
+                ev,
+                crate::matrix::MatrixEvent::Paginated {
+                    generation: 11,
+                    reached_start: false,
+                }
+            ) {
+                saw_paginated = true;
+            }
+        }
+        assert!(
+            saw_paginated,
+            "queued FlushAndEmit must be drained even when diff arm sees !is_joined first"
+        );
+
+        // 2. Watch channel closes while a FlushAndEmit is queued in `ctl`.
+        let (_diff_tx2, diff_rx2) = unbounded_channel::<Vec<VectorDiff<TestForwardItem>>>();
+        let (ctl_tx2, ctl_rx2) = unbounded_channel();
+        let (events_tx2, mut events_rx2) = crate::matrix::matrix_event_channel();
+        let (ignored_tx2, ignored_rx2) = watch::channel(0u64);
+        let (_own_tx2, own_rx2) = watch::channel(0u64);
+        let forwarder2 = tokio::spawn(async move {
+            let changes = stream::unfold(diff_rx2, |mut rx| async move {
+                rx.recv().await.map(|v| (v, rx))
+            });
+            super::run_forward_loop(
+                TestForwardHooks::new(12),
+                "!r:example.org".to_owned(),
+                events_tx2,
+                Vector::new(),
+                changes,
+                stream::pending::<Vec<String>>(),
+                Some(Vec::<String>::new()),
+                || async { None },
+                ignored_rx2,
+                own_rx2,
+                None::<stream::Pending<()>>,
+                None,
+                ctl_rx2,
+                Duration::from_secs(2),
+            )
+            .await;
+        });
+        let _ = tokio::time::timeout(Duration::from_secs(1), events_rx2.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        ctl_tx2
+            .send(super::ForwardCtl::FlushAndEmit {
+                event: crate::matrix::MatrixEvent::Paginated {
+                    generation: 12,
+                    reached_start: true,
+                },
+                wait_for_diff: None,
+            })
+            .unwrap();
+        drop(ignored_tx2);
+        tokio::time::timeout(Duration::from_secs(1), forwarder2)
+            .await
+            .expect("forwarder must exit when ignored watch closes")
+            .unwrap();
+        let mut saw_paginated2 = false;
+        while let Ok(ev) = events_rx2.try_recv() {
+            if matches!(
+                ev,
+                crate::matrix::MatrixEvent::Paginated {
+                    generation: 12,
+                    reached_start: true,
+                }
+            ) {
+                saw_paginated2 = true;
+            }
+        }
+        assert!(
+            saw_paginated2,
+            "queued FlushAndEmit must be drained when ignored watch closes"
+        );
+    }
+
     /// `ignored.changed()` and `own_refresh.changed()` inside `run_forward_loop` both
     /// flush any held diff and emit a fresh `Timeline` snapshot.
     #[tokio::test]
@@ -6401,6 +6611,7 @@ mod tests {
                 None::<stream::Pending<()>>,
                 None,
                 ctl_rx,
+                super::LIVE_PAGE_DIFF_WAIT,
             )
             .await;
         });
@@ -6589,13 +6800,19 @@ mod tests {
             }
         ));
 
-        // 6. Non-panic pagination error reports `PaginateFailed` without setting `detached_start`.
+        // 6. Non-panic timeline error reports `PaginateFailed` without setting `detached_start`.
         let err_detached = Arc::new(AtomicBool::new(false));
         let (ev, fence) = super::paginate_back_with_fence(
             false,
             || true,
             || async { Some("$e1".to_owned()) },
-            || async { Err(super::PageError::Panicked { cleared: false }) },
+            || async {
+                Err(super::PageError::Timeline(
+                    matrix_sdk_ui::timeline::Error::PaginationError(
+                        matrix_sdk_ui::timeline::PaginationError::NotSupported,
+                    ),
+                ))
+            },
             Some(Arc::clone(&err_detached)),
             16,
         )
@@ -6606,6 +6823,33 @@ mod tests {
             ev,
             crate::matrix::MatrixEvent::PaginateFailed { generation: 16 }
         ));
+
+        // 7. Uncleared panic also reports `PaginateFailed` without setting `detached_start`.
+        let (ev, fence) = super::paginate_back_with_fence(
+            false,
+            || true,
+            || async { Some("$e1".to_owned()) },
+            || async { Err(super::PageError::Panicked { cleared: false }) },
+            Some(Arc::clone(&err_detached)),
+            17,
+        )
+        .await;
+        assert_eq!(fence, None);
+        assert!(!err_detached.load(Ordering::Acquire));
+        assert!(matches!(
+            ev,
+            crate::matrix::MatrixEvent::PaginateFailed { generation: 17 }
+        ));
+
+        // Privacy check: PageEffectFence Debug never prints event or transaction IDs.
+        let secret_fence = super::PageEffectFence {
+            before_first_event: Some("$secret-event-id:example.org".to_owned()),
+        };
+        let dbg = format!("{secret_fence:?}");
+        assert!(
+            !dbg.contains("secret-event-id"),
+            "PageEffectFence Debug must never leak event IDs: {dbg}"
+        );
     }
 
     /// A panic inside one parked cache-miss action reports `ActionFailed` for

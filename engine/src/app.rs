@@ -3754,10 +3754,15 @@ impl App {
                     form.busy = None;
                     form.browser_url = None;
                 }
+                Modal::Search(bar) => {
+                    if bar.digging > 0 {
+                        bar.digging = 0;
+                        bar.note = Some("connection restarted · Enter tries again");
+                    }
+                }
                 Modal::Emoji(_)
                 | Modal::Settings(_)
                 | Modal::Verify(_)
-                | Modal::Search(_)
                 | Modal::Palette(_)
                 | Modal::Menu(_)
                 | Modal::Keybinds(_)
@@ -6924,10 +6929,15 @@ impl App {
             }
             MatrixEvent::PaginateFailed { generation } => {
                 if generation == self.generation {
-                    let view = &mut self.timeline;
-                    view.loading_older = false;
-                    view.older_armed = false;
-                    view.auto_fill_failed = true;
+                    let was_loading = self.timeline.loading_older;
+                    self.timeline.loading_older = false;
+                    // Only poison auto-fill when a load was actually in flight; a late
+                    // refusal emitted during `SessionRestarting` backoff must not
+                    // disable auto-fill for the reconnected session.
+                    if was_loading {
+                        self.timeline.older_armed = false;
+                        self.timeline.auto_fill_failed = true;
+                    }
                     self.search_after_load_failed();
                     self.viewer_after_load_failed();
                 }

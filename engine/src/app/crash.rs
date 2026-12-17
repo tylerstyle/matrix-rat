@@ -2977,4 +2977,138 @@ mod tests {
             app.toast
         );
     }
+
+    /// Covers pagination and dig recovery across session restarts:
+    /// - a late `PaginateFailed` refused during `SessionRestarting` backoff does NOT
+    ///   poison `auto_fill_failed` after `LoggedIn`, while an active load failure does;
+    /// - `clear_in_flight_for_restart` resets `auto_fill_failed`, cancels active viewer
+    ///   dig (`viewer_loading_older() == false`), and stops find-bar dig with a clear note;
+    /// - `viewer_can_paginate_older()` is false while disconnected (`Restarting` / `Stopped`).
+    #[test]
+    fn restart_clears_auto_fill_viewer_and_search_dig_and_ignores_stale_paginate_failed() {
+        use crate::action::{Action, Pane};
+        use crate::config::Config;
+        use crate::images::testing::remote_image;
+        use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
+        use crate::matrix::{MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
+        use crate::modal::Modal;
+        use crate::model::{ItemRef, Message};
+
+        let key = |code: KeyCode| InputEvent::Key(KeyEvent::new(code, KeyModifiers::NONE));
+
+        let (handle, _cmds) = MatrixHandle::for_test();
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(handle),
+            crate::theme::ColorScheme::Dark,
+        );
+        app.screen = ratatui::layout::Rect::new(0, 0, 100, 30);
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        app.on_matrix(MatrixEvent::Rooms(vec![RoomSummary {
+            id: "!a:x".to_owned(),
+            name: "Room A".to_owned(),
+            category: RoomCategory::Room,
+            notifications: 0,
+            preview: None,
+            server_notifications: 0,
+            mention: false,
+            mentions: 0,
+            unread: false,
+            marked_unread: false,
+            avatar: None,
+            alias: None,
+            direct: false,
+            muted: false,
+            encrypted: true,
+            call_participants: 0,
+            lineage: Default::default(),
+        }]));
+        let generation = app.generation;
+        app.on_matrix(MatrixEvent::Timeline {
+            room_id: "!a:x".to_owned(),
+            generation,
+            messages: vec![Message {
+                id: "$img".to_owned(),
+                item: Some(ItemRef::Event("$img".to_owned())),
+                sender: "Alice".to_owned(),
+                body: "cat.png".to_owned(),
+                image: Some(remote_image("mxc://x/pic", Some((100, 100)))),
+                ..Message::default()
+            }],
+            reached_start: false,
+            detached: None,
+        });
+
+        // 1. Live viewer dig + PaginateFailed while loading -> sets auto_fill_failed;
+        // SessionRestarting clears both auto_fill_failed and viewer dig, and a late
+        // PaginateFailed with the same generation must NOT re-poison auto_fill_failed.
+        assert!(app.viewer_can_paginate_older());
+        app.perform(Action::Focus(Pane::Timeline));
+        app.timeline.selected = Some(0);
+        app.on_event(key(KeyCode::Char('o')));
+        app.on_event(key(KeyCode::Left));
+        assert!(app.viewer_loading_older());
+        assert!(app.timeline.loading_older);
+
+        // A real failure while loading DOES set auto_fill_failed.
+        app.on_matrix(MatrixEvent::PaginateFailed { generation });
+        assert!(app.timeline.auto_fill_failed);
+        assert!(!app.timeline.loading_older);
+
+        // Start a second dig, then hit SessionRestarting -> both clear; late PaginateFailed
+        // from backoff leaves auto_fill_failed == false through LoggedIn.
+        app.on_event(key(KeyCode::Left));
+        assert!(app.viewer_loading_older());
+        app.on_matrix(MatrixEvent::SessionRestarting);
+        assert!(!app.timeline.auto_fill_failed);
+        assert!(!app.timeline.loading_older);
+        assert!(!app.viewer_loading_older());
+        assert!(
+            !app.viewer_can_paginate_older(),
+            "viewer must not claim it can paginate during SessionRestarting"
+        );
+        app.on_matrix(MatrixEvent::PaginateFailed { generation });
+        assert!(
+            !app.timeline.auto_fill_failed,
+            "late PaginateFailed after SessionRestarting must not poison auto_fill_failed"
+        );
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        assert!(!app.timeline.auto_fill_failed);
+        app.on_event(key(KeyCode::Esc));
+
+        // 2. Find-bar dig in progress when SessionRestarting arrives -> digging cleared
+        // with a clear restart note instead of staying stuck on "looking in older messages…".
+        app.perform(Action::Search);
+        if let Some(Modal::Search(bar)) = &mut app.modal {
+            bar.query.insert("needle");
+        }
+        app.on_event(key(KeyCode::Enter));
+        if let Some(Modal::Search(bar)) = &app.modal {
+            assert!(bar.digging > 0, "find bar should start digging while live");
+        } else {
+            panic!("expected Search modal");
+        }
+        app.on_matrix(MatrixEvent::SessionRestarting);
+        if let Some(Modal::Search(bar)) = &app.modal {
+            assert_eq!(bar.digging, 0, "restart must clear active find-bar dig");
+            assert_eq!(
+                bar.note,
+                Some("connection restarted · Enter tries again"),
+                "restart must tell the user Enter tries again"
+            );
+        } else {
+            panic!("expected Search modal");
+        }
+        app.modal = None;
+
+        // 3. Stopped worker also disables viewer_can_paginate_older().
+        app.on_worker_crashed(false);
+        assert!(!app.viewer_can_paginate_older());
+    }
 }

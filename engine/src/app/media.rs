@@ -227,7 +227,7 @@ impl App {
     }
 
     /// Whether the active room or open thread can ask the worker for older messages.
-    fn viewer_can_paginate_older(&self) -> bool {
+    pub(super) fn viewer_can_paginate_older(&self) -> bool {
         self.worker_live()
             && !self.timeline.reached_start
             && self.room().is_some_and(|room| !room.is_pending())
