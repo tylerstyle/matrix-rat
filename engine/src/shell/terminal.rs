@@ -2124,6 +2124,80 @@ mod tests {
         assert_eq!(said, ["typed a moment ago", "shutdown"]);
     }
 
+    /// The same for files sent with a caption a moment before quitting: the caption is
+    /// the stored draft until the send queue holds them, and their answer is waited for.
+    /// Before, only a message's was: the caption of files sent just before quitting came
+    /// back at the next start, although it was sent.
+    #[tokio::test]
+    async fn quitting_waits_briefly_for_the_answer_to_files_just_sent() {
+        use std::time::Duration;
+
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+        use crate::action::{Action, Pane};
+        use crate::app::App;
+        use crate::config::Config;
+        use crate::files::{Picked, Source};
+        use crate::matrix::{MatrixCmd, MatrixEvent, MatrixHandle};
+        use crate::model::{Room, RoomKind};
+        use crate::probes::TestProbes;
+        use crate::theme::ColorScheme;
+
+        let (handle, mut commands) = MatrixHandle::for_test();
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(TestProbes::default()),
+            Some(handle),
+            ColorScheme::Dark,
+        );
+        app.rooms = vec![Room::new("!a", "Alpha", RoomKind::Room)];
+        app.active = 0;
+        app.perform(Action::Focus(Pane::Composer));
+        app.on_files(vec![Picked::Read(Source::Bytes {
+            name: "notes.txt".to_owned(),
+            mime: String::new(),
+            data: b"notes".as_slice().into(),
+            video: None,
+            small: None,
+        })]);
+        app.composer.insert("the notes");
+        super::apply_input_batch(
+            vec![Event::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+            ))],
+            &mut std::collections::VecDeque::new(),
+            &mut app,
+        );
+        let mut send = None;
+        let mut saved = Vec::new();
+        while let Ok(command) = commands.try_recv() {
+            match command {
+                MatrixCmd::SendFiles { send: number, .. } => send = Some(number),
+                MatrixCmd::SaveDraft { text, .. } => saved.push(text),
+                _ => {}
+            }
+        }
+        assert_eq!(saved, ["the notes"]);
+        assert!(app.texts_out());
+        let (worker, mut events) = tokio::sync::mpsc::unbounded_channel();
+        worker
+            .send(MatrixEvent::FilesSent(send.expect("the files")))
+            .unwrap();
+        let mut held = super::external_editor::HeldEvents::default();
+        super::wait_for_text_answers(&mut app, &mut held, &mut events, Duration::from_secs(5))
+            .await;
+        assert!(!app.texts_out());
+        let cleared: Vec<String> = std::iter::from_fn(|| commands.try_recv().ok())
+            .filter_map(|command| match command {
+                MatrixCmd::SaveDraft { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cleared, [String::new()]);
+    }
+
     /// At quit: the answer to a message sent a moment ago is waited for, so that
     /// the draft it emptied is removed once the send queue holds it (it would come back
     /// at the next start); with no answer, quitting goes on after the wait, and the

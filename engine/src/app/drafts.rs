@@ -149,10 +149,14 @@ impl Drafts {
         self.sends
     }
 
-    /// A message handed to the worker has not been answered yet: leaving now could lose
-    /// it.
+    /// A message, or files with a caption, handed to the worker and not answered yet:
+    /// leaving now could lose the text, or bring it back at the next start although it
+    /// was sent. (The caption of a big upload waits for the upload, which a page closed
+    /// ends anyway.)
     pub(crate) fn texts_out(&self) -> bool {
-        self.handed.keys().any(|hand| matches!(hand, Hand::Text(_)))
+        self.handed
+            .keys()
+            .any(|hand| matches!(hand, Hand::Text(_) | Hand::Files(_)))
     }
 
     /// The text of the sends from `scope` that are out, which the store is to keep
