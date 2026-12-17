@@ -485,6 +485,17 @@ pub async fn close(paths: &Paths, active: ActiveSession) {
     }
 }
 
+/// Lets a client go whose session does not go on after its stores opened (a step after
+/// that failed): its stores are closed first, as at a session's end ([`close_stores`]).
+/// The SDK's own tasks may still hold it (once the session was restored, its
+/// encryption setup asks the server), and what comes next deletes or opens the stores
+/// at once: a logout from the login screen, a try again.
+async fn let_go(client: Client, paths: &Paths) {
+    if !close_stores(client, &paths.store_dir()).await {
+        tracing::warn!("the stores of a session that did not start were still open");
+    }
+}
+
 /// Opens the saved session's stores. If they do not open, the caches are set aside
 /// (never deleted) and the stores tried once more: a damaged cache is no reason to log
 /// in again. Whether they were set aside; the error of the first try if the second
@@ -1238,6 +1249,7 @@ pub async fn restore_with<K: KeyringBackend>(
         SavedAuth::Reauth { .. } | SavedAuth::Ended { .. } => unreachable!("handled above"),
     };
     if let Err(err) = client.restore_session(session).await {
+        let_go(client, paths).await;
         return RestoreOutcome::Blocked(Blocked::new(
             Hold::Unreadable,
             format!("Could not restore your session: {err:#}. Your local store was kept intact."),
@@ -1437,21 +1449,28 @@ async fn commit_fresh_session<K: KeyringBackend>(
     let result: Result<ActiveSession> = async {
         let client =
             offline_client(paths, &homeserver, &new_passphrase, options.back_pagination).await?;
-        client.restore_session(auth_session).await?;
-        let saved = Saved {
-            homeserver,
-            passphrase: file_passphrase,
-            soft_logout: false,
-            auth,
-            keyring_profile: None,
-        };
-        let files = paths.clone();
-        on_disk(move |disk| -> Result<()> {
-            write_saved(disk, &files.session_file(), &saved)?;
-            mark_format(disk, &files);
-            Ok(())
-        })
-        .await?;
+        let started: Result<()> = async {
+            client.restore_session(auth_session).await?;
+            let saved = Saved {
+                homeserver,
+                passphrase: file_passphrase,
+                soft_logout: false,
+                auth,
+                keyring_profile: None,
+            };
+            let files = paths.clone();
+            on_disk(move |disk| -> Result<()> {
+                write_saved(disk, &files.session_file(), &saved)?;
+                mark_format(disk, &files);
+                Ok(())
+            })
+            .await
+        }
+        .await;
+        if let Err(err) = started {
+            let_go(client, paths).await;
+            return Err(err);
+        }
         Ok(ActiveSession {
             client,
             passphrase: new_passphrase,
@@ -1521,22 +1540,29 @@ async fn commit_preserved_reauth<K: KeyringBackend>(
         options.back_pagination,
     )
     .await?;
-    client.restore_session(auth_session).await?;
-    super::search::prune_stale_search_indexes(&client, &paths.search_dir()).await;
-    let saved = Saved {
-        homeserver,
-        passphrase: file_passphrase,
-        soft_logout: false,
-        auth,
-        keyring_profile: kept_profile.clone().filter(|_| in_keyring),
-    };
-    let files = paths.clone();
-    on_disk(move |disk| -> Result<()> {
-        write_saved(disk, &files.session_file(), &saved)?;
-        mark_format(disk, &files);
-        Ok(())
-    })
-    .await?;
+    let started: Result<()> = async {
+        client.restore_session(auth_session).await?;
+        super::search::prune_stale_search_indexes(&client, &paths.search_dir()).await;
+        let saved = Saved {
+            homeserver,
+            passphrase: file_passphrase,
+            soft_logout: false,
+            auth,
+            keyring_profile: kept_profile.clone().filter(|_| in_keyring),
+        };
+        let files = paths.clone();
+        on_disk(move |disk| -> Result<()> {
+            write_saved(disk, &files.session_file(), &saved)?;
+            mark_format(disk, &files);
+            Ok(())
+        })
+        .await
+    }
+    .await;
+    if let Err(err) = started {
+        let_go(client, paths).await;
+        return Err(err);
+    }
 
     if was_in_keyring && !in_keyring {
         let _ = keyring.delete(&key).await;
@@ -3304,6 +3330,113 @@ mod tests {
                 damage
             );
         }
+        let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
+    }
+
+    /// Said by a test that tells which files are open by `/proc`, where there is none.
+    fn no_proc() {
+        eprintln!("skipped: without /proc what is open cannot be told");
+    }
+
+    /// A login whose session cannot be saved (a folder where its file goes) stops with
+    /// its stores closed ([`let_go`]): the SDK's own tasks still hold the client then
+    /// (its encryption setup asks the server), and the logout the login screen offers
+    /// deletes the stores at once.
+    #[tokio::test]
+    async fn a_login_that_cannot_save_its_session_leaves_its_stores_closed() {
+        let paths = temp_paths("unsaved-login");
+        let keyring = TestKeyring::default();
+        let options = WorkerOptions::agent(SecretStoreMode::File);
+        std::fs::create_dir_all(paths.session_file().join("in-the-way")).unwrap();
+        let err = commit_fresh_session(&paths, logged_in("DEV1").await, &options, &keyring)
+            .await
+            .err()
+            .expect("the login stops");
+        // At the last step, with the stores open.
+        assert!(format!("{err:#}").starts_with("could not write"), "{err:#}");
+        assert!(paths.store_dir().is_dir());
+        let Some(open) = store_open(&paths).await else {
+            return no_proc();
+        };
+        assert!(!open, "a file of the store stayed open");
+        std::fs::remove_dir_all(paths.session_file()).unwrap();
+        clear_with(&paths, Some(&logged_in_target("DEV1")), &keyring).await;
+        assert!(!paths.store_dir().exists());
+        let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
+    }
+
+    /// The same for a login again that keeps its store: its session file cannot be
+    /// written (the folder takes no new file), and the login again stops with the
+    /// store closed.
+    #[tokio::test]
+    async fn a_login_again_that_cannot_save_its_session_leaves_its_stores_closed() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: `geteuid()` is always safe to call.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipped: as root every folder takes new files");
+            return;
+        }
+        let paths = temp_paths("unsaved-login-again");
+        let keyring = TestKeyring::default();
+        let options = WorkerOptions::agent(SecretStoreMode::File);
+        let first = commit_fresh_session(&paths, logged_in("DEV1").await, &options, &keyring)
+            .await
+            .unwrap();
+        let passphrase = first.passphrase.clone();
+        end(&paths, first).await;
+        // Everything but the session file can be written.
+        std::fs::create_dir_all(paths.search_dir()).unwrap();
+        let mode = |mode: u32| {
+            std::fs::set_permissions(&paths.data_dir, std::fs::Permissions::from_mode(mode))
+        };
+        mode(0o500).unwrap();
+        let again = commit_preserved_reauth(
+            &paths,
+            logged_in("DEV1").await,
+            &passphrase,
+            false,
+            None,
+            &options,
+            &keyring,
+        )
+        .await;
+        mode(0o700).unwrap();
+        let err = again.err().expect("the login again stops");
+        assert!(format!("{err:#}").starts_with("could not write"), "{err:#}");
+        let Some(open) = store_open(&paths).await else {
+            return no_proc();
+        };
+        assert!(!open, "a file of the store stayed open");
+        clear_with(&paths, Some(&logged_in_target("DEV1")), &keyring).await;
+        assert!(!paths.store_dir().exists());
+        let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
+    }
+
+    /// A start whose session does not restore over its store (the session file names
+    /// another device than the store's keys) waits with the store closed.
+    #[tokio::test]
+    async fn a_start_whose_session_does_not_restore_leaves_its_stores_closed() {
+        let paths = temp_paths("unrestored");
+        let keyring = TestKeyring::default();
+        let options = WorkerOptions::agent(SecretStoreMode::File);
+        let first = commit_fresh_session(&paths, logged_in("DEV1").await, &options, &keyring)
+            .await
+            .unwrap();
+        end(&paths, first).await;
+        let saved = std::fs::read_to_string(paths.session_file()).unwrap();
+        assert!(saved.contains("\"DEV1\""));
+        std::fs::write(paths.session_file(), saved.replace("\"DEV1\"", "\"DEV9\"")).unwrap();
+        let RestoreOutcome::Blocked(Blocked { hold, reason }) =
+            restore_with(&paths, &options, &keyring).await
+        else {
+            panic!("a session of another device restores over the store");
+        };
+        assert_eq!(hold, Hold::Unreadable);
+        assert!(reason.starts_with("Could not restore your session"));
+        let Some(open) = store_open(&paths).await else {
+            return no_proc();
+        };
+        assert!(!open, "a file of the store stayed open");
         let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
     }
 
