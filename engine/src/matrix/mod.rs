@@ -2516,8 +2516,11 @@ impl Worker {
                     // The restore registers its `Client` in the slot as soon as it is
                     // built, so the drop fence sees it even if what follows fails.
                     #[cfg(not(target_family = "wasm"))]
-                    let restoring =
-                        session::restore_tracked(&self.paths, &self.options, Some(&self.client_slot));
+                    let restoring = session::restore_tracked(
+                        &self.paths,
+                        &self.options,
+                        Some(&self.client_slot),
+                    );
                     #[cfg(target_family = "wasm")]
                     let restoring = session::restore(&self.paths, &self.options);
                     let restored = tokio::select! {
@@ -2741,7 +2744,6 @@ impl Worker {
                 // SQLite/IndexedDB stores while a stuck `SyncService` task still holds a
                 // strong clone.
                 let weak_client = active.client.downgrade();
-
                 tracing::error!(why = %crate::logsafe::kind_any(&err), "session failed");
                 self.emit(MatrixEvent::SessionRestarting);
                 self.emit(MatrixEvent::Error(format!("{err:#}")));
@@ -4094,7 +4096,8 @@ impl Worker {
                                 let sync = sync.clone();
                                 let client = client.clone();
                                 sync_ops.enqueue(async move {
-                                    if rt::timeout(SYNC_START_TIMEOUT, sync.start()).await.is_err() {
+                                    if rt::timeout(SYNC_START_TIMEOUT, sync.start()).await.is_err()
+                                    {
                                         tracing::warn!("sync.start timed out during nudge");
                                     }
                                     let _ = rt::timeout(
@@ -4177,9 +4180,13 @@ impl Worker {
                         let client = client.clone();
                         let events = self.events.clone();
                         while session_tasks.try_join_next().is_some() {}
-                        session_tasks.spawn(run_guarded_report_content(events.clone(), async move {
-                            safety::report_content(client, events, room_id, event_id, reason).await;
-                        }));
+                        session_tasks.spawn(run_guarded_report_content(
+                            events.clone(),
+                            async move {
+                                safety::report_content(client, events, room_id, event_id, reason)
+                                    .await;
+                            },
+                        ));
                     }
                     Some(MatrixCmd::SearchUsers { generation, query }) => {
                         user_searcher.start(generation, query);

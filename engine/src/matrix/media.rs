@@ -807,9 +807,7 @@ impl Media {
                                         );
                                         match rt::timeout(AUDIO_TIMEOUT, work).await {
                                             Ok(result) => result.map(Fetched::Bytes),
-                                            Err(_) => {
-                                                Err("the download took too long".to_owned())
-                                            }
+                                            Err(_) => Err("the download took too long".to_owned()),
                                         }
                                     }
                                 }
