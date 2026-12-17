@@ -990,10 +990,15 @@ impl App {
         }
         // After the files are back: a pasted picture among them stays.
         self.sweep_attachments();
+        // How many wait, not how many went: one before `from` that could not be sent
+        // was reported on its own, and did not go either.
+        let waiting = count.saturating_sub(from);
         if back {
-            self.show_toast(format!(
-                "{reason}: {from} of {count} files went, the others wait to be sent again"
-            ));
+            self.show_toast(if waiting == 1 {
+                format!("{reason}: 1 of {count} files waits to be sent again")
+            } else {
+                format!("{reason}: {waiting} of {count} files wait to be sent again")
+            });
         }
     }
 }
@@ -1752,7 +1757,8 @@ mod tests {
 
     /// A send stopped after its first file was in the send queue: the files after it
     /// wait in the composer again, the caption (gone with the first) does not come
-    /// back, and the user is told how many went.
+    /// back, and the user is told how many wait. Not how many went: one between that
+    /// could not be sent did not (it was reported on its own), and was counted.
     #[test]
     fn files_not_reached_when_a_send_stopped_come_back() {
         let scratch = Scratch::new("app-partly");
@@ -1776,12 +1782,31 @@ mod tests {
             from: 1,
             reason: "The connection stopped before it was sent".to_owned(),
         });
-        assert_eq!(paths(&app), [two, three]);
+        assert_eq!(paths(&app), [two.clone(), three.clone()]);
         assert_eq!(app.composer.text(), "");
         assert_eq!(
             toast(&app),
-            "The connection stopped before it was sent: 1 of 3 files went, the others wait \
-             to be sent again"
+            "The connection stopped before it was sent: 2 of 3 files wait to be sent again"
+        );
+
+        // Stopped at the third, the second could not be sent: one went, one waits.
+        app.attach.pending.clear();
+        app.on_event(InputEvent::Paste(format!(
+            "{}\n{}\n{}",
+            one.display(),
+            two.display(),
+            three.display()
+        )));
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(sent(&mut commands).len(), 1);
+        app.on_matrix(MatrixEvent::FilesPartlySent {
+            send: app.attach.last_send(),
+            from: 2,
+            reason: "The connection stopped before it was sent".to_owned(),
+        });
+        assert_eq!(
+            toast(&app),
+            "The connection stopped before it was sent: 1 of 3 files waits to be sent again"
         );
     }
 
