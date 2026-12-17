@@ -7226,7 +7226,10 @@ if (sessionUrl && part("session")) {
     const barRooms = [];
     let jumpedFirst = false;
     let jumpedSecond = false;
-    let noMentionsBefore = false;
+    let monSawOne = false;
+    let readMs = 0;
+    let oneMs = 0;
+    let atOne = "";
     try {
       // Ensure Test Lounge is open so created rooms stay unread in background.
       await page.key("k", "KeyK", 75, 2);
@@ -7252,7 +7255,9 @@ if (sessionUrl && part("session")) {
       // is reached by one of them and some other room before the second one is there.
       // The test homeserver's admin room, which alice (its first user) cannot leave, gets
       // an `@room` notice from the server whenever a test reports an event. So her rooms
-      // are marked read first, and the app is waited for until it counts no mentions.
+      // are marked read first; then the first room is made, and its mention is waited for
+      // alone before the second room is made: any other room still counted fails it there.
+      const readFrom = Date.now();
       const joinedBefore = await hsCall("GET", "/_matrix/client/v3/joined_rooms", currentToken);
       for (const rid of joinedBefore.json?.joined_rooms ?? []) {
         const room = encodeURIComponent(rid);
@@ -7265,36 +7270,51 @@ if (sessionUrl && part("session")) {
           });
         }
       }
-      noMentionsBefore = await page.waitFor(
-        (t) => !/@\d+ in \d+ rooms?/.test(t.split("\n").at(-1) ?? ""),
-        "live monitor counts no mentions before the bar rooms are made",
-        30000,
-      );
+      readMs = Date.now() - readFrom;
 
-      for (const name of ["Mention Bar One", "Mention Bar Two"]) {
+      const makeBarRoom = async (name) => {
         const res = await hsCall("POST", "/_matrix/client/v3/createRoom", currentToken, {
           name,
           preset: "public_chat",
           invite: bobUserId ? [bobUserId] : [],
         });
         const rid = res.json?.room_id;
-        if (rid) {
-          barRooms.push(rid);
-          if (bobToken) {
-            await hsCall("POST", `/_matrix/client/v3/join/${encodeURIComponent(rid)}`, bobToken, {});
-            await hsCall(
-              "PUT",
-              `/_matrix/client/v3/rooms/${encodeURIComponent(rid)}/send/m.room.message/smoke-bar-${Date.now()}-${barRooms.length}`,
-              bobToken,
-              {
-                msgtype: "m.text",
-                body: `${aliceUserId || "@alice"} ping ${name}`,
-                "m.mentions": aliceUserId ? { user_ids: [aliceUserId] } : {},
-              },
-            );
-          }
+        if (!rid) return;
+        barRooms.push(rid);
+        if (bobToken) {
+          await hsCall("POST", `/_matrix/client/v3/join/${encodeURIComponent(rid)}`, bobToken, {});
+          await hsCall(
+            "PUT",
+            `/_matrix/client/v3/rooms/${encodeURIComponent(rid)}/send/m.room.message/smoke-bar-${Date.now()}-${barRooms.length}`,
+            bobToken,
+            {
+              msgtype: "m.text",
+              body: `${aliceUserId || "@alice"} ping ${name}`,
+              "m.mentions": aliceUserId ? { user_ids: [aliceUserId] } : {},
+            },
+          );
         }
-      }
+      };
+      // The rows of the room list (the left pane) that show a count, and the status line.
+      const counted = (t) => {
+        const lines = t.split("\n");
+        const rows = lines.filter((line) => /^[│┃][^│┃]*\s\d+\+?\s*[│┃]/.test(line));
+        return [(lines.at(-1) ?? "").trim(), ...rows.map((line) => (line.split(/[│┃]/)[1] ?? "").trim())];
+      };
+
+      await makeBarRoom("Mention Bar One");
+      // The first room's mention alone: the status line counts one mention in one room while
+      // that room's row in the room list shows its count. The row's count and the room's
+      // mentions come with the same room summary, so the one mention counted is that room's
+      // (another room's mention, counted before the first room is there, does not pass).
+      const oneFrom = Date.now();
+      monSawOne = await page.waitFor((t) => {
+        const [bot, ...rows] = counted(t);
+        return bot.includes("@1 in 1 room") && rows.some((row) => row.startsWith("Mention B"));
+      }, "live monitor @1 in 1 room, Mention Bar One's", 30000);
+      oneMs = Date.now() - oneFrom;
+      if (!monSawOne) atOne = `, at @1=${JSON.stringify(counted(await page.text()))}`;
+      await makeBarRoom("Mention Bar Two");
 
       const monSawTwo = await page.waitFor(
         (t) => (t.split("\n").at(-1) ?? "").includes("@2 in 2 rooms"),
@@ -7339,8 +7359,8 @@ if (sessionUrl && part("session")) {
       const after = jumpedFirst && jumpedSecond ? ""
         : `, after first=${JSON.stringify(shown(afterFirst))}, after second=${JSON.stringify(shown(await page.text()))}`;
       ok("live session @2 across 2 rooms: monitor shows @2 in 2 rooms, phone shows centered @2 + ‹ Rooms and taps through both",
-        noMentionsBefore && monSawTwo && phoneSawTwo && tapTwo.landed && jumpedFirst && tapOne.landed && jumpedSecond,
-        `noneBefore=${noMentionsBefore}, mon=${monSawTwo}, phone=${phoneSawTwo}, bot=${JSON.stringify(phoneBot)}, tapped=${tapTwo.landed}/${tapOne.landed}, ` +
+        monSawOne && monSawTwo && phoneSawTwo && tapTwo.landed && jumpedFirst && tapOne.landed && jumpedSecond,
+        `one=${monSawOne} (marked read in ${readMs} ms, @1 seen after ${oneMs} ms)${atOne}, mon=${monSawTwo}, phone=${phoneSawTwo}, bot=${JSON.stringify(phoneBot)}, tapped=${tapTwo.landed}/${tapOne.landed}, ` +
         `first=${jumpedFirst}, second=${jumpedSecond}${after}`);
     } finally {
       // Wait for the browser's mark-read sequence (m.read -> m.fully_read) on the rooms we
