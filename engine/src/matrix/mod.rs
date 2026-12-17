@@ -2320,9 +2320,10 @@ const SUPERVISOR_CLOSE_MOST: Duration = session::CLOSE_MOST.saturating_add(Durat
 
 /// Awaits the inner worker task and, if it panicked, records the crash note and emits
 /// [`MatrixEvent::WorkerCrashed`] after the worker (and its `Client`/SQLite stores) has
-/// already finished unwinding (`A4-1`), and `stores_closed` (the wait until the files
-/// of the session's stores are closed, `true` once they are) has ended, or its bound
-/// has passed. A clean `Ok(())` exit closes the channel silently.
+/// already finished unwinding (`A4-1`), `stores_closed` (the wait until the files of
+/// the session's stores are closed, `true` once they are) has ended, and every answer
+/// owed on `events` was given, or their bound has passed. A clean `Ok(())` exit closes
+/// the channel silently.
 #[cfg(not(target_family = "wasm"))]
 async fn supervise_spawned_worker(
     inner: rt::JoinHandle<()>,
@@ -2341,17 +2342,32 @@ async fn supervise_spawned_worker(
             // session does before its stores are touched again (`session::close`). The
             // wait checks its deadline only between looks, and a look at a folder on a
             // mount that does not answer never returns: the crash is told regardless.
-            if !rt::timeout(SUPERVISOR_CLOSE_MOST, stores_closed)
-                .await
-                .unwrap_or(false)
-            {
+            // So it is once the work the unwind stopped has answered what it owed (the
+            // runtime drops the tasks it aborted a moment later): the app gives back what
+            // was not sent then, and reads no answer of this worker after.
+            let (closed, given) = futures::join!(
+                rt::timeout(SUPERVISOR_CLOSE_MOST, stores_closed),
+                rt::timeout(SUPERVISOR_CLOSE_MOST, until_answers_given(&events)),
+            );
+            if !closed.unwrap_or(false) {
                 tracing::warn!("the stores of a session that crashed were still open");
+            }
+            if given.is_err() {
+                tracing::warn!("work of a session that crashed had not answered yet");
             }
             let _ = events.send(MatrixEvent::WorkerCrashed);
         }
         Err(_) => {}
     }
     drop(events);
+}
+
+/// Waits until every answer owed on `events` was given ([`Owed`]).
+#[cfg(not(target_family = "wasm"))]
+async fn until_answers_given(events: &crate::matrix::MatrixEventTx) {
+    while events.answers_owed() > 0 {
+        rt::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 /// The browser's, right after the login screen was asked for: what a login by the
@@ -5293,7 +5309,8 @@ async fn send_what_waited(client: &Client) {
 /// work ends without it (the session stopped it, or it was dropped), the one it was
 /// made with. So a message or a file whose task is stopped half-way is still answered
 /// as not sent, and its text goes back to its conversation instead of waiting for an
-/// answer that never comes.
+/// answer that never comes. The channel counts the answers owed, so that a crash is
+/// told only after those of the work it stopped ([`MatrixEventTx::answers_owed`]).
 struct Owed {
     events: crate::matrix::MatrixEventTx,
     owed: Option<MatrixEvent>,
@@ -5301,6 +5318,7 @@ struct Owed {
 
 impl Owed {
     fn new(events: crate::matrix::MatrixEventTx, if_stopped: MatrixEvent) -> Self {
+        events.answer_owed();
         Self {
             events,
             owed: Some(if_stopped),
@@ -5323,6 +5341,7 @@ impl Drop for Owed {
         if let Some(answer) = self.owed.take() {
             let _ = self.events.send(answer);
         }
+        self.events.answer_given();
     }
 }
 
@@ -10293,6 +10312,48 @@ mod tests {
         assert!(
             events_rx.recv().await.is_none(),
             "clean exit must close events without WorkerCrashed"
+        );
+    }
+
+    /// The work a crash stops answers what it owed as the runtime drops it, a moment
+    /// after the unwind: the crash is told only after those answers, as the app reads no
+    /// answer of this worker after it. Before, a send stopped part-way could answer after
+    /// the crash was told, and the files and caption that went were given back too.
+    #[tokio::test]
+    async fn a_crash_is_told_after_the_answers_of_the_work_it_stopped() {
+        let (events_tx, mut events_rx) = crate::matrix::matrix_event_channel();
+        let owed = Owed::new(
+            events_tx.clone(),
+            MatrixEvent::TextNotSent {
+                send: 3,
+                reason: STOPPED.to_owned(),
+            },
+        );
+        let worker_events = events_tx.clone();
+        let inner = rt::spawn(async move {
+            let _hold = worker_events;
+            panic!("synthetic worker panic");
+        });
+        // Dropped well after the unwind.
+        let late = rt::spawn(async move {
+            rt::sleep(Duration::from_millis(300)).await;
+            drop(owed);
+        });
+        supervise_spawned_worker(inner, events_tx, async { true }, || {}).await;
+        late.await.unwrap();
+        let mut told = Vec::new();
+        while let Some(event) = events_rx.recv().await {
+            told.push(event);
+        }
+        assert!(
+            matches!(
+                told.as_slice(),
+                [
+                    MatrixEvent::TextNotSent { send: 3, .. },
+                    MatrixEvent::WorkerCrashed
+                ]
+            ),
+            "{told:?}"
         );
     }
 

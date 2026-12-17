@@ -10,6 +10,7 @@
 //! payloads are freed outside the mutex lock, and sending never blocks or deadlocks the
 //! worker.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
@@ -28,6 +29,8 @@ struct Inner {
 
 struct Shared {
     inner: Mutex<Inner>,
+    /// Answers that work under way owes and has not given yet (the worker's `Owed`).
+    owed: AtomicUsize,
 }
 
 /// Sender half of the coalescing worker-to-UI [`MatrixEvent`] channel.
@@ -49,6 +52,7 @@ pub fn matrix_event_channel() -> (MatrixEventTx, MatrixEventRx) {
             closed: false,
             waker: None,
         }),
+        owed: AtomicUsize::new(0),
     });
     (
         MatrixEventTx {
@@ -114,6 +118,27 @@ impl MatrixEventTx {
     #[cfg(test)]
     pub fn is_closed(&self) -> bool {
         lock_or_recover(&self.shared.inner).closed
+    }
+
+    /// Counts one more answer owed by work under way, until [`Self::answer_given`].
+    pub(crate) fn answer_owed(&self) {
+        self.shared.owed.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// An answer owed was given (or its work let it go).
+    pub(crate) fn answer_given(&self) {
+        let _ = self
+            .shared
+            .owed
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |owed| {
+                owed.checked_sub(1)
+            });
+    }
+
+    /// How many answers owed are not given yet (for the crash's supervisor).
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn answers_owed(&self) -> usize {
+        self.shared.owed.load(Ordering::SeqCst)
     }
 }
 
