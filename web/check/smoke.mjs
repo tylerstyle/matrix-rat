@@ -7226,6 +7226,7 @@ if (sessionUrl && part("session")) {
     const barRooms = [];
     let jumpedFirst = false;
     let jumpedSecond = false;
+    let noMentionsBefore = false;
     try {
       // Ensure Test Lounge is open so created rooms stay unread in background.
       await page.key("k", "KeyK", 75, 2);
@@ -7246,6 +7247,29 @@ if (sessionUrl && part("session")) {
       bobToken = bobLogin.json?.access_token ?? "";
       const bobUserId = bobLogin.json?.user_id ?? "";
       if (bobToken) secret(bobToken);
+
+      // The two rooms made below have to be the only ones with mentions, or `@2 in 2 rooms`
+      // is reached by one of them and some other room before the second one is there.
+      // The test homeserver's admin room, which alice (its first user) cannot leave, gets
+      // an `@room` notice from the server whenever a test reports an event. So her rooms
+      // are marked read first, and the app is waited for until it counts no mentions.
+      const joinedBefore = await hsCall("GET", "/_matrix/client/v3/joined_rooms", currentToken);
+      for (const rid of joinedBefore.json?.joined_rooms ?? []) {
+        const room = encodeURIComponent(rid);
+        const last = await hsCall("GET", `/_matrix/client/v3/rooms/${room}/messages?dir=b&limit=1`, currentToken);
+        const eventId = last.json?.chunk?.[0]?.event_id;
+        if (eventId) {
+          await hsCall("POST", `/_matrix/client/v3/rooms/${room}/read_markers`, currentToken, {
+            "m.fully_read": eventId,
+            "m.read": eventId,
+          });
+        }
+      }
+      noMentionsBefore = await page.waitFor(
+        (t) => !/@\d+ in \d+ rooms?/.test(t.split("\n").at(-1) ?? ""),
+        "live monitor counts no mentions before the bar rooms are made",
+        30000,
+      );
 
       for (const name of ["Mention Bar One", "Mention Bar Two"]) {
         const res = await hsCall("POST", "/_matrix/client/v3/createRoom", currentToken, {
@@ -7315,8 +7339,8 @@ if (sessionUrl && part("session")) {
       const after = jumpedFirst && jumpedSecond ? ""
         : `, after first=${JSON.stringify(shown(afterFirst))}, after second=${JSON.stringify(shown(await page.text()))}`;
       ok("live session @2 across 2 rooms: monitor shows @2 in 2 rooms, phone shows centered @2 + ‹ Rooms and taps through both",
-        monSawTwo && phoneSawTwo && tapTwo.landed && jumpedFirst && tapOne.landed && jumpedSecond,
-        `mon=${monSawTwo}, phone=${phoneSawTwo}, bot=${JSON.stringify(phoneBot)}, tapped=${tapTwo.landed}/${tapOne.landed}, ` +
+        noMentionsBefore && monSawTwo && phoneSawTwo && tapTwo.landed && jumpedFirst && tapOne.landed && jumpedSecond,
+        `noneBefore=${noMentionsBefore}, mon=${monSawTwo}, phone=${phoneSawTwo}, bot=${JSON.stringify(phoneBot)}, tapped=${tapTwo.landed}/${tapOne.landed}, ` +
         `first=${jumpedFirst}, second=${jumpedSecond}${after}`);
     } finally {
       // Wait for the browser's mark-read sequence (m.read -> m.fully_read) on the rooms we
