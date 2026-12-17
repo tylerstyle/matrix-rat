@@ -162,6 +162,8 @@ pub(crate) struct BigUploads {
     interrupted_more: usize,
     /// Files that waited behind a big upload and went to the worker: the numbers they
     /// are noted under, by send, until it answers (`App::on_big_upload_send_finished`).
+    /// The worker forgets those notes itself; these stay kept on resume until then
+    /// (`App::renote_big_uploads`).
     dispatched: HashMap<u64, Vec<u64>>,
     /// The uploads a page cut off were told of in this session: the worker is told so
     /// again on every resume (`App::renote_big_uploads`), as it may have dropped the word.
@@ -195,15 +197,17 @@ impl BigUploads {
         self.told = false;
     }
 
-    /// The files of `send` went to the worker: their notes as waiting stay until it
-    /// answers.
-    pub(super) fn noted_until_answered(&mut self, send: &DeferredSend) {
-        let noted = send
+    /// The files of `send` go to the worker: the numbers of their notes as waiting, in
+    /// their order, which the worker forgets as each goes on (`MatrixCmd::SendFiles`'s
+    /// `noted`). Until it answers they are kept on resume.
+    pub(super) fn noted_until_answered(&mut self, send: &DeferredSend) -> Vec<u64> {
+        let noted: Vec<u64> = send
             .files
             .iter()
             .map(|file| WAITING_FILE + file.id)
             .collect();
-        self.dispatched.insert(send.send_id, noted);
+        self.dispatched.insert(send.send_id, noted.clone());
+        noted
     }
 
     /// Any big upload, or file behind one, was handled in this session or an earlier one
@@ -720,10 +724,10 @@ impl App {
     /// any queued big uploads that followed it in the same mixed batch and pumps the queue.
     pub(super) fn on_big_upload_send_finished(&mut self, send_id: u64) {
         // Files of it that waited behind a big upload are in the send queue now, or were
-        // not sent: no longer noted as waiting.
-        if let Some(noted) = self.big_uploads.dispatched.remove(&send_id) {
-            self.forget_waiting(noted);
-        }
+        // not sent: the worker forgot their notes as waiting. Not for the app to say: at
+        // the end of a session the answer comes first, and the worker would have left
+        // the session by the time it heard.
+        self.big_uploads.dispatched.remove(&send_id);
         let mut unblocked = false;
         for upload in &mut self.big_uploads.list {
             if upload.wait_for_send == Some(send_id) {
@@ -2836,19 +2840,27 @@ mod tests {
 
         // Gone on: p2 and p2b, once v0 (which they now wait behind) is in the send queue.
         // They stay noted until the send queue holds them too (before, they were
-        // forgotten as they went to the worker, which may take a while to read them).
+        // forgotten as they went to the worker, which may take a while to read them):
+        // the worker is told which notes are theirs, and forgets each as its file gets
+        // there. Nothing is left for the app to say once it answers (before, it said so
+        // then, too late where the session had ended first).
         app.on_matrix(update(1, 1, BigUploadState::Sent));
         let sent = commands(&mut receiver);
         assert!(waiting_notes(&sent).is_empty());
         let sends = file_sends(&sent);
         assert_eq!(sends.len(), 1);
+        let noted: Vec<&Vec<u64>> = sent
+            .iter()
+            .filter_map(|command| match command {
+                MatrixCmd::SendFiles { noted, .. } => Some(noted),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(noted, [&vec![WAITING_FILE + 1, WAITING_FILE + 2]]);
         app.on_matrix(MatrixEvent::FilesSent(sends[0]));
         let sent = commands(&mut receiver);
-        assert_eq!(
-            waiting_notes(&sent),
-            [(WAITING_FILE + 1, None), (WAITING_FILE + 2, None)]
-        );
-        assert_eq!(worker_notes(&sent), 1);
+        assert!(waiting_notes(&sent).is_empty());
+        assert_eq!(worker_notes(&sent), 0);
 
         // Their room gone: waiting files are forgotten with it.
         app.on_files(vec![big("v4.mp4")]);

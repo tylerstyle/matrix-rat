@@ -5185,6 +5185,7 @@ mod tests {
                 ],
                 caption: None,
                 reply_to: None,
+                noted: Vec::new(),
             });
 
             let attachment = tokio::time::timeout(Duration::from_secs(60), async {

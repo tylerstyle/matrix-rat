@@ -1949,6 +1949,7 @@ mod tests {
                 files: vec![sample_file.clone().into()],
                 caption: None,
                 reply_to: None,
+                noted: Vec::new(),
             });
             let file_msg = wait_timeline_msg(&mut events, &src_room, |msgs| {
                 msgs.iter()

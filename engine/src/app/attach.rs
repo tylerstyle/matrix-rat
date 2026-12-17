@@ -814,6 +814,7 @@ impl App {
                             files: outgoing,
                             caption: cap,
                             reply_to: rep,
+                            noted: Vec::new(),
                         });
                         self.attach.handed.insert(
                             send_id,
@@ -900,10 +901,10 @@ impl App {
             self.on_big_upload_send_finished(item.send_id);
             return;
         }
-        // Still noted as waiting until the send queue holds them, or the worker says it
-        // does not (`App::on_big_upload_send_finished`): a page closed while they are
-        // read and encrypted has them told at the next start.
-        self.big_uploads.noted_until_answered(&item);
+        // Still noted as waiting until the send queue holds them, or the worker refuses
+        // them (it forgets each note then): a page closed while they are read and
+        // encrypted has them told at the next start.
+        let noted = self.big_uploads.noted_until_answered(&item);
         let mut files = Vec::with_capacity(item.files.len());
         let mut outgoing = Vec::with_capacity(item.files.len());
         for entry in item.files {
@@ -916,6 +917,7 @@ impl App {
             files: outgoing,
             caption: item.caption,
             reply_to: item.reply_to,
+            noted,
         };
         let command = match item.thread_root {
             Some(root) => MatrixCmd::InThread {

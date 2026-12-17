@@ -44,6 +44,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use super::MatrixEvent;
 use crate::files::PickedFile;
 use crate::format::Outgoing;
+use crate::locks::lock_or_recover;
 use crate::logsafe;
 use crate::movie::{self, Movie};
 use crate::rt::{self, JoinSet};
@@ -347,6 +348,15 @@ impl BigUploads {
     /// Files noted as waiting went on, or were put away (see [`BigUploadCmd::Forget`]).
     pub async fn forget_waiting(&self, uploads: &[u64]) {
         self.under_way.forget_all(uploads).await;
+    }
+
+    /// The notes of files that waited their turn and now go as a send of files, by the
+    /// place of each in the send (`MatrixCmd::SendFiles`'s `noted`).
+    pub(super) fn sent_notes(&self, noted: Vec<u64>) -> SentNotes {
+        SentNotes {
+            under_way: self.under_way.clone(),
+            left: Arc::new(std::sync::Mutex::new(noted.into_iter().map(Some).collect())),
+        }
     }
 
     /// After a pause, only `uploads` and those running here stay noted (see
@@ -698,6 +708,60 @@ impl UnderWay {
         if let Err(err) = written {
             tracing::warn!(why = %logsafe::kind(&err), "could not note the big uploads under way");
         }
+    }
+}
+
+/// The notes of files that waited their turn behind a big upload
+/// ([`BigUploadCmd::Waiting`]), once they go on as a send of files
+/// (`MatrixCmd::SendFiles`): each is forgotten as its file reaches the send queue or is
+/// refused, and those left once the send is answered (`upload::Uploads`), also where the
+/// session ends first. The app is told of the send then; what it would say back reaches
+/// a worker that has left the session. Before, it was the app's to say, and a session
+/// that ended first kept the notes: files that went were told as not sent at the next
+/// start.
+#[derive(Clone)]
+pub(super) struct SentNotes {
+    under_way: UnderWay,
+    /// The numbers not forgotten yet, by the place of their file in the send.
+    left: Arc<std::sync::Mutex<Vec<Option<u64>>>>,
+}
+
+impl SentNotes {
+    /// The file at `place` in the send went to the send queue, or was refused: its note
+    /// goes. Taken off the list only once that is written, so that a send stopped
+    /// meanwhile forgets it again.
+    pub(super) async fn forget(&self, place: usize) {
+        let noted = lock_or_recover(&self.left).get(place).copied().flatten();
+        let Some(upload) = noted else {
+            return;
+        };
+        self.under_way.forget(upload).await;
+        if let Some(left) = lock_or_recover(&self.left).get_mut(place) {
+            *left = None;
+        }
+    }
+
+    /// The send is answered, or stopped: the notes left go.
+    pub(super) async fn forget_all(&self) {
+        let left: Vec<u64> = lock_or_recover(&self.left)
+            .iter()
+            .flatten()
+            .copied()
+            .collect();
+        if left.is_empty() {
+            return;
+        }
+        self.under_way.forget_all(&left).await;
+        for noted in lock_or_recover(&self.left).iter_mut() {
+            if noted.is_some_and(|upload| left.contains(&upload)) {
+                *noted = None;
+            }
+        }
+    }
+
+    /// No note is left to forget.
+    pub(super) fn is_done(&self) -> bool {
+        lock_or_recover(&self.left).iter().all(Option::is_none)
     }
 }
 

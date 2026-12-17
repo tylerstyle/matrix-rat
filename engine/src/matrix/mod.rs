@@ -472,6 +472,12 @@ pub enum MatrixCmd {
         caption: Option<Outgoing>,
         /// Event id of the message being replied to (by the first file).
         reply_to: Option<String>,
+        /// The numbers the files are noted under as waiting their turn behind a big
+        /// upload ([`BigUploadCmd::Waiting`]), in the order of `files`; empty for files
+        /// that did not wait. The worker forgets each note as its file reaches the send
+        /// queue or is refused, and those left once it answers, also where the session
+        /// ends first: what the app said back then would come too late.
+        noted: Vec<u64>,
     },
     /// A file larger than `files::BIG_FILE` that the browser holds: sent in slices,
     /// around the send queue (`big_upload`). In a thread when it comes in an
@@ -5427,6 +5433,7 @@ mod tests {
             ],
             caption: Some(crate::format::parse("the secret plan for example.org")),
             reply_to: Some("$event:example.org".into()),
+            noted: Vec::new(),
         };
         assert_eq!(format!("{command:?}"), "SendFiles(2 files)");
         assert_eq!(command.describe(), "SendFiles(!room:example.org, 2 files)");
@@ -5457,6 +5464,7 @@ mod tests {
             files: vec![secret.clone().into()],
             caption: None,
             reply_to: None,
+            noted: Vec::new(),
         };
         assert_eq!(format!("{command:?}"), "SendFiles(1 files)");
         if let MatrixCmd::SendFiles { files, .. } = &command {
@@ -7362,6 +7370,7 @@ mod tests {
             files: vec![std::path::PathBuf::from("/nowhere/notes.txt").into()],
             caption: None,
             reply_to: None,
+            noted: Vec::new(),
         };
         let in_thread = |command: MatrixCmd| MatrixCmd::InThread {
             root: "$root:localhost".into(),
@@ -8427,6 +8436,7 @@ mod tests {
             files: vec![std::path::PathBuf::from("/nowhere/notes.txt").into()],
             caption: None,
             reply_to: None,
+            noted: Vec::new(),
         });
         let not_sent = tokio::time::timeout(Duration::from_secs(5), async {
             let mut answered = Vec::new();

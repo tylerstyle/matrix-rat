@@ -18,6 +18,7 @@ use matrix_sdk_ui::timeline::{AttachmentConfig, AttachmentSource, Timeline};
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::MatrixEvent;
+use super::big_upload::SentNotes;
 use crate::files::Source;
 use crate::format::Outgoing;
 use crate::logsafe;
@@ -159,6 +160,9 @@ pub struct Uploads {
     /// for these to finish so voice notes sent right before quitting reach the store;
     /// dropping this aborts any that are still left.
     sends: JoinSet<()>,
+    /// The notes of files of sends under way that waited their turn behind a big upload:
+    /// what is left of them goes when a send is stopped.
+    noted: Vec<SentNotes>,
 }
 
 /// Waits up to `wait` for every task in `tasks` to finish, then aborts and drains any
@@ -204,6 +208,7 @@ impl Uploads {
             prepare: Arc::new(ready),
             limit_task,
             sends: JoinSet::new(),
+            noted: Vec::new(),
         }
     }
 
@@ -223,10 +228,14 @@ impl Uploads {
     /// At the end of a session that is not let finish (a logout, a session the server
     /// refused): nothing more is read, uploaded or queued. A send stopped this way
     /// answers what it owes ([`MatrixEvent::FilesNotSent`] or
-    /// [`MatrixEvent::FilesPartlySent`]).
-    pub fn stop(&mut self) {
+    /// [`MatrixEvent::FilesPartlySent`]), and the notes left of its files that waited
+    /// their turn go: the app tells of those not sent.
+    pub async fn stop(&mut self) {
         self.limit_task.abort_all();
         self.sends.abort_all();
+        for noted in std::mem::take(&mut self.noted) {
+            noted.forget_all().await;
+        }
     }
 
     /// Sends `files` in order. The caption and the reply belong to the first: if that
@@ -234,7 +243,9 @@ impl Uploads {
     /// cannot be read is reported and the rest still goes, and then
     /// [`MatrixEvent::FilesSent`] says that the files are not needed any more. Stopped
     /// after the first is in the send queue, the files not reached yet are answered as
-    /// not sent ([`MatrixEvent::FilesPartlySent`]).
+    /// not sent ([`MatrixEvent::FilesPartlySent`]). The note of a file that waited its
+    /// turn (`noted`, [`SentNotes`]) goes as the file reaches the send queue or is
+    /// refused, and those left go with the answer.
     pub fn send(
         &mut self,
         send: u64,
@@ -242,8 +253,13 @@ impl Uploads {
         files: Vec<OutgoingFile>,
         caption: Option<Outgoing>,
         reply_to: Option<OwnedEventId>,
+        noted: Option<SentNotes>,
     ) {
         while self.sends.try_join_next().is_some() {}
+        self.noted.retain(|noted| !noted.is_done());
+        if let Some(noted) = &noted {
+            self.noted.push(noted.clone());
+        }
         let client = self.client.clone();
         let events = self.events.clone();
         let prepare = Arc::clone(&self.prepare);
@@ -304,6 +320,9 @@ impl Uploads {
                     Ok(()) => {}
                     Err(reason) if n == 0 => {
                         answer.give(MatrixEvent::FilesNotSent { send, reason });
+                        if let Some(noted) = &noted {
+                            noted.forget_all().await;
+                        }
                         return;
                     }
                     Err(reason) => {
@@ -321,6 +340,11 @@ impl Uploads {
                 } else {
                     MatrixEvent::FilesSent(send)
                 });
+                // In the send queue, or told of as not sent: no longer waiting. After the
+                // answer owed is right, as a stop may come while the note is written.
+                if let Some(noted) = &noted {
+                    noted.forget(n).await;
+                }
                 // What belonged to the first file goes with no other.
                 caption = None;
                 caption_mentions = None;
@@ -1073,6 +1097,7 @@ mod tests {
                                 files: vec![root.join("gone.txt").into(), text_path.clone().into()],
                                 caption: Some(crate::format::parse("for the file that is gone")),
                                 reply_to: None,
+                                noted: Vec::new(),
                             });
                             let command = MatrixCmd::SendFiles {
                                 send: 0,
@@ -1080,6 +1105,7 @@ mod tests {
                                 files: vec![text_path.clone().into(), picture_path.clone().into()],
                                 caption: Some(crate::format::parse(&format!("**{caption}**"))),
                                 reply_to: None,
+                                noted: Vec::new(),
                             };
                             // Neither the paths nor the caption may reach a log.
                             let debug = format!("{command:?}");
@@ -1260,6 +1286,7 @@ mod tests {
                                 files,
                                 caption: Some(crate::format::parse(&caption)),
                                 reply_to: None,
+                                noted: Vec::new(),
                             };
                             // Neither the names, the content nor the caption may reach
                             // a log.
@@ -1405,6 +1432,7 @@ mod tests {
                                 }],
                                 caption: Some(crate::format::parse(&caption)),
                                 reply_to: None,
+                                noted: Vec::new(),
                             };
                             assert_eq!(format!("{command:?}"), "SendFiles(1 files, 1 voice)");
                             handle.send(command);
