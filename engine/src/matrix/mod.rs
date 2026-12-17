@@ -1988,6 +1988,21 @@ async fn before_logout(paths: &Paths, target: &ReauthTarget) {
 #[cfg(not(target_family = "wasm"))]
 async fn before_logout(_paths: &Paths, _target: &ReauthTarget) {}
 
+/// A session that ends here (but at quitting): natively its stores are closed, and their
+/// files, before what comes next touches them (`session::close`): a logout deletes
+/// them, a login sets them aside, a restore opens them again.
+#[cfg(not(target_family = "wasm"))]
+async fn end_session(paths: &Paths, active: session::ActiveSession) {
+    session::close(paths, active).await;
+}
+
+/// The browser's: the SDK keeps its databases open until the page goes, and nothing
+/// here moves or deletes them while it does (`session::clear`).
+#[cfg(target_family = "wasm")]
+async fn end_session(_paths: &Paths, active: session::ActiveSession) {
+    drop(active);
+}
+
 /// What came of waiting on the login screen.
 enum LoginNext {
     /// A login: its session, and a note for the user if there is one.
@@ -2210,7 +2225,7 @@ impl Worker {
                     tracing::warn!(why = %crate::logsafe::kind_any(&err), "could not record soft logout state");
                 }
                 let joined = search::joined_room_ids(&active.client, &left);
-                drop(active);
+                end_session(&self.paths, active).await;
                 search::prune_search_dir_off_loop(&self.paths.search_dir(), joined).await;
                 *pending = Some(PendingAuth::Reauth {
                     target,
@@ -2222,7 +2237,7 @@ impl Worker {
             }
             Ok(SessionEnd::Expired) => {
                 let target = active.target.clone();
-                drop(active);
+                end_session(&self.paths, active).await;
                 session::forget(&self.paths, Some(&target)).await;
                 *pending = Some(PendingAuth::Fresh {
                     reason: Some("Your session has expired. Please log in again.".to_owned()),
@@ -2244,7 +2259,9 @@ impl Worker {
                         reason = Some(auth::LOGGED_OUT_UNTOLD.to_owned());
                     }
                 }
-                drop(active);
+                // Closed before they are deleted: what still used them would make a
+                // database again in the folder being deleted.
+                end_session(&self.paths, active).await;
                 session::clear(&self.paths, Some(&target)).await;
                 if let Some(note) = &reason {
                     keep_note_over_reload(note);
@@ -2253,9 +2270,9 @@ impl Worker {
                 *pending = Some(PendingAuth::Fresh { reason });
             }
             Err(err) => {
-                drop(active);
                 tracing::error!(why = %crate::logsafe::kind_any(&err), "session failed");
                 self.emit(MatrixEvent::Error(format!("{err:#}")));
+                end_session(&self.paths, active).await;
                 // Keep the session on disk: this may be a temporary problem.
                 // Try again shortly, unless told to stop first.
                 let retry = rt::sleep(Duration::from_secs(5));
@@ -6814,7 +6831,7 @@ mod tests {
         // Server invalidates the old access token via /logout and we record soft-logout state.
         active.client.logout().await.unwrap();
         session::mark_soft_logout(&paths, &active).await.unwrap();
-        drop(active);
+        session::close(&paths, active).await;
 
         let session::RestoreOutcome::NeedReauth {
             target,
@@ -6851,9 +6868,12 @@ mod tests {
             .unwrap();
         assert_eq!(orig_key, reauth_key);
 
+        // As the worker logs out: the stores are closed before they are deleted, and
+        // nothing is made again in their place.
         reauth.session.client.logout().await.unwrap();
-        drop(reauth);
+        session::close(&paths, reauth.session).await;
         session::clear(&paths, Some(&target)).await;
+        assert!(!paths.store_dir().exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

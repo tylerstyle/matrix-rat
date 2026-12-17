@@ -3,6 +3,7 @@
 use std::io::Read;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use matrix_sdk::authentication::matrix::MatrixSession;
@@ -372,6 +373,77 @@ fn put_caches_back(_: &OnDisk, paths: &Paths, aside: CachesAside, tried: bool) {
     }
     // Only when it is empty: a cache that did not go back stays in it.
     let _ = std::fs::remove_dir(&aside.dir);
+}
+
+/// The longest the end of a session waits for its stores to be closed, and then for
+/// their files ([`until_closed`]).
+const CLOSE_MOST: Duration = Duration::from_secs(5);
+
+/// How often [`until_closed`] looks again.
+const CLOSE_LOOK: Duration = Duration::from_millis(10);
+
+/// Whether a file in `dir` (below it, not `dir` itself) is open in this process; `None`
+/// where that cannot be told (without `/proc`, as off Linux, or without `dir`). A file
+/// deleted while open counts: what holds it may still use its name.
+///
+/// A store's folder waits for this before it is moved or deleted. The SDK closes a
+/// store's SQLite connections on the blocking threads after the client that held them
+/// is gone (`deadpool-sync` drops each one there, unawaited), and the last one to close
+/// writes the journal (`-wal`) into the database, then deletes the journal's files by
+/// their names. Moved or deleted before that, a store would get the journal written
+/// into a damaged copy that was set aside (which makes it whole again), a database made
+/// again in a folder that is being deleted (which then stays), or the journal of the new
+/// store made in its place deleted from under it.
+fn open_in(_: &OnDisk, dir: &Path) -> Option<bool> {
+    let dir = std::fs::canonicalize(dir).ok()?;
+    let fds = std::fs::read_dir("/proc/self/fd").ok()?;
+    Some(fds.flatten().any(|fd| {
+        std::fs::read_link(fd.path()).is_ok_and(|file| file != dir && file.starts_with(&dir))
+    }))
+}
+
+/// Waits until no file in `dir` is open in this process ([`open_in`]), at most
+/// [`CLOSE_MOST`]: whether none is (or that cannot be told).
+async fn until_closed(dir: &Path) -> bool {
+    let deadline = crate::time::Instant::now() + CLOSE_MOST;
+    loop {
+        let folder = dir.to_owned();
+        if on_disk(move |disk| open_in(disk, &folder)).await != Some(true) {
+            return true;
+        }
+        if crate::time::Instant::now() >= deadline {
+            return false;
+        }
+        crate::rt::sleep(CLOSE_LOOK).await;
+    }
+}
+
+/// Closes the stores of `client`, whose files are in `store`, lets the client go, and
+/// waits until those files are closed ([`until_closed`]): whether they are. A closed
+/// store refuses everyone, also the SDK's own tasks, which may hold the client a while
+/// after its session ended (its encryption setup asks the server): none of them opens a
+/// database again, or writes into one, once the session is over.
+async fn close_stores(client: Client, store: &Path) -> bool {
+    match crate::rt::timeout(CLOSE_MOST, client.pause()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            tracing::warn!(why = %crate::logsafe::kind(&err), "could not close the stores");
+        }
+        Err(_) => {
+            tracing::warn!(why = %crate::logsafe::TIMED_OUT, "could not close the stores");
+        }
+    }
+    drop(client);
+    until_closed(store).await
+}
+
+/// Ends a session here, whatever comes next (a logout deletes its stores, a login sets
+/// them aside, a restore opens them again): when this returns, its stores are closed and
+/// so are their files ([`close_stores`]), unless either took longer than [`CLOSE_MOST`].
+pub async fn close(paths: &Paths, active: ActiveSession) {
+    if !close_stores(active.client, &paths.store_dir()).await {
+        tracing::warn!("the stores of a session that ended were still open");
+    }
 }
 
 /// Opens the saved session's stores. If they do not open, the caches are set aside
@@ -2023,6 +2095,17 @@ mod tests {
         client
     }
 
+    /// Ends `active` as the worker ends a session ([`close`]), and makes sure the files
+    /// of its stores are closed: the SDK closes them on the blocking threads after the
+    /// client is gone, and its own tasks may hold the client longer, so a store moved,
+    /// damaged or deleted after a bare `drop` can still be written to (`open_in`).
+    async fn end(paths: &Paths, active: ActiveSession) {
+        assert!(
+            close_stores(active.client, &paths.store_dir()).await,
+            "the stores stayed open"
+        );
+    }
+
     /// Sets the store aside as a login does.
     fn set_aside_now(paths: &Paths) -> bool {
         move_aside_store(
@@ -2068,7 +2151,7 @@ mod tests {
             .await
             .unwrap();
         let key = client.encryption().ed25519_key().await.unwrap();
-        drop(client);
+        assert!(close_stores(client, &paths.store_dir()).await);
         key
     }
 
@@ -2085,7 +2168,7 @@ mod tests {
         .await
         .unwrap();
         let identity = first.client.encryption().ed25519_key().await.unwrap();
-        drop(first);
+        end(&paths, first).await;
 
         assert!(set_aside_now(&paths));
         assert!(!paths.store_dir().exists() && !paths.session_file().exists());
@@ -2119,7 +2202,7 @@ mod tests {
                         .unwrap();
                 assert_eq!(active.in_keyring, mode == SecretStoreMode::Keyring);
                 identities.push(active.client.encryption().ed25519_key().await.unwrap());
-                drop(active);
+                end(&paths, active).await;
             }
             // The first two are set aside, numbered, each with what opens it; their
             // keyring entries stayed.
@@ -2168,7 +2251,7 @@ mod tests {
             .await
             .unwrap();
             let identity = first.client.encryption().ed25519_key().await.unwrap();
-            drop(first);
+            end(&paths, first).await;
             let mode = if keyring_for_the_new {
                 SecretStoreMode::Keyring
             } else {
@@ -2182,7 +2265,7 @@ mod tests {
             )
             .await
             .unwrap();
-            drop(second);
+            end(&paths, second).await;
             let asides = set_aside_paths(&DISK, &paths);
             assert_eq!(asides.len(), 1);
             let kept = read_saved(&DISK, &asides[0]).unwrap();
@@ -2234,7 +2317,7 @@ mod tests {
                     .await
                     .unwrap();
             let earlier = first.client.encryption().ed25519_key().await.unwrap();
-            drop(first);
+            end(&paths, first).await;
             // A login with passphrases in files takes over no entry: the store set
             // aside still names the profile's own.
             let second = commit_fresh_session(&paths, logged_in("DEV1").await, &in_file, &keyring)
@@ -2242,7 +2325,7 @@ mod tests {
                 .unwrap();
             let newer = second.client.encryption().ed25519_key().await.unwrap();
             let passphrase = second.passphrase.clone();
-            drop(second);
+            end(&paths, second).await;
             assert!(
                 read_saved(&DISK, &set_aside_paths(&DISK, &paths)[0])
                     .unwrap()
@@ -2262,6 +2345,7 @@ mod tests {
                 .await
                 .unwrap();
                 assert!(active.in_keyring);
+                end(&paths, active).await;
             } else {
                 let RestoreOutcome::Restored(active) =
                     restore_with(&paths, &in_keyring, &keyring).await
@@ -2273,6 +2357,7 @@ mod tests {
                     active.client.encryption().ed25519_key().await.unwrap(),
                     newer
                 );
+                end(&paths, active).await;
             }
             assert_eq!(
                 identity_in(&set_aside_paths(&DISK, &paths)[0], &keyring, "DEV1").await,
@@ -2294,7 +2379,7 @@ mod tests {
             .await
             .unwrap();
         let identity = first.client.encryption().ed25519_key().await.unwrap();
-        drop(first);
+        end(&paths, first).await;
         *keyring.garble_profile.lock().unwrap() = Some(paths.profile.clone());
         assert!(
             commit_fresh_session(&paths, logged_in("DEV1").await, &options, &keyring)
@@ -2327,7 +2412,7 @@ mod tests {
             .unwrap();
         assert!(first.in_keyring);
         let identity = first.client.encryption().ed25519_key().await.unwrap();
-        drop(first);
+        end(&paths, first).await;
         let entry = logged_in_target("DEV1").keyring_key(&paths.profile);
         let old = keyring
             .entries
@@ -2343,7 +2428,7 @@ mod tests {
             .await
             .unwrap();
         assert!(!second.in_keyring);
-        drop(second);
+        end(&paths, second).await;
         keyring
             .garble_set_asides
             .store(false, std::sync::atomic::Ordering::Relaxed);
@@ -2402,6 +2487,7 @@ mod tests {
                 .as_deref(),
             Some("test/store.previous.1-00")
         );
+        end(&paths, active).await;
         let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
     }
 
@@ -2412,7 +2498,7 @@ mod tests {
     async fn a_logout_deletes_no_entry_its_session_does_not_use() {
         let paths = temp_paths("aside-logout-file");
         let keyring = TestKeyring::default();
-        commit_fresh_session(
+        let first = commit_fresh_session(
             &paths,
             logged_in("DEV1").await,
             &WorkerOptions::agent(SecretStoreMode::Keyring),
@@ -2420,7 +2506,8 @@ mod tests {
         )
         .await
         .unwrap();
-        commit_fresh_session(
+        end(&paths, first).await;
+        let second = commit_fresh_session(
             &paths,
             logged_in("DEV1").await,
             &WorkerOptions::agent(SecretStoreMode::File),
@@ -2428,6 +2515,7 @@ mod tests {
         )
         .await
         .unwrap();
+        end(&paths, second).await;
         let aside = set_aside_paths(&DISK, &paths).remove(0);
         let kept = std::fs::read(aside.session_file()).unwrap();
         std::fs::write(aside.session_file(), b"{ cut short").unwrap();
@@ -2488,11 +2576,10 @@ mod tests {
         let paths = temp_paths("store-unreadable");
         let keyring = TestKeyring::default();
         let options = WorkerOptions::agent(SecretStoreMode::File);
-        drop(
-            commit_fresh_session(&paths, logged_in("DEV1").await, &options, &keyring)
-                .await
-                .unwrap(),
-        );
+        let active = commit_fresh_session(&paths, logged_in("DEV1").await, &options, &keyring)
+            .await
+            .unwrap();
+        end(&paths, active).await;
         let store = paths.store_dir();
         std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o000)).unwrap();
         // Where the folder can be read all the same (as root), there is nothing to test.
@@ -2555,6 +2642,7 @@ mod tests {
                 .await
                 .unwrap();
             identities.push(active.client.encryption().ed25519_key().await.unwrap());
+            end(&paths, active).await;
         }
         // The earlier store and the newer one change places.
         let aside = aside_dir(&paths, 1);
@@ -2569,7 +2657,7 @@ mod tests {
         let third = commit_fresh_session(&paths, logged_in("DEV1").await, &options, &keyring)
             .await
             .unwrap();
-        drop(third);
+        end(&paths, third).await;
         // The newer store (in .1) has an entry of its own now; the earlier one (now in
         // .2) keeps its entry.
         let newer = read_saved(&DISK, &set_aside_paths(&DISK, &paths)[0]).unwrap();
@@ -2602,11 +2690,11 @@ mod tests {
             .await
             .unwrap();
         let identity = first.client.encryption().ed25519_key().await.unwrap();
-        drop(first);
+        end(&paths, first).await;
         let second = commit_fresh_session(&paths, logged_in("DEV1").await, &options, &keyring)
             .await
             .unwrap();
-        drop(second);
+        end(&paths, second).await;
         // The newer store goes elsewhere; the set-aside one takes its place.
         let elsewhere = paths.data_dir.join("elsewhere");
         std::fs::create_dir_all(&elsewhere).unwrap();
@@ -2634,6 +2722,7 @@ mod tests {
             .await
             .unwrap();
             assert!(read_saved(&DISK, &paths).unwrap().keyring_profile.is_some());
+            end(&paths, active).await;
         }
         let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
     }
@@ -2651,11 +2740,11 @@ mod tests {
             .await
             .unwrap();
         let identity = first.client.encryption().ed25519_key().await.unwrap();
-        drop(first);
+        end(&paths, first).await;
         let second = commit_fresh_session(&paths, logged_in("DEV1").await, &options, &keyring)
             .await
             .unwrap();
-        drop(second);
+        end(&paths, second).await;
         let own_entry = logged_in_target("DEV1").keyring_key(&paths.profile);
         let newer_passphrase = keyring.entries.lock().unwrap().get(&own_entry).cloned();
         // The newer store goes elsewhere; the set-aside one takes its place.
@@ -2671,7 +2760,7 @@ mod tests {
             panic!("the store moved back does not open");
         };
         mark_soft_logout(&paths, &active).await.unwrap();
-        drop(active);
+        end(&paths, active).await;
         let RestoreOutcome::NeedReauth {
             target,
             passphrase,
@@ -2709,7 +2798,7 @@ mod tests {
             identity
         );
         assert_eq!(again.session.keyring_profile, keyring_profile);
-        drop(again);
+        end(&paths, again.session).await;
         assert_eq!(
             keyring.entries.lock().unwrap().get(&own_entry).cloned(),
             newer_passphrase,
@@ -2733,7 +2822,7 @@ mod tests {
             .await
             .unwrap();
         let identity = first.client.encryption().ed25519_key().await.unwrap();
-        drop(first);
+        end(&paths, first).await;
         let entries = keyring.entries.lock().unwrap().clone();
         let failing = TestKeyring {
             fail_reads: true,
@@ -2769,7 +2858,7 @@ mod tests {
                     .await
                     .unwrap();
             identities.push(active.client.encryption().ed25519_key().await.unwrap());
-            drop(active);
+            end(&paths, active).await;
         }
         // Set aside: alice's DEV1 (1) and bob's DEV2 (2); and one without a session file.
         std::fs::create_dir_all(aside_dir(&paths, 3).join("store")).unwrap();
@@ -2811,7 +2900,7 @@ mod tests {
         )
         .await
         .unwrap();
-        drop(active);
+        end(&paths, active).await;
         let crypto = paths.store_dir().join(CRYPTO_DB);
         // The SDK's own name: a store it made has it, with something in it.
         assert!(std::fs::metadata(&crypto).unwrap().len() > 0);
@@ -2860,7 +2949,7 @@ mod tests {
         let active = commit_fresh_session(&paths, logged_in("DEV1").await, &options, &keyring)
             .await
             .unwrap();
-        drop(active);
+        end(&paths, active).await;
         // A login marks the profile as this build's.
         let ours = std::fs::read_to_string(format_file(&paths)).unwrap();
         assert_eq!(
@@ -2869,10 +2958,11 @@ mod tests {
         );
         // A profile of an older build (no mark) gets one at its first good start.
         std::fs::remove_file(format_file(&paths)).unwrap();
-        assert!(matches!(
-            restore_with(&paths, &options, &keyring).await,
-            RestoreOutcome::Restored(_)
-        ));
+        let RestoreOutcome::Restored(active) = restore_with(&paths, &options, &keyring).await
+        else {
+            panic!("the profile of an older build does not open");
+        };
+        end(&paths, active).await;
         assert_eq!(std::fs::read_to_string(format_file(&paths)).unwrap(), ours);
 
         let newer = r#"{"format":99,"since":"9.1.0"}"#;
@@ -2912,7 +3002,7 @@ mod tests {
         let active = commit_fresh_session(&paths, logged_in("DEV2").await, &options, &keyring)
             .await
             .unwrap();
-        drop(active);
+        end(&paths, active).await;
         assert_eq!(std::fs::read_to_string(format_file(&paths)).unwrap(), ours);
         let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
     }
@@ -2928,7 +3018,9 @@ mod tests {
         let active = commit_fresh_session(&paths, logged_in("DEV1").await, &options, &keyring)
             .await
             .unwrap();
-        drop(active);
+        // Closed before the damage: a store that closes after it writes its journal into
+        // the damaged file, and with that makes it whole again.
+        end(&paths, active).await;
         let store = paths.store_dir();
         let (events, media) = (store.join(CACHE_DBS[0]), store.join(CACHE_DBS[1]));
         // The SDK's own names: a store it made has both.
@@ -2946,7 +3038,7 @@ mod tests {
         let RestoreOutcome::Running { session, notice } = outcome else {
             panic!("a damaged cache stopped the restore");
         };
-        drop(session);
+        end(&paths, session).await;
         assert_eq!(notice.as_deref(), Some(CACHES_SET_ASIDE));
         let first = damaged_cache_dir(&paths, 1);
         assert_eq!(
@@ -2979,6 +3071,38 @@ mod tests {
         assert_eq!(std::fs::read(&media).unwrap(), media_bytes);
         assert!(!damaged_cache_dir(&paths, 2).exists());
         assert!(first.join(CACHE_DBS[0]).is_file());
+        let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
+    }
+
+    /// Whether a file in the store folder of `paths` is open in this process.
+    async fn store_open(paths: &Paths) -> Option<bool> {
+        let store = paths.store_dir();
+        on_disk(move |disk| open_in(disk, &store)).await
+    }
+
+    /// The end of a session closes its stores also where the client lives on (the SDK's
+    /// own tasks hold it a while): when it returns nothing in the store folder is open,
+    /// and what still holds the client can no longer use them, so nothing is written
+    /// into a store set aside, or made again in a folder being deleted.
+    #[tokio::test]
+    async fn the_end_of_a_session_closes_its_stores_while_a_task_still_holds_the_client() {
+        let paths = temp_paths("close-held");
+        let keyring = TestKeyring::default();
+        let options = WorkerOptions::agent(SecretStoreMode::File);
+        let active = commit_fresh_session(&paths, logged_in("DEV1").await, &options, &keyring)
+            .await
+            .unwrap();
+        let held = active.client.clone();
+        assert_eq!(store_open(&paths).await, Some(true));
+        close(&paths, active).await;
+        assert_eq!(store_open(&paths).await, Some(false));
+        assert!(
+            held.state_store()
+                .get_kv_data(matrix_sdk_base::StateStoreDataKey::SyncToken)
+                .await
+                .is_err()
+        );
+        drop(held);
         let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
     }
 
@@ -3034,7 +3158,7 @@ mod tests {
         .unwrap();
         let target = active.target.clone();
         let passphrase = active.passphrase.clone();
-        drop(active);
+        end(&paths, active).await;
         keyring
             .entries
             .lock()
@@ -3066,7 +3190,7 @@ mod tests {
         )
         .await
         .unwrap();
-        drop(next);
+        end(&paths, next).await;
         let asides = set_aside_paths(&DISK, &paths);
         assert_eq!(asides.len(), 1);
         identity_in(&asides[0], &keyring, "DEV1").await;
