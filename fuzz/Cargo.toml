@@ -113,3 +113,10 @@ path = "fuzz_targets/osc11.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "webm_opus"
+path = "fuzz_targets/webm_opus.rs"
+test = false
+doc = false
+bench = false

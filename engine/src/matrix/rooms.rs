@@ -34,14 +34,24 @@ use crate::model::ItemRef;
 use crate::rt::{self, JoinHandle};
 use crate::time::Instant;
 
+/// Returns `(max_timelines, idle_expiry)` for the worker's room-timeline cache. Tighter
+/// on wasm32 so a phone tab keeps fewer SDK room event caches resident at once (`A1-3`).
+const fn timeline_cache_limits(browser: bool) -> (usize, Duration) {
+    if browser {
+        (3, Duration::from_secs(5 * 60))
+    } else {
+        (6, Duration::from_secs(20 * 60))
+    }
+}
+
 /// Recently used timelines stay alive so going back to a room is instant and keeps the
 /// history that was already loaded.
-const KEEP_TIMELINES: usize = 6;
+const KEEP_TIMELINES: usize = timeline_cache_limits(cfg!(target_family = "wasm")).0;
 /// A cached timeline that was not used for this long, and is not shown, is dropped: it
 /// holds about 6 KB per message it has loaded (its items, and the SDK's event cache of
 /// the room, which cannot shrink while a timeline listens to it). The room's events
 /// stay in the store; opened again, it starts from its latest ones and pages back.
-const IDLE_TIMELINE: Duration = Duration::from_secs(20 * 60);
+const IDLE_TIMELINE: Duration = timeline_cache_limits(cfg!(target_family = "wasm")).1;
 const PAGE: u16 = 40;
 /// At a shutdown, the changes commands left running (a message on its way to the send
 /// queue, a reaction) are waited for this long at most. Stopping the sync (up to two
@@ -1466,11 +1476,16 @@ impl Timelines {
                 };
                 let client = self.client.clone();
                 let events = self.events.clone();
+                let budget = self.media.budget_handle();
                 self.spawn_action(async move {
                     let raw_name = super::room_display_name(&to_room);
                     let to_room_name = crate::text::sanitize_line(&raw_name);
                     let result = super::moderation::forward_message(
-                        &client, &from_room, &to_room, &event_id,
+                        &client,
+                        &from_room,
+                        &to_room,
+                        &event_id,
+                        budget.as_ref(),
                     )
                     .await;
                     let _ = events.send(MatrixEvent::ForwardResult {
@@ -9329,5 +9344,277 @@ mod tests {
         if let Err(payload) = outcome {
             std::panic::resume_unwind(payload);
         }
+    }
+
+    #[test]
+    fn timeline_cache_limits_are_tighter_on_browser_than_native() {
+        assert_eq!(
+            super::timeline_cache_limits(true),
+            (3, Duration::from_secs(5 * 60))
+        );
+        assert_eq!(
+            super::timeline_cache_limits(false),
+            (6, Duration::from_secs(20 * 60))
+        );
+        #[cfg(not(target_family = "wasm"))]
+        {
+            assert_eq!(super::KEEP_TIMELINES, 6);
+            assert_eq!(super::IDLE_TIMELINE, Duration::from_secs(20 * 60));
+        }
+    }
+
+    /// Discriminates `L-1` / `R3-9` (`rooms.rs:1478`): `MatrixCmd::ForwardMessage` passes
+    /// `self.media.budget_handle()` into `moderation::forward_message`, so a cross-boundary
+    /// media forward waits on the shared `ByteBudget` until released and then succeeds.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn forward_message_command_hands_media_budget_handle_to_moderation() {
+        use std::io::Read as _;
+        use std::sync::Arc;
+
+        use matrix_sdk::authentication::matrix::MatrixSession;
+        use matrix_sdk::ruma::events::room::EncryptedFile;
+        use matrix_sdk::{AuthSession, Client, SessionMeta, SessionTokens};
+        use matrix_sdk_base::crypto::AttachmentEncryptor;
+        use serde_json::json;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        use crate::matrix::left::LeftRooms;
+
+        let plain = b"forwarded-via-timelines".to_vec();
+        let mut cursor = std::io::Cursor::new(plain.clone());
+        let mut encryptor = AttachmentEncryptor::new(&mut cursor);
+        let mut ciphertext = Vec::new();
+        encryptor.read_to_end(&mut ciphertext).unwrap();
+        let keys = encryptor.finish();
+        let enc_file = EncryptedFile::new(
+            "mxc://localhost/enc-fwd".into(),
+            keys.encryption_info,
+            keys.hashes,
+        );
+        let enc_file_json = serde_json::to_value(&enc_file).unwrap();
+        let event_json = json!({
+            "type": "m.room.message",
+            "event_id": "$src1:localhost",
+            "room_id": "!src:localhost",
+            "sender": "@alice:localhost",
+            "origin_server_ts": 1_700_000_000_000u64,
+            "content": {
+                "msgtype": "m.file",
+                "body": "note.bin",
+                "filename": "note.bin",
+                "file": enc_file_json,
+                "info": { "mimetype": "application/octet-stream", "size": plain.len() }
+            }
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ct = Arc::new(ciphertext);
+        let ev = Arc::new(event_json);
+        let state_checked = Arc::new(tokio::sync::Notify::new());
+        let enc_hit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let enc_hit_notify = Arc::new(tokio::sync::Notify::new());
+        let state_checked_srv = Arc::clone(&state_checked);
+        let enc_hit_srv = Arc::clone(&enc_hit);
+        let enc_hit_notify_srv = Arc::clone(&enc_hit_notify);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let ct = Arc::clone(&ct);
+                let ev = Arc::clone(&ev);
+                let state_checked = Arc::clone(&state_checked_srv);
+                let enc_hit = Arc::clone(&enc_hit_srv);
+                let enc_hit_notify = Arc::clone(&enc_hit_notify_srv);
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let head_end = loop {
+                        match sock.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                req.extend_from_slice(&chunk[..n]);
+                                if let Some(at) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    break at + 4;
+                                }
+                            }
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&req[..head_end]).into_owned();
+                    let content_len: usize = head
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    let mut body_read = req.len() - head_end;
+                    while body_read < content_len {
+                        match sock.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => body_read += n,
+                        }
+                    }
+                    let path = head.split(' ').nth(1).unwrap_or("");
+                    let path_only = path.split('?').next().unwrap_or("");
+                    let write_json = |val: serde_json::Value| -> Vec<u8> {
+                        let s = val.to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{s}",
+                            s.len()
+                        )
+                        .into_bytes()
+                    };
+                    let mut notify_state_checked = false;
+                    if path_only.ends_with("/sync") {
+                        let sync = json!({
+                            "next_batch": "b1",
+                            "rooms": {
+                                "join": {
+                                    "!src:localhost": { "state": { "events": [] }, "timeline": { "events": [] } },
+                                    "!dst:localhost": { "state": { "events": [] }, "timeline": { "events": [] } }
+                                }
+                            }
+                        });
+                        let _ = sock.write_all(&write_json(sync)).await;
+                    } else if path_only.ends_with("/versions") {
+                        let _ = sock
+                            .write_all(&write_json(json!({ "versions": ["v1.11"] })))
+                            .await;
+                    } else if path_only.ends_with("/config") {
+                        let _ = sock
+                            .write_all(&write_json(json!({ "m.upload.size": 500_000_000u64 })))
+                            .await;
+                    } else if path_only.contains("/event/") {
+                        let _ = sock.write_all(&write_json((*ev).clone())).await;
+                    } else if path_only.contains("/relations/") {
+                        let _ = sock.write_all(&write_json(json!({ "chunk": [] }))).await;
+                    } else if path_only.ends_with("/enc-fwd") {
+                        enc_hit.store(true, std::sync::atomic::Ordering::SeqCst);
+                        enc_hit_notify.notify_one();
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            ct.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(&ct).await;
+                    } else if path_only.contains("/media/") && path_only.contains("/upload") {
+                        let _ = sock
+                            .write_all(&write_json(
+                                json!({ "content_uri": "mxc://localhost/reup" }),
+                            ))
+                            .await;
+                    } else if path_only.contains("/send/") {
+                        let _ = sock
+                            .write_all(&write_json(json!({ "event_id": "$dst1:localhost" })))
+                            .await;
+                    } else if path_only.contains("/state/m.room.encryption") {
+                        let body = r#"{"errcode":"M_NOT_FOUND","error":"not found"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        notify_state_checked = true;
+                    } else {
+                        let _ = sock.write_all(&write_json(json!({}))).await;
+                    }
+                    let _ = sock.flush().await;
+                    let _ = sock.shutdown().await;
+                    if notify_state_checked {
+                        state_checked.notify_one();
+                    }
+                });
+            }
+        });
+
+        let client = Client::builder()
+            .homeserver_url(format!("http://{addr}"))
+            .build()
+            .await
+            .unwrap();
+        client
+            .restore_session(AuthSession::Matrix(MatrixSession {
+                meta: SessionMeta {
+                    user_id: "@alice:localhost".try_into().unwrap(),
+                    device_id: "TEST".into(),
+                },
+                tokens: SessionTokens {
+                    access_token: "tok".into(),
+                    refresh_token: None,
+                },
+            }))
+            .await
+            .unwrap();
+        client.sync_once(SyncSettings::default()).await.unwrap();
+
+        let (event_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let (_ignored_tx, ignored) = tokio::sync::watch::channel(super::IgnoredSet::default());
+        let (_own_refresh_tx, own_refresh) = tokio::sync::watch::channel(0);
+        let mut timelines = super::Timelines::new(
+            client.clone(),
+            event_tx.clone(),
+            ignored,
+            own_refresh,
+            crate::matrix::people::OwnRoomNames::default(),
+            LeftRooms::default(),
+        );
+        let budget = crate::matrix::media::ByteBudget::new(128);
+        timelines.media =
+            crate::matrix::media::Media::with_budget_for_test(client, event_tx, budget.clone());
+
+        let exclusive = budget.acquire(250_000_000).await.unwrap();
+        timelines
+            .handle(MatrixCmd::Forward {
+                from_room_id: "!src:localhost".to_owned(),
+                to_room_id: "!dst:localhost".to_owned(),
+                event_id: "$src1:localhost".to_owned(),
+            })
+            .await;
+
+        async fn next_forward_result(
+            rx: &mut tokio::sync::mpsc::UnboundedReceiver<MatrixEvent>,
+        ) -> (String, Result<(), String>) {
+            loop {
+                let ev = rx.recv().await.expect("event channel open");
+                if let MatrixEvent::ForwardResult {
+                    to_room_id, result, ..
+                } = ev
+                {
+                    return (to_room_id, result);
+                }
+            }
+        }
+
+        // Wait until the forward task has completed `/event/`, `/relations/`, and
+        // `/state/m.room.encryption` so we know it has reached the media download step.
+        tokio::time::timeout(Duration::from_secs(5), state_checked.notified())
+            .await
+            .expect("forward must finish room encryption check before waiting on budget");
+        if tokio::time::timeout(Duration::from_millis(100), enc_hit_notify.notified())
+            .await
+            .is_ok()
+        {
+            panic!("ForwardMessage fetched encrypted media while download budget was held");
+        }
+        assert!(
+            !enc_hit.load(std::sync::atomic::Ordering::SeqCst),
+            "encrypted media endpoint must not be hit while download budget is held"
+        );
+        drop(exclusive);
+
+        let (to_room_id, result) =
+            tokio::time::timeout(Duration::from_secs(5), next_forward_result(&mut events))
+                .await
+                .expect("ForwardResult timed out after releasing budget");
+        assert!(
+            enc_hit.load(std::sync::atomic::Ordering::SeqCst),
+            "encrypted media endpoint must be hit once budget is released"
+        );
+        assert_eq!(to_room_id, "!dst:localhost");
+        result.expect("forwarded message must succeed once budget is released");
     }
 }

@@ -1,12 +1,12 @@
-//! Big files in the browser (PLAN §6.1 item 10). A file larger than
-//! [`crate::files::BIG_FILE`] is never read whole: the SDK's send queue would hold it
-//! several times over at once, more than a phone's tab survives. Its slices are read one
-//! after another from the browser's file instead, encrypted as they come in an encrypted
-//! room (AES-CTR with the SHA-256 of what goes out kept as it goes: the SDK's own
-//! `AttachmentEncryptor`), and gathered outside the app's memory, in a `Blob` the browser
-//! keeps. That is uploaded on its own, around the send queue; the message about it then
-//! goes through the send queue as any other. Text written meanwhile goes out at once,
-//! and the file lands when it is done.
+//! Big and spilled browser files (PLAN §6.1 item 10, 1.8 A1-2). Files larger than
+//! [`crate::files::BIG_FILE`] (20 MB), as well as smaller files that spill past the
+//! browser's 20 MB cumulative in-memory batch budget, are never read whole into wasm:
+//! their slices are read one after another from the browser's `File` instead, encrypted
+//! as they come in an encrypted room (AES-CTR with the SHA-256 of what goes out kept as
+//! it goes: the SDK's own `AttachmentEncryptor`), and gathered outside the app's memory,
+//! in a `Blob` the browser keeps. That is uploaded on its own, around the send queue; the
+//! message about it then goes through the send queue as any other. Text written meanwhile
+//! goes out at once, and the file lands when it is done.
 //!
 //! An upload lives while the page does: the file is the page's, and a reload loses it.
 //! Trying again reuses it while the page lives (the app sends [`BigUploadCmd::Start`]
@@ -27,10 +27,11 @@ use std::sync::Arc;
 use matrix_sdk::Client;
 use matrix_sdk::encryption::MediaEncryptionInfo;
 use matrix_sdk::ruma::events::room::message::{
-    AudioInfo, AudioMessageEventContent, FileInfo, FileMessageEventContent, MessageType,
-    RoomMessageEventContent, TextMessageEventContent, VideoInfo, VideoMessageEventContent,
+    AudioInfo, AudioMessageEventContent, FileInfo, FileMessageEventContent,
+    ImageMessageEventContent, MessageType, RoomMessageEventContent, TextMessageEventContent,
+    VideoInfo, VideoMessageEventContent,
 };
-use matrix_sdk::ruma::events::room::{EncryptedFile, MediaSource, ThumbnailInfo};
+use matrix_sdk::ruma::events::room::{EncryptedFile, ImageInfo, MediaSource, ThumbnailInfo};
 use matrix_sdk::ruma::{EventId, OwnedMxcUri, UInt};
 use matrix_sdk_base::crypto::AttachmentEncryptor;
 use matrix_sdk_ui::timeline::Timeline;
@@ -414,12 +415,19 @@ async fn send(
         ))),
         None => MediaSource::Plain(uri),
     };
-    let poster = match gathered
+    let small_version = gathered
         .big
-        .video
+        .picture
         .as_ref()
-        .and_then(|v| v.thumbnail.as_ref())
-    {
+        .and_then(|p| p.thumbnail.as_ref())
+        .or_else(|| {
+            gathered
+                .big
+                .video
+                .as_ref()
+                .and_then(|v| v.thumbnail.as_ref())
+        });
+    let poster = match small_version {
         Some(small) => poster(client, encrypted, small).await,
         None => None,
     };
@@ -516,11 +524,13 @@ async fn poster(
     Some((source, Box::new(info)))
 }
 
-/// The message about a big file of `size` bytes found at `source`, as the SDK makes one
-/// for a file it sends (`make_media_type` in matrix-sdk 0.20, after MSC2530): with a
-/// caption, the caption is its body and the name its file name; without, the name is
-/// its body. A video, a sound, or any other file: a picture this large is sent as a
-/// file, which no one's app tries to show at once.
+/// The message about a big or spilled file of `size` bytes found at `source`, as the SDK
+/// makes one for a file it sends (`make_media_type` in matrix-sdk 0.20, after MSC2530):
+/// with a caption, the caption is its body and the name its file name; without, the name
+/// is its body. Spilled pictures up to [`crate::files::BIG_FILE`] go out as `m.image`
+/// (with dimensions and thumbnail when parsed, or without dimensions for formats such as
+/// HEIC); pictures strictly larger than `BIG_FILE` go as `m.file` so clients do not auto-
+/// decode them inline.
 fn message_type(
     big: &BigFile,
     size: u64,
@@ -536,6 +546,23 @@ fn message_type(
     };
     let size = UInt::new(size);
     let mimetype = Some(big.mime.clone());
+    if big.is_image {
+        let (thumbnail_source, thumbnail_info) = poster.unzip();
+        let mut info = ImageInfo::new();
+        info.mimetype = mimetype;
+        info.size = size;
+        if let Some(picture) = &big.picture {
+            info.width = Some(picture.width.into());
+            info.height = Some(picture.height.into());
+        }
+        info.thumbnail_source = thumbnail_source;
+        info.thumbnail_info = thumbnail_info;
+        let mut content = ImageMessageEventContent::new(body, source);
+        content.info = Some(Box::new(info));
+        content.formatted = formatted;
+        content.filename = filename;
+        return MessageType::Image(content);
+    }
     match big.mime.split('/').next() {
         Some("video") => {
             let (thumbnail_source, thumbnail_info) = poster.unzip();
@@ -648,7 +675,15 @@ async fn gather<I: Io>(io: &mut I, file: &PickedFile, encrypted: bool) -> Result
     } else {
         None
     };
-    let big = upload::big_file(name, mime, &mut slice, movie, file.video());
+    let big = upload::big_file(
+        name,
+        mime,
+        size,
+        &mut slice,
+        movie,
+        file.video(),
+        file.small(),
+    );
     if !encrypted {
         if big.rewritten {
             io.keep(&slice)?;
@@ -1060,6 +1095,59 @@ mod tests {
             assert!(io.reads.iter().all(|(_, read)| *read <= SLICE), "{len}");
             assert_eq!(io.reads.iter().map(|(_, read)| read).sum::<usize>(), len);
             assert!(io.parts.iter().all(|part| part.is_some_and(|n| n <= SLICE)));
+        }
+    }
+
+    #[test]
+    fn gather_preserves_picture_dimensions_and_small_thumbnail_for_spilled_photos() {
+        let full = crate::upload::tests::png(1600, 1200);
+        let thumb_bytes = crate::upload::tests::png(320, 240);
+        let small = crate::files::BrowserThumbnail {
+            bytes: thumb_bytes.into(),
+            mime: "image/png",
+            width: 320,
+            height: 240,
+        };
+        let file = PickedFile::from_bytes("photo.png", "image/png", full.clone()).with_small(small);
+        let mut io = FakeIo::of(&full);
+        let gathered = block_on(gather(&mut io, &file, false)).unwrap();
+        let pic = gathered
+            .big
+            .picture
+            .expect("spilled <= BIG_FILE photo keeps picture metadata");
+        assert_eq!((pic.width, pic.height), (1600, 1200));
+        assert_eq!(
+            pic.thumbnail.as_ref().map(|t| (t.width, t.height, t.mime)),
+            Some((320, 240, "image/png"))
+        );
+    }
+
+    #[test]
+    fn message_type_sends_unparseable_spilled_heic_under_big_file_as_image_without_dimensions() {
+        let mut heic_head = b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic".to_vec();
+        let mime = crate::upload::big_file_type("IMG_0001.heic", "image/heic", &heic_head);
+        let size = 6 * 1000 * 1000;
+        let big = crate::upload::big_file(
+            "IMG_0001.heic".to_owned(),
+            mime,
+            size,
+            &mut heic_head,
+            None,
+            None,
+            None,
+        );
+        let source = MediaSource::Plain(OwnedMxcUri::from("mxc://example.org/heic"));
+        match message_type(&big, size, source, None, None) {
+            MessageType::Image(img) => {
+                let info = img.info.as_deref().expect("image info present");
+                assert_eq!(info.mimetype.as_deref(), Some("image/heic"));
+                assert_eq!(info.size, UInt::new(size));
+                assert_eq!(info.width, None);
+                assert_eq!(info.height, None);
+            }
+            other => {
+                panic!("expected MessageType::Image for spilled <= BIG_FILE HEIC, got {other:?}")
+            }
         }
     }
 
@@ -1620,6 +1708,8 @@ mod tests {
         let video = BigFile {
             name: "clip.mp4".into(),
             mime: "video/mp4".into(),
+            is_image: false,
+            picture: None,
             video: Some(upload::Video {
                 width: 1920,
                 height: 1080,
@@ -1669,6 +1759,39 @@ mod tests {
         assert_eq!(sent["body"], "huge.png");
         assert!(sent.get("filename").is_none());
         assert_eq!(sent["info"]["mimetype"], "image/png");
+
+        // A <= BIG_FILE photo spilled into big_upload keeps `m.image` with dimensions and thumbnail.
+        let spilled_photo = BigFile {
+            name: "holiday.png".into(),
+            mime: "image/png".into(),
+            is_image: true,
+            picture: Some(crate::upload::Picture {
+                width: 1600,
+                height: 1200,
+                thumbnail: None,
+            }),
+            video: None,
+            rewritten: false,
+        };
+        let sent = json(message_type(
+            &spilled_photo,
+            5_000_000,
+            source.clone(),
+            None,
+            Some((
+                MediaSource::Plain(OwnedMxcUri::from("mxc://example.org/small")),
+                Box::new(ThumbnailInfo::new()),
+            )),
+        ));
+        assert_eq!(sent["msgtype"], "m.image");
+        assert_eq!(sent["body"], "holiday.png");
+        assert_eq!(sent["info"]["mimetype"], "image/png");
+        assert_eq!(sent["info"]["size"], 5_000_000);
+        assert_eq!(
+            (sent["info"]["w"].clone(), sent["info"]["h"].clone()),
+            (1600.into(), 1200.into())
+        );
+        assert_eq!(sent["info"]["thumbnail_url"], "mxc://example.org/small");
 
         file.mime = "audio/flac".into();
         let sent = json(message_type(&file, 60_000_000, source, None, None));

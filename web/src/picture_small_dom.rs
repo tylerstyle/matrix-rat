@@ -40,6 +40,11 @@ impl Drop for Release {
 /// `upload::small_version_box` read from its header), for a picture of `original_len`
 /// bytes, within [`SMALL_TIMEOUT`]. `None` whenever the browser cannot make it in time,
 /// or it is not worth sending along: the picture then goes without one.
+///
+/// Note on Safari < 17 fallback (`L1`): if [`SMALL_TIMEOUT`] fires while an unresized
+/// `createImageBitmap(blob)` promise is still running, the inner `FallbackGuard` drops
+/// when the future is cancelled while the uncancellable browser promise finishes on its
+/// own — an accepted best-effort trade-off on timeout.
 pub(crate) async fn extract(
     file: &File,
     wanted: SmallVersionBox,
@@ -49,7 +54,7 @@ pub(crate) async fn extract(
     let mut release = Release::default();
     let bitmap = timeout(
         SMALL_TIMEOUT,
-        bitmaps::decode_blob_bitmap(file, (wanted.width, wanted.height)),
+        bitmaps::decode_blob_bitmap(file, wanted.original, (wanted.width, wanted.height)),
     )
     .await
     .ok()?

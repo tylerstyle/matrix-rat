@@ -151,7 +151,7 @@ pub mod engine {
         scaled as scale_voice_level,
     };
     pub use crate::audio::webm_opus::{
-        RemuxError, Remuxed, remux_bounded as remux_webm_opus,
+        RemuxError, Remuxed, WebmOpusStream, remux_bounded as remux_webm_opus,
         remux_salvage_bounded as remux_webm_opus_salvage,
     };
     pub use crate::composer::floor_grapheme;
@@ -186,13 +186,13 @@ pub mod engine {
     // and none whole larger than `BIG_FILE` (the page holds those: `PickedFile`).
     pub use crate::files::{
         BIG_FILE, BROWSER_SEND_LIMIT, BrowserThumbnail, LARGE_FILE, Picked, PickedFile, Source,
-        VideoMeta,
+        VideoMeta, browser_download_limit,
     };
     #[cfg(feature = "bench-pictures")]
     pub use crate::images::bench as bench_pictures;
     pub use crate::images::{
-        AvatarKind, AvatarPlacement, BrowserImageHeader, MAX_DECODE_SIDE, PictureKind,
-        PicturePlacement, check_browser_bitmap_header, fit_within,
+        AvatarKind, AvatarPlacement, AvatarScaleError, BrowserImageHeader, MAX_DECODE_SIDE,
+        PictureKind, PicturePlacement, check_browser_bitmap_header, fit_within,
     };
     pub use crate::input::{
         InputEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MediaKeyCode, ModifierKeyCode,
@@ -204,8 +204,8 @@ pub mod engine {
     };
     pub use crate::shell::held_events::HeldEvents;
     pub use crate::upload::{
-        MAX_VIDEO_THUMBNAIL_BYTES, SmallVersionBox, THUMBNAIL as UPLOAD_THUMBNAIL,
-        small_version_box,
+        MAX_VIDEO_THUMBNAIL_BYTES, SmallVersionBox, SmallVersionProbe,
+        THUMBNAIL as UPLOAD_THUMBNAIL, probe_small_version_box, small_version_box,
     };
     // The browser's session: the account service's answer, at the page's start, and the
     // single-tab browser write/panic fences.

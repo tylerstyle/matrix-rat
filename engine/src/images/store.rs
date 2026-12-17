@@ -10,7 +10,7 @@ use std::time::Duration;
 
 #[cfg(not(target_family = "wasm"))]
 use image::imageops::FilterType;
-use image::{DynamicImage, ImageEncoder, RgbaImage};
+use image::{DynamicImage, RgbaImage};
 use ratatui::buffer::Cell;
 use ratatui::layout::Rect;
 #[cfg(not(target_family = "wasm"))]
@@ -58,18 +58,34 @@ pub const BROWSER_ENCODE_PER_FRAME: usize = 2;
 /// scrolling or opening a media-heavy room stays responsive instead of blocking one frame.
 #[cfg(not(target_family = "wasm"))]
 pub const NATIVE_ENCODE_PER_FRAME: usize = 4;
-/// Room pictures kept; at 96x96 each that is some 20 MB at the very most. On top of
-/// that each keeps, for each size it is drawn at, what the terminal is sent: kitty's
-/// base64 of the pixels of those cells, which is a third more than their four bytes
-/// each. That is at most [`AVATAR_SIZES`] for each, so 512 x 3 in all; with cells of
-/// 10 by 20 pixels, some 2 KB for two cells and 9 KB for four by two, some 6 MB for
+/// Room pictures kept natively; at 96x96 each that is some 20 MB at the very most. On
+/// top of that each keeps, for each size it is drawn at, what the terminal is sent:
+/// kitty's base64 of the pixels of those cells, which is a third more than their four
+/// bytes each. That is at most [`AVATAR_SIZES`] for each, so 512 x 3 in all; with cells
+/// of 10 by 20 pixels, some 2 KB for two cells and 9 KB for four by two, some 6 MB for
 /// all 512 at both. It grows with the pixels of a cell.
 const AVATAR_ENTRIES: usize = 512;
+/// Tighter room/user picture cache cap on the browser, matching the browser `blob:` URL
+/// LRU cap (`MAX_CACHED_URLS = 128`) and holding only tiny compressed bytes.
+const BROWSER_AVATAR_ENTRIES: usize = 128;
+/// Total compressed-byte budget for browser avatars held in wasm memory (`avatar_bytes_by_id`),
+/// evicted LRU alongside [`BROWSER_AVATAR_ENTRIES`] so bloated or spam avatars cannot grow
+/// wasm linear memory unboundedly.
+const BROWSER_AVATAR_BYTES: usize = 4 * 1024 * 1024;
+/// Compressed byte threshold above which a browser avatar is re-encoded to a compact `<= 96×96`
+/// static PNG via `OsRequest::DownscaleAvatar` instead of keeping padded original bytes in
+/// wasm and `blob:` caches.
+const AVATAR_REENCODE_BYTES: usize = 64 * 1024;
+/// Largest avatar dimension handed directly to browser `<img src="blob:...">` without
+/// asynchronous `createImageBitmap` downscaling. Server thumbnails are `96×96`; larger
+/// un-thumbnailed fallbacks rescale to `96×96` off wasm linear memory first.
+const AVATAR_DIRECT_MAX_SIDE: u32 = 512;
 /// Sizes a room picture is kept made for at once: it is drawn at two (see
 /// [`ImageStore::avatar`]), and one more is spare. Frames that draw it at more sizes
 /// keep them all, until two frames in a row draw fewer.
 const AVATAR_SIZES: usize = 3;
-/// Custom emoji pictures kept; at 64x64 each that is some 4 MB at the very most.
+/// Custom emoji pictures kept natively; at 64x64 each that is some 4 MB at the very most.
+/// Custom emoji are kitty-only (`emote_pictures()` is false in the browser).
 const EMOTE_ENTRIES: usize = 256;
 /// Sizes remembered for pictures whose message did not state one.
 const LEARNED_ENTRIES: usize = 4096;
@@ -406,6 +422,8 @@ struct Small {
     used: u64,
     /// How many fetches failed in a row.
     failures: u32,
+    /// How many browser downscale decode timeouts happened for this avatar in this session.
+    timeouts: u32,
 }
 
 impl Small {
@@ -549,6 +567,48 @@ pub(crate) struct BrowserAvatarGuard {
     pub(crate) cells: Vec<SavedAvatarCell>,
 }
 
+/// Compressed avatar payload kept for browser `<img>` `blob:` URL creation (no RGBA
+/// pixel decode or PNG re-encode in wasm).
+struct BrowserAvatar {
+    bytes: Vec<u8>,
+    mime: &'static str,
+}
+
+/// Whether a header-checked browser avatar must be re-encoded through
+/// `OsRequest::DownscaleAvatar` into a compact `<= 96×96` static PNG before caching:
+/// - dimensions exceed [`AVATAR_DIRECT_MAX_SIDE`] (`512 px`),
+/// - compressed bytes exceed [`AVATAR_REENCODE_BYTES`] (`64 KiB`, e.g. padded 1×1 PNG), or
+/// - format can animate (`image/gif`, `image/webp`, or APNG with an `acTL` chunk), keeping
+///   avatars still (first frame) so they do not burn phone CPU/battery.
+fn needs_browser_avatar_reencode(bytes: &[u8], mime: &str, original: (u32, u32)) -> bool {
+    original.0 > AVATAR_DIRECT_MAX_SIDE
+        || original.1 > AVATAR_DIRECT_MAX_SIDE
+        || bytes.len() > AVATAR_REENCODE_BYTES
+        || matches!(mime, "image/gif" | "image/webp")
+        || (mime == "image/png" && super::is_animated_png(bytes))
+}
+
+/// Why a browser [`OsRequest::DownscaleAvatar`] job did not produce PNG bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AvatarScaleError {
+    /// Queue full, transient borrow, Blob, or canvas contention: retry with exponential
+    /// backoff without a per-session cap.
+    RetryLater,
+    /// Downscale decode timed out: retry with exponential backoff up to
+    /// [`AVATAR_TIMEOUT_RETRIES_MAX`] attempts per session, then mark the avatar failed
+    /// so a permanently hanging decode cannot monopolize the single downscale slot.
+    TimedOut,
+    /// Permanent decode failure on the bytes themselves.
+    Failed,
+}
+
+/// Maximum consecutive downscale decode timeouts per avatar before marking it failed
+/// for the rest of the session.
+const AVATAR_TIMEOUT_RETRIES_MAX: u32 = 3;
+
+/// Retry pause for an inline picture whose download hit [`crate::matrix::BUSY_DOWNLOAD`].
+const BUSY_PICTURE_RETRY_DELAY: Duration = Duration::from_secs(10);
+
 enum SmallState {
     Loading {
         since: Instant,
@@ -558,13 +618,23 @@ enum SmallState {
     Failed {
         retry_at: Instant,
     },
+    /// Browser avatar whose downscale job hit queue overflow or decode timeout: shows the
+    /// coloured tile until `retry_at`, then automatically requests again with exponential
+    /// backoff. Once `tick()` wakes the frame for a due deadline it sets `retry_at = None`
+    /// so an off-screen avatar never causes repeated idle redraws.
+    RetryLater {
+        retry_at: Option<Instant>,
+    },
     Ready {
-        /// Opaque monotonic identifier for browser avatar placements (`0` for emotes).
-        id: u64,
         pixels: Pixels,
         /// One for each size it is drawn at, the one drawn last at the end. A custom
         /// emoji has the one size; a room picture can have more.
         encoded: Vec<Encoded>,
+    },
+    /// Browser-native avatar backed by header-checked compressed bytes in
+    /// `avatar_bytes_by_id` (zero `DynamicImage` pixels in wasm memory).
+    BrowserReady {
+        id: u64,
     },
 }
 
@@ -598,11 +668,16 @@ pub struct ImageStore {
     /// limit, apart from the pictures in messages.
     avatars: HashMap<String, Small>,
     avatar_requests: Vec<String>,
-    /// Monotonic non-zero id assigned to each decoded avatar for browser placements.
+    /// Monotonic non-zero id assigned to each browser avatar placement.
     next_avatar_id: u64,
-    /// Active decoded RGBA8 avatar pixels indexed by opaque `id`, cleared on eviction
+    /// Active compressed browser avatar bytes indexed by opaque `id`, cleared on eviction
     /// and [`ImageStore::clear`].
-    avatar_by_id: HashMap<u64, Pixels>,
+    avatar_bytes_by_id: HashMap<u64, BrowserAvatar>,
+    /// Running byte total across [`Self::avatar_bytes_by_id`] for [`BROWSER_AVATAR_BYTES`].
+    avatar_bytes_total: usize,
+    /// In-flight browser `DownscaleAvatar` requests (`id -> mxc:// url`) for oversized,
+    /// padded (`> AVATAR_REENCODE_BYTES`), or animated avatars.
+    pending_avatar_rescales: HashMap<u64, String>,
     /// Browser avatar placements recorded during the current frame (empty on terminal).
     avatar_placements: Vec<AvatarPlacement>,
     /// Per-placement tile backup and expected cleared cells (1-to-1 with `avatar_placements`).
@@ -649,6 +724,10 @@ pub struct ImageStore {
     pending_decodes: HashMap<u64, PendingBrowserDecode>,
     /// Browser bitmap IDs to `.close()` and drop via `OsRequest::ReleaseImages`.
     released_bitmaps: Vec<u64>,
+    /// Per-picture retry deadlines for inline pictures that hit
+    /// [`crate::matrix::BUSY_DOWNLOAD`]. `None` means the deadline already fired its
+    /// one-shot redraw wake in `tick()` and awaits the next on-screen `request()`.
+    busy_picture_retries: HashMap<String, Option<Instant>>,
     /// Queued browser bitmap `DecodeImage` / `SampleBitmapRgba` requests.
     bitmap_requests: Vec<OsRequest>,
 }
@@ -696,7 +775,9 @@ impl ImageStore {
             avatars: HashMap::new(),
             avatar_requests: Vec::new(),
             next_avatar_id: 1,
-            avatar_by_id: HashMap::new(),
+            avatar_bytes_by_id: HashMap::new(),
+            avatar_bytes_total: 0,
+            pending_avatar_rescales: HashMap::new(),
             avatar_placements: Vec::new(),
             avatar_guards: Vec::new(),
             avatar_retries: HashMap::new(),
@@ -721,6 +802,7 @@ impl ImageStore {
             next_bitmap_id: 1,
             pending_decodes: HashMap::new(),
             released_bitmaps: Vec::new(),
+            busy_picture_retries: HashMap::new(),
             bitmap_requests: Vec::new(),
         }
     }
@@ -858,6 +940,33 @@ impl ImageStore {
         }
     }
 
+    fn max_avatar_entries(&self) -> usize {
+        if self.platform.is_browser() {
+            BROWSER_AVATAR_ENTRIES
+        } else {
+            AVATAR_ENTRIES
+        }
+    }
+
+    fn insert_browser_avatar(&mut self, id: u64, avatar: BrowserAvatar) {
+        let added = avatar.bytes.len();
+        if let Some(prev) = self.avatar_bytes_by_id.insert(id, avatar) {
+            self.avatar_bytes_total = self.avatar_bytes_total.saturating_sub(prev.bytes.len());
+        }
+        self.avatar_bytes_total = self.avatar_bytes_total.saturating_add(added);
+    }
+
+    fn remove_browser_avatar(&mut self, id: u64) {
+        if let Some(prev) = self.avatar_bytes_by_id.remove(&id) {
+            self.avatar_bytes_total = self.avatar_bytes_total.saturating_sub(prev.bytes.len());
+        }
+    }
+
+    fn clear_browser_avatars(&mut self) {
+        self.avatar_bytes_by_id.clear();
+        self.avatar_bytes_total = 0;
+    }
+
     /// Limits how many inline pictures may be encoded in a single frame (`None` for
     /// unlimited, the terminal default).
     pub fn set_encode_budget(&mut self, budget: Option<usize>) {
@@ -871,7 +980,10 @@ impl ImageStore {
             self.platform = platform;
             self.layout_rev += 1;
             if !platform.is_browser() {
-                self.avatar_by_id.clear();
+                self.clear_browser_avatars();
+                self.pending_avatar_rescales.clear();
+                self.bitmap_requests
+                    .retain(|req| !matches!(req, OsRequest::DownscaleAvatar { .. }));
                 self.avatar_placements.clear();
                 self.avatar_guards.clear();
                 self.avatar_retries.clear();
@@ -953,8 +1065,8 @@ impl ImageStore {
     pub fn tick(&mut self) -> bool {
         self.spinner = (self.spinner + 1) % SPINNER.len();
         let mut retry_due = false;
+        let now = Instant::now();
         if !self.avatar_retries.is_empty() || !self.picture_retries.is_empty() {
-            let now = Instant::now();
             for retry in self
                 .avatar_retries
                 .values_mut()
@@ -967,6 +1079,20 @@ impl ImageStore {
                     retry.retry_at = None;
                     retry_due = true;
                 }
+            }
+        }
+        for small in self.avatars.values_mut() {
+            if let SmallState::RetryLater { retry_at } = &mut small.state
+                && retry_at.is_some_and(|at| at <= now)
+            {
+                *retry_at = None;
+                retry_due = true;
+            }
+        }
+        for retry_at in self.busy_picture_retries.values_mut() {
+            if retry_at.is_some_and(|at| at <= now) {
+                *retry_at = None;
+                retry_due = true;
             }
         }
         self.animating || retry_due
@@ -989,7 +1115,18 @@ impl ImageStore {
         if let Some(entry) = self.entries.get_mut(&info.key) {
             entry.used = frame;
             match entry.state {
-                State::Ready { .. } | State::Failed(_) => return,
+                State::Ready { .. } => return,
+                State::Failed(_) => {
+                    if self
+                        .busy_picture_retries
+                        .get(&info.key)
+                        .is_some_and(|retry_at| retry_at.is_none_or(|at| Instant::now() >= at))
+                    {
+                        self.busy_picture_retries.remove(&info.key);
+                    } else {
+                        return;
+                    }
+                }
                 State::Loading { since }
                     if since.elapsed() < REQUEST_TIMEOUT && skip_reason.is_none() =>
                 {
@@ -1086,6 +1223,7 @@ impl ImageStore {
                 .min_by_key(|(_, entry)| entry.used)
                 .map(|(key, _)| key.clone());
             let Some(key) = oldest else { return };
+            self.busy_picture_retries.remove(&key);
             match self.entries.remove(&key).map(|entry| entry.state) {
                 Some(State::Ready {
                     encoded, bitmap_id, ..
@@ -1138,13 +1276,15 @@ impl ImageStore {
         self.unverified.clear();
         self.avatars.clear();
         self.avatar_requests.clear();
-        self.avatar_by_id.clear();
+        self.clear_browser_avatars();
+        self.pending_avatar_rescales.clear();
         self.avatar_placements.clear();
         self.avatar_guards.clear();
         self.avatar_retries.clear();
         self.picture_placements.clear();
         self.picture_guards.clear();
         self.picture_retries.clear();
+        self.busy_picture_retries.clear();
         self.emotes.clear();
         self.emote_requests.clear();
         self.emotes_painted_over.clear();
@@ -1152,9 +1292,9 @@ impl ImageStore {
         self.emote_rev += 1;
     }
 
-    /// Releases cached inline browser bitmaps and drops in-flight inline fetches when
-    /// leaving a room, keeping learned dimensions, avatars, emotes, and any open viewer
-    /// bitmap intact.
+    /// Releases cached inline browser bitmaps (and halfblocks-sampled inline entries in the
+    /// browser) and drops in-flight inline fetches when leaving a room, keeping learned
+    /// dimensions, avatars, emotes, and any open viewer intact.
     pub fn release_inline_bitmaps(&mut self) {
         let mut dropped_ids = std::collections::HashSet::new();
         self.pending_decodes.retain(|&id, pending| {
@@ -1177,6 +1317,7 @@ impl ImageStore {
             });
         }
         self.requests.retain(|req| req.full);
+        let browser = self.platform.is_browser();
         self.entries.retain(|_, entry| match &mut entry.state {
             State::Ready {
                 bitmap_id: Some(id),
@@ -1187,6 +1328,14 @@ impl ImageStore {
                 Self::discard(&mut self.garbage, encoded.take());
                 self.released_bitmaps.push(id);
                 self.picture_retries.remove(&id);
+                false
+            }
+            State::Ready {
+                bitmap_id: None,
+                encoded,
+                ..
+            } if browser => {
+                Self::discard(&mut self.garbage, encoded.take());
                 false
             }
             State::Loading { .. } => false,
@@ -1203,9 +1352,20 @@ impl ImageStore {
         let wanted = match self.avatars.get(url).map(|avatar| &avatar.state) {
             None => true,
             Some(SmallState::Loading { since }) => since.elapsed() >= REQUEST_TIMEOUT,
-            _ => false,
+            Some(SmallState::RetryLater { retry_at }) => {
+                retry_at.is_none_or(|at| Instant::now() >= at)
+            }
+            Some(
+                SmallState::Failed { .. }
+                | SmallState::Ready { .. }
+                | SmallState::BrowserReady { .. },
+            ) => false,
         };
         if wanted {
+            let (failures, timeouts) = self
+                .avatars
+                .get(url)
+                .map_or((0, 0), |existing| (existing.failures, existing.timeouts));
             self.avatars.insert(
                 url.to_owned(),
                 Small {
@@ -1213,7 +1373,8 @@ impl ImageStore {
                         since: Instant::now(),
                     },
                     used: self.frame,
-                    failures: 0,
+                    failures,
+                    timeouts,
                 },
             );
             self.avatar_requests.push(url.to_owned());
@@ -1232,7 +1393,10 @@ impl ImageStore {
         avatar.used = self.frame;
         match &avatar.state {
             SmallState::Ready { pixels, .. } => Some(Arc::clone(pixels)),
-            SmallState::Loading { .. } | SmallState::Failed { .. } => None,
+            SmallState::Loading { .. }
+            | SmallState::Failed { .. }
+            | SmallState::RetryLater { .. }
+            | SmallState::BrowserReady { .. } => None,
         }
     }
 
@@ -1327,7 +1491,7 @@ impl ImageStore {
         if covered {
             return false;
         }
-        let SmallState::Ready { id, .. } = avatar.state else {
+        let SmallState::BrowserReady { id } = avatar.state else {
             return false;
         };
         if id == 0 {
@@ -1500,6 +1664,28 @@ impl ImageStore {
     pub fn on_browser_avatar_succeeded(&mut self, id: u64) {
         if !self.avatar_retries.is_empty() {
             self.avatar_retries.remove(&id);
+        }
+    }
+
+    /// Next retry deadline for a failed browser avatar `id`, if it is currently backed off.
+    pub fn avatar_retry_at(&self, id: u64) -> Option<Instant> {
+        self.avatar_retries
+            .get(&id)
+            .and_then(|retry| retry.retry_at)
+    }
+
+    /// Whether `id` still corresponds to an active, non-evicted, non-superseded
+    /// `OsRequest::DownscaleAvatar` job (`images N1`).
+    pub fn has_pending_avatar_rescale(&self, id: u64) -> bool {
+        self.pending_avatar_rescales.contains_key(&id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expire_avatar_retry_for_test(&mut self, url: &str) {
+        if let Some(avatar) = self.avatars.get_mut(url)
+            && let SmallState::RetryLater { retry_at } = &mut avatar.state
+        {
+            *retry_at = Some(Instant::now() - Duration::from_millis(1));
         }
     }
 
@@ -1742,29 +1928,14 @@ impl ImageStore {
 
     /// Whether a cached browser avatar `id` is still held in the store (not evicted or cleared).
     pub fn has_avatar(&self, id: u64) -> bool {
-        self.avatar_by_id.contains_key(&id)
+        self.avatar_bytes_by_id.contains_key(&id)
     }
 
-    /// PNG-encoded bytes for an active browser avatar `id`, or `None` if evicted or unknown.
-    pub fn avatar_png(&self, id: u64) -> Option<Vec<u8>> {
-        let img = self.avatar_by_id.get(&id)?.as_rgba8()?;
-        if img.width() == 0 || img.height() == 0 {
-            return None;
-        }
-        let mut out = Vec::new();
-        image::codecs::png::PngEncoder::new_with_quality(
-            &mut out,
-            image::codecs::png::CompressionType::Fast,
-            image::codecs::png::FilterType::Sub,
-        )
-        .write_image(
-            img.as_raw(),
-            img.width(),
-            img.height(),
-            image::ExtendedColorType::Rgba8,
-        )
-        .ok()?;
-        Some(out)
+    /// Header-verified compressed bytes and MIME type for an active browser avatar `id`,
+    /// or `None` if evicted or unknown. Zero-copy: avoids PNG re-encoding inside draw.
+    pub fn avatar_bytes(&self, id: u64) -> Option<(&[u8], &'static str)> {
+        let entry = self.avatar_bytes_by_id.get(&id)?;
+        (!entry.bytes.is_empty()).then_some((entry.bytes.as_slice(), entry.mime))
     }
 
     /// The addresses asked for since the last call, for the worker.
@@ -1772,7 +1943,8 @@ impl ImageStore {
         std::mem::take(&mut self.avatar_requests)
     }
 
-    /// The worker fetched (or failed to fetch) a room's picture.
+    /// The worker fetched (or failed to fetch) a room's picture (native decoded path, or
+    /// failure from either platform).
     pub fn on_avatar(&mut self, url: &str, result: Result<Decoded, String>) {
         // Not asked for (any more), such as after logging out.
         let Some(avatar) = self.avatars.get_mut(url) else {
@@ -1784,30 +1956,118 @@ impl ImageStore {
         match result {
             Ok(decoded) => {
                 avatar.failures = 0;
-                if self.platform.is_browser() {
-                    // Keep one RGBA8 pixel format on the browser so `avatar_png()` encodes directly.
-                    let pixels = if decoded.pixels.as_rgba8().is_some() {
-                        decoded.pixels
-                    } else {
-                        Arc::new(DynamicImage::ImageRgba8(decoded.pixels.to_rgba8()))
-                    };
-                    let id = self.next_avatar_id;
-                    self.next_avatar_id = self.next_avatar_id.wrapping_add(1).max(1);
+                if !self.platform.is_browser() {
                     avatar.state = SmallState::Ready {
-                        id,
-                        pixels: Arc::clone(&pixels),
-                        encoded: Vec::new(),
-                    };
-                    self.avatar_by_id.insert(id, pixels);
-                } else {
-                    avatar.state = SmallState::Ready {
-                        id: 0,
                         pixels: decoded.pixels,
                         encoded: Vec::new(),
                     };
                 }
             }
             Err(_) => avatar.fail(),
+        }
+    }
+
+    /// The worker fetched header-verified compressed avatar bytes on the browser. Compact
+    /// static avatars (`<= 512×512`, `<= 64 KiB`, non-animated) are stored directly for
+    /// native `<img>` `blob:` URL display; oversized, padded, or animated (GIF/WebP/APNG)
+    /// avatars queue an asynchronous browser-side re-encode (`OsRequest::DownscaleAvatar`)
+    /// so avatars stay compact and still (frame 0).
+    pub fn on_avatar_bytes(
+        &mut self,
+        url: &str,
+        bytes: Vec<u8>,
+        mime: &'static str,
+        original: (u32, u32),
+    ) {
+        let Some(avatar) = self.avatars.get_mut(url) else {
+            return;
+        };
+        if !matches!(avatar.state, SmallState::Loading { .. }) {
+            return;
+        }
+        if bytes.is_empty() || original.0 == 0 || original.1 == 0 {
+            avatar.fail();
+            return;
+        }
+        if needs_browser_avatar_reencode(&bytes, mime, original) {
+            let rescale_id = self.next_bitmap_id;
+            self.next_bitmap_id = self.next_bitmap_id.wrapping_add(1).max(1);
+            avatar.state = SmallState::Loading {
+                since: Instant::now(),
+            };
+            // Drop any superseded older rescale id for this same URL so the shell queue
+            // cancels it instead of decoding the same avatar twice (`images N1`).
+            self.pending_avatar_rescales
+                .retain(|_, pending_url| pending_url != url);
+            self.pending_avatar_rescales
+                .insert(rescale_id, url.to_owned());
+            self.bitmap_requests.push(OsRequest::DownscaleAvatar {
+                id: rescale_id,
+                bytes,
+                mime,
+                original,
+            });
+            return;
+        }
+        avatar.failures = 0;
+        avatar.timeouts = 0;
+        let id = self.next_avatar_id;
+        self.next_avatar_id = self.next_avatar_id.wrapping_add(1).max(1);
+        avatar.state = SmallState::BrowserReady { id };
+        self.insert_browser_avatar(id, BrowserAvatar { bytes, mime });
+        self.evict_avatars();
+    }
+
+    /// Handles the outcome of [`OsRequest::DownscaleAvatar`] from the browser shell.
+    /// Returns `true` when visible avatar state changed and a redraw is due.
+    pub fn on_browser_avatar_scaled(
+        &mut self,
+        id: u64,
+        result: Result<(Vec<u8>, &'static str), AvatarScaleError>,
+    ) -> bool {
+        let Some(url) = self.pending_avatar_rescales.remove(&id) else {
+            return false;
+        };
+        let Some(avatar) = self.avatars.get_mut(&url) else {
+            return false;
+        };
+        if !matches!(avatar.state, SmallState::Loading { .. }) {
+            return false;
+        }
+        match result {
+            Ok((bytes, mime)) if !bytes.is_empty() => {
+                avatar.failures = 0;
+                avatar.timeouts = 0;
+                let avatar_id = self.next_avatar_id;
+                self.next_avatar_id = self.next_avatar_id.wrapping_add(1).max(1);
+                avatar.state = SmallState::BrowserReady { id: avatar_id };
+                self.insert_browser_avatar(avatar_id, BrowserAvatar { bytes, mime });
+                self.evict_avatars();
+                true
+            }
+            Err(AvatarScaleError::RetryLater) => {
+                avatar.failures = avatar.failures.saturating_add(1);
+                avatar.state = SmallState::RetryLater {
+                    retry_at: Some(Instant::now() + browser_avatar_retry_wait(avatar.failures)),
+                };
+                true
+            }
+            Err(AvatarScaleError::TimedOut) => {
+                avatar.timeouts = avatar.timeouts.saturating_add(1);
+                avatar.failures = avatar.failures.saturating_add(1);
+                if avatar.timeouts >= AVATAR_TIMEOUT_RETRIES_MAX {
+                    avatar.fail();
+                } else {
+                    avatar.state = SmallState::RetryLater {
+                        retry_at: Some(Instant::now() + browser_avatar_retry_wait(avatar.failures)),
+                    };
+                }
+                true
+            }
+            Ok(_) | Err(AvatarScaleError::Failed) => {
+                avatar.fail();
+                true
+            }
         }
     }
 
@@ -1818,26 +2078,40 @@ impl ImageStore {
             .push((Target::Avatar(url.to_owned(), cells), x, y));
     }
 
-    /// Keeps the room pictures within their limit, dropping those unseen for longest.
+    /// Keeps the room pictures within their count and (in the browser) compressed-byte
+    /// limits, dropping those unseen for longest.
     fn evict_avatars(&mut self) {
-        while self.avatars.len() > AVATAR_ENTRIES {
+        let limit = self.max_avatar_entries();
+        let byte_limit = self.platform.is_browser().then_some(BROWSER_AVATAR_BYTES);
+        while self.avatars.len() > limit
+            || byte_limit.is_some_and(|cap| self.avatar_bytes_total > cap)
+        {
+            let over_count = self.avatars.len() > limit;
             let oldest = self
                 .avatars
                 .iter()
                 .filter(|(_, avatar)| avatar.used < self.frame)
+                .filter(|(_, avatar)| {
+                    over_count || matches!(avatar.state, SmallState::BrowserReady { .. })
+                })
                 .min_by_key(|(_, avatar)| avatar.used)
                 .map(|(url, _)| url.clone());
             let Some(url) = oldest else { return };
-            if let Some(Small {
-                state: SmallState::Ready { id, encoded, .. },
-                ..
-            }) = self.avatars.remove(&url)
-            {
-                if id != 0 {
-                    self.avatar_by_id.remove(&id);
+            match self.avatars.remove(&url).map(|small| small.state) {
+                Some(SmallState::Ready { encoded, .. }) => {
+                    Self::discard(&mut self.garbage, encoded);
+                }
+                Some(SmallState::BrowserReady { id }) => {
+                    self.remove_browser_avatar(id);
                     self.avatar_retries.remove(&id);
                 }
-                Self::discard(&mut self.garbage, encoded);
+                Some(SmallState::Loading { .. }) => {
+                    // Cancel any queued browser downscale job for an evicted Loading avatar
+                    // so the shell queue drops it before decoding (`images N1`).
+                    self.pending_avatar_rescales
+                        .retain(|_, pending_url| pending_url != &url);
+                }
+                Some(SmallState::Failed { .. } | SmallState::RetryLater { .. }) | None => {}
             }
         }
     }
@@ -1916,6 +2190,7 @@ impl ImageStore {
                     },
                     used: frame,
                     failures: 0,
+                    timeouts: 0,
                 },
             );
             self.emote_requests.push(url.to_owned());
@@ -1949,7 +2224,6 @@ impl ImageStore {
                 self.emote_rev += 1;
                 small.failures = 0;
                 small.state = SmallState::Ready {
-                    id: 0,
                     pixels: decoded.pixels,
                     encoded: Vec::new(),
                 };
@@ -2053,6 +2327,7 @@ impl ImageStore {
         self.layout_rev += 1;
         match result {
             Ok(decoded) => {
+                self.busy_picture_retries.remove(key);
                 self.learn(key, decoded.original);
                 self.insert(
                     key,
@@ -2065,7 +2340,17 @@ impl ImageStore {
                     },
                 );
             }
-            Err(reason) => self.insert(key, State::Failed(reason)),
+            Err(reason) => {
+                if reason == crate::matrix::BUSY_DOWNLOAD {
+                    self.busy_picture_retries.insert(
+                        key.to_owned(),
+                        Some(Instant::now() + BUSY_PICTURE_RETRY_DELAY),
+                    );
+                } else {
+                    self.busy_picture_retries.remove(key);
+                }
+                self.insert(key, State::Failed(reason));
+            }
         }
     }
 
@@ -2187,6 +2472,7 @@ impl ImageStore {
             id,
             bytes,
             mime,
+            original,
             target,
         });
     }
@@ -2327,20 +2613,32 @@ impl ImageStore {
                 .flatten()
                 .map(|img| Arc::new(DynamicImage::ImageRgba8(img)));
 
+        // In halfblocks mode (`!browser_pictures`), the browser `ImageBitmap` was only
+        // decoded so it could be sampled into RGBA; release it immediately once sampled
+        // so bitmaps do not stay pinned in GPU/browser memory.
+        let release_bitmap = !self.browser_pictures();
         if let Some(viewer) = self.viewer.as_mut()
             && let ViewerState::Ready {
                 pixels,
-                bitmap_id: Some(vid),
+                bitmap_id,
+                bitmap_size,
                 ..
             } = &mut viewer.state
-            && *vid == id
+            && *bitmap_id == Some(id)
         {
             let Some(arc) = valid_img else {
+                *bitmap_id = None;
+                *bitmap_size = None;
                 self.released_bitmaps.push(id);
                 viewer.state = ViewerState::Failed("could not be loaded".to_owned());
                 return true;
             };
             *pixels = Some(Arc::clone(&arc));
+            if release_bitmap {
+                *bitmap_id = None;
+                *bitmap_size = None;
+                self.released_bitmaps.push(id);
+            }
             viewer.encoded = None;
             let key = viewer.info.key.clone();
             let orig = viewer.original.unwrap_or((width, height));
@@ -2388,14 +2686,24 @@ impl ImageStore {
             return true;
         };
         if let Some(Entry {
-            state: State::Ready {
-                pixels, encoded, ..
-            },
+            state:
+                State::Ready {
+                    pixels,
+                    encoded,
+                    bitmap_id,
+                    bitmap_size,
+                    ..
+                },
             ..
         }) = self.entries.get_mut(&key)
         {
             Self::discard(&mut self.garbage, encoded.take());
             *pixels = Some(arc);
+            if release_bitmap {
+                *bitmap_id = None;
+                *bitmap_size = None;
+                self.released_bitmaps.push(id);
+            }
             self.evict();
             return true;
         }
@@ -3615,6 +3923,7 @@ mod tests {
                     },
                     used: 0,
                     failures: 1,
+                    timeouts: 0,
                 },
             );
         }
@@ -3918,9 +4227,11 @@ mod tests {
             ]
         );
 
-        // Deliver two decoded avatars and one failure.
-        store.on_avatar(room_url, Ok(decoded(96, 96)));
-        store.on_avatar(user_url, Ok(decoded(64, 64)));
+        // Deliver two header-verified compressed avatars and one failure.
+        let room_bytes = vec![0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3];
+        let user_bytes = vec![0x89, b'P', b'N', b'G', 4, 5, 6];
+        store.on_avatar_bytes(room_url, room_bytes.clone(), "image/jpeg", (96, 96));
+        store.on_avatar_bytes(user_url, user_bytes.clone(), "image/png", (64, 64));
         store.on_avatar(broken_url, Err("not found".into()));
 
         // Next frame places the two ready avatars, never the failed one.
@@ -3962,12 +4273,14 @@ mod tests {
 
         assert!(store.has_avatar(p_room.id));
         assert!(store.has_avatar(p_user.id));
-        let room_png = store.avatar_png(p_room.id).unwrap();
-        let room_dec = image::load_from_memory(&room_png).unwrap().to_rgba8();
-        assert_eq!((room_dec.width(), room_dec.height()), (96, 96));
-        let user_png = store.avatar_png(p_user.id).unwrap();
-        let user_dec = image::load_from_memory(&user_png).unwrap().to_rgba8();
-        assert_eq!((user_dec.width(), user_dec.height()), (64, 64));
+        assert_eq!(
+            store.avatar_bytes(p_room.id),
+            Some((room_bytes.as_slice(), "image/jpeg"))
+        );
+        assert_eq!(
+            store.avatar_bytes(p_user.id),
+            Some((user_bytes.as_slice(), "image/png"))
+        );
 
         // Privacy: Debug of both store and placements never reveals mxc:// URLs.
         let debug_text = format!("{store:?} {:?}", store.avatar_placements());
@@ -3986,7 +4299,7 @@ mod tests {
         ));
         assert!(store.avatar_placements().is_empty());
         assert!(store.has_avatar(p_room.id));
-        assert!(store.avatar_png(p_room.id).is_some());
+        assert!(store.avatar_bytes(p_room.id).is_some());
 
         // Occluding a rectangle drops only intersecting placements.
         store.begin_frame();
@@ -4009,9 +4322,10 @@ mod tests {
         let _ = store.occlude_avatars_restoring(Rect::new(0, 2, 10, 2));
         assert_eq!(store.avatar_placements(), &[p_user]);
 
-        // Eviction drops old entries from `avatar_by_id` too; re-fetching yields a fresh id.
+        // Eviction uses the tighter 128-entry browser cap and drops old entries from
+        // `avatar_bytes_by_id`; re-fetching yields a strictly newer id.
         let evicted_id = p_room.id;
-        for n in 0..AVATAR_ENTRIES + 10 {
+        for n in 0..BROWSER_AVATAR_ENTRIES + 10 {
             store.begin_frame();
             let filler = format!("mxc://example.org/filler-{n}");
             let _ = store.place_avatar(
@@ -4022,11 +4336,11 @@ mod tests {
                 AvatarKind::Room,
                 false,
             );
-            store.on_avatar(&filler, Ok(decoded(16, 16)));
+            store.on_avatar_bytes(&filler, vec![0x89, b'P', b'N', b'G'], "image/png", (32, 32));
         }
         assert!(!store.has_avatar(evicted_id));
-        assert!(store.avatar_png(evicted_id).is_none());
-        assert!(store.avatar_by_id.len() <= AVATAR_ENTRIES);
+        assert!(store.avatar_bytes(evicted_id).is_none());
+        assert!(store.avatar_bytes_by_id.len() <= BROWSER_AVATAR_ENTRIES);
 
         // Re-fetching the evicted URL allocates a strictly newer id.
         store.begin_frame();
@@ -4038,7 +4352,7 @@ mod tests {
             AvatarKind::Room,
             false,
         ));
-        store.on_avatar(room_url, Ok(decoded(96, 96)));
+        store.on_avatar_bytes(room_url, room_bytes.clone(), "image/jpeg", (96, 96));
         store.begin_frame();
         assert!(store.place_avatar(
             room_url,
@@ -4051,7 +4365,10 @@ mod tests {
         let new_id = store.avatar_placements()[0].id;
         assert!(new_id > evicted_id);
         assert!(store.has_avatar(new_id));
-        assert!(store.avatar_png(new_id).is_some());
+        assert_eq!(
+            store.avatar_bytes(new_id),
+            Some((room_bytes.as_slice(), "image/jpeg"))
+        );
 
         // Disabling browser avatars clears active placements immediately.
         store.set_browser_avatars(false);
@@ -4060,11 +4377,11 @@ mod tests {
         store.set_browser_avatars(true);
         assert!(store.browser_avatars());
 
-        // `clear()` (logout) wipes placements and cached pixel handles.
+        // `clear()` (logout) wipes placements and cached byte handles.
         store.clear();
         assert!(store.avatar_placements().is_empty());
         assert!(!store.has_avatar(new_id));
-        assert!(store.avatar_png(new_id).is_none());
+        assert!(store.avatar_bytes(new_id).is_none());
     }
 
     #[test]
@@ -4090,25 +4407,86 @@ mod tests {
             "terminal avatar must not be converted to RGBA8"
         );
         assert!(pixels.as_rgba8().is_none());
-        assert!(kitty_store.avatar_by_id.is_empty());
+        assert!(kitty_store.avatar_bytes_by_id.is_empty());
         assert!(kitty_store.avatar_placements().is_empty());
 
-        // Browser path: converts RGB8 to RGBA8 once and indexes it in `avatar_by_id`.
+        // Browser path: stores compressed bytes directly without RGBA decode or PNG re-encode,
+        // and routes oversized (> 512×512) un-thumbnailed fallbacks through DownscaleAvatar.
         let mut web_store = ImageStore::new(Graphics::halfblocks());
         web_store.set_platform(Platform::Browser);
         web_store.begin_frame();
         assert!(!web_store.place_avatar(url, Rect::new(2, 3, 2, 1), 0, 1, AvatarKind::Room, false));
-        web_store.on_avatar(url, Ok(rgb_decoded()));
+        web_store.on_avatar_bytes(url, vec![0xFF, 0xD8, 0xFF, 0xE0], "image/jpeg", (96, 96));
+        assert!(web_store.take_os_requests().is_empty());
         web_store.begin_frame();
         assert!(web_store.place_avatar(url, Rect::new(2, 3, 2, 1), 0, 1, AvatarKind::Room, false));
         let id = web_store.avatar_placements()[0].id;
         assert_ne!(id, 0);
-        assert_eq!(web_store.avatar_by_id.len(), 1);
+        assert_eq!(web_store.avatar_bytes_by_id.len(), 1);
         assert!(web_store.has_avatar(id));
-        let png = web_store.avatar_png(id).expect("browser PNG lookup");
-        let dec = image::load_from_memory(&png).unwrap().to_rgba8();
-        assert_eq!((dec.width(), dec.height()), (32, 32));
-        assert_eq!(dec.get_pixel(0, 0).0, [12, 34, 56, 255]);
+        assert_eq!(
+            web_store.avatar_bytes(id),
+            Some(([0xFFu8, 0xD8, 0xFF, 0xE0].as_slice(), "image/jpeg"))
+        );
+
+        // Oversized (> 512×512) fallback avatar requests async browser downscaling first.
+        let big_url = "mxc://example.org/unthumbnailed-avatar";
+        web_store.begin_frame();
+        assert!(!web_store.place_avatar(
+            big_url,
+            Rect::new(2, 5, 2, 1),
+            0,
+            1,
+            AvatarKind::User,
+            false,
+        ));
+        web_store.on_avatar_bytes(
+            big_url,
+            vec![0x89, b'P', b'N', b'G'],
+            "image/png",
+            (2048, 2048),
+        );
+        let reqs = web_store.take_os_requests();
+        let [
+            OsRequest::DownscaleAvatar {
+                id: scale_id,
+                original,
+                ..
+            },
+        ] = reqs.as_slice()
+        else {
+            panic!("expected DownscaleAvatar, got {reqs:?}");
+        };
+        assert_eq!(*original, (2048, 2048));
+        let scale_id = *scale_id;
+        // Not placed until the browser returns the downscaled bytes.
+        web_store.begin_frame();
+        assert!(!web_store.place_avatar(
+            big_url,
+            Rect::new(2, 5, 2, 1),
+            0,
+            1,
+            AvatarKind::User,
+            false,
+        ));
+        assert!(web_store.on_browser_avatar_scaled(
+            scale_id,
+            Ok((vec![0x89, b'P', b'N', b'G', 9], "image/png"))
+        ));
+        web_store.begin_frame();
+        assert!(web_store.place_avatar(
+            big_url,
+            Rect::new(2, 5, 2, 1),
+            0,
+            1,
+            AvatarKind::User,
+            false,
+        ));
+        let scaled_av_id = web_store.avatar_placements()[0].id;
+        assert_eq!(
+            web_store.avatar_bytes(scaled_av_id),
+            Some(([0x89u8, b'P', b'N', b'G', 9].as_slice(), "image/png"))
+        );
     }
 
     #[test]
@@ -4128,7 +4506,7 @@ mod tests {
 
         store.begin_frame();
         assert!(!store.place_avatar(url, Rect::new(2, 3, 2, 1), 0, 1, AvatarKind::Room, false));
-        store.on_avatar(url, Ok(decoded(64, 64)));
+        store.on_avatar_bytes(url, vec![0x89, b'P', b'N', b'G'], "image/png", (64, 64));
 
         // First draw places it.
         store.begin_frame();
@@ -4599,6 +4977,7 @@ mod tests {
             id: 42,
             bytes: vec![0xBB; 99],
             mime: "image/jpeg",
+            original: (640, 480),
             target: (160, 120),
         };
         let dec_dbg = format!("{req_decode:?}");
@@ -4606,6 +4985,18 @@ mod tests {
         assert!(dec_dbg.contains("bytes_len: 99"), "{dec_dbg}");
         assert!(dec_dbg.contains("image/jpeg"), "{dec_dbg}");
         assert!(!dec_dbg.contains("187"), "{dec_dbg}"); // 0xBB
+
+        let req_scale = OsRequest::DownscaleAvatar {
+            id: 43,
+            bytes: vec![0xDD; 77],
+            mime: "image/webp",
+            original: (2048, 2048),
+        };
+        let scale_dbg = format!("{req_scale:?}");
+        assert!(scale_dbg.contains("DownscaleAvatar"), "{scale_dbg}");
+        assert!(scale_dbg.contains("bytes_len: 77"), "{scale_dbg}");
+        assert!(scale_dbg.contains("image/webp"), "{scale_dbg}");
+        assert!(!scale_dbg.contains("221"), "{scale_dbg}"); // 0xDD
 
         let req_rel = OsRequest::ReleaseImages(vec![7, 8]);
         let rel_dbg = format!("{req_rel:?}");
@@ -4747,6 +5138,7 @@ mod tests {
                 },
                 used: store.frame,
                 failures: 0,
+                timeouts: 0,
             },
         );
         let _ = store.take_os_requests();
@@ -4875,5 +5267,511 @@ mod tests {
         store.open_viewer(&first);
         let g5 = store.viewer_generation().expect("reopened viewer has gen");
         assert!(g5 > g4);
+    }
+
+    #[test]
+    fn halfblocks_mode_releases_browser_image_bitmap_once_rgba_is_sampled() {
+        let mut store = ImageStore::new(Graphics::halfblocks());
+        store.set_platform(Platform::Browser);
+        store.set_browser_pictures(false); // `images = "halfblocks"`
+
+        // 1. Inline image: decode -> sample RGBA -> releases ImageBitmap immediately.
+        let inline_info = remote_image("mxc://example.org/hb-inline", Some((160, 120)));
+        store.begin_frame();
+        store.request(&inline_info);
+        let _ = store.take_requests();
+        store.on_image_bytes(
+            &inline_info.key,
+            false,
+            vec![1, 2, 3],
+            "image/png",
+            (160, 120),
+            (160, 120),
+        );
+        let reqs = store.take_os_requests();
+        let [OsRequest::DecodeImage { id: inline_id, .. }] = reqs.as_slice() else {
+            panic!("expected DecodeImage, got {reqs:?}");
+        };
+        let inline_id = *inline_id;
+        assert!(store.on_browser_image_decoded(inline_id, Ok((160, 120))));
+        let _ = store.take_os_requests(); // SampleBitmapRgba
+
+        let rgba = vec![200u8; 4 * 4 * 4];
+        assert!(store.on_browser_image_rgba(inline_id, 4, 4, rgba.clone()));
+        assert_eq!(
+            store.take_os_requests(),
+            vec![OsRequest::ReleaseImages(vec![inline_id])],
+            "halfblocks mode must close inline ImageBitmap right after RGBA sampling"
+        );
+        // Inline entry remains ready for halfblock rendering without a lingering bitmap_id.
+        assert!(matches!(
+            store.entries.get(&inline_info.key),
+            Some(Entry {
+                state: State::Ready {
+                    pixels: Some(_),
+                    bitmap_id: None,
+                    ..
+                },
+                ..
+            })
+        ));
+
+        // 2. Viewer image: decode -> sample RGBA -> releases ImageBitmap immediately too.
+        let viewer_info = remote_image("mxc://example.org/hb-viewer", Some((480, 360)));
+        store.open_viewer(&viewer_info);
+        let _ = store.take_requests();
+        store.on_image_bytes(
+            &viewer_info.key,
+            true,
+            vec![4, 5, 6],
+            "image/png",
+            (480, 360),
+            (480, 360),
+        );
+        let reqs = store.take_os_requests();
+        let [OsRequest::DecodeImage { id: viewer_id, .. }] = reqs.as_slice() else {
+            panic!("expected viewer DecodeImage, got {reqs:?}");
+        };
+        let viewer_id = *viewer_id;
+        assert!(store.on_browser_image_decoded(viewer_id, Ok((480, 360))));
+        let _ = store.take_os_requests(); // SampleBitmapRgba
+
+        assert!(store.on_browser_image_rgba(viewer_id, 4, 4, rgba));
+        assert_eq!(
+            store.take_os_requests(),
+            vec![OsRequest::ReleaseImages(vec![viewer_id])],
+            "halfblocks mode must close viewer ImageBitmap right after RGBA sampling"
+        );
+
+        // 3. Leaving a room in halfblocks mode drops sampled inline entries (`L4`) while
+        // preserving learned dimensions and any open halfblocks viewer.
+        store.release_inline_bitmaps();
+        assert!(
+            !store.entries.contains_key(&inline_info.key),
+            "halfblocks inline sampled entry must be dropped on room leave in the browser"
+        );
+        assert_eq!(store.learned.get(&inline_info.key), Some(&(160, 120)));
+        assert!(
+            store.viewer.is_some(),
+            "open halfblocks viewer must survive inline room-leave cleanup"
+        );
+    }
+
+    #[test]
+    fn browser_avatar_reencodes_padded_and_animated_formats_to_stay_compact_and_still() {
+        let mut store = ImageStore::new(Graphics::halfblocks());
+        store.set_platform(Platform::Browser);
+
+        // Compact static PNG <= 64 KiB stores directly without DownscaleAvatar.
+        let mut static_png = Vec::new();
+        static_png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        static_png.extend_from_slice(&13u32.to_be_bytes());
+        static_png.extend_from_slice(b"IHDR");
+        static_png.extend_from_slice(&[0u8; 13]);
+        static_png.extend_from_slice(&[0u8; 4]);
+        static_png.extend_from_slice(&0u32.to_be_bytes());
+        static_png.extend_from_slice(b"IDAT");
+        static_png.extend_from_slice(&[0u8; 4]);
+
+        let static_url = "mxc://example.org/static-png";
+        store.begin_frame();
+        assert!(!store.place_avatar(
+            static_url,
+            Rect::new(2, 1, 2, 1),
+            0,
+            1,
+            AvatarKind::User,
+            false,
+        ));
+        store.on_avatar_bytes(static_url, static_png, "image/png", (96, 96));
+        assert!(
+            store.take_os_requests().is_empty(),
+            "compact static PNG should bypass DownscaleAvatar"
+        );
+
+        // Padded 1x1 PNG over AVATAR_REENCODE_BYTES routes to DownscaleAvatar (M3).
+        let padded_url = "mxc://example.org/padded-1x1";
+        store.begin_frame();
+        let _ = store.place_avatar(
+            padded_url,
+            Rect::new(2, 2, 2, 1),
+            0,
+            1,
+            AvatarKind::User,
+            false,
+        );
+        store.on_avatar_bytes(
+            padded_url,
+            vec![0u8; AVATAR_REENCODE_BYTES + 1],
+            "image/png",
+            (1, 1),
+        );
+        assert!(matches!(
+            store.take_os_requests().as_slice(),
+            [OsRequest::DownscaleAvatar { .. }]
+        ));
+
+        // GIF and WebP always route to DownscaleAvatar so animated avatars freeze to frame 0 (L5).
+        for (url, mime) in [
+            ("mxc://example.org/anim-gif", "image/gif"),
+            ("mxc://example.org/anim-webp", "image/webp"),
+        ] {
+            store.begin_frame();
+            let _ = store.place_avatar(url, Rect::new(2, 3, 2, 1), 0, 1, AvatarKind::User, false);
+            store.on_avatar_bytes(url, vec![1, 2, 3, 4], mime, (96, 96));
+            assert!(
+                matches!(
+                    store.take_os_requests().as_slice(),
+                    [OsRequest::DownscaleAvatar { .. }]
+                ),
+                "{mime} avatar must route through DownscaleAvatar to freeze animation"
+            );
+        }
+
+        // APNG (PNG with acTL chunk before IDAT) also routes to DownscaleAvatar (L5).
+        let mut apng = Vec::new();
+        apng.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        apng.extend_from_slice(&13u32.to_be_bytes());
+        apng.extend_from_slice(b"IHDR");
+        apng.extend_from_slice(&[0u8; 13]);
+        apng.extend_from_slice(&[0u8; 4]);
+        apng.extend_from_slice(&8u32.to_be_bytes());
+        apng.extend_from_slice(b"acTL");
+        apng.extend_from_slice(&[0u8; 8]);
+        apng.extend_from_slice(&[0u8; 4]);
+        apng.extend_from_slice(&0u32.to_be_bytes());
+        apng.extend_from_slice(b"IDAT");
+        apng.extend_from_slice(&[0u8; 4]);
+
+        let apng_url = "mxc://example.org/anim-apng";
+        store.begin_frame();
+        let _ = store.place_avatar(
+            apng_url,
+            Rect::new(2, 4, 2, 1),
+            0,
+            1,
+            AvatarKind::User,
+            false,
+        );
+        store.on_avatar_bytes(apng_url, apng, "image/png", (96, 96));
+        assert!(matches!(
+            store.take_os_requests().as_slice(),
+            [OsRequest::DownscaleAvatar { .. }]
+        ));
+    }
+
+    #[test]
+    fn browser_avatar_cache_enforces_byte_budget_below_entry_cap() {
+        let mut store = ImageStore::new(Graphics::halfblocks());
+        store.set_platform(Platform::Browser);
+
+        // 80 avatars × 60 KiB = 4.8 MiB > BROWSER_AVATAR_BYTES (4 MiB), while 80 < 128 entries.
+        // Byte-based LRU eviction must trim the oldest unseen entries down to <= 4 MiB.
+        let chunk_size = 60 * 1024;
+        for n in 0..80 {
+            store.begin_frame();
+            let url = format!("mxc://example.org/byte-budget-{n}");
+            let _ = store.place_avatar(&url, Rect::new(2, 1, 2, 1), 0, 1, AvatarKind::Room, false);
+            store.on_avatar_bytes(&url, vec![0xFF; chunk_size], "image/jpeg", (96, 96));
+        }
+        let actual_bytes: usize = store
+            .avatar_bytes_by_id
+            .values()
+            .map(|a| a.bytes.len())
+            .sum();
+        assert_eq!(store.avatar_bytes_total, actual_bytes);
+        assert!(
+            actual_bytes <= BROWSER_AVATAR_BYTES,
+            "retained avatar bytes ({actual_bytes}) exceeded {BROWSER_AVATAR_BYTES}"
+        );
+        assert!(
+            store.avatar_bytes_by_id.len() < 80,
+            "byte eviction should have dropped oldest avatars before hitting 128 entries"
+        );
+
+        // Clearing resets the running byte counter cleanly.
+        store.clear();
+        assert_eq!(store.avatar_bytes_total, 0);
+        assert!(store.avatar_bytes_by_id.is_empty());
+    }
+
+    /// Discriminates `images N1` store-side cancellation: superseding an avatar rescale or
+    /// evicting a `Loading` avatar removes its old id from `pending_avatar_rescales` so
+    /// `has_pending_avatar_rescale` returns `false` and the browser shell drops the queued job.
+    #[test]
+    fn superseded_or_evicted_loading_avatar_clears_pending_rescale_id() {
+        let mut store = ImageStore::new(Graphics::halfblocks());
+        store.set_platform(Platform::Browser);
+
+        // 1. Supersede: same URL receives a second `DownscaleAvatar` after re-request ->
+        //    only the newer id stays pending.
+        let dup_url = "mxc://example.org/superseded";
+        store.begin_frame();
+        let _ = store.place_avatar(
+            dup_url,
+            Rect::new(2, 1, 2, 1),
+            0,
+            1,
+            AvatarKind::User,
+            false,
+        );
+        store.on_avatar_bytes(dup_url, vec![0xAA; 128], "image/gif", (96, 96));
+        let [OsRequest::DownscaleAvatar { id: first_id, .. }] = store.take_os_requests()[..] else {
+            panic!("expected first DownscaleAvatar");
+        };
+        assert!(store.has_pending_avatar_rescale(first_id));
+
+        // Second arrival for the same Loading avatar supersedes `first_id`.
+        store.on_avatar_bytes(dup_url, vec![0xBB; 128], "image/gif", (96, 96));
+        let [OsRequest::DownscaleAvatar { id: second_id, .. }] = store.take_os_requests()[..]
+        else {
+            panic!("expected second DownscaleAvatar");
+        };
+        assert!(!store.has_pending_avatar_rescale(first_id));
+        assert!(store.has_pending_avatar_rescale(second_id));
+
+        // 2. Eviction: filling past `max_avatar_entries()` evicts the oldest Loading avatar
+        //    and removes `second_id` from `pending_avatar_rescales`.
+        let cap = store.max_avatar_entries();
+        for n in 0..=cap {
+            store.begin_frame();
+            let url = format!("mxc://example.org/fill-{n}");
+            let _ = store.place_avatar(&url, Rect::new(2, 1, 2, 1), 0, 1, AvatarKind::Room, false);
+            store.on_avatar_bytes(&url, vec![0xFF; 32], "image/png", (64, 64));
+        }
+        assert!(
+            !store.has_pending_avatar_rescale(second_id),
+            "evicting a Loading avatar must clear its pending rescale id"
+        );
+    }
+
+    /// Discriminates `R3-2`: an avatar downscale job refused by queue overflow or timeout
+    /// (`AvatarScaleError::RetryLater`) stays retryable with exponential backoff instead of
+    /// becoming permanently `Failed` for the session, while a permanent decode failure
+    /// (`AvatarScaleError::Failed`) still stays `Failed`.
+    #[test]
+    fn avatar_downscale_overflow_and_timeout_stay_retryable_while_decode_error_fails() {
+        let mut store = ImageStore::new(Graphics::halfblocks());
+        store.set_platform(Platform::Browser);
+
+        let url = "mxc://example.org/overflow-avatar";
+        store.begin_frame();
+        let _ = store.place_avatar(url, Rect::new(2, 1, 2, 1), 0, 1, AvatarKind::Room, false);
+        assert_eq!(store.take_avatar_requests(), vec![url.to_owned()]);
+
+        store.on_avatar_bytes(url, vec![0xAA; 128], "image/gif", (96, 96));
+        let [OsRequest::DownscaleAvatar { id: id1, .. }] = store.take_os_requests()[..] else {
+            panic!("expected DownscaleAvatar");
+        };
+        assert!(store.on_browser_avatar_scaled(id1, Err(AvatarScaleError::RetryLater)));
+        assert!(!store.has_pending_avatar_rescale(id1));
+
+        // Immediately after overflow, backoff suppresses re-requesting.
+        store.begin_frame();
+        let _ = store.place_avatar(url, Rect::new(2, 1, 2, 1), 0, 1, AvatarKind::Room, false);
+        assert!(store.take_avatar_requests().is_empty());
+
+        // Expire the retry deadline while the avatar stays off screen: `tick()` wakes
+        // exactly ONCE (edge-triggered) so an off-screen avatar does not redraw 4x/s,
+        // and the later placement still consumes the due retry and re-requests it.
+        let first_wait = match store.avatars.get(url).unwrap().state {
+            SmallState::RetryLater { retry_at: Some(at) } => {
+                at.saturating_duration_since(Instant::now())
+            }
+            _ => panic!("expected SmallState::RetryLater with deadline"),
+        };
+        store.avatars.get_mut(url).unwrap().state = SmallState::RetryLater {
+            retry_at: Some(Instant::now() - Duration::from_millis(1)),
+        };
+        assert!(
+            store.tick(),
+            "elapsed avatar RetryLater must request one redraw"
+        );
+        assert!(
+            !store.tick(),
+            "off-screen elapsed avatar RetryLater must not keep waking subsequent ticks"
+        );
+        store.begin_frame();
+        let _ = store.place_avatar(url, Rect::new(2, 1, 2, 1), 0, 1, AvatarKind::Room, false);
+        assert_eq!(
+            store.take_avatar_requests(),
+            vec![url.to_owned()],
+            "overflow avatar must be requested again after backoff"
+        );
+
+        // Second overflow backs off longer (`failures` preserved, ~2 s vs ~1 s), and
+        // overflow retries remain uncapped even past `AVATAR_TIMEOUT_RETRIES_MAX`.
+        store.on_avatar_bytes(url, vec![0xBB; 128], "image/gif", (96, 96));
+        let [OsRequest::DownscaleAvatar { id: id2, .. }] = store.take_os_requests()[..] else {
+            panic!("expected second DownscaleAvatar");
+        };
+        assert!(store.on_browser_avatar_scaled(id2, Err(AvatarScaleError::RetryLater)));
+        let second_wait = match store.avatars.get(url).unwrap().state {
+            SmallState::RetryLater { retry_at: Some(at) } => {
+                at.saturating_duration_since(Instant::now())
+            }
+            _ => panic!("expected second SmallState::RetryLater with deadline"),
+        };
+        assert!(
+            second_wait > first_wait,
+            "consecutive RetryLater must double backoff ({first_wait:?} -> {second_wait:?})"
+        );
+        for _ in 0..5 {
+            store.expire_avatar_retry_for_test(url);
+            store.begin_frame();
+            let _ = store.place_avatar(url, Rect::new(2, 1, 2, 1), 0, 1, AvatarKind::Room, false);
+            assert_eq!(store.take_avatar_requests(), vec![url.to_owned()]);
+            store.on_avatar_bytes(url, vec![0xBB; 128], "image/gif", (96, 96));
+            let [OsRequest::DownscaleAvatar { id, .. }] = store.take_os_requests()[..] else {
+                panic!("expected DownscaleAvatar during overflow retries");
+            };
+            assert!(store.on_browser_avatar_scaled(id, Err(AvatarScaleError::RetryLater)));
+            assert!(matches!(
+                store.avatars[url].state,
+                SmallState::RetryLater { .. }
+            ));
+        }
+
+        // Decode timeouts (`AvatarScaleError::TimedOut`) retry up to
+        // `AVATAR_TIMEOUT_RETRIES_MAX` attempts, then turn permanently `Failed` so a
+        // hanging avatar cannot hold the single downscale slot forever.
+        let hang_url = "mxc://example.org/hanging-avatar";
+        for attempt in 1..=AVATAR_TIMEOUT_RETRIES_MAX {
+            store.begin_frame();
+            let _ = store.place_avatar(
+                hang_url,
+                Rect::new(2, 2, 2, 1),
+                0,
+                1,
+                AvatarKind::Room,
+                false,
+            );
+            assert_eq!(
+                store.take_avatar_requests(),
+                vec![hang_url.to_owned()],
+                "attempt {attempt} should request hanging avatar"
+            );
+            store.on_avatar_bytes(hang_url, vec![0xDD; 128], "image/gif", (96, 96));
+            let [OsRequest::DownscaleAvatar { id, .. }] = store.take_os_requests()[..] else {
+                panic!("expected DownscaleAvatar on attempt {attempt}");
+            };
+            assert!(store.on_browser_avatar_scaled(id, Err(AvatarScaleError::TimedOut)));
+            if attempt < AVATAR_TIMEOUT_RETRIES_MAX {
+                assert!(matches!(
+                    store.avatars[hang_url].state,
+                    SmallState::RetryLater { retry_at: Some(_) }
+                ));
+                store.expire_avatar_retry_for_test(hang_url);
+            } else {
+                assert!(matches!(
+                    store.avatars[hang_url].state,
+                    SmallState::Failed { .. }
+                ));
+            }
+        }
+        // After reaching the timeout cap, the hanging avatar is never fetched again.
+        store.begin_frame();
+        let _ = store.place_avatar(
+            hang_url,
+            Rect::new(2, 2, 2, 1),
+            0,
+            1,
+            AvatarKind::Room,
+            false,
+        );
+        assert!(store.take_avatar_requests().is_empty());
+
+        // Permanent decode failure (`AvatarScaleError::Failed`) still stays permanently Failed.
+        let bad_url = "mxc://example.org/corrupt-avatar";
+        store.begin_frame();
+        let _ = store.place_avatar(
+            bad_url,
+            Rect::new(2, 3, 2, 1),
+            0,
+            1,
+            AvatarKind::Room,
+            false,
+        );
+        let _ = store.take_avatar_requests();
+        store.on_avatar_bytes(bad_url, vec![0xCC; 128], "image/gif", (96, 96));
+        let [OsRequest::DownscaleAvatar { id: bad_id, .. }] = store.take_os_requests()[..] else {
+            panic!("expected DownscaleAvatar for corrupt avatar");
+        };
+        assert!(store.on_browser_avatar_scaled(bad_id, Err(AvatarScaleError::Failed)));
+        assert!(matches!(
+            store.avatars[bad_url].state,
+            SmallState::Failed { .. }
+        ));
+        store.avatars.get_mut(bad_url).unwrap().state = SmallState::Failed {
+            retry_at: Instant::now() - Duration::from_secs(60),
+        };
+        store.begin_frame();
+        let _ = store.place_avatar(
+            bad_url,
+            Rect::new(2, 3, 2, 1),
+            0,
+            1,
+            AvatarKind::Room,
+            false,
+        );
+        assert!(store.take_avatar_requests().is_empty());
+    }
+
+    /// Discriminates `R3-1` store retry: a picture rejected with `BUSY_DOWNLOAD` is retried
+    /// automatically after its cooldown, while ordinary failures are not auto-retried.
+    #[test]
+    fn busy_picture_download_retries_after_cooldown_while_normal_failure_stays_failed() {
+        let mut store = ImageStore::new(Graphics::halfblocks());
+        let info = ImageInfo {
+            key: "mxc://example.org/busy-pic".to_owned(),
+            name: "photo.png".to_owned(),
+            caption: None,
+            size: Some(4096),
+            dimensions: Some((100, 100)),
+            mime: Some("image/png".to_owned()),
+            sticker: false,
+            source: ImageSource::Matrix(Box::new(crate::model::MediaRef {
+                full: matrix_sdk::ruma::events::room::MediaSource::Plain(
+                    "mxc://example.org/busy-pic".into(),
+                ),
+                thumbnail: None,
+            })),
+        };
+        store.begin_frame();
+        store.request(&info);
+        assert_eq!(store.take_requests().len(), 1);
+
+        store.on_loaded(
+            &info.key,
+            false,
+            Err(crate::matrix::BUSY_DOWNLOAD.to_owned()),
+        );
+        assert_eq!(store.failure(&info.key), Some(crate::matrix::BUSY_DOWNLOAD));
+        // Before cooldown expires: not re-requested yet.
+        store.begin_frame();
+        store.request(&info);
+        assert!(store.take_requests().is_empty());
+
+        // Expire busy cooldown while off screen: `tick()` wakes exactly ONCE, then stays
+        // quiet on subsequent ticks, and drawing the picture later still triggers the retry.
+        store.busy_picture_retries.insert(
+            info.key.clone(),
+            Some(Instant::now() - Duration::from_millis(1)),
+        );
+        assert!(store.tick(), "elapsed busy picture retry must wake once");
+        assert!(
+            !store.tick(),
+            "off-screen elapsed busy picture retry must not keep waking subsequent ticks"
+        );
+        store.begin_frame();
+        store.request(&info);
+        assert_eq!(store.take_requests().len(), 1);
+
+        // Permanent failure clears busy retry and does not auto-retry.
+        store.on_loaded(&info.key, false, Err("could not be loaded".to_owned()));
+        assert!(!store.busy_picture_retries.contains_key(&info.key));
+        store.begin_frame();
+        store.request(&info);
+        assert!(store.take_requests().is_empty());
     }
 }

@@ -87,6 +87,7 @@ fn snapshot_of(event: &MatrixEvent) -> Option<Snapshot<'_>> {
         | MatrixEvent::SpeechFetched { .. }
         | MatrixEvent::LinkPreview { .. }
         | MatrixEvent::Avatar { .. }
+        | MatrixEvent::AvatarBytes { .. }
         | MatrixEvent::EmotePicture { .. }
         | MatrixEvent::UploadLimit(_)
         | MatrixEvent::FilesNotSent { .. }

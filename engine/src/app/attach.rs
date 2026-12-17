@@ -16,6 +16,12 @@ use crate::model::RoomKind;
 use crate::model::{ItemRef, Message, OWN_NAME};
 use crate::upload::{self, Chosen, Source};
 
+/// Defensive ceiling on cumulative in-memory (`Source::Bytes`) attachments waiting in the
+/// composer or handed to the worker across all rooms on the browser. Files spilled to
+/// `Source::Picked` live in browser `File` handles outside wasm memory and do not count
+/// against this cap.
+pub(crate) const BROWSER_MAX_PENDING_BYTES: u64 = 32 * 1024 * 1024;
+
 /// Where files wait: a room, or one thread of it (room id and what names the thread).
 /// Like drafts, they belong to the conversation they were attached in.
 pub type Scope = (String, Option<String>);
@@ -166,10 +172,23 @@ impl AttachState {
     }
 
     /// Drops what waits in a room and its threads: the room is gone.
+    #[cfg(test)]
     pub fn forget_room(&mut self, room_id: &str) {
         self.pending.retain(|(room, _), _| room != room_id);
         self.stash.retain(|(room, _), _| room != room_id);
-        self.sweep();
+        self.sweep_with(None);
+    }
+
+    /// Like [`Self::forget_room`], preserving temporary files/voice notes still waiting in
+    /// other rooms' deferred sends (`uploads N3`).
+    pub(super) fn forget_room_with(
+        &mut self,
+        room_id: &str,
+        big_uploads: &super::big_upload::BigUploads,
+    ) {
+        self.pending.retain(|(room, _), _| room != room_id);
+        self.stash.retain(|(room, _), _| room != room_id);
+        self.sweep_with(Some(big_uploads));
     }
 
     /// Forgets everything (a logout), which stops the conversions going on.
@@ -185,9 +204,10 @@ impl AttachState {
 
     /// Stops the conversions whose chip is gone, and removes the files of ours (pasted
     /// pictures, voice messages, converted videos) that nothing needs any more: no chip
-    /// shows them, and the worker has answered every send (it may still be about to
-    /// read one that went). Called wherever a chip goes or a send is answered.
-    pub(super) fn sweep(&mut self) {
+    /// shows them, no deferred send holds them, and the worker has answered every send
+    /// (it may still be about to read one that went). Called wherever a chip goes or a
+    /// send is answered.
+    pub(super) fn sweep_with(&mut self, big_uploads: Option<&super::big_upload::BigUploads>) {
         let pending = &self.pending;
         self.conversions
             .retain(|conversion| conversion.waits_in(pending));
@@ -206,16 +226,38 @@ impl AttachState {
                 .values()
                 .flatten()
                 .any(|file| file.path() == Some(path))
+                || big_uploads.is_some_and(|uploads| uploads.holds_deferred_path(path))
         };
         let waits_voice = |voice: &super::voice::VoiceNote| {
             pending
                 .values()
                 .flatten()
                 .any(|file| voice.matches_source(&file.source))
+                || big_uploads.is_some_and(|uploads| uploads.holds_deferred_voice(voice))
         };
         self.pasted.retain(|picture| waits_path(picture.path()));
         self.voices.retain(waits_voice);
         self.converted.retain(|video| waits_path(video.path()));
+    }
+
+    /// Cumulative bytes of `Source::Bytes` attachments currently held in memory across
+    /// every room's composer and in-flight worker sends (`Source::Picked` files stay
+    /// outside wasm memory and count as 0).
+    pub(crate) fn in_memory_bytes(&self) -> u64 {
+        let sum_slice = |files: &[Chosen]| -> u64 {
+            files
+                .iter()
+                .filter_map(|file| match &file.source {
+                    Source::Bytes { data, .. } => Some(data.len() as u64),
+                    Source::Path(_) | Source::Picked(_) => None,
+                })
+                .fold(0u64, u64::saturating_add)
+        };
+        self.pending
+            .values()
+            .map(|files| sum_slice(files))
+            .chain(self.handed.values().map(|handed| sum_slice(&handed.files)))
+            .fold(0u64, u64::saturating_add)
     }
 
     /// A send was handed to the worker and not answered yet.
@@ -242,6 +284,22 @@ impl AttachState {
 }
 
 impl App {
+    /// Sweeps temporary attachment state while preserving any voice notes or temporary
+    /// files held inside deferred in-memory sends (`uploads N3`).
+    pub(super) fn sweep_attachments(&mut self) {
+        self.attach.sweep_with(Some(&self.big_uploads));
+    }
+
+    /// Cumulative bytes of in-memory (`Source::Bytes`) attachments currently waiting in
+    /// the composer or in-flight to the worker across all rooms. Used by the browser
+    /// shell to spill additional picked files to `Source::Picked` before reading them
+    /// whole into wasm linear memory.
+    pub fn pending_browser_bytes(&self) -> u64 {
+        self.attach
+            .in_memory_bytes()
+            .saturating_add(self.big_uploads.deferred_in_memory_bytes())
+    }
+
     /// A send was handed to the worker and not answered yet: at the end, the shell
     /// gives the worker longer to finish.
     pub fn sends_out(&self) -> bool {
@@ -285,20 +343,40 @@ impl App {
         let mut taken = 0;
         let mut refusal = None;
         let mut videos = Vec::new();
+        let mut in_memory = if self.platform.is_browser() {
+            self.pending_browser_bytes()
+        } else {
+            0
+        };
         for file in files {
             let too_large = self.size_refusal(&file.name, file.size);
+            let bytes_len = match &file.source {
+                Source::Bytes { data, .. } => Some(data.len() as u64),
+                Source::Path(_) | Source::Picked(_) => None,
+            };
             let waiting = self.attach.pending.entry(scope.clone()).or_default();
-            // The same file, or a video converted from it.
+            // The same file (including when the second pick spilled past the in-memory
+            // batch budget to `Source::Picked`), or a video converted from it.
             let converted = &self.attach.converted;
             let same = |other: &Chosen| {
                 other.source == file.source
+                    || same_picked_attachment(other, &file)
                     || converted.iter().any(|kept| kept.made_of(other, &file))
             };
             if waiting.iter().any(same) {
                 refusal = Some(format!("{} is already attached", file.name));
             } else if let Some(reason) = too_large {
                 refusal = Some(reason);
+            } else if self.platform.is_browser()
+                && let Some(len) = bytes_len
+                && in_memory.saturating_add(len) > BROWSER_MAX_PENDING_BYTES
+            {
+                refusal =
+                    Some("Too many files waiting in memory — send or remove some first".to_owned());
             } else {
+                if let Some(len) = bytes_len {
+                    in_memory = in_memory.saturating_add(len);
+                }
                 if let Some(path) = file.path() {
                     videos.push((path.to_owned(), file.name.clone()));
                 }
@@ -356,7 +434,7 @@ impl App {
         {
             let removed = waiting.remove(index);
             self.stop_draft_audio_for(&super::voice::DraftKey::from_source(&removed.source));
-            self.attach.sweep();
+            self.sweep_attachments();
         }
     }
 
@@ -375,7 +453,7 @@ impl App {
         if had_files {
             self.stop_draft_audio();
         }
-        self.attach.sweep();
+        self.sweep_attachments();
         had_draft || had_files
     }
 
@@ -620,49 +698,93 @@ impl App {
             }
         }
 
-        // Big files the page holds go around the send queue, each on its own
-        // (`app::big_upload`); the others through it, together. The caption and the
-        // reply go with the first file of all, whichever way it goes.
-        let (big, queued): (Vec<Chosen>, Vec<Chosen>) = files
-            .iter()
-            .cloned()
-            .partition(|file| matches!(file.source, Source::Picked(_)));
-        let big_first = files
-            .first()
-            .is_some_and(|file| matches!(file.source, Source::Picked(_)));
-        let (big_caption, big_reply, caption, reply_to) = if big_first {
-            (caption, reply_to, None, None)
-        } else {
-            (None, None, caption, reply_to)
-        };
-        let handed_text = if big_first {
-            String::new()
-        } else {
-            self.composer.text().to_owned()
-        };
+        // Send files in exact pick order (`H3-1`, `H3-2`): contiguous in-memory runs go
+        // through the send queue (`SendFiles`), while `Source::Picked` files go one at a
+        // time via `app::big_upload`. A `Picked` file waits for any preceding `SendFiles`
+        // run, and an in-memory run picked after a `Picked` file waits for that upload so
+        // messages land in the conversation in the exact order chosen.
+        let raw_text = self.composer.text().to_owned();
         if self.matrix.is_some() {
             if let Some(open) = self.open_index() {
                 self.clear_marked_unread(open);
             }
-            if !queued.is_empty() {
-                self.attach.sends += 1;
-                self.send_matrix(MatrixCmd::SendFiles {
-                    send: self.attach.sends,
-                    room_id: room_id.clone(),
-                    // A recording of ours goes as a voice message, any other file as
-                    // what it is.
-                    files: queued
+            let mut next_caption = caption;
+            let mut next_reply = reply_to;
+            let mut first_group = true;
+            // Chain onto any earlier queued/running `Picked` upload (and any deferred
+            // in-memory run already waiting after it) in the same scope so a later Send
+            // does not overtake earlier spilled or deferred files (`uploads N4`, `R3-3`).
+            let mut last_upload: Option<u64> = self.last_pending_big_upload_in(&scope);
+            let mut last_send: Option<u64> =
+                last_upload.and_then(|id| self.last_deferred_send_after(id));
+            let mut idx = 0usize;
+            while idx < files.len() {
+                if matches!(files[idx].source, Source::Picked(_)) {
+                    let cap = next_caption.take();
+                    let rep = next_reply.take();
+                    first_group = false;
+                    if let Some(id) =
+                        self.queue_big_upload(&scope, &files[idx], cap, rep, last_send)
+                    {
+                        last_upload = Some(id);
+                    }
+                    idx += 1;
+                } else {
+                    let start = idx;
+                    while idx < files.len() && !matches!(files[idx].source, Source::Picked(_)) {
+                        idx += 1;
+                    }
+                    let group: Vec<Chosen> = files[start..idx].to_vec();
+                    let outgoing: Vec<crate::matrix::OutgoingFile> = group
                         .iter()
                         .map(|file| crate::matrix::OutgoingFile {
                             source: file.source.clone(),
                             voice: self.attach.voice(file).map(|voice| voice.meta()),
                         })
-                        .collect(),
-                    caption,
-                    reply_to,
-                });
+                        .collect();
+                    let cap = next_caption.take();
+                    let rep = next_reply.take();
+                    let handed_text = if first_group {
+                        raw_text.clone()
+                    } else {
+                        String::new()
+                    };
+                    first_group = false;
+                    self.attach.sends += 1;
+                    let send_id = self.attach.sends;
+                    last_send = Some(send_id);
+                    if let Some(after_upload) = last_upload {
+                        self.defer_small_send(
+                            after_upload,
+                            send_id,
+                            &scope,
+                            group,
+                            outgoing,
+                            handed_text,
+                            cap,
+                            rep,
+                        );
+                    } else {
+                        self.send_matrix(MatrixCmd::SendFiles {
+                            send: send_id,
+                            room_id: room_id.clone(),
+                            files: outgoing,
+                            caption: cap,
+                            reply_to: rep,
+                        });
+                        self.attach.handed.insert(
+                            send_id,
+                            Handed {
+                                scope: scope.clone(),
+                                files: group,
+                                text: handed_text,
+                            },
+                        );
+                    }
+                }
             }
-            self.start_big_uploads(&scope, &big, big_caption, big_reply);
+            self.pump_big_uploads();
+            self.show_big_uploads();
         } else {
             // Demo mode: everything happens locally.
             let replied = match self.compose_mode {
@@ -696,18 +818,9 @@ impl App {
         }
         self.stop_draft_audio();
         self.attach.pending.remove(&scope);
-        if self.matrix.is_some() && !queued.is_empty() {
-            // What comes back if none of it can be sent: the text only if it was their
-            // caption.
-            let handed = Handed {
-                scope,
-                files: queued,
-                text: handed_text,
-            };
-            self.attach.handed.insert(self.attach.sends, handed);
-        }
-        // In the demo a pasted picture has been "sent" now; else it waits for the answer.
-        self.attach.sweep();
+        // In the demo a pasted picture has been "sent" now; else it waits for the answer
+        // (or in a deferred send behind a preceding big upload).
+        self.sweep_attachments();
         self.composer.take();
         self.clear_completion_marks();
         self.compose_mode = ComposeMode::Normal;
@@ -721,6 +834,52 @@ impl App {
         true
     }
 
+    /// Dispatches a deferred in-memory `SendFiles` batch once its preceding big upload
+    /// settles (`H3-2`, `uploads N1`). Sends directly on `self.matrix` without passing
+    /// through `send_matrix` -> `in_thread` so the batch always lands in the room or
+    /// thread it was originally picked in.
+    pub(super) fn dispatch_deferred_send(&mut self, item: super::big_upload::DeferredSend) {
+        if self.logged_out
+            || item.files.is_empty()
+            || !self.rooms.iter().any(|room| room.id == item.scope.0)
+        {
+            self.sweep_attachments();
+            self.on_big_upload_send_finished(item.send_id);
+            return;
+        }
+        let mut files = Vec::with_capacity(item.files.len());
+        let mut outgoing = Vec::with_capacity(item.files.len());
+        for entry in item.files {
+            files.push(entry.chosen);
+            outgoing.push(entry.outgoing);
+        }
+        let send_cmd = MatrixCmd::SendFiles {
+            send: item.send_id,
+            room_id: item.scope.0.clone(),
+            files: outgoing,
+            caption: item.caption,
+            reply_to: item.reply_to,
+        };
+        let command = match item.thread_root {
+            Some(root) => MatrixCmd::InThread {
+                root,
+                command: Box::new(send_cmd),
+            },
+            None => send_cmd,
+        };
+        if let Some(matrix) = &self.matrix {
+            matrix.send(command);
+        }
+        self.attach.handed.insert(
+            item.send_id,
+            Handed {
+                scope: item.scope,
+                files,
+                text: item.text,
+            },
+        );
+    }
+
     /// The worker could not send the first of a send's files, the one the caption (and a
     /// reply) belonged to, and so sent none: they wait again, and the text is back if
     /// nothing was written in the meantime.
@@ -728,11 +887,11 @@ impl App {
         // Stale answers (already answered, or from before a logout) are ignored quietly
         // so they never flash an error toast over the login form.
         let Some(handed) = self.attach.handed.remove(&send) else {
-            self.attach.sweep();
+            self.sweep_attachments();
             return;
         };
         if self.logged_out {
-            self.attach.sweep();
+            self.sweep_attachments();
             return;
         }
         // A room that was left meanwhile has no composer for them to wait in.
@@ -749,15 +908,32 @@ impl App {
             }
         }
         // After the files are back: a pasted picture among them stays.
-        self.attach.sweep();
+        self.sweep_attachments();
         self.show_toast(format!("{reason}. Nothing was sent"));
+        self.on_big_upload_send_finished(send);
     }
 
     /// The worker has read the files of a send and needs them no more: pasted pictures
     /// that no chip shows go, once no other send is out.
     pub(super) fn on_files_sent(&mut self, send: u64) {
         self.attach.handed.remove(&send);
-        self.attach.sweep();
+        self.sweep_attachments();
+        self.on_big_upload_send_finished(send);
+    }
+}
+
+/// Catches duplicate browser picks even when one or both copies spilled past the in-memory
+/// batch budget to `Source::Picked` (`H3-8`).
+fn same_picked_attachment(a: &Chosen, b: &Chosen) -> bool {
+    if a.name != b.name || a.size != b.size {
+        return false;
+    }
+    match (&a.source, &b.source) {
+        (Source::Picked(pa), Source::Picked(pb)) => pa.last_modified() == pb.last_modified(),
+        (Source::Picked(_), Source::Bytes { .. }) | (Source::Bytes { .. }, Source::Picked(_)) => {
+            true
+        }
+        _ => false,
     }
 }
 
@@ -1694,5 +1870,123 @@ mod tests {
         });
         assert!(app.attachments().is_empty());
         assert!(app.composer.is_empty());
+    }
+
+    #[test]
+    fn browser_caps_pending_in_memory_bytes_while_allowing_picked_files() {
+        use crate::files::PickedFile;
+        use crate::platform::Platform;
+
+        let (mut app, _commands) = connected();
+        app.platform = Platform::Browser;
+
+        let make_bytes = |name: &str, len: usize| Chosen {
+            source: Source::Bytes {
+                name: name.to_owned(),
+                mime: "application/octet-stream".to_owned(),
+                data: vec![1u8; len].into(),
+                video: None,
+                small: None,
+            },
+            name: name.to_owned(),
+            size: len as u64,
+        };
+
+        // Two 16 MiB in-memory attachments hit the 32 MiB browser cap cleanly.
+        assert_eq!(
+            app.attach_files(vec![make_bytes("a.bin", 16 * 1024 * 1024)]),
+            1
+        );
+        assert_eq!(app.pending_browser_bytes(), 16 * 1024 * 1024);
+        assert_eq!(
+            app.attach_files(vec![make_bytes("b.bin", 16 * 1024 * 1024)]),
+            1
+        );
+        assert_eq!(app.pending_browser_bytes(), 32 * 1024 * 1024);
+
+        // One more in-memory byte is refused even in another room.
+        app.open_room(1);
+        assert_eq!(app.attach_files(vec![make_bytes("c.bin", 1)]), 0);
+        assert!(
+            toast(&app).contains("Too many files waiting in memory"),
+            "{}",
+            toast(&app)
+        );
+
+        // Spilled-over `Source::Picked` files stay outside wasm memory and are still accepted.
+        let picked = Chosen {
+            source: Source::Picked(PickedFile::sized(
+                "d.bin",
+                "application/octet-stream",
+                15_000_000,
+            )),
+            name: "d.bin".to_owned(),
+            size: 15_000_000,
+        };
+        assert_eq!(app.attach_files(vec![picked]), 1);
+        assert_eq!(app.pending_browser_bytes(), 32 * 1024 * 1024);
+    }
+
+    #[test]
+    fn picking_same_file_twice_is_caught_even_after_spilling_to_picked() {
+        use crate::files::PickedFile;
+
+        let (mut app, _) = connected();
+        app.set_platform(crate::platform::Platform::Browser);
+
+        // First pick fits in memory as Source::Bytes (12 MB).
+        let size = 12_000_000u64;
+        let first = Chosen {
+            source: Source::Bytes {
+                name: "photo.jpg".to_owned(),
+                mime: "image/jpeg".to_owned(),
+                data: vec![0x42u8; size as usize].into(),
+                video: None,
+                small: None,
+            },
+            name: "photo.jpg".to_owned(),
+            size,
+        };
+        assert_eq!(app.attach_files(vec![first]), 1);
+
+        // Second pick of the exact same photo spills to Source::Picked -> still caught.
+        let spilled_dup = Chosen {
+            source: Source::Picked(
+                PickedFile::sized("photo.jpg", "image/jpeg", size).with_last_modified(1_700_000),
+            ),
+            name: "photo.jpg".to_owned(),
+            size,
+        };
+        assert_eq!(app.attach_files(vec![spilled_dup]), 0);
+        assert!(toast(&app).contains("already attached"), "{}", toast(&app));
+
+        // Two spilled picks with same name, size, and last_modified -> caught.
+        let video_a = Chosen {
+            source: Source::Picked(
+                PickedFile::sized("clip.mp4", "video/mp4", 25_000_000)
+                    .with_last_modified(1_700_001),
+            ),
+            name: "clip.mp4".to_owned(),
+            size: 25_000_000,
+        };
+        let video_b = Chosen {
+            source: Source::Picked(
+                PickedFile::sized("clip.mp4", "video/mp4", 25_000_000)
+                    .with_last_modified(1_700_001),
+            ),
+            name: "clip.mp4".to_owned(),
+            size: 25_000_000,
+        };
+        let video_different_time = Chosen {
+            source: Source::Picked(
+                PickedFile::sized("clip.mp4", "video/mp4", 25_000_000)
+                    .with_last_modified(1_700_999),
+            ),
+            name: "clip.mp4".to_owned(),
+            size: 25_000_000,
+        };
+        assert_eq!(app.attach_files(vec![video_a]), 1);
+        assert_eq!(app.attach_files(vec![video_b]), 0);
+        assert_eq!(app.attach_files(vec![video_different_time]), 1);
     }
 }

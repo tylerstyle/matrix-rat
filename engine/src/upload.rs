@@ -593,15 +593,24 @@ fn video_details(video: Option<&VideoMeta>, movie: Option<Movie>) -> Option<Vide
     }
 }
 
-/// What the message about a big file says, which is read in slices
-/// (`matrix::big_upload`): its name and type are those of any file that is no picture
-/// (one this large is sent as a file, never decoded), from its name, the type it was
-/// given (`hint`) and its first bytes (`head`). A video's size and length are found as
-/// for any video, from what the browser found (`video`) and its boxes (`movie`); and a
-/// QuickTime one that an MP4 holds goes as an MP4, `head` rewritten in place.
+/// What the message about a big file (or a multi-file spillover held by the page) says,
+/// which is read in slices (`matrix::big_upload`): its name and type come from its name,
+/// the type it was given (`hint`) and its first bytes (`head`). A picture strictly larger
+/// than [`crate::files::BIG_FILE`] is sent as a file (never decoded); a smaller picture
+/// that spilled out of the browser's in-memory batch keeps its header dimensions and
+/// browser-made thumbnail so it still goes as an image message. A video's size and length
+/// are found as for any video, from what the browser found (`video`) and its boxes
+/// (`movie`); and a QuickTime one that an MP4 holds goes as an MP4, `head` rewritten in
+/// place.
 pub struct BigFile {
     pub name: String,
     pub mime: String,
+    /// `true` when this spilled `<= BIG_FILE` file should go out as `m.image` (matching
+    /// the in-memory `matrix::upload` path), even if its header could not be parsed for
+    /// dimensions (e.g. HEIC/AVIF or an extended-XMP JPEG/WebP). Files strictly larger
+    /// than `BIG_FILE` always have `is_image == false` and go as `m.file`.
+    pub is_image: bool,
+    pub picture: Option<Picture>,
     pub video: Option<Video>,
     /// `head` was rewritten: it goes out in place of the file's first bytes.
     pub rewritten: bool,
@@ -614,15 +623,40 @@ pub fn big_file_type(name: &str, hint: &str, head: &[u8]) -> String {
     mime_type(name, head, Some(hint))
 }
 
-/// [`BigFile`] for a file of type `mime` (as [`big_file_type`] found).
+/// [`BigFile`] for a file of `size` bytes and type `mime` (as [`big_file_type`] found).
 pub fn big_file(
     mut name: String,
     mut mime: String,
+    size: u64,
     head: &mut [u8],
     movie: Option<Movie>,
     video: Option<&VideoMeta>,
+    small: Option<&BrowserThumbnail>,
 ) -> BigFile {
-    let is_video = mime.starts_with("video/");
+    let picture = if size <= crate::files::BIG_FILE {
+        let format = image::guess_format(head).ok();
+        let pic = format.and_then(|format| {
+            picture(head, format, false).map(|mut pic| {
+                if !fits_the_box(pic.width, pic.height) {
+                    pic.thumbnail = small
+                        .and_then(validated_thumbnail)
+                        .filter(|thumb| (thumb.bytes.len() as u64) < size);
+                }
+                pic
+            })
+        });
+        if pic.is_some()
+            && let Some(format) = format
+        {
+            mime = format.to_mime_type().to_owned();
+        }
+        pic
+    } else {
+        None
+    };
+    let is_image =
+        size <= crate::files::BIG_FILE && (picture.is_some() || mime.starts_with("image/"));
+    let is_video = !is_image && mime.starts_with("video/");
     let mp4 = if is_video {
         as_mp4(head, movie, &mut name)
     } else {
@@ -632,6 +666,8 @@ pub fn big_file(
         mime = mp4.to_owned();
     }
     BigFile {
+        is_image,
+        picture,
         video: is_video.then(|| video_details(video, movie)).flatten(),
         name,
         mime,
@@ -818,7 +854,100 @@ pub struct SmallVersionBox {
     /// The picture as it is meant to be seen, fitted into [`THUMBNAIL`].
     pub width: u32,
     pub height: u32,
+    /// Original oriented pixel dimensions from the header (used by browser fallback caps).
+    pub original: (u32, u32),
     pub alpha: bool,
+}
+
+/// Result of probing leading image bytes (or a full file) for a browser-made small
+/// version (`H3-7`, `uploads N5`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SmallVersionProbe {
+    /// Image already fits within [`THUMBNAIL`] (it is its own small version); do not retry.
+    FitsBox,
+    /// Image exceeds [`THUMBNAIL`] and passes browser header limits; resize to this box.
+    NeedsResize(SmallVersionBox),
+    /// Supported image format whose header or orientation metadata was incomplete within
+    /// this prefix (for example a JPEG with large APPn metadata past 256 KiB, or a VP8X
+    /// extended WebP whose EXIF/XMP chunk sits past 256 KiB); retry once on the full file.
+    HeaderIncomplete,
+    /// Not a supported image format, corrupt header, or exceeds browser decode limits; do
+    /// not retry with the full file resident in wasm memory.
+    Unsupported,
+}
+
+/// Probes `bytes` (which may be a leading prefix of a file of `full_file_len` bytes) to
+/// decide whether the browser should make a small version, skip it as already fitting or
+/// unsupported, or retry once on the full file because the header was cut off (`uploads N5`).
+pub fn probe_small_version_box(bytes: &[u8], full_file_len: u64) -> SmallVersionProbe {
+    let truncated = (bytes.len() as u64) < full_file_len;
+    let Ok(format) = image::guess_format(bytes) else {
+        return SmallVersionProbe::Unsupported;
+    };
+    if !matches!(
+        format,
+        image::ImageFormat::Png
+            | image::ImageFormat::Jpeg
+            | image::ImageFormat::Gif
+            | image::ImageFormat::WebP
+            | image::ImageFormat::Bmp
+    ) {
+        return SmallVersionProbe::Unsupported;
+    }
+    let Some(Size { shown, alpha }) = size(bytes, format) else {
+        if !truncated {
+            return SmallVersionProbe::Unsupported;
+        }
+        // If `imagesize` already knows the dimensions exceed browser limits, refuse without
+        // retrying on full bytes.
+        match crate::images::check_browser_bitmap_header(bytes) {
+            Err(ref err) if err == crate::images::DecodeLimits::BROWSER_BITMAP.too_large_reason => {
+                return SmallVersionProbe::Unsupported;
+            }
+            Ok(hdr)
+                if hdr.oriented_dimensions.0.max(hdr.oriented_dimensions.1)
+                    <= THUMBNAIL.0.min(THUMBNAIL.1) =>
+            {
+                // Fits in the thumbnail box under any EXIF rotation.
+                return SmallVersionProbe::FitsBox;
+            }
+            Ok(_) | Err(_) => {}
+        }
+        // Formats whose header/orientation chunks can legitimately lie past a 256 KiB
+        // prefix (PNG with >256 KiB of iTXt/ICC/C2PA before IDAT, JPEG APPn metadata,
+        // VP8X extended WebP trailing EXIF/XMP, GIF extensions), or genuinely short
+        // prefixes (< 64 bytes) (`uploads N5`, `R3-12`).
+        if matches!(
+            format,
+            image::ImageFormat::Png
+                | image::ImageFormat::Jpeg
+                | image::ImageFormat::WebP
+                | image::ImageFormat::Gif
+        ) || bytes.len() < 64
+        {
+            return SmallVersionProbe::HeaderIncomplete;
+        }
+        return SmallVersionProbe::Unsupported;
+    };
+    if fits_the_box(shown.0, shown.1) {
+        return SmallVersionProbe::FitsBox;
+    }
+    match crate::images::check_browser_bitmap_header(bytes) {
+        Ok(_) => {
+            let (width, height) = crate::images::fit_within(shown, THUMBNAIL);
+            SmallVersionProbe::NeedsResize(SmallVersionBox {
+                width,
+                height,
+                original: shown,
+                alpha,
+            })
+        }
+        Err(ref err) if err == crate::images::DecodeLimits::BROWSER_BITMAP.too_large_reason => {
+            SmallVersionProbe::Unsupported
+        }
+        Err(_) if truncated => SmallVersionProbe::HeaderIncomplete,
+        Err(_) => SmallVersionProbe::Unsupported,
+    }
 }
 
 /// What the browser makes a small version at for `bytes` ([`DECODE_HERE`]): only for a
@@ -830,18 +959,12 @@ pub struct SmallVersionBox {
 /// as far as its first frame reaches). `None` otherwise: the file goes without one.
 /// Reads the header only, and copies nothing.
 pub fn small_version_box(bytes: &[u8]) -> Option<SmallVersionBox> {
-    let format = image::guess_format(bytes).ok()?;
-    let Size { shown, alpha } = size(bytes, format)?;
-    if fits_the_box(shown.0, shown.1) {
-        return None;
+    match probe_small_version_box(bytes, bytes.len() as u64) {
+        SmallVersionProbe::NeedsResize(wanted) => Some(wanted),
+        SmallVersionProbe::FitsBox
+        | SmallVersionProbe::HeaderIncomplete
+        | SmallVersionProbe::Unsupported => None,
     }
-    crate::images::check_browser_bitmap_header(bytes).ok()?;
-    let (width, height) = crate::images::fit_within(shown, THUMBNAIL);
-    Some(SmallVersionBox {
-        width,
-        height,
-        alpha,
-    })
 }
 
 /// Types by the end of the file name, in alphabetical order (it is searched by halving).
@@ -1160,9 +1283,57 @@ pub(crate) mod tests {
             "application/octet-stream"
         );
         let mut head = vec![0x89, b'P', b'N', b'G'];
-        let picture = big_file("huge.png".into(), "image/png".into(), &mut head, None, None);
+        let picture = big_file(
+            "huge.png".into(),
+            "image/png".into(),
+            crate::files::BIG_FILE + 1,
+            &mut head,
+            None,
+            None,
+            None,
+        );
         assert_eq!(picture.mime, "image/png");
-        assert!(picture.video.is_none() && !picture.rewritten);
+        assert!(picture.picture.is_none() && picture.video.is_none() && !picture.rewritten);
+
+        // A <= BIG_FILE picture that spilled out of a multi-file browser batch keeps its
+        // header dimensions and validated browser thumbnail; a > BIG_FILE picture stays a file.
+        let mut full_png = png(1600, 1200);
+        let thumb_bytes = png(320, 240);
+        let small = BrowserThumbnail {
+            bytes: thumb_bytes.into(),
+            mime: "image/png",
+            width: 320,
+            height: 240,
+        };
+        let spilled = big_file(
+            "photo.dat".into(),
+            "application/octet-stream".into(),
+            crate::files::BIG_FILE,
+            &mut full_png,
+            None,
+            None,
+            Some(&small),
+        );
+        assert_eq!(spilled.mime, "image/png");
+        let pic = spilled
+            .picture
+            .expect("spilled <= BIG_FILE photo stays a picture");
+        assert_eq!((pic.width, pic.height), (1600, 1200));
+        assert_eq!(
+            pic.thumbnail.as_ref().map(|t| (t.width, t.height, t.mime)),
+            Some((320, 240, "image/png"))
+        );
+
+        let oversized = big_file(
+            "huge.png".into(),
+            "image/png".into(),
+            crate::files::BIG_FILE + 1,
+            &mut full_png,
+            None,
+            None,
+            Some(&small),
+        );
+        assert!(oversized.picture.is_none());
     }
 
     /// An iPhone's QuickTime video goes as an MP4 on the big files' way too: the brand
@@ -1175,7 +1346,15 @@ pub(crate) mod tests {
         let mut head = file[..64].to_vec();
         let mime = big_file_type("IMG_0042.MOV", "video/quicktime", &head);
         assert_eq!(mime, "video/quicktime");
-        let big = big_file("IMG_0042.MOV".into(), mime, &mut head, movie, None);
+        let big = big_file(
+            "IMG_0042.MOV".into(),
+            mime,
+            file.len() as u64,
+            &mut head,
+            movie,
+            None,
+            None,
+        );
         assert_eq!(big.name, "IMG_0042.mp4");
         assert_eq!(big.mime, "video/mp4");
         assert!(big.rewritten);
@@ -1194,9 +1373,11 @@ pub(crate) mod tests {
         let big = big_file(
             "clip.mov".into(),
             "video/quicktime".into(),
+            file.len() as u64,
             &mut head,
             movie,
             Some(&given),
+            None,
         );
         let video = big.video.unwrap();
         assert_eq!((video.width, video.height), (640, 360));
@@ -1206,7 +1387,9 @@ pub(crate) mod tests {
         let big = big_file(
             "a.mov".into(),
             "video/quicktime".into(),
+            file.len() as u64,
             &mut head,
+            None,
             None,
             None,
         );
@@ -1959,6 +2142,7 @@ pub(crate) mod tests {
             Some(SmallVersionBox {
                 width: 800,
                 height: 466,
+                original: (1200, 700),
                 alpha: true,
             })
         );
@@ -1974,6 +2158,7 @@ pub(crate) mod tests {
             Some(SmallVersionBox {
                 width: 300,
                 height: 600,
+                original: (600, 1200),
                 alpha: false,
             })
         );
@@ -1986,6 +2171,7 @@ pub(crate) mod tests {
             Some(SmallVersionBox {
                 width: 800,
                 height: 600,
+                original: (8064, 6048),
                 alpha: false,
             })
         );
@@ -1998,6 +2184,7 @@ pub(crate) mod tests {
             Some(SmallVersionBox {
                 width: 350,
                 height: 600,
+                original: (700, 1200),
                 alpha: false,
             })
         );
@@ -2010,6 +2197,7 @@ pub(crate) mod tests {
             Some(SmallVersionBox {
                 width: 600,
                 height: 600,
+                original: (1000, 1000),
                 alpha: true,
             })
         );
@@ -2069,5 +2257,191 @@ pub(crate) mod tests {
         // Cut before its frame, or not a JPEG: nothing.
         assert_eq!(shown(&jpeg_of(40, 20)[..frame]), None);
         assert_eq!(shown(b"\xff\xd8 not much"), None);
+    }
+
+    #[test]
+    fn big_file_keeps_unparseable_spilled_heic_as_image_up_to_big_file_and_file_above() {
+        // Minimal ISO-BMFF `ftypheic` box: image 0.25's guess_format does not parse HEIC,
+        // yet <= BIG_FILE spilled photos must still go as `m.image` (matching in-memory).
+        let mut heic_head = b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic".to_vec();
+        let mime = big_file_type("IMG_0001.heic", "image/heic", &heic_head);
+        assert_eq!(mime, "image/heic");
+
+        let spilled = big_file(
+            "IMG_0001.heic".to_owned(),
+            mime.clone(),
+            6 * 1000 * 1000,
+            &mut heic_head,
+            None,
+            None,
+            None,
+        );
+        assert!(spilled.is_image, "spilled <= BIG_FILE HEIC must be m.image");
+        assert!(spilled.picture.is_none());
+
+        let huge = big_file(
+            "IMG_0001.heic".to_owned(),
+            mime,
+            crate::files::BIG_FILE + 1,
+            &mut heic_head,
+            None,
+            None,
+            None,
+        );
+        assert!(!huge.is_image, "> BIG_FILE HEIC must remain m.file");
+        assert!(huge.picture.is_none());
+    }
+
+    /// Discriminates `uploads N5`: a truncated VP8X extended WebP whose trailing EXIF chunk
+    /// sits past the 256 KiB prefix returns `HeaderIncomplete` (even though `imagesize`
+    /// reads the VP8X canvas dimensions), while already-small images return `FitsBox` and
+    /// unsupported/corrupt/oversized files return `Unsupported`.
+    #[test]
+    fn probe_small_version_box_classifies_vp8x_incomplete_fits_and_unsupported() {
+        // Build a valid 1000×800 lossless WebP, then wrap its VP8L chunk in a VP8X
+        // container advertising an EXIF chunk at the end.
+        let mut raw_webp = Vec::new();
+        let img = image::RgbaImage::from_pixel(1000, 800, image::Rgba([20, 40, 60, 255]));
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut Cursor::new(&mut raw_webp), image::ImageFormat::WebP)
+            .unwrap();
+        assert_eq!(&raw_webp[..4], b"RIFF");
+        assert_eq!(&raw_webp[8..12], b"WEBP");
+        let vp8_chunk = &raw_webp[12..];
+
+        // Minimal valid little-endian TIFF EXIF chunk (Orientation = 1).
+        let exif_payload: &[u8] = &[
+            b'I', b'I', 42, 0, 8, 0, 0, 0, // TIFF header, IFD0 at 8
+            1, 0, // 1 entry
+            0x12, 0x01, // tag 0x0112 (Orientation)
+            3, 0, // SHORT
+            1, 0, 0, 0, // count 1
+            1, 0, 0, 0, // value 1
+            0, 0, 0, 0, // next IFD = 0
+        ];
+        let mut body = Vec::new();
+        // VP8X chunk: flags = 0x08 (EXIF) | 0x10 (alpha), canvas 1000×800 (stored minus 1).
+        body.extend_from_slice(b"VP8X");
+        body.extend_from_slice(&10u32.to_le_bytes());
+        body.push(0x08 | 0x10);
+        body.extend_from_slice(&[0, 0, 0]);
+        body.extend_from_slice(&999u32.to_le_bytes()[..3]);
+        body.extend_from_slice(&799u32.to_le_bytes()[..3]);
+        body.extend_from_slice(vp8_chunk);
+        if body.len() % 2 == 1 {
+            body.push(0);
+        }
+        let exif_offset = 12 + body.len();
+        body.extend_from_slice(b"EXIF");
+        body.extend_from_slice(&(exif_payload.len() as u32).to_le_bytes());
+        body.extend_from_slice(exif_payload);
+
+        let mut vp8x = Vec::with_capacity(12 + body.len());
+        vp8x.extend_from_slice(b"RIFF");
+        vp8x.extend_from_slice(&((4 + body.len()) as u32).to_le_bytes());
+        vp8x.extend_from_slice(b"WEBP");
+        vp8x.extend_from_slice(&body);
+
+        // Truncated right before the trailing EXIF chunk: `imagesize` parses VP8X (1000×800),
+        // but `image-webp` cannot find EXIF -> MUST return `HeaderIncomplete` (triggers retry).
+        let prefix = &vp8x[..exif_offset];
+        assert!(crate::images::check_browser_bitmap_header(prefix).is_ok());
+        assert_eq!(
+            probe_small_version_box(prefix, vp8x.len() as u64),
+            SmallVersionProbe::HeaderIncomplete
+        );
+        // Full VP8X bytes resolve to NeedsResize(750×600).
+        assert_eq!(
+            probe_small_version_box(&vp8x, vp8x.len() as u64),
+            SmallVersionProbe::NeedsResize(SmallVersionBox {
+                width: 750,
+                height: 600,
+                original: (1000, 800),
+                alpha: true,
+            })
+        );
+
+        // JPEG cut before SOF returns HeaderIncomplete on prefix, NeedsResize on full bytes.
+        let large_jpg = jpeg_of(1200, 900);
+        let sof = large_jpg
+            .windows(2)
+            .position(|m| m == [0xff, 0xc0])
+            .unwrap();
+        assert_eq!(
+            probe_small_version_box(&large_jpg[..sof], large_jpg.len() as u64),
+            SmallVersionProbe::HeaderIncomplete
+        );
+        assert!(matches!(
+            probe_small_version_box(&large_jpg, large_jpg.len() as u64),
+            SmallVersionProbe::NeedsResize(_)
+        ));
+
+        // R3-12: PNG with > 256 KiB of ancillary chunks (iTXt/ICC/C2PA) before IDAT returns
+        // HeaderIncomplete on the 256 KiB prefix and NeedsResize on the full file.
+        let mut big_png = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            1000,
+            800,
+            image::Rgba([10, 20, 30, 255]),
+        ))
+        .write_to(&mut Cursor::new(&mut big_png), image::ImageFormat::Png)
+        .unwrap();
+        let idat_pos = big_png.windows(4).position(|w| w == b"IDAT").unwrap() - 4;
+        let pad_payload = vec![b'a'; 270_000];
+        let mut padded_png = Vec::with_capacity(big_png.len() + pad_payload.len() + 12);
+        padded_png.extend_from_slice(&big_png[..idat_pos]);
+        padded_png.extend_from_slice(&(pad_payload.len() as u32).to_be_bytes());
+        padded_png.extend_from_slice(b"tEXt");
+        padded_png.extend_from_slice(&pad_payload);
+        // Compute valid CRC-32 over chunk type + payload so `png` accepts the full file.
+        let mut crc: u32 = 0xffff_ffff;
+        for &b in b"tEXt".iter().chain(pad_payload.iter()) {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        padded_png.extend_from_slice(&(!crc).to_be_bytes());
+        padded_png.extend_from_slice(&big_png[idat_pos..]);
+        assert_eq!(
+            probe_small_version_box(&padded_png[..256 * 1024], padded_png.len() as u64),
+            SmallVersionProbe::HeaderIncomplete
+        );
+        assert!(matches!(
+            probe_small_version_box(&padded_png, padded_png.len() as u64),
+            SmallVersionProbe::NeedsResize(SmallVersionBox {
+                width: 750,
+                height: 600,
+                ..
+            })
+        ));
+
+        // Already-small image returns FitsBox (no retry).
+        let small_jpg = jpeg_of(400, 300);
+        assert_eq!(
+            probe_small_version_box(&small_jpg, small_jpg.len() as u64),
+            SmallVersionProbe::FitsBox
+        );
+
+        // Non-image, corrupt, and decompression-bomb headers return Unsupported (no retry).
+        assert_eq!(
+            probe_small_version_box(b"%PDF-1.7 fake document", 1_000_000),
+            SmallVersionProbe::Unsupported
+        );
+        let mut bomb = Vec::new();
+        bomb.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        bomb.extend_from_slice(&13u32.to_be_bytes());
+        bomb.extend_from_slice(b"IHDR");
+        bomb.extend_from_slice(&20_000u32.to_be_bytes());
+        bomb.extend_from_slice(&20_000u32.to_be_bytes());
+        bomb.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            probe_small_version_box(&bomb, 1_000_000),
+            SmallVersionProbe::Unsupported
+        );
     }
 }

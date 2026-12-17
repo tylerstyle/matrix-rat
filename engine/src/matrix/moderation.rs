@@ -10,7 +10,6 @@ use matrix_sdk::attachment::{
     Thumbnail,
 };
 use matrix_sdk::deserialized_responses::TimelineEvent;
-use matrix_sdk::media::{MediaFormat, MediaRequestParameters};
 use matrix_sdk::ruma::events::relation::RelationType;
 use matrix_sdk::ruma::events::room::MediaSource;
 use matrix_sdk::ruma::events::room::message::{
@@ -558,6 +557,7 @@ pub(super) async fn forward_message(
     from_room: &Room,
     to_room: &Room,
     event_id: &str,
+    budget: Option<&super::media::ByteBudget>,
 ) -> Result<(), String> {
     if to_room.state() != RoomState::Joined {
         return Err("Join the target room before forwarding to it.".to_owned());
@@ -606,7 +606,7 @@ pub(super) async fn forward_message(
                     return Ok(());
                 }
                 // Cross-boundary forwarding: download decrypted bytes and re-upload appropriately.
-                forward_media_reupload(client, to_room, media).await
+                forward_media_reupload(client, to_room, media, budget).await
             } else {
                 // Standalone copy: `RoomMessageEventContent::new` clears `relates_to` and `mentions`.
                 to_room
@@ -656,7 +656,7 @@ pub(super) async fn forward_message(
                             is_animated: None,
                         }),
                     };
-                    forward_media_reupload(client, to_room, media).await
+                    forward_media_reupload(client, to_room, media, budget).await
                 }
             }
         }
@@ -664,32 +664,79 @@ pub(super) async fn forward_message(
     }
 }
 
+fn forward_declared_size(info: &AttachmentInfo) -> Option<u64> {
+    match info {
+        AttachmentInfo::Image(info) => info.size.map(u64::from),
+        AttachmentInfo::File(info) => info.size.map(u64::from),
+        AttachmentInfo::Video(info) => info.size.map(u64::from),
+        AttachmentInfo::Audio(info) => info.size.map(u64::from),
+        AttachmentInfo::Voice(info) => info.size.map(u64::from),
+    }
+}
+
 async fn forward_media_reupload(
     client: &Client,
     to_room: &Room,
     media: MediaForward,
+    budget: Option<&super::media::ByteBudget>,
 ) -> Result<(), String> {
-    let request = MediaRequestParameters {
-        source: media.source,
-        format: MediaFormat::File,
-    };
-    let data = rt::timeout(
+    let max_bytes = (cfg!(target_family = "wasm") || budget.is_some())
+        .then_some(super::media::BROWSER_FORWARD_MAX_BYTES);
+    let declared_size = forward_declared_size(&media.info);
+    let data = super::media::download_for_forward(
+        client,
+        &media.source,
+        declared_size,
+        max_bytes,
         FORWARD_TIMEOUT,
-        client.media().get_media_content(&request, false),
+        budget,
     )
     .await
-    .map_err(|_| "Could not forward media: downloading took too long.".to_owned())?
-    .map_err(|err| manage::failed("download the forwarded media", &err))?;
+    .map_err(|refused| match refused {
+        super::media::Refused::LargerThanDeclared {
+            actual: Some(size), ..
+        } => format!(
+            "Could not forward media: larger than its sender declared ({}).",
+            crate::images::human_size_up(size),
+        ),
+        super::media::Refused::LargerThanDeclared { actual: None, .. } => {
+            "Could not forward media: larger than its sender declared.".to_owned()
+        }
+        super::media::Refused::TooLarge(Some(size)) => match max_bytes {
+            Some(cap) => format!(
+                "Could not forward media: too large ({}; up to {}).",
+                crate::images::human_size_up(size),
+                crate::images::human_size_down(cap),
+            ),
+            None => format!(
+                "Could not forward media: too large ({}).",
+                crate::images::human_size_up(size),
+            ),
+        },
+        super::media::Refused::TooLarge(None) => match max_bytes {
+            Some(cap) => format!(
+                "Could not forward media: exceeds the {} limit.",
+                crate::images::human_size_down(cap),
+            ),
+            None => "Could not forward media: too large.".to_owned(),
+        },
+        super::media::Refused::Busy => {
+            "Could not forward media: waiting for another download to finish.".to_owned()
+        }
+        super::media::Refused::Failed => {
+            "Could not forward media: downloading failed or took too long.".to_owned()
+        }
+    })?;
 
     let thumbnail = match (media.thumbnail_source, media.thumbnail_size) {
         (Some(thumb_source), Some((width, height, thumb_mime))) => {
-            let thumb_req = MediaRequestParameters {
-                source: thumb_source,
-                format: MediaFormat::File,
-            };
-            if let Ok(Ok(thumb_bytes)) = rt::timeout(
+            if let Ok(thumb_bytes) = super::media::download_for_forward(
+                client,
+                &thumb_source,
+                None,
+                max_bytes.map(|_| 1024 * 1024),
                 FORWARD_TIMEOUT,
-                client.media().get_media_content(&thumb_req, false),
+                budget,
             )
             .await
                 && let Ok(content_type) = thumb_mime.parse::<mime::Mime>()
@@ -770,6 +817,279 @@ mod tests {
     use std::path::PathBuf;
     use std::time::Duration;
     use tokio::sync::mpsc::UnboundedReceiver;
+
+    /// Discriminates `L-1`, `downloads N2`, and `downloads N3` end-to-end on
+    /// `forward_media_reupload` -> `download_for_forward`:
+    /// - browser mode (`Some(budget)`) waits on the shared `ByteBudget`, enforces
+    ///   `BIG_FILE`, and reports an honest `"larger than its sender declared"` error;
+    /// - native mode (`None`) stays unbounded (accepting declared `150 MB` and real
+    ///   `> BIG_FILE` bytes) and uploads all received bytes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn forward_media_reupload_enforces_browser_budget_honest_errors_and_keeps_native_unbounded()
+     {
+        use std::sync::Arc;
+
+        use matrix_sdk::attachment::{AttachmentInfo, BaseFileInfo};
+        use matrix_sdk::authentication::matrix::MatrixSession;
+        use matrix_sdk::ruma::{UInt, room_id};
+        use matrix_sdk::{AuthSession, SessionMeta, SessionTokens};
+        use serde_json::json;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let small_body = Arc::new(b"hello-forward".to_vec());
+        let two_mib = Arc::new(vec![0x3Cu8; 2 * 1024 * 1024]);
+        let over_big = Arc::new(vec![0x7Au8; (crate::files::BIG_FILE as usize) + 2048]);
+        let big_thumb = Arc::new(vec![0x5Au8; 1_300_000]);
+        let uploaded_lens = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let s_small = Arc::clone(&small_body);
+        let s_two = Arc::clone(&two_mib);
+        let s_over = Arc::clone(&over_big);
+        let s_thumb = Arc::clone(&big_thumb);
+        let s_up = Arc::clone(&uploaded_lens);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let small = Arc::clone(&s_small);
+                let two = Arc::clone(&s_two);
+                let over = Arc::clone(&s_over);
+                let thumb = Arc::clone(&s_thumb);
+                let up = Arc::clone(&s_up);
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut chunk = [0u8; 8192];
+                    let head_end = loop {
+                        match sock.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                req.extend_from_slice(&chunk[..n]);
+                                if let Some(at) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    break at + 4;
+                                }
+                            }
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&req[..head_end]).into_owned();
+                    let content_len: usize = head
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    let mut body_read = req.len() - head_end;
+                    while body_read < content_len {
+                        match sock.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => body_read += n,
+                        }
+                    }
+                    let path = head.split(' ').nth(1).unwrap_or("");
+                    let path_only = path.split('?').next().unwrap_or("");
+                    let write_json = |val: serde_json::Value| -> Vec<u8> {
+                        let s = val.to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{s}",
+                            s.len()
+                        )
+                        .into_bytes()
+                    };
+                    let write_bytes = |data: &[u8]| -> Vec<u8> {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            data.len()
+                        )
+                        .into_bytes()
+                    };
+                    if path_only.ends_with("/sync") {
+                        let sync = json!({
+                            "next_batch": "b1",
+                            "rooms": {
+                                "join": {
+                                    "!dst:localhost": {
+                                        "state": { "events": [] },
+                                        "timeline": { "events": [] }
+                                    }
+                                }
+                            }
+                        });
+                        let _ = sock.write_all(&write_json(sync)).await;
+                    } else if path_only.ends_with("/versions") {
+                        let _ = sock
+                            .write_all(&write_json(json!({ "versions": ["v1.11"] })))
+                            .await;
+                    } else if path_only.ends_with("/config") {
+                        let _ = sock
+                            .write_all(&write_json(json!({ "m.upload.size": 500_000_000u64 })))
+                            .await;
+                    } else if path_only.contains("/media/") && path_only.contains("/upload") {
+                        up.lock().unwrap().push(body_read);
+                        let _ = sock
+                            .write_all(&write_json(
+                                json!({ "content_uri": "mxc://localhost/uploaded" }),
+                            ))
+                            .await;
+                    } else if path_only.ends_with("/create") {
+                        let _ = sock
+                            .write_all(&write_json(
+                                json!({ "content_uri": "mxc://localhost/uploaded" }),
+                            ))
+                            .await;
+                    } else if path_only.contains("/send/") {
+                        let _ = sock
+                            .write_all(&write_json(json!({ "event_id": "$fwd:localhost" })))
+                            .await;
+                    } else if path_only.ends_with("/small") {
+                        let _ = sock.write_all(&write_bytes(&small)).await;
+                        let _ = sock.write_all(&small).await;
+                    } else if path_only.ends_with("/two") {
+                        let _ = sock.write_all(&write_bytes(&two)).await;
+                        let _ = sock.write_all(&two).await;
+                    } else if path_only.ends_with("/overbig") {
+                        let _ = sock.write_all(&write_bytes(&over)).await;
+                        let _ = sock.write_all(&over).await;
+                    } else if path_only.ends_with("/bigthumb") {
+                        let _ = sock.write_all(&write_bytes(&thumb)).await;
+                        let _ = sock.write_all(&thumb).await;
+                    } else if path_only.contains("/state/m.room.encryption")
+                        || path_only.contains("/media/")
+                    {
+                        let body = r#"{"errcode":"M_NOT_FOUND","error":"not found"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else {
+                        let _ = sock.write_all(&write_json(json!({}))).await;
+                    }
+                    let _ = sock.flush().await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let client = Client::builder()
+            .homeserver_url(format!("http://{addr}"))
+            .build()
+            .await
+            .unwrap();
+        client
+            .restore_session(AuthSession::Matrix(MatrixSession {
+                meta: SessionMeta {
+                    user_id: "@alice:localhost".try_into().unwrap(),
+                    device_id: "TEST".into(),
+                },
+                tokens: SessionTokens {
+                    access_token: "tok".into(),
+                    refresh_token: None,
+                },
+            }))
+            .await
+            .unwrap();
+        client.sync_once(SyncSettings::default()).await.unwrap();
+        let to_room = client.get_room(room_id!("!dst:localhost")).unwrap();
+
+        let make_media = |id: &str, declared: Option<u64>| super::MediaForward {
+            source: super::MediaSource::Plain(format!("mxc://localhost/{id}").try_into().unwrap()),
+            filename: "clip.bin".to_owned(),
+            body: "clip.bin".to_owned(),
+            formatted: None,
+            mimetype: Some("application/octet-stream".to_owned()),
+            info: AttachmentInfo::File(BaseFileInfo {
+                size: declared.and_then(|s| UInt::try_from(s).ok()),
+            }),
+            thumbnail_source: None,
+            thumbnail_size: None,
+        };
+
+        // 1. L-1: Browser mode waits on shared ByteBudget while held, then succeeds once released.
+        let budget = super::super::media::ByteBudget::new(128);
+        let exclusive = budget.acquire(250_000_000).await.unwrap();
+        let c1 = client.clone();
+        let r1 = to_room.clone();
+        let b1 = budget.clone();
+        let task = tokio::spawn(async move {
+            super::forward_media_reupload(&c1, &r1, make_media("small", Some(13)), Some(&b1)).await
+        });
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(
+            !task.is_finished(),
+            "forward_media_reupload bypassed shared ByteBudget"
+        );
+        drop(exclusive);
+        task.await.unwrap().expect("queued forward must succeed");
+        assert_eq!(*uploaded_lens.lock().unwrap(), vec![small_body.len()]);
+
+        // 2. N3: Browser under-declared forward reports honest message (not "up to 20 MB").
+        let liar_err = super::forward_media_reupload(
+            &client,
+            &to_room,
+            make_media("two", Some(15_000)),
+            Some(&budget),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            liar_err.contains("larger than its sender declared") && !liar_err.contains("up to 20"),
+            "unexpected under-declared forward error: {liar_err}"
+        );
+
+        // 3. Browser > BIG_FILE forward fails with the 20 MB browser limit.
+        let cap_err = super::forward_media_reupload(
+            &client,
+            &to_room,
+            make_media("overbig", None),
+            Some(&budget),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            cap_err.contains("too large") && cap_err.contains("20 MB"),
+            "unexpected browser-cap forward error: {cap_err}"
+        );
+
+        // 4. N2 + R3-11: Native mode (budget = None) keeps forwards and their thumbnails
+        //    unbounded, ignoring declared > 100 MB and forwarding both the > 20 MB body
+        //    and a 1.3 MB sender thumbnail.
+        uploaded_lens.lock().unwrap().clear();
+        let mut native_media = make_media("overbig", Some(150_000_000));
+        native_media.thumbnail_source =
+            Some(super::MediaSource::Plain("mxc://localhost/bigthumb".into()));
+        native_media.thumbnail_size = Some((
+            UInt::from(320u32),
+            UInt::from(240u32),
+            "image/jpeg".to_owned(),
+        ));
+        super::forward_media_reupload(&client, &to_room, native_media, None)
+            .await
+            .expect("native forward must stay unbounded");
+        let mut got = uploaded_lens.lock().unwrap().clone();
+        got.sort_unstable();
+        assert_eq!(got, vec![big_thumb.len(), over_big.len()]);
+
+        // Browser mode keeps the 1 MiB thumbnail cap (drops the 1.3 MB thumbnail cleanly
+        // while still forwarding the main attachment).
+        uploaded_lens.lock().unwrap().clear();
+        let mut browser_thumb = make_media("small", Some(13));
+        browser_thumb.thumbnail_source =
+            Some(super::MediaSource::Plain("mxc://localhost/bigthumb".into()));
+        browser_thumb.thumbnail_size = Some((
+            UInt::from(320u32),
+            UInt::from(240u32),
+            "image/jpeg".to_owned(),
+        ));
+        super::forward_media_reupload(&client, &to_room, browser_thumb, Some(&budget))
+            .await
+            .expect("browser forward with oversized thumbnail drops thumbnail and succeeds");
+        assert_eq!(*uploaded_lens.lock().unwrap(), vec![small_body.len()]);
+    }
 
     /// A pinned event looked up again after it changed (it was deleted, say) has one
     /// place in the order of what is let go first: the place left behind by the old

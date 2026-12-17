@@ -9364,6 +9364,34 @@ if (sessionUrl && part("avatars")) {
       await sleep(100);
     }
     await avPage.screenshot("14-avatars-profile-modal.png");
+    // R3-9 / U-N2 wasm wiring: dropping two image files on an open avatar picker refuses
+    // multi-file picks BEFORE calling `File.prototype.arrayBuffer` (`reads === 0`).
+    await avPage.eval(`(() => {
+      window.__avMultiDropReads = 0;
+      window.__avOrigArrayBuffer = File.prototype.arrayBuffer;
+      File.prototype.arrayBuffer = function () {
+        window.__avMultiDropReads++;
+        return window.__avOrigArrayBuffer.apply(this, arguments);
+      };
+      const dt = new DataTransfer();
+      dt.items.add(new File([new Uint8Array(64 * 1024)], 'av1.png', { type: 'image/png' }));
+      dt.items.add(new File([new Uint8Array(64 * 1024)], 'av2.png', { type: 'image/png' }));
+      document.getElementById('term').dispatchEvent(
+        new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }),
+      );
+      return true;
+    })()`);
+    const multiDropRefused = await avPage.waitText("Choose a single image file.", 8000);
+    const multiDropReads = await avPage.eval(`(() => {
+      if (window.__avOrigArrayBuffer) {
+        File.prototype.arrayBuffer = window.__avOrigArrayBuffer;
+        delete window.__avOrigArrayBuffer;
+      }
+      return window.__avMultiDropReads;
+    })()`);
+    ok("avatars: dropping two files on avatar picker refuses without calling File.prototype.arrayBuffer (U-N2/R3-9)",
+      multiDropRefused && multiDropReads === 0,
+      `refused=${multiDropRefused}, reads=${multiDropReads}`);
     await avPage.key("Escape", "Escape", 27);
     await avPage.waitGone("Your profile");
     const afterProfile = await waitAvatarCount((n) => n >= 3);
@@ -9916,10 +9944,139 @@ if (sessionUrl && part("avatars")) {
         phoneRoomAfterTrip.px?.[2] > 180 && blobsAfterTrip === blobsAfterPhoneRooms,
       `count=${phoneRooms.count}, room=${!!phoneRoomAvatar}, sameSrc=${phoneRoomAfterTrip?.src === phoneRoomAvatar?.src}, blobs=${blobsAfterPhoneRooms}->${blobsAfterTrip}`);
 
-    // Restore desktop metrics before logout check.
+    // Restore desktop metrics before oversized-avatar DownscaleAvatar + logout checks.
     await avPage.cmd("Emulation.setTouchEmulationEnabled", { enabled: false });
     await avPage.cmd("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 2, mobile: false });
     await sleep(250);
+
+    // Oversized (600x600 > 512) un-thumbnailed avatar fallbacks exercise the full
+    // OsRequest::DownscaleAvatar -> AvatarDownscaleQueue (concurrency = 1) ->
+    // downscale_avatar_blob -> static 96x96 PNG <img> pipeline end-to-end in Chromium
+    // (H1/M3/L5/N1/R3-2). Three distinct 600x600 rooms match the same "Big Av" sidebar filter
+    // simultaneously while `window.createImageBitmap` is instrumented with a 60 ms hold
+    // (timing-based concurrency check: concurrent downscales on f3a0c4d overlap and report
+    // maxConcurrent > 1) and the first 96x96 canvas `toBlob` returns `null` once to exercise
+    // `AvatarScaleError::RetryLater` backoff recovery (`R3-2`, `R3-9`).
+    const bigAvDefs = [
+      { name: "Big Av1", px: [48, 200, 96, 255] },
+      { name: "Big Av2", px: [48, 200, 196, 255] },
+      { name: "Big Av3", px: [128, 220, 48, 255] },
+    ];
+    const bigAvIds = [];
+    const bigAvMxcs = [];
+    for (const def of bigAvDefs) {
+      const png = makePng(600, 600, def.px, [240, 240, 48, 255]);
+      const mxc = await csUpload(bobToken, `${def.name.replace(/\s+/g, "-")}.png`, png);
+      if (mxc) {
+        bigAvMxcs.push({ ...def, mxc });
+        bigAvIds.push(mxc.split("/").pop());
+      }
+    }
+    let scaledAvOk = false;
+    let scaledAvConcOk = false;
+    let scaledAvInfo = "setup failed";
+    if (bigAvMxcs.length === 3 && bigAvIds.length === 3) {
+      await avPage.eval(`(() => {
+        const origFetch = window.fetch.bind(window);
+        const targets = ${JSON.stringify(bigAvIds)};
+        window.fetch = function (input, init) {
+          const url = typeof input === "string" ? input : (input && input.url) || "";
+          if (url.includes("/thumbnail/") && targets.some((t) => url.includes(t))) {
+            return Promise.resolve(new Response("", { status: 404 }));
+          }
+          return origFetch(input, init);
+        };
+        window.__avOrigCreateBitmap = window.createImageBitmap.bind(window);
+        window.__avOrigToBlob = HTMLCanvasElement.prototype.toBlob;
+        window.__avBitmapStats = { active: 0, maxConcurrent: 0, calls: 0, transientFails: 0 };
+        HTMLCanvasElement.prototype.toBlob = function (cb, ...rest) {
+          if (this.width <= 96 && this.height <= 96 && window.__avBitmapStats.transientFails === 0) {
+            window.__avBitmapStats.transientFails++;
+            setTimeout(() => cb(null), 0);
+            return;
+          }
+          return window.__avOrigToBlob.call(this, cb, ...rest);
+        };
+        window.createImageBitmap = function (...args) {
+          const st = window.__avBitmapStats;
+          st.calls++;
+          st.active++;
+          if (st.active > st.maxConcurrent) st.maxConcurrent = st.active;
+          return window.__avOrigCreateBitmap(...args).then(
+            (bmp) => new Promise((resolve) => setTimeout(() => { st.active--; resolve(bmp); }, 60)),
+            (err) => { st.active--; throw err; },
+          );
+        };
+        return true;
+      })()`);
+      let roomsCreated = 0;
+      for (const def of bigAvMxcs) {
+        const created = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
+          name: def.name,
+          preset: "private_chat",
+          initial_state: [{ type: "m.room.avatar", state_key: "", content: { url: def.mxc } }],
+        });
+        if (created.json?.room_id) {
+          createdRooms.push(created.json.room_id);
+          roomsCreated++;
+        }
+      }
+      if (roomsCreated === 3) {
+        await avPage.key("k", "KeyK", 75, 2);
+        await avPage.type("Big Av");
+        const foundScaled = await avPage.waitFor(
+          (t) => {
+            const body = t.split("\n").slice(2);
+            return body.some((l) => l.includes("Big Av1")) &&
+              body.some((l) => l.includes("Big Av2")) &&
+              body.some((l) => l.includes("Big Av3"));
+          },
+          "all 3 Big Av rooms in sidebar",
+          20000,
+        );
+        if (foundScaled) {
+          for (let i = 0; i < 120 && !scaledAvOk; i++) {
+            await sleep(150);
+            const probe = await avPage.eval(`(() => {
+              const imgs = [...document.querySelectorAll('#avatars .mr-avatar-room img.mr-avatar-img')];
+              const out = [];
+              for (const img of imgs) {
+                if (!img.complete || img.naturalWidth <= 0) continue;
+                const c = document.createElement('canvas');
+                c.width = img.naturalWidth;
+                c.height = img.naturalHeight;
+                const ctx = c.getContext('2d');
+                ctx.drawImage(img, 0, 0);
+                const d = ctx.getImageData(Math.floor(c.width / 2), Math.floor(c.height / 2), 1, 1).data;
+                out.push({ nw: img.naturalWidth, nh: img.naturalHeight, px: [d[0], d[1], d[2], d[3]] });
+              }
+              return out;
+            })()`);
+            const stats = await avPage.eval("window.__avBitmapStats");
+            const matches96 = (probe || []).filter((p) => p.nw === 96 && p.nh === 96 && p.px[1] > 170);
+            scaledAvInfo = JSON.stringify({ matches96: matches96.length, stats, probe });
+            if (matches96.length >= 3) {
+              scaledAvOk = true;
+              scaledAvConcOk = !!stats && stats.calls >= 4 && stats.maxConcurrent === 1 && stats.transientFails === 1;
+            }
+          }
+          await avPage.key("Enter", "Enter", 13);
+        }
+      }
+      await avPage.eval(`(() => {
+        if (window.__avOrigCreateBitmap) {
+          window.createImageBitmap = window.__avOrigCreateBitmap;
+          delete window.__avOrigCreateBitmap;
+        }
+        if (window.__avOrigToBlob) {
+          HTMLCanvasElement.prototype.toBlob = window.__avOrigToBlob;
+          delete window.__avOrigToBlob;
+        }
+        return true;
+      })()`).catch(() => {});
+    }
+    ok("avatars: three concurrent 600x600 un-thumbnailed avatars serialize through DownscaleAvatar (maxConcurrent=1) and recover from RetryLater to 96x96 PNG imgs",
+      scaledAvOk && scaledAvConcOk, scaledAvInfo);
 
     // Logout: reload returns to the login screen with ZERO avatar elements left AND every
     // created avatar blob: URL explicitly revoked before reload.
@@ -10951,6 +11108,74 @@ if (sessionUrl && part("decode")) {
     ok("decode: 50 distinct image decodes leave wasm linear memory bounded (<= 4 MiB growth) and zero stale canvases after leaving room",
       openedFifty && fiftyClean && leftFifty && afterLeaveSnap.count === 0 && hbCheck.count === 0 && memBefore > 0 && memDelta <= 4 * 1024 * 1024,
       `before=${(memBefore / 1048576).toFixed(2)} MiB after=${(memAfter / 1048576).toFixed(2)} MiB delta=${(memDelta / 1024).toFixed(1)} KiB stale=${afterLeaveSnap.count}`);
+
+    // 5. M1 regression check: a valid-header PNG whose IDAT fails inside createImageBitmap
+    // must NOT flip the page into Safari < 17 fallback mode; a subsequent > 12 MP (12.6 MP)
+    // encrypted PNG still decodes and displays cleanly as a real <canvas> picture.
+    const makeBadIdatPng = (w, h) => {
+      const ihdr = Buffer.alloc(13);
+      ihdr.writeUInt32BE(w, 0);
+      ihdr.writeUInt32BE(h, 4);
+      ihdr[8] = 8; ihdr[9] = 6;
+      return Buffer.concat([
+        Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+        pngChunk("IHDR", ihdr),
+        pngChunk("IDAT", Buffer.from([0x00, 0x01, 0x02, 0x03, 0xff, 0xfe])),
+        pngChunk("IEND", Buffer.alloc(0)),
+      ]);
+    };
+    const makeSolidGrayPng = (w, h, gray) => {
+      const raw = Buffer.alloc((w + 1) * h, gray);
+      for (let y = 0; y < h; y++) raw[y * (w + 1)] = 0;
+      const ihdr = Buffer.alloc(13);
+      ihdr.writeUInt32BE(w, 0);
+      ihdr.writeUInt32BE(h, 4);
+      ihdr[8] = 8; ihdr[9] = 0; // 8-bit grayscale
+      return Buffer.concat([
+        Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+        pngChunk("IHDR", ihdr),
+        pngChunk("IDAT", deflateSync(raw)),
+        pngChunk("IEND", Buffer.alloc(0)),
+      ]);
+    };
+    const rM1 = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
+      name: "Decode M1 Room",
+      preset: "private_chat",
+    });
+    const m1RoomId = rM1.json?.room_id;
+    let m1BadFailed = false;
+    let m1HugeDecoded = false;
+    let m1Note = "setup failed";
+    if (m1RoomId) {
+      createdRooms.push(m1RoomId);
+      const badIdatBuf = makeBadIdatPng(64, 64);
+      const badIdatFile = await csUploadEncrypted(bobToken, "bad-idat.png", badIdatBuf);
+      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(m1RoomId)}/send/m.room.message/dec-m1-bad`, bobToken, {
+        msgtype: "m.image", body: "bad-idat.png", file: badIdatFile, info: { mimetype: "image/png", w: 64, h: 64, size: badIdatBuf.length },
+      });
+      const openedM1 = await openRoomByQuickJump("Decode M1 Room", "m1 room");
+      m1BadFailed = openedM1 && (await decPage.waitFor(
+        (t) => t.includes("bad-idat.png — could not be loaded") || t.includes("bad-idat.png — the file is damaged"),
+        "bad-idat.png decode error",
+        15000,
+      ));
+      const huge13MpBuf = makeSolidGrayPng(4200, 3000, 0x80);
+      const huge13MpFile = await csUploadEncrypted(bobToken, "huge-13mp.png", huge13MpBuf);
+      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(m1RoomId)}/send/m.room.message/dec-m1-huge`, bobToken, {
+        msgtype: "m.image", body: "huge-13mp.png", file: huge13MpFile, info: { mimetype: "image/png", w: 4200, h: 3000, size: huge13MpBuf.length },
+      });
+      for (let w = 0; w < 100 && m1BadFailed && !m1HugeDecoded; w++) {
+        await sleep(150);
+        const snap = await scanPictures();
+        const txt = await decPage.text();
+        m1Note = `inline=${snap.inlineCount} tooLarge=${txt.includes("too large to display in this browser")}`;
+        if (txt.includes("too large to display in this browser")) break;
+        if (snap.inlineCount >= 1) m1HugeDecoded = true;
+      }
+    }
+    ok("decode: undecodable image leaves ImageBitmapOptions resize enabled so a >12 MP photo still decodes (M1)",
+      m1BadFailed && m1HugeDecoded,
+      `badFailed=${m1BadFailed} hugeDecoded=${m1HugeDecoded} ${m1Note}`);
 
     // Pinch-to-resize in a persisted logged-in session writes text_size into mr.config and survives reload.
     const gPinch = await decPage.geometry();
@@ -12203,6 +12428,84 @@ if (sessionUrl && part("send-memory")) {
     ok("send-memory: a lost send is not offered or tried again; discarded, the room sends again",
       lostHints && notTried && discarded && unblocked && (afterDiscard.uploads ?? -1) === 0,
       `hints=${lostHints} enter=${notTried} discarded=${discarded} sent=${unblocked} uploads=${afterDiscard.uploads}`);
+
+    // A1-2 / H3-1 / H3-2 browser check: picking three 11 MB files (33 MB total, each <= 20 MB)
+    // in one batch reads ONLY the first whole into wasm (`File.prototype.arrayBuffer` called
+    // once), spills the 2nd and 3rd to `Source::Picked`, uploads the spilled files strictly
+    // one at a time (`maxConcurrentUploads === 1`; fails on f3a0c4d which ran both spilled
+    // big uploads concurrently), and delivers all three in exact pick order.
+    const SPILL_SIZE = 11_000_000;
+    for (const name of ["spill1.bin", "spill2.bin", "spill3.bin"]) {
+      writeFileSync(join(dir, name), Buffer.alloc(SPILL_SIZE, 0x41));
+    }
+    await page.eval(`(() => {
+      window.__spillReads = 0;
+      const origRead = File.prototype.arrayBuffer;
+      File.prototype.arrayBuffer = function () { window.__spillReads++; return origRead.apply(this, arguments); };
+      window.__spillXhr = { active: 0, maxConcurrent: 0, total: 0 };
+      window.__spillOrigXhrOpen = XMLHttpRequest.prototype.open;
+      window.__spillOrigXhrSend = XMLHttpRequest.prototype.send;
+      XMLHttpRequest.prototype.open = function (method, url, ...rest) {
+        this.__spillIsUpload = typeof url === "string" && url.includes("/upload");
+        return window.__spillOrigXhrOpen.call(this, method, url, ...rest);
+      };
+      XMLHttpRequest.prototype.send = function (...args) {
+        if (this.__spillIsUpload) {
+          const st = window.__spillXhr;
+          st.total++;
+          st.active++;
+          if (st.active > st.maxConcurrent) st.maxConcurrent = st.active;
+          this.addEventListener("loadend", () => { st.active--; }, { once: true });
+        }
+        return window.__spillOrigXhrSend.apply(this, args);
+      };
+      return true;
+    })()`);
+    const sentBeforeSpill = (await counts().catch(() => ({}))).sent ?? 0;
+    const spillChooserP = waitEvent("Page.fileChooserOpened", (d) => d.sessionId === page.sessionId, 15000);
+    if (unblocked) await page.key("a", "KeyA", 65, 1);
+    const spillChooser = unblocked ? await spillChooserP.catch(() => null) : null;
+    if (spillChooser) {
+      await page.cmd("DOM.setFileInputFiles", {
+        backendNodeId: spillChooser.backendNodeId,
+        files: [join(dir, "spill1.bin"), join(dir, "spill2.bin"), join(dir, "spill3.bin")],
+      });
+    }
+    const spillAttached = !!spillChooser && (await page.waitFor(
+      (t) => t.includes("spill1.bin") && t.includes("spill2.bin") && t.includes("spill3.bin"),
+      "all three 11 MB batch files attached",
+      15000,
+    ));
+    const spillReads = await page.eval("window.__spillReads");
+    if (spillAttached) {
+      await page.key("Enter", "Enter", 13);
+    }
+    const spillSent = spillAttached && (await waitSent(0, sentBeforeSpill + 3, 180000));
+    const spillOrderOk = spillSent && (await page.waitFor(
+      (t) => {
+        const i1 = t.indexOf("spill1.bin");
+        const i2 = t.indexOf("spill2.bin");
+        const i3 = t.indexOf("spill3.bin");
+        return i1 >= 0 && i2 > i1 && i3 > i2;
+      },
+      "spill1/spill2/spill3 landed in pick order",
+      30000,
+    ));
+    const spillXhr = await page.eval(`(() => {
+      if (window.__spillOrigXhrOpen) {
+        XMLHttpRequest.prototype.open = window.__spillOrigXhrOpen;
+        delete window.__spillOrigXhrOpen;
+      }
+      if (window.__spillOrigXhrSend) {
+        XMLHttpRequest.prototype.send = window.__spillOrigXhrSend;
+        delete window.__spillOrigXhrSend;
+      }
+      return window.__spillXhr;
+    })()`).catch(() => null);
+    const spillSerialOk = !!spillXhr && spillXhr.total === 2 && spillXhr.maxConcurrent === 1;
+    ok("send-memory: three 11 MB files spill past 20 MB after 1 whole read, upload serially (maxConcurrent=1), and arrive in exact pick order (A1-2/H3-1/H3-2)",
+      spillAttached && spillReads === 1 && spillSent && spillOrderOk && spillSerialOk,
+      `attached=${spillAttached} reads=${spillReads} sent=${spillSent} order=${spillOrderOk} xhr=${JSON.stringify(spillXhr)}`);
 
     // On a touch screen (a coarse pointer, as the video player's phone cap) the browser
     // sends up to 100 MiB of one file as a computer does (1.5: 64 MB): a 70 MB pick is

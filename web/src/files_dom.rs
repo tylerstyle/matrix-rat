@@ -12,7 +12,8 @@ use std::sync::Arc;
 
 use js_sys::Uint8Array;
 use matrix_rat_engine::engine::{
-    Instant, Picked, PickedFile, Source, sleep_until, small_version_box,
+    BrowserThumbnail, Instant, Picked, PickedFile, Source, probe_small_version_box, sleep_until,
+    small_version_box,
 };
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
@@ -23,7 +24,7 @@ use web_sys::{
 
 use crate::audio_dom::blob_from_bytes;
 use crate::dom;
-use crate::files::{self, SizeDecision};
+use crate::files::{self, BatchMemoryBudget, HeaderProbe, PendingDownloadUrls, SizeDecision};
 use crate::shell::{Shell, Work};
 use crate::{picture_small_dom, video_poster, video_poster_dom};
 
@@ -126,18 +127,62 @@ async fn drain_batches(weak: &Weak<Shell>) {
     }
 }
 
+/// Reads only the leading [`files::IMAGE_HEADER_SLICE_BYTES`] prefix of `file` to parse
+/// image dimensions and extract a browser-made small version *before* reading the full
+/// file into wasm memory (avoiding overlapping wasm bytes with canvas/bitmap decode, and
+/// preserving thumbnails for `<= BIG_FILE` photos that spill over to `Source::Picked`).
+///
+/// Returns `(thumbnail, HeaderProbe)` so a decode failure/timeout after finding the
+/// header never retries again with the full file resident in wasm memory (`H3-7`).
+async fn extract_image_small(file: &File, size: u64) -> (Option<BrowserThumbnail>, HeaderProbe) {
+    let head_len = size.min(files::IMAGE_HEADER_SLICE_BYTES);
+    if head_len == 0 {
+        return (None, HeaderProbe::Resolved);
+    }
+    let Ok(orig_len) = usize::try_from(size) else {
+        return (None, HeaderProbe::Resolved);
+    };
+    let Ok(slice) = file.slice_with_f64_and_f64(0.0, head_len as f64) else {
+        return (None, HeaderProbe::Resolved);
+    };
+    let Ok(buf) = JsFuture::from(slice.array_buffer()).await else {
+        return (None, HeaderProbe::Resolved);
+    };
+    let head = Uint8Array::new(&buf).to_vec();
+    drop(buf);
+    let (wanted, probe) = files::classify_header_probe(probe_small_version_box(&head, size));
+    drop(head);
+    match wanted {
+        Some(wanted) => (
+            picture_small_dom::extract(file, wanted, orig_len).await,
+            probe,
+        ),
+        None => (None, probe),
+    }
+}
+
 /// Reads one batch of `File` handles sequentially, checking size against what the app
 /// sends of one file (`App::send_limit`: 100 MiB, or the server's limit where that is
 /// smaller) BEFORE calling `arrayBuffer()` and re-checking the returned buffer length
-/// before copying into WASM memory. A file larger than `BIG_FILE` (20 MB) is not
-/// read at all: the page holds it, and the app reads it in slices as it sends it.
+/// before copying into WASM memory. A file larger than `BIG_FILE` (20 MB), or one that
+/// would push cumulative in-memory attachments past [`files::MAX_WHOLE_BATCH_BYTES`], is
+/// kept as `Source::Picked` and read in 2 MiB slices as it is sent.
 async fn read_batch(weak: &Weak<Shell>, batch: Vec<File>) -> Vec<Picked> {
-    let mut picked = Vec::with_capacity(batch.len());
+    let Some(existing_bytes) = weak
+        .upgrade()
+        .filter(|shell| !shell.stopped())
+        .map(|shell| shell.pending_browser_bytes())
+    else {
+        return Vec::new();
+    };
+    let batch_len = batch.len();
+    let mut budget = BatchMemoryBudget::new(existing_bytes, batch_len);
+    let mut picked = Vec::with_capacity(batch_len);
     for file in batch {
-        let Some(limit) = weak
+        let Some((limit, picking_avatar_now)) = weak
             .upgrade()
             .filter(|shell| !shell.stopped())
-            .map(|shell| shell.send_limit())
+            .map(|shell| (shell.send_limit(), shell.picking_avatar()))
         else {
             return Vec::new();
         };
@@ -154,21 +199,18 @@ async fn read_batch(weak: &Weak<Shell>, batch: Vec<File>) -> Vec<Picked> {
                 // calling `arrayBuffer()`.
                 picked.push(Picked::TooLarge { name, size: 0 });
             }
-            SizeDecision::Read(size) if !files::read_whole(size) => {
-                let video = if video_poster::is_video_candidate(&mime, &name) {
-                    video_poster_dom::extract(&file).await
-                } else {
-                    None
-                };
-                if weak.upgrade().is_none_or(|shell| shell.stopped()) {
-                    return Vec::new();
+            SizeDecision::Read(size) => {
+                // Avatar fields accept at most one picture (`App::on_files` refuses
+                // multi-file batches outright): never extract thumbnails or read any file
+                // whole into wasm memory for a multi-file avatar drop/paste (`uploads N2`).
+                if picking_avatar_now && batch_len > 1 {
+                    let held = PickedFile::new(file, name, mime, size, None, None);
+                    picked.push(Picked::Read(Source::Picked(held)));
+                    continue;
                 }
-                let held = PickedFile::new(file, name, mime, size, video);
-                picked.push(Picked::Read(Source::Picked(held)));
-            }
-            SizeDecision::Read(_) => {
-                // A video's poster first: while a `<video>` and its canvases decode it,
-                // the file is not held in wasm memory as well.
+                // Extract video poster or pre-read image thumbnail *before* calling
+                // `arrayBuffer()` so the full file is never resident in wasm while
+                // browser decoders / canvases run.
                 let is_video = video_poster::is_video_candidate(&mime, &name);
                 let video = if is_video {
                     video_poster_dom::extract(&file).await
@@ -178,6 +220,26 @@ async fn read_batch(weak: &Weak<Shell>, batch: Vec<File>) -> Vec<Picked> {
                 if weak.upgrade().is_none_or(|shell| shell.stopped()) {
                     return Vec::new();
                 }
+                let (small, header_probe) = if !is_video && files::read_whole(size) {
+                    extract_image_small(&file, size).await
+                } else {
+                    (None, HeaderProbe::Resolved)
+                };
+                // Re-check live pending bytes and avatar-picker state right before
+                // `arrayBuffer()` so a concurrent voice note or closed avatar modal
+                // spills cleanly instead of exceeding `BROWSER_MAX_PENDING_BYTES` (`H3-4`).
+                let Some((live_existing, picking_avatar)) = weak
+                    .upgrade()
+                    .filter(|shell| !shell.stopped())
+                    .map(|shell| (shell.try_pending_browser_bytes(), shell.picking_avatar()))
+                else {
+                    return Vec::new();
+                };
+                if !files::resync_and_take_whole(&mut budget, live_existing, size, picking_avatar) {
+                    let held = PickedFile::new(file, name, mime, size, video, small);
+                    picked.push(Picked::Read(Source::Picked(held)));
+                    continue;
+                }
                 match JsFuture::from(file.array_buffer()).await {
                     Ok(buffer) => {
                         if weak.upgrade().is_none_or(|shell| shell.stopped()) {
@@ -186,22 +248,42 @@ async fn read_batch(weak: &Weak<Shell>, batch: Vec<File>) -> Vec<Picked> {
                         let array = Uint8Array::new(&buffer);
                         let actual_len = u64::from(array.byte_length());
                         if files::exceeds_limit(actual_len, limit) {
+                            budget.release_grown_spill(size);
                             picked.push(Picked::TooLarge {
                                 name,
                                 size: actual_len,
                             });
-                        } else {
-                            let data = to_shared(&array);
-                            // The JS copy is not kept while a picture's small version is
-                            // made.
+                        } else if !files::read_whole(actual_len) {
+                            // The file grew past BIG_FILE between `file.size()` and read:
+                            // spill to `PickedFile` without copying into wasm memory.
                             drop(array);
                             drop(buffer);
-                            // A large picture's small version, made by the browser from
-                            // the file: no picture is decoded in wasm memory to send it.
-                            let wanted = (!is_video).then(|| small_version_box(&data)).flatten();
-                            let small = match wanted {
-                                Some(wanted) => {
-                                    picture_small_dom::extract(&file, wanted, data.len()).await
+                            budget.release_grown_spill(size);
+                            let held = PickedFile::new(file, name, mime, actual_len, video, small);
+                            picked.push(Picked::Read(Source::Picked(held)));
+                        } else {
+                            let data = to_shared(&array);
+                            // The JS copy is not kept after copying into wasm memory.
+                            drop(array);
+                            drop(buffer);
+                            // Rare fallback only when the 256 KiB header slice did not
+                            // reach the image header (never retrying a decode failure;
+                            // `H3-7`).
+                            let small = match small {
+                                Some(thumb) => Some(thumb),
+                                None if files::should_retry_image_small(
+                                    header_probe,
+                                    is_video,
+                                    data.len() as u64,
+                                ) =>
+                                {
+                                    match small_version_box(&data) {
+                                        Some(wanted) => {
+                                            picture_small_dom::extract(&file, wanted, data.len())
+                                                .await
+                                        }
+                                        None => None,
+                                    }
                                 }
                                 None => None,
                             };
@@ -349,8 +431,22 @@ pub(crate) fn drop_files(shell: &Rc<Shell>, event: &DragEvent) {
     }
 }
 
+thread_local! {
+    static PENDING_DOWNLOADS: RefCell<PendingDownloadUrls<String>> =
+        RefCell::new(PendingDownloadUrls::default());
+}
+
+/// Revokes every pending download `blob:` URL immediately (called on logout and shell stop).
+pub(crate) fn revoke_pending_downloads() {
+    let urls = PENDING_DOWNLOADS.with(|slot| slot.borrow_mut().drain_all());
+    for url in urls {
+        let _ = Url::revoke_object_url(&url);
+    }
+}
+
 /// Triggers a browser download (`OsRequest::Download`) using a `Blob`, an object URL and a
-/// temporary `<a download>` element, revoking the URL after [`files::REVOKE_DELAY`].
+/// temporary `<a download>` element, revoking the URL after [`files::REVOKE_DELAY`] (or
+/// earlier if more than [`files::MAX_PENDING_DOWNLOAD_URLS`] downloads overlap).
 pub(crate) fn download(name: &str, mime: &str, bytes: &[u8]) {
     let mime = files::download_mime(mime);
     let Some(blob) = blob_from_bytes(bytes, mime) else {
@@ -361,8 +457,10 @@ pub(crate) fn download(name: &str, mime: &str, bytes: &[u8]) {
 }
 
 /// Triggers a browser download from an existing `Blob` without copying its bytes, minting
-/// a dedicated object URL that is revoked after [`files::REVOKE_DELAY`] so closing a media
-/// overlay immediately afterwards never cancels an in-flight browser save.
+/// a dedicated object URL that is revoked after [`files::REVOKE_DELAY`] (or earlier if
+/// more than [`files::MAX_PENDING_DOWNLOAD_URLS`] downloads overlap) so closing a media
+/// overlay immediately afterwards never cancels an in-flight browser save while keeping
+/// concurrent download memory bounded.
 pub(crate) fn download_blob(name: &str, blob: &web_sys::Blob) {
     let name = files::download_name(name);
     let Some(document) = dom::document() else {
@@ -397,11 +495,23 @@ pub(crate) fn download_blob(name: &str, blob: &web_sys::Blob) {
     }
     anchor.click();
     anchor.remove();
-    // Revoke after `REVOKE_DELAY` (60 s): Chromium/Firefox/Safari read the blob URL
-    // asynchronously after `.click()`, and iOS Safari shows a confirmation sheet before
-    // fetching it.
+    let blob_size = blob.size().max(0.0) as u64;
+    let max_bytes = files::max_pending_download_bytes(dom::coarse_pointer());
+    let (id, evicted) = PENDING_DOWNLOADS.with(|slot| {
+        let mut pending = slot.borrow_mut();
+        pending.set_max_bytes(max_bytes);
+        pending.push(url, blob_size)
+    });
+    for old in evicted {
+        let _ = Url::revoke_object_url(&old);
+    }
+    // Revoke after `REVOKE_DELAY` (60 s) unless evicted early or cleared on logout/stop:
+    // Chromium/Firefox/Safari read the blob URL asynchronously after `.click()`, and iOS
+    // Safari shows a confirmation sheet before fetching it.
     wasm_bindgen_futures::spawn_local(async move {
         sleep_until(Instant::now() + files::REVOKE_DELAY).await;
-        let _ = Url::revoke_object_url(&url);
+        if let Some(url) = PENDING_DOWNLOADS.with(|slot| slot.borrow_mut().take(id)) {
+            let _ = Url::revoke_object_url(&url);
+        }
     });
 }

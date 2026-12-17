@@ -371,6 +371,14 @@ pub(crate) enum Work {
         id: u64,
         sampled: Option<(u32, u32, Vec<u8>)>,
     },
+    /// An oversized (`> 512×512`) fallback avatar finished browser-side downscaling
+    /// (`OsRequest::DownscaleAvatar`).
+    BrowserAvatarScaled {
+        id: u64,
+        result: Result<(Vec<u8>, &'static str), matrix_rat_engine::engine::AvatarScaleError>,
+    },
+    /// An active avatar `<img>` fired its `load` event: reset any retry backoff (`M2`).
+    AvatarImageLoaded(u64),
     /// An active avatar `<img>` fired an `error` event: invalidate its slots/URL and back off.
     AvatarImageFailed(u64),
     /// Flush the active room or thread draft immediately (`visibilitychange(hidden)`, `pagehide`).
@@ -520,6 +528,8 @@ pub(crate) struct Shell {
     bitmaps: RefCell<bitmaps::BitmapStore>,
     /// Bounded concurrent `createImageBitmap` queue (max 2 concurrent decodes).
     decode_queue: RefCell<bitmaps::DecodeQueue>,
+    /// Strict concurrency-1 queue for browser avatar downscales / animation freezes (`H1`).
+    avatar_downscale_queue: RefCell<bitmaps::AvatarDownscaleQueue<web_sys::Blob>>,
     /// `matchMedia("(resolution: <dpr>dppx)")` watcher for DPR-only changes.
     dpr_watch: listen::DprWatch,
     /// Page Lifecycle `"freeze"` / `"resume"` listeners with `Drop` cleanup (`A1-8`, `A1-9`).
@@ -750,6 +760,7 @@ impl Shell {
             glide: RefCell::new(pointer::ScrollGlide::default()),
             bitmaps: RefCell::new(bitmaps::BitmapStore::default()),
             decode_queue: RefCell::new(bitmaps::DecodeQueue::default()),
+            avatar_downscale_queue: RefCell::new(bitmaps::AvatarDownscaleQueue::default()),
             dpr_watch: listen::DprWatch::default(),
             lifecycle_watch: listen::LifecycleWatch::default(),
             viewport_watch,
@@ -764,9 +775,14 @@ impl Shell {
         shell.sync_theme();
         shell.sync_field(GestureFocus::None, true);
         {
-            let weak = Rc::downgrade(&shell);
-            shell.avatars.borrow_mut().set_on_error(Rc::new(move |id| {
-                run_from(&weak, Work::AvatarImageFailed(id));
+            let weak_load = Rc::downgrade(&shell);
+            let weak_err = Rc::downgrade(&shell);
+            let mut avatars = shell.avatars.borrow_mut();
+            avatars.set_on_load(Rc::new(move |id| {
+                run_from(&weak_load, Work::AvatarImageLoaded(id));
+            }));
+            avatars.set_on_error(Rc::new(move |id| {
+                run_from(&weak_err, Work::AvatarImageFailed(id));
             }));
         }
         let weak = Rc::downgrade(&shell);
@@ -850,6 +866,29 @@ impl Shell {
         self.app
             .try_borrow()
             .map_or(BROWSER_SEND_LIMIT, |app| app.send_limit())
+    }
+
+    /// Bytes currently held in wasm memory by pending/in-flight browser attachments when
+    /// the app can be borrowed (`None` if the app is busy).
+    pub(crate) fn try_pending_browser_bytes(&self) -> Option<u64> {
+        self.app
+            .try_borrow()
+            .ok()
+            .map(|app| app.pending_browser_bytes())
+    }
+
+    /// Bytes currently held in wasm memory by pending/in-flight browser attachments
+    /// (`App::pending_browser_bytes`). Fails closed to `u64::MAX` if the app is busy so
+    /// incoming files spill safely to `Source::Picked` instead of being read whole and
+    /// later refused.
+    pub(crate) fn pending_browser_bytes(&self) -> u64 {
+        crate::files::fail_closed_pending_bytes(self.try_pending_browser_bytes())
+    }
+
+    /// Whether an avatar picker modal is open (`App::picking_avatar`), in which case a
+    /// single `<= BIG_FILE` picture must be read as `Source::Bytes`.
+    pub(crate) fn picking_avatar(&self) -> bool {
+        self.app.try_borrow().is_ok_and(|app| app.picking_avatar())
     }
 
     #[cfg(feature = "bench-pictures")]
@@ -1745,6 +1784,7 @@ impl Shell {
         self.cancel_recording();
         self.cancel_composition_state();
         self.clear_badge();
+        files_dom::revoke_pending_downloads();
         notify_dom::clear_notice_key_cache();
         if let Ok(mut avatars) = self.avatars.try_borrow_mut() {
             avatars.clear();
@@ -1764,6 +1804,9 @@ impl Shell {
             vz.reset();
         }
         if let Ok(mut queue) = self.decode_queue.try_borrow_mut() {
+            queue.clear();
+        }
+        if let Ok(mut queue) = self.avatar_downscale_queue.try_borrow_mut() {
             queue.clear();
         }
         if let Ok(mut bitmaps) = self.bitmaps.try_borrow_mut() {
@@ -1892,6 +1935,8 @@ impl Shell {
                 | Work::StepTextSize(_)
                 | Work::BrowserImageDecoded { .. }
                 | Work::BrowserImageRgba { .. }
+                | Work::BrowserAvatarScaled { .. }
+                | Work::AvatarImageLoaded(_)
                 | Work::AvatarImageFailed(_)
                 | Work::FlushDraft
                 | Work::NudgeSync
@@ -1905,6 +1950,14 @@ impl Shell {
                 | Work::Recording(_)
                 | Work::StopRecording
                 | Work::CancelRecording
+        );
+        let avatar_loaded_active = matches!(
+            work,
+            Work::AvatarImageLoaded(id)
+                if self
+                    .avatars
+                    .try_borrow()
+                    .is_ok_and(|avatars| avatars.contains_avatar(id))
         );
         let avatar_failed = if let Work::AvatarImageFailed(id) = work {
             self.avatars
@@ -1981,6 +2034,14 @@ impl Shell {
                     Some((w, h, rgba)) => app.on_browser_image_rgba(id, w, h, rgba),
                     None => app.on_browser_image_rgba(id, 0, 0, Vec::new()),
                 },
+                Work::BrowserAvatarScaled { id, result } => {
+                    app.on_browser_avatar_scaled(id, result);
+                }
+                Work::AvatarImageLoaded(id) => {
+                    if avatar_loaded_active {
+                        app.on_browser_avatar_succeeded(id);
+                    }
+                }
                 Work::AvatarImageFailed(id) => {
                     if avatar_failed {
                         app.on_browser_avatar_failed(id);
@@ -2404,6 +2465,7 @@ impl Shell {
                     id,
                     bytes,
                     mime,
+                    original,
                     target,
                 } => {
                     if let Ok(mut queue) = self.decode_queue.try_borrow_mut() {
@@ -2411,10 +2473,55 @@ impl Shell {
                             id,
                             bytes,
                             mime,
+                            original,
                             target,
                         });
                     }
                     self.pump_decode_queue();
+                }
+                OsRequest::DownscaleAvatar {
+                    id,
+                    bytes,
+                    mime,
+                    original,
+                } => {
+                    // Check queue capacity BEFORE allocating a JS Blob so refused overflow
+                    // jobs drop wasm bytes without creating Blob garbage, and answer
+                    // overflow/contention with `AvatarScaleError::RetryLater` so the avatar
+                    // retries with backoff instead of staying Failed for the session.
+                    let byte_len = bytes.len();
+                    let is_pending = |job_id: u64| {
+                        self.app
+                            .try_borrow()
+                            .is_ok_and(|app| app.has_pending_avatar_rescale(job_id))
+                    };
+                    let mut bytes = Some(bytes);
+                    let enqueue_res =
+                        if let Ok(mut queue) = self.avatar_downscale_queue.try_borrow_mut() {
+                            bitmaps::enqueue_avatar_job(
+                                &mut queue,
+                                id,
+                                byte_len,
+                                original,
+                                is_pending,
+                                || {
+                                    let raw = bytes.take()?;
+                                    let blob = bitmaps::make_blob(&raw, mime).ok();
+                                    drop(raw);
+                                    blob
+                                },
+                            )
+                        } else {
+                            Err(matrix_rat_engine::engine::AvatarScaleError::RetryLater)
+                        };
+                    drop(bytes);
+                    if let Err(err) = enqueue_res {
+                        self.run(Work::BrowserAvatarScaled {
+                            id,
+                            result: Err(err),
+                        });
+                    }
+                    self.pump_avatar_downscale_queue();
                 }
                 OsRequest::SampleBitmapRgba { id, max } => {
                     let sampled = self
@@ -2680,7 +2787,13 @@ impl Shell {
                     shell.pump_decode_queue();
                     return;
                 }
-                let decoded = bitmaps::decode_bitmap(job.bytes, job.mime, job.target).await;
+                let decoded =
+                    bitmaps::decode_bitmap(job.bytes, job.mime, job.original, job.target).await;
+                if let Some(supported) = bitmaps::resize_supported()
+                    && let Ok(mut q) = shell.decode_queue.try_borrow_mut()
+                {
+                    q.set_resize_supported(supported);
+                }
                 let cancelled = shell
                     .decode_queue
                     .try_borrow_mut()
@@ -2725,6 +2838,76 @@ impl Shell {
         }
     }
 
+    /// Drains [`Self::avatar_downscale_queue`] strictly one avatar at a time (`H1`),
+    /// skipping evicted/superseded jobs (`images N1`), bounding each job with
+    /// [`bitmaps::AVATAR_DOWNSCALE_TIMEOUT`] so one hung decode never stalls the queue
+    /// (`images N2`), and dropping stale results after logout or stop.
+    fn pump_avatar_downscale_queue(self: &Rc<Self>) {
+        if self.stopped() {
+            return;
+        }
+        let next = self
+            .avatar_downscale_queue
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut q| {
+                q.pop_ready_matching(|job_id| {
+                    self.app
+                        .try_borrow()
+                        .is_ok_and(|app| app.has_pending_avatar_rescale(job_id))
+                })
+            });
+        let Some((generation, job)) = next else {
+            return;
+        };
+        let weak = Rc::downgrade(self);
+        wasm_bindgen_futures::spawn_local(async move {
+            matrix_rat_engine::engine::yield_turn().await;
+            let Some(shell) = weak.upgrade() else {
+                return;
+            };
+            let id = job.id;
+            let stale = shell.stopped()
+                || shell
+                    .avatar_downscale_queue
+                    .try_borrow()
+                    .is_ok_and(|q| q.generation() != generation)
+                || !shell
+                    .app
+                    .try_borrow()
+                    .is_ok_and(|app| app.has_pending_avatar_rescale(id));
+            if stale {
+                if let Ok(mut q) = shell.avatar_downscale_queue.try_borrow_mut() {
+                    q.finish_one(id);
+                }
+                shell.pump_avatar_downscale_queue();
+                return;
+            }
+            let result = bitmaps::run_avatar_downscale_with_deadline(
+                bitmaps::downscale_avatar_blob(job.payload, job.original),
+                matrix_rat_engine::engine::sleep_until(
+                    matrix_rat_engine::engine::Instant::now() + bitmaps::AVATAR_DOWNSCALE_TIMEOUT,
+                ),
+            )
+            .await;
+            let Some(shell) = weak.upgrade() else {
+                return;
+            };
+            if let Ok(mut q) = shell.avatar_downscale_queue.try_borrow_mut() {
+                q.finish_one(id);
+            }
+            let stale = shell.stopped()
+                || shell
+                    .avatar_downscale_queue
+                    .try_borrow()
+                    .is_ok_and(|q| q.generation() != generation);
+            if !stale {
+                shell.run(Work::BrowserAvatarScaled { id, result });
+            }
+            shell.pump_avatar_downscale_queue();
+        });
+    }
+
     fn stop(&self, text: &str) {
         self.stop_inner(text, false, true);
     }
@@ -2739,6 +2922,7 @@ impl Shell {
         dom::unregister_crash_stop();
         self.cancel_glide();
         self.clear_badge();
+        files_dom::revoke_pending_downloads();
         service_worker::set_listener(None);
         dom::show_bar(true);
         dom::sync_grid_cursor(&mut self.cursor_el.borrow_mut(), None);
@@ -2767,6 +2951,9 @@ impl Shell {
             vz.reset();
         }
         if let Ok(mut queue) = self.decode_queue.try_borrow_mut() {
+            queue.clear();
+        }
+        if let Ok(mut queue) = self.avatar_downscale_queue.try_borrow_mut() {
             queue.clear();
         }
         if let Ok(mut bitmaps) = self.bitmaps.try_borrow_mut() {

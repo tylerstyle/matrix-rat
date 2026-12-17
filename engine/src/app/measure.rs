@@ -298,8 +298,9 @@ async fn measure_bytes_per_message() {
     );
 }
 
-/// What the interface keeps of the rooms it has shown: every room's last messages stay
-/// in `App.rooms[].messages` after it is left, for as long as the room is in the list.
+/// What the interface keeps of the rooms it has shown on native terminals: every room's
+/// last messages stay in `App.rooms[].messages` after it is left, for as long as the room
+/// is in the list (the browser evicts inactive rooms beyond `BROWSER_KEPT_ROOM_MESSAGES`).
 /// The account of the brief: 150 rooms, 5 opened, 2000 messages each.
 #[tokio::test]
 #[ignore = "a measurement: run alone and in release, see crate::measure"]

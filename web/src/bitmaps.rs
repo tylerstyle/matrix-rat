@@ -7,18 +7,78 @@
 //! half-blocks, and `.close()`s bitmaps immediately on eviction, close, or logout.
 
 #[cfg(any(target_family = "wasm", test))]
+use std::cell::{Cell, RefCell};
+#[cfg(any(target_family = "wasm", test))]
 use std::collections::{HashSet, VecDeque};
+#[cfg(any(target_family = "wasm", test))]
+use std::future::Future;
+#[cfg(any(target_family = "wasm", test))]
+use std::pin::Pin;
+#[cfg(any(target_family = "wasm", test))]
+use std::rc::Rc;
+#[cfg(any(target_family = "wasm", test))]
+use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 
 use matrix_rat_engine::engine::fit_within;
 
 #[cfg(any(target_family = "wasm", test))]
 pub(crate) const MAX_CONCURRENT_DECODES: usize = 2;
 
+/// Reduced decode concurrency when the browser ignores or rejects `ImageBitmapOptions`
+/// resize (Safari 16.4–16.6), preventing two unresized full-frame bitmaps from coexisting.
+#[cfg(any(target_family = "wasm", test))]
+pub(crate) const FALLBACK_CONCURRENT_DECODES: usize = 1;
+
+/// Maximum unresized source pixels allowed when falling back to bare
+/// `createImageBitmap(blob)` without resize options (12 MP ≈ 48 MiB RGBA). Photos larger
+/// than this on Safari < 17 are refused cleanly rather than risking a WebKit OOM reload.
+pub const UNRESIZED_FALLBACK_MAX_PIXELS: u64 = 12_000_000;
+
+/// Timeout bounding a single `createImageBitmap` decode or canvas-rescale step so a hung
+/// browser promise cannot hold [`FallbackGate`] or [`AvatarDownscaleQueue`] for the rest
+/// of the session (`L1`, `images N2`).
+pub const FALLBACK_DECODE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Overall per-job timeout around one `OsRequest::DownscaleAvatar` decode + canvas encode
+/// so a hung browser decode never stalls subsequent avatars (`images N2`).
+pub const AVATAR_DOWNSCALE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Maximum number of waiting jobs kept in [`AvatarDownscaleQueue`] (`images N1`).
+#[cfg(any(target_family = "wasm", test))]
+pub(crate) const MAX_PENDING_AVATAR_JOBS: usize = 16;
+
+/// Maximum cumulative compressed byte size of waiting jobs kept in [`AvatarDownscaleQueue`]
+/// (`images N1`). On wasm32 payloads are converted to JS `Blob`s on enqueue so waiting jobs
+/// hold zero bytes in wasm linear memory while still keeping browser blob memory bounded.
+#[cfg(any(target_family = "wasm", test))]
+pub(crate) const MAX_PENDING_AVATAR_BYTES: usize = 4 * 1024 * 1024;
+
+/// Valid 4×4 RGB PNG used to probe `createImageBitmap(Blob, { resizeWidth: 2 })` against
+/// the real `Blob` source path (rather than a canvas source) once per page (`L2`).
+pub const PROBE_PNG_4X4: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x08, 0x02, 0x00, 0x00, 0x00, 0x26, 0x93, 0x09,
+    0x29, 0x00, 0x00, 0x00, 0x0E, 0x49, 0x44, 0x41, 0x54, 0x78, 0xDA, 0x63, 0x68, 0x40, 0x02, 0x0C,
+    0xC4, 0x71, 0x00, 0x70, 0x52, 0x18, 0x01, 0x9E, 0xAE, 0xBE, 0x6F, 0x00, 0x00, 0x00, 0x00, 0x49,
+    0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+];
+
+/// Whether a picture with header-parsed dimensions `original` is small enough to decode
+/// safely through the unresized `createImageBitmap(blob)` fallback path.
+pub fn can_decode_unresized_fallback(original: (u32, u32)) -> bool {
+    original.0 > 0
+        && original.1 > 0
+        && u64::from(original.0).saturating_mul(u64::from(original.1))
+            <= UNRESIZED_FALLBACK_MAX_PIXELS
+}
+
 #[cfg(any(target_family = "wasm", test))]
 pub(crate) struct DecodeJob {
     pub id: u64,
     pub bytes: Vec<u8>,
     pub mime: &'static str,
+    pub original: (u32, u32),
     pub target: (u32, u32),
 }
 
@@ -29,6 +89,7 @@ pub(crate) struct DecodeQueue {
     cancelled: HashSet<u64>,
     pending: VecDeque<DecodeJob>,
     generation: u64,
+    resize_supported: Option<bool>,
 }
 
 #[cfg(any(target_family = "wasm", test))]
@@ -38,8 +99,22 @@ impl DecodeQueue {
         self.pending.push_back(job);
     }
 
+    /// Records whether the browser honours `ImageBitmapOptions` resize. When `false`,
+    /// concurrency drops to [`FALLBACK_CONCURRENT_DECODES`] (`1`).
+    pub(crate) fn set_resize_supported(&mut self, supported: bool) {
+        self.resize_supported = Some(supported);
+    }
+
+    fn concurrency_limit(&self) -> usize {
+        if self.resize_supported == Some(false) {
+            FALLBACK_CONCURRENT_DECODES
+        } else {
+            MAX_CONCURRENT_DECODES
+        }
+    }
+
     pub(crate) fn pop_ready(&mut self) -> Option<(u64, DecodeJob)> {
-        if self.active.len() >= MAX_CONCURRENT_DECODES {
+        if self.active.len() >= self.concurrency_limit() {
             return None;
         }
         let job = self.pending.pop_front()?;
@@ -77,6 +152,424 @@ impl DecodeQueue {
     }
 }
 
+/// Queued browser avatar downscale / animation-freeze job (`OsRequest::DownscaleAvatar`).
+/// Generic over payload `P` (`web_sys::Blob` on wasm32 so wasm bytes are dropped on
+/// enqueue; `Vec<u8>` or `()` in native unit tests; `images N1`).
+#[cfg(any(target_family = "wasm", test))]
+pub(crate) struct AvatarDownscaleJob<P> {
+    pub id: u64,
+    pub payload: P,
+    pub byte_len: usize,
+    pub original: (u32, u32),
+}
+
+/// Strict concurrency-1, count- and byte-bounded queue for `OsRequest::DownscaleAvatar`
+/// (`H1`, `images N1`) so a burst of un-thumbnailed or animated avatars decodes one at a
+/// time, bounded in pending count/bytes, dropping stale/superseded jobs and stale results
+/// after logout or stop.
+#[cfg(any(target_family = "wasm", test))]
+pub(crate) struct AvatarDownscaleQueue<P> {
+    active: Option<u64>,
+    pending: VecDeque<AvatarDownscaleJob<P>>,
+    pending_bytes: usize,
+    max_pending_jobs: usize,
+    max_pending_bytes: usize,
+    generation: u64,
+}
+
+#[cfg(any(target_family = "wasm", test))]
+impl<P> Default for AvatarDownscaleQueue<P> {
+    fn default() -> Self {
+        Self::with_limits(MAX_PENDING_AVATAR_JOBS, MAX_PENDING_AVATAR_BYTES)
+    }
+}
+
+#[cfg(any(target_family = "wasm", test))]
+impl<P> AvatarDownscaleQueue<P> {
+    pub(crate) fn with_limits(max_pending_jobs: usize, max_pending_bytes: usize) -> Self {
+        Self {
+            active: None,
+            pending: VecDeque::new(),
+            pending_bytes: 0,
+            max_pending_jobs: max_pending_jobs.max(1),
+            max_pending_bytes: max_pending_bytes.max(1),
+            generation: 0,
+        }
+    }
+
+    /// Whether a job of `byte_len` fits inside the pending count and byte caps (`images D`:
+    /// lets the shell check capacity *before* allocating a JS `Blob` on overflow).
+    pub(crate) fn can_admit(&self, byte_len: usize) -> bool {
+        self.pending.len() < self.max_pending_jobs
+            && self.pending_bytes.saturating_add(byte_len) <= self.max_pending_bytes
+    }
+
+    /// Enqueues `job` if within the pending count and byte caps; otherwise returns
+    /// `Err(job.id)` so the caller answers the store with `AvatarScaleError::RetryLater`
+    /// and backs off instead of growing unboundedly (`images N1`, `R3-2`).
+    pub(crate) fn enqueue(&mut self, job: AvatarDownscaleJob<P>) -> Result<(), u64> {
+        if !self.can_admit(job.byte_len) {
+            return Err(job.id);
+        }
+        self.pending_bytes = self.pending_bytes.saturating_add(job.byte_len);
+        self.pending.push_back(job);
+        Ok(())
+    }
+
+    /// Drops any queued jobs for which `keep(id)` returns `false` (evicted or superseded
+    /// in `ImageStore`), reclaiming their pending byte accounting immediately (`images N1`).
+    pub(crate) fn prune(&mut self, mut keep: impl FnMut(u64) -> bool) {
+        let mut kept = VecDeque::with_capacity(self.pending.len());
+        let mut bytes = 0usize;
+        for job in self.pending.drain(..) {
+            if keep(job.id) {
+                bytes = bytes.saturating_add(job.byte_len);
+                kept.push_back(job);
+            }
+        }
+        self.pending = kept;
+        self.pending_bytes = bytes;
+    }
+
+    /// Pops the next queued job that still passes `keep(id)` when no job is active,
+    /// discarding any stale/superseded jobs ahead of it (`images N1`).
+    pub(crate) fn pop_ready_matching(
+        &mut self,
+        mut keep: impl FnMut(u64) -> bool,
+    ) -> Option<(u64, AvatarDownscaleJob<P>)> {
+        if self.active.is_some() {
+            return None;
+        }
+        while let Some(job) = self.pending.pop_front() {
+            self.pending_bytes = self.pending_bytes.saturating_sub(job.byte_len);
+            if keep(job.id) {
+                self.active = Some(job.id);
+                return Some((self.generation, job));
+            }
+        }
+        None
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pop_ready(&mut self) -> Option<(u64, AvatarDownscaleJob<P>)> {
+        self.pop_ready_matching(|_| true)
+    }
+
+    pub(crate) fn finish_one(&mut self, id: u64) {
+        if self.active == Some(id) {
+            self.active = None;
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.pending.clear();
+        self.pending_bytes = 0;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_bytes(&self) -> usize {
+        self.pending_bytes
+    }
+}
+
+/// Single-threaded cancel-safe serialization gate for unresized fallback decodes on
+/// browsers lacking `ImageBitmapOptions` resize support (Safari < 17).
+#[cfg(any(target_family = "wasm", test))]
+#[derive(Default)]
+pub(crate) struct FallbackGate {
+    busy: Cell<bool>,
+    waiters: RefCell<VecDeque<Waker>>,
+}
+
+#[cfg(any(target_family = "wasm", test))]
+pub(crate) struct FallbackGuard(Rc<FallbackGate>);
+
+#[cfg(any(target_family = "wasm", test))]
+impl Drop for FallbackGuard {
+    fn drop(&mut self) {
+        self.0.busy.set(false);
+        for waker in self.0.waiters.borrow_mut().drain(..) {
+            waker.wake();
+        }
+    }
+}
+
+#[cfg(any(target_family = "wasm", test))]
+pub(crate) struct FallbackAcquire(Rc<FallbackGate>);
+
+#[cfg(any(target_family = "wasm", test))]
+impl Future for FallbackAcquire {
+    type Output = FallbackGuard;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if !self.0.busy.replace(true) {
+            Poll::Ready(FallbackGuard(Rc::clone(&self.0)))
+        } else {
+            self.0.waiters.borrow_mut().push_back(cx.waker().clone());
+            Poll::Pending
+        }
+    }
+}
+
+/// Acquires `gate`, starts `make_deadline()` *after* acquiring (`R3-5`), checks it before
+/// invoking `make_work()` so an expired waiter never starts an unresized full-size decode,
+/// and races `make_work()` against that deadline. On timeout, drops `make_work()`'s future
+/// and releases `FallbackGuard` immediately so the next queued fallback decode proceeds
+/// (`L1`). On `Ok`, returns the guard alongside the value so the caller keeps the gate
+/// held until canvas rescaling closes the full-size bitmap.
+#[cfg(any(target_family = "wasm", test))]
+pub(crate) async fn run_guarded_fallback_with<T, E, D, W>(
+    gate: &Rc<FallbackGate>,
+    make_deadline: impl FnOnce() -> D,
+    make_work: impl FnOnce() -> W,
+    mut on_timeout: impl FnMut() -> E,
+) -> Result<(FallbackGuard, T), E>
+where
+    D: Future<Output = ()>,
+    W: Future<Output = Result<T, E>>,
+{
+    let guard = FallbackAcquire(Rc::clone(gate)).await;
+    let mut deadline = std::pin::pin!(make_deadline());
+    let expired =
+        std::future::poll_fn(|cx| Poll::Ready(deadline.as_mut().poll(cx).is_ready())).await;
+    if expired {
+        return Err(on_timeout());
+    }
+    let mut work = std::pin::pin!(make_work());
+    let value = std::future::poll_fn(|cx| {
+        if let Poll::Ready(res) = work.as_mut().poll(cx) {
+            return Poll::Ready(res);
+        }
+        if deadline.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(on_timeout()));
+        }
+        Poll::Pending
+    })
+    .await?;
+    Ok((guard, value))
+}
+
+/// Single-threaded one-shot hand-off for a `createImageBitmap` result that closes any
+/// late-resolving bitmap immediately if the receiver timed out or was dropped (`L1`, `N2`).
+#[cfg(any(target_family = "wasm", test))]
+struct BitmapHandoffState<B> {
+    value: Option<Result<B, ()>>,
+    waker: Option<Waker>,
+    cancelled: bool,
+    close: fn(B),
+}
+
+#[cfg(any(target_family = "wasm", test))]
+struct BitmapSender<B>(Rc<RefCell<BitmapHandoffState<B>>>);
+
+#[cfg(any(target_family = "wasm", test))]
+struct BitmapReceiver<B>(Rc<RefCell<BitmapHandoffState<B>>>);
+
+#[cfg(any(target_family = "wasm", test))]
+fn bitmap_handoff<B>(close: fn(B)) -> (BitmapSender<B>, BitmapReceiver<B>) {
+    let state = Rc::new(RefCell::new(BitmapHandoffState {
+        value: None,
+        waker: None,
+        cancelled: false,
+        close,
+    }));
+    (BitmapSender(Rc::clone(&state)), BitmapReceiver(state))
+}
+
+#[cfg(any(target_family = "wasm", test))]
+impl<B> BitmapSender<B> {
+    fn deliver(self, result: Result<B, ()>) {
+        let mut state = self.0.borrow_mut();
+        if state.cancelled {
+            let close = state.close;
+            drop(state);
+            if let Ok(late) = result {
+                close(late);
+            }
+            return;
+        }
+        state.value = Some(result);
+        if let Some(waker) = state.waker.take() {
+            waker.wake();
+        }
+    }
+}
+
+#[cfg(any(target_family = "wasm", test))]
+impl<B> Future for BitmapReceiver<B> {
+    type Output = Result<B, ()>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut state = self.0.borrow_mut();
+        if let Some(result) = state.value.take() {
+            Poll::Ready(result)
+        } else {
+            state.waker = Some(cx.waker().clone());
+            Poll::Pending
+        }
+    }
+}
+
+#[cfg(any(target_family = "wasm", test))]
+impl<B> Drop for BitmapReceiver<B> {
+    fn drop(&mut self) {
+        let mut state = self.0.borrow_mut();
+        state.cancelled = true;
+        let leftover = state.value.take();
+        let close = state.close;
+        drop(state);
+        if let Some(Ok(bitmap)) = leftover {
+            close(bitmap);
+        }
+    }
+}
+
+/// Typed error returned by `decode_blob_bitmap` so callers classify timeouts and
+/// transient canvas failures without matching error strings.
+#[cfg(any(target_family = "wasm", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DecodeBlobError {
+    TimedOut,
+    TransientCanvas,
+    TooLarge,
+    Damaged,
+    Failed,
+}
+
+#[cfg(any(target_family = "wasm", test))]
+impl DecodeBlobError {
+    #[cfg(target_family = "wasm")]
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::TimedOut => "took too long to load",
+            Self::TransientCanvas | Self::Failed => "could not be loaded",
+            Self::TooLarge => "too large to display in this browser",
+            Self::Damaged => "the file is damaged",
+        }
+    }
+
+    pub(crate) fn into_avatar_scale_error(self) -> matrix_rat_engine::engine::AvatarScaleError {
+        use matrix_rat_engine::engine::AvatarScaleError;
+        match self {
+            Self::TimedOut => AvatarScaleError::TimedOut,
+            Self::TransientCanvas => AvatarScaleError::RetryLater,
+            Self::TooLarge | Self::Damaged | Self::Failed => AvatarScaleError::Failed,
+        }
+    }
+}
+
+/// Prunes stale pending avatar downscale jobs, checks capacity *before* invoking
+/// `make_payload` (so overflowing jobs never allocate a JS `Blob`), and enqueues the job
+/// or returns `AvatarScaleError::RetryLater`.
+#[cfg(any(target_family = "wasm", test))]
+pub(crate) fn enqueue_avatar_job<P>(
+    queue: &mut AvatarDownscaleQueue<P>,
+    id: u64,
+    byte_len: usize,
+    original: (u32, u32),
+    is_pending: impl FnMut(u64) -> bool,
+    make_payload: impl FnOnce() -> Option<P>,
+) -> Result<(), matrix_rat_engine::engine::AvatarScaleError> {
+    use matrix_rat_engine::engine::AvatarScaleError;
+    queue.prune(is_pending);
+    if !queue.can_admit(byte_len) {
+        return Err(AvatarScaleError::RetryLater);
+    }
+    let payload = make_payload().ok_or(AvatarScaleError::RetryLater)?;
+    queue
+        .enqueue(AvatarDownscaleJob {
+            id,
+            payload,
+            byte_len,
+            original,
+        })
+        .map_err(|_| AvatarScaleError::RetryLater)
+}
+
+/// Races an avatar downscale job against `deadline`, mapping a firing deadline to
+/// `AvatarScaleError::TimedOut` so the store caps timeout retries per session.
+#[cfg(any(target_family = "wasm", test))]
+pub(crate) async fn run_avatar_downscale_with_deadline<W, D>(
+    work: W,
+    deadline: D,
+) -> Result<(Vec<u8>, &'static str), matrix_rat_engine::engine::AvatarScaleError>
+where
+    W: Future<
+        Output = Result<(Vec<u8>, &'static str), matrix_rat_engine::engine::AvatarScaleError>,
+    >,
+    D: Future<Output = ()>,
+{
+    let mut work = std::pin::pin!(work);
+    let mut deadline = std::pin::pin!(deadline);
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(res) = work.as_mut().poll(cx) {
+            return Poll::Ready(res);
+        }
+        if deadline.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(matrix_rat_engine::engine::AvatarScaleError::TimedOut));
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+/// Decides how `decode_blob_bitmap` updates the cached `resize_supported` flag after an
+/// `ImageBitmapOptions` decode:
+/// - a decode error on one corrupt or unsupported file (e.g. HEIC on Chrome) returns
+///   `Err` and never flips `resize_supported` to `false`;
+/// - a succeeded decode whose output ignored resize options flips `resize_supported` to
+///   `false` for future decodes while returning the bitmap to be canvas-rescaled.
+pub fn handle_options_decode_outcome<T, E>(
+    result: Result<((u32, u32), T), E>,
+    original: (u32, u32),
+    target: (u32, u32),
+    resize_supported: &mut bool,
+) -> Result<T, E> {
+    let (actual, bitmap) = result?;
+    if options_resize_was_ignored(actual, original, target) {
+        *resize_supported = false;
+    }
+    Ok(bitmap)
+}
+
+/// Detects whether a browser silently ignored `ImageBitmapOptions` resize on a `Blob` (`L2`).
+///
+/// Accounts for EXIF 90° orientation swaps (where `actual` may swap width and height
+/// relative to `original`), while catching both standard unresized outputs
+/// (`actual == original` with the constrained axis above requested) and any output where
+/// both axes still exceed the requested single-axis ceiling.
+pub fn options_resize_was_ignored(
+    actual: (u32, u32),
+    original: (u32, u32),
+    target: (u32, u32),
+) -> bool {
+    let axis = single_axis_resize(target);
+    let limit = match axis {
+        ResizeAxis::Width(w) | ResizeAxis::Height(w) => w.saturating_add(2),
+    };
+    if actual.0 > limit && actual.1 > limit {
+        return true;
+    }
+    let matches_original = actual == original && original.0 > 0 && original.1 > 0;
+    if matches_original {
+        return match axis {
+            ResizeAxis::Width(_) => actual.0 > limit,
+            ResizeAxis::Height(_) => actual.1 > limit,
+        };
+    }
+    false
+}
+
 /// Single-axis resize instruction passed to `ImageBitmapOptions` so `createImageBitmap`
 /// preserves aspect ratio even if EXIF orientation swaps width and height.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,8 +601,12 @@ pub fn rescale_size(actual: (u32, u32), target: (u32, u32)) -> (u32, u32) {
 
 #[cfg(target_family = "wasm")]
 mod dom_impl {
+    use std::cell::Cell;
     use std::collections::HashMap;
+    use std::rc::Rc;
+    use std::time::Duration;
 
+    use matrix_rat_engine::engine::{Instant, sleep_until, timeout};
     use wasm_bindgen::{JsCast, JsValue};
     use wasm_bindgen_futures::JsFuture;
     use web_sys::{
@@ -117,9 +614,89 @@ mod dom_impl {
         ResizeQuality, Window,
     };
 
-    use super::{ResizeAxis, needs_rescale, rescale_size, single_axis_resize};
+    use super::{
+        DecodeBlobError, FALLBACK_DECODE_TIMEOUT, FallbackGate, FallbackGuard, PROBE_PNG_4X4,
+        ResizeAxis, bitmap_handoff, can_decode_unresized_fallback, handle_options_decode_outcome,
+        needs_rescale, rescale_size, run_guarded_fallback_with, single_axis_resize,
+    };
     use crate::audio_dom::blob_from_bytes;
     use crate::dom;
+
+    fn close_bitmap(bitmap: ImageBitmap) {
+        bitmap.close();
+    }
+
+    /// Awaits a `Promise<ImageBitmap>` in a background task wired to [`bitmap_handoff`] so
+    /// if the caller times out or is dropped first, any late-resolving `ImageBitmap` is
+    /// `.close()`d immediately instead of waiting for GC (`L1`, `images N2`).
+    fn watch_image_bitmap(promise: js_sys::Promise) -> super::BitmapReceiver<ImageBitmap> {
+        let (tx, rx) = bitmap_handoff(close_bitmap);
+        wasm_bindgen_futures::spawn_local(async move {
+            let res = JsFuture::from(promise)
+                .await
+                .ok()
+                .and_then(|val| val.dyn_into::<ImageBitmap>().ok())
+                .ok_or(());
+            tx.deliver(res);
+        });
+        rx
+    }
+
+    async fn await_image_bitmap(
+        promise: js_sys::Promise,
+        limit: Duration,
+    ) -> Result<ImageBitmap, DecodeBlobError> {
+        let rx = watch_image_bitmap(promise);
+        match timeout(limit, rx).await {
+            Ok(Ok(bitmap)) => Ok(bitmap),
+            Ok(Err(())) => Err(DecodeBlobError::Failed),
+            Err(_) => Err(DecodeBlobError::TimedOut),
+        }
+    }
+
+    thread_local! {
+        static RESIZE_SUPPORTED: Cell<Option<bool>> = const { Cell::new(None) };
+        static FALLBACK_GATE: Rc<FallbackGate> = Rc::new(FallbackGate::default());
+    }
+
+    /// Cached outcome of the one-time `ImageBitmapOptions` resize capability probe.
+    pub(crate) fn resize_supported() -> Option<bool> {
+        RESIZE_SUPPORTED.with(Cell::get)
+    }
+
+    fn record_resize_supported(supported: bool) {
+        RESIZE_SUPPORTED.with(|slot| slot.set(Some(supported)));
+    }
+
+    /// Probes once per page whether `createImageBitmap(blob, { resizeWidth: 2 })` actually
+    /// resizes a tiny 4×4 PNG `Blob` to 2 px wide, exercising the exact `Blob` overload
+    /// used by real decodes (`L2`) and catching both Safari < 17 rejecting options and
+    /// older WebKit silently ignoring them before any large photo is decoded.
+    async fn probe_resize_support(window: &Window) -> bool {
+        if let Some(known) = resize_supported() {
+            return known;
+        }
+        let supported = async {
+            let blob = blob_from_bytes(PROBE_PNG_4X4, "image/png")?;
+            let opts = ImageBitmapOptions::new();
+            opts.set_resize_width(2);
+            let promise = window
+                .create_image_bitmap_with_blob_and_image_bitmap_options(&blob, &opts)
+                .ok()?;
+            let result = timeout(Duration::from_secs(5), JsFuture::from(promise))
+                .await
+                .ok()?
+                .ok()?;
+            let bitmap = result.dyn_into::<ImageBitmap>().ok()?;
+            let resized = bitmap.width() == 2;
+            bitmap.close();
+            Some(resized)
+        }
+        .await
+        .unwrap_or(false);
+        record_resize_supported(supported);
+        supported
+    }
 
     #[derive(Default)]
     pub(crate) struct BitmapStore {
@@ -220,25 +797,46 @@ mod dom_impl {
     pub(crate) async fn decode_bitmap(
         bytes: Vec<u8>,
         mime: &'static str,
+        original: (u32, u32),
         target: (u32, u32),
     ) -> Result<ImageBitmap, String> {
         let blob = make_blob(&bytes, mime)?;
         drop(bytes);
-        decode_blob_bitmap(&blob, target).await
+        decode_blob_bitmap(&blob, original, target)
+            .await
+            .map_err(|err| err.message().to_owned())
     }
 
     /// [`decode_bitmap`] for a `Blob` the page holds already (a picked `File`): nothing of
     /// it passes through wasm memory, and the browser reads it where it keeps it.
     pub(crate) async fn decode_blob_bitmap(
         blob: &Blob,
+        original: (u32, u32),
         target: (u32, u32),
-    ) -> Result<ImageBitmap, String> {
-        let window = dom::window().ok_or_else(|| "could not be loaded".to_owned())?;
-        let bitmap = decode_blob_with_options(&window, blob, target).await?;
+    ) -> Result<ImageBitmap, DecodeBlobError> {
+        let window = dom::window().ok_or(DecodeBlobError::Failed)?;
+        let resize_ok = probe_resize_support(&window).await;
+        let (_fallback_guard, bitmap) = if resize_ok {
+            // Trust the Blob capability probe: a decode error on one corrupt or unsupported
+            // file (e.g. HEIC on Chrome) must not flip the page into fallback mode or retry
+            // unresized; only a silently ignored resize flips it.
+            let decoded = decode_blob_with_options(&window, blob, target)
+                .await
+                .map(|bmp| ((bmp.width(), bmp.height()), bmp));
+            let mut still_supported = true;
+            let bitmap =
+                handle_options_decode_outcome(decoded, original, target, &mut still_supported)?;
+            if !still_supported {
+                record_resize_supported(false);
+            }
+            (None, bitmap)
+        } else {
+            decode_blob_unresized_guarded(&window, blob, original).await?
+        };
         let (bw, bh) = (bitmap.width(), bitmap.height());
         if bw == 0 || bh == 0 {
             bitmap.close();
-            return Err("the file is damaged".to_owned());
+            return Err(DecodeBlobError::Damaged);
         }
         if needs_rescale((bw, bh), target) {
             let scaled = rescale_size((bw, bh), target);
@@ -247,7 +845,7 @@ mod dom_impl {
         Ok(bitmap)
     }
 
-    fn make_blob(bytes: &[u8], mime: &'static str) -> Result<Blob, String> {
+    pub(crate) fn make_blob(bytes: &[u8], mime: &'static str) -> Result<Blob, String> {
         blob_from_bytes(bytes, mime).ok_or_else(|| "could not be loaded".to_owned())
     }
 
@@ -255,29 +853,51 @@ mod dom_impl {
         window: &Window,
         blob: &Blob,
         target: (u32, u32),
-    ) -> Result<ImageBitmap, String> {
+    ) -> Result<ImageBitmap, DecodeBlobError> {
         let opts = ImageBitmapOptions::new();
         opts.set_resize_quality(ResizeQuality::High);
         match single_axis_resize(target) {
             ResizeAxis::Width(w) => opts.set_resize_width(w),
             ResizeAxis::Height(h) => opts.set_resize_height(h),
         }
-        if let Ok(promise) =
-            window.create_image_bitmap_with_blob_and_image_bitmap_options(blob, &opts)
-            && let Ok(val) = JsFuture::from(promise).await
-            && let Ok(bitmap) = val.dyn_into::<ImageBitmap>()
-        {
-            return Ok(bitmap);
-        }
-        // Fallback for browsers lacking `ImageBitmapOptions` resize support (Safari < 17).
         let promise = window
-            .create_image_bitmap_with_blob(blob)
-            .map_err(|_| "could not be loaded".to_owned())?;
-        let val = JsFuture::from(promise)
-            .await
-            .map_err(|_| "could not be loaded".to_owned())?;
-        val.dyn_into::<ImageBitmap>()
-            .map_err(|_| "could not be loaded".to_owned())
+            .create_image_bitmap_with_blob_and_image_bitmap_options(blob, &opts)
+            .map_err(|_| DecodeBlobError::Failed)?;
+        await_image_bitmap(promise, FALLBACK_DECODE_TIMEOUT).await
+    }
+
+    /// Fallback for browsers lacking `ImageBitmapOptions` resize support (Safari < 17):
+    /// refuses images larger than [`UNRESIZED_FALLBACK_MAX_PIXELS`] (12 MP) before
+    /// decoding and serializes fallback decodes one at a time until canvas rescaling
+    /// closes the full-size bitmap.
+    ///
+    /// Bounded by [`FALLBACK_DECODE_TIMEOUT`] so a hung `createImageBitmap` promise cannot
+    /// lock [`FallbackGate`] for the session, and closes any late-resolving bitmap
+    /// immediately via [`watch_image_bitmap`] so it does not sit waiting for GC.
+    async fn decode_blob_unresized_guarded(
+        window: &Window,
+        blob: &Blob,
+        original: (u32, u32),
+    ) -> Result<(Option<FallbackGuard>, ImageBitmap), DecodeBlobError> {
+        if !can_decode_unresized_fallback(original) {
+            return Err(DecodeBlobError::TooLarge);
+        }
+        let gate = FALLBACK_GATE.with(Rc::clone);
+        let (guard, bitmap) = run_guarded_fallback_with(
+            &gate,
+            || sleep_until(Instant::now() + FALLBACK_DECODE_TIMEOUT),
+            || async {
+                let promise = window
+                    .create_image_bitmap_with_blob(blob)
+                    .map_err(|_| DecodeBlobError::Failed)?;
+                watch_image_bitmap(promise)
+                    .await
+                    .map_err(|()| DecodeBlobError::Failed)
+            },
+            || DecodeBlobError::TimedOut,
+        )
+        .await?;
+        Ok((Some(guard), bitmap))
     }
 
     /// The oversized bitmap and the canvas it is drawn smaller on: closed and emptied on
@@ -298,11 +918,78 @@ mod dom_impl {
         }
     }
 
+    /// Decodes an oversized (`> 512×512`), padded (`> 64 KiB`), or animated avatar `Blob`
+    /// via [`decode_blob_bitmap`] (zero wasm bytes held while queued; `images N1`),
+    /// center-crops it to a square `96×96` offscreen `<canvas>`, and encodes compact static
+    /// PNG bytes so the `<img>` layer never binds a multi-megapixel or animated texture to
+    /// a tiny sidebar slot.
+    pub(crate) async fn downscale_avatar_blob(
+        blob: Blob,
+        original: (u32, u32),
+    ) -> Result<(Vec<u8>, &'static str), matrix_rat_engine::engine::AvatarScaleError> {
+        use matrix_rat_engine::engine::AvatarScaleError;
+        const AVATAR_SIDE: u32 = 96;
+        let bitmap = decode_blob_bitmap(&blob, original, (AVATAR_SIDE * 2, AVATAR_SIDE * 2))
+            .await
+            .map_err(DecodeBlobError::into_avatar_scale_error)?;
+        drop(blob);
+        let mut scratch = Scratch {
+            source: bitmap,
+            canvas: None,
+        };
+        let (bw, bh) = (scratch.source.width(), scratch.source.height());
+        if bw == 0 || bh == 0 {
+            return Err(AvatarScaleError::Failed);
+        }
+        let side = bw.min(bh);
+        let sx = (bw - side) / 2;
+        let sy = (bh - side) / 2;
+        let out = side.clamp(1, AVATAR_SIDE);
+        let canvas = dom::document()
+            .and_then(|doc| doc.create_element("canvas").ok())
+            .and_then(|el| el.dyn_into::<HtmlCanvasElement>().ok())
+            .ok_or(AvatarScaleError::RetryLater)?;
+        scratch.canvas = Some(canvas.clone());
+        canvas.set_width(out);
+        canvas.set_height(out);
+        let drew = (|| -> Option<()> {
+            let ctx: CanvasRenderingContext2d = canvas.get_context("2d").ok()??.dyn_into().ok()?;
+            ctx.set_image_smoothing_enabled(true);
+            let _ = js_sys::Reflect::set(
+                ctx.as_ref(),
+                &JsValue::from_str("imageSmoothingQuality"),
+                &JsValue::from_str("high"),
+            );
+            ctx.draw_image_with_image_bitmap_and_sw_and_sh_and_dx_and_dy_and_dw_and_dh(
+                &scratch.source,
+                f64::from(sx),
+                f64::from(sy),
+                f64::from(side),
+                f64::from(side),
+                0.0,
+                0.0,
+                f64::from(out),
+                f64::from(out),
+            )
+            .ok()
+        })();
+        if drew.is_none() {
+            return Err(AvatarScaleError::RetryLater);
+        }
+        let deadline =
+            matrix_rat_engine::engine::Instant::now() + std::time::Duration::from_secs(10);
+        let encoded = crate::video_poster_dom::canvas_to_bytes(&canvas, "image/png", 0.9, deadline)
+            .await
+            .ok_or(AvatarScaleError::RetryLater)?;
+        drop(scratch);
+        Ok((encoded, "image/png"))
+    }
+
     async fn rescale_bitmap_via_canvas(
         window: &Window,
         source: ImageBitmap,
         (rw, rh): (u32, u32),
-    ) -> Result<ImageBitmap, String> {
+    ) -> Result<ImageBitmap, DecodeBlobError> {
         let mut scratch = Scratch {
             source,
             canvas: None,
@@ -310,7 +997,7 @@ mod dom_impl {
         let canvas = dom::document()
             .and_then(|doc| doc.create_element("canvas").ok())
             .and_then(|el| el.dyn_into::<HtmlCanvasElement>().ok())
-            .ok_or_else(|| "could not be loaded".to_owned())?;
+            .ok_or(DecodeBlobError::TransientCanvas)?;
         scratch.canvas = Some(canvas.clone());
         canvas.set_width(rw);
         canvas.set_height(rh);
@@ -332,29 +1019,29 @@ mod dom_impl {
             .ok()
         })();
         if drew.is_none() {
-            return Err("could not be loaded".to_owned());
+            return Err(DecodeBlobError::TransientCanvas);
         }
-        let val_res = match window.create_image_bitmap_with_html_canvas_element(&canvas) {
-            Ok(promise) => JsFuture::from(promise).await,
-            Err(err) => Err(err),
+        let bitmap_res = match window.create_image_bitmap_with_html_canvas_element(&canvas) {
+            Ok(promise) => await_image_bitmap(promise, FALLBACK_DECODE_TIMEOUT).await,
+            Err(_) => Err(DecodeBlobError::TransientCanvas),
         };
         // Close the oversized source bitmap and zero the temporary canvas only after
-        // `createImageBitmap(&canvas)` finishes reading it.
+        // `createImageBitmap(&canvas)` finishes reading it (or times out).
         drop(scratch);
-        let val = val_res.map_err(|_| "could not be loaded".to_owned())?;
-        let bitmap = val
-            .dyn_into::<ImageBitmap>()
-            .map_err(|_| "could not be loaded".to_owned())?;
+        let bitmap = bitmap_res?;
         if bitmap.width() == 0 || bitmap.height() == 0 {
             bitmap.close();
-            return Err("the file is damaged".to_owned());
+            return Err(DecodeBlobError::Damaged);
         }
         Ok(bitmap)
     }
 }
 
 #[cfg(target_family = "wasm")]
-pub(crate) use dom_impl::{BitmapStore, decode_bitmap, decode_blob_bitmap};
+pub(crate) use dom_impl::{
+    BitmapStore, decode_bitmap, decode_blob_bitmap, downscale_avatar_blob, make_blob,
+    resize_supported,
+};
 
 #[cfg(test)]
 mod tests {
@@ -391,6 +1078,7 @@ mod tests {
                 id,
                 bytes: vec![id as u8],
                 mime: "image/png",
+                original: (640, 480),
                 target: (100, 100),
             });
         }
@@ -409,8 +1097,8 @@ mod tests {
         let (gen0, j4) = queue.pop_ready().unwrap();
         assert_eq!(j4.id, 4);
         assert_eq!(
-            (j4.bytes.as_slice(), j4.mime, j4.target),
-            (&[4][..], "image/png", (100, 100))
+            (j4.bytes.as_slice(), j4.mime, j4.original, j4.target),
+            (&[4][..], "image/png", (640, 480), (100, 100))
         );
         assert!(queue.pop_ready().is_none());
 
@@ -419,10 +1107,485 @@ mod tests {
             id: 5,
             bytes: vec![5],
             mime: "image/png",
+            original: (640, 480),
             target: (100, 100),
         });
         queue.clear();
         assert_ne!(queue.generation(), gen0);
         assert!(queue.pop_ready().is_none());
+    }
+
+    #[test]
+    fn unresized_fallback_caps_pixels_and_serializes_queue() {
+        // Up to 12 MP is allowed on Safari < 17 unresized fallback; 48 MP and 0 are refused.
+        assert!(can_decode_unresized_fallback((4000, 3000)));
+        assert!(!can_decode_unresized_fallback((4001, 3000)));
+        assert!(!can_decode_unresized_fallback((8064, 6048)));
+        assert!(!can_decode_unresized_fallback((0, 100)));
+        assert!(!can_decode_unresized_fallback((100, 0)));
+
+        // When resize support is reported false, queue concurrency drops from 2 to 1.
+        let mut queue = DecodeQueue::default();
+        queue.set_resize_supported(false);
+        for id in [10, 11] {
+            queue.enqueue(DecodeJob {
+                id,
+                bytes: vec![id as u8],
+                mime: "image/jpeg",
+                original: (2000, 1500),
+                target: (160, 120),
+            });
+        }
+        let (_, first) = queue.pop_ready().expect("first job starts");
+        assert_eq!(first.id, 10);
+        assert!(
+            queue.pop_ready().is_none(),
+            "second fallback decode must wait while first is active"
+        );
+        assert!(!queue.finish_one(10));
+        let (_, second) = queue
+            .pop_ready()
+            .expect("second starts once first finishes");
+        assert_eq!(second.id, 11);
+    }
+
+    #[test]
+    fn avatar_downscale_queue_enforces_concurrency_one_caps_and_stale_cancellation() {
+        let mut queue: AvatarDownscaleQueue<Vec<u8>> = AvatarDownscaleQueue::default();
+        for id in [1, 2, 3] {
+            queue
+                .enqueue(AvatarDownscaleJob {
+                    id,
+                    payload: vec![id as u8; 1024],
+                    byte_len: 1024,
+                    original: (1024, 1024),
+                })
+                .expect("under cap");
+        }
+        assert_eq!(queue.pending_len(), 3);
+        assert_eq!(queue.pending_bytes(), 3 * 1024);
+
+        // Only 1 job may run at a time even when multiple avatars arrive at once (H1).
+        let (gen0, first) = queue.pop_ready().expect("first downscale starts");
+        assert_eq!(first.id, 1);
+        assert_eq!(queue.pending_len(), 2);
+        assert_eq!(queue.pending_bytes(), 2 * 1024);
+        assert!(
+            queue.pop_ready().is_none(),
+            "second avatar downscale must wait until first completes"
+        );
+        // Clearing bumps generation and drops queued work + byte accounting while keeping
+        // `active` locked until the in-flight promise settles.
+        queue.clear();
+        assert_ne!(queue.generation(), gen0);
+        assert_eq!(queue.pending_len(), 0);
+        assert_eq!(queue.pending_bytes(), 0);
+        queue
+            .enqueue(AvatarDownscaleJob {
+                id: 4,
+                payload: vec![4; 64],
+                byte_len: 64,
+                original: (96, 96),
+            })
+            .unwrap();
+        assert!(queue.pop_ready().is_none());
+        queue.finish_one(1);
+        let (gen1, fourth) = queue.pop_ready().expect("new job starts after finish");
+        assert_eq!(gen1, queue.generation());
+        assert_eq!(fourth.id, 4);
+        assert_eq!(
+            (fourth.payload.len(), fourth.byte_len, fourth.original),
+            (64, 64, (96, 96))
+        );
+        queue.finish_one(4);
+
+        // N1: Byte cap (4 MiB) rejects overflow and returns rejected ids cleanly.
+        let mut by_bytes: AvatarDownscaleQueue<()> = AvatarDownscaleQueue::default();
+        let one_mib = 1024 * 1024;
+        let mut rejected = Vec::new();
+        for id in 1..=10u64 {
+            if let Err(rej) = by_bytes.enqueue(AvatarDownscaleJob {
+                id,
+                payload: (),
+                byte_len: one_mib,
+                original: (1024, 1024),
+            }) {
+                rejected.push(rej);
+            }
+        }
+        assert_eq!(by_bytes.pending_len(), 4);
+        assert_eq!(by_bytes.pending_bytes(), MAX_PENDING_AVATAR_BYTES);
+        assert_eq!(rejected, vec![5, 6, 7, 8, 9, 10]);
+
+        // N1: Count cap (16 jobs) rejects overflow even for tiny payloads.
+        let mut by_count: AvatarDownscaleQueue<()> = AvatarDownscaleQueue::default();
+        let mut rejected_count = Vec::new();
+        for id in 1..=20u64 {
+            if let Err(rej) = by_count.enqueue(AvatarDownscaleJob {
+                id,
+                payload: (),
+                byte_len: 1024,
+                original: (96, 96),
+            }) {
+                rejected_count.push(rej);
+            }
+        }
+        assert_eq!(by_count.pending_len(), MAX_PENDING_AVATAR_JOBS);
+        assert_eq!(rejected_count, vec![17, 18, 19, 20]);
+
+        // N1: Stale/superseded cancellation via `prune` and `pop_ready_matching`.
+        by_count.prune(|id| id % 2 == 0);
+        assert_eq!(by_count.pending_len(), 8);
+        assert_eq!(by_count.pending_bytes(), 8 * 1024);
+        // Skip ids < 10 while popping -> skips 2, 4, 6, 8 and pops 10 directly.
+        let (_, popped) = by_count
+            .pop_ready_matching(|id| id >= 10)
+            .expect("job 10 matches");
+        assert_eq!(popped.id, 10);
+        assert_eq!(by_count.pending_len(), 3); // 12, 14, 16 remain
+        assert_eq!(by_count.pending_bytes(), 3 * 1024);
+    }
+
+    /// Discriminates `images M1` (unit test): a decode error on a corrupt/unsupported file
+    /// leaves `resize_supported == true`, whereas a silently ignored resize flips it to `false`.
+    #[test]
+    fn options_decode_error_never_flips_fallback_mode() {
+        let mut resize_supported = true;
+        // Bad-IDAT PNG / unsupported HEIC error -> returns Err, keeps resize_supported == true.
+        let err = handle_options_decode_outcome::<&str, &str>(
+            Err("could not be loaded"),
+            (4200, 3000),
+            (480, 360),
+            &mut resize_supported,
+        );
+        assert_eq!(err, Err("could not be loaded"));
+        assert!(
+            resize_supported,
+            "M1: single decode error must NOT flip resize_supported to false"
+        );
+
+        // Normal honoured resize -> returns Ok, keeps resize_supported == true.
+        let ok = handle_options_decode_outcome::<&str, &str>(
+            Ok(((480, 360), "bmp")),
+            (4200, 3000),
+            (480, 360),
+            &mut resize_supported,
+        );
+        assert_eq!(ok, Ok("bmp"));
+        assert!(resize_supported);
+
+        // Silently ignored resize (full 4200×3000 returned) -> returns Ok and flips to false (L2).
+        let ignored = handle_options_decode_outcome::<&str, &str>(
+            Ok(((4200, 3000), "unresized")),
+            (4200, 3000),
+            (480, 360),
+            &mut resize_supported,
+        );
+        assert_eq!(ignored, Ok("unresized"));
+        assert!(!resize_supported);
+    }
+
+    /// Discriminates `images L1` timeout recovery and late-bitmap close:
+    /// a hung fallback decode hitting its deadline releases `FallbackGate` immediately so
+    /// the next queued decode succeeds, and any late-resolving bitmap is closed immediately.
+    #[test]
+    fn fallback_gate_timeout_releases_next_decode_and_closes_late_bitmap() {
+        let gate = Rc::new(FallbackGate::default());
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        // Fake deadline controllable by a Cell.
+        let deadline_fired = Rc::new(Cell::new(false));
+        let fired_ref = Rc::clone(&deadline_fired);
+        let deadline = std::future::poll_fn(move |_cx| {
+            if fired_ref.get() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        });
+
+        // Late-resolving bitmap tracker.
+        struct FakeBitmap(Rc<Cell<bool>>);
+        fn close_fake(b: FakeBitmap) {
+            b.0.set(true);
+        }
+        let closed_flag = Rc::new(Cell::new(false));
+        let (tx, rx) = bitmap_handoff(close_fake);
+
+        let mut first = std::pin::pin!(run_guarded_fallback_with(
+            &gate,
+            || deadline,
+            move || async move { rx.await.map_err(|()| "failed") },
+            || "took too long to load",
+        ));
+        let second_deadline_started = Rc::new(Cell::new(false));
+        let sd_ref = Rc::clone(&second_deadline_started);
+        let mut second = std::pin::pin!(run_guarded_fallback_with(
+            &gate,
+            move || {
+                sd_ref.set(true);
+                std::future::pending::<()>()
+            },
+            || async { Ok::<_, &str>("second-ok") },
+            || "took too long to load",
+        ));
+
+        // 1. First acquires gate and hangs; second stays queued behind it WITHOUT starting
+        //    its deadline yet (`R3-5`).
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        assert!(gate.busy.get());
+        assert!(second.as_mut().poll(&mut cx).is_pending());
+        assert!(
+            !second_deadline_started.get(),
+            "R3-5: fallback deadline must not start before FallbackAcquire succeeds"
+        );
+
+        // 2. Deadline fires -> first returns Err("took too long to load") and releases gate!
+        deadline_fired.set(true);
+        assert!(matches!(
+            first.as_mut().poll(&mut cx),
+            Poll::Ready(Err("took too long to load"))
+        ));
+        assert!(!gate.busy.get(), "L1: timed-out fallback must release gate");
+
+        // 3. Second acquires gate immediately, starts its deadline, and succeeds.
+        match second.as_mut().poll(&mut cx) {
+            Poll::Ready(Ok((guard2, val))) => {
+                assert_eq!(val, "second-ok");
+                assert!(second_deadline_started.get());
+                drop(guard2);
+            }
+            other => panic!(
+                "expected second fallback decode to succeed, got {:?}",
+                other.is_ready()
+            ),
+        }
+        assert!(!gate.busy.get());
+
+        // 4. R3-5: an already-expired deadline before work begins NEVER invokes `make_work`.
+        let work_started = Rc::new(Cell::new(false));
+        let ws_ref = Rc::clone(&work_started);
+        let mut expired = std::pin::pin!(run_guarded_fallback_with(
+            &gate,
+            || std::future::ready(()),
+            move || {
+                ws_ref.set(true);
+                async { Ok::<_, &str>("must-not-run") }
+            },
+            || "took too long to load",
+        ));
+        assert!(matches!(
+            expired.as_mut().poll(&mut cx),
+            Poll::Ready(Err("took too long to load"))
+        ));
+        assert!(
+            !work_started.get(),
+            "R3-5: expired deadline must never invoke make_work"
+        );
+        assert!(!gate.busy.get());
+
+        // 5. Late-resolving bitmap from the timed-out call is closed immediately (L1 nit).
+        assert!(!closed_flag.get());
+        tx.deliver(Ok(FakeBitmap(Rc::clone(&closed_flag))));
+        assert!(
+            closed_flag.get(),
+            "late-resolving bitmap after timeout must be closed immediately"
+        );
+    }
+
+    #[test]
+    fn fallback_gate_serializes_concurrent_acquires_and_is_cancel_safe() {
+        let gate = Rc::new(FallbackGate::default());
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        let mut first = FallbackAcquire(Rc::clone(&gate));
+        let mut second = FallbackAcquire(Rc::clone(&gate));
+        let mut third = FallbackAcquire(Rc::clone(&gate));
+
+        // First acquires immediately; second and third stay pending.
+        let guard1 = match Pin::new(&mut first).poll(&mut cx) {
+            Poll::Ready(g) => g,
+            Poll::Pending => panic!("first acquire should succeed immediately"),
+        };
+        assert!(Pin::new(&mut second).poll(&mut cx).is_pending());
+        assert!(Pin::new(&mut third).poll(&mut cx).is_pending());
+
+        // Dropping a cancelled waiter (`second`) does not break the gate.
+        drop(second);
+        assert!(Pin::new(&mut third).poll(&mut cx).is_pending());
+
+        // Dropping `guard1` releases the gate so `third` acquires immediately.
+        drop(guard1);
+        let guard3 = match Pin::new(&mut third).poll(&mut cx) {
+            Poll::Ready(g) => g,
+            Poll::Pending => panic!("third acquire should succeed after guard1 drops"),
+        };
+        drop(guard3);
+        assert!(!gate.busy.get());
+    }
+
+    #[test]
+    fn probe_png_is_valid_4x4_and_silent_resize_ignore_is_detected() {
+        let hdr = matrix_rat_engine::engine::check_browser_bitmap_header(PROBE_PNG_4X4)
+            .expect("embedded 4x4 probe PNG must pass header validation");
+        assert_eq!(hdr.dimensions, (4, 4));
+        assert_eq!(hdr.mime, "image/png");
+
+        // Normal honoured resize -> false.
+        assert!(!options_resize_was_ignored(
+            (480, 360),
+            (4032, 3024),
+            (480, 360)
+        ));
+        // EXIF 90° rotated resize (480x640 or 360x480) -> false (not falsely treated as ignored).
+        assert!(!options_resize_was_ignored(
+            (480, 640),
+            (4032, 3024),
+            (480, 360)
+        ));
+        assert!(!options_resize_was_ignored(
+            (360, 480),
+            (4032, 3024),
+            (480, 360)
+        ));
+        // Small image already under target -> false.
+        assert!(!options_resize_was_ignored((96, 96), (96, 96), (192, 192)));
+
+        // Silently ignored full-size output (normal, EXIF-swapped, or narrow banner) -> true.
+        assert!(options_resize_was_ignored(
+            (4032, 3024),
+            (4032, 3024),
+            (480, 360)
+        ));
+        assert!(options_resize_was_ignored(
+            (3024, 4032),
+            (4032, 3024),
+            (480, 360)
+        ));
+        assert!(options_resize_was_ignored(
+            (2000, 50),
+            (2000, 50),
+            (480, 360)
+        ));
+    }
+
+    #[test]
+    fn enqueue_avatar_job_prunes_and_rejects_overflow_before_allocating_payload() {
+        use matrix_rat_engine::engine::AvatarScaleError;
+
+        let mut queue: AvatarDownscaleQueue<u32> = AvatarDownscaleQueue::with_limits(2, 200);
+        let mut built = 0usize;
+
+        assert_eq!(
+            enqueue_avatar_job(
+                &mut queue,
+                1,
+                120,
+                (600, 600),
+                |_| true,
+                || {
+                    built += 1;
+                    Some(1)
+                }
+            ),
+            Ok(())
+        );
+        assert_eq!(built, 1);
+
+        // Overflowing the byte cap rejects with RetryLater WITHOUT calling `make_payload`.
+        assert_eq!(
+            enqueue_avatar_job(
+                &mut queue,
+                2,
+                120,
+                (600, 600),
+                |_| true,
+                || {
+                    built += 1;
+                    Some(2)
+                }
+            ),
+            Err(AvatarScaleError::RetryLater)
+        );
+        assert_eq!(
+            built, 1,
+            "overflowing avatar job must not allocate payload/Blob"
+        );
+
+        // Pruning a stale job before the capacity check admits the new job cleanly.
+        assert_eq!(
+            enqueue_avatar_job(
+                &mut queue,
+                3,
+                120,
+                (600, 600),
+                |id| id != 1,
+                || {
+                    built += 1;
+                    Some(3)
+                }
+            ),
+            Ok(())
+        );
+        assert_eq!(built, 2);
+        assert_eq!(queue.pending_len(), 1);
+        assert_eq!(queue.pending_bytes(), 120);
+
+        // Payload creation failure also maps to RetryLater without leaking queue capacity.
+        assert_eq!(
+            enqueue_avatar_job(&mut queue, 4, 40, (600, 600), |_| true, || None),
+            Err(AvatarScaleError::RetryLater)
+        );
+        assert_eq!(queue.pending_len(), 1);
+        assert_eq!(queue.pending_bytes(), 120);
+    }
+
+    #[test]
+    fn avatar_downscale_timeout_and_typed_decode_errors_map_cleanly() {
+        use matrix_rat_engine::engine::AvatarScaleError;
+
+        assert_eq!(
+            DecodeBlobError::TimedOut.into_avatar_scale_error(),
+            AvatarScaleError::TimedOut
+        );
+        assert_eq!(
+            DecodeBlobError::TransientCanvas.into_avatar_scale_error(),
+            AvatarScaleError::RetryLater
+        );
+        assert_eq!(
+            DecodeBlobError::TooLarge.into_avatar_scale_error(),
+            AvatarScaleError::Failed
+        );
+        assert_eq!(
+            DecodeBlobError::Damaged.into_avatar_scale_error(),
+            AvatarScaleError::Failed
+        );
+        assert_eq!(
+            DecodeBlobError::Failed.into_avatar_scale_error(),
+            AvatarScaleError::Failed
+        );
+
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let fired = Rc::new(Cell::new(false));
+        let fired_ref = Rc::clone(&fired);
+        let mut job = std::pin::pin!(run_avatar_downscale_with_deadline(
+            std::future::pending(),
+            std::future::poll_fn(move |_cx| {
+                if fired_ref.get() {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }),
+        ));
+        assert!(job.as_mut().poll(&mut cx).is_pending());
+        fired.set(true);
+        assert_eq!(
+            job.as_mut().poll(&mut cx),
+            Poll::Ready(Err(AvatarScaleError::TimedOut))
+        );
     }
 }

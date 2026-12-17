@@ -28,6 +28,7 @@ use crate::dom;
 struct AvatarSlot {
     wrapper: HtmlElement,
     img: HtmlImageElement,
+    on_load: Option<Closure<dyn FnMut(Event)>>,
     on_error: Option<Closure<dyn FnMut(Event)>>,
     geom: SlotGeometry,
 }
@@ -76,6 +77,11 @@ impl AvatarSlot {
     }
 
     fn destroy(self) {
+        if let Some(cb) = self.on_load {
+            let _ = self
+                .img
+                .remove_event_listener_with_callback("load", cb.as_ref().unchecked_ref());
+        }
         if let Some(cb) = self.on_error {
             let _ = self
                 .img
@@ -90,12 +96,13 @@ impl AvatarSlot {
 
 struct DomOps<'a> {
     container: &'a Element,
+    on_load: Option<&'a Rc<dyn Fn(u64)>>,
     on_error: Option<&'a Rc<dyn Fn(u64)>>,
 }
 
 impl SlotOps<AvatarSlot, String> for DomOps<'_> {
-    fn create_url(&mut self, png: &[u8]) -> Option<String> {
-        let blob = audio_dom::blob_from_bytes(png, "image/png")?;
+    fn create_url(&mut self, bytes: &[u8], mime: &'static str) -> Option<String> {
+        let blob = audio_dom::blob_from_bytes(bytes, mime)?;
         Url::create_object_url_with_blob(&blob).ok()
     }
 
@@ -131,6 +138,16 @@ impl SlotOps<AvatarSlot, String> for DomOps<'_> {
         let _ = img.set_attribute("draggable", "false");
         let _ = img.set_attribute("decoding", "sync");
 
+        let on_load = self.on_load.and_then(|handler| {
+            let handler = Rc::clone(handler);
+            let id = key.avatar_id;
+            let cb = Closure::<dyn FnMut(Event)>::new(move |_: Event| {
+                handler(id);
+            });
+            img.add_event_listener_with_callback("load", cb.as_ref().unchecked_ref())
+                .ok()
+                .map(|()| cb)
+        });
         let on_error = self.on_error.and_then(|handler| {
             let handler = Rc::clone(handler);
             let id = key.avatar_id;
@@ -144,6 +161,10 @@ impl SlotOps<AvatarSlot, String> for DomOps<'_> {
         img.set_src(url);
 
         if wrapper.append_child(&img).is_err() || self.container.append_child(&wrapper).is_err() {
+            if let Some(cb) = on_load {
+                let _ =
+                    img.remove_event_listener_with_callback("load", cb.as_ref().unchecked_ref());
+            }
             if let Some(cb) = on_error {
                 let _ =
                     img.remove_event_listener_with_callback("error", cb.as_ref().unchecked_ref());
@@ -154,6 +175,7 @@ impl SlotOps<AvatarSlot, String> for DomOps<'_> {
         Some(AvatarSlot {
             wrapper,
             img,
+            on_load,
             on_error,
             geom,
         })
@@ -167,6 +189,7 @@ impl SlotOps<AvatarSlot, String> for DomOps<'_> {
 pub(crate) struct AvatarLayer {
     container: Element,
     state: AvatarSlots<AvatarSlot, String>,
+    on_load: Option<Rc<dyn Fn(u64)>>,
     on_error: Option<Rc<dyn Fn(u64)>>,
 }
 
@@ -176,8 +199,15 @@ impl AvatarLayer {
         Ok(Self {
             container,
             state: AvatarSlots::default(),
+            on_load: None,
             on_error: None,
         })
+    }
+
+    /// Registers a callback invoked when an active avatar `<img>` fires its `load` event
+    /// so retry backoff resets only after actual image decoding succeeds (`M2`).
+    pub(crate) fn set_on_load(&mut self, cb: Rc<dyn Fn(u64)>) {
+        self.on_load = Some(cb);
     }
 
     /// Registers a callback invoked if an active avatar `<img>` fires an `error` event.
@@ -185,13 +215,19 @@ impl AvatarLayer {
         self.on_error = Some(cb);
     }
 
+    /// Whether `id` currently has an active mounted avatar slot.
+    pub(crate) fn contains_avatar(&self, id: u64) -> bool {
+        self.state.contains_avatar(id)
+    }
+
     /// Mirrors `app.avatar_placements()` into `#avatars`, skipping all DOM work when
     /// placements are unchanged, destroying every slot and revoking the cached URL of any
-    /// failed avatar id before updating `last_placements`, and reporting failures and
-    /// successes back to `app`.
+    /// failed avatar id before updating `last_placements`, and reporting immediate
+    /// slot-creation failures back to `app`.
     pub(crate) fn sync(&mut self, app: &mut App) {
         let mut ops = DomOps {
             container: &self.container,
+            on_load: self.on_load.as_ref(),
             on_error: self.on_error.as_ref(),
         };
         let _ = self.state.sync_with_host(app, &mut ops);
@@ -202,6 +238,7 @@ impl AvatarLayer {
     pub(crate) fn invalidate_id(&mut self, id: u64) -> bool {
         let mut ops = DomOps {
             container: &self.container,
+            on_load: self.on_load.as_ref(),
             on_error: self.on_error.as_ref(),
         };
         self.state.invalidate_id(id, &mut ops)
@@ -212,6 +249,7 @@ impl AvatarLayer {
     pub(crate) fn clear(&mut self) {
         let mut ops = DomOps {
             container: &self.container,
+            on_load: self.on_load.as_ref(),
             on_error: self.on_error.as_ref(),
         };
         self.state.clear(&mut ops);

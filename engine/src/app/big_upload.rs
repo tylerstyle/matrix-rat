@@ -1,17 +1,22 @@
-//! Big files in the browser, the app's side (PLAN §6.1 item 10). A file the page holds
-//! ([`PickedFile`], over [`crate::files::BIG_FILE`]) is sent around the send queue
-//! (`matrix::big_upload`): until its message is in the queue, the app shows a stand-in
-//! for it at the end of its conversation, "encrypting…" and then "uploading 45%", with
-//! Cancel (Del). Text written meanwhile goes out at once; the file lands when it is done.
+//! Big and spilled files in the browser, the app's side (PLAN §6.1 item 10). A file the
+//! page holds ([`PickedFile`], either over [`crate::files::BIG_FILE`] or spilled past the
+//! 20 MB cumulative in-memory batch budget) is sent around the send queue
+//! (`matrix::big_upload`) strictly one at a time in pick order: until its message is in
+//! the queue, the app shows a stand-in for it at the end of its conversation (`"◌ sending"`
+//! while queued, `"◌ encrypting…"` and then `"◌ uploading 45%"` while active), with
+//! Cancel (Del). Any in-memory files picked after a held file wait behind it in pick order
+//! as `"◌ waiting"` stand-ins (also cancellable with Del). Text written meanwhile goes out
+//! at once; the files land in pick order as each finishes.
 //!
-//! Each upload is a small state machine: running (encrypting, then uploading) until the
-//! worker says it was sent (the stand-in goes: the queue's own message shows) or why
-//! not. A failed one waits on its stand-in, to be tried again (the page still holds the
-//! file) or discarded. A cancelled one leaves the conversation at once and waits for the
-//! worker's answer, which says whether nothing was sent or the file had finished
-//! uploading and its message was in the send queue already (it goes out). Every start
-//! is a new attempt; what an earlier attempt or another session says is dropped. A
-//! reload loses the file, and the failure says to attach it again.
+//! Each upload is a small state machine: queued (waiting for any preceding `SendFiles` run
+//! or active upload) -> running (encrypting, then uploading) until the worker says it was
+//! sent (the stand-in goes: the queue's own message shows) or why not. A failed one waits
+//! on its stand-in, to be tried again (the page still holds the file) or discarded. A
+//! cancelled one leaves the conversation at once and (if active) waits for the worker's
+//! answer, which says whether nothing was sent or the file had finished uploading and its
+//! message was in the send queue already (it goes out). Every start is a new attempt; what
+//! an earlier attempt or another session says is dropped. A reload loses the file, and the
+//! failure says to attach it again.
 
 use super::App;
 use super::attach::Scope;
@@ -25,13 +30,123 @@ use crate::upload::Chosen;
 /// What a failure adds: how to try again, and what a reload does.
 const AGAIN: &str = "try again while this page is open; after a reload, attach the file again";
 
+/// One in-memory file inside a [`DeferredSend`], with its own cancellable `"◌ waiting"`
+/// stand-in id and pick-order sequence number (`uploads N3`).
+pub(super) struct DeferredFile {
+    pub(super) id: u64,
+    pub(super) order: u64,
+    pub(super) chosen: Chosen,
+    pub(super) outgoing: crate::matrix::OutgoingFile,
+}
+
+/// An in-memory `SendFiles` group that appeared *after* a `Source::Picked` file (in the
+/// same mixed send or a later Send in the same scope) and therefore waits until that
+/// preceding big upload finishes so files arrive in the room in pick order (`H3-2`,
+/// `uploads N1`, `N3`, `N4`).
+pub(super) struct DeferredSend {
+    pub(super) after_upload: u64,
+    pub(super) send_id: u64,
+    pub(super) scope: Scope,
+    pub(super) thread_root: Option<String>,
+    pub(super) encrypted: bool,
+    pub(super) sender: String,
+    pub(super) sender_id: Option<String>,
+    pub(super) time: String,
+    /// The day the send started on, shared with messages around it (S1 dates).
+    pub(super) date: jiff::civil::Date,
+    pub(super) sent_at: Option<u64>,
+    pub(super) files: Vec<DeferredFile>,
+    pub(super) text: String,
+    pub(super) caption: Option<Outgoing>,
+    pub(super) reply_to: Option<String>,
+}
+
+/// Hand-written: names, captions and rooms stay out of logs; counts say enough.
+impl std::fmt::Debug for DeferredSend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeferredSend")
+            .field("after_upload", &self.after_upload)
+            .field("send_id", &self.send_id)
+            .field("thread", &self.thread_root.is_some())
+            .field("files", &self.files.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl DeferredSend {
+    fn messages(&self) -> impl Iterator<Item = (u64, Message)> + '_ {
+        self.files.iter().enumerate().map(|(idx, entry)| {
+            let mut body = if let Some(voice) = &entry.outgoing.voice {
+                format!(
+                    "🎤 {} · {}",
+                    entry.chosen.name,
+                    crate::audio::clock(voice.duration)
+                )
+            } else {
+                let kind = match &entry.chosen.source {
+                    Source::Bytes { mime, video, .. } => {
+                        if video.is_some() {
+                            "video"
+                        } else {
+                            mime.split('/').next().unwrap_or_default()
+                        }
+                    }
+                    Source::Path(_) | Source::Picked(_) => "",
+                };
+                let icon = match kind {
+                    "video" => "🎞 ",
+                    "audio" => "🔊",
+                    _ => "📎",
+                };
+                format!(
+                    "{icon} {} · {}",
+                    entry.chosen.name,
+                    human_size(entry.chosen.size)
+                )
+            };
+            if idx == 0
+                && let Some(Outgoing::Text { plain, .. }) = &self.caption
+            {
+                body.push('\n');
+                body.push_str(plain);
+            }
+            (
+                entry.order,
+                Message {
+                    id: format!("deferred-upload-{}", entry.id),
+                    state: SendState::Sending,
+                    sender: self.sender.clone(),
+                    sender_id: self.sender_id.clone(),
+                    time: self.time.clone(),
+                    date: Some(self.date),
+                    sent_at: self.sent_at,
+                    encrypted: self.encrypted,
+                    body,
+                    own: true,
+                    local: Some(LocalUpload {
+                        id: entry.id,
+                        encrypting: false,
+                        waiting: true,
+                    }),
+                    ..Message::default()
+                },
+            )
+        })
+    }
+}
+
 /// The big uploads of the session, by their numbers.
 #[derive(Default)]
 pub(crate) struct BigUploads {
     list: Vec<BigUpload>,
+    deferred: Vec<DeferredSend>,
     /// Uploads numbered so far; kept by `clear`, so an answer from before a logout is
     /// never taken for one of the next session.
     next: u64,
+    /// Deferred file stand-in ids (separate from `next` so `BigUpload` ids stay contiguous).
+    next_deferred: u64,
+    /// Monotonic pick-order sequence across both `BigUpload` and `DeferredFile` stand-ins.
+    order: u64,
 }
 
 /// Hand-written: names, captions and rooms stay out of logs; counts say enough.
@@ -39,6 +154,7 @@ impl std::fmt::Debug for BigUploads {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BigUploads")
             .field("list", &self.list)
+            .field("deferred", &self.deferred)
             .field("next", &self.next)
             .finish()
     }
@@ -48,12 +164,42 @@ impl BigUploads {
     /// Forgets every upload (a logout: the worker stops them), keeping the count.
     pub(super) fn clear(&mut self) {
         self.list.clear();
+        self.deferred.clear();
     }
 
-    /// Some upload is still on its way (not failed, not cancelled): leaving the page
-    /// loses it.
+    /// Some upload is still on its way (queued, encrypting, or uploading): leaving the
+    /// page loses it.
     pub(crate) fn running(&self) -> bool {
-        self.list.iter().any(BigUpload::running)
+        self.list.iter().any(BigUpload::running) || !self.deferred.is_empty()
+    }
+
+    /// Bytes of `Source::Bytes` held in deferred mixed-batch sends waiting behind a big
+    /// upload.
+    pub(super) fn deferred_in_memory_bytes(&self) -> u64 {
+        self.deferred
+            .iter()
+            .flat_map(|d| d.files.iter())
+            .filter_map(|file| match &file.chosen.source {
+                Source::Bytes { data, .. } => Some(data.len() as u64),
+                Source::Path(_) | Source::Picked(_) => None,
+            })
+            .fold(0u64, u64::saturating_add)
+    }
+
+    /// Whether any deferred send still references a temporary file at `path`.
+    pub(super) fn holds_deferred_path(&self, path: &std::path::Path) -> bool {
+        self.deferred
+            .iter()
+            .flat_map(|d| d.files.iter())
+            .any(|file| file.chosen.path() == Some(path))
+    }
+
+    /// Whether any deferred send still holds `voice` (`uploads N3`).
+    pub(super) fn holds_deferred_voice(&self, voice: &super::voice::VoiceNote) -> bool {
+        self.deferred
+            .iter()
+            .flat_map(|d| d.files.iter())
+            .any(|file| voice.matches_source(&file.chosen.source))
     }
 
     /// Some upload to room `room_id` is on its way or waits to be tried again: the room
@@ -63,12 +209,14 @@ impl BigUploads {
         self.list
             .iter()
             .any(|upload| upload.scope.0 == room_id && upload.phase != Phase::Cancelling)
+            || self.deferred.iter().any(|d| d.scope.0 == room_id)
     }
 }
 
 /// One big file on its way.
 struct BigUpload {
     id: u64,
+    order: u64,
     /// The worker's attempt at it: one more for each try.
     attempt: u32,
     /// The conversation it goes to: where its stand-in shows.
@@ -92,6 +240,9 @@ struct BigUpload {
     /// (no day line of its own), and is dated as they are once that day is over.
     date: jiff::civil::Date,
     sent_at: Option<u64>,
+    /// Optional `SendFiles` id that precedes this upload in the same mixed batch and must
+    /// finish queuing before this upload starts (`H3-2`).
+    wait_for_send: Option<u64>,
     phase: Phase,
 }
 
@@ -114,6 +265,8 @@ impl std::fmt::Debug for BigUpload {
 /// Where an upload is.
 #[derive(Clone, PartialEq, Eq)]
 enum Phase {
+    /// Waiting in FIFO order for an earlier `SendFiles` batch or active big upload.
+    Queued,
     Encrypting,
     Uploading {
         sent: u64,
@@ -130,6 +283,7 @@ enum Phase {
 impl std::fmt::Debug for Phase {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Queued => f.write_str("Queued"),
             Self::Encrypting => f.write_str("Encrypting"),
             Self::Uploading { sent, total } => write!(f, "Uploading({sent}/{total})"),
             Self::Failed(_) => f.write_str("Failed"),
@@ -139,8 +293,16 @@ impl std::fmt::Debug for Phase {
 }
 
 impl BigUpload {
-    /// On its way: encrypting or uploading.
+    /// On its way: queued, encrypting, or uploading.
     fn running(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::Queued | Phase::Encrypting | Phase::Uploading { .. }
+        )
+    }
+
+    /// Currently handed to the worker (`BigUploadCmd::Start` in flight).
+    fn active(&self) -> bool {
         matches!(self.phase, Phase::Encrypting | Phase::Uploading { .. })
     }
 
@@ -175,7 +337,9 @@ impl BigUpload {
         }
         let (state, upload, send_error) = match &self.phase {
             // A cancelled one is not shown (`big_upload_messages`).
-            Phase::Encrypting | Phase::Cancelling => (SendState::Sending, None, None),
+            Phase::Queued | Phase::Encrypting | Phase::Cancelling => {
+                (SendState::Sending, None, None)
+            }
             Phase::Uploading { sent, total } => (SendState::Sending, Some((*sent, *total)), None),
             Phase::Failed(reason) => (SendState::Failed, None, Some(format!("{reason}; {AGAIN}"))),
         };
@@ -195,6 +359,7 @@ impl BigUpload {
             local: Some(LocalUpload {
                 id: self.id,
                 encrypting: self.phase == Phase::Encrypting,
+                waiting: false,
             }),
             ..Message::default()
         }
@@ -202,14 +367,104 @@ impl BigUpload {
 }
 
 impl App {
-    /// Sends the big files among `files` (those the page holds) to the conversation
-    /// `scope`, each on its own; the first gets `caption` and `reply_to`.
-    pub(super) fn start_big_uploads(
+    /// Queues one big/spilled file to send to `scope` in pick order, returning its
+    /// assigned upload id. Callers finish by invoking [`Self::pump_big_uploads`] and
+    /// [`Self::show_big_uploads`] so at most one big upload runs on the worker at a time
+    /// (`H3-1`, `H3-2`).
+    pub(super) fn queue_big_upload(
         &mut self,
         scope: &Scope,
-        files: &[Chosen],
-        mut caption: Option<Outgoing>,
-        mut reply_to: Option<String>,
+        file: &Chosen,
+        caption: Option<Outgoing>,
+        reply_to: Option<String>,
+        wait_for_send: Option<u64>,
+    ) -> Option<u64> {
+        let Source::Picked(picked) = &file.source else {
+            return None;
+        };
+        let encrypted = self
+            .rooms
+            .iter()
+            .find(|room| room.id == scope.0)
+            .is_some_and(|room| room.encrypted);
+        let thread_root = scope
+            .1
+            .as_ref()
+            .and(self.threads.open_root())
+            .map(str::to_owned);
+        let sender = self.own_name_in(&scope.0);
+        let now = crate::time::Zone::Local.now();
+        let sent_at = crate::time::SystemTime::now()
+            .duration_since(crate::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|since| u64::try_from(since.as_millis()).ok());
+        self.big_uploads.next += 1;
+        let id = self.big_uploads.next;
+        self.big_uploads.order += 1;
+        let order = self.big_uploads.order;
+        let upload = BigUpload {
+            id,
+            order,
+            attempt: 1,
+            scope: scope.clone(),
+            thread_root,
+            file: picked.clone(),
+            name: file.name.clone(),
+            size: file.size,
+            caption,
+            reply_to,
+            encrypted,
+            sender,
+            sender_id: self.user_id.clone(),
+            time: now.strftime("%H:%M").to_string(),
+            date: self.date_clock.day_of(&now),
+            sent_at,
+            wait_for_send,
+            phase: Phase::Queued,
+        };
+        self.big_uploads.list.push(upload);
+        Some(id)
+    }
+
+    /// Id of the most recently queued/running big upload in `scope`, so a later Send in
+    /// the same conversation chains behind it instead of overtaking spilled files
+    /// (`uploads N4`).
+    pub(super) fn last_pending_big_upload_in(&self, scope: &Scope) -> Option<u64> {
+        self.big_uploads
+            .list
+            .iter()
+            .rev()
+            .find(|upload| upload.scope == *scope && upload.running())
+            .map(|upload| upload.id)
+    }
+
+    /// Id of the last deferred in-memory `SendFiles` run waiting on `upload_id`, so a
+    /// subsequent Send's `Picked` file waits for that deferred run before starting (`R3-3`).
+    pub(super) fn last_deferred_send_after(&self, upload_id: u64) -> Option<u64> {
+        self.big_uploads
+            .deferred
+            .iter()
+            .rev()
+            .find(|item| item.after_upload == upload_id)
+            .map(|item| item.send_id)
+    }
+
+    /// Registers a deferred in-memory `SendFiles` run that waits behind `after_upload`
+    /// with visible, cancellable `"◌ waiting"` stand-ins (`H3-2`, `uploads N1`, `N3`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors send_attachments payload fields for deferred dispatch"
+    )]
+    pub(super) fn defer_small_send(
+        &mut self,
+        after_upload: u64,
+        send_id: u64,
+        scope: &Scope,
+        files: Vec<Chosen>,
+        outgoing: Vec<crate::matrix::OutgoingFile>,
+        text: String,
+        caption: Option<Outgoing>,
+        reply_to: Option<String>,
     ) {
         let encrypted = self
             .rooms
@@ -227,34 +482,119 @@ impl App {
             .duration_since(crate::time::UNIX_EPOCH)
             .ok()
             .and_then(|since| u64::try_from(since.as_millis()).ok());
-        for file in files {
-            let Source::Picked(picked) = &file.source else {
-                continue;
-            };
-            self.big_uploads.next += 1;
-            let mut upload = BigUpload {
-                id: self.big_uploads.next,
-                attempt: 1,
-                scope: scope.clone(),
-                thread_root: thread_root.clone(),
-                file: picked.clone(),
-                name: file.name.clone(),
-                size: file.size,
-                caption: caption.take(),
-                reply_to: reply_to.take(),
-                encrypted,
-                sender: sender.clone(),
-                sender_id: self.user_id.clone(),
-                time: now.strftime("%H:%M").to_string(),
-                date: self.date_clock.day_of(&now),
-                sent_at,
-                phase: Phase::Encrypting,
-            };
-            upload.phase = upload.first_phase();
-            self.send_big_upload(&upload);
-            self.big_uploads.list.push(upload);
+        let entries = files
+            .into_iter()
+            .zip(outgoing)
+            .map(|(chosen, outgoing)| {
+                self.big_uploads.next_deferred += 1;
+                self.big_uploads.order += 1;
+                DeferredFile {
+                    id: self.big_uploads.next_deferred,
+                    order: self.big_uploads.order,
+                    chosen,
+                    outgoing,
+                }
+            })
+            .collect();
+        self.big_uploads.deferred.push(DeferredSend {
+            after_upload,
+            send_id,
+            scope: scope.clone(),
+            thread_root,
+            encrypted,
+            sender,
+            sender_id: self.user_id.clone(),
+            time: now.strftime("%H:%M").to_string(),
+            date: self.date_clock.day_of(&now),
+            sent_at,
+            files: entries,
+            text,
+            caption,
+            reply_to,
+        });
+    }
+
+    /// Starts the next queued big upload when no other big upload is active on the worker
+    /// (concurrency = 1, FIFO in pick order per scope; `H3-1`, `R3-3`).
+    pub(super) fn pump_big_uploads(&mut self) {
+        if self.big_uploads.list.iter().any(BigUpload::active) {
+            return;
         }
-        self.show_big_uploads();
+        // Strictly FIFO per scope (`R3-3`): do not start a later `Queued` upload in a scope
+        // while an earlier `Queued` upload of that same scope is still waiting on a
+        // preceding in-memory `SendFiles` run (`wait_for_send.is_some()`).
+        let Some(at) = self
+            .big_uploads
+            .list
+            .iter()
+            .enumerate()
+            .position(|(idx, u)| {
+                u.phase == Phase::Queued
+                    && u.wait_for_send.is_none()
+                    && !self.big_uploads.list[..idx]
+                        .iter()
+                        .any(|earlier| earlier.scope == u.scope && earlier.phase == Phase::Queued)
+            })
+        else {
+            return;
+        };
+        let next_phase = self.big_uploads.list[at].first_phase();
+        self.big_uploads.list[at].phase = next_phase;
+        self.send_big_upload(&self.big_uploads.list[at]);
+    }
+
+    /// Called when `MatrixEvent::FilesSent` or `FilesNotSent` settles `send_id`: unblocks
+    /// any queued big uploads that followed it in the same mixed batch and pumps the queue.
+    pub(super) fn on_big_upload_send_finished(&mut self, send_id: u64) {
+        let mut unblocked = false;
+        for upload in &mut self.big_uploads.list {
+            if upload.wait_for_send == Some(send_id) {
+                upload.wait_for_send = None;
+                unblocked = true;
+            }
+        }
+        if unblocked {
+            self.pump_big_uploads();
+            self.show_big_uploads();
+        }
+    }
+
+    /// When a queued or failed upload at `removed_at` is removed, re-points any deferred
+    /// in-memory followers to an earlier still-running upload in the same scope (if one
+    /// exists), flushing them immediately only when no earlier running upload remains
+    /// (`R3-4`).
+    fn repoint_or_flush_deferred_after(&mut self, removed_at: usize, upload: &BigUpload) {
+        if let Some(prev_id) = self.big_uploads.list[..removed_at]
+            .iter()
+            .rev()
+            .find(|earlier| earlier.scope == upload.scope && earlier.running())
+            .map(|earlier| earlier.id)
+        {
+            for item in &mut self.big_uploads.deferred {
+                if item.after_upload == upload.id {
+                    item.after_upload = prev_id;
+                }
+            }
+        } else {
+            self.flush_deferred_after(upload.id);
+        }
+    }
+
+    /// Dispatches any deferred in-memory `SendFiles` batch waiting on `upload_id`.
+    fn flush_deferred_after(&mut self, upload_id: u64) {
+        let mut ready = Vec::new();
+        let mut rest = Vec::new();
+        for item in std::mem::take(&mut self.big_uploads.deferred) {
+            if item.after_upload == upload_id {
+                ready.push(item);
+            } else {
+                rest.push(item);
+            }
+        }
+        self.big_uploads.deferred = rest;
+        for item in ready {
+            self.dispatch_deferred_send(item);
+        }
     }
 
     /// Hands an attempt at `upload` to the worker, in its thread if it has one.
@@ -305,6 +645,7 @@ impl App {
             // to it (it was sent, it failed) is said by the answer.
             if let BigUploadState::Cancelled { sent } = update.state {
                 let upload = self.big_uploads.list.remove(at);
+                let finished_id = upload.id;
                 self.show_toast(if sent {
                     format!(
                         "{}: the file had finished uploading; it was sent",
@@ -313,13 +654,17 @@ impl App {
                 } else {
                     format!("{}: upload cancelled, nothing was sent", upload.name)
                 });
+                self.flush_deferred_after(finished_id);
+                self.pump_big_uploads();
+                self.show_big_uploads();
                 self.dirty = true;
             }
             return;
         }
-        if upload.attempt != update.attempt || !upload.running() {
+        if upload.attempt != update.attempt || !upload.active() {
             return;
         }
+        let mut finished_id = None;
         match update.state {
             BigUploadState::Encrypting => self.big_uploads.list[at].phase = Phase::Encrypting,
             BigUploadState::Uploading { sent, total } => {
@@ -327,9 +672,11 @@ impl App {
             }
             // Its message is in the send queue, and shows as any of ours on its way.
             BigUploadState::Sent => {
-                self.big_uploads.list.remove(at);
+                let upload = self.big_uploads.list.remove(at);
+                finished_id = Some(upload.id);
             }
             BigUploadState::Failed(reason) => {
+                let id = self.big_uploads.list[at].id;
                 let room_id = &self.big_uploads.list[at].scope.0;
                 if self.rooms.iter().any(|room| &room.id == room_id) {
                     self.big_uploads.list[at].phase = Phase::Failed(reason);
@@ -338,9 +685,14 @@ impl App {
                     let upload = self.big_uploads.list.remove(at);
                     self.show_toast(format!("{} was not sent: {reason}", upload.name));
                 }
+                finished_id = Some(id);
             }
             // No cancel was asked of this one.
             BigUploadState::Cancelled { .. } => {}
+        }
+        if let Some(id) = finished_id {
+            self.flush_deferred_after(id);
+            self.pump_big_uploads();
         }
         self.dirty = true;
         self.show_big_uploads();
@@ -361,22 +713,62 @@ impl App {
     }
 
     /// Del on the stand-in at `index`: a running upload is cancelled (its stand-in
-    /// goes; the worker's answer says whether anything was sent), a failed one
+    /// goes; the worker's answer says whether anything was sent), a waiting deferred file
+    /// is removed without stalling subsequent uploads (`uploads N3`), and a failed one is
     /// discarded. False if it is no stand-in.
     pub(super) fn drop_big_upload_at(&mut self, index: usize) -> bool {
         let Some(local) = self.big_upload_at(index) else {
             return false;
         };
+        if local.waiting {
+            let mut removed_name = None;
+            let mut emptied_send = None;
+            if let Some(group_idx) = self
+                .big_uploads
+                .deferred
+                .iter()
+                .position(|group| group.files.iter().any(|f| f.id == local.id))
+            {
+                let group = &mut self.big_uploads.deferred[group_idx];
+                if let Some(file_idx) = group.files.iter().position(|f| f.id == local.id) {
+                    let removed = group.files.remove(file_idx);
+                    removed_name = Some(removed.chosen.name);
+                    if group.files.is_empty() {
+                        let empty = self.big_uploads.deferred.remove(group_idx);
+                        emptied_send = Some(empty.send_id);
+                    }
+                }
+            }
+            if let Some(name) = removed_name {
+                self.show_toast(format!("{name}: upload cancelled, nothing was sent"));
+            }
+            self.sweep_attachments();
+            if let Some(send_id) = emptied_send {
+                self.on_big_upload_send_finished(send_id);
+            }
+            self.show_big_uploads();
+            return true;
+        }
         let Some(at) = self.big_uploads.list.iter().position(|u| u.id == local.id) else {
             return true;
         };
-        if self.big_uploads.list[at].running() {
+        if self.big_uploads.list[at].phase == Phase::Queued {
+            let upload = self.big_uploads.list.remove(at);
+            self.show_toast(format!(
+                "{}: upload cancelled, nothing was sent",
+                upload.name
+            ));
+            self.repoint_or_flush_deferred_after(at, &upload);
+            self.pump_big_uploads();
+        } else if self.big_uploads.list[at].active() {
             let upload = &mut self.big_uploads.list[at];
             upload.phase = Phase::Cancelling;
             let id = upload.id;
             self.send_matrix(MatrixCmd::BigUpload(BigUploadCmd::Cancel { upload: id }));
         } else {
-            self.big_uploads.list.remove(at);
+            let upload = self.big_uploads.list.remove(at);
+            self.repoint_or_flush_deferred_after(at, &upload);
+            self.pump_big_uploads();
         }
         self.show_big_uploads();
         true
@@ -388,6 +780,9 @@ impl App {
         let Some(local) = self.big_upload_at(index) else {
             return false;
         };
+        if local.waiting {
+            return true;
+        }
         let Some(at) = self
             .big_uploads
             .list
@@ -401,8 +796,9 @@ impl App {
             return true;
         }
         upload.attempt += 1;
-        upload.phase = upload.first_phase();
-        self.send_big_upload(&self.big_uploads.list[at]);
+        upload.wait_for_send = None;
+        upload.phase = Phase::Queued;
+        self.pump_big_uploads();
         self.show_big_uploads();
         true
     }
@@ -413,13 +809,17 @@ impl App {
             .into_iter()
             .partition(|upload| upload.scope.0 == room_id);
         self.big_uploads.list = kept;
+        self.big_uploads
+            .deferred
+            .retain(|send| send.scope.0 != room_id);
         for upload in gone {
-            if upload.running() {
+            if upload.active() {
                 self.send_matrix(MatrixCmd::BigUpload(BigUploadCmd::Cancel {
                     upload: upload.id,
                 }));
             }
         }
+        self.pump_big_uploads();
     }
 
     /// Big uploads on their way, for the status line's bar: the room each goes to (its
@@ -430,24 +830,35 @@ impl App {
         self.big_uploads.list.iter().filter_map(|upload| {
             let room = self.rooms.iter().position(|room| room.id == upload.scope.0);
             match upload.phase {
-                Phase::Encrypting => Some((room, None)),
+                Phase::Queued | Phase::Encrypting => Some((room, None)),
                 Phase::Uploading { sent, total } => Some((room, Some((sent, total)))),
                 Phase::Failed(_) | Phase::Cancelling => None,
             }
         })
     }
 
-    /// The stand-ins of the open conversation, in the order the uploads began.
+    /// The stand-ins of the open conversation, in exact pick order (both `BigUpload`s and
+    /// deferred in-memory files waiting behind them; `uploads N3`).
     fn big_upload_messages(&self) -> Vec<Message> {
         let Some(scope) = self.attach_scope() else {
             return Vec::new();
         };
-        self.big_uploads
+        let mut ordered: Vec<(u64, Message)> = self
+            .big_uploads
             .list
             .iter()
             .filter(|upload| upload.scope == scope && upload.phase != Phase::Cancelling)
-            .map(BigUpload::message)
-            .collect()
+            .map(|upload| (upload.order, upload.message()))
+            .chain(
+                self.big_uploads
+                    .deferred
+                    .iter()
+                    .filter(|send| send.scope == scope)
+                    .flat_map(DeferredSend::messages),
+            )
+            .collect();
+        ordered.sort_by_key(|(order, _)| *order);
+        ordered.into_iter().map(|(_, message)| message).collect()
     }
 
     /// An update of the open conversation's messages (`messages`), with the stand-ins
@@ -474,11 +885,15 @@ impl App {
             return;
         };
         let shown = room.messages.iter().any(|message| message.local.is_some());
+        let scope = self.attach_scope();
         let wanted = !self.timeline.detached
-            && self.big_uploads.list.iter().any(|upload| {
-                upload.phase != Phase::Cancelling
-                    && Some(&upload.scope) == self.attach_scope().as_ref()
-            });
+            && (self.big_uploads.list.iter().any(|upload| {
+                upload.phase != Phase::Cancelling && Some(&upload.scope) == scope.as_ref()
+            }) || self
+                .big_uploads
+                .deferred
+                .iter()
+                .any(|send| Some(&send.scope) == scope.as_ref()));
         if !shown && !wanted {
             return;
         }
@@ -615,9 +1030,20 @@ mod tests {
 
     /// The stand-in shown for `upload`, if it is shown.
     fn stand_in(app: &App, upload: u64) -> Option<&Message> {
-        app.messages()
-            .iter()
-            .find(|message| message.local.is_some_and(|local| local.id == upload))
+        app.messages().iter().find(|message| {
+            message
+                .local
+                .is_some_and(|local| !local.waiting && local.id == upload)
+        })
+    }
+
+    /// The `"◌ waiting"` stand-in shown for a deferred in-memory file, if it is shown.
+    fn waiting_stand_in(app: &App, id: u64) -> Option<&Message> {
+        app.messages().iter().find(|message| {
+            message
+                .local
+                .is_some_and(|local| local.waiting && local.id == id)
+        })
     }
 
     fn label(app: &App, upload: u64) -> String {
@@ -679,7 +1105,8 @@ mod tests {
             last.local,
             Some(LocalUpload {
                 id: 1,
-                encrypting: true
+                encrypting: true,
+                waiting: false,
             })
         );
         // As the timeline shows a video of ours (its icon is two cells wide).
@@ -718,9 +1145,9 @@ mod tests {
         assert!(app.upload_progress().is_none());
     }
 
-    /// In a room that is not encrypted the upload starts at once, with nothing to
-    /// encrypt; small files with it go through the send queue as before, the caption
-    /// with the first file of all.
+    /// In a room that is not encrypted, small files go through the send queue first with
+    /// the caption, and big uploads follow one at a time in pick order once the send
+    /// queue confirms the preceding files (`H3-1`, `H3-2`).
     #[test]
     fn small_files_go_through_the_send_queue_and_big_ones_around_it() {
         let (mut app, mut receiver) = connected();
@@ -734,22 +1161,119 @@ mod tests {
         let queued = sent
             .iter()
             .find_map(|command| match command {
-                MatrixCmd::SendFiles { files, caption, .. } => {
-                    Some((files.len(), caption.is_some()))
-                }
+                MatrixCmd::SendFiles {
+                    send,
+                    files,
+                    caption,
+                    ..
+                } => Some((*send, files.len(), caption.is_some())),
                 _ => None,
             })
             .expect("the small file for the send queue");
-        assert_eq!(queued, (1, true));
-        assert_eq!(
-            starts(&sent),
-            [
-                (1, 1, "!b".to_owned(), None, false, None),
-                (2, 1, "!b".to_owned(), None, false, None)
-            ]
-        );
+        assert_eq!(queued, (1, 1, true));
+        // Neither big upload starts until the preceding small file is handed to the send queue.
+        assert!(starts(&sent).is_empty());
+        assert_eq!(label(&app, 1), "◌ sending");
+        assert_eq!(label(&app, 2), "◌ sending");
+
+        app.on_matrix(MatrixEvent::FilesSent(1));
+        let sent = commands(&mut receiver);
+        assert_eq!(starts(&sent), [(1, 1, "!b".to_owned(), None, false, None)]);
         assert_eq!(label(&app, 1), "◌ uploading 0%");
+        assert_eq!(label(&app, 2), "◌ sending");
+
+        app.on_matrix(update(1, 1, BigUploadState::Sent));
+        let sent = commands(&mut receiver);
+        assert_eq!(starts(&sent), [(2, 1, "!b".to_owned(), None, false, None)]);
         assert_eq!(label(&app, 2), "◌ uploading 0%");
+    }
+
+    #[test]
+    fn ten_picked_uploads_run_one_at_a_time_in_pick_order() {
+        let (mut app, mut receiver) = connected();
+        let files: Vec<Picked> = (1..=10)
+            .map(|n| big(&format!("photo-{n:02}.jpg")))
+            .collect();
+        app.on_files(files);
+        assert_eq!(app.attachments().len(), 10, "{}", toast(&app));
+        key(&mut app, KeyCode::Enter);
+
+        // Only the very first Picked file starts immediately; the other 9 stay queued.
+        let initial = commands(&mut receiver);
+        assert_eq!(
+            starts(&initial),
+            [(1, 1, "!a".to_owned(), None, false, None)]
+        );
+        for id in 2..=10u64 {
+            assert!(stand_in(&app, id).is_some(), "missing stand-in for {id}");
+        }
+
+        // Finishing each upload starts exactly the next one in pick order.
+        for id in 1..=9u64 {
+            app.on_matrix(update(id, 1, BigUploadState::Sent));
+            let next = commands(&mut receiver);
+            assert_eq!(
+                starts(&next),
+                [(id + 1, 1, "!a".to_owned(), None, false, None)],
+                "upload {} should start right after upload {id}",
+                id + 1
+            );
+        }
+        app.on_matrix(update(10, 1, BigUploadState::Sent));
+        assert!(starts(&commands(&mut receiver)).is_empty());
+        assert!(!app.big_uploads.running());
+    }
+
+    #[test]
+    fn mixed_batches_preserve_exact_pick_order_across_small_and_spilled_files() {
+        let (mut app, mut receiver) = connected();
+        // Order: big("first.mp4"), small("second.txt"), big("third.mp4")
+        app.on_files(vec![
+            big("first.mp4"),
+            small("second.txt"),
+            big("third.mp4"),
+        ]);
+        type_text(&mut app, "story");
+        key(&mut app, KeyCode::Enter);
+
+        // Step 1: only first.mp4 (id=1, with caption) starts; second.txt and third.mp4 wait.
+        let step1 = commands(&mut receiver);
+        assert_eq!(starts(&step1), [(1, 1, "!a".to_owned(), None, true, None)]);
+        assert!(
+            !step1
+                .iter()
+                .any(|cmd| matches!(cmd, MatrixCmd::SendFiles { .. })),
+            "small file picked after big file must not jump ahead"
+        );
+
+        // Step 2: once first.mp4 finishes, second.txt goes through SendFiles while third.mp4 waits.
+        app.on_matrix(update(1, 1, BigUploadState::Sent));
+        let step2 = commands(&mut receiver);
+        let send_id = step2
+            .iter()
+            .find_map(|cmd| match cmd {
+                MatrixCmd::SendFiles {
+                    send,
+                    files,
+                    caption,
+                    ..
+                } => {
+                    assert_eq!(files.len(), 1);
+                    assert!(caption.is_none());
+                    Some(*send)
+                }
+                _ => None,
+            })
+            .expect("second.txt dispatched after first.mp4 finished");
+        assert!(
+            starts(&step2).is_empty(),
+            "third.mp4 must wait for second.txt"
+        );
+
+        // Step 3: once SendFiles confirms second.txt, third.mp4 (id=2) starts.
+        app.on_matrix(MatrixEvent::FilesSent(send_id));
+        let step3 = commands(&mut receiver);
+        assert_eq!(starts(&step3), [(2, 1, "!a".to_owned(), None, false, None)]);
     }
 
     /// A reply goes with the big file when it is the first; text written while it
@@ -875,7 +1399,7 @@ mod tests {
         assert_eq!(toast(&app), "film.mp4: upload cancelled, nothing was sent");
         assert_eq!(
             format!("{:?}", app.big_uploads),
-            "BigUploads { list: [], next: 1 }"
+            "BigUploads { list: [], deferred: [], next: 1 }"
         );
     }
 
@@ -1173,5 +1697,583 @@ mod tests {
         assert_eq!(lines(&shown, "Yesterday"), 1, "{shown}");
         // Both headers, ann's and ours, with the date.
         assert_eq!(shown.matches(" - 16 Dec").count(), 2, "{shown}");
+    }
+
+    /// Discriminates `uploads N1` (Medium): a room-scope deferred in-memory send must keep
+    /// its room scope (bare `MatrixCmd::SendFiles`, NEVER wrapped in `InThread`) even if
+    /// the user opens a thread while the preceding big upload is running; and a thread-scope
+    /// deferred send keeps its original thread even after the user closes the thread.
+    #[test]
+    fn deferred_in_memory_send_keeps_original_scope_when_thread_changes() {
+        let (mut app, mut receiver) = connected();
+        timeline(&mut app, vec![remote("root")]);
+        // 1. Mixed batch in room A's main timeline: big1 -> small1 (deferred).
+        app.on_files(vec![big("video.mp4"), small("photo.png")]);
+        key(&mut app, KeyCode::Enter);
+        let init = commands(&mut receiver);
+        assert_eq!(starts(&init), [(1, 1, "!a".to_owned(), None, false, None)]);
+
+        // User opens a thread on `$root` while video.mp4 is still uploading.
+        app.open_thread(0);
+        assert!(app.thread_open());
+        commands(&mut receiver);
+
+        // video.mp4 finishes -> photo.png MUST dispatch as bare SendFiles (NOT InThread).
+        app.on_matrix(update(1, 1, BigUploadState::Sent));
+        let dispatched = commands(&mut receiver);
+        assert!(
+            dispatched
+                .iter()
+                .any(|cmd| matches!(cmd, MatrixCmd::SendFiles { room_id, .. } if room_id == "!a")),
+            "expected bare SendFiles for room-scope deferred send, got {dispatched:?}"
+        );
+        assert!(
+            !dispatched
+                .iter()
+                .any(|cmd| matches!(cmd, MatrixCmd::InThread { .. })),
+            "room-scope deferred send was wrongly wrapped in InThread: {dispatched:?}"
+        );
+
+        // 2. Reverse case: mixed batch picked INSIDE thread `$root`, then user closes thread.
+        app.on_files(vec![big("thread-vid.mp4"), small("thread-pic.png")]);
+        key(&mut app, KeyCode::Enter);
+        let thread_init = commands(&mut receiver);
+        assert_eq!(
+            starts(&thread_init),
+            [(2, 1, "!a".to_owned(), Some("$root".to_owned()), false, None)]
+        );
+        app.close_thread();
+        assert!(!app.thread_open());
+        commands(&mut receiver);
+
+        app.on_matrix(update(2, 1, BigUploadState::Sent));
+        let thread_dispatched = commands(&mut receiver);
+        assert!(
+            thread_dispatched.iter().any(|cmd| matches!(
+                cmd,
+                MatrixCmd::InThread { root, command }
+                    if root == "$root" && matches!(command.as_ref(), MatrixCmd::SendFiles { .. })
+            )),
+            "thread-scope deferred send lost its original thread: {thread_dispatched:?}"
+        );
+    }
+
+    /// Discriminates `uploads N3`: deferred in-memory files appear as `"◌ waiting"`
+    /// stand-ins, `Del` cancels one without stalling a subsequent `Picked` upload, and a
+    /// deferred voice note survives `sweep()` and restores as a voice note on `FilesNotSent`.
+    #[test]
+    fn deferred_files_show_waiting_stand_ins_cancel_cleanly_and_preserve_voice_metadata() {
+        let today = jiff::civil::date(2026, 12, 16);
+        let (mut app, mut receiver) = connected();
+        app.date_clock = crate::dates::Clock::Fixed(today);
+        app.on_tick();
+        // Part A: big1 -> small1 (deferred) -> big2; verify `"◌ waiting"` stand-in and Del.
+        app.on_files(vec![big("first.mp4"), small("mid.png"), big("last.mp4")]);
+        key(&mut app, KeyCode::Enter);
+        commands(&mut receiver);
+
+        let mid = waiting_stand_in(&app, 1).expect("deferred file should have a stand-in");
+        assert_eq!(mid.sending_label(), "◌ waiting");
+        assert_eq!(mid.date, Some(today));
+        assert!(mid.body.contains("mid.png"), "{}", mid.body);
+
+        // Select the waiting stand-in and press Del -> removed with toast; last.mp4 is
+        // unblocked once first.mp4 settles (never stalls waiting for the cancelled send_id).
+        let mid_idx = app
+            .messages()
+            .iter()
+            .position(|m| m.local.is_some_and(|l| l.waiting && l.id == 1))
+            .unwrap();
+        app.timeline.selected = Some(mid_idx);
+        assert!(app.selected_big_upload_running());
+        app.perform(Action::Delete);
+        assert!(waiting_stand_in(&app, 1).is_none());
+        assert!(toast(&app).contains("upload cancelled"), "{}", toast(&app));
+        // Finishing first.mp4 now starts last.mp4 directly without sending mid.png.
+        app.on_matrix(update(1, 1, BigUploadState::Sent));
+        let after = commands(&mut receiver);
+        assert!(
+            !after
+                .iter()
+                .any(|c| matches!(c, MatrixCmd::SendFiles { .. })),
+            "cancelled deferred file must not be sent"
+        );
+        assert_eq!(starts(&after), [(2, 1, "!a".to_owned(), None, false, None)]);
+        app.on_matrix(update(2, 1, BigUploadState::Sent));
+        commands(&mut receiver);
+
+        // Part B: deferred voice note survives `sweep()` and restores with VoiceNote metadata
+        // intact if the worker later answers `FilesNotSent`.
+        app.on_files(vec![big("lead.mp4")]);
+        let scope = app.attach_scope().unwrap();
+        let voice = crate::app::voice::VoiceNote::from_bytes(
+            b"OggS-fake-voice".to_vec(),
+            std::time::Duration::from_secs(4),
+            vec![100, 400, 700],
+        );
+        app.attach.add_voice(scope, voice, 15);
+        assert_eq!(app.attachments().len(), 2);
+        key(&mut app, KeyCode::Enter);
+        commands(&mut receiver);
+
+        // Voice metadata MUST still be in `attach.voices` after `sweep()`.
+        assert_eq!(
+            app.attach.voices.len(),
+            1,
+            "deferred voice note was dropped by sweep()"
+        );
+        let voice_stand_in = waiting_stand_in(&app, 2).expect("deferred voice stand-in");
+        assert_eq!(voice_stand_in.sending_label(), "◌ waiting");
+        assert!(
+            voice_stand_in.body.starts_with("🎤 "),
+            "{}",
+            voice_stand_in.body
+        );
+
+        // Lead upload finishes -> voice note dispatches via SendFiles -> worker rejects.
+        app.on_matrix(update(3, 1, BigUploadState::Sent));
+        let sent = commands(&mut receiver);
+        let voice_send_id = sent
+            .iter()
+            .find_map(|cmd| match cmd {
+                MatrixCmd::SendFiles { send, files, .. } => {
+                    assert!(
+                        files[0].voice.is_some(),
+                        "voice metadata missing on dispatch"
+                    );
+                    Some(*send)
+                }
+                _ => None,
+            })
+            .expect("deferred voice note dispatched");
+        app.on_matrix(MatrixEvent::FilesNotSent {
+            send: voice_send_id,
+            reason: "offline".to_owned(),
+        });
+        assert_eq!(app.attachments().len(), 1);
+        assert!(
+            app.attach.voice(&app.attachments()[0]).is_some(),
+            "restored voice note lost its VoiceNote metadata"
+        );
+    }
+
+    /// Discriminates `uploads N4`: sending a batch whose tail spilled, followed immediately
+    /// by another small photo in the same scope, defers the later photo behind the spilled
+    /// upload so all 6 files land in exact order `1..6`.
+    #[test]
+    fn later_send_does_not_overtake_earlier_spilled_upload_in_same_scope() {
+        let (mut app, mut receiver) = connected();
+        // Send 1: 3 in-memory photos + 2 spilled photos (4, 5).
+        app.on_files(vec![
+            small("p1.jpg"),
+            small("p2.jpg"),
+            small("p3.jpg"),
+            big("p4.jpg"),
+            big("p5.jpg"),
+        ]);
+        key(&mut app, KeyCode::Enter);
+        let s1 = commands(&mut receiver);
+        let send1 = s1
+            .iter()
+            .find_map(|c| match c {
+                MatrixCmd::SendFiles { send, files, .. } => {
+                    assert_eq!(files.len(), 3);
+                    Some(*send)
+                }
+                _ => None,
+            })
+            .expect("initial 3 small files sent");
+        assert!(starts(&s1).is_empty());
+
+        // Immediately attach and send a 6th small photo while p4 and p5 are still queued.
+        app.on_files(vec![small("p6.jpg")]);
+        key(&mut app, KeyCode::Enter);
+        let s2 = commands(&mut receiver);
+        assert!(
+            !s2.iter().any(|c| matches!(c, MatrixCmd::SendFiles { .. })),
+            "p6.jpg overtook spilled p4/p5: {s2:?}"
+        );
+        assert!(waiting_stand_in(&app, 1).is_some());
+
+        // Settle 1..3 -> p4 starts -> settles -> p5 starts -> settles -> p6 dispatches!
+        app.on_matrix(MatrixEvent::FilesSent(send1));
+        assert_eq!(
+            starts(&commands(&mut receiver)),
+            [(1, 1, "!a".to_owned(), None, false, None)]
+        );
+        app.on_matrix(update(1, 1, BigUploadState::Sent));
+        let after_p4 = commands(&mut receiver);
+        assert_eq!(
+            starts(&after_p4),
+            [(2, 1, "!a".to_owned(), None, false, None)]
+        );
+        assert!(
+            !after_p4
+                .iter()
+                .any(|c| matches!(c, MatrixCmd::SendFiles { .. })),
+            "p6 must wait for p5, not dispatch after p4"
+        );
+        app.on_matrix(update(2, 1, BigUploadState::Sent));
+        let after_p5 = commands(&mut receiver);
+        assert!(
+            after_p5
+                .iter()
+                .any(|c| matches!(c, MatrixCmd::SendFiles { files, .. } if files.len() == 1)),
+            "p6 should dispatch right after p5 finishes: {after_p5:?}"
+        );
+    }
+
+    /// Covers all remaining queue exits (`uploads N7`):
+    /// (a) Del on a `Queued` stand-in;
+    /// (b) `Failed` and room-gone starting the next upload;
+    /// (c) `forget_big_uploads` starting another room's queued upload;
+    /// (d) deferred send dispatched on failure or cancel, and dropped when room is gone;
+    /// (e) deferred send's `FilesNotSent` unblocking the `Picked` file after it.
+    #[test]
+    fn big_upload_queue_exits_unblock_next_uploads_and_deferred_sends() {
+        // (a) Del on a Queued stand-in removes it cleanly without sending Cancel to worker.
+        let (mut app, mut receiver) = connected();
+        app.on_files(vec![big("a1.mp4"), big("a2.mp4"), big("a3.mp4")]);
+        key(&mut app, KeyCode::Enter);
+        commands(&mut receiver);
+        let q2_idx = app
+            .messages()
+            .iter()
+            .position(|m| m.local.is_some_and(|l| !l.waiting && l.id == 2))
+            .unwrap();
+        app.timeline.selected = Some(q2_idx);
+        app.perform(Action::Delete);
+        assert!(cancels(&commands(&mut receiver)).is_empty());
+        assert!(stand_in(&app, 2).is_none());
+        assert!(toast(&app).contains("upload cancelled"));
+        // Finishing a1 starts a3 (skipping deleted a2).
+        app.on_matrix(update(1, 1, BigUploadState::Sent));
+        assert_eq!(
+            starts(&commands(&mut receiver)),
+            [(3, 1, "!a".to_owned(), None, false, None)]
+        );
+        app.on_matrix(update(3, 1, BigUploadState::Sent));
+        commands(&mut receiver);
+
+        // (b) Failed upload starts the next queued upload; room-gone failure drops stand-in
+        //     and starts the next room's upload.
+        app.on_files(vec![big("f1.mp4"), big("f2.mp4")]);
+        key(&mut app, KeyCode::Enter);
+        commands(&mut receiver);
+        app.on_matrix(update(4, 1, BigUploadState::Failed("network".into())));
+        assert_eq!(
+            starts(&commands(&mut receiver)),
+            [(5, 1, "!a".to_owned(), None, false, None)]
+        );
+        // Queue an upload in !b while f2 in !a is active, then remove !a and fail f2.
+        app.show_room(1);
+        commands(&mut receiver);
+        app.on_files(vec![big("b1.mp4")]);
+        key(&mut app, KeyCode::Enter);
+        assert!(starts(&commands(&mut receiver)).is_empty());
+        app.rooms.retain(|r| r.id != "!a");
+        app.on_matrix(update(5, 1, BigUploadState::Failed("gone".into())));
+        assert_eq!(
+            starts(&commands(&mut receiver)),
+            [(6, 1, "!b".to_owned(), None, false, None)]
+        );
+
+        // (c) `forget_big_uploads` on active room starts another room's queued upload.
+        let (mut app, mut receiver) = connected();
+        app.on_files(vec![big("ra.mp4")]);
+        key(&mut app, KeyCode::Enter);
+        commands(&mut receiver);
+        app.show_room(1);
+        commands(&mut receiver);
+        app.on_files(vec![big("rb.mp4")]);
+        key(&mut app, KeyCode::Enter);
+        assert!(starts(&commands(&mut receiver)).is_empty());
+        app.forget_big_uploads("!a");
+        let after_forget = commands(&mut receiver);
+        assert_eq!(cancels(&after_forget), [1]);
+        assert_eq!(
+            starts(&after_forget),
+            [(2, 1, "!b".to_owned(), None, false, None)]
+        );
+
+        // (d) Deferred send dispatched on Failure AND on Cancelled, and dropped when room is gone.
+        let (mut app, mut receiver) = connected();
+        app.on_files(vec![big("d1.mp4"), small("d1-after.txt")]);
+        key(&mut app, KeyCode::Enter);
+        commands(&mut receiver);
+        app.on_matrix(update(1, 1, BigUploadState::Failed("err".into())));
+        assert!(
+            commands(&mut receiver)
+                .iter()
+                .any(|c| matches!(c, MatrixCmd::SendFiles { .. })),
+            "deferred send must dispatch when preceding upload fails"
+        );
+
+        let (mut app, mut receiver) = connected();
+        app.on_files(vec![big("c1.mp4"), small("c1-after.txt")]);
+        key(&mut app, KeyCode::Enter);
+        commands(&mut receiver);
+        app.timeline.selected = Some(0);
+        app.perform(Action::Delete);
+        commands(&mut receiver);
+        app.on_matrix(update(1, 1, BigUploadState::Cancelled { sent: false }));
+        assert!(
+            commands(&mut receiver)
+                .iter()
+                .any(|c| matches!(c, MatrixCmd::SendFiles { .. })),
+            "deferred send must dispatch when preceding upload cancel completes"
+        );
+
+        // Room gone before dispatch: deferred send is dropped (no SendFiles emitted).
+        let (mut app, mut receiver) = connected();
+        app.on_files(vec![big("g1.mp4"), small("g1-after.txt")]);
+        key(&mut app, KeyCode::Enter);
+        commands(&mut receiver);
+        app.rooms.retain(|r| r.id != "!a");
+        app.on_matrix(update(1, 1, BigUploadState::Sent));
+        assert!(
+            !commands(&mut receiver)
+                .iter()
+                .any(|c| matches!(c, MatrixCmd::SendFiles { .. })),
+            "deferred send must be dropped when its room is gone"
+        );
+
+        // (e) Deferred send's `FilesNotSent` still unblocks the `Picked` file queued after it.
+        let (mut app, mut receiver) = connected();
+        app.on_files(vec![big("e1.mp4"), small("e2.txt"), big("e3.mp4")]);
+        key(&mut app, KeyCode::Enter);
+        commands(&mut receiver);
+        app.on_matrix(update(1, 1, BigUploadState::Sent));
+        let send_id = commands(&mut receiver)
+            .iter()
+            .find_map(|c| match c {
+                MatrixCmd::SendFiles { send, .. } => Some(*send),
+                _ => None,
+            })
+            .expect("e2 dispatched");
+        app.on_matrix(MatrixEvent::FilesNotSent {
+            send: send_id,
+            reason: "disk".to_owned(),
+        });
+        assert_eq!(
+            starts(&commands(&mut receiver)),
+            [(2, 1, "!a".to_owned(), None, false, None)],
+            "FilesNotSent on deferred send must unblock subsequent Picked upload"
+        );
+    }
+
+    /// Discriminates `R3-3`: Send 1 = `[V1 (Picked), p2 (in-memory), V3 (Picked)]`, then
+    /// while V1 uploads, Send 2 = `[V4 (Picked)]`. When V1 finishes, p2 dispatches and
+    /// V4 MUST wait for V3 (strictly FIFO per scope) rather than overtaking V3.
+    #[test]
+    fn later_send_picked_upload_does_not_overtake_earlier_send_blocked_picked_upload() {
+        let (mut app, mut receiver) = connected();
+        app.on_files(vec![big("v1.mp4"), small("p2.png"), big("v3.mp4")]);
+        key(&mut app, KeyCode::Enter);
+        let first_starts = starts(&commands(&mut receiver));
+        assert_eq!(first_starts.len(), 1);
+        let v1_id = first_starts[0].0;
+
+        // While V1 uploads, send V4 in the same room.
+        app.on_files(vec![big("v4.mp4")]);
+        key(&mut app, KeyCode::Enter);
+        assert!(starts(&commands(&mut receiver)).is_empty());
+
+        // V1 completes -> p2 dispatches; V3 is waiting on p2, so V4 MUST NOT start yet!
+        app.on_matrix(update(v1_id, 1, BigUploadState::Sent));
+        let after_v1 = commands(&mut receiver);
+        let p2_send = after_v1
+            .iter()
+            .find_map(|c| match c {
+                MatrixCmd::SendFiles { send, .. } => Some(*send),
+                _ => None,
+            })
+            .expect("p2 must dispatch after V1");
+        assert!(
+            starts(&after_v1).is_empty(),
+            "R3-3: V4 must not start while earlier V3 in the same scope waits on p2"
+        );
+
+        // p2 finishes -> V3 starts BEFORE V4!
+        app.on_matrix(MatrixEvent::FilesSent(p2_send));
+        let after_p2 = starts(&commands(&mut receiver));
+        assert_eq!(after_p2.len(), 1);
+        let v3_id = after_p2[0].0;
+        assert_eq!(v3_id, 2, "R3-3: V3 (id=2) must start before V4 (id=3)");
+
+        // V3 finishes -> now V4 starts!
+        app.on_matrix(update(v3_id, 1, BigUploadState::Sent));
+        let after_v3 = starts(&commands(&mut receiver));
+        assert_eq!(after_v3.len(), 1);
+        assert_eq!(after_v3[0].0, 3, "V4 (id=3) starts after V3 finishes");
+    }
+
+    /// Discriminates `R3-4`: while V0 is uploading, Send 2 queues `[V1 (Picked), p2 (in-memory)]`.
+    /// Pressing `Del` on queued V1 must re-point p2 onto V0 (NO `SendFiles` emitted yet!) and
+    /// dispatch p2 only once V0 finishes `Sent`.
+    #[test]
+    fn cancelling_queued_upload_repoints_deferred_followers_to_earlier_running_upload() {
+        let (mut app, mut receiver) = connected();
+        app.on_files(vec![big("v0.mp4")]);
+        key(&mut app, KeyCode::Enter);
+        let v0_id = starts(&commands(&mut receiver))[0].0;
+
+        // Send 2: V1 (queued behind V0) + p2 (deferred after V1).
+        app.on_files(vec![big("v1.mp4"), small("p2.png")]);
+        key(&mut app, KeyCode::Enter);
+        assert!(commands(&mut receiver).is_empty());
+
+        // Select V1's queued stand-in and press Del.
+        let v1_row = app.rooms[0]
+            .messages
+            .iter()
+            .position(|m| {
+                m.local
+                    == Some(crate::model::LocalUpload {
+                        id: 2,
+                        encrypting: false,
+                        waiting: false,
+                    })
+            })
+            .expect("queued V1 stand-in must be visible");
+        app.timeline.selected = Some(v1_row);
+        app.perform(Action::Delete);
+
+        // R3-4: p2 MUST NOT flush ahead of still-active V0!
+        let cmds_after_del = commands(&mut receiver);
+        assert!(
+            !cmds_after_del
+                .iter()
+                .any(|c| matches!(c, MatrixCmd::SendFiles { .. })),
+            "R3-4: cancelling queued V1 must not dispatch p2 ahead of active V0"
+        );
+        assert!(
+            waiting_stand_in(&app, 1).is_some(),
+            "p2 must remain visible as waiting behind V0"
+        );
+
+        // Once V0 finishes Sent, p2 finally dispatches!
+        app.on_matrix(update(v0_id, 1, BigUploadState::Sent));
+        let cmds_after_v0 = commands(&mut receiver);
+        assert!(
+            cmds_after_v0
+                .iter()
+                .any(|c| matches!(c, MatrixCmd::SendFiles { .. })),
+            "p2 must dispatch once earlier running V0 finishes"
+        );
+    }
+
+    /// Discriminates `R3-9` (`attach.rs:347`): `attach_files` includes deferred in-memory
+    /// upload bytes (`pending_browser_bytes()`) in the 32 MiB browser cap, refusing a new
+    /// 18 MiB attachment while an 18 MiB deferred file is waiting behind a running big upload.
+    #[test]
+    fn browser_attach_files_counts_deferred_in_memory_bytes_against_pending_cap() {
+        let (mut app, mut receiver) = connected();
+        app.set_platform(crate::platform::Platform::Browser);
+
+        // Send `[big1 (Picked), small1 (18 MiB in-memory)]` -> `small1` sits in deferred.
+        let eighteen_mib: std::sync::Arc<[u8]> = vec![0x42u8; 18 * 1024 * 1024].into();
+        app.on_files(vec![
+            big("big1.mp4"),
+            Picked::Read(Source::Bytes {
+                name: "deferred18.bin".to_owned(),
+                mime: String::new(),
+                data: std::sync::Arc::clone(&eighteen_mib),
+                video: None,
+                small: None,
+            }),
+        ]);
+        key(&mut app, KeyCode::Enter);
+        let big1_id = starts(&commands(&mut receiver))[0].0;
+        assert_eq!(app.pending_browser_bytes(), 18 * 1024 * 1024);
+
+        // Composer has 0 pending bytes, yet attaching another 18 MiB exceeds 32 MiB because
+        // `attach_files` accounts for `pending_browser_bytes()` (which includes deferred).
+        app.on_files(vec![Picked::Read(Source::Bytes {
+            name: "second18.bin".to_owned(),
+            mime: String::new(),
+            data: std::sync::Arc::clone(&eighteen_mib),
+            video: None,
+            small: None,
+        })]);
+        assert_eq!(
+            app.pending_browser_bytes(),
+            18 * 1024 * 1024,
+            "second 18 MiB file must be refused while 18 MiB is deferred (18+18 > 32 MiB)"
+        );
+        assert!(
+            toast(&app).contains("Too many files waiting in memory"),
+            "expected memory-limit toast, got {:?}",
+            toast(&app)
+        );
+
+        // Once big1 finishes and the deferred send settles, the 18 MiB file attaches cleanly.
+        app.on_matrix(update(big1_id, 1, BigUploadState::Sent));
+        let send_id = commands(&mut receiver)
+            .iter()
+            .find_map(|c| match c {
+                MatrixCmd::SendFiles { send, .. } => Some(*send),
+                _ => None,
+            })
+            .expect("deferred18 dispatched");
+        app.on_matrix(MatrixEvent::FilesSent(send_id));
+        assert_eq!(app.pending_browser_bytes(), 0);
+        app.on_files(vec![Picked::Read(Source::Bytes {
+            name: "second18.bin".to_owned(),
+            mime: String::new(),
+            data: eighteen_mib,
+            video: None,
+            small: None,
+        })]);
+        assert_eq!(app.pending_browser_bytes(), 18 * 1024 * 1024);
+    }
+
+    /// A later send's big upload in the same room waits behind an earlier send's deferred
+    /// in-memory run until that deferred send settles (`FilesSent` or `FilesNotSent`),
+    /// preserving message order across separate sends.
+    #[test]
+    fn later_send_picked_upload_waits_for_earlier_send_deferred_in_memory_run() {
+        for settle_ok in [true, false] {
+            let (mut app, mut receiver) = connected();
+            // Send 1: V1 (spilled) + p2 (in-memory, deferred behind V1).
+            app.on_files(vec![big("v1.mp4"), small("p2.png")]);
+            key(&mut app, KeyCode::Enter);
+            let first_starts = starts(&commands(&mut receiver));
+            assert_eq!(first_starts.len(), 1);
+            let v1_id = first_starts[0].0;
+
+            // Send 2 while V1 uploads: V4 (spilled) must chain behind deferred p2.
+            app.on_files(vec![big("v4.mp4")]);
+            key(&mut app, KeyCode::Enter);
+            assert!(starts(&commands(&mut receiver)).is_empty());
+
+            // V1 finishes -> p2 dispatches as SendFiles, and V4 MUST NOT start yet.
+            app.on_matrix(update(v1_id, 1, BigUploadState::Sent));
+            let after_v1 = commands(&mut receiver);
+            let p2_send = after_v1
+                .iter()
+                .find_map(|c| match c {
+                    MatrixCmd::SendFiles { send, .. } => Some(*send),
+                    _ => None,
+                })
+                .expect("deferred p2 must dispatch when V1 finishes");
+            assert!(
+                starts(&after_v1).is_empty(),
+                "V4 must wait until deferred p2 settles before starting"
+            );
+
+            // Once p2 settles (either sent or failed), V4 starts.
+            if settle_ok {
+                app.on_matrix(MatrixEvent::FilesSent(p2_send));
+            } else {
+                app.on_matrix(MatrixEvent::FilesNotSent {
+                    send: p2_send,
+                    reason: "offline".to_owned(),
+                });
+            }
+            let after_p2 = starts(&commands(&mut receiver));
+            assert_eq!(after_p2.len(), 1, "V4 must start once deferred p2 settles");
+            assert_eq!(after_p2[0].0, 2);
+        }
     }
 }

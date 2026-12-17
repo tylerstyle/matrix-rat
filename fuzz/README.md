@@ -53,7 +53,7 @@ and `-rss_limit_mb=2048` bounds the rest.
 | `rich_plain` | a plain body, its addresses made links | text |
 | `text` | `sanitize`, `wrap`, `truncate`, `split_at_width`, `first_line`; widths against ratatui's | text |
 | `format` | what is typed, made into a message (Markdown, commands, marks), the HTML read back | text, marks after NUL bytes |
-| `images` | a picture's header for the browser, then decoded for a message, an emoji, the viewer or an avatar | selector byte, file |
+| `images` | a picture's header for the browser (pictures & avatars, APNG/AVIF sequences), then decoded for a message, an emoji, the viewer or an avatar | selector byte, file |
 | `highlight` | a code block in one of 64 languages: its text unchanged | language byte, code |
 | `syntax_pack` | the browser's syntax pack | bytes |
 | `addresses` | room, user and event addresses, `geo:`, `mxc://`, preview addresses | text |
@@ -62,6 +62,7 @@ and `-rss_limit_mb=2048` bounds the rest.
 | `keys` | a key in the `[keys]` config | text |
 | `edit_marks` | the mentions and emoji an edit starts with | HTML |
 | `osc11` | the terminal's replies at start | bytes |
+| `webm_opus` | differential check of streaming `WebmOpusStream` vs whole-slice `remux_bounded` / salvage across arbitrary chunk splits | split header, WebM bytes |
 
 `corpus/<target>/` holds the seeds (taken from the unit tests); `regressions/<target>/`
 what was found. A new target needs its function in `engine/src/fuzzing.rs` (and its line

@@ -75,6 +75,21 @@ impl App {
         }
     }
 
+    /// Whether an avatar picker modal (own profile or room picture) is open and idle so
+    /// the next chosen picture belongs to an avatar field (which requires `Source::Bytes`
+    /// rather than spilling to `Source::Picked`).
+    pub fn picking_avatar(&self) -> bool {
+        matches!(
+            &self.modal,
+            Some(Modal::OwnProfile(form)) if form.busy.is_none()
+        ) || matches!(
+            &self.modal,
+            Some(Modal::RoomInfo(info))
+                if info.busy.is_none()
+                    && matches!(info.setting_view, Some(SettingSubview::Picture { .. }))
+        )
+    }
+
     /// The most one file the browser sends, on a phone or tablet as on a computer:
     /// [`crate::files::BROWSER_SEND_LIMIT`] (100 MiB), or the server's limit where that is
     /// smaller. The shell reads no larger file, and none larger than
@@ -531,8 +546,19 @@ mod tests {
             "later.mp4 is too large: 102 MB, the server takes up to 50 MB"
         );
         // A server that takes more than the browser sends: the browser's limit holds.
+        // Because big uploads run one at a time (`H3-1`), `later.mp4` queues until
+        // `film.mp4` completes and then starts immediately.
         app.attach.limit = Some(4 * LARGE_FILE);
         key(&mut app, KeyCode::Enter);
+        assert!(app.attachments().is_empty());
+        assert_eq!(started(&commands(&mut receiver)), 0);
+        app.on_matrix(crate::matrix::MatrixEvent::BigUpload(
+            crate::matrix::BigUploadUpdate {
+                upload: 1,
+                attempt: 1,
+                state: crate::matrix::BigUploadState::Sent,
+            },
+        ));
         assert_eq!(started(&commands(&mut receiver)), 1, "{}", toast(&app));
     }
 
@@ -979,5 +1005,38 @@ mod tests {
             own_profile(&mut app).avatar_file,
             Some(Source::Path(PathBuf::from(&face)))
         );
+    }
+
+    #[test]
+    fn picking_avatar_agrees_with_on_files_destination_across_modals() {
+        let (mut app, _receiver) = connected(Platform::Browser);
+        // Plain chat -> composer, not avatar.
+        assert!(!app.picking_avatar());
+
+        // Idle OwnProfile -> avatar.
+        own_profile(&mut app);
+        assert!(app.picking_avatar());
+        // Busy OwnProfile -> not accepting avatar picks.
+        own_profile(&mut app).busy = Some("Saving…");
+        assert!(!app.picking_avatar());
+        app.modal = None;
+
+        // RoomInfo on main overview -> not avatar.
+        let info = InfoPopup::new("!a", "Alpha", RoomKind::Room);
+        app.modal = Some(Modal::RoomInfo(Box::new(info)));
+        assert!(!app.picking_avatar());
+        app.modal = None;
+
+        // RoomInfo on Picture subview (idle) -> avatar.
+        picture_view(&mut app);
+        assert!(app.picking_avatar());
+        // Verify on_files routes a valid image into the room picture field (not composer).
+        let img = png(8, 8);
+        app.on_files(vec![bytes("room.png", &img)]);
+        assert!(app.attachments().is_empty());
+
+        // RoomInfo on Picture subview while busy -> not accepting picks.
+        picture_view(&mut app).busy = Some("Uploading…");
+        assert!(!app.picking_avatar());
     }
 }

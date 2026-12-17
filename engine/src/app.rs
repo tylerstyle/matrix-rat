@@ -201,12 +201,24 @@ pub enum OsRequest {
     ApplyUpdate,
     /// The browser's: decode compressed message image bytes off wasm linear memory via
     /// `createImageBitmap`, scaled to fit `target`; answered with
-    /// [`App::on_browser_image_decoded`]. The terminal never gets it.
+    /// [`App::on_browser_image_decoded`]. `original` carries the header-parsed dimensions
+    /// so browsers lacking `ImageBitmapOptions` resize support (Safari < 17) can enforce a
+    /// safe unresized pixel cap before decoding. The terminal never gets it.
     DecodeImage {
         id: u64,
         bytes: Vec<u8>,
         mime: &'static str,
+        original: (u32, u32),
         target: (u32, u32),
+    },
+    /// The browser's: decode and downscale an oversized (`> 512×512`) fallback avatar off
+    /// wasm linear memory via `createImageBitmap` + offscreen `<canvas>`; answered with
+    /// [`App::on_browser_avatar_scaled`]. The terminal never gets it.
+    DownscaleAvatar {
+        id: u64,
+        bytes: Vec<u8>,
+        mime: &'static str,
+        original: (u32, u32),
     },
     /// The browser's: sample a small RGBA buffer (`max` ceiling) from a decoded
     /// `ImageBitmap` for half-block rendering; answered with [`App::on_browser_image_rgba`].
@@ -367,6 +379,7 @@ impl std::fmt::Debug for OsRequest {
                 id,
                 bytes,
                 mime,
+                original,
                 target,
             } => {
                 return f
@@ -374,7 +387,22 @@ impl std::fmt::Debug for OsRequest {
                     .field("id", id)
                     .field("bytes_len", &bytes.len())
                     .field("mime", mime)
+                    .field("original", original)
                     .field("target", target)
+                    .finish();
+            }
+            Self::DownscaleAvatar {
+                id,
+                bytes,
+                mime,
+                original,
+            } => {
+                return f
+                    .debug_struct("DownscaleAvatar")
+                    .field("id", id)
+                    .field("bytes_len", &bytes.len())
+                    .field("mime", mime)
+                    .field("original", original)
                     .finish();
             }
             Self::SampleBitmapRgba { id, max } => {
@@ -1935,10 +1963,22 @@ impl App {
         self.images.has_avatar(id)
     }
 
-    /// PNG-encoded bytes for an active browser avatar `id` from [`Self::avatar_placements`],
-    /// or `None` if evicted or unknown.
-    pub fn avatar_png(&self, id: u64) -> Option<Vec<u8>> {
-        self.images.avatar_png(id)
+    /// Compressed image bytes and verified MIME type for an active browser avatar `id`
+    /// from [`Self::avatar_placements`], or `None` if evicted or unknown. Zero-copy: the
+    /// browser's `<img>` layer creates a `Blob` URL directly without PNG re-encoding.
+    pub fn avatar_bytes(&self, id: u64) -> Option<(&[u8], &'static str)> {
+        self.images.avatar_bytes(id)
+    }
+
+    /// Outcome of [`OsRequest::DownscaleAvatar`] from the browser shell.
+    pub fn on_browser_avatar_scaled(
+        &mut self,
+        id: u64,
+        result: Result<(Vec<u8>, &'static str), crate::images::AvatarScaleError>,
+    ) {
+        if self.images.on_browser_avatar_scaled(id, result) {
+            self.dirty = true;
+        }
     }
 
     /// The browser shell failed to create or load an avatar image for `id`: drop it from
@@ -1953,6 +1993,17 @@ impl App {
     /// any retry backoff from earlier failures.
     pub fn on_browser_avatar_succeeded(&mut self, id: u64) {
         self.images.on_browser_avatar_succeeded(id);
+    }
+
+    /// Next retry deadline for a failed browser avatar `id`, if it is currently backed off.
+    pub fn avatar_retry_at(&self, id: u64) -> Option<crate::time::Instant> {
+        self.images.avatar_retry_at(id)
+    }
+
+    /// Whether `id` still corresponds to an active, non-evicted, non-superseded
+    /// [`OsRequest::DownscaleAvatar`] job (`images N1`).
+    pub fn has_pending_avatar_rescale(&self, id: u64) -> bool {
+        self.images.has_pending_avatar_rescale(id)
     }
 
     /// Updates measured browser cell size, device pixel ratio, and viewport CSS pixel
@@ -2291,6 +2342,7 @@ impl App {
                 | OsRequest::EstimateStorage { .. }
                 | OsRequest::ApplyUpdate
                 | OsRequest::DecodeImage { .. }
+                | OsRequest::DownscaleAvatar { .. }
                 | OsRequest::SampleBitmapRgba { .. }
                 | OsRequest::ReleaseImages(_)
                 | OsRequest::UnlockAudio { .. }
@@ -3465,6 +3517,7 @@ impl App {
         let opened_id = self.rooms[index].id.clone();
         self.clear_room_notice_cooldown(&opened_id);
         self.sidebar.filter.clear();
+        self.evict_inactive_room_messages();
         self.request_members_for_open_room();
     }
 
@@ -3550,6 +3603,7 @@ impl App {
         self.repaint = true;
         // A replaced room kept in the list while it was open is left now.
         self.hide_left_replaced();
+        self.evict_inactive_room_messages();
     }
 
     fn open_room(&mut self, index: usize) {
@@ -3988,6 +4042,48 @@ impl App {
     }
 
     const MAX_ROOM_HISTORY: usize = 32;
+    /// Maximum number of rooms whose `Room::messages` vectors stay populated in browser
+    /// memory (matching the worker's `KEEP_TIMELINES = 3` on wasm32). Native terminals
+    /// retain room messages across switches so reopening a room shows its cached lines
+    /// immediately while the worker refreshes (`H3-6`).
+    const BROWSER_KEPT_ROOM_MESSAGES: usize = 3;
+
+    /// Evicts cached `Room::messages` from least-recently-visited inactive rooms in the
+    /// browser when connected to a live worker (never on native terminals or in demo
+    /// mode), keeping the currently open room and the most recently visited rooms up to
+    /// [`Self::BROWSER_KEPT_ROOM_MESSAGES`]. Inactive rooms left mid-upload drop their
+    /// regular timeline messages and retain only active outgoing upload messages (`H3-5`).
+    fn evict_inactive_room_messages(&mut self) {
+        if !self.platform.is_browser() || self.matrix.is_none() {
+            return;
+        }
+        let limit = Self::BROWSER_KEPT_ROOM_MESSAGES;
+        let mut keep = std::collections::HashSet::with_capacity(limit);
+        if let Some(open) = self.open_index()
+            && let Some(room) = self.rooms.get(open)
+        {
+            keep.insert(room.id.clone());
+        }
+        for id in self.room_history.iter().rev() {
+            if keep.len() >= limit {
+                break;
+            }
+            if self.rooms.iter().any(|room| room.id == *id) {
+                keep.insert(id.clone());
+            }
+        }
+        for room in &mut self.rooms {
+            if room.messages.is_empty() || keep.contains(&room.id) {
+                continue;
+            }
+            room.messages.retain(|m| {
+                m.state == SendState::Sending
+                    && m.local.is_none()
+                    && (m.upload.is_some() || m.file.is_some() || m.image.is_some())
+            });
+            room.messages.shrink_to_fit();
+        }
+    }
 
     /// Records `room_id` at the back of the visited-room history, deduplicated and capped.
     pub(super) fn record_room_history(&mut self, room_id: String) {
@@ -6099,6 +6195,14 @@ impl App {
                     .on_image_bytes(&key, full, bytes, mime, original, target);
             }
             MatrixEvent::Avatar { url, result } => self.images.on_avatar(&url, result),
+            MatrixEvent::AvatarBytes {
+                url,
+                bytes,
+                mime,
+                original,
+            } => {
+                self.images.on_avatar_bytes(&url, bytes, mime, original);
+            }
             MatrixEvent::EmotePicture { url, result } => self.images.on_emote(&url, result),
             MatrixEvent::LinkPreview { url, result } => self.on_link_preview(&url, result),
             MatrixEvent::Spaces(_) if self.logged_out => {}
@@ -14611,12 +14715,10 @@ mod tests {
         };
         let scope = ("!hidden-room:example.org".to_owned(), None);
         let caption = crate::format::parse("my private draft about the garden");
-        app.start_big_uploads(
-            &scope,
-            &[film.clone(), film],
-            Some(caption),
-            Some("$launch".into()),
-        );
+        app.queue_big_upload(&scope, &film, Some(caption), Some("$launch".into()), None);
+        app.queue_big_upload(&scope, &film, None, None, None);
+        app.pump_big_uploads();
+        app.show_big_uploads();
         app.on_big_upload(crate::matrix::BigUploadUpdate {
             upload: 2,
             attempt: 1,
@@ -15438,6 +15540,125 @@ mod tests {
             .expect("LastRoom in palette");
         assert!(entry_some.enabled);
         assert_eq!(entry_some.hint.as_deref(), Some("Alt-P"));
+    }
+
+    #[test]
+    fn browser_evicts_inactive_room_messages_beyond_lru_cap() {
+        let mut app = App::demo();
+        let (handle, _commands) = MatrixHandle::for_test();
+        app.matrix = Some(handle);
+        app.platform = crate::platform::Platform::Browser;
+        let msg = |i: usize| {
+            vec![Message {
+                id: format!("m{i}"),
+                sender: "alice".to_owned(),
+                body: format!("msg {i}"),
+                ..Message::default()
+            }]
+        };
+        app.rooms = (0..6)
+            .map(|i| {
+                Room::new(
+                    &format!("!r{i}:example.org"),
+                    &format!("R{i}"),
+                    RoomKind::Room,
+                )
+            })
+            .collect();
+        app.active = 0;
+        app.rooms[0].messages = msg(0);
+
+        // Visit 0 -> 1 -> 2 -> 3 -> 4 -> 5 sequentially, populating each room's timeline
+        // as it opens (matching real `MatrixEvent::Timeline` delivery).
+        for idx in 1..6 {
+            app.open_room(idx);
+            app.rooms[idx].messages = msg(idx);
+            if idx == 1 {
+                // Give room 1 an active in-flight upload so it must be spared while sending.
+                app.rooms[1].messages.push(Message {
+                    id: "u1".to_owned(),
+                    sender: "me".to_owned(),
+                    state: SendState::Sending,
+                    upload: Some((50, 100)),
+                    ..Message::default()
+                });
+            }
+        }
+
+        // Open room (5) + two most recent (4, 3) stay populated; room 1 drops regular
+        // messages and keeps ONLY its active upload message (`H3-5`); rooms 0 and 2 were
+        // evicted and shrunk to capacity 0.
+        assert!(app.rooms[0].messages.is_empty());
+        assert_eq!(app.rooms[0].messages.capacity(), 0);
+        assert_eq!(
+            app.rooms[1]
+                .messages
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["u1"]
+        );
+        assert!(app.rooms[2].messages.is_empty());
+        assert_eq!(app.rooms[2].messages.capacity(), 0);
+        assert!(!app.rooms[3].messages.is_empty());
+        assert!(!app.rooms[4].messages.is_empty());
+        assert!(!app.rooms[5].messages.is_empty());
+
+        // `close_chat` runs eviction too (leaving 3 most recent in history populated).
+        app.rooms[0].messages = msg(0);
+        app.close_chat();
+        assert!(app.rooms[0].messages.is_empty());
+        assert!(!app.rooms[5].messages.is_empty());
+        assert!(!app.rooms[4].messages.is_empty());
+        assert!(!app.rooms[3].messages.is_empty());
+
+        // Jumping to another room via `switch_room_state` also evicts past the cap.
+        app.switch_room_state(0, true);
+        app.rooms[0].messages = msg(0);
+        // Active is 0, history tail is 5, 4, 3 -> keep {0, 5, 4}; room 3 gets evicted.
+        assert!(!app.rooms[0].messages.is_empty());
+        assert!(!app.rooms[5].messages.is_empty());
+        assert!(!app.rooms[4].messages.is_empty());
+        assert!(app.rooms[3].messages.is_empty());
+
+        // Native terminals do NOT evict inactive room messages (`H3-6`).
+        let mut native = App::demo();
+        let (nh, _nc) = MatrixHandle::for_test();
+        native.matrix = Some(nh);
+        native.platform = crate::platform::Platform::Terminal;
+        native.rooms = (0..8)
+            .map(|i| {
+                Room::new(
+                    &format!("!n{i}:example.org"),
+                    &format!("N{i}"),
+                    RoomKind::Room,
+                )
+            })
+            .collect();
+        native.active = 0;
+        native.rooms[0].messages = msg(0);
+        for idx in 1..8 {
+            native.open_room(idx);
+            native.rooms[idx].messages = msg(idx);
+        }
+        for idx in 0..8 {
+            assert!(
+                !native.rooms[idx].messages.is_empty(),
+                "terminal should retain cached room {idx}"
+            );
+        }
+
+        // Demo mode (`matrix.is_none()`) never evicts inactive rooms.
+        let mut demo = App::demo();
+        demo.platform = crate::platform::Platform::Browser;
+        let initial_non_empty: Vec<bool> =
+            demo.rooms.iter().map(|r| !r.messages.is_empty()).collect();
+        for idx in 0..demo.rooms.len() {
+            demo.open_room(idx);
+        }
+        let after_non_empty: Vec<bool> =
+            demo.rooms.iter().map(|r| !r.messages.is_empty()).collect();
+        assert_eq!(initial_non_empty, after_non_empty);
     }
 
     #[test]

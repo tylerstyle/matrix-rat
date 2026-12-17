@@ -23,6 +23,7 @@ mod keywords;
 mod left;
 mod manage;
 mod media;
+pub(crate) use media::BUSY_DOWNLOAD;
 // The browser's media store; built natively for its tests.
 #[cfg(any(target_family = "wasm", test))]
 mod media_store;
@@ -1274,6 +1275,15 @@ pub enum MatrixEvent {
         url: String,
         result: Result<crate::images::Decoded, String>,
     },
+    /// Outcome of [`MatrixCmd::FetchAvatar`] on the browser: header-verified compressed
+    /// bytes handed straight to the browser's native `<img>` / `createImageBitmap`
+    /// decoder so no Rust image pixel decoder ever runs on untrusted avatars in wasm.
+    AvatarBytes {
+        url: String,
+        bytes: Vec<u8>,
+        mime: &'static str,
+        original: (u32, u32),
+    },
     /// Outcome of [`MatrixCmd::FetchEmotePicture`].
     EmotePicture {
         url: String,
@@ -1609,6 +1619,19 @@ impl MatrixEvent {
                 ],
             ),
             Self::Avatar { result, .. } => ("Avatar", vec![ok(result.is_ok())]),
+            Self::AvatarBytes {
+                bytes,
+                mime,
+                original,
+                ..
+            } => (
+                "AvatarBytes",
+                vec![
+                    Some(format!("bytes_len: {}", bytes.len())),
+                    Some(format!("mime: {mime}")),
+                    Some(format!("original: {}x{}", original.0, original.1)),
+                ],
+            ),
             Self::EmotePicture { result, .. } => ("EmotePicture", vec![ok(result.is_ok())]),
             Self::LinkPreview { result, .. } => (
                 "LinkPreview",
@@ -5122,6 +5145,21 @@ mod tests {
             shown.contains("upload: 4, attempt: 2, state: Cancelled(sent: true)"),
             "{shown}"
         );
+        // Browser avatar bytes: length, mime, and dimensions only — never URL or raw bytes.
+        let event = MatrixEvent::AvatarBytes {
+            url: "mxc://private.example.org/secret-avatar".into(),
+            bytes: b"SECRET_AVATAR_PAYLOAD".to_vec(),
+            mime: "image/jpeg",
+            original: (96, 96),
+        };
+        let shown = format!("{event:?} {}", event.describe());
+        assert!(shown.contains("AvatarBytes"), "{shown}");
+        assert!(shown.contains("bytes_len: 21"), "{shown}");
+        assert!(shown.contains("image/jpeg"), "{shown}");
+        assert!(shown.contains("96x96"), "{shown}");
+        assert!(!shown.contains("private"), "{shown}");
+        assert!(!shown.contains("secret-avatar"), "{shown}");
+        assert!(!shown.contains("SECRET_AVATAR"), "{shown}");
         // A sound to transcribe: its number, and no reason as anything worded it.
         let event = MatrixEvent::SpeechFetched {
             id: 3,

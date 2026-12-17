@@ -229,8 +229,9 @@ pub fn bench_sidebar_scroll() -> usize {
     })
 }
 
-/// Decodes and delivers all prepared avatars through the real single-thread browser avatar
-/// path (`yield_turn` + `decode_avatar` + `MatrixEvent::Avatar` + `Shell::draw`).
+/// Header-verifies and delivers all prepared avatars through the real browser-native
+/// avatar path (`yield_turn` + `check_avatar_header` + `MatrixEvent::AvatarBytes` +
+/// `Shell::draw`, zero Rust pixel decoding).
 #[wasm_bindgen]
 pub async fn bench_decode_avatars() -> String {
     let Some(shell) = shell_rc() else {
@@ -245,11 +246,14 @@ pub async fn bench_decode_avatars() -> String {
     for (url, bytes) in urls.iter().zip(payloads.iter()) {
         bench_pictures::yield_turn().await;
         let t0 = now_ms();
-        let decoded = bench_pictures::decode_avatar_thumb(bytes);
+        let checked = bench_pictures::check_avatar_header(bytes);
         let t1 = now_ms();
         decode_ms.push(t1 - t0);
-        if let Ok(decoded) = decoded {
-            shell.with_app_mut(|app| bench_pictures::deliver_avatar(app, url, decoded));
+        if let Ok((mime, original)) = checked {
+            let owned = bytes.clone();
+            shell.with_app_mut(|app| {
+                bench_pictures::deliver_avatar_bytes(app, url, owned, mime, original)
+            });
             shell.kick_frame();
         }
     }
