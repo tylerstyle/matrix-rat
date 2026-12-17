@@ -11379,14 +11379,17 @@ mod tests {
             5
         );
 
-        // Del twice on one: deleted again, its text back once.
+        // Del twice on one (its text, back, changed meanwhile): deleted again, its text
+        // back once. Not again above what it became.
         let (mut app, _terminal, mut commands) = connected();
         app.on_matrix(timeline(&app, vec![unsent("6", "the words I wrote")]));
         drain(&mut commands);
         app.timeline.selected = Some(0);
         app.perform(Action::Delete);
-        app.perform(Action::Delete);
         assert_eq!(app.composer.text(), "the words I wrote");
+        app.composer.set_text("the words I wrote, and more");
+        app.perform(Action::Delete);
+        assert_eq!(app.composer.text(), "the words I wrote, and more");
         assert_eq!(
             drain(&mut commands),
             ["Redact(!a)", "SaveDraft(!a, 17 bytes)", "Redact(!a)"]
