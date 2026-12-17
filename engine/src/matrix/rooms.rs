@@ -4596,7 +4596,16 @@ where
             }
             let flush_snapshot = should_flush.then(|| due.take_emitted(now));
             let mut emit_after = Vec::new();
-            if let Some((prev, _, _)) = deferred_emit.take() {
+            // A newer answer releases the one deferred before it (answers keep their
+            // order); a plain flush (NudgeSync, refocus) releases it only once its page's
+            // diffs are in, else it waits for them or its backstop as before.
+            let release_prev = match &ctl {
+                ForwardCtl::FlushAndEmit { .. } => true,
+                ForwardCtl::FlushNow => deferred_emit.as_ref().is_some_and(|(_, fence, _)| {
+                    closed || first_event(items) != fence.before_first_event
+                }),
+            };
+            if release_prev && let Some((prev, _, _)) = deferred_emit.take() {
                 emit_after.push(prev);
             }
             match ctl {
@@ -6423,9 +6432,149 @@ mod tests {
         ));
     }
 
+    /// On exit the forwarder sends the answer it deferred, then every answer still queued
+    /// in `ctl`, in that order, and takes no more.
+    #[tokio::test]
+    async fn drain_ctl_on_exit_sends_the_deferred_answer_then_every_queued_one_in_order() {
+        use tokio::sync::mpsc::unbounded_channel;
+
+        let (ctl_tx, mut ctl_rx) = unbounded_channel();
+        let (events_tx, mut events_rx) = crate::matrix::matrix_event_channel();
+        let paginated = |generation| crate::matrix::MatrixEvent::Paginated {
+            generation,
+            reached_start: false,
+        };
+        for generation in [2, 3] {
+            ctl_tx
+                .send(super::ForwardCtl::FlushAndEmit {
+                    event: paginated(generation),
+                    wait_for_diff: None,
+                })
+                .unwrap();
+        }
+        ctl_tx.send(super::ForwardCtl::FlushNow).unwrap();
+        let mut deferred = Some((
+            paginated(1),
+            super::PageEffectFence {
+                before_first_event: None,
+            },
+            crate::time::Instant::now(),
+        ));
+        super::drain_ctl_on_exit(&mut ctl_rx, &mut deferred, &events_tx);
+
+        assert!(deferred.is_none());
+        let mut sent = Vec::new();
+        while let Ok(event) = events_rx.try_recv() {
+            match event {
+                crate::matrix::MatrixEvent::Paginated { generation, .. } => sent.push(generation),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(sent, vec![1, 2, 3]);
+        assert!(
+            ctl_tx.send(super::ForwardCtl::FlushNow).is_err(),
+            "nothing more is taken once the forwarder is gone"
+        );
+    }
+
+    /// A plain flush (`NudgeSync`, a browser refocus) keeps a live page's deferred
+    /// answer until that page's diffs are in: it never comes before them.
+    #[tokio::test]
+    async fn a_plain_flush_never_releases_a_page_answer_before_the_pages_diffs() {
+        use futures::stream;
+        use matrix_sdk_ui::eyeball_im::{Vector, VectorDiff};
+        use tokio::sync::mpsc::unbounded_channel;
+        use tokio::sync::watch;
+
+        let (diff_tx, diff_rx) = unbounded_channel::<Vec<VectorDiff<TestForwardItem>>>();
+        let (ctl_tx, ctl_rx) = unbounded_channel();
+        let (events_tx, mut events_rx) = crate::matrix::matrix_event_channel();
+        let (_ignored_tx, ignored_rx) = watch::channel(0u64);
+        let (_own_tx, own_rx) = watch::channel(0u64);
+        let mut initial_items = Vector::new();
+        initial_items.push_back(TestForwardItem::Event("$e5".to_owned()));
+        let _forwarder = tokio::spawn(async move {
+            let changes =
+                stream::unfold(
+                    diff_rx,
+                    |mut rx| async move { rx.recv().await.map(|v| (v, rx)) },
+                );
+            super::run_forward_loop(
+                TestForwardHooks::new(9),
+                "!r:example.org".to_owned(),
+                events_tx,
+                initial_items,
+                changes,
+                stream::pending::<Vec<String>>(),
+                Some(Vec::<String>::new()),
+                || async { None },
+                ignored_rx,
+                own_rx,
+                None::<stream::Pending<()>>,
+                None,
+                ctl_rx,
+                Duration::from_secs(2),
+            )
+            .await;
+        });
+        let _pins = tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        ctl_tx
+            .send(super::ForwardCtl::FlushAndEmit {
+                event: crate::matrix::MatrixEvent::Paginated {
+                    generation: 9,
+                    reached_start: false,
+                },
+                wait_for_diff: Some(super::PageEffectFence {
+                    before_first_event: Some("$e5".to_owned()),
+                }),
+            })
+            .unwrap();
+        ctl_tx.send(super::ForwardCtl::FlushNow).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        while let Ok(event) = events_rx.try_recv() {
+            assert!(
+                !matches!(event, crate::matrix::MatrixEvent::Paginated { .. }),
+                "a plain flush must not release the page's answer early"
+            );
+        }
+
+        diff_tx
+            .send(vec![VectorDiff::PushFront {
+                value: TestForwardItem::Event("$e4".to_owned()),
+            }])
+            .unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(
+                first,
+                crate::matrix::MatrixEvent::Timeline { ref messages, .. }
+                    if messages.first().map(|m| m.id.as_str()) == Some("$e4")
+            ),
+            "the page's Timeline comes first, got {first:?}"
+        );
+        assert!(matches!(
+            second,
+            crate::matrix::MatrixEvent::Paginated { generation: 9, .. }
+        ));
+    }
+
     /// A `ForwardCtl::FlushAndEmit` still queued in `ctl` when the forwarder exits (on
     /// room-leave racing a diff in the same tick, or on a watch channel closing) is
-    /// drained and emitted so `loading_older` never wedges.
+    /// drained and emitted so `loading_older` never wedges. (The two `select!` arms race
+    /// here, so this alone catches a missing drain only some of the time; the drain itself
+    /// is tested deterministically in
+    /// `drain_ctl_on_exit_sends_the_deferred_answer_then_every_queued_one_in_order`.)
     #[tokio::test]
     async fn queued_ctl_flush_and_emit_drains_on_every_forward_exit() {
         use futures::stream;
