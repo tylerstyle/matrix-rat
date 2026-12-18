@@ -162,6 +162,9 @@ const LATEST_ROOMS: usize = 500;
 const ROOMS_SETTLE: std::time::Duration = std::time::Duration::from_millis(30);
 /// Only restart a `Running` sync on `NudgeSync` if no sync response landed for this long.
 const SYNC_NUDGE_STALE: Duration = Duration::from_secs(10);
+/// How often a stop of the sync that has not ended is told again to the room list's loop
+/// ([`stop_sync`]).
+const SYNC_STOP_AGAIN: Duration = Duration::from_millis(50);
 
 fn should_restart_running_sync(since_last_response: Duration, stale: Duration) -> bool {
     since_last_response >= stale
@@ -3400,7 +3403,7 @@ impl Worker {
                 // Stop `SyncService` before returning `Err` so the retry loop never opens
                 // a second `Client` while this sync is still running.
                 unwedge.stop();
-                let _ = rt::timeout(SYNC_STOP_TIMEOUT, sync.stop()).await;
+                let _ = rt::timeout(SYNC_STOP_TIMEOUT, stop_sync(&sync)).await;
                 sync_guard.disarm();
                 token_saver.shutdown().await;
                 return Err(err).sdk_context("could not open the room list");
@@ -3722,7 +3725,7 @@ impl Worker {
                 // A start or send-queue enable still on its way would write after the fence.
                 sync_ops.cancel();
                 client.send_queue().set_enabled(false).await;
-                sync.stop().await;
+                stop_sync(&sync).await;
             }
             let pending_cmd = if !self.is_fenced() && !sync_paused {
                 paused_commands.pop_front()
@@ -3748,7 +3751,7 @@ impl Worker {
                                 sync_paused = true;
                                 sync_ops.cancel();
                                 client.send_queue().set_enabled(false).await;
-                                sync.stop().await;
+                                stop_sync(&sync).await;
                             }
                         }
                     () = rooms_now => {
@@ -3988,10 +3991,13 @@ impl Worker {
                                         }
                                     } else if expire {
                                         tracing::info!("starting the sync sessions anew");
-                                        if rt::timeout(SYNC_REPAIR_TIMEOUT, sync.expire_sessions())
-                                            .await
-                                            .is_err()
-                                        {
+                                        // `expire_sessions` stops the sync first, with a plain
+                                        // stop; a start queued before this may have just come.
+                                        let expiring = async {
+                                            stop_sync(&sync).await;
+                                            sync.expire_sessions().await;
+                                        };
+                                        if rt::timeout(SYNC_REPAIR_TIMEOUT, expiring).await.is_err() {
                                             tracing::warn!("sync.expire_sessions timed out");
                                         }
                                     }
@@ -4072,7 +4078,7 @@ impl Worker {
                             // A start or send-queue enable still on its way would undo the pause.
                             sync_ops.cancel();
                             client.send_queue().set_enabled(false).await;
-                            sync.stop().await;
+                            stop_sync(&sync).await;
                         }
                     }
                     Some(MatrixCmd::ResumeSync) => {
@@ -4208,7 +4214,7 @@ impl Worker {
                                 sync_ops.enqueue(async move {
                                     let wait_idle = wait_sync_not_running(&sync);
                                     run_nudge_restart(
-                                        sync.stop(),
+                                        stop_sync(&sync),
                                         wait_idle,
                                         sync.start(),
                                         client.send_queue().set_enabled(true),
@@ -4340,7 +4346,7 @@ impl Worker {
         if matches!(end, SessionEnd::Abandoned) {
             token_saver.shutdown().await;
             client.send_queue().set_enabled(false).await;
-            let _ = rt::timeout(Duration::from_secs(2), sync.stop()).await;
+            let _ = rt::timeout(Duration::from_secs(2), stop_sync(&sync)).await;
         }
         drop(power_handler);
         drop(space_child_handler);
@@ -4383,7 +4389,7 @@ impl Worker {
         timelines.stop().await;
         // Do not hang on exit if the server is unreachable (already stopped above on Abandoned).
         if !matches!(end, SessionEnd::Abandoned) {
-            let _ = rt::timeout(Duration::from_secs(2), sync.stop()).await;
+            let _ = rt::timeout(Duration::from_secs(2), stop_sync(&sync)).await;
         }
         sync_guard.disarm();
         // Waited for: a save that is running must not write the session file again
@@ -4939,12 +4945,12 @@ impl Drop for SyncStopGuard {
         #[cfg(not(target_family = "wasm"))]
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                let _ = rt::timeout(SYNC_STOP_TIMEOUT, sync.stop()).await;
+                let _ = rt::timeout(SYNC_STOP_TIMEOUT, stop_sync(&sync)).await;
             });
         }
         #[cfg(target_family = "wasm")]
         rt::spawn(async move {
-            let _ = rt::timeout(SYNC_STOP_TIMEOUT, sync.stop()).await;
+            let _ = rt::timeout(SYNC_STOP_TIMEOUT, stop_sync(&sync)).await;
         });
     }
 }
@@ -5237,6 +5243,25 @@ impl RoomsDue {
     /// The summary is made now: nothing waits for it.
     fn made(&mut self) {
         self.at = None;
+    }
+}
+
+/// Stops the sync, and returns once both of its loops (the room list's and the
+/// encryption's) have ended: no sync request starts after it.
+///
+/// `SyncService::stop` alone can miss (matrix-sdk-ui 0.20): the SDK tells a loop to stop
+/// on a channel that keeps the word only for a loop that already listens, and a loop
+/// listens once it has run. Stopped right after a start, before the room list's loop has
+/// run once, the word is lost, and `stop` waits for that loop while it syncs on, until
+/// the sync fails (a test of `PauseSync`, which came a moment after the start, saw it).
+/// So while the stop is under way the room list's loop is told again. Once it has ended,
+/// the SDK stops the encryption's: started with it, that one has run by then (it would
+/// have to wait a whole `SYNC_STOP_AGAIN` for its first turn otherwise).
+async fn stop_sync(sync: &SyncService) {
+    let mut stop = std::pin::pin!(sync.stop());
+    while rt::timeout(SYNC_STOP_AGAIN, stop.as_mut()).await.is_err() {
+        // An error says no loop listens yet, or none any more: told again next time.
+        let _ = sync.room_list_service().stop_sync();
     }
 }
 
@@ -8434,6 +8459,11 @@ mod tests {
         bad_sync: std::sync::Arc<std::sync::atomic::AtomicBool>,
         /// Sync requests so far.
         syncs: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        /// Sync requests are held, never answered, as a long poll that does not end:
+        /// one goes only when the client closes it, which it does when its sync stops.
+        hold_sync: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        /// Sync requests held now ([`Self::hold_sync`]).
+        held_syncs: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         /// Messages sent so far (`PUT …/send/m.room.message/…`).
         messages: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         task: tokio::task::JoinHandle<()>,
@@ -8466,6 +8496,8 @@ mod tests {
             let expire_hard = Arc::new(AtomicBool::new(false));
             let bad_sync = Arc::new(AtomicBool::new(false));
             let syncs = Arc::new(AtomicUsize::new(0));
+            let hold_sync = Arc::new(AtomicBool::new(false));
+            let held_syncs = Arc::new(AtomicUsize::new(0));
             let messages = Arc::new(AtomicUsize::new(0));
             let logins = Arc::new(AtomicUsize::new(0));
 
@@ -8473,6 +8505,8 @@ mod tests {
             let eh = expire_hard.clone();
             let bad = bad_sync.clone();
             let counted = syncs.clone();
+            let hold = hold_sync.clone();
+            let held = held_syncs.clone();
             let sent = messages.clone();
             let task = tokio::spawn(async move {
                 loop {
@@ -8483,6 +8517,8 @@ mod tests {
                     let eh = eh.clone();
                     let bad = bad.clone();
                     let counted = counted.clone();
+                    let hold = hold.clone();
+                    let held = held.clone();
                     let sent = sent.clone();
                     let logins = logins.clone();
                     tokio::spawn(async move {
@@ -8533,6 +8569,15 @@ mod tests {
                             )
                         } else if path.contains("sync") {
                             counted.fetch_add(1, Ordering::SeqCst);
+                            if hold.load(Ordering::SeqCst) {
+                                // Read on (the rest of the request may come apart) until
+                                // the client closes the connection or it breaks.
+                                held.fetch_add(1, Ordering::SeqCst);
+                                let mut rest = [0u8; 1024];
+                                while matches!(stream.read(&mut rest).await, Ok(n) if n > 0) {}
+                                held.fetch_sub(1, Ordering::SeqCst);
+                                return;
+                            }
                             let is_tok1 = auth_tok.as_deref() == Some("tok_1");
                             if bad.load(Ordering::SeqCst) {
                                 // A `pos` that is not a string: the client cannot take it in.
@@ -8585,6 +8630,8 @@ mod tests {
                 expire_hard,
                 bad_sync,
                 syncs,
+                hold_sync,
+                held_syncs,
                 messages,
                 task,
             }
@@ -9791,6 +9838,54 @@ mod tests {
         session::clear(&paths, Some(&target)).await;
         assert!(!paths.store_dir().exists());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The SDK's own stop, right after a start, is lost on the room list's loop, which
+    /// then syncs on and the stop waits for it (see `stop_sync`): `stop_sync` ends both
+    /// loops all the same, and the server sees their requests closed.
+    async fn a_sync_stopped_right_after_its_start_stops(rounds: usize) {
+        use std::sync::atomic::Ordering;
+
+        let server = MockMatrixServer::start(false).await;
+        let client = matrix_sdk::Client::builder()
+            .homeserver_url(&server.base_url)
+            .build()
+            .await
+            .unwrap();
+        client
+            .matrix_auth()
+            .login_username("alice", "pw")
+            .send()
+            .await
+            .unwrap();
+        let sync = SyncService::builder(client).build().await.unwrap();
+        // Held, a request stays open until its loop ends, and a loop that runs on waits
+        // there (it neither fails nor spins).
+        server.hold_sync.store(true, Ordering::SeqCst);
+        for round in 0..rounds {
+            sync.start().await;
+            tokio::time::timeout(Duration::from_secs(10), stop_sync(&sync))
+                .await
+                .unwrap_or_else(|_| panic!("round {round}: the sync must stop"));
+            assert!(matches!(sync.state().get(), State::Idle), "round {round}");
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while server.held_syncs.load(Ordering::SeqCst) > 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("round {round}: its sync requests must be closed"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sync_stopped_right_after_its_start_stops_on_one_thread() {
+        a_sync_stopped_right_after_its_start_stops(3).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sync_stopped_right_after_its_start_stops_on_many_threads() {
+        a_sync_stopped_right_after_its_start_stops(3).await;
     }
 
     /// L3: `PauseSync` stops sync requests, gates retry timers, and suppresses sync errors
